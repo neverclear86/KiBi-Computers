@@ -394,7 +394,7 @@ internal class ProcessRunner(private val machine: Machine) {
         scheduler.gcRecounts.incrementAndGet()
         scheduler.gcRecountWork.addAndGet(r.work)
         if (r.releasedBytes > 0) scheduler.gcRecountReleased.addAndGet(r.releasedBytes)
-        return if (rt.process.unmetered) 0 else r.work * FuelCosts.GC_RECOUNT_WORK
+        return gcRecountFuel(r.work, rt.process.unmetered)
     }
 
     /**
@@ -2178,3 +2178,6 @@ internal const val FUEL_OVERDRAFT_LIMIT: Long = 50_000
  * その後に上限に届いてスレッドを持って待つ回を入れると、遅い道に入るのは最大 9 回。バランスの値でないので、コンフィグにしない
  */
 internal const val FUEL_OVERDRAFT_RECHECK: Long = FUEL_OVERDRAFT_LIMIT / 8
+
+/** GC のオブジェクトの数え直しで辿った手間 [work] の燃料の費用（#1002）。燃料を計測しないプロセス（[unmetered]）は 0 */
+internal fun gcRecountFuel(work: Long, unmetered: Boolean): Long = if (unmetered) 0 else work * FuelCosts.GC_RECOUNT_WORK

@@ -22,7 +22,9 @@ import java.util.IdentityHashMap
  *
  * 再帰でなく明示のスタックで辿り（長いリストで JVM のスタックを使い切らない）、循環と共有は同一性の集合で 1 回だけ数える。
  * 知らない参照（exnref の `WasmException`、ホストのオブジェクトなど）に当たったら、数えずにやめる（数え落として勘定を下げすぎない）。
- * 辿る手間（オブジェクト 1 つで [OBJECT_WORK]、参照のスロット 1 つで 1）が [maxWork] を超えたら、やめる（数えていないものが混ざっても必ず終わる）
+ * 辿る手間（オブジェクト 1 つで [OBJECT_WORK]、参照のスロット 1 つで 1、根のテーブルは [NULL_SLOTS_PER_WORK] スロットで 1 の走査の分）が
+ * [maxWork] を超えたら、やめる（数えていないものが混ざっても必ず終わる）。null のスロットも走査の分に数える（ほぼ空の大きなテーブルを
+ * 燃料 0 で走らせない）。テーブルの走査の分は、辿る前にまとめて引く（上限を超えるなら 1 つも走査しない）
  */
 internal class GcLiveCount private constructor(private val layout: GcCosts.Layout, private val maxWork: Long) {
     private val seen: MutableMap<Any, Boolean> = IdentityHashMap()
@@ -110,6 +112,24 @@ internal class GcLiveCount private constructor(private val layout: GcCosts.Layou
         /** オブジェクト 1 つを辿る手間（参照のスロット 1 つが 1） */
         const val OBJECT_WORK: Long = 4
 
+        /** テーブルのスロットを走査する手間（この数のスロットで 1。null のスロットも走査する） */
+        const val NULL_SLOTS_PER_WORK: Long = 8
+
+        /**
+         * [instance] の根（グローバルとテーブルのスロット）だけで使いうる手間の最大。根は 1 つにつき 1 で、テーブルの走査の分が加わる。
+         * 根はオブジェクトの勘定（数えている量）に入っていない（テーブルはテーブルの勘定）ので、辿る手間の上限にはこれを足す
+         */
+        fun rootWork(instance: Instance): Long {
+            var w = instance.globalCount().toLong()
+            for (t in 0 until instance.tableCount()) {
+                val table = instance.table(t)
+                if (!table.elementType().isObjectRef()) continue
+                val n = table.size().toLong()
+                w = GcCosts.saturatedAdd(w, n + n / NULL_SLOTS_PER_WORK)
+            }
+            return w
+        }
+
         /**
          * [instance] のグローバルとテーブルから辿れる GC のオブジェクトを数える。テーブルの import を持つモジュール（ほかのインスタンスの
          * オブジェクトを指しうる）は数えない（`null`）。
@@ -125,6 +145,7 @@ internal class GcLiveCount private constructor(private val layout: GcCosts.Layou
             for (t in 0 until instance.tableCount()) {
                 val table = instance.table(t)
                 if (!table.elementType().isObjectRef()) continue
+                if (!c.charge(table.size().toLong() / NULL_SLOTS_PER_WORK)) return Result(null, c.work)
                 for (j in 0 until table.size()) {
                     c.root(table.objRef(j), fromGlobal = false)
                     c.drain()

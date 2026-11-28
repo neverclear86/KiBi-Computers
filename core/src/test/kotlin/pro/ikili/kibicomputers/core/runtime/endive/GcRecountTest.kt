@@ -227,4 +227,183 @@ class GcRecountTest {
             }
         }
     }
+
+
+    /** 大きなテーブル（10 万スロット）を持つモジュール */
+    private val bigModule by lazy {
+        FuelInjector.inject(
+            WitTool.wat(
+                w(
+                    """
+                    (module
+                      (type %s (struct (field (mut i32)) (field (mut anyref))))
+                      (table %t 100000 anyref)
+                      (func %cell (param %next anyref) (result (ref %s)) (struct.new %s (i32.const 1) (local.get %next)))
+                      (func (export "garbage") (param %n i32)
+                        (loop %l
+                          (drop (call %cell (ref.null any)))
+                          (local.tee %n (i32.sub (local.get %n) (i32.const 1)))
+                          (br_if %l)))
+                      (func (export "fill") (table.fill %t (i32.const 0) (ref.i31 (i32.const 7)) (i32.const 100000))))
+                    """.trimIndent(),
+                ),
+            ),
+        ).bytes
+    }
+
+    /** exnref のグローバルに例外の値を持つモジュール（数えられない参照） */
+    private val exnModule by lazy {
+        FuelInjector.inject(
+            WitTool.wat(
+                w(
+                    """
+                    (module
+                      (type %s (struct (field (mut i32)) (field (mut anyref))))
+                      (tag %e)
+                      (global %ex (mut exnref) (ref.null exn))
+                      (func %cell (param %next anyref) (result (ref %s)) (struct.new %s (i32.const 1) (local.get %next)))
+                      (func (export "garbage") (param %n i32)
+                        (loop %l
+                          (drop (call %cell (ref.null any)))
+                          (local.tee %n (i32.sub (local.get %n) (i32.const 1)))
+                          (br_if %l)))
+                      (func (export "catch")
+                        (global.set %ex (block (result exnref) (try_table (catch_all_ref 0) (throw %e)) (unreachable)))))
+                    """.trimIndent(),
+                ),
+            ),
+        ).bytes
+    }
+
+    /** テーブルを export するモジュール */
+    private val exporterModule by lazy {
+        FuelInjector.inject(WitTool.wat(w("""(module (table (export "t") 4 anyref) (func (export "nop")))"""))).bytes
+    }
+
+    /** テーブルを import するモジュール */
+    private val importerModule by lazy {
+        FuelInjector.inject(
+            WitTool.wat(
+                w(
+                    """
+                    (module
+                      (type %s (struct (field (mut i32)) (field (mut anyref))))
+                      (import "a" "t" (table 4 anyref))
+                      (func %cell (param %next anyref) (result (ref %s)) (struct.new %s (i32.const 1) (local.get %next)))
+                      (func (export "garbage") (param %n i32)
+                        (loop %l
+                          (drop (call %cell (ref.null any)))
+                          (local.tee %n (i32.sub (local.get %n) (i32.const 1)))
+                          (br_if %l))))
+                    """.trimIndent(),
+                ),
+            ),
+        ).bytes
+    }
+
+    @Test
+    fun `ほぼ空の大きなテーブルの走査も手間に数え、上限を超えるなら走査せずにやめ、次のきっかけを遠くする`() {
+        for ((name, rt) in runtimes) {
+            val module = rt.load(bigModule)
+            val memory = budget(128)
+            module.instantiate(config(memory)).use { inst ->
+                val before = memory.usedBytes
+                // 10 万スロットを 8 スロットで手間 1 に数える（null のスロットだけでも、燃料 0 では走らせない）
+                inst.call("garbage", garbageCells)
+                val r = checkNotNull(recountGcObjectsIfDue(inst)) { name }
+                assertEquals(12_500L, r.work, name)
+                assertTrue(r.releasedBytes > 0, "$name ${r.releasedBytes}")
+                assertEquals(before, memory.usedBytes, name)
+                // 次のきっかけは、辿った手間のバイト換算（12,500 × 16 = 200,000 バイト）まで確保してから
+                inst.call("garbage", garbageCells)
+                assertNull(recountGcObjectsIfDue(inst), name)
+                inst.call("garbage", 1300)
+                // 上限が走査の分より小さければ、1 スロットも走査せずにやめる（勘定は下げない）
+                val cut = checkNotNull(recountGcObjectsIfDue(inst, maxWork = 1000)) { name }
+                assertEquals(-1L, cut.releasedBytes, name)
+                assertEquals(12_500L, cut.work, name)
+            }
+        }
+    }
+
+    @Test
+    fun `テーブルを多数の根で埋めたプログラムも、上限に根の分を足してあるので数え直せる`() {
+        for ((name, rt) in runtimes) {
+            val module = rt.load(bigModule)
+            val memory = budget(128)
+            module.instantiate(config(memory)).use { inst ->
+                inst.call("fill")
+                val before = memory.usedBytes
+                // 数えている量が小さい（約 67 KiB）ので、根 10 万個の分を足さなければ、辿る上限（約 7 万）を超えてやめてしまう
+                inst.call("garbage", garbageCells)
+                val r = checkNotNull(recountGcObjectsIfDue(inst)) { name }
+                assertTrue(r.releasedBytes > 0, "$name ${r.releasedBytes}")
+                assertTrue(r.work >= 100_000, "$name ${r.work}")
+                assertEquals(before, memory.usedBytes, name)
+            }
+        }
+    }
+
+    @Test
+    fun `知らない参照（exnrefの例外の値）を持つインスタンスは、数えずにやめて勘定を下げない`() {
+        for ((name, rt) in runtimes) {
+            val module = rt.load(exnModule)
+            val memory = budget()
+            module.instantiate(config(memory)).use { inst ->
+                inst.call("catch")
+                inst.call("garbage", garbageCells)
+                val before = memory.usedBytes
+                val r = checkNotNull(recountGcObjectsIfDue(inst)) { name }
+                assertEquals(-1L, r.releasedBytes, name)
+                assertEquals(before, memory.usedBytes, name)
+            }
+            assertEquals(0L, memory.usedBytes, name)
+        }
+    }
+
+    @Test
+    fun `テーブルをimportするモジュールは、ほかのインスタンスのオブジェクトを指しうるので数えない`() {
+        for ((name, rt) in runtimes) {
+            val exporter = rt.load(exporterModule).instantiate(config(null))
+            exporter.use {
+                val memory = budget()
+                val importerConfig = WasmInstanceConfig.builder().fuel(1L shl 40, null).tableLimit(Int.MAX_VALUE, memory)
+                    .importExtern("a", "t", checkNotNull(exporter.extern("t")) { name }).build()
+                rt.load(importerModule).instantiate(importerConfig).use { inst ->
+                    inst.call("garbage", garbageCells)
+                    val before = memory.usedBytes
+                    val r = checkNotNull(recountGcObjectsIfDue(inst)) { name }
+                    assertEquals(-1L, r.releasedBytes, name)
+                    assertEquals(0L, r.work, name)
+                    assertEquals(before, memory.usedBytes, name)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `数え直しの間に確保があったら結果を捨て、閉じた後は反映しない`() {
+        val memory = budget()
+        val base = memory.usedBytes
+        val gc = GcAllocations(memory)
+        assertTrue(gc.allocate(100_000))
+        assertEquals(base + 100_000L, memory.usedBytes)
+        val epoch = gc.recountEpoch()
+        // 数えている間に確保があった（前借りもした）: 捨てる（勘定もきっかけも変えない）
+        assertTrue(gc.allocate(10))
+        assertEquals(-1L, gc.applyRecount(0, epoch, 5))
+        assertEquals(base + 100_000L + GcAllocations.PREFETCH_BYTES, memory.usedBytes)
+        assertTrue(gc.recountDue())
+        // 確保がなければ反映する（確保を断らないための前借りの残りも返す）
+        assertEquals(100_000L + GcAllocations.PREFETCH_BYTES, gc.applyRecount(0, gc.recountEpoch(), 5))
+        assertEquals(base, memory.usedBytes)
+        // 数えている間に閉じた: 反映せず、返した分を二度返さない
+        assertTrue(gc.allocate(100_000))
+        val epoch2 = gc.recountEpoch()
+        gc.releaseAll()
+        assertEquals(base, memory.usedBytes)
+        assertEquals(-1L, gc.applyRecount(0, epoch2, 5))
+        assertEquals(base, memory.usedBytes)
+        assertTrue(!gc.recountDue())
+    }
 }
