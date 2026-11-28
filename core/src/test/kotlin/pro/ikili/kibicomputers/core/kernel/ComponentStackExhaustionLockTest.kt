@@ -541,8 +541,12 @@ class ComponentStackExhaustionLockTest {
      * いれば、競争相手の有無によらずその場で足さない（許可を回す）ので、最初の燃料切れで必ず巻き戻す（譲る）。
      * 念のための備えは残す: それでも巻き戻さずに終わった回は、`kA`・`kB` の探索では条件を満たさない回として同じ値で回し直し（値ごとに
      * [NO_UNWIND_RETRIES] 回まで）、回し直しが尽きたときや、倍々が上限に当たったときは、境目から探し直す（[WINDOW_ATTEMPTS] 回まで）。
-     * 巻き戻さずに終わった回数・回し直した回数・探し直した回数は、`#983 回し直し:` の行に毎回出す（CI のログに写る。備えが働けば、
-     * 見立てが当たっていないか、tick で足りない形があるということなので、数が見えることが、見立ての確かめになる）
+     * 巻き戻さずに終わった回数・回し直した回数・探し直した回数は、`#983 回し直し:` の行に毎回出す（CI のログに写る）。
+     * `tickNow` は tick のスレッドが [HEADROOM_TICK_WAIT_MILLIS] の間に回らなければ黙って戻るので、`wait` の中で tick を「試みた」回数と、
+     * tick が終わって「進んだ」回数を分けて数える。巻き戻さずに終わった回も、その回の `wait` で tick が進んだか（進んだのに巻き戻さなければ
+     * 見立て違い）、進まなかったか（tick が間に合わなかった。`wait` に届かなかった回を含む）で分けて出す。
+     * スケジューラーの数え口（`fuelSliceRenewals` など）はスケジューラー全体（2 台とも、別の台の `spinForever` を含む）の数で、
+     * `wind` がその場で足したかは読み取れないので、見立ての確かめには使わない（探し直しが尽きたときの説明に、全体の数として添えるだけ）
      */
     private fun rewindSweep(rounds: Int) {
         val kind = ProcessKind.WAIT_POINT
@@ -557,26 +561,33 @@ class ComponentStackExhaustionLockTest {
         val windows = mutableListOf<String>()
         var noUnwindRetries = 0
         var windowRedos = 0
-        // 巻き戻さずに終わった回の数（回し直しの前。tick を進めても起きたかを見る）と、wait の中で tick を進めた回数
+        // 巻き戻さずに終わった回の数（回し直しの前）。その回の wait で tick が進んだ回（見立て違い）と、進まなかった回（間に合わなかった）に分ける
         var noUnwindRuns = 0
-        val forcedTicks = AtomicInteger()
+        var noUnwindTicked = 0
+        var noUnwindUnticked = 0
+        // wait の中で tick を試みた回数と、tick が終わって進んだ回数（tickNow は時間切れを黙って飲むので分ける）
+        val tickAttempts = AtomicInteger()
+        val ticksDone = AtomicInteger()
+        // 今の回（run）の wait の中で tick が進んだ回数（回の始めに 0 に戻す）
+        val runTicksDone = AtomicInteger()
         // 最近の回（探し直しが尽きたときの説明に付ける）
         val recent = ArrayDeque<String>()
         overdraftsExpected = false
-        val renewals0 = AtomicLong()
-        val renewals = AtomicLong()
         onMachines(kind, tally) { r ->
-            renewals0.set(r.h.scheduler.fuelSliceRenewals.get())
             // 手持ちを渡された後の最初の `wait` で tick を進め、最初の燃料切れで必ず巻き戻させる（KDoc。#983）
             onWait = {
-                forcedTicks.incrementAndGet()
-                r.ticker.tickNow()
+                tickAttempts.incrementAndGet()
+                if (r.ticker.tickNow()) {
+                    ticksDone.incrementAndGet()
+                    runTicksDone.incrementAndGet()
+                }
             }
             /**
              * 1 回目の通りを [pad] 段、巻き直しの通りを [pad] + [extra] 段の詰め物で `wind` を動かし、尽きた区画（終わったら `null`）と、
              * 燃料切れで巻き戻したかを返す
              */
             fun run(pad: Int, extra: Int): Outcome {
+                runTicksDone.set(0)
                 val d = driver(kind, "wind", pad, resumeExtra = extra)
                 val rt = r.m.spawnRt(program, d)
                 awaitEnd(r, rt, "pad $pad + $extra")
@@ -627,9 +638,13 @@ class ComponentStackExhaustionLockTest {
                 }
                 checkAlive(r, "pad $pad + $extra", rt)
                 val outcome = Outcome(tag, d.unwinds.get() > 0)
-                if (!outcome.unwound && tag == null) noUnwindRuns++
+                val ticked = runTicksDone.get()
+                if (!outcome.unwound && tag == null) {
+                    noUnwindRuns++
+                    if (ticked > 0) noUnwindTicked++ else noUnwindUnticked++
+                }
                 if (recent.size == RECENT_OUTCOMES) recent.removeFirst()
-                recent.addLast("$pad+$extra→${outcome.tag ?: "終わった"}/巻き戻し ${d.unwinds.get()}")
+                recent.addLast("$pad+$extra→${outcome.tag ?: "終わった"}/巻き戻し ${d.unwinds.get()}/tick $ticked")
                 return outcome
             }
             // 詰め物の再帰を JIT のコンパイルに乗せてから探す（[edgeSweep] と同じ）
@@ -714,7 +729,7 @@ class ComponentStackExhaustionLockTest {
              */
             fun findWindow(): Triple<Int, Int, Int> {
                 val reasons = mutableListOf<String>()
-                val renewals0 = r.h.scheduler.fuelSliceRenewals.get()
+                val schedRenewals0 = r.h.scheduler.fuelSliceRenewals.get()
                 val yields0 = r.h.scheduler.fuelYields.get()
                 val unwinds0 = r.h.scheduler.fuelUnwinds.get()
                 repeat(WINDOW_ATTEMPTS) {
@@ -727,8 +742,9 @@ class ComponentStackExhaustionLockTest {
                 }
                 throw AssertionError(
                     "窓を $WINDOW_ATTEMPTS 回探し直しても見つからない: [${reasons.joinToString(" / ")}]、" +
-                        "最近の回 [${recent.joinToString(", ")}]、この間にその場で足した ${r.h.scheduler.fuelSliceRenewals.get() - renewals0} 回、" +
-                        "譲った ${r.h.scheduler.fuelYields.get() - yields0} 回、巻き戻した ${r.h.scheduler.fuelUnwinds.get() - unwinds0} 回、" +
+                        "最近の回 [${recent.joinToString(", ")}]、" +
+                        "この間のスケジューラー全体（2 台とも、spinForever を含む。wind の分は読み取れない）でその場で足した " +
+                        "${r.h.scheduler.fuelSliceRenewals.get() - schedRenewals0} 回、譲った ${r.h.scheduler.fuelYields.get() - yields0} 回、巻き戻した ${r.h.scheduler.fuelUnwinds.get() - unwinds0} 回、" +
                         describe(r, null),
                 )
             }
@@ -750,12 +766,12 @@ class ComponentStackExhaustionLockTest {
                 val offset = if (width <= count) i % width else (i.toLong() * width / count).toInt()
                 run(start, lo + offset)
             }
-            renewals.set(r.h.scheduler.fuelSliceRenewals.get() - renewals0.get())
             onWait = null
         }
         println(
-            "#983 回し直し: 巻き戻さずに終わった $noUnwindRuns 回、回し直した $noUnwindRetries 回、窓を探し直した $windowRedos 回、" +
-                "wait の中で tick を進めた ${forcedTicks.get()} 回、その場でスライスを足した ${renewals.get()} 回",
+            "#983 回し直し: 巻き戻さずに終わった $noUnwindRuns 回（うち、その回の wait で tick が進んだのに巻き戻さなかった " +
+                "$noUnwindTicked 回、tick が進まなかった $noUnwindUnticked 回）、回し直した $noUnwindRetries 回、窓を探し直した $windowRedos 回、" +
+                "wait の中で tick を試みた ${tickAttempts.get()} 回、うち tick が終わって進んだ ${ticksDone.get()} 回",
         )
         println(
             "#903 component rewind: 終わった $exited 回、巻き直しの通りで尽きた $secondPass 回、うち巻き直しの最中 $inRewind 回" +
