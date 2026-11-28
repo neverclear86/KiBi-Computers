@@ -1278,8 +1278,9 @@ private fun rethrow(e: Throwable): Nothing {
  * `array.fill`・`array.copy`・`array.init_data`・`array.init_elem`・`array.new_data`・`array.new_elem` は、
  * インタプリタでもコンパイルありでも、オフセットと長さを符号付きの `int` のまま足して確かめる。オフセットが負
  * （符号なしで 2^31 以上）か和が桁あふれすると確かめを通り、`ArrayIndexOutOfBoundsException` が漏れる。
- * 計測なしのモジュールの負の長さの `array.new_data`・`array.new_elem` は `NegativeArraySizeException` になる
- * （計測ありなら `kibi.gc_alloc` が先に断る。#939）。仕様ではどれもトラップなので、種類を [WasmTrapKind.OTHER] にそろえる。
+ * 計測なしのモジュールの負の長さの `array.new`・`array.new_default`・`array.new_data`・`array.new_elem` は
+ * `NegativeArraySizeException` になる（計測ありなら `kibi.gc_alloc` が先に断る。#939）。
+ * 仕様ではどれもトラップなので、種類を [WasmTrapKind.OTHER] にそろえる。
  *
  * - 型だけで見分ける。同じ場所で何度も起きた暗黙の例外は、HotSpot の `OmitStackTraceInFastThrow` でメッセージもスタックもなくなるので、
  *   メッセージやスタックは使わず、文も固定にする
@@ -1287,6 +1288,9 @@ private fun rethrow(e: Throwable): Nothing {
  * - Endive が包まずに直に呼ぶ自前のコード（`WrittenPagesMemory`・`BudgetedTable` など）の範囲外の不具合も、ここでトラップに見える。
  *   どちらもそのプロセスだけを `CRASHED` で終えるのは変わらない（#41）。`NullPointerException` などには広げない
  * - ゲストの `try_table` は捕まえない（Endive が捕まえるのは WASM の例外だけ）ので、トラップと同じくプロセスが終わる
+ * - 直らないもの: `elem.drop` したセグメントへの `array.init_elem` で、元のオフセットが負で「元のオフセット + 長さ」が 0 以下
+ *   （長さ 1 以上）の組は、Endive が null のセグメントを引いて `NullPointerException` になる。型で見分けると
+ *   ほかの不具合と区別できないので変換せず、今までどおり `internal error` でそのプロセスだけが `CRASHED` になる（#1057）
  *
  * Endive が直ったら外す（上流への報告と後始末は #1057）。
  */

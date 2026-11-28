@@ -52,6 +52,27 @@ class ArrayBoundsTrapTest {
             (array.len (array.new_data ${'$'}b ${'$'}d (local.get 0) (local.get 1))))
           (func (export "newElem") (param i32 i32) (result i32)
             (array.len (array.new_elem ${'$'}f ${'$'}e (local.get 0) (local.get 1))))
+          (func (export "newArr") (param i32) (result i32)
+            (array.len (array.new ${'$'}b (i32.const 7) (local.get 0))))
+          (func (export "newArrRef") (param i32) (result i32)
+            (array.len (array.new ${'$'}r (ref.null any) (local.get 0))))
+          (func (export "newDefault") (param i32) (result i32)
+            (array.len (array.new_default ${'$'}b (local.get 0))))
+          (func (export "newDefaultRef") (param i32) (result i32)
+            (array.len (array.new_default ${'$'}r (local.get 0))))
+          ;; 要素・データのセグメントを落としてから使う（落としたセグメントは、長さ 0 として扱われる）
+          (func (export "initElemDropped") (param i32 i32 i32)
+            (elem.drop ${'$'}e)
+            (array.init_elem ${'$'}f ${'$'}e (array.new_default ${'$'}f (i32.const 10)) (local.get 0) (local.get 1) (local.get 2)))
+          (func (export "initDataDropped") (param i32 i32 i32)
+            (data.drop ${'$'}d)
+            (array.init_data ${'$'}b ${'$'}d (array.new_default ${'$'}b (i32.const 10)) (local.get 0) (local.get 1) (local.get 2)))
+          (func (export "newElemDropped") (param i32 i32) (result i32)
+            (elem.drop ${'$'}e)
+            (array.len (array.new_elem ${'$'}f ${'$'}e (local.get 0) (local.get 1))))
+          (func (export "newDataDropped") (param i32 i32) (result i32)
+            (data.drop ${'$'}d)
+            (array.len (array.new_data ${'$'}b ${'$'}d (local.get 0) (local.get 1))))
           ;; ゲストの try_table の catch_all でも、漏れた分は捕まえられない（トラップと同じ）
           (func (export "fillCaught") (param i32 i32) (result i32)
             (block ${'$'}h
@@ -129,13 +150,47 @@ class ArrayBoundsTrapTest {
     }
 
     @Test
-    fun `負の長さのarray_new_dataとarray_new_elemは、計測なしでもトラップになる`() {
+    fun `負の長さのarray_newとarray_new_defaultとarray_new_dataとarray_new_elemは、計測なしでもトラップになる`() {
         forEachModule { label, module ->
+            // 計測ありは kibi.gc_alloc が先に断る（#939）。計測なしは NegativeArraySizeException を変えたもの
+            val expected = if (label.endsWith("計測あり")) WasmTrapKind.OUT_OF_MEMORY else WasmTrapKind.OTHER
             for (fn in listOf("newData", "newElem")) {
-                val e = assertTraps(module, label, fn, listOf(0L, neg1))
-                // 計測ありは kibi.gc_alloc が先に断る（#939）。計測なしは NegativeArraySizeException を変えたもの
-                val expected = if (label.endsWith("計測あり")) WasmTrapKind.OUT_OF_MEMORY else WasmTrapKind.OTHER
-                assertEquals(expected, e.kind, "$label $fn: ${e.message}")
+                assertEquals(expected, assertTraps(module, label, fn, listOf(0L, neg1)).kind, "$label $fn")
+            }
+            for (fn in listOf("newArr", "newArrRef", "newDefault", "newDefaultRef")) {
+                assertEquals(expected, assertTraps(module, label, fn, listOf(neg1)).kind, "$label $fn")
+            }
+        }
+    }
+
+    @Test
+    fun `落としたセグメントのarray_init_elemは、元のオフセットと長さの和が0以下の組だけNullPointerExceptionが漏れる（残っていること）`() {
+        forEachModule { label, module ->
+            // 落としたセグメントは長さ 0 の扱い。Endive 1.2.0 の array.init_elem は、null のセグメントの initializers() を呼ぶ前に
+            // 「元のオフセット + 長さ > 0」でしか断らないので、和が 0 以下だと NullPointerException が漏れる（#1057）。変換しない
+            for (args in listOf(listOf(0L, neg1, 1L), listOf(0L, -2L, 1L))) {
+                module.instantiate(config).use { inst ->
+                    val thrown = runCatching { inst.call("initElemDropped", *args.toLongArray()) }.exceptionOrNull()
+                    assertTrue(thrown is NullPointerException, "$label initElemDropped$args: $thrown")
+                }
+            }
+            // ほかの組は、Endive 自身のトラップか、変換したトラップ
+            for (args in listOf(listOf(0L, 0L, 1L), listOf(neg1, 0L, 1L), listOf(0L, neg1, 2L))) {
+                assertEquals(WasmTrapKind.TABLE_OUT_OF_BOUNDS, assertTraps(module, label, "initElemDropped", args).kind, "$label $args")
+            }
+            for (args in listOf(listOf(0L, neg1, 1L), listOf(0L, -2L, 1L))) {
+                assertEquals(WasmTrapKind.OTHER, assertTraps(module, label, "initDataDropped", args).kind, "$label $args")
+            }
+            for (args in listOf(listOf(0L, 0L, 1L), listOf(neg1, 0L, 1L))) {
+                assertEquals(WasmTrapKind.MEMORY_OUT_OF_BOUNDS, assertTraps(module, label, "initDataDropped", args).kind, "$label $args")
+            }
+            assertEquals(WasmTrapKind.TABLE_OUT_OF_BOUNDS, assertTraps(module, label, "newElemDropped", listOf(neg1, 1L)).kind, label)
+            assertEquals(WasmTrapKind.OTHER, assertTraps(module, label, "newDataDropped", listOf(neg1, 1L)).kind, label)
+            // 長さ 0 は何もせずに成功する
+            module.instantiate(config).use { inst ->
+                inst.call("initElemDropped", 0, 0, 0)
+                inst.call("initDataDropped", 0, 0, 0)
+                assertEquals(0L, inst.call("newDataDropped", 0, 0).single(), label)
             }
         }
     }

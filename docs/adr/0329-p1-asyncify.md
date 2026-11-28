@@ -262,6 +262,8 @@ Endive 1.2.0 の `Validator.validateElements` は、アクティブの要素の�
   | `array.init_elem` の宛先か元のオフセットが負・`0x7FFFFFFF` | 漏れる |
   | `array.new_data`・`array.new_elem` のオフセットが負（`array.new_elem` は `0x7FFFFFFF` も）、長さ 2 | 漏れる |
   | `array.new_data`・`array.new_elem` の長さ -1 | 計測ありは `kibi.gc_alloc`（#939）の `OUT_OF_MEMORY`、計測なしは `NegativeArraySizeException` が漏れる |
+  | `array.new`・`array.new_default`（数値・参照）の長さ -1 | 同上（計測ありは `OUT_OF_MEMORY`、計測なしは `NegativeArraySizeException` が漏れる） |
+  | `elem.drop` した後の `array.init_elem`、元のオフセットが負で、元のオフセット + 長さが 0 以下（長さ 1 以上。例: 宛先 0・元 -1・長さ 1） | **`NullPointerException` が漏れる**（落としたセグメントは null になり、確かめが「元のオフセット + 長さ > 0」だけなので通る）。`data.drop` 後の `array.init_data`・落とした後の `array.new_data`・`array.new_elem` は、同じ組でも Endive のトラップか漏れる `IndexOutOfBoundsException` で、NPE にはならない |
   | 長さが `0x7FFFFFFF` で和が桁あふれしない組（`array.copy`・`init_*` のオフセット 1） | Endive のトラップ（正しい） |
   | 長さ 0 で負のオフセット、負の長さ（`fill`・`copy`・`init_*`）、`new_*` の長さ 0 で負のオフセット | **何もせずに成功する**（仕様ではトラップ） |
 
@@ -272,7 +274,9 @@ Endive 1.2.0 の `Validator.validateElements` は、アクティブの要素の�
   - 実装の単純さ: `array.fill`（スタックが [ref, off, val, len]）と `array.copy`（[dref, doff, sref, soff, len]）は、オフセットを読むのに参照か任意の型の値をローカルに逃がす必要がある。型付きの参照型のローカルは止まりうる関数の断り（#384 の `untypedReason`、`Asyncify` の `newLocal`）に新しく当たり、#939 の「足すコードは MVP の命令だけ」の不変条件が崩れる。計測なしのモジュール（`load` を直に使う道）も守れない。
 - **見分け方は型だけ。** 同じ場所で何度も起きた暗黙の例外は、HotSpot の `OmitStackTraceInFastThrow` でメッセージもスタックもなくなるので、メッセージやスタックの先頭のクラスでは見分けない。文も固定。`NullPointerException`・`ClassCastException` などには広げない。Endive が包まずに直に呼ぶ自前のコード（`WrittenPagesMemory`・`BudgetedTable` など）の範囲外の不具合も、この変換でトラップに見えるが、どちらもそのプロセスだけを `CRASHED` で終えるのは変わらない（#41）。ホストの関数が投げた `IndexOutOfBoundsException` は `HostThrowable` に包まれているので、今までどおりそのまま投げる。
 - **種類は `OTHER` にそろえる。** Endive 自身の配列の範囲外（`out of bounds array access`）も `trapKind` で `OTHER` になるので、同じ命令の範囲外がオフセットの符号で種類を変えない。要素のセグメントの範囲外は、Endive 自身のトラップなら `TABLE_OUT_OF_BOUNDS`、変換したものは `OTHER` で、変換した例外からはどちらの範囲外かが分からない。新しい列挙値は足さない。
+- **変換する範囲が広がる命令**: 計測なしのモジュールの負の長さの `array.new`・`array.new_default` も `NegativeArraySizeException` になるので、この変換で `internal error` から `OTHER` のトラップに変わる（計測ありは今までどおり `OUT_OF_MEMORY`。`ArrayBoundsTrapTest` が 4 通りで確かめる）。
 - **残っていること**（変換では直らない。上流への報告と後始末は #1057）:
+  - 落とした要素セグメントへの `array.init_elem`（上の表の `NullPointerException` の行）。`NullPointerException` は型だけでは Endive の範囲の確かめの漏れと自前のコードの不具合を見分けられないので、変換しない（広げると関係ないバグがトラップに見える）。今までどおり `internal error (NullPointerException)` でそのプロセスだけが `CRASHED` になり、マシンとほかのプロセスは止まらない。`ArrayBoundsTrapTest` が今の振る舞いを固定する。
   - 何もせずに成功する形（上の表の最後の行）。漏れも状態の破壊もないので塞いでいない（`ArrayBoundsTrapTest` が今の振る舞いを固定する）。塞ぐなら `FuelInjector` で長さが負のときにトラップさせる形になり、`VERSION` が上がる。
   - 部分的な書き込み（`array.fill` のオフセット 1、長さ `0x7FFFFFFF` は 1〜9 を書いてから漏れる）。トラップはゲストに捕まらずプロセスが終わるので、外からは見えない。
 - テスト: `ArrayBoundsTrapTest`（上の表の組が 4 通りでトラップになる、範囲の中と Endive がもう断っていた形は今までどおり、何もせずに成功する形の固定、`try_table` で捕まえない、start 関数、ホストの関数の例外は変えない。コンパイルありの経路でインタプリタに落ちていないことも確かめる）、`ArrayBoundsCrashTest`（`exec` の p1 のコマンドで、そのプロセスだけが `crashed: trap` になり、ほかのプロセスが動き続ける）。
