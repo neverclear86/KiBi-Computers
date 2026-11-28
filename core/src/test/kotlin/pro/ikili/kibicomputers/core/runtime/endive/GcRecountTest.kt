@@ -168,6 +168,60 @@ class GcRecountTest {
     }
 
     @Test
+    fun `数え直した後の空きが閾値より小さくても、空きの半分を使ったら数え直すので、待ち点ごとに捨てる分は上限に届かない`() {
+        forEachRuntime { name, module ->
+            val memory = budget()
+            module.instantiate(config(memory)).use { inst ->
+                // 生きている量 168,000 バイト（閾値も 168,000）。数え直した後の空きは約 94,000 バイトで、閾値より小さい
+                inst.call("push", 1500)
+                recountAfterGarbage(inst, name)
+                repeat(20) {
+                    // 捨てる 67,200 バイトは閾値に届かないが、残り（約 27,000 バイト）以上なので数え直す
+                    inst.call("garbage", garbageCells)
+                    val r = checkNotNull(recountGcObjectsIfDue(inst)) { "$name $it" }
+                    assertTrue(r.releasedBytes > 0, "$name ${r.releasedBytes}")
+                    assertEquals(table + 1500 * cell, memory.usedBytes, name)
+                }
+                assertNull(memory.lastRefusal, name)
+                // 確保が 4 KiB に届かなければ、残りが少なくても辿らない
+                inst.call("garbage", 10)
+                assertNull(recountGcObjectsIfDue(inst), name)
+            }
+        }
+    }
+
+    @Test
+    fun `辿って思いがけない例外が出たら、勘定を下げずに不具合として返し、閉じた後の例外は不具合にしない`() {
+        forEachRuntime { name, module ->
+            val memory = budget()
+            module.instantiate(config(memory)).use { inst ->
+                inst.call("garbage", garbageCells)
+                val before = memory.usedBytes
+                val r = checkNotNull(recountGcObjectsIfDue(inst, beforeCount = { throw IllegalStateException("不具合") })) { name }
+                assertTrue(r.failed, name)
+                assertEquals(-1L, r.releasedBytes, name)
+                assertEquals(before, memory.usedBytes, name)
+                // 次のきっかけまで確保すれば、また数え直す（このときは下がる）
+                inst.call("garbage", garbageCells * 2)
+                val ok = checkNotNull(recountGcObjectsIfDue(inst)) { name }
+                assertTrue(!ok.failed && ok.releasedBytes > 0, "$name ${ok.releasedBytes}")
+            }
+            // 辿っている最中に閉じた（kill と重なった）: 例外は捨て、不具合にしない。閉じたときに数えた分はすべて返っている
+            val inst = module.instantiate(config(memory))
+            inst.call("garbage", garbageCells)
+            val r = checkNotNull(
+                recountGcObjectsIfDue(inst, beforeCount = {
+                    inst.close()
+                    throw IllegalStateException("閉じたインスタンス")
+                }),
+            ) { name }
+            assertTrue(!r.failed, name)
+            assertEquals(-1L, r.releasedBytes, name)
+            assertEquals(0L, memory.usedBytes, name)
+        }
+    }
+
+    @Test
     fun `前回から確保が閾値に届かなければ辿らず、閉じたインスタンスは数え直さない`() {
         forEachRuntime { name, module ->
             val memory = budget(16)

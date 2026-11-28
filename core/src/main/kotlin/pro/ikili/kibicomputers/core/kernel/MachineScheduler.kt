@@ -267,6 +267,12 @@ public class MachineScheduler private constructor(
     /** 数え直しで RAM の勘定から返したバイト数の合計（数え口。#1002） */
     internal val gcRecountReleased = AtomicLong()
 
+    /** 数え直しの費用としてマシンの燃料から引いた燃料の合計（数え口。#1002。[fuelConsumed] にも含む） */
+    internal val gcRecountFuel = AtomicLong()
+
+    /** 数え直しで、閉じていないインスタンスを辿って思いがけない例外が出た回数（数え口。#1002。0 でなければ数え直しの不具合） */
+    internal val gcRecountFailures = AtomicLong()
+
     /**
      * 負荷試験の段階の区切りで読む、燃料と許可の数え口の今の値（#740）。どれもサーバー全体の累計で、reset しない。
      * 値は1つずつ読むので、動いている間に読むと、互いに少しずれる（段階の区切りで差を取るぶんには問題にならない）

@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
+import pro.ikili.kibicomputers.core.kernel.process.KillSignal
 import pro.ikili.kibicomputers.core.kernel.process.gcRecountFuel
 import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
@@ -26,7 +27,7 @@ import org.junit.jupiter.api.assertTimeoutPreemptively as timeout
 class GcRecountExecTest {
     private val limit = Duration.ofSeconds(120)
 
-    private fun command(keep: Boolean, poll: Boolean = false): ByteArray = WitTool.wat(
+    private fun command(keep: Boolean, poll: Boolean = false, pollFirst: Boolean = false): ByteArray = WitTool.wat(
         """
         (module
           (type %b (array (mut i8)))
@@ -50,18 +51,25 @@ class GcRecountExecTest {
             (i32.store (i32.const 64) (i32.const 1))
             (i64.store (i32.const 72) (i64.const 1000000))
             (loop %l
+              ${if (pollFirst) "(drop (call %poll_oneoff (i32.const 48) (i32.const 256) (i32.const 1) (i32.const 512)))" else ""}
               (drop (call %make))
-              ${if (poll) "(drop (call %poll_oneoff (i32.const 48) (i32.const 256) (i32.const 1) (i32.const 512)))" else "(drop (call %fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))"}
+              ${if (pollFirst) "" else if (poll) "(drop (call %poll_oneoff (i32.const 48) (i32.const 256) (i32.const 1) (i32.const 512)))" else "(drop (call %fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))"}
               (local.set %i (i32.add (local.get %i) (i32.const 1)))
               (br_if %l (i32.lt_u (local.get %i) (i32.const 300))))
             (call %exit (i32.const 0))))
         """.trimIndent().replace('%', '$'),
     )
 
-    /** [command] を動かし、終わった状態と終了コードを返す */
-    private fun run(command: ByteArray, fuelPerTick: Long = 50_000, check: (Harness, Machine, Int) -> Unit) {
+    /** [command] を動かし、終わった状態と終了コードを返す（[setup] は exec の前にフックを付ける） */
+    private fun run(
+        command: ByteArray,
+        fuelPerTick: Long = 50_000,
+        setup: (Harness, Machine) -> Unit = { _, _ -> },
+        check: (Harness, Machine, Int) -> Unit,
+    ) {
         Harness(execRuntime = EndiveRuntime()).use { h ->
             val m = h.machine(fuelPerTick = fuelPerTick, memoryBytes = 2L shl 20)
+            setup(h, m)
             m.vfs.mount(VfsPath.ROOT, TestMemoryFileSystem(), readOnly = false, source = "test:root")
             val f = m.vfs.open(VfsPath.parse("/cmd"), OpenOptions(read = true, write = true, create = true, truncate = true))
             m.vfs.write(f, command, 0, command.size)
@@ -102,6 +110,96 @@ class GcRecountExecTest {
         assertEquals(1234L * FuelCosts.GC_RECOUNT_WORK, gcRecountFuel(1234, unmetered = false))
         assertTrue(gcRecountFuel(1234, unmetered = false) > 0)
         assertEquals(0L, gcRecountFuel(1234, unmetered = true))
+    }
+
+    /**
+     * 数え直しの費用（フックで 1 回 [cost] に差し替える）が、実際にマシンの燃料から引かれたことを確かめる。
+     * 差し替えた費用はコマンド自身の燃料（4 KiB の配列 300 個で約 130 万）より十分大きいので、どこかの道で引き忘れると `fuelConsumed` が足りなくなる
+     */
+    private fun assertRecountCharged(h: Harness, cost: Long) {
+        val recounts = h.scheduler.gcRecounts.get()
+        assertTrue(recounts >= 10, "数え直しが少ない: $recounts")
+        assertEquals(recounts * cost, h.scheduler.gcRecountFuel.get())
+        assertTrue(h.scheduler.fuelConsumed.get() >= recounts * cost, "使った燃料 ${h.scheduler.fuelConsumed.get()}、数え直し $recounts 回")
+        assertEquals(0L, h.scheduler.gcRecountFailures.get())
+    }
+
+    @Test
+    fun `入出力の待ち（Wait）の道で数え直した費用は、マシンの燃料から引く`() = timeout(limit) {
+        val cost = 1_000_000L
+        run(command(keep = false, poll = true), fuelPerTick = 500_000_000, setup = { h, _ -> h.scheduler.hooks.gcRecountFuel = { cost } }) { h, m, pid ->
+            assertEquals(ProcessState.EXITED, m.stateOf(pid))
+            assertRecountCharged(h, cost)
+        }
+    }
+
+    @Test
+    fun `燃料切れの巻き戻し（WaitFuel）の道で数え直した費用は、マシンの燃料から引く`() = timeout(limit) {
+        val cost = 1_000_000L
+        run(command(keep = false), setup = { h, _ -> h.scheduler.hooks.gcRecountFuel = { cost } }) { h, m, pid ->
+            assertEquals(ProcessState.EXITED, m.stateOf(pid))
+            assertRecountCharged(h, cost)
+            // この道では、巻き戻しの費用と一緒に書き戻す残りから引く
+            assertTrue(h.scheduler.fuelUnwinds.get() + h.scheduler.fuelYields.get() > 0, "巻き戻していない")
+        }
+    }
+
+    @Test
+    fun `数え直しの間に待つ条件がそろい、CPUを持ったまま続けても、手持ちを負にせずスレッドを持って燃料を待たない`() = timeout(limit) {
+        // 待ち（1 ms の時計）を登録する前の数え直しの間に 5 ms 止め、登録の時点で条件がそろった道（readyNow）に入れる。
+        // 再開した直後の燃料の確かめは止まらない葉の関数（make の入口）なので、手持ちが前借りの上限より負なら、スレッドを持って燃料を待つ
+        val cost = 3_000_000L
+        run(
+            command(keep = false, pollFirst = true),
+            fuelPerTick = 1_000_000,
+            setup = { h, _ ->
+                h.scheduler.hooks.gcRecountFuel = { cost }
+                h.scheduler.hooks.duringGcRecount = { _, _ -> Thread.sleep(5) }
+            },
+        ) { h, m, pid ->
+            assertEquals(ProcessState.EXITED, m.stateOf(pid))
+            assertRecountCharged(h, cost)
+            assertEquals(0L, h.scheduler.fuelBlockingWaits.get(), "スレッドを持って燃料を待った")
+        }
+    }
+
+    @Test
+    fun `数え直しの間に別のスレッドのkillがインスタンスを閉じても、数え直しの不具合にせずkillで終わる`() = timeout(limit) {
+        run(
+            command(keep = false, poll = true),
+            fuelPerTick = 500_000_000,
+            setup = { h, m ->
+                h.scheduler.hooks.duringGcRecount = { _, pid ->
+                    // kill の finishLocked がインスタンスを閉じてから、閉じたインスタンスを辿って例外が出た形にする
+                    m.lock.withLockValue {
+                        val rt = m.runtimes.getValue(pid)
+                        m.killRuntimeLocked(rt, KillSignal.KILL)
+                        m.runner.finishLocked(rt, ProcessState.KILLED, null)
+                    }
+                    throw IllegalStateException("閉じたインスタンス")
+                }
+            },
+        ) { h, m, pid ->
+            assertEquals(ProcessState.KILLED, m.stateOf(pid))
+            // 終わった状態はフックの中の finishLocked で見えるので、数え口は数え直しから戻ってから増える
+            eventually(10_000, "数え直しから戻らない") { h.scheduler.gcRecounts.get() == 1L }
+            assertEquals(0L, h.scheduler.gcRecountFailures.get())
+        }
+    }
+
+    @Test
+    fun `閉じていないインスタンスを辿って思いがけない例外が出たら、数え口に残し、勘定は下げない`() = timeout(limit) {
+        run(
+            command(keep = false, poll = true),
+            fuelPerTick = 500_000_000,
+            setup = { h, _ -> h.scheduler.hooks.duringGcRecount = { _, _ -> throw IllegalStateException("数え直しの不具合") } },
+        ) { h, m, pid ->
+            // 下げられないので、累計で RAM の上限に届いて止まる（#939 の振る舞い）。外からは数え口で分かる
+            assertEquals(ProcessState.CRASHED, m.stateOf(pid))
+            assertTrue(h.scheduler.gcRecounts.get() > 0, "数え直していない")
+            assertEquals(h.scheduler.gcRecounts.get(), h.scheduler.gcRecountFailures.get())
+            assertEquals(0L, h.scheduler.gcRecountReleased.get())
+        }
     }
 
     @Test

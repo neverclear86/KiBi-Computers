@@ -214,7 +214,7 @@ internal class ProcessMemory(private val machine: MemoryAccount, val limitPages:
      * 残りの RAM（バイト。`kibi:computer/memory` の `remaining`。#408）。プロセスの上限とマシンの RAM のそれぞれの残りのうち、小さい方（0 未満にしない）。
      * サーバー全体の勘定（#362）は入れない
      */
-    val remainingBytes: Long get() = maxOf(0L, minOf(limitBytes - usedBytes, machine.limitBytes - machine.usedBytes))
+    override val remainingBytes: Long get() = maxOf(0L, minOf(limitBytes - usedBytes, machine.limitBytes - machine.usedBytes))
 
     /** 数えられる上限（バイト）。プロセスの上限とマシンの RAM のうち小さい方（コンソールに出すメモリ不足の理由に使う。#407） */
     val effectiveLimitBytes: Long get() = minOf(limitBytes, machine.limitBytes)

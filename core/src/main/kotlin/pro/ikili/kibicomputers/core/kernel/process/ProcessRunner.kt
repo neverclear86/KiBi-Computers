@@ -47,6 +47,7 @@ import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
 import pro.ikili.kibicomputers.core.kernel.sched.MachineCpu
 import pro.ikili.kibicomputers.core.runtime.WasmAsyncStack
 import pro.ikili.kibicomputers.core.runtime.WasmAsyncState
+import pro.ikili.kibicomputers.core.runtime.endive.mayRecountGcObjects
 import pro.ikili.kibicomputers.core.runtime.endive.recountGcObjectsIfDue
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelCosts
 import pro.ikili.kibicomputers.core.runtime.WasmFuelHandler
@@ -347,7 +348,12 @@ internal class ProcessRunner(private val machine: Machine) {
                     val recountCost = recountGcIfDue(rt)
                     val immediate = lock.withLockValue {
                         if (rt.killed) throw ProcessKilledException()
-                        if (recountCost > 0) rt.currentHolder?.let { it.fuel -= recountCost }
+                        // 数え直しの費用は、手持ちでなくマシンの燃料から借りとして引く（ADR 0048 の「燃料」）。条件が最初からそろっていて
+                        // CPU を持ったまま続ける道でも、手持ちを大きな負にして走り出さない（燃料の確かめがスレッドを持って待たない）
+                        if (recountCost > 0) {
+                            machine.fuelAccount.charge(recountCost)
+                            scheduler.gcRecountFuel.addAndGet(recountCost)
+                        }
                         val waiter = ProcessWaiter { machine.scheduleThreadlessLocked(rt) }
                         val ws = WaitSet.register(machine.registry, machine.kernel.objects, r.keys, waiter)
                         val readyNow = ws.readyKeys(machine.kernel.objects)
@@ -389,12 +395,16 @@ internal class ProcessRunner(private val machine: Machine) {
      * @return 辿った手間 × [FuelCosts.GC_RECOUNT_WORK] の燃料（呼んだ側が、巻き戻しの費用と同じくマシンの燃料の借りにする）。数えないプロセスは 0
      */
     private fun recountGcIfDue(rt: ProcessRuntime): Long {
-        if (rt.program.component != null || rt.instances.size != 1) return 0
-        val r = recountGcObjectsIfDue(rt.instances[0]) ?: return 0
+        if (rt.program.component != null || !mayRecountGcObjects(rt.program.module)) return 0
+        // インスタンスの並び（ProcessInstances）はカーネルロックの中で読み書きする（別のスレッドの kill の finishLocked が clear する）
+        val instance = lock.withLockValue { if (rt.killed || rt.instances.size != 1) null else rt.instances[0] } ?: return 0
+        val during = hooks.duringGcRecount
+        val r = recountGcObjectsIfDue(instance, beforeCount = during?.let { h -> Runnable { h(machine, rt.pid) } }) ?: return 0
         scheduler.gcRecounts.incrementAndGet()
         scheduler.gcRecountWork.addAndGet(r.work)
         if (r.releasedBytes > 0) scheduler.gcRecountReleased.addAndGet(r.releasedBytes)
-        return gcRecountFuel(r.work, rt.process.unmetered)
+        if (r.failed) scheduler.gcRecountFailures.incrementAndGet()
+        return hooks.gcRecountFuel?.invoke(r.work) ?: gcRecountFuel(r.work, rt.process.unmetered)
     }
 
     /**
@@ -427,6 +437,7 @@ internal class ProcessRunner(private val machine: Machine) {
             val unwindCost = stack.size.toLong() * FuelCosts.ASYNC_VALUE
             giveBackLocked(left - unwindCost - recountCost)
             scheduler.fuelUnwindCost.addAndGet(unwindCost)
+            if (recountCost > 0) scheduler.gcRecountFuel.addAndGet(recountCost)
             rt.fuelUnwindRemaining = 0
             scheduler.deactivate(rt)
             // 巻き戻すと決めたときにマシンの燃料が残っていて（譲るための巻き戻し。#47）、巻き戻しの費用を引いた後も正で、一時停止でなければ、
