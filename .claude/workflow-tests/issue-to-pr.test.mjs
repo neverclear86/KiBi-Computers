@@ -1179,6 +1179,11 @@ test('スタック: 確かめの指示は、全段の PR を段ごとの先頭�
   assert.ok(p.includes('`gh run rerun <run-id> --failed` で落ちたジョブを回し直し'))
   assert.match(p, /stack-merge-flaky-build-\$n/)
   assert.doesNotMatch(p, /`gh stack merge \d+/)
+  // 手元の再現は、落ちた段の先頭のコミットの木で見る。下の段の失敗は一番上の段の worktree で見ない
+  assert.match(p, /\*\*落ちた段の先頭のコミット（その段の headSha）の木\*\*/)
+  assert.match(p, /下の段の失敗を D:\/w\/issue-904 で確かめない/)
+  assert.ok(p.includes('git worktree add --detach <リポジトリのルート>/.worktrees/stack-flaky-pr-<その段の PR> <その段の headSha>'))
+  assert.match(p, /一番上の段の worktree の HEAD もブランチも変えずに/)
   // スキーマは段ごとの配列を持つ
   const schema = r.schemaOf('stack-merge-flaky')
   assert.ok(schema.required.includes('stages'))
@@ -1299,6 +1304,48 @@ test('スタック: 確かめが rerun で gradleStillRunning=true なら、待�
   assert.equal(r.count('stack-merge-flaky-wait'), 0)
   assert.equal(r.count('stack-merge-rerun'), 1)
   assert.equal(r.issue.status, 'merged')
+})
+
+test('スタック: 回し直しのあとの stack-merge-rerun が結果を返さなければ、呼び直さずに止まり、取り込みの記述と下の段への案内が残る', async () => {
+  const r = await stackRun({ 'stack-merge-flaky': [S_FLAKY], 'stack-merge-rerun': [null] })
+  assert.equal(r.issue.status, 'needs_human')
+  assert.equal(r.count('stack-merge-flaky'), 1)
+  assert.equal(r.count('stack-merge-rerun'), 1)
+  assert.equal(r.count('stack-sync'), 2)
+  for (const k of ['merge', 'merge-flaky', 'merge-rerun']) assert.equal(r.count(k), 0, k)
+  // mergeStackTop の最後の return に流れ、取り込みの記述（prefix）と回し直しの記述が並ぶ
+  assert.match(r.issue.mergeReason, /下の段から順に取り込んだ/)
+  assert.match(r.issue.mergeReason, /#1100/)
+  assert.match(r.issue.mergeReason, /回し直しのあとのマージの段階が失敗した/)
+  // マージしていないので、下の段は片付けず、論点（一番上の段）を指す案内だけを付ける
+  assert.equal(r.count('cleanup'), 0)
+  assert.equal(r.count('cross-check'), 1)
+  assert.equal(r.count('ask'), 1)
+  const note = r.promptsOf('stack-note').find(p => p.opts.label === 'stack-note:900')
+  assert.ok(note)
+  assert.match(note.prompt, /論点は PR #906 で扱う/)
+  assert.match(note.prompt, /回し直しのあとのマージの段階が失敗した/)
+  assert.equal(r.issue.stackPointer, PR)
+})
+
+test('スタック: stack-merge-flaky-wait でも Gradle を待たずに返したら、回し直さずに止まり、取り込みの記述と下の段への案内が残る', async () => {
+  const r = await stackRun({ 'stack-merge-flaky': [{ ...S_NOT_FLAKY, ...PENDING }], 'stack-merge-flaky-wait': [{ ...S_NOT_FLAKY, ...PENDING }] })
+  assert.equal(r.issue.status, 'needs_human')
+  assert.equal(r.count('stack-merge-flaky'), 1)
+  assert.equal(r.count('stack-merge-flaky-wait'), 1)
+  assert.equal(r.count('stack-merge-rerun'), 0)
+  assert.equal(r.count('merge-flaky-wait'), 0)
+  assert.equal(r.count('stack-sync'), 2)
+  assert.match(r.issue.mergeReason, /下の段から順に取り込んだ/)
+  assert.match(r.issue.mergeReason, /不安定なテストかの確かめの段階が、Gradle の終わりを待たずに 2 回返した（動いていたログ: merge-build-2\.log）/)
+  assert.match(r.issue.mergeReason, /CI は回し直していない/)
+  assert.equal(r.count('cleanup'), 0)
+  assert.equal(r.count('cross-check'), 1)
+  assert.equal(r.count('ask'), 1)
+  const note = r.promptsOf('stack-note').find(p => p.opts.label === 'stack-note:900')
+  assert.ok(note)
+  assert.match(note.prompt, /論点は PR #906 で扱う/)
+  assert.equal(r.issue.stackPointer, PR)
 })
 
 test('スタック: CI 以外の失敗（failedStep=merge・conflict）では、確かめに回さない', async () => {
