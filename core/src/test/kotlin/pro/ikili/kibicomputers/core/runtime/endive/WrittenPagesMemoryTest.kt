@@ -21,7 +21,9 @@ import run.endive.runtime.ByteBufferMemory
 import run.endive.runtime.WasmRuntimeException
 import run.endive.wasm.types.MemoryLimits
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.function.IntFunction
+import java.util.function.Supplier
 import kotlin.random.Random
 
 /** 初めて書き込んだ 4 KiB の区画の数で RAM を数える線形メモリ（#407） */
@@ -558,6 +560,185 @@ class WrittenPagesMemoryTest {
             .build()
         val e = assertThrows<WasmLinkException> { module.instantiate(config) }
         assertTrue("区画の表" in e.message!!, e.message)
+        assertEquals(0L, budget.used)
+    }
+
+    /** [failAt] 回目（1 から）の呼び出しで [failure] を投げ、ほかは普通に作る口（#1015）。[calls] は呼ばれた回数 */
+    private class FailAt(val failAt: Int, val failure: Throwable = OutOfMemoryError("差し込んだ失敗")) :
+        IntFunction<Array<ByteBuffer?>>,
+        Supplier<ByteBuffer> {
+        var calls = 0
+
+        private fun step() {
+            calls++
+            if (calls == failAt) throw failure
+        }
+
+        override fun apply(value: Int): Array<ByteBuffer?> {
+            step()
+            return arrayOfNulls(value)
+        }
+
+        override fun get(): ByteBuffer {
+            step()
+            return ByteBuffer.allocate(WrittenPagesMemory.CHUNK_SIZE).order(ByteOrder.LITTLE_ENDIAN)
+        }
+    }
+
+    @Test
+    fun `growで数えた後に表の確保が落ちたら、数えた分を返して何も変えずに同じ例外を投げる`() {
+        val budget = Budget(Long.MAX_VALUE)
+        var refused = 0
+        val tables = FailAt(2) // 1 回目は作るときの表、2 回目が grow の表
+        val m = WrittenPagesMemory(MemoryLimits(1, 8), budget, tableFactory = tables) { refused++ }
+        m.writeByte(0, 1)
+        val before = budget.used
+        val e = catchOutOfMemory { m.grow(2) }
+        assertSame(tables.failure, e, "包まずに投げ直す")
+        assertEquals(before, budget.used)
+        assertEquals(1, m.pages())
+        assertEquals(1, m.writtenChunks)
+        assertEquals(table, m.tableBytes)
+        assertEquals(0, refused, "断ったのではないので知らせない")
+        assertEquals(1.toByte(), m.read(0))
+        // 口が落ちなくなれば grow できる
+        assertEquals(1, m.grow(2))
+        assertEquals(3 * table + 3L * chunk, budget.used)
+        m.releaseAll()
+        assertEquals(0L, budget.used)
+    }
+
+    @Test
+    fun `growで数えた後に端の区画の確保が落ちても、数えた分を返してページ数を変えない`() {
+        for (failAt in 1..2) {
+            val budget = Budget(Long.MAX_VALUE)
+            val chunks = FailAt(failAt)
+            val m = WrittenPagesMemory(MemoryLimits(1, 8), budget, chunkFactory = chunks)
+            catchOutOfMemory { m.grow(1) }
+            assertEquals(table, budget.used, "$failAt 個目")
+            assertEquals(1, m.pages())
+            assertEquals(0, m.writtenChunks)
+            assertEquals(table, m.tableBytes)
+            assertThrows<WasmRuntimeException> { m.read(2 * page - 1) }
+            assertEquals(1, m.grow(1))
+            assertEquals(2 * table + 2L * chunk, budget.used)
+            assertEquals(m.writtenChunks, m.chunkCounts().first)
+            m.releaseAll()
+            assertEquals(0L, budget.used)
+        }
+    }
+
+    @Test
+    fun `parkWrittenの後のgrowでparkedの伸長が落ちても、数えた分を返して区画の数が合う`() {
+        val budget = Budget(Long.MAX_VALUE)
+        val tables = FailAt(3) // 作るときの表、grow の表、parked の伸長
+        val m = WrittenPagesMemory(MemoryLimits(1, 8), budget, tableFactory = tables)
+        m.writeByte(0, 1)
+        m.parkWritten()
+        val before = budget.used
+        catchOutOfMemory { m.grow(1) }
+        assertEquals(3, tables.calls)
+        assertEquals(before, budget.used)
+        assertEquals(1, m.pages())
+        assertEquals(1 to 0, m.chunkCounts())
+        assertEquals(1, m.writtenChunks)
+        // parked の区画は数え直さずに戻る
+        m.writeByte(1, 2)
+        assertEquals(1 to 1, m.chunkCounts())
+        assertEquals(before, budget.used)
+        m.releaseAll()
+        assertEquals(0L, budget.used)
+    }
+
+    @Test
+    fun `初めて書いた区画の確保が落ちたら、数えた分を返して区画は元の読み取り専用のまま`() {
+        val budget = Budget(Long.MAX_VALUE)
+        val chunks = FailAt(1)
+        val m = WrittenPagesMemory(MemoryLimits(1, 1), budget, chunkFactory = chunks)
+        val e = catchOutOfMemory { m.writeI32(8, 0x12345678) }
+        assertSame(chunks.failure, e)
+        assertEquals(table, budget.used)
+        assertEquals(0, m.writtenChunks)
+        assertEquals(0, m.readInt(8))
+        assertEquals(0 to 0, m.chunkCounts())
+        // 次の書き込みは成功して 1 回だけ数える
+        m.writeI32(8, 0x12345678)
+        assertEquals(0x12345678, m.readInt(8))
+        assertEquals(1, m.writtenChunks)
+        assertEquals(table + chunk, budget.used)
+        m.releaseAll()
+        assertEquals(0L, budget.used)
+    }
+
+    @Test
+    fun `commitRangeの途中で区画の確保が落ちたら、入れた区画だけを数えに入れて残りを返す`() {
+        val budget = Budget(Long.MAX_VALUE)
+        val chunks = FailAt(3)
+        val m = WrittenPagesMemory(MemoryLimits(1, 1), budget, chunkFactory = chunks)
+        val e = catchOutOfMemory { m.commitRange(0, 5 * chunk, 0) }
+        assertSame(chunks.failure, e)
+        assertEquals(2, m.writtenChunks, "入れ終えた 2 区画")
+        assertEquals(table + 2L * chunk, budget.used)
+        assertEquals(m.writtenChunks to m.writtenChunks, m.chunkCounts())
+        assertEquals(m.writtenChunks, m.writtenChunkSnapshot().first.size)
+        // し直すと残りだけを数える
+        assertTrue(m.commitRange(0, 5 * chunk, 0))
+        assertEquals(5, m.writtenChunks)
+        assertEquals(table + 5L * chunk, budget.used)
+        m.releaseAll()
+        assertEquals(0L, budget.used)
+    }
+
+    @Test
+    fun `commitRangeの1個目の確保が落ちたら、全部返す`() {
+        val budget = Budget(Long.MAX_VALUE)
+        val failure = IllegalStateException("差し込んだ失敗")
+        val m = WrittenPagesMemory(MemoryLimits(1, 1), budget, chunkFactory = FailAt(1, failure))
+        val e = assertThrows<IllegalStateException> { m.commitRange(0, 3 * chunk, 0) }
+        assertSame(failure, e, "OutOfMemoryError 以外も包まずに投げ直す")
+        assertEquals(0, m.writtenChunks)
+        assertEquals(table, budget.used)
+        assertEquals(0 to 0, m.chunkCounts())
+    }
+
+    @Test
+    fun `parkWrittenした区画が混ざるcommitRangeが途中で落ちても、数え直さずに整合する`() {
+        val budget = Budget(Long.MAX_VALUE)
+        val chunks = FailAt(3) // 1 回目は書き込み、2 回目は commitRange の 1 番の区画（0 番は parked から戻すだけ）
+        val m = WrittenPagesMemory(MemoryLimits(1, 1), budget, chunkFactory = chunks)
+        m.writeByte(0, 7)
+        m.parkWritten()
+        catchOutOfMemory { m.commitRange(0, 4 * chunk, 0) }
+        assertEquals(2, m.writtenChunks, "parked の 0 番と、入れた 1 番")
+        assertEquals(table + 2L * chunk, budget.used)
+        assertEquals(2, m.chunkCounts().first)
+        assertEquals(7.toByte(), m.read(0))
+        m.releaseAll()
+        assertEquals(0L, budget.used)
+    }
+
+    @Test
+    fun `数えていないとき（budgetがない・閉じた後）は、確保の失敗で何も返さない`() {
+        val noBudget = WrittenPagesMemory(MemoryLimits(1, 4), null, chunkFactory = FailAt(1))
+        catchOutOfMemory { noBudget.grow(1) }
+        assertEquals(1, noBudget.pages())
+        assertEquals(0, noBudget.writtenChunks)
+
+        val budget = Budget(Long.MAX_VALUE)
+        val closed = WrittenPagesMemory(MemoryLimits(1, 4), budget, chunkFactory = FailAt(1))
+        closed.releaseAll()
+        catchOutOfMemory { closed.grow(1) }
+        assertEquals(0L, budget.used)
+
+        val closedWrite = WrittenPagesMemory(MemoryLimits(1, 4), budget, chunkFactory = FailAt(1))
+        closedWrite.releaseAll()
+        catchOutOfMemory { closedWrite.writeByte(0, 1) }
+        assertEquals(0L, budget.used)
+
+        val closedRange = WrittenPagesMemory(MemoryLimits(1, 4), budget, chunkFactory = FailAt(2))
+        closedRange.releaseAll()
+        catchOutOfMemory { closedRange.commitRange(0, 3 * chunk, 0) }
+        assertEquals(0, closedRange.writtenChunks)
         assertEquals(0L, budget.used)
     }
 }
