@@ -258,6 +258,15 @@ public class MachineScheduler private constructor(
     /** 燃料切れで巻き戻したときに、マシンの燃料から引いた巻き戻し・巻き直しの費用の合計（数え口。#740。[fuelConsumed] にも含む） */
     internal val fuelUnwindCost = AtomicLong()
 
+    /** 待ち点で GC のオブジェクトの勘定を生きている量で数え直した回数（数え口。#1002。下がらなかった・途中でやめたものも数える） */
+    internal val gcRecounts = AtomicLong()
+
+    /** 数え直しで辿った手間の合計（数え口。#1002。オブジェクト 1 つで 4、参照のスロット 1 つで 1） */
+    internal val gcRecountWork = AtomicLong()
+
+    /** 数え直しで RAM の勘定から返したバイト数の合計（数え口。#1002） */
+    internal val gcRecountReleased = AtomicLong()
+
     /**
      * 負荷試験の段階の区切りで読む、燃料と許可の数え口の今の値（#740）。どれもサーバー全体の累計で、reset しない。
      * 値は1つずつ読むので、動いている間に読むと、互いに少しずれる（段階の区切りで差を取るぶんには問題にならない）
