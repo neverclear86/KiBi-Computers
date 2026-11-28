@@ -53,7 +53,8 @@ class ArrayBoundsCrashTest {
             val f = m.vfs.open(VfsPath.parse("/cmd"), OpenOptions(read = true, write = true, create = true, truncate = true))
             m.vfs.write(f, command, 0, command.size)
             val pid = m.exec("/cmd", KernelDrivers.DEFAULT, SpawnOptions(args = listOf("/cmd")))
-            eventually(30_000, "コンソールに理由が出ない: $console") {
+            // 説明は待ちが遅れた・割り込まれた時点のコンソールで作る（退行したときに何が出ていたかを残す）
+            eventuallyDescribe(30_000, { "コンソールに理由が出ない: $console" }) {
                 h.scheduler.tick()
                 Thread.sleep(1)
                 console.contains("kibi: /cmd (pid $pid) crashed: trap\n")
