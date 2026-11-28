@@ -741,4 +741,39 @@ class WrittenPagesMemoryTest {
         assertEquals(0, closedRange.writtenChunks)
         assertEquals(0L, budget.used)
     }
+
+    @Test
+    fun `budgetがなく閉じていないとき、初めて書いた区画の確保が落ちても、表と数えた区画が合ったまま元の例外が出る`() {
+        val chunks = FailAt(1)
+        val m = WrittenPagesMemory(MemoryLimits(1, 1), null, chunkFactory = chunks)
+        val e = catchOutOfMemory { m.writeI32(8, 0x12345678) }
+        assertSame(chunks.failure, e, "null の budget に触らず、包まずに投げ直す")
+        assertEquals(0, m.writtenChunks)
+        assertEquals(0 to 0, m.chunkCounts())
+        assertEquals(0, m.writtenChunkSnapshot().first.size)
+        assertEquals(0, m.readInt(8))
+        // 次の書き込みは成功して 1 回だけ数える
+        m.writeI32(8, 0x12345678)
+        assertEquals(0x12345678, m.readInt(8))
+        assertEquals(1, m.writtenChunks)
+        assertEquals(1 to 1, m.chunkCounts())
+        m.releaseAll()
+    }
+
+    @Test
+    fun `budgetがなく閉じていないとき、commitRangeの途中で確保が落ちたら、入れた区画だけを数えに入れて元の例外が出る`() {
+        val chunks = FailAt(3)
+        val m = WrittenPagesMemory(MemoryLimits(1, 1), null, chunkFactory = chunks)
+        val e = catchOutOfMemory { m.commitRange(0, 5 * chunk, 0) }
+        assertSame(chunks.failure, e, "null の budget に触らず、包まずに投げ直す")
+        assertEquals(2, m.writtenChunks, "入れ終えた 2 区画")
+        assertEquals(m.writtenChunks to m.writtenChunks, m.chunkCounts())
+        assertEquals(m.writtenChunks, m.writtenChunkSnapshot().first.size)
+        // し直すと残りだけを数える
+        assertTrue(m.commitRange(0, 5 * chunk, 0))
+        assertEquals(5, m.writtenChunks)
+        assertEquals(5 to 5, m.chunkCounts())
+        assertEquals(5, m.writtenChunkSnapshot().first.size)
+        m.releaseAll()
+    }
 }
