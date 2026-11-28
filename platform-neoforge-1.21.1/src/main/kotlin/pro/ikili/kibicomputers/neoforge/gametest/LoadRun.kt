@@ -1401,6 +1401,9 @@ internal class LoadRun(
     private val sectionMarks = IntArray(LoadTickProbe.Section.entries.size)
     private val tickMarks = IntArray(LoadTickProbe.Section.entries.size)
 
+    /** 毎 tick [onTick] を呼ぶ予定（#1029。[cleanUp] で止める） */
+    private var everyTick: EveryTick? = null
+
     fun start() {
         if (settings.hostCallers > 0) checkHostCallSettings()
         // 結果はコンフィグの値に左右される（runClient などと同じ run/config を使う）。既定と違う値があれば、結果と一緒に残す
@@ -1428,7 +1431,9 @@ internal class LoadRun(
         settings.fuelSlice?.let { slice -> CaseBlockEntity.configOverride = java.util.function.UnaryOperator { it.withFuelSlice(slice) } }
         probe.start()
         logCounter?.start()
-        helper.onEachTick(::onTick)
+        // onEachTick は使わない。タイムアウト（200,000 tick）までの全 tick 分を GameTest の予定の表に積み、毎 tick の表の走査が
+        // MSPT の底の大半になっていた（#1029）。予定の表には 1 項目だけを積み、GameTest の後で積み直す（[EveryTick]）
+        everyTick = EveryTick.start(helper, ::onTick)
     }
 
     /**
@@ -2848,6 +2853,8 @@ internal class LoadRun(
     private fun cleanUp() {
         if (finished) return
         finished = true
+        everyTick?.stop()
+        everyTick = null
         recording = false
         probe.syntheticLogEveryTicks = 0
         probe.stop()
