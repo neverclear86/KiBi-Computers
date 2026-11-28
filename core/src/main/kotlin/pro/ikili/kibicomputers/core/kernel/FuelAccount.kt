@@ -75,6 +75,17 @@ internal class FuelAccount(
         consumed?.addAndGet(-remaining)
     }
 
+    /**
+     * CPU を持ったまま、手持ちでなくマシンの燃料から [cost]（0 以上）を引く（#1002。待ち点の GC の数え直しの費用）。
+     * 補充はしない（CPU を持っている間の [lastRefillTick] は手持ちを渡した tick のまま）。引いた後のマシンの燃料は負になりうる（借り）。
+     * 正のまま tick が進めば、使わなかった残りと同じく捨てる（手持ちから引いて [giveBack] で返したときと同じ）
+     */
+    fun charge(cost: Long) {
+        require(cost >= 0) { "cost は 0 以上" }
+        state.fuel -= cost
+        consumed?.addAndGet(cost)
+    }
+
     /** 例外で抜けたとき: CPU を持っていたときだけ補充する（何も書き戻さない） */
     fun onException(now: Long, holdsCpu: Boolean) {
         if (holdsCpu) refill(now)

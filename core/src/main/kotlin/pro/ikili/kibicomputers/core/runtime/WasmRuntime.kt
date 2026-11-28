@@ -358,6 +358,12 @@ internal interface WasmTableBudget {
      * 前借りを断られても、要る分だけなら数えられることがあるため。既定は [tryReserveBytes]
      */
     fun tryPrefetchBytes(bytes: Long): Boolean = tryReserveBytes(bytes)
+
+    /**
+     * 今あと何バイト数えられるかの目安（#1002。GC のオブジェクトの勘定を数え直すきっかけに使う）。ほかの確保と同時に変わるので、
+     * 読んだ後の [tryReserveBytes] が通るとは限らない。分からなければ [Long.MAX_VALUE]（既定）
+     */
+    val remainingBytes: Long get() = Long.MAX_VALUE
 }
 
 /**

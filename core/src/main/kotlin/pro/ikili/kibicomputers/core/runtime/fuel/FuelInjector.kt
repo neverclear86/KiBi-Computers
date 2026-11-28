@@ -47,6 +47,13 @@ internal object FuelCosts {
     const val GC_ALLOCATION: Long = 4
 
     /**
+     * 待ち点で GC のオブジェクトの勘定を生きている量で数え直すとき（#1002）の、辿った手間 1（参照のスロット 1 つ。オブジェクト 1 つは 4）あたりの燃料。
+     * 巻き戻しの費用（[ASYNC_VALUE]）と同じく、マシンの燃料から借りとして引く。数え直しは確保した量が前回の生きている量に届くたびなので、
+     * 確保 1 バイトあたりの課金は一定に収まる（16 バイトの確保につき、最大でおおよそ 1）
+     */
+    const val GC_RECOUNT_WORK: Long = 1
+
+    /**
      * `array.new`・`array.new_default`・`array.new_data`・`array.fill`・`array.copy`・`array.init_data`: 要素の数を右にこれだけずらした分（1 要素で 1。#939）。
      * Endive は要素を `long`（8 バイト）で持つので、`memory.fill` の 8 バイトで 1 と合う
      */
