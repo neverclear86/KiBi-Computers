@@ -1267,9 +1267,35 @@ private fun rethrow(e: Throwable): Nothing {
         is WasmInterruptedException -> WasmTrapException(WasmTrapKind.INTERRUPTED, "実行しているスレッドが割り込まれた", e)
         is EndiveWasmException -> WasmTrapException(WasmTrapKind.UNCAUGHT_EXCEPTION, "捕まえられていない WASM の例外", e)
         is WasmEngineException -> WasmTrapException(trapKind(e.message.orEmpty()), e.message ?: e.toString(), e)
+        is IndexOutOfBoundsException, is NegativeArraySizeException -> arrayBoundsTrap(e)
         else -> e
     }
 }
+
+/**
+ * Endive 1.2.0 の GC の配列の命令の範囲の確かめから漏れた JVM の例外を、トラップにする（#1003。ADR 0329 の「追記（#1003）」）。
+ *
+ * `array.fill`・`array.copy`・`array.init_data`・`array.init_elem`・`array.new_data`・`array.new_elem` は、
+ * インタプリタでもコンパイルありでも、オフセットと長さを符号付きの `int` のまま足して確かめる。オフセットが負
+ * （符号なしで 2^31 以上）か和が桁あふれすると確かめを通り、`ArrayIndexOutOfBoundsException` が漏れる。
+ * 計測なしのモジュールの負の長さの `array.new`・`array.new_default`・`array.new_data`・`array.new_elem` は
+ * `NegativeArraySizeException` になる（計測ありなら `kibi.gc_alloc` が先に断る。#939）。
+ * 仕様ではどれもトラップなので、種類を [WasmTrapKind.OTHER] にそろえる。
+ *
+ * - 型だけで見分ける。同じ場所で何度も起きた暗黙の例外は、HotSpot の `OmitStackTraceInFastThrow` でメッセージもスタックもなくなるので、
+ *   メッセージやスタックは使わず、文も固定にする
+ * - ホストの関数が投げたものは [hostThrowable] が先に外してそのまま投げるので、ここには来ない（今までどおり `internal error`）
+ * - Endive が包まずに直に呼ぶ自前のコード（`WrittenPagesMemory`・`BudgetedTable` など）の範囲外の不具合も、ここでトラップに見える。
+ *   どちらもそのプロセスだけを `CRASHED` で終えるのは変わらない（#41）。`NullPointerException` などには広げない
+ * - ゲストの `try_table` は捕まえない（Endive が捕まえるのは WASM の例外だけ）ので、トラップと同じくプロセスが終わる
+ * - 直らないもの: `elem.drop` したセグメントへの `array.init_elem` で、元のオフセットが負で「元のオフセット + 長さ」が 0 以下
+ *   （長さ 1 以上）の組は、Endive が null のセグメントを引いて `NullPointerException` になる。型で見分けると
+ *   ほかの不具合と区別できないので変換せず、今までどおり `internal error` でそのプロセスだけが `CRASHED` になる（#1057）
+ *
+ * Endive が直ったら外す（上流への報告と後始末は #1057）。
+ */
+private fun arrayBoundsTrap(e: Throwable): WasmTrapException =
+    WasmTrapException(WasmTrapKind.OTHER, "out of bounds array or segment access", e)
 
 /** RAM の上限を超えた書き込み（[RamExhausted]）のトラップ（#407） */
 private fun outOfMemory(e: RamExhausted): WasmTrapException = WasmTrapException(WasmTrapKind.OUT_OF_MEMORY, e.message ?: "out of memory", e)
