@@ -1017,17 +1017,31 @@ internal class BudgetedTable(
  * [budget] が `null`（テスト）なら数えないが、[UNBUDGETED_MAX_BYTES] 以上の 1 回の確保は断る（Endive に負の長さを渡さない）。
  * `close()` と確保は別のスレッドから重なりうる（kill など）ので、どちらも同期し、閉じた後の確保は断る（数えると二度と返らない）
  */
-private class GcAllocations(private val budget: WasmTableBudget?) {
+internal class GcAllocations(private val budget: WasmTableBudget?) {
     /** [budget] から数えたバイト数（前借りの残りを含む）。閉じたら -1 */
     private var reserved = 0L
 
     /** 前借りの残り */
     private var credit = 0L
 
+    /** 前回の数え直し（なければ作ってから）の後に確保を頼まれたバイト数（#1002。数え直すきっかけ） */
+    private var sinceRecount = 0L
+
+    /** 前回の数え直しで数えた生きている量（#1002。次のきっかけの閾値に使う） */
+    private var lastLive = 0L
+
+    /** 前回の数え直しで辿った手間（#1002。テーブルの走査のように生きている量に比例しない手間も、次のきっかけの閾値に入れる） */
+    private var lastWork = 0L
+
+    /** 確保を頼まれた回数（#1002。数え直しの間に確保があったら、数えた結果を捨てる） */
+    private var epoch = 0L
+
     /** [bytes] バイトを数えられれば `true`。断られたら、閉じた後なら、または負なら何も数えずに `false` */
     @Synchronized
     fun allocate(bytes: Long): Boolean {
         if (bytes < 0 || reserved < 0) return false
+        epoch++
+        sinceRecount = GcCosts.saturatedAdd(sinceRecount, bytes)
         if (budget == null) return bytes < UNBUDGETED_MAX_BYTES
         if (bytes <= credit) {
             credit -= bytes
@@ -1045,6 +1059,68 @@ private class GcAllocations(private val budget: WasmTableBudget?) {
         return true
     }
 
+    /**
+     * 数え直す頃か（#1002）: 前回から確保を頼まれた量が、[RECOUNT_MIN_BYTES]・前回の生きている量・前回辿った手間のバイト換算
+     * （手間 × [GcCosts.REF_ELEMENT_BYTES]）のうち最大のもの以上。閾値を前回の手間に比例させるので、数え直しの手間は、
+     * 生きている量に比例する分も、テーブルの走査のように比例しない分も、確保 1 バイトあたりで一定に収まる。
+     *
+     * RAM の残りが閾値より小さいと、閾値に届く前に、捨てたオブジェクトの累計で上限に届いて止まる（確保を断られたところは
+     * WASM のスタックの途中で、スタックの上の参照を辿れないので、そこでは数え直せない）。そこで、前回から確保を頼まれた量が
+     * [RECOUNT_LOW_HEADROOM_MIN_BYTES] 以上で、今数えられる残り（[WasmTableBudget.remainingBytes] と前借りの残り）以上なら、
+     * 閾値に届かなくても数え直す（数え直した後の空きの半分を使ったところで数え直す）。
+     * 待ち点から次の待ち点までに作って捨てる量が、数え直した後の空きの半分に収まるプログラムは止まらない
+     */
+    @Synchronized
+    fun recountDue(): Boolean {
+        if (reserved < 0) return false
+        val threshold = maxOf(RECOUNT_MIN_BYTES, lastLive, minOf(lastWork, Long.MAX_VALUE / GcCosts.REF_ELEMENT_BYTES) * GcCosts.REF_ELEMENT_BYTES)
+        if (sinceRecount >= threshold) return true
+        val b = budget ?: return false
+        return sinceRecount >= RECOUNT_LOW_HEADROOM_MIN_BYTES && sinceRecount >= GcCosts.saturatedAdd(b.remainingBytes, credit)
+    }
+
+    /** 数え直しを始めるときの印（[applyRecount] に渡す） */
+    @Synchronized
+    fun recountEpoch(): Long = epoch
+
+    /** 数えている量（前借りの残りを除く。#1002 のテストが読む）。閉じたら -1 */
+    @Synchronized
+    fun countedBytes(): Long = if (reserved < 0) -1 else reserved - credit
+
+    /**
+     * 生きている量を数え直した結果 [live] を反映する（#1002）。勘定は下げるだけで、上げない（[live] が数えている量以上なら変えない）。
+     * 下げるときは前借りの残りも返す（次の確保がまた前借りする）。閉じた後、または [startEpoch] の後に確保があったら何もしない。
+     * どの場合も、きっかけの量は 0 に戻す（下がらなくても、次は同じだけ確保してから数え直す）。返す側なので、断った記録は書き換えない。
+     *
+     * @return 返したバイト数（前借りの残りを含む）。反映しなかったら -1
+     */
+    @Synchronized
+    fun applyRecount(live: Long, startEpoch: Long, work: Long): Long {
+        if (reserved < 0 || startEpoch != epoch || live < 0) return -1
+        sinceRecount = 0
+        lastWork = work
+        val counted = reserved - credit
+        lastLive = minOf(live, counted)
+        if (budget == null || live >= counted) return 0
+        val released = reserved - live
+        budget.releaseBytes(released)
+        reserved = live
+        credit = 0
+        return released
+    }
+
+    /**
+     * 数え直せなかった（#1002）: 勘定は変えず、きっかけの量を 0 に戻す。閾値には、今数えている量を使う
+     * （数えられない形のプログラムが、待ち点のたびに辿り直さない）。閉じた後、または [startEpoch] の後に確保があったら何もしない
+     */
+    @Synchronized
+    fun skipRecount(startEpoch: Long, work: Long) {
+        if (reserved < 0 || startEpoch != epoch) return
+        sinceRecount = 0
+        lastWork = work
+        lastLive = reserved - credit
+    }
+
     /** 数えた分をすべて返す。以後の確保は断る。2回呼んでもよい */
     @Synchronized
     fun releaseAll() {
@@ -1056,6 +1132,12 @@ private class GcAllocations(private val budget: WasmTableBudget?) {
     companion object {
         /** 前借りの単位（64 KiB） */
         const val PREFETCH_BYTES: Long = 64L * 1024
+
+        /** 数え直すきっかけの、前回から確保した量の下限（#1002。仮の値） */
+        const val RECOUNT_MIN_BYTES: Long = 64L * 1024
+
+        /** RAM の残りが少ないときに数え直すきっかけの、前回から確保した量の下限（#1002。仮の値。[recountDue]） */
+        const val RECOUNT_LOW_HEADROOM_MIN_BYTES: Long = 4L * 1024
 
         /** 数えないとき（テスト）に断る 1 回の確保の大きさ（16 GiB。長さ 2^31 以上の配列は必ずこれを超える） */
         const val UNBUDGETED_MAX_BYTES: Long = 1L shl 34
@@ -1362,7 +1444,10 @@ private class EndiveWasmModule(
     override val isAsyncified: Boolean
 
     /** GC のオブジェクトを作る前に RAM に数える import（[WasmFuel.GC_ALLOC_NAME]。#939）を持つか */
-    private val countsGcAllocations: Boolean
+    val countsGcAllocations: Boolean
+
+    /** 型の番号ごとの GC のオブジェクトの見積もり（#1002。生きている量で数え直すときに使う。初めて数え直すときに作る） */
+    val gcLayout: GcCosts.Layout by lazy { GcCosts.layout(module.typeSection()) }
 
     /**
      * インスタンスを作るときに定数式（グローバルの初期値・アクティブの要素の式）が作る GC のオブジェクトのバイト数（#939。[GcCosts.estimate]）。
@@ -1630,10 +1715,45 @@ private class EndiveWasmModule(
         }
 }
 
+/**
+ * GC のオブジェクトの勘定を生きている量で数え直した結果（#1002）。
+ *
+ * @property work 辿った手間（[GcLiveCount.OBJECT_WORK]。燃料の課金に使う）
+ * @property releasedBytes 返したバイト数。下げなかった（途中でやめた・数え直しの間に確保があった・閉じた）なら -1、数え直したが下がらなければ 0
+ * @property failed 閉じていないインスタンスを辿って、思いがけない例外が出た（数え直しの不具合。ログに出し、勘定は下げない）
+ */
+internal class GcRecount(val work: Long, val releasedBytes: Long, val failed: Boolean = false)
+
+/** 数え直しの思いがけない例外のログ（#1002。インスタンスごとに最初の 1 回だけ出す） */
+private val GC_RECOUNT_LOG: System.Logger = System.getLogger("kibicomputers.wasm")
+
+/**
+ * [instance] が Endive のインスタンスで、数え直す頃なら、GC のオブジェクトの勘定を生きている量で数え直す（#1002。ADR 0048 の「GC のオブジェクト」）。
+ * 数え直さなければ `null`。WASM のスタックが空のとき（待機点型のプロセスの待ち点）に、プロセスのスレッドから呼ぶ。
+ * [maxWork] は辿る手間の上限（テストが小さくする。`null` なら数えている量から決める）
+ */
+internal fun recountGcObjectsIfDue(instance: WasmInstance, maxWork: Long? = null, beforeCount: Runnable? = null): GcRecount? =
+    (instance as? EndiveWasmInstance)?.recountGcIfDue(maxWork, beforeCount)
+
+/**
+ * [module] のインスタンスを [recountGcObjectsIfDue] が数え直しうるか（Endive のモジュールで、GC のオブジェクトを作る命令を持つ。#1002）。
+ * 偽なら、待ち点でカーネルロックを取ってインスタンスを読むまでもない
+ */
+internal fun mayRecountGcObjects(module: WasmModule): Boolean = (module as? EndiveWasmModule)?.countsGcAllocations == true
+
+/** 数え直しで辿る手間の上限に足す余裕 */
+private const val RECOUNT_WORK_SLACK: Long = 1L shl 16
+
 private class EndiveWasmInstance(override val module: EndiveWasmModule, private val config: WasmInstanceConfig) : WasmInstance {
     private var raw: Instance? = null
     private var memoryWrapper: WasmMemory? = null
+
+    /** 閉じたか（別のスレッドの kill が閉じたあとに、数え直しの例外がそのせいかを見分けるので volatile。#1002） */
+    @Volatile
     private var closed = false
+
+    /** 数え直しの思いがけない例外を、もうログに出したか（#1002） */
+    private var recountFailureLogged = false
 
     /** 数えるメモリ（閉じたときに確保した分を返す） */
     var budgetedMemories: List<ReleasableMemory> = emptyList()
@@ -1643,6 +1763,51 @@ private class EndiveWasmInstance(override val module: EndiveWasmModule, private 
 
     /** GC のオブジェクトの勘定（#939。閉じたときに数えた分を返す） */
     var gcAllocations: GcAllocations? = null
+
+    /**
+     * 数え直す頃なら（[GcAllocations.recountDue]）、グローバルとテーブルから辿れる GC のオブジェクトを数え直し、勘定を下げる（#1002。[GcLiveCount]）。
+     * WASM のスタックが空のとき（待機点型のプロセスの待ち点）だけ呼ぶ。GC のオブジェクトを作る命令を持たないモジュールは、すぐ `null` を返す。
+     * 閉じたインスタンス（別のスレッドの kill と重なった）を辿って出た例外は捨て、下げない。
+     * 閉じていないのに出た例外（数え直しの不具合や、Endive の表現が変わったなど）も下げないが、[GcRecount.failed] にし、
+     * インスタンスごとに最初の 1 回だけログに出す（数え直しが壊れたまま、静かに #939 の振る舞いに戻らないように）
+     */
+    fun recountGcIfDue(maxWorkOverride: Long? = null, beforeCount: Runnable? = null): GcRecount? {
+        if (!module.countsGcAllocations) return null
+        val gc = gcAllocations ?: return null
+        if (closed || !gc.recountDue()) return null
+        val epoch = gc.recountEpoch()
+        val counted = gc.countedBytes()
+        if (counted < 0) return null
+        var failed = false
+        val result = try {
+            val inst = instance()
+            // 辿る手間の上限: 数えている量のオブジェクトを辿るのにかかる手間（フィールド 1 つで 16 バイト以上、手間 1）の 2 倍と、根の分
+            // （グローバルとテーブルのスロット。テーブルはテーブルの勘定に入っていて数えている量に含まれないので、別に足す）と、余裕
+            val maxWork = maxWorkOverride ?: GcCosts.saturatedAdd(
+                GcCosts.saturatedAdd(counted / GcCosts.REF_ELEMENT_BYTES * 2, GcLiveCount.rootWork(inst)),
+                RECOUNT_WORK_SLACK,
+            )
+            beforeCount?.run()
+            GcLiveCount.count(inst, module.gcLayout, maxWork)
+        } catch (e: Exception) {
+            if (!closed) {
+                failed = true
+                if (!recountFailureLogged) {
+                    recountFailureLogged = true
+                    GC_RECOUNT_LOG.log(System.Logger.Level.WARNING, "GC のオブジェクトの勘定を数え直せなかった（勘定は下げない）", e)
+                }
+            }
+            null
+        }
+        // 数えられなかった（知らない参照・手間の上限・テーブルの import・閉じた）: 下げずに、次は同じだけ確保してから試す
+        // （毎回の待ち点で辿り直すと、待ちごとに数えている量に比例する手間がかかる）
+        val live = result?.liveBytes
+        if (live == null) {
+            gc.skipRecount(epoch, result?.work ?: 0)
+            return GcRecount(result?.work ?: 0, -1, failed)
+        }
+        return GcRecount(result.work, gc.applyRecount(live, epoch, result.work))
+    }
 
     /** GC のオブジェクトを作る前に、[bytes] バイトを RAM に数える（`kibi.gc_alloc`。#939）。数えられなければ [WasmTrapKind.OUT_OF_MEMORY] のトラップ */
     fun gcAllocate(bytes: Long) {

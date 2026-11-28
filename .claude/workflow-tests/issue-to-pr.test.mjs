@@ -564,11 +564,13 @@ async function gradleStagePrompts() {
     resolve: [{ pushed: true, summary: 'ok', gradleStillRunning: false, runningLogs: [] }],
   }), ['resolve'])
   take(await run({ merge: [CI_FAIL], 'merge-flaky': [FLAKY], 'merge-rerun': [MERGED] }), ['merge-flaky', 'merge-rerun'])
+  // スタックのマージの段階の確かめ（#974）も Gradle を動かしうる
+  take(await run({ 'stack-detect': [STACK2], 'stack-check': [STACK2], 'stack-merge': [STACK_CI_FAIL], 'stack-merge-flaky': [S_FLAKY], 'stack-merge-rerun': [S_MERGED] }), ['stack-merge-flaky'])
   return out
 }
 
 // Gradle を動かす段階（マージの段階は #985 から入らない）
-const GRADLE_KINDS = ['implement', 'conflict', 'ci-fix', 'fix', 'resolve', 'merge-flaky']
+const GRADLE_KINDS = ['implement', 'conflict', 'ci-fix', 'fix', 'resolve', 'merge-flaky', 'stack-merge-flaky']
 
 test('プロンプト: Gradle を動かす全段階に、ターンを終えない待ち方（前景のループ）があり、Monitor で待てとは書かない', async () => {
   const prompts = await gradleStagePrompts()
@@ -1126,11 +1128,255 @@ test('スタック: 取り込みが字面で解けない衝突なら、上の段
   assert.match(r.issue.mergeReason, /1 段目 PR #900 に main を取り込めなかった/)
 })
 
-test('スタック: 全段の CI が通らなければ、不安定なテストの回し直し（1 つの PR 用）には回さずに止まる', async () => {
-  const r = await run({ 'stack-detect': [STACK2], 'stack-check': [STACK2], 'stack-merge': [fail('ci', '#900 の build が落ちた')] })
+// ---- スタックのマージの段階の CI の、不安定なテストの回し直し（#974） ----
+// 下の段 PR #900 の CI が落ち、上の段 PR #906 は通っている形。回し直すのは落ちた段の run だけ
+const STACK_CI_FAIL = fail('ci', 'PR #900 の build が落ちた（run 11）。PR #906 は通った')
+const sstage = (pr, ci, extra = {}) => ({ pr, headSha: pr === 900 ? 'l2' : 't2', runId: ci === 'passed' ? null : (pr === 900 ? '11' : '12'), ci, issue: null, ...extra })
+const S_FLAKY = { outcome: 'rerun', runId: '11', headSha: 't2', issue: 1100, summary: '#1100 に記録して回し直した', stages: [sstage(900, 'rerun', { issue: 1100 }), sstage(PR, 'passed')], gradleStillRunning: false, runningLogs: [] }
+const S_NOT_FLAKY = { ...S_FLAKY, outcome: 'not_flaky', runId: null, issue: null, summary: 'PR #900 の変更が原因', stages: [sstage(900, 'failed'), sstage(PR, 'passed')] }
+const S_PENDING = { ...S_FLAKY, outcome: 'pending', issue: null, summary: 'まだ終わっていない', stages: [sstage(900, 'pending'), sstage(PR, 'passed')] }
+const S_MERGED = { ...MERGED, stackMergeOutcome: 'merged' }
+const STACK_SYNC_AT = prompt => ({ outcome: 'merged', pushed: true, headSha: 'abc', worktree: prompt.includes('PR #900') ? 'D:/KiBi/.worktrees/issue-338' : 'D:/w/issue-904', summary: 'ok' })
+const stackRun = over => run({ 'stack-detect': [STACK2], 'stack-check': [STACK2], 'stack-sync': STACK_SYNC_AT, 'stack-merge': [STACK_CI_FAIL], ...over })
+
+test('スタック: 全段の CI のどれかが不安定なテストで落ちたら、stack-merge-flaky で回し直し、stack-merge-rerun でまとめてマージする（取り込みはやり直さない）', async () => {
+  const r = await stackRun({ 'stack-merge-flaky': [S_FLAKY], 'stack-merge-rerun': [S_MERGED] })
+  assert.equal(r.issue.status, 'merged')
+  assert.equal(r.count('stack-merge'), 1)
+  assert.equal(r.count('stack-merge-flaky'), 1)
+  assert.equal(r.count('stack-merge-flaky-wait'), 0)
+  assert.equal(r.count('stack-merge-rerun'), 1)
+  // ふつうの PR の段階とは数えたものが混ざらない
+  for (const k of ['merge', 'merge-flaky', 'merge-rerun']) assert.equal(r.count(k), 0, k)
+  // 取り込み（stack-sync）は段の数のまま。呼び直しでやり直さない
+  assert.equal(r.count('stack-sync'), 2)
+  // この実行にない下の段の片付けと報告は残る
+  assert.equal(r.count('cleanup'), 2)
+  assert.ok(r.promptsOf('stack-note').some(p => p.opts.label === 'stack-note:900'))
+  assert.equal(r.count('cross-check'), 0)
+  assert.match(r.issue.mergeReason, /#1100/)
+  assert.match(r.issue.mergeReason, /PR #900 の run 11/)
+  assert.match(r.issue.mergeReason, /gh stack merge 906 --yes --squash/)
+  assert.equal(r.promptsOf('stack-merge-rerun')[0].opts.label, `stack-merge-rerun:${PR}`)
+})
+
+test('スタック: 確かめの指示は、全段の PR を段ごとの先頭のコミットで見て、累積の差分で判断し、全段が不安定なときだけ回し直す', async () => {
+  const r = await stackRun({ 'stack-merge-flaky': [S_FLAKY], 'stack-merge-rerun': [S_MERGED] })
+  const p = r.promptOf('stack-merge-flaky')
+  assert.match(p, /PR #900（ブランチ issue-338-lower、base main）/)
+  assert.match(p, /PR #906（ブランチ issue-904-x、base issue-338-lower）/)
+  assert.match(p, /\*\*その段の\*\* headRefOid/)
+  assert.match(p, /一番上の段の worktree の HEAD で全段を引かない/)
+  assert.ok(p.includes('git diff --name-only origin/main...origin/<その段のブランチ>'))
+  assert.match(p, /CI が落ちた段が\*\*すべて\*\*/)
+  assert.match(p, /1 段でも、PR の変更（累積の差分）が原因か、原因が分からないなら、どの段も回し直さず/)
+  assert.match(p, /同じテストが 2 つの段で落ちたなら、記録の Issue は 1 つにする/)
+  assert.match(p, /\*\*コードは直さず、コミットも push もしない\*\*/)
+  // 条件と記録・回し直しは、ふつうの PR と同じ文
+  const single = (await run({ merge: [CI_FAIL], 'merge-flaky': [FLAKY], 'merge-rerun': [MERGED] })).promptOf('merge-flaky')
+  const criteria = /PR の変更と関係のない不安定なテスト（[^）]*）/.exec(single)[0]
+  assert.ok(p.includes(criteria))
+  assert.ok(p.includes('`gh run rerun <run-id> --failed` で落ちたジョブを回し直し'))
+  assert.match(p, /stack-merge-flaky-build-\$n/)
+  assert.doesNotMatch(p, /`gh stack merge \d+/)
+  // 手元の再現は、落ちた段の先頭のコミットの木で見る。下の段の失敗は一番上の段の worktree で見ない
+  assert.match(p, /\*\*落ちた段の先頭のコミット（その段の headSha）の木\*\*/)
+  assert.match(p, /下の段の失敗を D:\/w\/issue-904 で確かめない/)
+  assert.ok(p.includes('git worktree add --detach <リポジトリのルート>/.worktrees/stack-flaky-pr-<その段の PR> <その段の headSha>'))
+  assert.match(p, /一番上の段の worktree の HEAD もブランチも変えずに/)
+  // スキーマは段ごとの配列を持つ
+  const schema = r.schemaOf('stack-merge-flaky')
+  assert.ok(schema.required.includes('stages'))
+  assert.ok(schema.required.includes('gradleStillRunning'))
+  // 呼び直しの指示は、段ごとの run を並べ、自分では回し直さず、Gradle も取り込みのやり直しもない
+  const rr = r.promptOf('stack-merge-rerun')
+  assert.match(rr, /自分では `gh run rerun` しない/)
+  assert.match(rr, /PR #900（先頭のコミット l2）: run 11 を回し直した/)
+  assert.match(rr, /PR #906（先頭のコミット t2）: CI は通っていた/)
+  assert.match(rr, /もう通っている段は待たない/)
+  assert.match(rr, /下の段からの取り込みはやり直さない/)
+  assert.ok(rr.includes(STACK_CMD))
+  assert.doesNotMatch(rr, /\.\/gradlew (build|:)|runGameTestServer/)
+})
+
+for (const [name, f] of [['not_flaky', S_NOT_FLAKY], ['結果なし', null]]) {
+  test(`スタック: 確かめが ${name} なら、stack-merge-rerun を呼ばずに止まって 1 回だけ聞く`, async () => {
+    const r = await stackRun({ 'stack-merge-flaky': [f] })
+    assert.equal(r.issue.status, 'needs_human')
+    assert.equal(r.count('stack-merge-flaky'), 1)
+    assert.equal(r.count('stack-merge-rerun'), 0)
+    assert.equal(r.count('merge-flaky'), 0)
+    assert.equal(r.count('cross-check'), 1)
+    assert.equal(r.count('ask'), 1)
+    assert.match(r.issue.mergeReason, /CI は回し直していない/)
+  })
+}
+
+test('スタック: 回し直しのあとも CI が落ちたら、もう確かめずに止まる', async () => {
+  const r = await stackRun({ 'stack-merge-flaky': [S_FLAKY], 'stack-merge-rerun': [fail('ci', '2 回目も PR #900 が落ちた')] })
   assert.equal(r.issue.status, 'needs_human')
-  assert.equal(r.count('merge-flaky'), 0)
+  assert.equal(r.count('stack-merge-flaky'), 1)
+  assert.equal(r.count('stack-merge-rerun'), 1)
   assert.equal(r.count('cross-check'), 1)
+  assert.match(r.issue.mergeReason, /回し直しのあとの理由: 2 回目も PR #900 が落ちた/)
+})
+
+test('スタック: 2 つの段が両方とも落ちて両方を回し直すとき、run と Issue を段ごとに並べ、同じ Issue は 1 つにまとめる', async () => {
+  const both = (i900, i906) => ({ ...S_FLAKY, issue: i900, stages: [sstage(900, 'rerun', { issue: i900 }), sstage(PR, 'rerun', { issue: i906 })] })
+  // 別々のテスト（Issue が 2 つ）
+  let r = await stackRun({ 'stack-merge-flaky': [both(1100, 1101)], 'stack-merge-rerun': [S_MERGED] })
+  assert.equal(r.issue.status, 'merged')
+  assert.equal(r.count('stack-merge-flaky'), 1)
+  assert.equal(r.count('stack-merge-rerun'), 1)
+  assert.match(r.issue.mergeReason, /PR #900 の run 11・PR #906 の run 12/)
+  assert.match(r.issue.mergeReason, /#1100・#1101/)
+  const rr = r.promptOf('stack-merge-rerun')
+  assert.match(rr, /Issue #1100・#1101/)
+  assert.match(rr, /PR #900（先頭のコミット l2）: run 11 を回し直した、PR #906（先頭のコミット t2）: run 12 を回し直した/)
+  // 同じテスト（同じ Issue）は 1 つだけ
+  r = await stackRun({ 'stack-merge-flaky': [both(1100, 1100)], 'stack-merge-rerun': [S_MERGED] })
+  assert.equal(r.issue.status, 'merged')
+  assert.match(r.issue.mergeReason, /PR #900 の run 11・PR #906 の run 12/)
+  assert.match(r.issue.mergeReason, /#1100/)
+  assert.doesNotMatch(r.issue.mergeReason, /#1100・#1100/)
+  assert.match(r.promptOf('stack-merge-rerun'), /Issue #1100）/)
+  assert.doesNotMatch(r.promptOf('stack-merge-rerun'), /#1100・#1100/)
+})
+
+test('スタック: pending → 待ったあとに不安定なテストで落ちたら、確かめ直して回し直し、マージまで進む', async () => {
+  const r = await stackRun({ 'stack-merge-flaky': [S_PENDING, S_FLAKY], 'stack-merge-rerun': [fail('ci', '待ったあとに落ちた'), S_MERGED] })
+  assert.equal(r.issue.status, 'merged')
+  assert.equal(r.count('stack-merge-flaky'), 2)
+  assert.equal(r.count('stack-merge-rerun'), 2)
+  assert.equal(r.count('stack-sync'), 2)
+  assert.doesNotMatch(r.promptsOf('stack-merge-rerun')[0].prompt, /不安定なテスト（Issue/)
+  assert.match(r.promptsOf('stack-merge-rerun')[0].prompt, /PR #900（先頭のコミット l2）: run 11 がまだ終わっていなかった/)
+})
+
+test('スタック: pending → 待ったあとの確かめがまた pending なら、もう待たずに止まる', async () => {
+  const r = await stackRun({ 'stack-merge-flaky': [S_PENDING, S_PENDING], 'stack-merge-rerun': [fail('ci', '待ったあとに落ちた')] })
+  assert.equal(r.issue.status, 'needs_human')
+  assert.equal(r.count('stack-merge-flaky'), 2)
+  assert.equal(r.count('stack-merge-rerun'), 1)
+})
+
+test('スタック: 待ったあとに 2 回目の回し直しまで落ちたら、それ以上は確かめない（回し直しはスタック全体で 1 回）', async () => {
+  const r = await stackRun({ 'stack-merge-flaky': [S_PENDING, S_FLAKY, S_FLAKY], 'stack-merge-rerun': [fail('ci', 'a'), fail('ci', 'b')] })
+  assert.equal(r.issue.status, 'needs_human')
+  assert.equal(r.count('stack-merge-flaky'), 2)
+  assert.equal(r.count('stack-merge-rerun'), 2)
+})
+
+test('スタック: 回し直しのあとの stack-merge が権限の判定で拒否されたら、1 回だけ聞き、下の段に案内を付ける', async () => {
+  const denied = fail('merge', 'CI: #900 run 11 pass（試行 2）、#906 run 12 pass', { stackMergeOutcome: 'permission_denied' })
+  const r = await stackRun({ 'stack-merge-flaky': [S_FLAKY], 'stack-merge-rerun': [denied] })
+  assert.equal(r.issue.status, 'needs_human')
+  assert.equal(r.count('cross-check'), 1)
+  assert.equal(r.count('ask'), 1)
+  const check = r.promptOf('cross-check')
+  assert.match(check, /権限の判定で拒否された/)
+  assert.match(check, /回避の手段/)
+  assert.match(check, /#1100/)
+  for (const k of ['merge', 'merge-flaky', 'merge-rerun']) assert.equal(r.count(k), 0, k)
+  const note = r.promptsOf('stack-note').find(p => p.opts.label === 'stack-note:900')
+  assert.ok(note)
+  assert.match(note.prompt, /論点は PR #906 で扱う/)
+  assert.equal(r.issue.stackPointer, PR)
+})
+
+test('スタック: 回し直しのあとの stack-merge で needs-human が付いていた（labeled）ら、新しく聞かずに付いた段を指す', async () => {
+  const r = await stackRun({ 'stack-merge-flaky': [S_FLAKY], 'stack-merge-rerun': [fail('labeled', 'PR #900 に needs-human', { labeledPr: 900 })] })
+  assert.equal(r.issue.status, 'needs_human')
+  assert.equal(r.count('cross-check'), 0)
+  assert.equal(r.issue.stackPointer, 900)
+})
+
+test('スタック: 確かめが not_flaky で gradleStillRunning=true なら、stack-merge-flaky-wait で待ってやり直す', async () => {
+  const r = await stackRun({ 'stack-merge-flaky': [{ ...S_NOT_FLAKY, ...PENDING }], 'stack-merge-flaky-wait': [S_FLAKY], 'stack-merge-rerun': [S_MERGED] })
+  assert.equal(r.count('stack-merge-flaky-wait'), 1)
+  assert.equal(r.count('merge-flaky-wait'), 0)
+  assert.equal(r.issue.status, 'merged')
+  assert.match(r.promptOf('stack-merge-flaky-wait'), /stack-merge-flaky-wait-build-\$n/)
+})
+
+test('スタック: 確かめが rerun で gradleStillRunning=true なら、待つやり直しをせずに stack-merge-rerun に進む', async () => {
+  const r = await stackRun({ 'stack-merge-flaky': [{ ...S_FLAKY, ...PENDING }], 'stack-merge-rerun': [S_MERGED] })
+  assert.equal(r.count('stack-merge-flaky-wait'), 0)
+  assert.equal(r.count('stack-merge-rerun'), 1)
+  assert.equal(r.issue.status, 'merged')
+})
+
+test('スタック: 回し直しのあとの stack-merge-rerun が結果を返さなければ、呼び直さずに止まり、取り込みの記述と下の段への案内が残る', async () => {
+  const r = await stackRun({ 'stack-merge-flaky': [S_FLAKY], 'stack-merge-rerun': [null] })
+  assert.equal(r.issue.status, 'needs_human')
+  assert.equal(r.count('stack-merge-flaky'), 1)
+  assert.equal(r.count('stack-merge-rerun'), 1)
+  assert.equal(r.count('stack-sync'), 2)
+  for (const k of ['merge', 'merge-flaky', 'merge-rerun']) assert.equal(r.count(k), 0, k)
+  // mergeStackTop の最後の return に流れ、取り込みの記述（prefix）と回し直しの記述が並ぶ
+  assert.match(r.issue.mergeReason, /下の段から順に取り込んだ/)
+  assert.match(r.issue.mergeReason, /#1100/)
+  assert.match(r.issue.mergeReason, /回し直しのあとのマージの段階が失敗した/)
+  // マージしていないので、下の段は片付けず、論点（一番上の段）を指す案内だけを付ける
+  assert.equal(r.count('cleanup'), 0)
+  assert.equal(r.count('cross-check'), 1)
+  assert.equal(r.count('ask'), 1)
+  const note = r.promptsOf('stack-note').find(p => p.opts.label === 'stack-note:900')
+  assert.ok(note)
+  assert.match(note.prompt, /論点は PR #906 で扱う/)
+  assert.match(note.prompt, /回し直しのあとのマージの段階が失敗した/)
+  assert.equal(r.issue.stackPointer, PR)
+})
+
+test('スタック: stack-merge-flaky-wait でも Gradle を待たずに返したら、回し直さずに止まり、取り込みの記述と下の段への案内が残る', async () => {
+  const r = await stackRun({ 'stack-merge-flaky': [{ ...S_NOT_FLAKY, ...PENDING }], 'stack-merge-flaky-wait': [{ ...S_NOT_FLAKY, ...PENDING }] })
+  assert.equal(r.issue.status, 'needs_human')
+  assert.equal(r.count('stack-merge-flaky'), 1)
+  assert.equal(r.count('stack-merge-flaky-wait'), 1)
+  assert.equal(r.count('stack-merge-rerun'), 0)
+  assert.equal(r.count('merge-flaky-wait'), 0)
+  assert.equal(r.count('stack-sync'), 2)
+  assert.match(r.issue.mergeReason, /下の段から順に取り込んだ/)
+  assert.match(r.issue.mergeReason, /不安定なテストかの確かめの段階が、Gradle の終わりを待たずに 2 回返した（動いていたログ: merge-build-2\.log）/)
+  assert.match(r.issue.mergeReason, /CI は回し直していない/)
+  assert.equal(r.count('cleanup'), 0)
+  assert.equal(r.count('cross-check'), 1)
+  assert.equal(r.count('ask'), 1)
+  const note = r.promptsOf('stack-note').find(p => p.opts.label === 'stack-note:900')
+  assert.ok(note)
+  assert.match(note.prompt, /論点は PR #906 で扱う/)
+  assert.equal(r.issue.stackPointer, PR)
+})
+
+test('スタック: CI 以外の失敗（failedStep=merge・conflict）では、確かめに回さない', async () => {
+  for (const step of ['merge', 'conflict']) {
+    const r = await run({ 'stack-detect': [STACK2], 'stack-check': [STACK2], 'stack-merge': [fail(step, 'x', { stackMergeOutcome: step === 'merge' ? 'github_rejected' : null })] })
+    assert.equal(r.count('stack-merge-flaky'), 0, step)
+    assert.equal(r.count('stack-merge-rerun'), 0, step)
+  }
+})
+
+test('スタック: 同じ実行の 2 つの Issue のスタックで回し直しても、上の段の流れが 1 回でまとめてマージし、両方 merged になる', async () => {
+  const low = { ...LOWER, pr: 906, branch: 'issue-904-x' }
+  const up = { ...TOP, pr: 907, branch: 'issue-905-y', baseRef: 'issue-904-x' }
+  const members = [low, up]
+  const r = await run({
+    select: [{ issues: TWO_ISSUES }],
+    implement: prompt => prompt.includes('Issue #904') ? IMPL : UPPER_IMPL,
+    'stack-detect': prompt => ({ stackNumber: 925, members, baseRef: prompt.includes('PR #907') ? 'issue-904-x' : 'main' }),
+    'stack-check': () => ({ stackNumber: 925, members, baseRef: 'issue-904-x' }),
+    'stack-merge': [fail('ci', 'PR #906 の build が落ちた')],
+    'stack-merge-flaky': [{ ...S_FLAKY, stages: [sstage(906, 'rerun', { issue: 1100 }), sstage(907, 'passed')] }],
+    'stack-merge-rerun': [S_MERGED],
+  }, { issues: [904, 905] })
+  const byIssue = Object.fromEntries(r.result.results.map(x => [x.issue, x]))
+  assert.equal(byIssue[904].status, 'merged')
+  assert.equal(byIssue[905].status, 'merged')
+  assert.equal(r.count('stack-merge-flaky'), 1)
+  assert.equal(r.promptsOf('stack-merge-flaky')[0].opts.label, 'stack-merge-flaky:907')
+  assert.equal(r.count('stack-merge-rerun'), 1)
+  assert.equal(r.count('stack-sync'), 2)
+  assert.equal(r.count('cross-check'), 0)
 })
 
 test('スタック: base が main でなく、スタックにも属さない PR はマージせずに聞く', async () => {
