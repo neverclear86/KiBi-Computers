@@ -1216,6 +1216,28 @@ test('スタック: 回し直しのあとも CI が落ちたら、もう確か�
   assert.match(r.issue.mergeReason, /回し直しのあとの理由: 2 回目も PR #900 が落ちた/)
 })
 
+test('スタック: 2 つの段が両方とも落ちて両方を回し直すとき、run と Issue を段ごとに並べ、同じ Issue は 1 つにまとめる', async () => {
+  const both = (i900, i906) => ({ ...S_FLAKY, issue: i900, stages: [sstage(900, 'rerun', { issue: i900 }), sstage(PR, 'rerun', { issue: i906 })] })
+  // 別々のテスト（Issue が 2 つ）
+  let r = await stackRun({ 'stack-merge-flaky': [both(1100, 1101)], 'stack-merge-rerun': [S_MERGED] })
+  assert.equal(r.issue.status, 'merged')
+  assert.equal(r.count('stack-merge-flaky'), 1)
+  assert.equal(r.count('stack-merge-rerun'), 1)
+  assert.match(r.issue.mergeReason, /PR #900 の run 11・PR #906 の run 12/)
+  assert.match(r.issue.mergeReason, /#1100・#1101/)
+  const rr = r.promptOf('stack-merge-rerun')
+  assert.match(rr, /Issue #1100・#1101/)
+  assert.match(rr, /PR #900（先頭のコミット l2）: run 11 を回し直した、PR #906（先頭のコミット t2）: run 12 を回し直した/)
+  // 同じテスト（同じ Issue）は 1 つだけ
+  r = await stackRun({ 'stack-merge-flaky': [both(1100, 1100)], 'stack-merge-rerun': [S_MERGED] })
+  assert.equal(r.issue.status, 'merged')
+  assert.match(r.issue.mergeReason, /PR #900 の run 11・PR #906 の run 12/)
+  assert.match(r.issue.mergeReason, /#1100/)
+  assert.doesNotMatch(r.issue.mergeReason, /#1100・#1100/)
+  assert.match(r.promptOf('stack-merge-rerun'), /Issue #1100）/)
+  assert.doesNotMatch(r.promptOf('stack-merge-rerun'), /#1100・#1100/)
+})
+
 test('スタック: pending → 待ったあとに不安定なテストで落ちたら、確かめ直して回し直し、マージまで進む', async () => {
   const r = await stackRun({ 'stack-merge-flaky': [S_PENDING, S_FLAKY], 'stack-merge-rerun': [fail('ci', '待ったあとに落ちた'), S_MERGED] })
   assert.equal(r.issue.status, 'merged')
@@ -1308,6 +1330,39 @@ test('スタック: 同じ実行の 2 つの Issue のスタックで回し直�
   assert.equal(r.count('stack-merge-rerun'), 1)
   assert.equal(r.count('stack-sync'), 2)
   assert.equal(r.count('cross-check'), 0)
+})
+
+test('スタック: base が main でなく、スタックにも属さない PR はマージせずに聞く', async () => {
+  const r = await run({ 'stack-detect': [{ baseRef: 'issue-338-lower', stackNumber: null, members: [] }] })
+  assert.equal(r.issue.status, 'needs_human')
+  assert.equal(r.count('merge'), 0)
+  assert.equal(r.count('stack-merge'), 0)
+  assert.equal(r.count('cross-check'), 1)
+  assert.match(r.promptOf('cross-check'), /gh stack link/)
+})
+
+test('スタック: 下の段で、上の段がこの実行にないなら、この PR だけではマージせず、聞かない', async () => {
+  const lower = { ...LOWER, pr: PR, branch: IMPL.branch }
+  const upper = { ...TOP, pr: 950, branch: 'issue-950-up', baseRef: IMPL.branch }
+  const r = await run({ 'stack-detect': [{ baseRef: 'main', stackNumber: 925, members: [lower, upper] }] })
+  assert.equal(r.issue.status, 'ready')
+  assert.equal(r.count('merge'), 0)
+  assert.equal(r.count('stack-merge'), 0)
+  assert.equal(r.count('cross-check'), 0)
+  assert.equal(r.issue.question, null)
+  assert.match(r.issue.mergeReason, /上の段 PR #950 と一緒に/)
+})
+
+test('スタック: ふつうのマージの手順は、gh pr merge の前にスタックになっていないかを確かめる', async () => {
+  const r = await run()
+  assert.equal(r.count('stack-detect'), 1)
+  assert.match(r.promptOf('merge'), /\.stack/)
+  assert.match(r.promptOf('merge'), /スタックの PR になっている/)
+})
+
+test('スタック: 実装の指示に、base を main 以外にしたら gh stack link で紐づけることが入る', async () => {
+  const r = await run()
+  assert.match(r.promptOf('implement'), /gh stack link <下の PR の番号> <この PR の番号>/)
 })
 
 test('スタック: CI の段階の衝突は、上の段では main ではなく base（下の段のブランチ）を取り込む', async () => {
