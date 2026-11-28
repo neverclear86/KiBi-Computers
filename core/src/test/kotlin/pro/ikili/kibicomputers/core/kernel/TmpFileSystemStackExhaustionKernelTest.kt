@@ -25,10 +25,9 @@ import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
 import pro.ikili.kibicomputers.core.runtime.WasmValueType
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import java.time.Duration
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.withLock
-import org.junit.jupiter.api.assertTimeoutPreemptively as timeout
+import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
  * カーネルのプロセスの中で、スタックの底の近くからホストの関数の本体が `/tmp` を変えても、RAM の勘定（マシン・サーバー全体）と
@@ -213,9 +212,11 @@ class TmpFileSystemStackExhaustionKernelTest {
                     // 終わりの片付け（finishLocked。インスタンスを閉じて線形メモリの区画の表などを返す）はマシンのロックの中で、
                     // 状態を CRASHED にしてから進む（#1031）。ほかのスレッドからマシンのロックを取って（取れることも確かめる）、
                     // 片付けが終わってから勘定を読む。ロックの中では数値を写すだけにする。
-                    // ロックが取れなくても（スタックが尽きた後にロックが残る形）、その回の診断の行と、ほかの失敗の原因を先に出すため、
+                    // 取れるまで待ち（#980。壁時計の期限で決めない）、持ち主がロックを持ったまま死んでいたとき（スタックが尽きた後にロックが残る形）だけ
+                    // 取らずに進む。そのときも、その回の診断の行と、ほかの失敗の原因を先に出すため、
                     // 取れたかどうかの確かめは勘定を比べる直前に置く（取れなかったときの値はロックの外で読んだもの）
-                    val locked = m.lock.tryLock(5, TimeUnit.SECONDS)
+                    val stopped = m.lock.lockUnlessOwnerDied("マシンのロックが取れない")
+                    val locked = stopped == null
                     val tmpAfter: Long
                     val processAfter: Long
                     val machineAfter: Long
@@ -234,7 +235,7 @@ class TmpFileSystemStackExhaustionKernelTest {
                         "#883 $kind $op（$r 回目）: 深さ ${round.next}、通った ${round.completed.get()}、断られた ${round.refused.get()}、" +
                             "/tmp $tmpAfter、プロセス $processAfter、マシン（/tmp を除く）$machineBefore → $machineAfter、" +
                             "サーバー（/tmp を除く）$serverBefore → $serverAfter、食い違い $problems" +
-                            if (locked) "" else "、マシンのロックが取れない（勘定はロックの外で読んだ）: ${m.lock}",
+                            if (locked) "" else "、マシンのロックが取れない（勘定はロックの外で読んだ）: $stopped",
                     )
                     round.unexpected?.let { throw AssertionError("$op: スタックが尽きた以外の失敗", it) }
                     assertEquals(MachineState.RUNNING, m.state, "マシンが壊れた（$r 回目、$op）: ${rt.lastError}")
@@ -244,7 +245,7 @@ class TmpFileSystemStackExhaustionKernelTest {
                     assertTrue(round.refused.get() > 0, "$op: スタック不足で断られた深さがない（試験の窓が底まで届かない）")
                     assertEquals(emptyList<String>(), problems, "$op: /tmp の木と usedBytes が食い違った")
                     // ほかのスレッドから、マシンのロックが取れる（取れないと、上の勘定は片付けの途中の値かもしれないので、比べる前に確かめる）
-                    assertTrue(locked, "マシンのロックが取れない（$r 回目、$op）: ${m.lock}")
+                    assertTrue(locked, "マシンのロックが取れない（$r 回目、$op）: $stopped")
                     assertEquals(machineBefore, machineAfter, "$op: マシンの勘定が /tmp とずれた（プロセス $processAfter）")
                     assertEquals(serverBefore, serverAfter, "$op: サーバー全体の勘定が /tmp とずれた（プロセス $processAfter）")
                     // 同じ台と別の台のプロセスが進み続ける
