@@ -1506,6 +1506,13 @@ internal class LoadRun(
         val end = System.nanoTime()
         prevHarness = end - now
         prevSleep = 0
+        if (!settings.paced && !finished) {
+            // tick をそろえない回（CI）も、1 tick を少なくとも MIN_UNPACED_TICK_NANOS にする（#1029）。前は GameTest の予定の表の走査
+            // （onEachTick）で 1 tick に 1 ms ほどかかっていて、tick の数で書いた待ちの上限（起動・出力・アンロード）や、測る 100 tick の
+            // 実時間（計算するシェルが1本残らずスライスを受け取るか）は、その長さの上で決めてあった。走査をやめると 0.2 ms ほどに縮み、
+            // 100 tick が 20 ms になって、1台に4本の計算するシェルの何本かがスライスを受け取れなくなった
+            parkUntil(System.nanoTime() + MIN_UNPACED_TICK_NANOS - work - prevHarness)
+        }
         if (settings.paced && !finished) {
             // 実際のサーバーと同じく、サーバーの次の tick の予定（getNextTickTime）までしか待たない。遅れていれば待たずに追いつく。
             // 1 tick の長さだけで待つと、重い tick（アンロードの書き込みなど）で遅れた分が戻らず、tick の残り時間（haveTime）が
@@ -1515,16 +1522,7 @@ internal class LoadRun(
             scheduleShiftNanos = 0
             // 予定より先にいる（待てた）tick が続けば、遅れを取り戻している（settlePace）
             paceRun = if (wait > 0) paceRun + 1 else 0
-            if (wait > 0) {
-                // parkNanos は、ほかのスレッドの unpark（サーバーのスレッドへ仕事を積むたびに起こす。復元の完了の知らせなど）で早く返る。
-                // 1 回だけだと、仕事が続く間は待ちが短くなり、tick が 50 ms より詰まる。予定の時刻まで待ち直す
-                val deadline = System.nanoTime() + wait
-                var left = wait
-                while (left > 0) {
-                    LockSupport.parkNanos(left)
-                    left = deadline - System.nanoTime()
-                }
-            }
+            if (wait > 0) parkUntil(System.nanoTime() + wait)
         }
         if (!finished) {
             rememberGcCounters()
@@ -1532,6 +1530,18 @@ internal class LoadRun(
             // 待ちと GC の数え口を読む時間も、試験の呼び出しの間として引く（区間は harnessEnd から数えるので、ここを引かないと
             // 区間の合計との差になる。GC の数え口を読む間にメインスレッドが止まると、数 ms ずれる）
             prevSleep = tickStart - end
+        }
+    }
+
+    /**
+     * [deadline]（`System.nanoTime` の時刻）まで待つ。過ぎていれば待たない。parkNanos は、ほかのスレッドの unpark（サーバーのスレッドへ
+     * 仕事を積むたびに起こす。復元の完了の知らせなど）で早く返る。1 回だけだと、仕事が続く間は待ちが短くなり、tick が詰まる。時刻まで待ち直す
+     */
+    private fun parkUntil(deadline: Long) {
+        var left = deadline - System.nanoTime()
+        while (left > 0) {
+            LockSupport.parkNanos(left)
+            left = deadline - System.nanoTime()
         }
     }
 
@@ -3044,6 +3054,9 @@ internal class LoadRun(
         private const val MAX_LONG_TICKS = 32
 
         private const val TARGET_NANOS = (LoadGameTests.TARGET_TICK_MILLIS * 1_000_000).toLong()
+
+        /** tick をそろえない回の 1 tick の短さの下限（#1029。予定の表の走査をやめる前の、CI の 1 tick の長さの桁） */
+        private const val MIN_UNPACED_TICK_NANOS = 1_000_000L
 
         /** 画面にプロンプト（[prompt] の文字だけの行）がある */
         fun hasPrompt(text: TextBuffer, prompt: Char): Boolean {
