@@ -706,6 +706,30 @@ test('プロンプト: 依存の取得の失敗の回し直しには、依存を
   }
 })
 
+test('プロンプト: 依存の取得の失敗の回し直しは、直前に落ちた回の .exit から 90 秒置いてから、前景の Bash で待つ（#966）', async () => {
+  const prompts = await gradleStagePrompts()
+  for (const k of GRADLE_KINDS) {
+    const lines = prompts[k].split('\n')
+    // プロンプト全体には起動の失敗（#958）の「90 秒以上置いてから」もあるので、依存の取得の失敗の行だけを見る
+    const dep = lines.filter((l) => l.startsWith('- **依存の取得の失敗（コードと関係のない'))
+    assert.equal(dep.length, 1, k)
+    assert.match(dep[0], /90 秒以上置いてから/, k)
+    assert.match(dep[0], /stat -c %Y/, k)
+    assert.match(dep[0], /Monitor は使わず/, k)
+    assert.match(dep[0], /`--offline` の回し直しにも/, k)
+    assert.doesNotMatch(dep[0], /Monitor (など)?で待つ/, k)
+    // --offline を外したもう 1 回も置いてから回す
+    const offline = lines.filter((l) => l.startsWith('- **依存の取得の失敗の回し直しには `--offline` を付ける'))
+    assert.equal(offline.length, 1, k)
+    assert.match(offline[0], /90 秒以上置いてから、新しい連番でもう 1 回だけ回し直す/, k)
+    // 起動の失敗（#958）も同じ待ちを使う
+    const startup = lines.filter((l) => l.startsWith('- **Gradle の起動の失敗**'))
+    assert.equal(startup.length, 1, k)
+    assert.match(startup[0], /90 秒以上置いてから/, k)
+    assert.match(startup[0], /stat -c %Y/, k)
+  }
+})
+
 test('ビルドに入らないファイルだけの直しの summary（Gradle は起動していない）では、待つやり直しに入らない（#985）', async () => {
   const summary = 'Gradle は起動していない（差分が .claude/workflows/issue-to-pr.js だけ）。node --test は 163 件通った'
   const fix = await run({
