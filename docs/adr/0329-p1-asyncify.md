@@ -198,6 +198,7 @@ step の途中で燃料が尽きたときも、止まりうる関数の中なら
 - `FuelInjector` が、GC のオブジェクトを作る命令の前に、隠した import `kibi.gc_alloc` でバイト数を RAM に数える呼び出しを足し、`array.new*`・`array.fill`・`array.copy`・`array.init_data`・`array.init_elem` の燃料を長さに比例させる。作る命令を持つモジュールだけ import が 2 つ（`kibi.fuel`・`kibi.gc_alloc`）になり、定義済みの関数の番号が 2 つずれる（`FuelInjector.Result.originalFunc` が戻す）。待機点への変換は、`kibi.gc_alloc` を止まらない import として扱う（待つ import の集合に入れない）。足すコードは MVP の命令（`local.tee`・`i64.*`・`call`・`drop`）だけなので、止まりうる関数の断りの条件は変わらない。待ち点を含まない入れ子のブロックで作るオブジェクトが、巻き戻しと巻き直しで正しく動くことを確かめた（`GcAllocationTest`）
 - 出力が変わる（GC のオブジェクトを作る命令を持つモジュールだけ）ので、`Instrumentation.VERSION` を 4 → 5 にした。保存済みの計測ありのプロセスは一度だけ `MODULE_MISMATCH` の冷えた起動になる（保存形式は変えない。#924 と同じ手順）
 - 確保した分は、インスタンスを閉じるまで返さない。GC のオブジェクトは待ち点の保存をまたがない（上の #851・#891 の追記の `captureState` の断り）ので、作り直したインスタンスは 0 から数え直す
+- 作業中に見つけた、配列の命令の負のオフセットで JVM の例外が漏れる件は、別の Issue（#1003）にした（下の「追記（#1003）」）
 
 ### 追記（#893）: パッシブ・宣言の要素セグメントの式の検証
 
@@ -245,6 +246,41 @@ Endive 1.2.0 の `Validator.validateElements` は、アクティブの要素の�
 - **`Instrumentation.VERSION` を 3 → 4 にした。** #851・#891 の直しは「正しくない出力（検証に通らない）だった形だけが変わる」ので上げなかったが、この直しは、検証に通る出力だった形（上位の型を宣言したモジュール、GC の抽象参照や型付きの参照を引数に持つコンポーネント）の出力を変えうる。ADR 0082 の規則どおり上げ、保存済みの計測ありのプロセスは一度だけ `MODULE_MISMATCH` の冷えた起動になる（保存形式は変えない。#389 と同じ手順）。
 - 参照は null しか退避できないのは変わらない。待ち点に着いたときに、間接呼び出しの anyref・eqref などの引数（巻き直しで要る一時ローカル）が null でなければ、巻き戻しで `unreachable` で止まる。
 - テスト: `AsyncifySubtypeTest`（Issue の例と、2 段の上位の型・結果の共変を巻き戻して巻き直す、部分型の import・`call_ref` の解析、上位の型の `return_call_indirect` の断り、`sub` のない並び違いの型は止まりうるとみなさない、外の型の階層の照合）。
+
+### 追記（#1003）: GC の配列の命令の範囲の外で漏れる JVM の例外
+
+#939 の作業中に、Endive 1.2.0 の GC の配列の命令が、オフセットと長さを符号付きの `int` のまま足して範囲を確かめる（`offset + len > arr.length()` の形）ことを見つけた。インタプリタ（`InterpreterMachine`）もコンパイルあり（`compiler/internal/Shaded`）も同じ形。#1003 で次のようにした。
+
+- **probe の結果**（修正の前。コンパイルありとインタプリタだけ、計測ありと計測なしの 4 通りで、どれも同じ結果。配列の長さは 10、データ・要素のセグメントの長さも 10）:
+
+  | 形 | 結果 |
+  | --- | --- |
+  | `array.fill`（数値・参照の要素）のオフセット -1・`INT_MIN`・`0x7FFFFFFF`、長さ 2 | `ArrayIndexOutOfBoundsException` が漏れる |
+  | `array.fill` のオフセット 1、長さ `0x7FFFFFFF` | 漏れる（1〜9 を書いてから） |
+  | `array.copy`（数値・参照）の宛先か元のオフセットが -1・`INT_MIN`・`0x7FFFFFFF`、長さ 2 | 漏れる |
+  | `array.init_data` の宛先のオフセットが負・`0x7FFFFFFF`、元のオフセットが負 | 漏れる（元の `0x7FFFFFFF` は Endive が `out of bounds memory access` のトラップにする） |
+  | `array.init_elem` の宛先か元のオフセットが負・`0x7FFFFFFF` | 漏れる |
+  | `array.new_data`・`array.new_elem` のオフセットが負（`array.new_elem` は `0x7FFFFFFF` も）、長さ 2 | 漏れる |
+  | `array.new_data`・`array.new_elem` の長さ -1 | 計測ありは `kibi.gc_alloc`（#939）の `OUT_OF_MEMORY`、計測なしは `NegativeArraySizeException` が漏れる |
+  | `array.new`・`array.new_default`（数値・参照）の長さ -1 | 同上（計測ありは `OUT_OF_MEMORY`、計測なしは `NegativeArraySizeException` が漏れる） |
+  | `elem.drop` した後の `array.init_elem`、元のオフセットが負で、元のオフセット + 長さが 0 以下（長さ 1 以上。例: 宛先 0・元 -1・長さ 1） | **`NullPointerException` が漏れる**（落としたセグメントは null になり、確かめが「元のオフセット + 長さ > 0」だけなので通る）。`data.drop` 後の `array.init_data`・落とした後の `array.new_data`・`array.new_elem` は、同じ組でも Endive のトラップか漏れる `IndexOutOfBoundsException` で、NPE にはならない |
+  | 長さが `0x7FFFFFFF` で和が桁あふれしない組（`array.copy`・`init_*` のオフセット 1） | Endive のトラップ（正しい） |
+  | 長さ 0 で負のオフセット、負の長さ（`fill`・`copy`・`init_*`）、`new_*` の長さ 0 で負のオフセット | **何もせずに成功する**（仕様ではトラップ） |
+
+- **漏れたときの行き先**（修正の前）: `EndiveWasmInstance.call` の `rethrow` が、知らない例外をそのまま投げ、`ProcessRunner.exceptionExit` がそのプロセスだけを `CRASHED` にしていた（理由は `internal error (ArrayIndexOutOfBoundsException)`）。マシンとほかのプロセスは止まらない。ゲストの `try_table` は、Endive が `WasmException` しか捕まえないので捕まえない。start 関数で漏れたときも、`translateInstantiateFailure` の `else -> rethrow(e)` に届いて同じ扱い。
+- **方式: ランタイムの例外の変換**（`EndiveRuntime.rethrow` の `arrayBoundsTrap`）。`hostThrowable` の外しの後に、`IndexOutOfBoundsException`（その下の `ArrayIndexOutOfBoundsException` も）と `NegativeArraySizeException` を、`WasmTrapKind.OTHER` の `out of bounds array or segment access` のトラップにする。コンソールの理由は `trap`（`OTHER` の文）。読み込みのときの書き換え（`FuelInjector` の前に符号なしの確かめを足す）と比べて選んだ:
+  - サーバーへの負荷: 変換は例外の道だけを通り、普段の命令は変わらない。書き換えは配列の命令ごとに確かめが増える。
+  - 状態保存との相性: 変換は出力を変えないので `Instrumentation.VERSION` を上げず、保存済みのプロセスが冷えた起動にならない。書き換えは上げる。
+  - 実装の単純さ: `array.fill`（スタックが [ref, off, val, len]）と `array.copy`（[dref, doff, sref, soff, len]）は、オフセットを読むのに参照か任意の型の値をローカルに逃がす必要がある。型付きの参照型のローカルは止まりうる関数の断り（#384 の `untypedReason`、`Asyncify` の `newLocal`）に新しく当たり、#939 の「足すコードは MVP の命令だけ」の不変条件が崩れる。計測なしのモジュール（`load` を直に使う道）も守れない。
+- **見分け方は型だけ。** 同じ場所で何度も起きた暗黙の例外は、HotSpot の `OmitStackTraceInFastThrow` でメッセージもスタックもなくなるので、メッセージやスタックの先頭のクラスでは見分けない。文も固定。`NullPointerException`・`ClassCastException` などには広げない。Endive が包まずに直に呼ぶ自前のコード（`WrittenPagesMemory`・`BudgetedTable` など）の範囲外の不具合も、この変換でトラップに見えるが、どちらもそのプロセスだけを `CRASHED` で終えるのは変わらない（#41）。ホストの関数が投げた `IndexOutOfBoundsException` は `HostThrowable` に包まれているので、今までどおりそのまま投げる。
+- **種類は `OTHER` にそろえる。** Endive 自身の配列の範囲外（`out of bounds array access`）も `trapKind` で `OTHER` になるので、同じ命令の範囲外がオフセットの符号で種類を変えない。要素のセグメントの範囲外は、Endive 自身のトラップなら `TABLE_OUT_OF_BOUNDS`、変換したものは `OTHER` で、変換した例外からはどちらの範囲外かが分からない。新しい列挙値は足さない。
+- **変換する範囲が広がる命令**: 計測なしのモジュールの負の長さの `array.new`・`array.new_default` も `NegativeArraySizeException` になるので、この変換で `internal error` から `OTHER` のトラップに変わる（計測ありは今までどおり `OUT_OF_MEMORY`。`ArrayBoundsTrapTest` が 4 通りで確かめる）。
+- **残っていること**（変換では直らない。上流への報告と後始末は #1057）:
+  - 落とした要素セグメントへの `array.init_elem`（上の表の `NullPointerException` の行）。`NullPointerException` は型だけでは Endive の範囲の確かめの漏れと自前のコードの不具合を見分けられないので、変換しない（広げると関係ないバグがトラップに見える）。今までどおり `internal error (NullPointerException)` でそのプロセスだけが `CRASHED` になり、マシンとほかのプロセスは止まらない。`ArrayBoundsTrapTest` が今の振る舞いを固定する。
+  - 何もせずに成功する形（上の表の最後の行）。漏れも状態の破壊もないので塞いでいない（`ArrayBoundsTrapTest` が今の振る舞いを固定する）。塞ぐなら `FuelInjector` で長さが負のときにトラップさせる形になり、`VERSION` が上がる。
+  - 部分的な書き込み（`array.fill` のオフセット 1、長さ `0x7FFFFFFF` は 1〜9 を書いてから漏れる）。トラップはゲストに捕まらずプロセスが終わるので、外からは見えない。
+- テスト: `ArrayBoundsTrapTest`（上の表の組が 4 通りでトラップになる、範囲の中と Endive がもう断っていた形は今までどおり、何もせずに成功する形の固定、`try_table` で捕まえない、start 関数、ホストの関数の例外は変えない。コンパイルありの経路でインタプリタに落ちていないことも確かめる）、`ArrayBoundsCrashTest`（`exec` の p1 のコマンドで、そのプロセスだけが `crashed: trap` になり、ほかのプロセスが動き続ける）。
+- Endive が直ったら、`arrayBoundsTrap` の枝とテストの固定した振る舞いを外す。
 
 ## #338 での改善
 
