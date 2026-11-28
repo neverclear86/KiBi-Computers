@@ -449,16 +449,28 @@ class UnboundedWaitTest {
 
     @Test
     fun `awaitTerminationOrFailとshutdownOrFailは、止めたマシンとスケジューラの終わりを待つ`() {
+        // 途中で落ちても Harness を閉じる（閉じないと `KiBi-` のスレッドが残り、同じ fork の後に続くテストが assertNoKernelThreads で落ちる）
         val h = Harness()
-        val m = h.machine()
-        m.spawnTest(h.program(emptyModule()), runDriver())
-        h.tickUntilTrue("止まらない") { m.state == MachineState.STOPPED }
-        m.awaitTerminationOrFail()
-        h.close()
-        h.scheduler.awaitTerminationOrFail()
+        var closed = false
+        try {
+            val m = h.machine()
+            m.spawnTest(h.program(emptyModule()), runDriver())
+            h.tickUntilTrue("止まらない") { m.state == MachineState.STOPPED }
+            m.awaitTerminationOrFail()
+            closed = true
+            h.close()
+            h.scheduler.awaitTerminationOrFail()
+        } finally {
+            if (!closed) h.close()
+        }
         val manager = MachineManager<String>()
-        manager.shutdownOrFail()
-        manager.shutdownOrFail() // 2 回呼んでもよい
+        try {
+            manager.shutdownOrFail()
+            manager.shutdownOrFail() // 2 回呼んでもよい
+        } finally {
+            // 1 回目で落ちた（割り込まれた）ときも、期限つきで終わりを待ってスレッドを残さない（止まり切っていればすぐ返る）
+            awaitInCleanup({ "MachineManager が止まらない: $manager" }, CLEANUP_WAIT_MILLIS) { manager.shutdown(it) }
+        }
     }
 
     @Test
@@ -515,5 +527,25 @@ class UnboundedWaitTest {
         val e = assertThrows<AssertionError> { lock.awaitAcquirable("持ったまま死んだ", reportAfterMillis = 1) }
         assertTrue(e.message!!.contains("停止") && e.message!!.contains("UnboundedWaitTest-dead-owner"), e.message)
         assertTrue(e.message!!.contains("持ったまま死んだ"), e.message)
+    }
+
+    @Test
+    fun `lockOrFailは取ったまま返し、lockUnlessOwnerDiedは持ったまま死んだ持ち主を取らずに知らせる`() {
+        val lock = ReentrantLock()
+        lock.lockOrFail()
+        try {
+            assertTrue(lock.isHeldByCurrentThread, "取ったまま返す")
+        } finally {
+            lock.unlock()
+        }
+        val dead = ReentrantLock()
+        val owner = Thread({ dead.lock() }, "UnboundedWaitTest-dead-owner-2")
+        owner.start()
+        owner.joinOrFail()
+        val stopped = dead.lockUnlessOwnerDied("持ったまま死んだ", reportAfterMillis = 1)
+        assertTrue(stopped != null && stopped.contains("停止") && stopped.contains("UnboundedWaitTest-dead-owner-2"), stopped)
+        assertFalse(dead.isHeldByCurrentThread, "取らずに返す")
+        val e = assertThrows<AssertionError> { dead.lockOrFail("持ったまま死んだ", reportAfterMillis = 1) }
+        assertTrue(e.message!!.contains("UnboundedWaitTest-dead-owner-2"), e.message)
     }
 }

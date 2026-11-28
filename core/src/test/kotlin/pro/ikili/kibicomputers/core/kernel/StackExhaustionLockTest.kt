@@ -32,7 +32,6 @@ import pro.ikili.kibicomputers.core.runtime.WasmValueType
 import java.time.Duration
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -799,7 +798,7 @@ class StackExhaustionLockTest {
                     false
                 }
             }
-            assertTrue(m.lock.tryLock(stackHeadroomWait(10_000), TimeUnit.MILLISECONDS), "マシンのロックが放されていない: ${m.lock}")
+            m.lock.lockOrFail("マシンのロックが放されていない")
             val observed = try {
                 m.state
             } finally {

@@ -507,19 +507,41 @@ internal fun MachineSaveStore.closeOrFail(message: String = "保存の置き場�
 /**
  * テストのスレッドがこのロックを取れるまで待ち、取れたらすぐ放す（#980。`assertTrue(lock.tryLock(5, SECONDS))` の短い期限で合否を決めない形）。
  *
- * 最大 [LOCK_PROBE_MILLIS] ずつ取りに行くのを繰り返す（待ち行列に残り続けない）。[reportAfterMillis] を過ぎたら、持ち主のスレッドを 1 回調べる:
- * 持ち主がもう生きていなければ（持ったまま死んだ。もう誰も放さない。ただし放して終えた直後の競合を除くため、取り直して、持ち主を読み直してから判定する）、停止として [message] と持ち主を付けてその場で落とす。
- * 生きていれば、遅れとして [SLOW_WAIT_MARKER] の行で 1 回報告して（持ち主のスタックも付ける）、待ち続ける。
- * 持ち主は `ReentrantLock.toString()` の `Locked by thread <名前>` から読む（`getOwner` は protected で、java.base は反射に開いていない）。
+ * 待ち方と、持ち主が持ったまま死んでいたときの停止の判定は [lockUnlessOwnerDied] と同じ。死んでいれば、停止として [message] と持ち主を付けて落とす。
  * 割り込まれたら [failOnInterrupt] の説明で落ちる。割り込みのフラグが立ったまま呼ばれたら、[cleanupWaitIfInterrupted] で期限つきで待って返す
  */
 internal fun ReentrantLock.awaitAcquirable(message: String = "ロックが取れない", reportAfterMillis: Long = SLOW_API_WAIT_MILLIS) {
-    val describe = { "$message: $this" }
     val probe = { millis: Long -> tryLock(millis, TimeUnit.MILLISECONDS).also { if (it) unlock() } }
-    if (cleanupWaitIfInterrupted(describe, timedWait = probe)) return
+    if (cleanupWaitIfInterrupted({ "$message: $this" }, timedWait = probe)) return
+    lockOrFail(message, reportAfterMillis)
+    unlock()
+}
+
+/**
+ * テストのスレッドがこのロックを取れるまで待ち、取ったまま返す（#980。取ったまま状態を読む `assertTrue(lock.tryLock(5, SECONDS))` の代わり）。
+ *
+ * 持ち主が持ったまま死んでいれば、停止として [message] と持ち主を付けて落とす（[lockUnlessOwnerDied]）。呼び手は `finally` で `unlock()` する
+ */
+internal fun ReentrantLock.lockOrFail(message: String = "ロックが取れない", reportAfterMillis: Long = SLOW_API_WAIT_MILLIS) {
+    lockUnlessOwnerDied(message, reportAfterMillis)?.let { fail(it) }
+}
+
+/**
+ * テストのスレッドがこのロックを取れるまで待ち、取れたら取ったまま `null` を返す（#980。壁時計の短い期限で合否を決めない）。
+ *
+ * 最大 [LOCK_PROBE_MILLIS] ずつ取りに行くのを繰り返す（待ち行列に残り続けない）。[reportAfterMillis] を過ぎたら、持ち主のスレッドを 1 回調べる:
+ * 持ち主がもう生きていなければ（持ったまま死んだ。もう誰も放さない。ただし放して終えた直後の競合を除くため、取り直して、持ち主を読み直してから判定する）、
+ * 取らずに、停止の説明（[message] と持ち主）を返す。診断の行を先に出してから落としたい呼び手（勘定を読むテスト）は、それを見て自分で落とす。
+ * 生きていれば、遅れとして [SLOW_WAIT_MARKER] の行で 1 回報告して（持ち主のスタックも付ける）、待ち続ける。
+ * 持ち主は `ReentrantLock.toString()` の `Locked by thread <名前>` から読む（`getOwner` は protected で、java.base は反射に開いていない）。
+ * 割り込まれたら（フラグが立ったまま呼ばれたときも）[failOnInterrupt] の説明で落ちる
+ */
+internal fun ReentrantLock.lockUnlessOwnerDied(message: String = "ロックが取れない", reportAfterMillis: Long = SLOW_API_WAIT_MILLIS): String? {
+    val describe = { "$message: $this" }
+    val probe = { failOnInterrupt(describe) { tryLock(LOCK_PROBE_MILLIS, TimeUnit.MILLISECONDS) } }
     val start = System.nanoTime()
     var checked = false
-    while (!failOnInterrupt(describe) { probe(LOCK_PROBE_MILLIS) }) {
+    while (!probe()) {
         val elapsed = (System.nanoTime() - start) / 1_000_000
         if (checked || elapsed <= reportAfterMillis) continue
         var owner = lockOwnerName(this)
@@ -527,18 +549,17 @@ internal fun ReentrantLock.awaitAcquirable(message: String = "ロックが取れ
         if (owner != null && ownerThreads.isEmpty()) {
             // 持ち主がふつうにロックを放してスレッドを終えた直後かもしれない（名前を読んでからスレッドを調べるまでの間に起きうる）。
             // もう 1 回取りに行き、取れたら終わり。取れず、ロックの持ち主を読み直しても生きたスレッドがいないときだけ、持ったまま死んだとみなす
-            if (failOnInterrupt(describe) { probe(LOCK_PROBE_MILLIS) }) return
+            if (probe()) return null
             owner = lockOwnerName(this)
             if (owner == null) continue
             ownerThreads = liveThreadsNamed(owner)
-            if (ownerThreads.isEmpty()) {
-                fail("停止: 持ち主のスレッド $owner が、ロックを持ったまま終わっている: ${describe()}")
-            }
+            if (ownerThreads.isEmpty()) return "停止: 持ち主のスレッド $owner が、ロックを持ったまま終わっている: ${describe()}"
         }
         checked = true
         val stacks = ownerThreads.joinToString("\n") { t -> "  ${t.name}\n" + t.stackTrace.take(12).joinToString("\n") { "    at $it" } }
         reportSlowWait("$elapsed ms を超えた: ${describe()}" + if (stacks.isEmpty()) "" else "\n持ち主:\n$stacks")
     }
+    return null
 }
 
 /**
@@ -569,7 +590,7 @@ internal fun shutdownWorkersOrFail(workers: WorkerPool, executor: ExecutorServic
  */
 internal const val CLOSE_FIRST_WAIT_MILLIS = 20_000L
 
-/** [ReentrantLock.awaitAcquirable] が 1 回に取りに行く上限 */
+/** [ReentrantLock.lockUnlessOwnerDied] が 1 回に取りに行く上限 */
 internal const val LOCK_PROBE_MILLIS = 200L
 
 /** 名前が [name] の、生きているスレッド（[name] が `null` なら空）。同じ名前のスレッドが別にいると、持ち主の死は見つけられない（外側の上限まで待つ） */
