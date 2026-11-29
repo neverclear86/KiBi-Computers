@@ -134,9 +134,10 @@ class CompileWorkTest {
         val fields = 10
         val cost = structCost(fields)
         // block (result (ref null 0)) (local.get 0) (i32.const 0) (br_if 0) end drop:
-        // ブロックの入口の型 1 回、分岐の行き先の型 1 回（捨てる値はない）、drop 1 回。分岐の命令はスタックの高さ（1）ぶんのフレーム
+        // ブロックの入口の型 1 回、分岐の行き先の型 1 回（捨てる値はない）、drop 1 回。分岐の命令はスタックの高さ（1）ぶんのフレームと、
+        // ローカル変数（引数 1 つ）ぶんのフレーム
         val wasm = module(fields, intArrayOf(0x02, 0x63, 0x00, 0x20, 0x00, 0x41, 0x00, 0x0D, 0x00, 0x0B, 0x1A), 3)
-        assertEquals(3 * (3 * cost + CompileWork.FRAME), estimate(wasm))
+        assertEquals(3 * (3 * cost + CompileWork.FRAME + CompileWork.LOCAL_ENTER + CompileWork.LOCAL_BRANCH), estimate(wasm))
     }
 
     @Test
@@ -163,8 +164,8 @@ class CompileWorkTest {
         val fields = 10
         val cost = structCost(fields)
         val wasm = module(fields, intArrayOf(0x02, 0x63, 0x00, 0x00, 0x20, 0x00, 0x1A, 0x02, 0x40, 0x0B, 0x0B, 0x1A), 4)
-        // ブロックの入口の型 1 回と、終わりの後の drop 1 回（戻り値を積み直すのは COPY 1 つ）
-        assertEquals(4 * (2 * cost + CompileWork.COPY), estimate(wasm))
+        // ブロックの入口の型 1 回と、終わりの後の drop 1 回（戻り値を積み直すのは COPY 1 つ）。入口のローカル変数（引数 1 つ）ぶんのフレーム
+        assertEquals(4 * (2 * cost + CompileWork.COPY + CompileWork.LOCAL_ENTER), estimate(wasm))
     }
 
     @Test
@@ -188,6 +189,9 @@ class CompileWorkTest {
             "ref.is_null" to intArrayOf(0x20, 0x00, 0xD1, 0x1A),
             // 空のブロックの中で (ref null %s) を積んだまま抜ける br_if（DROP_KEEP がその値を捨てる）。値の型のブロックは検証の手間で数える
             "br_if" to intArrayOf(0x02, 0x40, 0x20, 0x00, 0x41, 0x00, 0x0D, 0x00, 0x1A, 0x0B),
+            // 即値が抽象の型（none）でも、Endive はスタックにある元の型（struct への参照）を作り直す（`Emitters.isSourceGcRef`）
+            "ref.test" to intArrayOf(0x20, 0x00, 0xFB, 0x14, 0x71, 0x1A),
+            "ref.cast" to intArrayOf(0x20, 0x00, 0xFB, 0x17, 0x71, 0x1A),
         )
         for ((name, body) in shapes) {
             val wasm = module(10_000, body, 5_000)
@@ -206,6 +210,206 @@ class CompileWorkTest {
             val wasm = deepStack(10_000, body, 10_000)
             assertCompileWork(assertThrows({ name }) { Program.load(runtime, wasm, ModuleLimits.DEFAULT) })
         }
+        // スタックの高さ 0 でも、ローカル変数が多ければ、ブロック・分岐・if のたびに ASM のフレームがローカルの数ぶん回る
+        // （守りがなければ、ローカル 50,000 個で 5,000 回並べるだけで、手元のコンパイルが 1〜3 秒かかる形）
+        val locals = "i32 ".repeat(40_000)
+        for ((name, body) in mapOf("br_if" to "(br_if 0 (i32.const 0)) ", "if" to "(if (i32.const 0) (then)) ", "block" to "(block) ")) {
+            val wasm = wat("(module (func (local $locals) ${body.repeat(8_000)}))")
+            assertCompileWork(assertThrows({ name }) { Program.load(runtime, wasm, ModuleLimits.DEFAULT) })
+            assertCompileWork(assertThrows({ name }) { Program.loadMetered(runtime, wasm, ModuleLimits.DEFAULT) })
+        }
+    }
+
+    @Test
+    fun `ref_testとref_castは、即値が抽象の型でもスタックにある元の型を数える`() {
+        val cost = structCost(10)
+        fun body(vararg op: Int) = module(10, intArrayOf(0x20, 0x00, *op, 0x1A), 5)
+        // 即値が none（0）: 元の型の分だけ
+        assertEquals(5 * cost, estimate(body(0xFB, 0x14, 0x71))) // ref.test (ref none)
+        assertEquals(5 * cost, estimate(body(0xFB, 0x15, 0x71))) // ref.test (ref null none)
+        assertEquals(5 * cost, estimate(body(0xFB, 0x16, 0x71))) // ref.cast (ref none)
+        assertEquals(5 * cost, estimate(body(0xFB, 0x17, 0x71))) // ref.cast (ref null none)
+        // 即値が型 0: 元の型と即値の型。ref.cast の結果は型 0 への参照なので、drop でもう 1 回
+        assertEquals(5 * 2 * cost, estimate(body(0xFB, 0x14, 0x00))) // ref.test (ref 0)
+        assertEquals(5 * 2 * cost, estimate(body(0xFB, 0x15, 0x00))) // ref.test (ref null 0)
+        assertEquals(5 * 3 * cost, estimate(body(0xFB, 0x16, 0x00))) // ref.cast (ref 0)
+        assertEquals(5 * 3 * cost, estimate(body(0xFB, 0x17, 0x00))) // ref.cast (ref null 0)
+    }
+
+    @Test
+    fun `ローカル変数の数は、ブロック・分岐・ifのたびに数える`() {
+        val locals = 1_000L
+        fun fn(body: String) = wat("(module (func (local ${"i32 ".repeat(locals.toInt())}) ${body.repeat(5)}))")
+        assertEquals(5 * CompileWork.LOCAL_ENTER * locals, estimate(fn("(block) ")))
+        assertEquals(5 * CompileWork.LOCAL_ENTER * locals, estimate(fn("(loop) ")))
+        // br_if は、行き先（関数）へのフレーム 1 つ。スタックの高さは 0
+        assertEquals(5 * CompileWork.LOCAL_BRANCH * locals, estimate(fn("(br_if 0 (i32.const 0)) ")))
+        // ブロックの中から外のブロックへの br_if: ブロックに入るぶんと、分岐ぶん
+        assertEquals(5 * (CompileWork.LOCAL_ENTER + CompileWork.LOCAL_BRANCH) * locals, estimate(fn("(block (br_if 0 (i32.const 0))) ")))
+        // if は、ブロックに入るぶんに、条件の分岐の行き先のぶんを足す。else があっても同じ（スタックの高さは 0）
+        assertEquals(5 * (CompileWork.LOCAL_ENTER + CompileWork.LOCAL_IF_EXTRA) * locals, estimate(fn("(if (i32.const 0) (then)) ")))
+        assertEquals(5 * (CompileWork.LOCAL_ENTER + CompileWork.LOCAL_IF_EXTRA) * locals, estimate(fn("(if (i32.const 0) (then) (else)) ")))
+        // 引数もローカルのうち。ローカルのない関数は 0
+        assertEquals(5 * CompileWork.LOCAL_ENTER * 3, estimate(wat("(module (func (param i32 i32 i32) ${"(block) ".repeat(5)}))")))
+        assertEquals(0, estimate(wat("(module (func ${"(block) (br_if 0 (i32.const 0)) ".repeat(5)}))")))
+    }
+
+    @Test
+    fun `table_growとtable_fillは、積んだ参照の型を数える`() {
+        val cost = structCost(10)
+        val table = "(type %s (struct ${"(field i32) ".repeat(10)})) (table %t 1 (ref null %s))"
+        // 値（参照）、増やす数 → table.grow → 前の大きさ（i32。drop は 0）
+        val grow = wat("(module $table (func (param (ref null %s)) ${"(drop (table.grow %t (local.get 0) (i32.const 1))) ".repeat(3)}))")
+        assertEquals(3 * cost, estimate(grow))
+        // 開始、値（参照）、数
+        val fill = wat("(module $table (func (param (ref null %s)) ${"(table.fill %t (i32.const 0) (local.get 0) (i32.const 1)) ".repeat(3)}))")
+        assertEquals(3 * cost, estimate(fill))
+    }
+
+    @Test
+    fun `try_tableは、下の値と値の型とcatchの数で数え、中身がなければ飛ばす`() {
+        // 高さ 3 の i32 を積んでから、catch が 1 つ・2 つの try_table。ローカルはない
+        val push3 = "(i32.const 0) (i32.const 0) (i32.const 0) "
+        val pop3 = "(drop) (drop) (drop) "
+        val h = 3L
+        fun fn(catches: String, inner: String) =
+            wat("(module (tag %tg) (func $push3 (block (try_table $catches $inner)) $pop3))")
+        val oneCatch = fn("(catch_all 0)", "(i32.const 0) (drop)")
+        assertEquals(CompileWork.COPY * h + (CompileWork.TRY_PASSES + 1) * CompileWork.UNWIND * h + CompileWork.COPY * h, estimate(oneCatch))
+        val twoCatches = fn("(catch %tg 0) (catch_all 0)", "(i32.const 0) (drop)")
+        assertEquals(CompileWork.COPY * h + (CompileWork.TRY_PASSES + 2) * CompileWork.UNWIND * h + CompileWork.COPY * h, estimate(twoCatches))
+        // 中身のない try_table は、Endive が END ごと飛ばす: 外のブロックに入るぶんだけ
+        assertEquals(CompileWork.COPY * h, estimate(fn("(catch_all 0)", "")))
+        // 下の値が struct への参照なら、型を作り直す手間（累積和）も足す。引数 1 つのローカルのぶんのフレームも付く
+        val cost = structCost(10)
+        val refs = wat(
+            """
+            (module (tag %tg) (type %s (struct ${"(field i32) ".repeat(10)}))
+              (func (param (ref null %s))
+                (local.get 0) (local.get 0) (local.get 0)
+                (block (try_table (catch_all 0) (i32.const 0) (drop)))
+                (drop) (drop) (drop)))
+            """.trimIndent(),
+        )
+        val enter = CompileWork.COPY * h + CompileWork.LOCAL_ENTER
+        val tryTable = (CompileWork.TRY_PASSES + 1) * (CompileWork.UNWIND * h + 3 * cost) + CompileWork.LOCAL_BRANCH
+        assertEquals(enter + tryTable + enter + 3 * cost, estimate(refs))
+    }
+
+    @Test
+    fun `loopへの分岐は引数を残し、br_tableは行き先ごとに数える`() {
+        // loop (param i32) への br_if: 引数 1 つを運び、上の値を捨てる。スタックは [引数, 0, 0] で高さ 3、行き先の入口は 1
+        val loop = wat(
+            """
+            (module (func (result i32)
+              (i32.const 0)
+              (loop (param i32) (result i32)
+                (i32.const 0) (i32.const 0) (i32.const 1) (br_if 0) (drop) (drop))))
+            """.trimIndent(),
+        )
+        assertEquals(CompileWork.COPY * 1 + CompileWork.FRAME * 3 + CompileWork.UNWIND * 3, estimate(loop))
+        // br_table は、同じ行き先を 1 回にまとめて数える（0 1 0 で 2 つ）。条件を除いた高さ 6 のうち、入口の高さ 4 より上の 2 つを捨てる
+        val table = wat(
+            """
+            (module (func
+              (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)
+              (block (block
+                (i32.const 0) (i32.const 0) (i32.const 0)
+                (br_table 0 1 0)))
+              (drop) (drop) (drop) (drop)))
+            """.trimIndent(),
+        )
+        val branch = CompileWork.FRAME * 6 + CompileWork.UNWIND * 2
+        assertEquals(2 * CompileWork.COPY * 4 + 2 * branch, estimate(table))
+    }
+
+    @Test
+    fun `br_on_nullとbr_on_non_nullとref_as_non_nullは、参照の型を数える`() {
+        val cost = structCost(10)
+        val struct = "(type %s (struct ${"(field i32) ".repeat(10)}))"
+        // ref.as_non_null は 2 回、drop で 1 回
+        assertEquals(3 * cost, estimate(wat("(module $struct (func (param (ref null %s)) (drop (ref.as_non_null (local.get 0)))))")))
+        // br_on_null: 3 回、drop で 1 回。ブロック（引数 1 つのローカル）に入るぶんと、分岐のフレーム
+        val onNull = wat("(module $struct (func (param (ref null %s)) (block (br_on_null 0 (local.get 0)) (drop))))")
+        assertEquals(CompileWork.LOCAL_ENTER + 4 * cost + CompileWork.LOCAL_BRANCH, estimate(onNull))
+        // br_on_non_null: 2 回。値の型のブロックの入口と、そこへの分岐のたびに型 1 回。戻り値を積み直すところは COPY、drop で 1 回。
+        // 分岐が運ぶ参照は、スタックに積んだまま（高さ 1）で数える
+        val onNonNull = wat(
+            "(module $struct (func (param (ref null %s)) (drop (block (result (ref %s)) (br_on_non_null 0 (local.get 0)) (unreachable)))))",
+        )
+        val frame = CompileWork.FRAME + CompileWork.LOCAL_BRANCH
+        assertEquals(cost + CompileWork.LOCAL_ENTER + 2 * cost + frame + cost + CompileWork.COPY + cost, estimate(onNonNull))
+    }
+
+    @Test
+    fun `br_on_castとbr_on_cast_failは、元の型と先の型を数える`() {
+        // 型 0（10 フィールド）と、その subtype の型 1（11 フィールド）。元の型と先の型の大きさが違うので、取り違えを見分けられる
+        val s = structCost(10)
+        val t = structCost(11)
+        val types = "(type %s (sub (struct ${"(field i32) ".repeat(10)}))) (type %t (sub %s (struct ${"(field i32) ".repeat(11)})))"
+        val frame = CompileWork.FRAME + CompileWork.LOCAL_BRANCH
+        val enter = CompileWork.LOCAL_ENTER
+        // br_on_cast: 行き先のブロックは (ref %t)。元の型 + 先の型、分岐の行き先の型、落ちる側（(ref null %s)）の drop、
+        // ブロックの終わりで積み直す (ref %t) の drop
+        val cast = wat(
+            "(module $types (func (param (ref null %s)) (drop (block (result (ref %t)) (br_on_cast 0 (ref null %s) (ref %t) (local.get 0)) (drop) (unreachable)))))",
+        )
+        assertEquals(t + enter + (s + t) + frame + t + s + CompileWork.COPY + t, estimate(cast))
+        // br_on_cast_fail: 行き先のブロックは (ref null %s)、落ちる側は (ref %t)
+        val fail = wat(
+            "(module $types (func (param (ref null %s)) (drop (block (result (ref null %s)) (br_on_cast_fail 0 (ref null %s) (ref %t) (local.get 0)) (drop) (unreachable)))))",
+        )
+        assertEquals(s + enter + (s + t) + frame + s + t + CompileWork.COPY + s, estimate(fail))
+    }
+
+    @Test
+    fun `elseのあるifは、elseの入口に引数の手間を戻す`() {
+        val cost = structCost(10)
+        val wasm = wat(
+            """
+            (module (type %s (struct ${"(field i32) ".repeat(10)}))
+              (func (param (ref null %s))
+                (local.get 0) (i32.const 1)
+                (if (param (ref null %s)) (result i32)
+                  (then (drop) (i32.const 0))
+                  (else (drop) (i32.const 1)))
+                (drop)))
+            """.trimIndent(),
+        )
+        // 入口（スタックの値 1 つ + 引数の保存 1 つ）、if の分（else があれば COPY をもう 1 つ）、then の drop と else の drop（引数を戻してあるので、
+        // どちらも参照の型を数える）。ローカルは引数 1 つ
+        val enter = CompileWork.COPY + CompileWork.LOCAL_ENTER + CompileWork.COPY
+        val ifExtra = CompileWork.IF_EXTRA + CompileWork.LOCAL_IF_EXTRA + CompileWork.COPY
+        assertEquals(enter + ifExtra + 2 * cost, estimate(wasm))
+    }
+
+    @Test
+    fun `インタプリタに回す関数は数えず、型を追えない命令は関数の残りを命令の数の2乗で数える`() {
+        val wasm = module(10, intArrayOf(0x20, 0x00, 0x1A), 7)
+        val work = estimate(wasm)
+        assertEquals(7 * structCost(10), work)
+        assertEquals(0, CompileWork.estimate(Parser.parse(wasm), setOf(0), Long.MAX_VALUE))
+        // 関数の番号は import を含める。import の関数が 1 つあれば、本体の関数は 1 番
+        val withImport = wat(
+            "(module (import \"m\" \"f\" (func)) (type %s (struct ${"(field i32) ".repeat(10)})) (func (param (ref null %s)) (drop (local.get 0))))",
+        )
+        assertEquals(structCost(10), estimate(withImport))
+        assertEquals(structCost(10), CompileWork.estimate(Parser.parse(withImport), setOf(0), Long.MAX_VALUE))
+        assertEquals(0, CompileWork.estimate(Parser.parse(withImport), setOf(1), Long.MAX_VALUE))
+        // SIMD の命令（v128.const）は型を追えない: 手前の 2 命令は数え（0）、v128.const から後ろ（END を含む）を、命令の数 n の 2 乗で数える
+        val simd = wat("(module (func (i32.const 0) (drop) (v128.const i64x2 0 0) (drop)))")
+        val n = Parser.parse(simd).codeSection().functionBodies()[0].instructions().size.toLong()
+        assertEquals((n - 2) * n * CompileWork.UNWIND, estimate(simd))
+        assertEquals(0, CompileWork.estimate(Parser.parse(simd), setOf(0), Long.MAX_VALUE))
+    }
+
+    @Test
+    fun `上限なしなら見積もらず、通す`() {
+        val wasm = module(2_000, intArrayOf(0x20, 0x00, 0x1A), 500)
+        val work = estimate(wasm)
+        assertTrue(work > 10_000_000, "$work")
+        assertCompileWork(assertThrows { Program.load(runtime, wasm, ModuleLimits(maxCompileWork = 10_000_000)) })
+        assertDoesNotThrow { Program.load(runtime, wasm, ModuleLimits(maxCompileWork = Long.MAX_VALUE)) }
     }
 
     @Test
@@ -258,12 +462,12 @@ class CompileWorkTest {
     }
 
     @Test
-    fun `luaの見積もりは既定の上限の1パーセントに届かない`() {
+    fun `luaの見積もりは既定の上限の5パーセントに届かない`() {
         val lua = requireNotNull(javaClass.getResourceAsStream("/kibicomputers/wasm/lua.wasm")) { "lua.wasm がない" }.use { it.readBytes() }
         val injected = Instrumentation.applyDetailed(lua, WasiP1.WAIT_IMPORTS).bytes
         val work = estimate(injected)
         println("#1079 lua.wasm（挿入・変換の後）のコンパイルの手間の見積もり: $work")
-        assertTrue(work < ModuleLimits.DEFAULT.maxCompileWork / 100, "$work")
+        assertTrue(work < ModuleLimits.DEFAULT.maxCompileWork / 20, "$work")
         assertDoesNotThrow { Program.loadMetered(runtime, lua, ModuleLimits.DEFAULT, WasiP1.WAIT_IMPORTS) }
     }
 }

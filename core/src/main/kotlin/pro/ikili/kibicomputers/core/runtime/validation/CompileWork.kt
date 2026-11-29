@@ -20,12 +20,16 @@ import run.endive.wasm.types.ValType
  *
  * - **型の大きさ（A）**: 具体的な型への参照の型を作り直すたび（`ValType.resolve`）に、参照先の `SubType.hashCode()` を取り直す（覚えない）。
  *   struct ならフィールドの数、関数の型なら引数と戻り値の数に比例する。`drop`・`select`・`local.tee`・`ref.is_null`・`ref.as_non_null`・
- *   `br_on_*`・`table.*`・`ref.null`・`ref.func`・`ref.cast`、GC の命令、値の型のブロック（の入口と、そこへの分岐のたび）、分岐の `DROP_KEEP`・
- *   try_table の退避（スタックの値のぶん）で起きる
+ *   `br_on_*`・`table.*`・`ref.null`・`ref.func`、`ref.test`・`ref.cast`（即値の型に加えて、スタックにある元の型も作り直す。
+ *   `Emitters.isSourceGcRef`）、GC の命令、値の型のブロック（の入口と、そこへの分岐のたび）、分岐の `DROP_KEEP`・try_table の退避
+ *   （スタックの値のぶん）で起きる
  * - **スタックの高さ（B）**: block・loop・if・try_table に入るたびにスタック全体を写し（`TypeStack.enterScope`。else のある if はもう 1 回）、
  *   値を運ぶ分岐は行き先より上の値を全部捨てる命令（`DROP_KEEP`。値ごとに JVM の pop を出す）を作り、try_table は下の値を全部退避する
  *   （`TRY_SAVE_STACK`・`TRY_RESTORE_STACK`、catch ごとの `DROP_KEEP`）。ラベルのたびに ASM がスタック全体のフレームを作る。GC の型と関係なく、
  *   i32 だけでも起きる
+ * - **ローカル変数の数（C）**: JVM のフレームはスタックとローカルの両方を持つ。Endive は `ClassWriter.COMPUTE_FRAMES` で、関数の入口で
+ *   全部のローカルを初期化するので、ブロック・分岐・if のたびに ASM の `Frame.merge` がローカルの数ぶん回る（`maxLocalsPerFunction` は
+ *   50,000）。スタックの高さ 0 の i32 だけでも起きる
  *
  * ここでは、パースと検証を通った Endive のモジュールを、`WasmAnalyzer` と同じ順で読み（届かない場所の飛ばし方も同じ）、スタックの各段の
  * 「型を作り直す手間」を累積和で持つ。分岐・try_table の手間は累積和の差で O(1) に引くので、見積もり自体はふつう命令の数に比例し、
@@ -47,6 +51,15 @@ internal object CompileWork {
 
     /** 分岐の命令の、スタックの値 1 つあたりの手間（行き先のラベルのフレーム） */
     const val FRAME: Long = 5
+
+    /** ブロック・loop・try_table に入るとき、ローカル変数 1 つあたりの ASM のフレームの手間（C） */
+    const val LOCAL_ENTER: Long = 3
+
+    /** if に入るとき、[LOCAL_ENTER] に足す、ローカル変数 1 つあたりの手間（条件の分岐の行き先のフレーム） */
+    const val LOCAL_IF_EXTRA: Long = 7
+
+    /** 分岐の命令（`br_table` は行き先ごと、try_table は catch ごと）の、ローカル変数 1 つあたりの手間（行き先のラベルのフレーム） */
+    const val LOCAL_BRANCH: Long = 5
 
     /** 分岐の `DROP_KEEP`・try_table の退避で、運ぶ・捨てる値 1 つの手間（型を作り直す手間は別に足す） */
     const val UNWIND: Long = 50
@@ -274,7 +287,7 @@ internal object CompileWork {
 
         private fun enter(ins: AnnotatedInstruction, loop: Boolean, saveParams: Boolean) {
             val (params, results, typeWork) = blockType(ins.operand(0))
-            add(COPY * height + typeWork)
+            add(COPY * height + typeWork + LOCAL_ENTER * locals.size)
             val saved = if (saveParams && params.isNotEmpty()) {
                 add(COPY * params.size)
                 LongArray(params.size) { weights[height - params.size + it] }
@@ -286,7 +299,7 @@ internal object CompileWork {
 
         /** 外から数えて [depth] 番目のブロックへの分岐（`WasmAnalyzer.unwindStack`）。スタックは分岐が運ぶ値を積んだ形で呼ぶ */
         private fun branch(depth: Long) {
-            add(FRAME * height)
+            add(FRAME * height + LOCAL_BRANCH * locals.size)
             val frame = frames.getOrNull(frames.size - 1 - depth.toInt()) ?: return
             add(frame.typeWork)
             val keep = if (frame.loop) frame.params.size else frame.results.size
@@ -310,7 +323,7 @@ internal object CompileWork {
                     enter(ins, loop = false, saveParams = hasElse)
                     // if は block より重い（手元で、スタックの値 1 つあたり、else がなければ約 15 ナノ秒、あれば約 20 ナノ秒。block は約 2.5）。
                     // 条件の分岐の行き先のラベルのフレームと、else のある if は両方の側のためにスタックをもう 1 回写す（`TypeStack.pushTypes`）
-                    add(IF_EXTRA * height)
+                    add(IF_EXTRA * height + LOCAL_IF_EXTRA * locals.size)
                     if (hasElse) add(COPY * height)
                 }
                 OpCode.ELSE -> {
@@ -327,7 +340,7 @@ internal object CompileWork {
                     // 中身のない try_table は、Endive が END ごと飛ばす
                     if (list.getOrNull(idx + 1)?.opcode() == OpCode.END) return idx + 2
                     val catches = ins.catches()?.size ?: 0
-                    add((TRY_PASSES + catches) * (UNWIND * height + prefix[height]))
+                    add((TRY_PASSES + catches) * (UNWIND * height + prefix[height]) + LOCAL_BRANCH * catches * locals.size)
                     enter(ins, loop = false, saveParams = false)
                 }
                 OpCode.END -> {
@@ -453,14 +466,15 @@ internal object CompileWork {
                     push(if (cast) w1 else w2)
                 }
                 OpCode.CAST_TEST, OpCode.CAST_TEST_NULL -> {
-                    pop()
+                    // Endive は、即値の型に加えて、スタックにある元の型も作り直す（`Emitters.isSourceGcRef`）。即値が抽象の型（none）でも 0 ではない
+                    val source = pop()
                     val w = heapCost(ins.operand(0))
-                    add(w)
+                    add(source + w)
                     push(w)
                 }
                 OpCode.REF_TEST, OpCode.REF_TEST_NULL -> {
-                    pop()
-                    add(heapCost(ins.operand(0)))
+                    val source = pop()
+                    add(source + heapCost(ins.operand(0)))
                     push(0L)
                 }
                 OpCode.STRUCT_NEW -> {
