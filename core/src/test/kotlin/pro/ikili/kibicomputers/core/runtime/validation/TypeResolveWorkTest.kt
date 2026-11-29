@@ -260,9 +260,10 @@ class TypeResolveWorkTest {
 
     @Test
     fun `最悪の形は、Endiveのparseに入る前に既定の上限で断る`() {
-        // 10,000 フィールドの struct を、型のセクションの中の 99 個の struct（それぞれ 10,000 フィールド）の全部のフィールドで指す
-        // （フィールドの数の合計は上限ちょうどの 10^6）。約 3 MB で、見積もりは約 2 × 10^11（Endive の parse 1 回で数分かかる形）
-        val wasm = TypeResolveShapes.typeRefs(10_000, 99, 10_000)
+        // 500 フィールドの struct を、型のセクションの中の 1,000 個の struct（それぞれ 100 フィールド）の全部のフィールドで指す。約 300 KB で、
+        // 見積もりは約 10^9（上限 10^8 の 10 倍）。型との比べ 1 回の手間（#1038）が既定の上限 100,000 に収まる形にする
+        // （フィールドが多い struct を多くのフィールドから指す形は、型の解決の手間より先に比べの手間の確かめが断る）
+        val wasm = TypeResolveShapes.typeRefs(500, 1_000, 100)
         val atCreation = CountingClock().also { it.deadline() }.calls
         val clock = CountingClock()
         assertResolveWork(assertThrows { ModulePrescan.check(wasm, ModuleLimits.DEFAULT, clock.deadline()) })
@@ -276,7 +277,7 @@ class TypeResolveWorkTest {
         val heavy = listOf(
             TypeResolveShapes.localGroups(10_000, 100_000),
             TypeResolveShapes.globals(10_000, 10_000),
-            TypeResolveShapes.funcTypeRefs(1_000_000, 10_000),
+            TypeResolveShapes.funcTypeRefs(1_000, 10_000, 2),
         )
         for (h in heavy) assertResolveWork(assertThrows { ModulePrescan.check(h, ModuleLimits.DEFAULT, null) })
     }

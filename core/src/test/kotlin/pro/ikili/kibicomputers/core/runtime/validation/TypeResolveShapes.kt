@@ -81,14 +81,16 @@ internal object TypeResolveShapes {
         return WasmBin.module(1 to types(fields), 6 to s)
     }
 
-    /** 型 0 を引数 [params] 個の関数の型にし、型 1 の struct のフィールド [refs] 個から `(ref null 0)` で指す */
-    fun funcTypeRefs(params: Int, refs: Int): ByteArray {
-        val s = WasmBin().u(2)
+    /** 型 0 を引数 [params] 個の関数の型にし、型 1〜[structs] の struct それぞれのフィールド [refs] 個から `(ref null 0)` で指す */
+    fun funcTypeRefs(params: Int, refs: Int, structs: Int = 1): ByteArray {
+        val s = WasmBin().u(1L + structs)
         s.b(0x60).u(params.toLong())
         repeat(params) { s.b(0x7F) }
         s.b(0x00)
-        s.b(0x5F).u(refs.toLong())
-        repeat(refs) { s.b(0x63, 0x00, 0x00) }
+        repeat(structs) {
+            s.b(0x5F).u(refs.toLong())
+            repeat(refs) { s.b(0x63, 0x00, 0x00) }
+        }
         return WasmBin.module(1 to s)
     }
 }
