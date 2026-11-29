@@ -1035,6 +1035,77 @@ class ComponentLoaderTest {
         }
     }
 
+    /**
+     * 鎖の `$U(d-1)` のインスタンスを export するコンポーネント `$c` を [n] 個の名前で並べた `$bag` を、空のコンポーネント型を [n] 個
+     * export するインスタンス型 `$IT` を付けて export する（#1077 のレビュー。渡す側が重く、付けた型の側が軽い形）。[wrap] なら、
+     * 並びを `(instance $outer (export "x" (instance $bag)))` で 1 段包み、`$IT` のインスタンスを export するインスタンス型を付ける
+     */
+    private fun heavyBagTypedExports(r: Int, d: Int, n: Int, wrap: Boolean): String {
+        val names = (0 until n).map { "c$it" }
+        val bag = "(type \$CX (component (alias outer 1 \$U${d - 1} (type \$u)) (export \"u\" (instance (type \$u))))) " +
+            "(type \$E (component)) " +
+            "(type \$IT (instance (alias outer 1 \$E (type \$e)) " +
+            names.joinToString(" ") { "(export \"$it\" (component (type \$e)))" } + ")) " +
+            "(import \"c\" (component \$c (type \$CX))) " +
+            "(instance \$bag " + names.joinToString(" ") { "(export \"$it\" (component \$c))" } + ") "
+        val export = if (wrap) {
+            "(type \$IT2 (instance (alias outer 1 \$IT (type \$it)) (export \"x\" (instance (type \$it))))) " +
+                "(instance \$outer (export \"x\" (instance \$bag))) " +
+                "(export \"e\" (instance \$outer) (instance (type \$IT2)))"
+        } else {
+            "(export \"e\" (instance \$bag) (instance (type \$IT)))"
+        }
+        return withInstanceChain(r, d, bag + export)
+    }
+
+    @Test
+    fun `渡す側の並びが重い型を付けたexportは、付けた型のexportごとに渡す側の写し直しを数える`() {
+        // #1077 のレビュー: `component_instance_type` は、付けた型の export ごとに `component_type` を呼び直し、そのたびに渡す側の
+        // コンポーネント（鎖のインスタンスを export する）の export を表ごと写す。付けた型の側（空のコンポーネント型）は軽いので、
+        // 名前ごとに渡す側を数えない（`remapPerExport` がない）と、1 回分（d × r）しか数えない。入れ子のインスタンスの中も、
+        // `component_entity_type` → `component_instance_type` で同じく export ごとに確かめるので、1 段包んでも同じく数える
+        val r = 1_000
+        val d = 64
+        for (wrap in listOf(false, true)) {
+            val one = estimateOf(wat(heavyBagTypedExports(r, d, n = 1, wrap)))
+            val many = estimateOf(wat(heavyBagTypedExports(r, d, n = 10, wrap)))
+            // N = 10 なら、N = 1 に比べて 9 回分（d × r 件ずつ）以上増える
+            assertTrue(many.remapCost - one.remapCost >= 9L * d * r) { "wrap=$wrap: ${many.remapCost - one.remapCost}" }
+            rejectedBeforeValidation(wat(heavyBagTypedExports(r, d, n = 60, wrap)))
+            // 小さな形は通る（text が正しいことの確認）
+            val small = wat(heavyBagTypedExports(r = 20, d = 4, n = 3, wrap))
+            try {
+                ComponentLoader.load(small, policy = ComponentImportPolicy { null })
+            } catch (e: WasmLoadException) {
+                throw AssertionError("wrap=$wrap: ${e.message}", e)
+            }
+        }
+    }
+
+    @Test
+    fun `名前の多いインスタンス型を付けたexportを並べても、見積もりそのものの手間は上限を超えたら止まる`() {
+        // #1077 のレビュー: 付けた型の export の名前ごとに渡す側を見る（`remapPerExport`）のを、手数にも数えず、見積もりが上限を
+        // 超えても止めなかったので、名前 N 個の型を付けた export K 個で N × K 回たどった（N = 99,999・K = 10,000 の 1.2 MB で
+        // 見積もりそのものが 40 秒を超えた。見積もりは見張りの外で動く）。名前を見る手数を数え、見積もりが上限を超えたら見ない
+        val n = 3_000
+        val k = 3_000
+        val text = "(component (type \$f (func)) " +
+            "(type \$IT (instance (alias outer 1 \$f (type \$ft)) " +
+            (0 until n).joinToString(" ") { "(export \"f$it\" (func (type \$ft)))" } + ")) " +
+            "(import \"i\" (instance \$i (type \$IT))) " +
+            (0 until k).joinToString(" ") { "(export \"e$it\" (instance \$i) (instance (type \$IT)))" } + ")"
+        val root = ComponentParser.parse(wat(text), ComponentLimits.DEFAULT, null)
+        // 上限なしの見積もりは、名前を全部見る（手数に数えている）
+        val full = ComponentValidationCost.estimate(root)
+        assertTrue(full.work >= n.toLong() * k) { "${full.work}" }
+        // 上限ありの見積もりは、上限を超えたところで止まる
+        val budget = ComponentLimits.DEFAULT.maxValidationCost
+        val bounded = ComponentValidationCost.estimate(root, budget)
+        assertTrue(bounded.cost > budget) { "${bounded.cost}" }
+        assertTrue(bounded.work * 4 < n.toLong() * k) { "${bounded.work}" }
+        assertThrows<WasmLoadException> { ComponentValidationCost.check(root, ComponentLimits.DEFAULT) }
+    }
+
     @Test
     fun `インスタンス化の写し直しは、たどれるインスタンス型のresourceの表の写しも数える`() {
         // #964 のレビュー: インスタンス化の `remap_component_entity` も、コンポーネントの import のインスタンス型を表ごと写す。

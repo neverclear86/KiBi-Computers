@@ -96,7 +96,8 @@ import java.util.IdentityHashMap
  *   コンポーネント型を export に持つインスタンス型を付けた export（`component_instance_type`）や、`(type (eq ..))` で付けた
  *   export（`component_any_type_id`）も同じ確認に入るので、範囲は型の確認（[Walker.checkAscribed]）と同じにして種類で分けない
  *   （中にコンポーネント型を持たない型も数える。大きい側。#1032）。付けた型が export を複数持つインスタンス型のときは、export ごとに
- *   渡す側の export を写し直すので、名前ごとの分も足す（[Walker.remapPerExport]。渡す側が同じコンポーネントを複数の名前で export した並びも数える）
+ *   渡す側の export を写し直すので、名前ごとの分も足す（[Walker.remapPerExport]。渡す側が同じコンポーネントを複数の名前で export した並びも数える。
+ *   入れ子のインスタンスの中も、段ごとに同じく数える。名前を見る手数も [Walker.spend] で数え、見積もりが上限を超えたら見ない。#1077 のレビュー）
  *
  * 引けない型を最大とするので、実際より大きい側にずれる。
  * #666 で探した形（core のインスタンス化の引数、resource と canon）は、入力の大きさに比例するだけだった（ADR 0262）。
@@ -158,7 +159,7 @@ internal object ComponentValidationCost {
     fun estimate(root: ParsedComponent): Estimate = estimate(root, SATURATED)
 
     /** [budget] を超えたら、写し直しの大きさをたどるのをやめる（見積もりは [budget] を超えたままになる） */
-    private fun estimate(root: ParsedComponent, budget: Long): Estimate {
+    fun estimate(root: ParsedComponent, budget: Long): Estimate {
         val walker = Walker(budget, maxWorkOf(budget))
         walker.component(root, null)
         return Estimate(walker.checks, walker.maxSize, walker.cost, walker.remapCost, walker.work, walker.scanCost, walker.explicitCost)
@@ -457,23 +458,36 @@ internal object ComponentValidationCost {
          * `component_type` を呼び直し、そのたびに新しい `import_mapping` で渡す側のコンポーネントの export を全部写す。渡す側が同じ
          * コンポーネントを N 個の名前で export した並びは、[Info.refs] が同じ [Info] を 1 つにまとめる（[flatOf] は重なりを 1 回だけ数える）ので、
          * 付けた型が N 個の export を持つと、[remapExplicit] だけでは 1 回分にしかならない。名前ごとに、渡す側の export の写し直しの大きさと
-         * 表の件数を足し、[remapExplicit] で数えた 1 回分を超える分だけを足す（名前が重ならない形で 2 重に数えない）。
-         * 付けた型の export の種類は区別しない（コンポーネント型を持たない export も数える。大きい側）。入れ子のインスタンスの中は数えない
+         * 表の件数を足し、1 回分（渡す側そのものの写し直しの大きさと表の件数）を超える分だけを足す（名前が重ならない形で 2 重に数えない）。
+         * 付けた型の export の種類は区別しない（コンポーネント型を持たない export も数える。大きい側）。
+         * 入れ子のインスタンスも、wasmparser は `component_entity_type` → `component_instance_type` で同じく export ごとに確かめるので、
+         * 名前の合う export どうしで段ごとに同じく数える（その段の 1 回分は、1 つ上の段の写し直しの大きさに入っている。#1077 のレビュー）。
+         *
+         * 見積もりそのものの手間も抑える（#1077 のレビュー）。名前を 1 つ見るごとに手数を 1 つ数え（[spend]）、見積もりが上限を
+         * 超えたら（断るのは決まっている）、それ以上は見ない。名前の数は、[checkAscribed] が足した付けた型の大きさに入っているので、
+         * 見積もりが上限に収まる形を手数で断ることはない
          */
-        private fun remapPerExport(found: Info?, ascribed: Info?) {
+        private fun remapPerExport(found: Info?, ascribed: Info?, depth: Int = 0) {
+            if (cost > budget || depth > MAX_FLAT_DEPTH) return
             val names = ascribed?.exports ?: return
             val foundExports = found?.exports ?: return
-            if (names.size < 2) return
-            var sum = 0L
-            for (name in names.keys) {
-                val e = foundExports[name] ?: continue
-                sum = add(sum, add(flatOf(e, 0), explicitOf(e)))
-            }
+            if (names.isEmpty() || foundExports.isEmpty()) return
+            if (!spend(names.size)) return
             val once = add(flatOf(found, 0), explicitOf(found))
-            val extra = if (sum > once) sum - once else 0L
-            if (extra == 0L) return
-            cost = add(cost, extra)
-            remapCost = add(remapCost, extra)
+            var sum = 0L
+            for ((name, a) in names) {
+                if (cost > budget) return
+                val e = foundExports[name] ?: continue
+                val before = sum
+                sum = add(sum, add(flatOf(e, 0), explicitOf(e)))
+                // 1 回分を超えた分だけを足す
+                val extra = maxOf(sum - once, 0L) - maxOf(before - once, 0L)
+                if (extra > 0) {
+                    cost = add(cost, extra)
+                    remapCost = add(remapCost, extra)
+                }
+                remapPerExport(e, a, depth + 1)
+            }
         }
 
         /** [flatOf] で数えた、[info] の explicit な resource の表を写す件数（たどらなかったときは上限） */
