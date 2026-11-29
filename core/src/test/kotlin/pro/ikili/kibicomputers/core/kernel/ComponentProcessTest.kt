@@ -22,6 +22,7 @@ import pro.ikili.kibicomputers.core.runtime.component.link.ComponentProgram
 import pro.ikili.kibicomputers.core.runtime.component.link.HostFunction
 import pro.ikili.kibicomputers.core.runtime.component.link.LinkTesting
 import pro.ikili.kibicomputers.core.runtime.component.link.LinkTesting.call
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import org.junit.jupiter.api.Assertions.assertNull
@@ -247,6 +248,59 @@ class ComponentProcessTest {
 
     private fun <T> lockedCheck(m: Machine, block: () -> T): T = m.lock.withLockValue { block() }
 
+    /** 終わりの片付け（`finishLocked`）を抜けた直後に、マシンのロックの中で読んだ勘定（#1044） */
+    private data class FinishSnapshot(
+        val state: ProcessState,
+        val machineUsed: Long,
+        val processUsed: Long,
+        val overhead: Long,
+        val instancesEmpty: Boolean,
+        val componentNull: Boolean,
+    )
+
+    /**
+     * [m] のプロセスが終わりの片付けを抜けるたびに（`afterFinish`。`exit`・`exceptionExit` が `finishLocked` の直後に、
+     * ロックの外でプロセスのスレッドから呼ぶ）、マシンのロックを取って勘定を記録する（#1044）。
+     * 片付けの後に別の道（作っている途中のスレッドなど）が返すのではなく、`finishLocked` が 1 回で全部返していることを、
+     * テストのスレッドが後でロックを取れた時機に頼らずに確かめる。フックの中では assert を投げない（プロセスのスレッドの例外になる）
+     */
+    private fun recordFinishes(h: Harness, m: Machine): Map<Int, FinishSnapshot> {
+        val snapshots = ConcurrentHashMap<Int, FinishSnapshot>()
+        h.scheduler.hooks.afterFinish = { mm, pid ->
+            if (mm === m) {
+                mm.lock.withLockValue {
+                    val rt = mm.runtimes[pid]
+                    if (rt != null) {
+                        snapshots[pid] = FinishSnapshot(
+                            rt.process.state,
+                            mm.memoryAccount.usedBytes,
+                            rt.memory.usedBytes,
+                            rt.coreInstanceOverheadBytes,
+                            rt.instances.isEmpty(),
+                            rt.component == null,
+                        )
+                    }
+                }
+            }
+        }
+        return snapshots
+    }
+
+    /**
+     * [rt] が終わりの片付けを抜けた時点で、作ったものをみな返していたこと（#1044）。[machineBefore] が `null` なら、
+     * マシンの勘定は見ない（ほかのプロセスが RAM を使い続けるとき）
+     */
+    private fun assertReleasedAtFinish(snapshots: Map<Int, FinishSnapshot>, rt: ProcessRuntime, machineBefore: Long?) {
+        eventually(10_000, "終わりの片付けの後のフックが呼ばれない") { snapshots.containsKey(rt.pid) }
+        val s = snapshots.getValue(rt.pid)
+        assertEquals(ProcessState.KILLED, s.state)
+        if (machineBefore != null) assertEquals(machineBefore, s.machineUsed, "finishLocked の後にマシンの RAM が残る")
+        assertEquals(0L, s.processUsed, "finishLocked の後にプロセスの RAM が残る")
+        assertEquals(0L, s.overhead, "finishLocked の後に core インスタンスの固定費が残る")
+        assertTrue(s.instancesEmpty, "finishLocked の後に core インスタンスが残る")
+        assertTrue(s.componentNull, "finishLocked の後にコンポーネントが残る")
+    }
+
     /**
      * 作っている途中のプロセスが、core インスタンスの固定費（[pro.ikili.kibicomputers.core.kernel.process.CORE_INSTANCE_OVERHEAD_BYTES]。
      * 仮の値で、確定は #251）に加えて、1 つ目のインスタンスが書き込んだ分も RAM に数えていること
@@ -275,6 +329,7 @@ class ComponentProcessTest {
         Harness().use { h ->
             val m = h.machine(fuelPerTick = 2_000)
             val before = m.memoryAccount.usedBytes
+            val finishes = recordFinishes(h, m)
             val rt = m.spawnRt(startSpins, TestDriver(ProcessKind.BLOCKING) { StepResult.Exit(0) })
             h.tickUntilTrue("燃料待ちにならない: ${rt.process.state}") { rt.process.state == ProcessState.WAITING_FUEL }
             assertWrittenCounted(m, rt, before)
@@ -282,6 +337,7 @@ class ComponentProcessTest {
             h.tickUntilTrue("終わらない") { rt.process.state.isTerminal }
             assertEquals(ProcessState.KILLED, rt.process.state, "${rt.lastError}")
             assertCleanedUp(m, rt, before)
+            assertReleasedAtFinish(finishes, rt, before)
         }
     }
 
@@ -291,6 +347,7 @@ class ComponentProcessTest {
             // start 関数が回り続ける間、スレッドを持ったまま譲り合う（作る途中は巻き戻せない。#47）
             val m = h.machine(fuelPerTick = 2_000_000, fuelSlice = 20_000)
             val before = m.memoryAccount.usedBytes
+            val finishes = recordFinishes(h, m)
             m.spawnTest(h.program(spinForever()), runDriver())
             val yields0 = h.scheduler.fuelYields.get()
             val rt = m.spawnRt(startSpins, TestDriver(ProcessKind.BLOCKING) { StepResult.Exit(0) })
@@ -305,6 +362,8 @@ class ComponentProcessTest {
                 assertEquals(0L, rt.memory.usedBytes, "プロセスの RAM を返す")
                 assertTrue(rt.instances.isEmpty(), "作った core インスタンスを閉じる")
             }
+            // ほかのプロセス（spinForever）がマシンの RAM を使い続けるので、マシンの勘定は見ない
+            assertReleasedAtFinish(finishes, rt, null)
             m.stop()
         }
     }
@@ -314,6 +373,7 @@ class ComponentProcessTest {
         Harness().use { h ->
             val m = h.machine(fuelPerTick = 1_000_000)
             val before = m.memoryAccount.usedBytes
+            val finishes = recordFinishes(h, m)
             val rt = m.spawnRt(killsItself, TestDriver(ProcessKind.BLOCKING) { StepResult.Exit(0) })
             h.tickUntilTrue("終わらない") { rt.process.state.isTerminal || m.state == MachineState.CRASHED }
             assertEquals(1, dies.get())
@@ -321,6 +381,7 @@ class ComponentProcessTest {
             // 1 つ目の start の中で kill した。作り終えた直後に印を見て止める（割り込みでトラップしても CRASHED にはしない）
             assertEquals(ProcessState.KILLED, rt.process.state, "${rt.lastError}")
             assertCleanedUp(m, rt, before)
+            assertReleasedAtFinish(finishes, rt, before)
         }
     }
 

@@ -1213,7 +1213,14 @@ internal class ProcessRunner(private val machine: Machine) {
      */
     private fun instantiateRefusedMemory(rt: ProcessRuntime): Boolean = rt.instantiateRefusedMemory
 
-    /** プロセスを終える（待ちを外し、インスタンスを捨てる）。カーネルロックの中で呼ぶ */
+    /**
+     * プロセスを終える（待ちを外し、インスタンスを捨てる）。カーネルロックの中で呼ぶ。
+     *
+     * 最初に状態を終わりにし、2 回目の呼び出しは何もしないので、途中で例外が出ると後半（インスタンスを閉じる・固定費や fd を返すなど）が
+     * 飛んだまま取り戻せない。kill されたプロセスのスレッドは、割り込みの印を立てたまま（[unregister] で消すまで）ここを通るので、
+     * ここと呼び先に、割り込みで投げる・すぐ戻る操作（`Thread.sleep`・`Condition.await`・`lockInterruptibly`、割り込みで閉じる
+     * `FileChannel` の I/O など）を入れない（#1044。調べるために足した `Thread.sleep` が投げ、返したはずの RAM が残って見えた）
+     */
     fun finishLocked(rt: ProcessRuntime, state: ProcessState, exitCode: Int?) {
         // コンソールの出力の予約を戻す（#890）。予約してから pumpConsole で消すまでの間にスタックが尽きても、ここ（浅いところ）で戻る。
         // 戻した後に TTY に残った分は、書き手のいない出力としてメインスレッドが配る
