@@ -495,9 +495,10 @@ internal object ComponentValidationCost {
 
         /**
          * 型の確認で、入れ子のコンポーネント（型）の段ごとに下の部分木を写し直す分 [n] を数える（#1023。[Info.nested]）。
-         * wasmparser の `component_type`（`component_types.rs` 3213 行）は、呼ばれるたびに新しい `Remapping` で受ける側の import と
-         * 渡す側の export を写し直し、`open_instance_type`（3527 行）は受ける側の entity を 1 つごとに写し直して対応表を消す
-         * （3644 行）。写し直し（`remap_component_type_id`、2870 行）は対応表が空でも型を全部たどるので、入れ子の段ごとに、
+         * wasmparser の `component_type`（`component_types.rs` 3213 行）は、呼ばれるたびに新しい `Remapping` で、渡す側の import
+         * （最初の `open_instance_type` の中で写す。受ける側の import は 3272 行で浅く集めるだけで、写し直さない）と渡す側の export
+         * （3286 行付近）と受ける側の export（2 つ目の `open_instance_type`）を写し直し、`open_instance_type`（3527 行）は
+         * entity を 1 つごとに写し直して対応表を消す（3644 行）。見積もりは両方の側の [Info.nested] を全部足すので、大きい側になる。写し直し（`remap_component_type_id`、2870 行）は対応表が空でも型を全部たどるので、入れ子の段ごとに、
          * その下の部分木を全部たどり直す。比べる中に入れ子のコンポーネント（型）があれば `component_type` が再帰する
          */
         private fun nestedChecked(n: Long) {
@@ -509,13 +510,21 @@ internal object ComponentValidationCost {
         var nestedCost = 0L
 
         /**
-         * それまでに見た型の [Info.nested] の最大（コンポーネント（型）は、その段も含めた [nestedStep]。引けない型の代わり。#1023）。
-         * コンポーネント（型）を 1 つも見ていなければ 0
+         * それまでに見た型の [Info.nested] の最大（コンポーネント型は、その段も含めた [nestedStep]。引けない型の代わり。#1023）。
+         * 実物の入れ子のコンポーネントは、その段の分（[nestedStep]）を入れない（[noteNested] の [step]）。引けない参照の代わりに使うのは、
+         * core module の引数・export のような、コンポーネントを入れ子に持てない参照で、実物のコンポーネントの大きさは
+         * それらの確認の手間ではない。そのため、コンポーネント型を型の中に持たず、インスタンスにコンポーネントを入れてもいない形は、
+         * 入れ子の実物のコンポーネントがあっても 0 のまま。コンポーネント型がある形では、core module を引数・export に使う
+         * 合成は、引けない確認ごとに最大の入れ子のコンポーネント型の分が足される（大きい側。その形の見積もりは測っていない）
          */
         private var maxNested = 0L
 
-        private fun noteNested(info: Info): Info = info.also {
-            val n = if (it.component) nestedStep(it) else it.nested
+        /**
+         * [info] の [Info.nested] を [maxNested] に反映する。コンポーネント（型）は、その段の分を含めた [nestedStep] で数えるが、
+         * 実物の入れ子のコンポーネントは [step] を false にして、段の分を入れない
+         */
+        private fun noteNested(info: Info, step: Boolean = true): Info = info.also {
+            val n = if (it.component && step) nestedStep(it) else it.nested
             if (n > maxNested) maxNested = n
         }
 
@@ -804,6 +813,8 @@ internal object ComponentValidationCost {
                     scan = noteScan(scan), explicit = explicitAcc.count, explicitDepth = explicitAcc.depth,
                     component = true, importNested = importNested,
                 ),
+                // 実物のコンポーネントの段の分は、引けない参照の代わり（[maxNested]）には入れない
+                step = false,
             )
         }
 
