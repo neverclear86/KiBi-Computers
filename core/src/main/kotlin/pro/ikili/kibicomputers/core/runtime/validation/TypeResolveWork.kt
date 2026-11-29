@@ -31,7 +31,9 @@ import pro.ikili.kibicomputers.core.runtime.WasmLoadException
  * 拡張定数の加減乗・`struct.new*`・`array.new*`・`array.new_fixed`・`any.convert_extern`・`extern.convert_any`・`ref.i31`）を読み飛ばす。
  * 知らない命令や読めないところがあれば、そのセクションの残りの項目（import・table・global・要素セグメント）の全部を、いちばん重い型への参照 1 つと
  * 数える（項目 1 つの resolve は 1 回までなので、多めの見積もりになる。正しいモジュールは正確に数え、定数式の正しくないモジュールの
- * 断る理由は、今までどおりランタイムの検証のものになる）。関数の本体の中で読めなければ、本体の残りのバイト数の半分（参照 1 つは 2 バイト以上）を同じく数える。
+ * 断る理由は、今までどおりランタイムの検証のものになる）。関数の本体のローカルの宣言が読めなければ、
+ * コードのセクションの残りのバイト数の半分（参照 1 つは 2 バイト以上）を同じく数えて止める（Endive 1.2.0 の `parseCodeSectionLocalTypes` は
+ * セクション全体のバッファで読み、本体の大きさで区切らないので、宣言がはみ出せば後ろの本体の分も resolve する。本体の残りだけでは少なめになる）。
  *
  * 結果はバイト列だけで決まる（時間で分岐しない）。数えに使う表は呼び出しの中のローカルで、残さない。
  * Endive を上げたら `Parser.java` の `.resolve(` を grep し直し、この一覧と ADR 0048 の表を直す。
@@ -292,7 +294,7 @@ internal object TypeResolveWork {
         for (i in 0 until n) if (exprInit) s.constExpr() else s.u32()
     }
 
-    /** 関数の本体のローカルの宣言。組 1 つに 1 回 resolve する（個数 0 の組も） */
+    /** 関数の本体のローカルの宣言。組 1 つに 1 回 resolve する（個数 0 の組も）。読めなければ、セクションの残りの半分を数えて止める */
     private fun code(s: Reader, c: Counter) {
         val n = try {
             s.u32()
@@ -320,7 +322,11 @@ internal object TypeResolveWork {
                     body.valType(c)
                 }
             } catch (e: Malformed) {
-                c.addTimes(halfOf(body.end - body.pos), c.maxWeight)
+                // Endive 1.2.0 の `parseCodeSectionLocalTypes` はセクション全体のバッファで読み、本体の大きさで区切らないので、
+                // 宣言が後ろの本体やセクションの残りにはみ出すと、その分も resolve する。本体の残りでなく、セクションの残りの半分を数えて止める
+                // （後ろの本体の分も含むので、多めの見積もりになる）
+                c.addTimes(halfOf(s.end - body.pos), c.maxWeight)
+                return
             }
         }
     }

@@ -167,6 +167,15 @@ class TypeResolveWorkTest {
     }
 
     @Test
+    fun `ローカルの宣言が本体の後ろにはみ出すときは、セクションの残りのバイト数の半分を数える`() {
+        // 本体（大きさ 1）は組の数 3 だけで、組の中身は本体の後ろ（セクションの残り）にある。Endive 1.2.0 の parseCodeSectionLocalTypes は
+        // 本体の大きさで区切らずに読むので、3 つとも resolve する。本体の残り（0 バイト）でなく、セクションの残り 9 バイトで数える → 9 / 2 + 1 = 5
+        val code = WasmBin().u(1).u(1).u(3)
+        repeat(3) { code.u(1).b(0x63, 0x00) }
+        assertEquals(5 * w10, TypeResolveWork.estimate(withCode(code)))
+    }
+
+    @Test
     fun `関数の本体の大きさが残りを超えるときは、セクションの残りのバイト数の半分を数えて止める`() {
         // 本体の大きさ 100 に対して、後ろには 4 バイトしかない → 4 / 2 + 1 = 3
         val code = WasmBin().u(2).u(100).b(0x01, 0x02, 0x03, 0x04)
