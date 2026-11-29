@@ -19,7 +19,8 @@
  * - errors のリストに例外を積む代わりに、最初の 1 件で DeferredError を投げる（関数の終わりにまとめて投げる処理を消した）
  * - 関数・命令の番号を覚え、関数ごとと 65,536 命令ごとに tick を呼ぶ
  * ほかは変えない（変えると、Endive の検証と同じ道をたどることが保証できなくなる）。Endive を上げたら、新しい版の Validator.java から
- * 写し直し、同じ変更を当て直す（FirstErrorValidatorTest が Endive の版を確かめる）。
+ * 写し直し、同じ変更を当て直す（FirstValidationErrorTest が Endive の版を確かめる）。
+ * Apache License 2.0 の本文は、jar の META-INF/licenses/endive/LICENSE-APACHE に同梱している（core/src/main/resources/ の下）。
  */
 package pro.ikili.kibicomputers.core.runtime.validation;
 
