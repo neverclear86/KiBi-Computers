@@ -1,12 +1,13 @@
 package pro.ikili.kibicomputers.core.kernel
 
 import pro.ikili.kibicomputers.core.kernel.boot.BootVolumeOpener
+import pro.ikili.kibicomputers.core.kernel.process.ProcessRuntime
 
 /**
  * テスト用の内部のフック。競合の順番をテストで作るために、決まった場所で止められる。既定は何もしない。
  *
  * 多くは `(マシン, pid)` を受け取る（[beforeInitExec] などはマシンだけ、[atSpawnStage] は段（[SpawnStage]）だけ）。
- * [stopBeforeInterrupt]・[duringRestoreInstall]・[afterRestoreAdopt]・[duringInitSpawn]・[duringSpawn]・[atSpawnStage]・[duringRebootPost] は
+ * [afterFinishLocked]・[stopBeforeInterrupt]・[duringRestoreInstall]・[afterRestoreAdopt]・[duringInitSpawn]・[duringSpawn]・[atSpawnStage]・[duringRebootPost] は
  * カーネルロックの中、ほかはロックの外で呼ぶ（それぞれの KDoc を見る）。ロックの中のフックで、カーネルロックを要る別のスレッドを待つとデッドロックする。
  */
 internal class KernelTestHooks {
@@ -24,6 +25,17 @@ internal class KernelTestHooks {
      */
     @Volatile
     var afterFinish: ((Machine, Int) -> Unit)? = null
+
+    /**
+     * `finishLocked` がプロセスを実際に終わりにし、片付けをみな（最後の `checkAllDoneLocked` まで）終えた直後（カーネルロックの中。
+     * `finishLocked` と同じロックの区間。#1099）。1 プロセスにつき 1 回だけ呼ぶ（もう終わっていて何もしなかった回では呼ばない）。
+     * 呼ぶのは `finishLocked` を呼んだスレッド（プロセスのスレッドのほか、kill を出した側や register・unregister のこともある）。
+     * 片付けの後に別の道がロックの外で返すのではなく、`finishLocked` が 1 回で返したことを、勘定をここで記録して確かめるのに使う。
+     * 例外を投げない（投げると、呼び出し元の後の片付け（CPU と許可を返すなど）が飛ぶ）。待たない（ロックを持っているので、
+     * カーネルロックを要る別のスレッドを待つとデッドロックする）。割り込みで投げる・すぐ戻る操作をしない（`finishLocked` の KDoc の決まり）
+     */
+    @Volatile
+    var afterFinishLocked: ((Machine, ProcessRuntime) -> Unit)? = null
 
     /** 待機点型の step を始める前（起こされて CPU を受け取った後、`readyKeys` を求める前） */
     @Volatile
