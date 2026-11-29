@@ -11,7 +11,6 @@ import pro.ikili.kibicomputers.core.runtime.WasmModule
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.runtime.endive.isCompiled
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelInjector
-import pro.ikili.kibicomputers.core.runtime.fuel.FuelSites
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
 import run.endive.wasm.Parser
 
@@ -19,9 +18,9 @@ import run.endive.wasm.Parser
  * 待機点への変換の速さを測る（#338。ADR 0329 の「#338 での改善」）。ふつうの `:core:test` では動かさない
  * （`-Pkibi.asyncifyBenchmark=true` のときだけ）。
  *
- * lua.wasm を、燃料の計測コードの挿入だけ・挿入と変換（燃料の確かめを畳まない、前の形。確かめの位置を渡さない）・
- * 挿入と変換（本番の形。燃料の確かめを 1 つの呼び出しの場所に畳む）の 3 つで読み（すべてを退避する形 [AsyncifyDebug.SAVE_ALL] との比べは #922、
- * `call_indirect` を型だけで絞る形との比べは #1026 で ADR 0329 に書いた）、待たない計算（Lua の数値のループ・`table.sort`・文字列の処理）の時間を、インタプリタとランタイムコンパイラで比べる。
+ * lua.wasm を、燃料の計測コードの挿入だけ・#338 の前の形（すべてを退避する [AsyncifyDebug.SAVE_ALL]（#922 の前）、燃料の確かめを畳まない
+ * （確かめの位置を渡さない。#1089 の前）、`call_indirect` を型だけで絞る（#1026 の前）をすべて戻したもの）・挿入と変換（本番の形）の 3 つで読み
+ * （1 つずつ戻した比べは、#922・#1026・#1089 の PR で ADR 0329 に書いた）、待たない計算（Lua の数値のループ・`table.sort`・文字列の処理）の時間を、インタプリタとランタイムコンパイラで比べる。
  * 変換の大きさ（退避するローカル、包みのランの数、コード、いちばん大きい関数の命令の数）と、変換・読み込みの時間も出す
  */
 @EnabledIfSystemProperty(named = "kibi.asyncifyBenchmark", matches = "true")
@@ -81,22 +80,26 @@ class AsyncifyBenchmarkTest {
         // 変換の時間（温めてから）
         val metered = FuelInjector.inject(lua)
         // 本番の形（Instrumentation）と同じく、課金の位置を渡す（#389）
-        fun transform(sites: FuelSites) = Asyncify.transform(
-            metered.bytes, WasiP1.WAIT_IMPORTS, Instrumentation.YIELD_IMPORT, metered::originalFunc, fuelSites = sites,
+        // 本番の形（false）か、#338 の 3 つの改善をすべて戻した形（true）
+        fun transform(before: Boolean) = Asyncify.transform(
+            metered.bytes, WasiP1.WAIT_IMPORTS, Instrumentation.YIELD_IMPORT, metered::originalFunc,
+            debug = if (before) AsyncifyDebug.SAVE_ALL else AsyncifyDebug.NONE,
+            fuelSites = if (before) metered.sites.withoutChecks() else metered.sites,
+            typeOnlyIndirect = before,
         )
         val variants = linkedMapOf<String, ByteArray>("挿入だけ" to metered.bytes)
         val forms = linkedMapOf(
-            "確かめを畳まない（前）" to metered.sites.withoutChecks(),
-            "確かめを畳む（本番）" to metered.sites,
+            "#338 の前" to true,
+            "本番" to false,
         )
-        for ((label, sites) in forms) {
-            repeat(3) { transform(sites) }
+        for ((label, before) in forms) {
+            repeat(3) { transform(before) }
             val times = (1..rounds).map {
                 val t0 = System.nanoTime()
-                transform(sites)
+                transform(before)
                 System.nanoTime() - t0
             }
-            val r = transform(sites)
+            val r = transform(before)
             variants[label] = r.bytes
             println(
                 "#338 $label: 変換 ${r.instrumented} / ${r.functions} 関数、止まりうる呼び出し ${r.sites}（燃料切れ ${r.yieldSites}、畳んだもの ${r.foldedChecks}）、" +
