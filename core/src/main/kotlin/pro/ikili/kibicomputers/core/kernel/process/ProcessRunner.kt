@@ -792,7 +792,9 @@ internal class ProcessRunner(private val machine: Machine) {
      * CPU の待ち行列に並ぶと、すぐに取り直して止まっている間のスライスをひとり占めする（#956）。並ぶ位置は譲った時点で決める（#1085）:
      * 以前は CPU を取り直した後に、まだ止まっていれば列の後ろに並んだので、譲った時点で CPU の待ち行列にいた側がその tick の最後の
      * スライスを使い切って先に列の後ろへ入ると、その後ろに回り、毎 tick 後ろに回って取り分が 1 スライスに偏った。
-     * 燃料がないのではないので、ここでは `WAITING_FUEL` にせず `fuelBlockingWaits` にも数えない（起こされた後に取れなければ、そこで数える）
+     * 燃料がないのではないので、並んだ時点では `WAITING_FUEL` にせず `fuelBlockingWaits` にも数えない。数えるのは、燃料待ちを起こす側が
+     * 燃料がなくて起こせなかったとき（[Machine.wakeFuelWaitersLocked]。次の tick の補充までスレッドを持って待つ）と、起こされた後に取れなかったとき（そこで数える）。
+     * どちらで数えても、同じ待ちを二重には数えない（[ProcessRuntime.fuelQueuedYieldCounted]）
      */
     private fun onFuelExhausted(rt: ProcessRuntime, instance: WasmInstance, remaining: Long): Long {
         var waitingFuel = false
@@ -819,6 +821,9 @@ internal class ProcessRunner(private val machine: Machine) {
                 // 止めた待ち手のスレッドが外れると、列の順に起こされて CPU の位置を予約する
                 if (machine.isFuelWakeBlockedLocked()) {
                     enqueueFuelWaitLocked(rt, threadless = false, behindCpu = true)
+                    rt.fuelQueuedYield = true
+                    rt.fuelQueuedYieldCounted = false
+                    machine.countYieldQueueLocked()
                     queued = true
                     // 手持ちを渡した後に tick が進んでいたら、ディスパッチャーがその tick の列を見終えた後かもしれないので、見直させる（#396）
                     if (now != grantedTick) scheduler.dispatcher.signal()
@@ -837,13 +842,21 @@ internal class ProcessRunner(private val machine: Machine) {
         // 譲るときに燃料待ちの列に並んだ（queued）なら、起こされるのを待ってから取る
         val grant = acquireCpu(rt, precheck = null, afterSlice = waitingFuel, queued = queued) {
             // 譲った後、CPU を取り直したら燃料が残っていなかった: ここから次の tick（か再開）を待つ
+            // 列で待っている間に、起こせないまま数え済み（[Machine.wakeFuelWaitersLocked]）なら、二重に数えない
             if (!waitingFuel) {
                 waitingFuel = true
-                scheduler.fuelBlockingWaits.incrementAndGet()
-                rt.process.state = ProcessState.WAITING_FUEL
+                if (!rt.fuelQueuedYieldCounted) {
+                    rt.fuelQueuedYieldCounted = true
+                    scheduler.fuelBlockingWaits.incrementAndGet()
+                    rt.process.state = ProcessState.WAITING_FUEL
+                }
             }
         }!!
-        lock.withLockValue { rt.process.state = previous }
+        lock.withLockValue {
+            rt.fuelQueuedYield = false
+            rt.fuelQueuedYieldCounted = false
+            rt.process.state = previous
+        }
         return grant
     }
 

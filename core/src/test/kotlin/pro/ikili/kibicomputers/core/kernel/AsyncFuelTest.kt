@@ -279,12 +279,32 @@ class AsyncFuelTest {
         // その tick の最後のスライスを使い切った後）に止まっていると見て列の後ろへ並んだので、その待機点型の後ろに回り、毎 tick 1 スライスに
         // 偏った（[18, 18]・12。CI で落ちていた形）。今は譲った時点で決める
         val ticks = 12
-        val (counts, perTick) = mixed(waitPoints = 2, slicesPerTick = 4, ticks = ticks, setUp = ::delayUnregisterAfterLateYield)
+        val (counts, perTick) = mixed(
+            waitPoints = 2,
+            slicesPerTick = 4,
+            ticks = ticks,
+            setUp = ::delayUnregisterAfterLateYield,
+            expectYieldQueue = true,
+        )
         val blockingSlices = perTick.sum()
         assertTrue(perTick.all { it >= 1 }, "スレッドを持って待つ側が動かなかった tick がある: $perTick（巻き戻す側 $counts）")
         assertTrue(counts.all { it >= ticks }, "巻き戻す側が飢えた: $counts（スレッドを持つ側 $perTick）")
         val all = counts + blockingSlices
         assertTrue(all.all { it in 13..19 }, "取り分が偏っている: 巻き戻す側 $counts、スレッドを持つ側 $blockingSlices（$perTick）")
+    }
+
+    @Test
+    fun `譲って燃料待ちの列に並んだスレッドを持つ待ち手は、起こせないまま燃料が尽きたら燃料待ちに数える`() = timeout(limit) {
+        // 並んだ後に燃料が尽き、止めた待ち手のスレッドが外れても起こせない形は、tick の中の順で決まる（毎 tick 起こるのではない）ので、
+        // 起こるまで tick を重ねる
+        mixed(
+            waitPoints = 2,
+            slicesPerTick = 4,
+            ticks = 80,
+            setUp = ::delayUnregisterAfterLateYield,
+            expectYieldQueue = true,
+            expectQueuedBlock = true,
+        )
     }
 
     @Test
@@ -538,6 +558,8 @@ class AsyncFuelTest {
         slicesPerTick: Int,
         ticks: Int,
         setUp: ((Harness) -> Unit)? = null,
+        expectYieldQueue: Boolean = false,
+        expectQueuedBlock: Boolean = false,
     ): Pair<List<Int>, List<Int>> {
         Harness(execRuntime = EndiveRuntime()).use { h ->
             setUp?.invoke(h)
@@ -583,6 +605,19 @@ class AsyncFuelTest {
             println("#1085 mixed: 巻き戻す側 ${spins.map { it.pid }} $counts、スレッドを持つ側 $perTick、巻き戻した順 $unwound")
             // 遅らせる口を入れたときは、tick の境目で起こすのが待ち手で止まり、スレッドが外れてから続きを起こす道（#956）を通った
             if (setUp != null) assertTrue(m.fuelWakeBlockCount > 0, "起こすのが待ち手で止まらなかった")
+            if (expectYieldQueue) {
+                // 譲ったスレッドを持つ待ち手が、CPU を返す前に燃料待ちの列へ並んだ道（onFuelExhausted の queued。#1085）を通った。
+                // 取り分の偏りは遅らせる口のタイミングで外れうるので、並んだ回数を直接見る
+                assertTrue(m.yieldQueueCount > 0, "譲るときに燃料待ちの列へ並ぶ道を通らなかった")
+            }
+            if (expectQueuedBlock) {
+                // 並んだ後に燃料が尽き、起こす側が起こせなかったときは、次の tick までスレッドを持って待つので燃料待ちに数える（数え口と状態。#1085）
+                assertTrue(m.queuedYieldFuelBlockCount > 0, "並んだ待ち手を、燃料がなくて起こせないまま燃料待ちに数えなかった")
+                assertTrue(
+                    h.scheduler.fuelBlockingWaitCount >= m.queuedYieldFuelBlockCount,
+                    "燃料待ちの数え口が足りない: ${h.scheduler.fuelBlockingWaitCount} < ${m.queuedYieldFuelBlockCount}",
+                )
+            }
             // setUp で足した遅らせる口は、止める前に外す
             h.scheduler.hooks.beforeUnregister = null
             for (pid in spins.map { it.pid } + blocking) m.lock.withLockValue { m.killLocked(pid, KillSignal.KILL) }
