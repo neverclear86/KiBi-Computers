@@ -478,9 +478,15 @@ const CI_SCHEMA = {
     // 数でも文字列でも受ける（モデルは run の ID を文字列で返すことがある。断られる理由を増やさない）
     runId: { type: ['integer', 'string', 'null'], description: '落ちた run の ID（分かれば）' },
     attempt: { type: ['integer', 'string', 'null'], description: '落ちた run の試行の番号（分かれば）' },
+    // 省略可能（#1010）。「## 自動レビューの結果」に、レビューと CI が見た先頭のコミットとして書く（報告のエージェントに投稿時の headRefOid を読ませない）
+    headSha: { type: ['string', 'null'], description: 'チェックの結果を読む前と後に取った `gh pr view --json headRefOid` が同じなら、その 40 桁の値。違う・取れなければ省略か null' },
   },
   required: ['passed', 'mergeable'],
 }
+
+// 40 桁の 16 進のコミットの hash（#1010）
+const SHA40 = /^[0-9a-f]{40}$/
+const sha40 = v => (typeof v === 'string' && SHA40.test(v.trim().toLowerCase()) ? v.trim().toLowerCase() : null)
 
 // CI 待ちの結果の欄の既定値を補う（#953）。noChecks の既定は false（true にすると、衝突していないのにチェックが出ない扱いに化ける）
 function normalizeCi(raw) {
@@ -494,6 +500,7 @@ function normalizeCi(raw) {
     failingChecks: Array.isArray(raw.failingChecks) ? raw.failingChecks : [],
     failureLog: head && !failureLog.includes(String(raw.runId)) ? `${head}${failureLog}` : failureLog,
     noChecks: raw.noChecks === true,
+    headSha: sha40(raw.headSha),
   }
 }
 
@@ -587,8 +594,41 @@ const STACK_SCHEMA = {
           state: { type: 'string', enum: ['OPEN', 'MERGED', 'CLOSED'] },
           draft: { type: 'boolean' },
           needsHuman: { type: 'boolean', description: 'PR に needs-human ラベルが付いている' },
-          reviewed: { type: 'boolean', description: 'この自動の流れ（issue-to-pr）のレビューを通っているか。「## 自動レビューの結果」の最後のコメントの結論が「マージ可能」で、それより後にコードを変えたコミットがない' },
+          reviewed: { type: 'boolean', description: 'この自動の流れ（issue-to-pr）のレビューを通っているか（手順 4 の f）。スクリプトは review の材料でも判定し、両方が true のときだけ通す（#1010）' },
           headSha: { type: ['string', 'null'] },
+          // 省略可能（#1010）。判定の材料。スクリプトが reviewedFromEvidence で reviewed を決め直す。欠けた・確かめられない欄は false 側に倒れる
+          review: {
+            type: ['object', 'null'],
+            description: 'レビューの記録の材料（手順 4）。この PR より下の段だけ。それ以外は null',
+            properties: {
+              commentFound: { type: 'boolean', description: '対象の「## 自動レビューの結果」のコメントがあった' },
+              commentUrl: { type: ['string', 'null'] },
+              conclusionOk: { type: 'boolean', description: 'そのコメントに「結論: マージ可能」がある' },
+              reviewedSha: { type: ['string', 'null'], description: 'そのコメントの「先頭のコミット」の 40 桁。ない・不明なら null' },
+              headRefOid: { type: ['string', 'null'] },
+              baseRefOid: { type: ['string', 'null'] },
+              objectsPresent: { type: 'boolean', description: 'reviewedSha・headRefOid・baseRefOid のコミットが手元にある（`git cat-file -e`）' },
+              reviewedIsAncestor: { type: 'boolean', description: '`git merge-base --is-ancestor <reviewedSha> <headRefOid>` が真' },
+              laterCount: { type: ['integer', 'null'], description: '`git rev-list --count <headRefOid> ^<reviewedSha> ^<baseRefOid>`' },
+              laterCommits: {
+                type: 'array',
+                description: '`git rev-list <headRefOid> ^<reviewedSha> ^<baseRefOid>` の全部のコミット（省かない）',
+                items: {
+                  type: 'object',
+                  properties: {
+                    sha: { type: 'string' },
+                    parentCount: { type: 'integer' },
+                    secondParent: { type: ['string', 'null'] },
+                    secondParentInBase: { type: 'boolean', description: '`git merge-base --is-ancestor <c>^2 <baseRefOid>` が真' },
+                    mergeTreeClean: { type: 'boolean', description: '`git merge-tree --write-tree <c>^1 <c>^2` の終了コードが 0（衝突なし）' },
+                    mergeTreeMatches: { type: 'boolean', description: 'その出力の 1 行目の木が `git rev-parse <c>^{tree}` と同じ' },
+                  },
+                  required: ['sha', 'parentCount', 'secondParent', 'secondParentInBase', 'mergeTreeClean', 'mergeTreeMatches'],
+                },
+              },
+            },
+            required: ['commentFound', 'conclusionOk', 'reviewedSha', 'headRefOid', 'baseRefOid', 'objectsPresent', 'reviewedIsAncestor', 'laterCount', 'laterCommits'],
+          },
         },
         required: ['pr', 'branch', 'baseRef', 'position', 'state', 'draft', 'needsHuman', 'reviewed', 'headSha'],
       },
@@ -899,6 +939,7 @@ async function waitCi(pr, label) {
 1. 先に \`gh pr view ${pr} --json mergeable,mergeStateStatus\` で main との衝突を確かめる。\`mergeable\` は計算が終わるまで UNKNOWN を返すので、UNKNOWN の間は 30 秒ほどおいて 5 回まで取り直す（前景の \`sleep\` は使えないので、\`gh pr checks ${pr} --watch --interval 30\` を 1 回はさむなどで間を空ける）。CONFLICTING なら、GitHub は衝突している PR の CI を動かさないので、待たずに passed=false・mergeable=CONFLICTING・noChecks=true で返す。
 2. \`gh pr checks ${pr} --watch --interval 30\` で待つ（10分を超えそうならもう一度実行する）。pending・queued・in_progress のチェックが残っている間は、下の待ちの上限までは返さない。チェックが 1 つも出ないまま（「no checks reported」など）${NO_CHECKS_MINUTES} 分ほどたったら、待つのをやめ、もう一度 \`mergeable\` を取って、passed=false・noChecks=true で返す。
 3. 終わったら \`gh pr checks ${pr} --json name,state,bucket\` で全部のチェックの結果を確かめ、passed は「すべて pass か skipping」のときだけ true にする。failingChecks に入れるのは、終わって bucket が fail・cancel になったチェックだけ（終わっていないものは入れない）。失敗したら failingChecks に落ちたチェックの名前を入れ、runId と attempt に落ちた run の ID と試行の番号（\`gh run view <run-id> --json attempt\`）を入れ、\`gh run view <run-id> --log-failed\` の末尾から原因が分かる部分を failureLog に抜き出す（CI は、落ちた run に artifact \`test-reports-attempt-<試行の番号>\` としてテスト結果の XML と GameTest のログを残す）。
+   headSha（#1010）: この手順の \`gh pr checks ${pr} --json\` の直前と直後に 1 回ずつ \`gh pr view ${pr} --json headRefOid\` を取り、2 回が同じなら、その 40 桁の値を headSha に入れる（違えば、チェックの結果がどの先頭のコミットのものか分からないので入れない）。
 ${ciWaitRules(pr, 'passed=false・unfinished=true で返す（failingChecks には何も入れない）。')}
 返し方:
 - mergeable には、最後に取った \`mergeable\` の値を入れる。必須は passed と mergeable だけで、ほかの欄は当てはまるときだけ入れる。
@@ -1133,8 +1174,8 @@ function mergePushStep(pr, branch, srcRef) {
 // push していないローカルのコミットのうち、前の回（とこの回）の取り込みの続きのマージのコミットだけを通す確かめ（#1007）。
 // レビューは GitHub 上の差分（`gh pr diff`）しか読まないので、ローカルにしかないコミットはレビューを通っていない。
 // `origin/<branch>..HEAD` だけで数えると、push していない取り込みで入った取り込み元の普通のコミットまで数えてしまうので、取り込み元も除く。
-// 例外の判定は件名（`Merge ` で始まる、など）でなく親で行う（件名は任意に書ける）。マージのコミットの中身（衝突の解消の手直し）は調べない
-// （detectStack の「取り込みのマージはコードの直しとして数えない」と同じ割り切り）
+// 例外の判定は件名（`Merge ` で始まる、など）でなく親で行う（件名は任意に書ける）。マージのコミットの中身（衝突の解消の手直し）は、ここでは調べない
+// （この流れ自身が作る取り込みの続き。detectStack は、この実行にない段のレビューの後のマージの木を、衝突のない自動マージと比べる。#1010）
 function unpushedCheckStep(branch, srcRef) {
   return `push していないローカルのコミットを確かめる（#1007。レビューは GitHub 上の差分しか読まないので、ローカルにしかないコミットはレビューを通っていない）: \`git rev-list HEAD ^origin/${branch} ^origin/${srcRef}\` の各コミット \`<c>\` について、\`git rev-list --parents -n 1 <c>\` で親がちょうど 2 つ（3 つ以上のマージは不可）で、かつ \`git merge-base --is-ancestor <c>^2 origin/${srcRef}\` か \`git merge-base --is-ancestor <c>^2 origin/${branch}\` のどちらかが真（2 つ目の親が取り込み元か、このブランチの push 済みの先頭から辿れる。取り込みの続きのマージ。後者は、push が断られて取り込み直したときの、origin/${branch} を合わせるマージ）かを見る。1 つでも外れたら（ふつうのコミット、取り込み元でないものとのマージ）、**push しない**。`
 }
@@ -1374,15 +1415,62 @@ function stackDepPair(plan) {
 }
 
 // 読むだけの段階で、PR がスタックに属するかと、全段の状態を取る。gh stack view はローカルで追跡しているスタックしか見えないので使わない
+// レビューの記録（#1010）は、件名・作った時刻（committedDate）・コメントの時刻（createdAt）でなく、コメントに書いた先頭のコミットからの
+// コミットの親と木で確かめる。材料を集めさせ、判定はスクリプト（reviewedFromEvidence）が行う
 function detectStack(pr, label) {
   return stepRetrying(
-    `${REPO} の PR #${pr} が Stacked PRs（GitHub のスタック）に属するかを調べる（#936）。コードとリポジトリは変更せず、Issue・PR にも書き込まない。
+    `${REPO} の PR #${pr} が Stacked PRs（GitHub のスタック）に属するかを調べる（#936）。コード・作業ツリー・ブランチ・index は変更せず（checkout・merge・reset・commit・push はしない。手順 4 の \`git fetch\` で remote-tracking の参照を更新するのと、\`git merge-tree --write-tree\` がオブジェクトを書くのだけはよい）、Issue・PR にも書き込まない。
 1. \`gh api repos/${REPO}/pulls/${pr} --jq '{base: .base.ref, stack: .stack}'\` を読む。baseRef に base を入れる。stack が null なら、stackNumber=null・members=[] で返す（base が main でなくても、スタックでなければ members は空）。
 2. stack があれば stackNumber に \`.stack.number\` を入れ、\`gh api repos/${REPO}/stacks/<stack の number>\` の \`pull_requests[]\` を読む（下の段から順）。\`gh stack view\` は使わない（ローカルで追跡しているスタックしか見えない）。
-3. 各段について \`gh pr view <n> --json number,state,isDraft,labels,headRefName,baseRefName,headRefOid,comments,commits\` を読み、members に下から順に入れる（position は 1 から。needsHuman は needs-human ラベルが付いているか）。
-4. 各段の reviewed を決める: \`comments\` のうち、投稿者の \`authorAssociation\` が OWNER・MEMBER・COLLABORATOR で、本文が「## 自動レビューの結果」で始まる最後のコメントを探す。その本文に「結論: マージ可能」があり、かつそのコメントの \`createdAt\` より後の \`committedDate\` のコミットが、headline が \`Merge \` で始まる取り込みのコミットだけ（コードを変えた直しがない）なら true。コメントがない・結論が「人の確認が必要」・コメントより後にコードの直しがある、のどれかなら false。`,
+3. 各段について \`gh pr view <n> --json number,state,isDraft,labels,headRefName,baseRefName,headRefOid,baseRefOid,comments\` を読み、members に下から順に入れる（position は 1 から。needsHuman は needs-human ラベルが付いているか。headSha は headRefOid）。
+4. レビューの記録（#1010）: PR #${pr} より下の段（position が小さい段）だけ、材料を review に入れる。PR #${pr} とそれより上の段は review=null・reviewed=false にする。材料は確かめたとおりに入れ、確かめられない欄は false か null にする（推測で埋めない。判定はスクリプトも材料から行う）。コミットの件名・\`committedDate\`・コメントの \`createdAt\` は判定に使わない（件名は任意に書け、作った時刻は push した時刻ではない）。
+   a. \`comments\` のうち、投稿者の \`authorAssociation\` が OWNER・MEMBER・COLLABORATOR で、本文が「## 自動レビューの結果」で始まる最後のコメントを選ぶ。commentFound（見つけたか）、commentUrl、conclusionOk（本文に「結論: マージ可能」があるか）、reviewedSha（本文の「先頭のコミット: \`<sha>\`」の 40 桁の 16 進。その行がない・「不明」・40 桁でないなら null。ほかの所から補わない）を入れる。コメントがないか reviewedSha が null なら、b 以降は確かめずに objectsPresent=false・reviewedIsAncestor=false・laterCount=null・laterCommits=[] にする。
+   b. headRefOid・baseRefOid に、手順 3 の \`headRefOid\`・\`baseRefOid\` を入れる（\`origin/<ブランチ>\` の名前で比べない。fetch が古いとずれる）。
+   c. リポジトリのルートで \`git fetch origin <その段の headRefName> <その段の baseRefName>\` する（remote-tracking の参照を更新するだけ）。ほかの流れが同時に fetch して \`cannot lock ref\` などで落ちたら、1 回だけやり直す。\`git cat-file -e "<sha>^{commit}"\` で reviewedSha・headRefOid・baseRefOid の 3 つのコミットが手元にあるかを確かめ、objectsPresent に入れる。false なら、d 以降は確かめずに reviewedIsAncestor=false・laterCount=null・laterCommits=[] にする。
+   d. reviewedIsAncestor: \`git merge-base --is-ancestor <reviewedSha> <headRefOid>\` の終了コードが 0 か。
+   e. レビューの後のコミット: \`git rev-list <headRefOid> ^<reviewedSha> ^<baseRefOid>\`（base から辿れるもの＝取り込んだ main や下の段のコミットは除く。\`<reviewedSha>..<headRefOid>\` で数えない。base の分が混ざる）。laterCount に \`git rev-list --count <headRefOid> ^<reviewedSha> ^<baseRefOid>\`、laterCommits にそのコミットを全部、1 つずつ入れる（省かない。数が laterCount と合わないと通らない）。各コミット \`<c>\` について:
+      - sha、parentCount（\`git rev-list --parents -n 1 <c>\` の親の数）、secondParent（2 つ目の親の 40 桁。親が 1 つなら null）
+      - secondParentInBase: 親が 2 つ以上のとき \`git merge-base --is-ancestor <c>^2 <baseRefOid>\` の終了コードが 0 か（親が 1 つなら false）
+      - mergeTreeClean・mergeTreeMatches: 親がちょうど 2 つのときだけ \`git merge-tree --write-tree <c>^1 <c>^2\` を実行する。終了コードが 0（衝突なし）なら mergeTreeClean=true で、そのときの出力の 1 行目（木の hash）が \`git rev-parse "<c>^{tree}"\` と同じなら mergeTreeMatches=true。終了コードが 1（衝突）か、親が 2 つでないなら、両方 false。\`git diff-tree --cc\` で代えない（片側を丸ごと採った衝突の解消や \`git merge -s ours\` は、\`--cc\` では空になって見落とす）。PowerShell では \`"<c>^{tree}"\` を引用符で囲む。
+   f. reviewed は、a で conclusionOk=true・reviewedSha がある、c・d が真、e のコミットがどれも親がちょうど 2 つで、2 つ目の親が base から辿れる（か e のコミットの 1 つ）、mergeTreeClean・mergeTreeMatches がどちらも true（衝突の解消も余分な変更も含まない取り込みのマージ）のときだけ true。どれかが欠けたら false。`,
     { label, phase: 'Merge', schema: STACK_SCHEMA, ...M.select },
   ).then(x => x.result)
+}
+
+// 下の段のレビューの記録の材料（detectStack の手順 4）から、レビュー済みかを決める（#1010）。エージェントの reviewed とは AND を取る。
+// 通すのは、最後の「## 自動レビューの結果」が「マージ可能」で、そこに書かれた先頭のコミットが今の head の祖先で、その後の
+// （base から辿れない）コミットがどれも、衝突のない自動マージと木が同じ 2 親のマージ（取り込み）だけのとき。材料が欠けたら通さない。
+// 2 つ目の親は、base から辿れるか、同じ集合の中（push が断られて origin/<branch> を合わせ直したマージ）なら通す。
+// 集合を「head から辿れて、レビューした先頭からも base からも辿れないもの」にしているので、どのコミットも中身は
+// 「レビューした木と base の自動マージ」の積み重ねになる。返り値は { ok, why }（why は通さなかった理由。人への質問の文に載せる）
+function reviewedFromEvidence(m) {
+  const e = m?.review
+  if (m?.reviewed !== true) return { ok: false, why: '判定の段階が reviewed=false を返した' }
+  if (!e || typeof e !== 'object') return { ok: false, why: '判定の材料（review）がない' }
+  if (e.commentFound !== true) return { ok: false, why: '「## 自動レビューの結果」のコメントがない' }
+  if (e.conclusionOk !== true) return { ok: false, why: '最後の「## 自動レビューの結果」の結論が「マージ可能」でない' }
+  const reviewedSha = sha40(e.reviewedSha)
+  if (!reviewedSha) return { ok: false, why: '最後の「## 自動レビューの結果」に、レビューした先頭のコミットが書かれていない（古い形式か「不明」）' }
+  const head = sha40(e.headRefOid)
+  const base = sha40(e.baseRefOid)
+  if (!head || !base) return { ok: false, why: 'head か base のコミットを読めなかった' }
+  if (sha40(m.headSha) !== head) return { ok: false, why: `判定の材料の head（${head}）が段の先頭のコミット（${m.headSha ?? '-'}）と違う` }
+  if (e.objectsPresent !== true) return { ok: false, why: 'コミットが手元になく、確かめられなかった' }
+  if (e.reviewedIsAncestor !== true) return { ok: false, why: `レビューした先頭のコミット ${reviewedSha} が、今の head の祖先でない` }
+  const later = Array.isArray(e.laterCommits) ? e.laterCommits : null
+  if (!later || !Number.isInteger(e.laterCount) || later.length !== e.laterCount) {
+    return { ok: false, why: `レビューの後のコミットの数（${e.laterCount ?? '-'}）と、材料に載ったコミットの数（${later ? later.length : '-'}）が合わない` }
+  }
+  const shas = new Set(later.map(c => sha40(c?.sha)))
+  if (shas.has(null) || shas.size !== later.length) return { ok: false, why: 'レビューの後のコミットの hash が読めない（か重なっている）' }
+  for (const c of later) {
+    const sha = sha40(c.sha)
+    if (c.parentCount !== 2) return { ok: false, why: `レビューの後のコミット ${sha} が、取り込みのマージ（親が 2 つ）でない（親 ${c.parentCount ?? '-'} 個）` }
+    const second = sha40(c.secondParent)
+    if (!second || !(c.secondParentInBase === true || shas.has(second))) return { ok: false, why: `レビューの後のマージ ${sha} の 2 つ目の親が、base から辿れない` }
+    if (c.mergeTreeClean !== true || c.mergeTreeMatches !== true) return { ok: false, why: `レビューの後のマージ ${sha} が、衝突の解消か余分な変更を含む（衝突のない自動マージと木が違う）` }
+  }
+  return { ok: true, why: null }
 }
 
 // 判定の結果を、この実行の情報と合わせる。ok=false はスタックとして扱えない（理由を reason に）
@@ -1391,8 +1479,10 @@ function stackPlan(st, selfPr) {
     .sort((a, b) => a.position - b.position)
     .map(m => {
       const flow = flowOfPr(m.pr, m.branch)
+      // レビューの記録はエージェントの申告だけで決めず、材料から決め直す（#1010）
+      const rv = reviewedFromEvidence(m)
       // flow: この段を担当する、この実行の Issue の流れ（なければ null）。issue: ブランチ名などから分かる Issue（この実行にないものも）
-      return { ...m, flow, issue: flow ?? issueOfBranch(m.branch), inRun: flow != null }
+      return { ...m, reviewed: rv.ok, reviewedWhy: rv.why, flow, issue: flow ?? issueOfBranch(m.branch), inRun: flow != null }
     })
   // 理由の文は人への質問と Fable の確かめの前提になるので、当たった形ごとに事実どおりに書く（#936）
   if (st.stackNumber == null && st.baseRef && st.baseRef !== 'main') {
@@ -1564,8 +1654,9 @@ async function mergeStackTop(info, impl, plan) {
     // （その PR の issue-to-pr の resume）でレビューしてから、まとめてマージする。新しい論点なので、一番上の段で 1 回だけ聞く
     const unreviewed = now.lowers.filter(m => !m.inRun && !m.reviewed)
     if (unreviewed.length) {
-      log(`PR #${impl.pr}: ${label}の下の段 ${unreviewed.map(m => `PR #${m.pr}`).join('・')} は、この実行にないうえに、自動レビューを通った記録がない。取り込みも確かめもせずに止まる`)
-      return { status: 'needs_human', failedStep: 'merge', reason: `${label}の下の段 ${unreviewed.map(m => `PR #${m.pr}`).join('・')} は、この実行の流れではなく、自動レビュー（issue-to-pr のレビュー。コメント「## 自動レビューの結果」の結論が「マージ可能」で、その後にコードの直しがないもの）を通った記録もない。一番上の段のレビューは下の段の差分を見ないので、このままスタックごとマージすると、下の段がレビューなしで main に入る。取り込み・確かめ・マージはしていない。進め方は次のどちらか（どちらも、この PR の needs-human を外してから）:
+      const whys = unreviewed.map(m => `PR #${m.pr}: ${m.reviewedWhy ?? '-'}`).join('。')
+      log(`PR #${impl.pr}: ${label}の下の段 ${unreviewed.map(m => `PR #${m.pr}`).join('・')} は、この実行にないうえに、自動レビューを通った記録がない（${whys}）。取り込みも確かめもせずに止まる`)
+      return { status: 'needs_human', failedStep: 'merge', reason: `${label}の下の段 ${unreviewed.map(m => `PR #${m.pr}`).join('・')} は、この実行の流れではなく、自動レビュー（issue-to-pr のレビュー。最後のコメント「## 自動レビューの結果」の結論が「マージ可能」で、そこに書かれた先頭のコミットから後が、衝突の解消も余分な変更も含まない取り込みのマージだけのもの。#1010）を通った記録もない（${whys}）。取り込みのマージでも、衝突を解いたもの（この流れの取り込みが字面で解いたものも）は、レビューを通っていない変更として数える。一番上の段のレビューは下の段の差分を見ないので、このままスタックごとマージすると、下の段がレビューなしで main に入る。取り込み・確かめ・マージはしていない。進め方は次のどちらか（どちらも、この PR の needs-human を外してから）:
 (a) レビューしてから続ける: issue-to-pr の resume で、下の段の PR を 1 つずつ、上の段とは別の起動で流す（resume には 1 つの Issue につき PR を 1 つだけ渡す。同じ Issue の PR を 2 つ渡すと、どちらも流さない）。下の段の流れは、レビューを通ると「## 自動レビューの結果」（結論: マージ可能）を付け、上の段がその実行にないので、その段だけではマージせずに終わる。そのあと一番上の段 PR #${impl.pr} を resume すると、スタックごとマージする。
 (b) レビューなしでマージしてよい: 人がそのまま \`gh stack merge ${impl.pr} --yes --squash\` を実行する。この流れには、レビューの記録のない段を一緒にマージする道はない（一番上の段だけを resume しても、同じところで止まる）` }
     }
@@ -1714,6 +1805,9 @@ function cleanupWorktree(info, impl) {
 async function report(info, r) {
   const { remaining, fixedUnreviewed } = lastFindings(r.rounds)
   const ciState = !r.ci ? 'CI の確認に失敗' : r.ci.passed ? 'CI 通過' : `CI 失敗（${r.ci.failingChecks.join(', ')}）`
+  // レビューと CI が見た先頭のコミット（#1010）。最後に CI が通った先頭（CI 待ちがチェックの前後で同じと確かめた値）だけを書く。
+  // 投稿のときに読むと、その間に上の段の取り込み（stack-sync。字面で解いた衝突を含みうる）や人の push が入った先頭まで「レビュー済み」になる
+  const reviewedHead = (r.ci?.passed && sha40(r.ci.headSha)) || '不明'
   const ready = r.ready
   const merged = r.merge?.status === 'merged'
   const mergeState = r.merge
@@ -1730,7 +1824,8 @@ async function report(info, r) {
   // 結果を返さなかったら 1 回だけ呼び直す（#953）。呼び直しでは、同じ見出しのコメントがもう付いていれば投稿しない
   const stalledHere = stalls.filter(x => x.issue === info.number || (x.pr != null && x.pr === r.impl.pr))
   await stepRetrying(
-    `${REPO} の PR #${r.impl.pr} に、自動レビューの結果を日本語のコメントで投稿する（\`gh pr comment ${r.impl.pr} --body-file <ファイル>\`）。見出しは「## 自動レビューの結果」。内容:
+    `${REPO} の PR #${r.impl.pr} に、自動レビューの結果を日本語のコメントで投稿する（\`gh pr comment ${r.impl.pr} --body-file <ファイル>\`）。見出しは「## 自動レビューの結果」。内容（「先頭のコミット」の行は下の値をそのまま書く。投稿するときの \`headRefOid\` を読んで書き直さない。#1010）:
+- 先頭のコミット: \`${reviewedHead}\`
 - CI: ${ciState}
 - レビューの回数: ${r.rounds.length}
 - 最後のレビューで残った指摘（直せなかったもの）: ${remaining.length ? remaining.map(f => `[${f.severity}] ${f.file}:${f.line ?? '-'} ${f.problem}`).join(' / ') : 'なし'}
