@@ -797,4 +797,41 @@ class GcAllocationTest {
         assertNull(plan.elementFuel(newElems[1]))
         assertEquals(11L, plan.elementFuel(tableInit))
     }
+
+    @Test
+    fun `structのバイト数は型ごとに覚えた値でも、毎回計算した値と同じで、structでない型は毎回断る`() {
+        val module = Parser.parse(
+            WitTool.wat(
+                w(
+                    """
+                    (module
+                      (type %f (func))
+                      (rec (type %a (struct (field i32) (field anyref))) (type %b (struct)))
+                      (type %c (array i8)))
+                    """.trimIndent(),
+                ),
+            ),
+        )
+        val types = module.typeSection()
+        val structs = GcCosts.StructBytes(types)
+        for (idx in listOf(1L, 2L, 1L, 2L)) assertEquals(GcCosts.structBytes(types, idx), structs[idx])
+        assertEquals(GcCosts.OBJECT_BYTES + 2 * GcCosts.REF_ELEMENT_BYTES + GcCosts.I31_BYTES, structs[1])
+        for (idx in listOf(0L, 3L, 0L, 3L, 4L, -1L)) assertThrows<WasmLoadException>("型 $idx") { structs[idx] }
+    }
+
+    @Test
+    fun `GcPlanは関数の本体を256個ごとにcheckpointを呼び、投げた例外をそのまま外に出す`() {
+        // GC のオブジェクトを作る命令がないので、needed は全部の本体を見る（#1009。検証の時間の上限 #40）
+        val module = WitTool.wat("(module ${"(func) ".repeat(600)})")
+        var calls = 0
+        val plan = GcPlan(Parser.parse(module)) { calls++ }
+        assertEquals(false, plan.needed)
+        // 本体の番号 255 と 511 のところで 1 回ずつ
+        assertEquals(2, calls)
+        val stop = WasmLoadException("時間切れ")
+        var seen = 0
+        val thrown = assertThrows<WasmLoadException> { GcPlan(Parser.parse(module)) { if (++seen == 2) throw stop } }
+        assertTrue(thrown === stop, thrown.toString())
+        assertEquals(2, seen)
+    }
 }
