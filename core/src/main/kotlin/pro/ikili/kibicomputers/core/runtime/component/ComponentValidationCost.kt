@@ -95,7 +95,8 @@ import java.util.IdentityHashMap
  *   渡す側と付けた型の両方の表の件数を数える（[Walker.remapExplicit]。resource を定義しない型でも数える）。
  *   コンポーネント型を export に持つインスタンス型を付けた export（`component_instance_type`）や、`(type (eq ..))` で付けた
  *   export（`component_any_type_id`）も同じ確認に入るので、範囲は型の確認（[Walker.checkAscribed]）と同じにして種類で分けない
- *   （中にコンポーネント型を持たない型も数える。大きい側。#1032）
+ *   （中にコンポーネント型を持たない型も数える。大きい側。#1032）。付けた型が export を複数持つインスタンス型のときは、export ごとに
+ *   渡す側の export を写し直すので、名前ごとの分も足す（[Walker.remapPerExport]。渡す側が同じコンポーネントを複数の名前で export した並びも数える）
  *
  * 引けない型を最大とするので、実際より大きい側にずれる。
  * #666 で探した形（core のインスタンス化の引数、resource と canon）は、入力の大きさに比例するだけだった（ADR 0262）。
@@ -450,6 +451,31 @@ internal object ComponentValidationCost {
             remapCost = add(remapCost, n)
         }
 
+        /**
+         * 型を付けた export の確認で、付けた型 [ascribed] の export ごとに、渡す側 [found] の同じ名前の export を写し直す分を数える
+         * （#1032 のレビュー）。wasmparser の `component_instance_type` は、受ける側の export ごとに `component_entity_type` →
+         * `component_type` を呼び直し、そのたびに新しい `import_mapping` で渡す側のコンポーネントの export を全部写す。渡す側が同じ
+         * コンポーネントを N 個の名前で export した並びは、[Info.refs] が同じ [Info] を 1 つにまとめる（[flatOf] は重なりを 1 回だけ数える）ので、
+         * 付けた型が N 個の export を持つと、[remapExplicit] だけでは 1 回分にしかならない。名前ごとに、渡す側の export の写し直しの大きさと
+         * 表の件数を足し、[remapExplicit] で数えた 1 回分を超える分だけを足す（名前が重ならない形で 2 重に数えない）。
+         * 付けた型の export の種類は区別しない（コンポーネント型を持たない export も数える。大きい側）。入れ子のインスタンスの中は数えない
+         */
+        private fun remapPerExport(found: Info?, ascribed: Info?) {
+            val names = ascribed?.exports ?: return
+            val foundExports = found?.exports ?: return
+            if (names.size < 2) return
+            var sum = 0L
+            for (name in names.keys) {
+                val e = foundExports[name] ?: continue
+                sum = add(sum, add(flatOf(e, 0), explicitOf(e)))
+            }
+            val once = add(flatOf(found, 0), explicitOf(found))
+            val extra = if (sum > once) sum - once else 0L
+            if (extra == 0L) return
+            cost = add(cost, extra)
+            remapCost = add(remapCost, extra)
+        }
+
         /** [flatOf] で数えた、[info] の explicit な resource の表を写す件数（たどらなかったときは上限） */
         private fun explicitOf(info: Info): Long {
             val target = info.content ?: info
@@ -691,6 +717,7 @@ internal object ComponentValidationCost {
                             checkAscribed(found, info)
                             remapExplicit(found)
                             remapExplicit(info)
+                            remapPerExport(found, info)
                         }
                         val ref = info ?: unknown()
                         // インスタンスの export は、その explicit な resource をこのコンポーネントの表に写す（#964）

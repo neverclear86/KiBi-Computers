@@ -996,6 +996,45 @@ class ComponentLoaderTest {
         }
     }
 
+    /**
+     * 同じコンポーネント `$c`（[typedComponentExports] の `$CT`）を [n] 個の名前で export した並び `$bag` を、`$CT` を [n] 個 export する
+     * インスタンス型を付けて export する（#1032 のレビュー。渡す側の並びは同じ [Info] を 1 つにまとめる）
+     */
+    private fun bagTypedExports(r: Int, d: Int, n: Int): String {
+        val ct = "(type ${'$'}CT (component (alias outer 1 ${'$'}U${d - 1} (type ${'$'}u)) (import \"u\" (instance (type ${'$'}u)))))"
+        val names = (0 until n).map { "c$it" }
+        return withInstanceChain(
+            r,
+            d,
+            "$ct (type ${'$'}IT (instance (alias outer 1 ${'$'}CT (type ${'$'}ct)) " +
+                names.joinToString(" ") { "(export \"$it\" (component (type ${'$'}ct)))" } + ")) " +
+                "(import \"c\" (component ${'$'}c (type ${'$'}CT))) " +
+                "(instance ${'$'}bag " + names.joinToString(" ") { "(export \"$it\" (component ${'$'}c))" } + ") " +
+                "(export \"e\" (instance ${'$'}bag) (instance (type ${'$'}IT)))",
+        )
+    }
+
+    @Test
+    fun `同じコンポーネントを並びで包んでインスタンス型を付けたexportは、付けた型のexportごとにresourceの表の写しを数える`() {
+        // #1032 のレビュー: wasmparser の `component_instance_type` は、付けた型の export ごとに `component_type` を呼び直し、
+        // そのたびに渡す側のコンポーネントの export を表ごと写す。渡す側が同じコンポーネントを N 個の名前で export した並びは、
+        // 見積もりの参照が 1 つにまとまるので、前は 1 回分（d × r）しか数えなかった
+        val r = 1_000
+        val d = 64
+        val one = estimateOf(wat(bagTypedExports(r, d, n = 1)))
+        val many = estimateOf(wat(bagTypedExports(r, d, n = 10)))
+        // N = 10 なら、N = 1 に比べて 9 回分（d × r 件ずつ）以上増える
+        assertTrue(many.remapCost - one.remapCost >= 9L * d * r) { "${many.remapCost - one.remapCost}" }
+        rejectedBeforeValidation(wat(bagTypedExports(r, d, n = 60)))
+        // 小さな形は通る（text が正しいことの確認）
+        val small = wat(bagTypedExports(r = 20, d = 4, n = 3))
+        try {
+            ComponentLoader.load(small, policy = ComponentImportPolicy { null })
+        } catch (e: WasmLoadException) {
+            throw AssertionError(e.message, e)
+        }
+    }
+
     @Test
     fun `インスタンス化の写し直しは、たどれるインスタンス型のresourceの表の写しも数える`() {
         // #964 のレビュー: インスタンス化の `remap_component_entity` も、コンポーネントの import のインスタンス型を表ごと写す。
