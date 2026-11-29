@@ -134,6 +134,43 @@ class SignatureValidationWorkTest {
         assertDoesNotThrow { Program.loadMetered(runtime, fanout(40, 2, rec = true), ModuleLimits.DEFAULT) }
     }
 
+    /**
+     * 大きさ 2 の rec グループの鎖。`A_i = rec { struct { (ref A_{i-1}) × 2 }, [tail(i)] }`（A_0 は位置 0 が `struct { i32 }`）。
+     * [prefix] は位置 0 の struct に足すフィールド（グループごとに変えれば位置 0 から食い違う）、[tail] は位置 1 の型
+     */
+    private fun pairChain(k: Int, prefix: (Int) -> String = { "" }, tail: (Int) -> String): ByteArray {
+        val groups = (0..k).joinToString(" ") { i ->
+            val fields = if (i == 0) "(field i32)" else "(field (ref null %a${i - 1})) ".repeat(2) + prefix(i)
+            val t0 = "(sub (struct $fields))"
+            "(rec (type %a$i $t0) (type %a${i}x ${tail(i)}))"
+        }
+        return wat("(module $groups)")
+    }
+
+    private fun i32s(n: Int) = "(field i32) ".repeat(n)
+
+    @Test
+    fun `大きさ2以上のrecグループは、前の位置が同じで後ろの位置だけ違っても、前の位置の比べの手間を数える`() {
+        // 位置 0 は全グループで同じ形、位置 1 の要素の数だけがグループごとに違う。Endive は位置 0 を（外への参照の再帰も含め）比べ終えてから位置 1 で false を返す
+        assertMessage(rejects(pairChain(40, tail = { "(sub (struct ${i32s(it)}))" })), "比べ 1 回の手間", "上限 100000")
+        // 位置 1 の種類（struct と array）だけが違う（2 種類の鎖を交互に作る）
+        assertMessage(rejects(pairChain(40, tail = { if (it % 2 == 0) "(sub (struct))" else "(sub (array i32))" })), "比べ 1 回の手間")
+        // 親の有無だけが違う（位置 1 に親を付けると、位置 1 が食い違う前に、位置 0 は比べ終えている）
+        assertMessage(rejects(pairChain(40, tail = { if (it % 2 == 0) "(sub (struct))" else "(sub %a${it - 1}x (struct))" })), "比べ 1 回の手間")
+        // isFinal だけが違うものは、形に入れていないので一致として数える（多く見積もる側に倒して断る）
+        assertMessage(rejects(pairChain(40, tail = { if (it % 2 == 0) "(sub (struct))" else "(struct)" })), "比べ 1 回の手間")
+        // 手間が上限に収まる浅い鎖は通る
+        assertDoesNotThrow { ModulePrescan.check(pairChain(8, tail = { "(sub (struct ${i32s(it)}))" }), ModuleLimits.DEFAULT, null) }
+    }
+
+    @Test
+    fun `大きさ2以上のrecグループは、位置0から食い違うなら比べが浅いので通す`() {
+        // 位置 0 の要素の数がグループごとに違う。Endive は位置 0 の要素の数で false を返し、外への参照を比べない
+        val wasm = pairChain(40, prefix = { i32s(it) }, tail = { "(sub (struct))" })
+        assertDoesNotThrow { ModulePrescan.check(wasm, ModuleLimits.DEFAULT, null) }
+        assertDoesNotThrow { Program.loadMetered(runtime, wasm, ModuleLimits.DEFAULT) }
+    }
+
     @Test
     fun `比べの再帰の深さは上限で断る`() {
         // 1 つずつのグループの鎖（A_k は A_{k-1} を 1 つ指す）。手間は k に比例するが、再帰の深さも k

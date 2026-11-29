@@ -128,13 +128,14 @@ internal class TypeShape {
  *
  * Endive 1.2.0 の検証は、オペランドを 1 つ確かめるたびに `ValType.matches` を呼ぶ。期待する型が具体的な型で、実際の型と番号が違えば、
  * `ValType.heapTypeSubtype` が実際の型の親の鎖を再帰で 1 段ずつたどり、段ごとに `TypeSection.canonicallyEquivalent` を呼ぶ。後者は、
- * 2 つの rec グループの大きさと中の位置が違えば（型の形・要素の数・親の数が違っても）すぐ false を返すが、同じなら グループの全部の型を構造で比べ、グループの外への参照は
- * 結果を覚えずに再帰で比べ直す（指数の手間になりうる）。そこで、期待する型 e の比べ 1 回の手間の上界を
+ * 2 つの rec グループの大きさと中の位置が違えばすぐ false を返すが、同じなら 位置 0 から順に 1 つずつ構造で比べ（グループの外への参照は
+ * 結果を覚えずに再帰で比べ直す。指数の手間になりうる）、最初に食い違った位置で止まる。食い違うまでの位置は、外への参照の再帰も全部たどる。そこで、期待する型 e の比べ 1 回の手間の上界を
  *
  * - `cmp(e) = 鎖の深さの最大 + （e のグループに相手のグループがあれば）(鎖の深さの最大 + 1) × eff(e のグループ)`
- * - `eff(G) = G の型の大きさ（要素・親・型そのもの）の合計 + Σ（G の外への参照 r について、r のグループに相手がいれば eff(r のグループ)）`
+ * - `eff(G) = 相手と形が一致する先頭の位置の型の大きさ（要素・親・型そのもの）の合計 + 食い違う位置の親の参照 + Σ（それらの外への参照 r について、r のグループに相手がいれば eff(r のグループ)）`
  *
- * で見積もる（相手は、大きさと中の型の形・要素の数・親の有無が同じ別のグループ。相手のいないグループの比べは O(1) で終わる）。ここで次を断る（どれも、どのモジュールにも当てる）。
+ * で見積もる（相手は、大きさが同じ別のグループ。位置ごとの形（種類・要素の数・親の有無）が先頭から一番長く一致する相手で数える。
+ * 位置 0 で食い違い、位置 0 に親もないグループの比べは O(1) で終わる）。ここで次を断る（どれも、どのモジュールにも当てる）。
  *
  * - 親の型の番号が自分より前にない（WebAssembly の仕様（GC）どおり。Endive 1.2.0 は同じ rec グループの前向きの参照・自分自身も受け付け、
  *   循環した親で `heapTypeSubtype` が止まらなくなる）
@@ -248,37 +249,63 @@ internal class TypeCosts private constructor(
                 if (d[t] > limits.maxSubtypeDepth) fail("型 $t のサブタイプの鎖の深さ ${d[t]} が上限 ${limits.maxSubtypeDepth} を超える")
                 if (d[t] > maxDepth) maxDepth = d[t]
             }
-            // 同じ大きさの rec グループの数
             val groups = shape.groupCount()
-            // 比べが O(1) で終わらない相手: グループの大きさと、中の位置ごとの型の形（関数・struct・array）・要素の数・親の有無が同じ別のグループ
-            // （Endive の比べは、ここが違えば要素を見る前に false を返す）。形は 64 ビットのハッシュで比べ、ぶつかれば相手がいる側に倒れる
-            val keys = LongArray(groups)
-            val keyCount = HashMap<Long, Int>()
+            // Endive の比べ（crossModuleCanonicallyEquivalent）は、グループの大きさが同じなら、位置 0 から順に 1 つずつ（親・種類・要素の数・要素の参照を）比べ、
+            // 最初に食い違った位置で止まる。止まるまでの位置では、グループの外への参照の再帰も全部たどる（食い違いが形の外の違いでも、その前の位置は比べ終わっている）。
+            // そこで、同じ大きさの別のグループ（相手）のうち、位置ごとの形（種類・要素の数・親の有無）が先頭から一番長く一致するものまでを、比べの手間として数える。
+            // 形は 64 ビットのハッシュで比べ、ぶつかれば一致が長い側に倒れる。形に入れない違い（isFinal・可変か・値の型の種類など）は一致として数える（多く見積もる側）
+            val ph = LongArray(n)
+            val prefixCount = HashMap<Long, Int>()
+            val sizeCount = HashMap<Int, Int>()
             for (g in 0 until groups) {
                 val base = shape.groupBase(g)
-                var h = shape.groupSize(g).toLong() * -0x61c8864680b583ebL
-                for (t in base until base + shape.groupSize(g)) {
+                val size = shape.groupSize(g)
+                sizeCount.merge(size, 1, Int::plus)
+                var h = size.toLong() * -0x61c8864680b583ebL
+                for (t in base until base + size) {
                     val v = (shape.kindOf(t).toLong() shl 40) or (shape.elemsOf(t).toLong() shl 1) or (if (shape.superOf(t) != NONE) 1L else 0L)
                     h = (h xor v) * -0x40a7b892e31b1a47L
                     h = h xor (h ushr 29)
+                    ph[t] = h
+                    prefixCount.merge(h, 1, Int::plus)
                 }
-                keys[g] = h
-                keyCount.merge(h, 1, Int::plus)
             }
-            fun partner(g: Int) = (keyCount[keys[g]] ?: 0) >= 2
-            if (maxDepth == 0 && keyCount.values.none { it >= 2 }) return TypeCosts(shape, null, 0)
+            // 相手と形が先頭から一致する位置の数（0 なら、位置 0 で食い違うか、相手がいない）
+            val matched = IntArray(groups)
+            // 比べが O(1) で終わらない相手がいるか: 位置 0 まで一致するか、位置 0 に親があり（親の参照の比べが食い違いの前に走る）、同じ大きさの別のグループがある
+            val partnerOf = BooleanArray(groups)
+            var anyPartner = false
+            for (g in 0 until groups) {
+                val base = shape.groupBase(g)
+                val size = shape.groupSize(g)
+                if ((sizeCount[size] ?: 0) < 2) continue
+                var k = 0
+                while (k < size && (prefixCount[ph[base + k]] ?: 0) >= 2) k++
+                matched[g] = k
+                if (k >= 1 || shape.superOf(base) != NONE) {
+                    partnerOf[g] = true
+                    anyPartner = true
+                }
+            }
+            fun partner(g: Int) = partnerOf[g]
+            if (maxDepth == 0 && !anyPartner) return TypeCosts(shape, null, 0)
             val cap = limits.maxTypeComparisonWork + 1
             val eff = LongArray(groups)
             val nest = IntArray(groups)
             for (g in 0 until groups) {
+                if (!partner(g)) continue
                 val base = shape.groupBase(g)
                 val end = base + shape.groupSize(g)
                 var e = 0L
                 var depthHere = 1
                 for (t in base until end) {
-                    e += 1L + shape.elemsOf(t) + (if (shape.superOf(t) != NONE) 1 else 0)
+                    val p = t - base
+                    if (p > matched[g]) break
+                    // 食い違う位置（p == matched[g]）は、親の参照の比べだけが先に走る。それより前の位置は、要素の参照も全部たどる
+                    val full = p < matched[g]
+                    e += if (full) 1L + shape.elemsOf(t) + (if (shape.superOf(t) != NONE) 1 else 0) else 1L
                     val s = shape.superOf(t)
-                    val refs = shape.elemsOf(t)
+                    val refs = if (full) shape.elemsOf(t) else 0
                     for (i in -1 until refs) {
                         val r = if (i < 0) s else shape.elem(t, i)
                         if (r < 0 || r >= base) continue // 抽象の型・グループの中・後ろへの参照は、要素として数えた 1 だけ
