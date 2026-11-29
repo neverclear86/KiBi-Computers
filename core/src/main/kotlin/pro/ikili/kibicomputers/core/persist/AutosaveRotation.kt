@@ -18,6 +18,9 @@ public interface AutosaveTarget<T> {
     /**
      * [handle] が [SaveReadiness.READY] なら取り出して書き込みに回し、書き込みの回数の見積もり（取り出さなかったら 0）を返す。
      * [SaveReadiness.READY] でなければ [NOT_READY]。書いた・失敗した台は、この後 [AutosaveRotation] が `close` する。
+     * READY を見た後の取り出しの時に TRANSIENT だった（止めた後に起こされた待機点型の一瞬。#1020）ときも [NOT_READY] を返し、
+     * 次の tick に取り直させる（#1035。[AutosaveCapture]）。[NOT_READY] は、返す時点で [handle] が READY でないときだけ返す
+     * （READY のまま返すと、その台は書きも飛ばしもされず、周期が終わらない）。
      *
      * 取り出しの直前に、書き込み待ちのメモリの上限を見る（#84。台ごと）。余地がなければ取り出さずに [NO_CAPACITY] を返す
      * （[AutosaveRotation] はその台と後ろの台を止めたまま次の tick に回す）

@@ -652,12 +652,14 @@ internal data class WriterStats(
 /**
  * [LoadPhase.AUTOSAVE] の結果: 一巡の tick 数、書き込みに回した台・飛ばした台の数、1 tick で書き込みに回した回数の最大、
  * 書き込みに回すのにかかった時間の合計（ミリ秒。取り出しと予約。メインスレッド）と、tick の時間（[tick]。壁時計）、保存の手間と大きさ（[cost]）。
- * 符号化と書き込み（fsync）は書き込みのスレッドで行う（#84）ので、tick の時間には入らない
+ * 符号化と書き込み（fsync）は書き込みのスレッドで行う（#84）ので、tick の時間には入らない。
+ * [transientRetries] は、READY を見た後の取り出しの時に TRANSIENT で、次の tick に取り直した回数（#1035）
  */
 internal data class AutosaveResult(
     val cycleTicks: Int,
     val written: Long,
     val skipped: Long,
+    val transientRetries: Long,
     val maxTickWrites: Int,
     val writeMillis: Double,
     val tick: TickStats,
@@ -927,9 +929,9 @@ internal class LoadReport(
             sb.append(
                 String.format(
                     Locale.ROOT,
-                    "- 自動保存の一巡: %d tick、書き込みに回した台 %d、飛ばした台 %d、予約した書き込み %d、1 tick で回した最大 %d 回、" +
+                    "- 自動保存の一巡: %d tick、書き込みに回した台 %d、飛ばした台 %d、取り出しの時に TRANSIENT で取り直した回数 %d、予約した書き込み %d、1 tick で回した最大 %d 回、" +
                         "回すのにかかった時間の合計 %.0f ms（取り出しと予約）、MSPT 平均 %.2f / p50 %.2f / p95 %.2f / 最大 %.2f ms\n",
-                    it.cycleTicks, it.written, it.skipped, it.cost.submitted, it.maxTickWrites, it.writeMillis,
+                    it.cycleTicks, it.written, it.skipped, it.transientRetries, it.cost.submitted, it.maxTickWrites, it.writeMillis,
                     it.tick.avg, it.tick.p50, it.tick.p95, it.tick.max,
                 ),
             )
@@ -1831,6 +1833,7 @@ internal class LoadRun(
             cycleTicks = s.autosaveCycleTicks.lastOrNull() ?: measuredTicks,
             written = s.autosaveWritten,
             skipped = s.autosaveSkipped,
+            transientRetries = s.autosaveTransientRetries,
             maxTickWrites = s.autosaveMaxTickWrites,
             writeMillis = s.autosaveWriteNanos / 1e6,
             tick = tick,
@@ -1889,6 +1892,7 @@ internal class LoadRun(
             cycleTicks = s.autosaveCycleTicks.lastOrNull() ?: measuredTicks,
             written = s.autosaveWritten,
             skipped = s.autosaveSkipped,
+            transientRetries = s.autosaveTransientRetries,
             maxTickWrites = s.autosaveMaxTickWrites,
             writeMillis = s.autosaveWriteNanos / 1e6,
             tick = tick,
