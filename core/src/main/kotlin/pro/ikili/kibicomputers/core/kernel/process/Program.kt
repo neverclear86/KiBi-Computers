@@ -18,6 +18,7 @@ import pro.ikili.kibicomputers.core.runtime.component.link.ComponentProgram
 import pro.ikili.kibicomputers.core.runtime.validation.LoadDeadline
 import pro.ikili.kibicomputers.core.runtime.validation.ModuleLimits
 import pro.ikili.kibicomputers.core.runtime.validation.ModulePrescan
+import pro.ikili.kibicomputers.core.runtime.validation.TypeResolveWork
 import java.security.MessageDigest
 
 /**
@@ -246,6 +247,8 @@ internal class Program private constructor(
                 throw WasmLoadException("待機点に変換できない: ${e.message ?: "理由不明"}", e)
             }
             val injected = applied.bytes
+            // 待機点への変換はローカルの宣言の組と関数の型を足す（具体的な型への参照が増えうる）ので、ランタイムが parse する前のバイト列でも数える（#1042）
+            if (limits != null) TypeResolveWork.check(injected, limits.maxTypeResolveWork, "燃料の計測コードの挿入と待機点への変換の後")
             val module = runtime.load(injected, deadline?.remainingNanos ?: Long.MAX_VALUE, limits?.maxCompileWork ?: Long.MAX_VALUE)
             deadline?.check("パース・検証・コンパイル")
             val hash = ModuleHash.of(injected)
