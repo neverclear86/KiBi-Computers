@@ -5,15 +5,21 @@ import net.minecraft.gametest.framework.GameTestHelper
 import net.minecraft.gametest.framework.GameTestInfo
 import net.minecraft.gametest.framework.GameTestListener
 import net.minecraft.gametest.framework.GameTestRunner
+import net.minecraft.nbt.CompoundTag
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.level.block.Blocks
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
+import pro.ikili.kibicomputers.core.persist.MachineIdentity
 import pro.ikili.kibicomputers.core.persist.MachineSaveConfig
 import pro.ikili.kibicomputers.core.persist.MachineSaveStore
+import pro.ikili.kibicomputers.core.persist.MachineSnapshot
+import pro.ikili.kibicomputers.core.persist.SaveReadiness
 import pro.ikili.kibicomputers.neoforge.computer.CaseBlockEntity
 import pro.ikili.kibicomputers.neoforge.machine.ServerMachines
 import pro.ikili.kibicomputers.neoforge.machine.WorldMachineSaves
+import java.io.DataInputStream
+import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -40,6 +46,63 @@ internal fun saveNow(be: CaseBlockEntity, policy: CapturePolicy): Int {
     val writes = be.captureAndSubmit(policy)?.writes ?: 0
     ServerMachines.drainSaves()
     return writes
+}
+
+/**
+ * READY を待って書いた結果（#979）。[saveWhenReady] を `thenWaitUntil` の中で呼んで埋め、続く `thenExecute` の [take] で取り出す
+ * （書いた後の確かめをやり直しの外に置き、本物の失敗をタイムアウトまで繰り返さない。PR #977 と同じ形）
+ */
+internal class ReadySave {
+    var tag: CompoundTag? = null
+    var failure: Throwable? = null
+
+    /** READY の後の書き込みの回数（書くまでは null）。0 回以下は [take] が GameTest の失敗として落とす */
+    var writes: Int? = null
+    var identity: MachineIdentity? = null
+
+    /**
+     * 書けたケースの NBT を返す。READY の後の書き込みが失敗していれば落とす。READY で取り出したので、写しの中で殺したプロセスはない
+     * （起こし直した sh が答えて復元を確かめたことにならない）ことを、世代のファイルの `killedPids` で確かめる
+     */
+    fun take(helper: GameTestHelper): CompoundTag {
+        failure?.let { throw IllegalStateException("saving the machine at a wait point should not fail", it) }
+        // 0 回は GameTestAssertException（assertTrue）で落とす。ほかの例外を投げるとサーバーごと落ちる
+        helper.assertTrue(writes != null && writes!! > 0, "the case should be saved but wrote $writes")
+        helper.assertTrue(tag != null && identity != null, "the case should be saved")
+        val id = identity!!
+        val file = WorldMachineSaves.current!!.generationFile(id.id, id.generation)
+        val snapshot = DataInputStream(Files.newInputStream(file).buffered()).use { MachineSnapshot.readFrom(it) }
+        helper.assertTrue(snapshot.killedPids.isEmpty(), "no process should be killed in the copy: ${snapshot.killedPids}")
+        return tag!!
+    }
+}
+
+/**
+ * `thenWaitUntil` の中で呼ぶ: 止めてから保存の判定を見て、READY なら止めたまま書き、ケースの NBT を [save] に入れる。
+ * READY でなければ放して落とし、次の tick にやり直させる（止めたままだと燃料待ちが起こされず、READY に近づかないことがある）。
+ * 止めた後は新しい step が始まらないので、確かめた判定のまま写しが取られる。READY の後の書き込みの失敗（0 回か例外）は
+ * [save] に覚えて落とさない（やり直すと世代が tick ごとに増える）。[ReadySave.take] が落とす。
+ * 書く tick のうちに続く `thenExecute` も走る（成功した event は同じ tick に続けて走る）ので、置き直しを `onLoad` の前に行える
+ */
+internal fun saveWhenReady(helper: GameTestHelper, be: CaseBlockEntity, save: ReadySave) {
+    if (save.tag != null || save.failure != null || save.writes != null) return
+    be.computer.prepareUnload()
+    try {
+        val readiness = be.computer.saveReadiness()
+        helper.assertTrue(readiness == SaveReadiness.READY, "the machine should be at a wait point but was $readiness")
+        try {
+            val writes = saveNow(be, CapturePolicy.KILL_TRANSIENT)
+            save.writes = writes
+            if (writes <= 0) return
+        } catch (e: Exception) {
+            save.failure = e
+            return
+        }
+    } finally {
+        be.computer.endQuiesce()
+    }
+    save.identity = be.identity
+    save.tag = be.saveWithFullMetadata(helper.level.registryAccess())
 }
 
 /**
