@@ -2,6 +2,7 @@ package pro.ikili.kibicomputers.core.kernel
 
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -284,7 +285,7 @@ class AsyncFuelTest {
                 }
             }
             h.scheduler.hooks.afterUnregister = { mm, pid ->
-                // 止めた側のスレッドが外れた直後の列（ディスパッチャーが割り込む前に読む）
+                // 止めた側のスレッドが外れた後の列。ロックの外なので、外した直後の状態とは限らない（起こされた後ろの待ち手が先に進みうる）
                 if (release.get() && pid == held.get()) {
                     afterKill.compareAndSet(null, mm.lock.withLockValue { mm.fuelWaiterCount to mm.fuelWakeBlockedPid })
                 }
@@ -310,6 +311,16 @@ class AsyncFuelTest {
                     eventually(30_000, "tick $k: 止まった待ち手の後ろに全員が並ばない") {
                         m.lock.withLockValue { m.fuelWaiterCount == 3 && m.fuelWakeBlockedPid == victim }
                     }
+                    // 後ろの 2 本は、燃料待ちの列に入ってから step のスレッドが外れる（ProcessRunner.waitFuelUnwound → unregister）。
+                    // 列に 3 本そろっても、まだスレッドが付いていることがある。付いたまま victim を外すと、続きを起こす処理がその待ち手で
+                    // 正しく止まる（#956）ので、外したところで見る「止めている待ち手」が victim でない pid になる（#1065）。
+                    // 後ろの 2 本のスレッドが外れるまで待つ（列の 3 本・止めている待ち手と同じロックの中で読む。別々に読むと間に状態が進む）
+                    eventually(30_000, "tick $k: 止まった待ち手の後ろの待ち手のスレッドが外れない") {
+                        m.lock.withLockValue {
+                            m.fuelWaiterCount == 3 && m.fuelWakeBlockedPid == victim &&
+                                spins.all { it.pid == victim || m.rt(it.pid).thread == null }
+                        }
+                    }
                     if (m.lock.withLockValue { m.fuelAccount.estimate(h.scheduler.now) > 0 }) break
                 }
                 assertTrue(m.lock.withLockValue { m.rt(victim).thread != null }, "止まった待ち手のスレッドが外れている")
@@ -325,7 +336,14 @@ class AsyncFuelTest {
                 // 起こしていなければ、止めた待ち手（終わったもの）と後ろの 2 本が列に残り、止めている待ち手もそのまま
                 assertNotNull(afterKill.get(), "止めた待ち手のスレッドが外れたところを見ていない")
                 val (waiting, blocked) = afterKill.get()
-                assertNull(blocked, "スレッドが外れたときに、止めている待ち手を外していない")
+                // afterUnregister はロックの外で呼ばれるので、読むまでの間に、起こされた後ろの待ち手が 1 スライス動いて列に戻り、
+                // 続きを起こす処理がスレッドの付いたその待ち手で改めて止まることがある（正しい振る舞い。#1065）。そのため null は求めず、
+                // 止めた待ち手（終わったもの）で止まったままでないことを確かめる
+                assertNotEquals(
+                    victim,
+                    blocked,
+                    "スレッドが外れたときに、止めている待ち手を外していない（victim $victim、止めている待ち手 $blocked、燃料待ち $waiting）",
+                )
                 assertTrue(waiting < 3, "スレッドが外れたときに、後ろの待ち手を起こしていない（燃料待ち $waiting）")
             } finally {
                 // 落ちたときも、止めたスレッドを放す（放さないと、ほかのテストにスレッドが残る）
