@@ -30,6 +30,7 @@ import pro.ikili.kibicomputers.core.config.OverridableValue
 import pro.ikili.kibicomputers.core.kernel.SchedulerConfig
 import pro.ikili.kibicomputers.core.machine.MachineErrorListener
 import pro.ikili.kibicomputers.core.machine.MachineManager
+import pro.ikili.kibicomputers.core.persist.AutosaveCapture
 import pro.ikili.kibicomputers.core.persist.AutosaveRotation
 import pro.ikili.kibicomputers.core.persist.AutosaveTarget
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
@@ -287,6 +288,9 @@ object ServerMachines {
         /** 自動保存で、取り出して書き込みに回すのにかかった時間の合計（ナノ秒。メインスレッド。#84 から書き込みは含まない） */
         var autosaveWriteNanos: Long = 0
 
+        /** 自動保存で、READY を見た後の取り出しの時に TRANSIENT で、次の tick に取り直した回数（#1035） */
+        var autosaveTransientRetries: Long = 0
+
         /**
          * 保存（自動保存・アンロード・停止。`CaseBlockEntity.captureAndSubmit`）で、取り出し（`captureCopy`。カーネルロックの中。
          * メインスレッド）にかかった時間の合計（ナノ秒。#553）
@@ -405,6 +409,7 @@ object ServerMachines {
             autosaveSkipped = 0
             autosaveCycleTicks.clear()
             autosaveWriteNanos = 0
+            autosaveTransientRetries = 0
             captureNanos = 0
             encodeNanos = 0
             fileWriteNanos = 0
@@ -661,7 +666,7 @@ object ServerMachines {
             Stats.autosaveCycleStarts++
         }
         if (rotation.isCycleDone) return
-        rotation.tick(AUTOSAVE_TARGET)
+        rotation.tick(autosaveTarget)
         Stats.autosaveMaxTickWrites = maxOf(Stats.autosaveMaxTickWrites, rotation.lastTickWrites)
         if (rotation.isCycleDone) {
             Stats.autosaveWritten += rotation.writtenInCycle
@@ -670,26 +675,38 @@ object ServerMachines {
         }
     }
 
-    private val AUTOSAVE_TARGET = object : AutosaveTarget<CaseBlockEntity> {
+    /** 自動保存で台を止めて書く相手（#81）。GameTest が包んで使えるよう `internal`（#1035） */
+    internal val autosaveTarget: AutosaveTarget<CaseBlockEntity> = object : AutosaveTarget<CaseBlockEntity> {
         override fun quiesce(machine: CaseBlockEntity): QuiesceHandle? = if (machine.isRemoved) null else machine.computer.machine?.quiesce()
 
         override fun plannedWrites(machine: CaseBlockEntity): Int = machine.plannedWrites
 
-        override fun writeIfReady(machine: CaseBlockEntity, handle: QuiesceHandle): Int {
-            if (handle.readiness != SaveReadiness.READY) return AutosaveTarget.NOT_READY
-            // 書き込み待ちの上限（#84）: 台ごとに、取り出しの直前に見る。余地がなければ、この台と後ろの台は次の tick
-            val store = WorldMachineSaves.current
-            if (store != null && !store.hasCapacity) {
-                Stats.autosaveNoCapacity++
-                return AutosaveTarget.NO_CAPACITY
-            }
-            val start = System.nanoTime()
-            return try {
-                // NBT の世代は、書き終わった完了を受け取ったときに進めて setChanged する（規則 2）
-                machine.captureAndSubmit(CapturePolicy.SKIP_IF_TRANSIENT)?.writes ?: 0
-            } finally {
-                Stats.autosaveWriteNanos += System.nanoTime() - start
-            }
+        override fun writeIfReady(machine: CaseBlockEntity, handle: QuiesceHandle): Int =
+            writeIfReady(machine, handle) { machine.captureAndSubmit(CapturePolicy.SKIP_IF_TRANSIENT)?.writes }
+    }
+
+    /**
+     * [AutosaveTarget.writeIfReady] の中身。[capture] は1回の取り出し（写して書き込みに回したらその回数、写さなかったら `null`）。
+     * 本番は `captureAndSubmit(SKIP_IF_TRANSIENT)`。GameTest が取り出しを差し替えて、READY を見た後の一瞬の TRANSIENT（#1020）に
+     * 当たった形を作るために分けている（#1035）
+     */
+    internal fun writeIfReady(machine: CaseBlockEntity, handle: QuiesceHandle, capture: AutosaveCapture.Capture): Int {
+        if (handle.readiness != SaveReadiness.READY) return AutosaveTarget.NOT_READY
+        // 書き込み待ちの上限（#84）: 台ごとに、取り出しの直前に見る。余地がなければ、この台と後ろの台は次の tick
+        val store = WorldMachineSaves.current
+        if (store != null && !store.hasCapacity) {
+            Stats.autosaveNoCapacity++
+            return AutosaveTarget.NO_CAPACITY
+        }
+        val start = System.nanoTime()
+        return try {
+            // NBT の世代は、書き終わった完了を受け取ったときに進めて setChanged する（規則 2）。
+            // 取り出しの時に TRANSIENT だった（READY を見た後の一瞬。#1020）なら NOT_READY で次の tick に取り直す（#1035）
+            val writes = AutosaveCapture.writeOrNotReady(handle, capture)
+            if (writes == AutosaveTarget.NOT_READY) Stats.autosaveTransientRetries++
+            writes
+        } finally {
+            Stats.autosaveWriteNanos += System.nanoTime() - start
         }
     }
 

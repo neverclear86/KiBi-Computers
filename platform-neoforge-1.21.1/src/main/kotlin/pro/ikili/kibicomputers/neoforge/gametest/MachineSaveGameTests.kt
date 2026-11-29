@@ -3,6 +3,9 @@ package pro.ikili.kibicomputers.neoforge.gametest
 import net.minecraft.core.BlockPos
 import net.minecraft.gametest.framework.GameTest
 import net.minecraft.gametest.framework.GameTestHelper
+import net.minecraft.gametest.framework.GameTestInfo
+import net.minecraft.gametest.framework.GameTestListener
+import net.minecraft.gametest.framework.GameTestRunner
 import net.minecraft.nbt.CompoundTag
 import net.minecraft.nbt.ListTag
 import net.minecraft.nbt.Tag
@@ -22,10 +25,14 @@ import pro.ikili.kibicomputers.core.computer.CaseTier
 import pro.ikili.kibicomputers.core.computer.ComputerStatus
 import pro.ikili.kibicomputers.core.computer.PartKind
 import pro.ikili.kibicomputers.core.kernel.MachineState
+import pro.ikili.kibicomputers.core.persist.AutosaveRotation
+import pro.ikili.kibicomputers.core.persist.AutosaveTarget
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import pro.ikili.kibicomputers.core.persist.ClaimResult
 import pro.ikili.kibicomputers.core.persist.MachineSaveStore
 import pro.ikili.kibicomputers.core.persist.PendingSave
+import pro.ikili.kibicomputers.core.persist.QuiesceHandle
+import pro.ikili.kibicomputers.core.persist.SaveReadiness
 import pro.ikili.kibicomputers.neoforge.computer.CaseBlockEntity
 import pro.ikili.kibicomputers.neoforge.machine.ServerMachines
 import pro.ikili.kibicomputers.neoforge.machine.WorldMachineSaves
@@ -1117,5 +1124,99 @@ object MachineSaveGameTests {
             helper.assertTrue(!Files.exists(store.directoryOf(id)), "an exploded case should delete its directory")
             helper.succeed()
         }
+    }
+
+    /**
+     * 自動保存の取り出しが、READY を見た後の一瞬の TRANSIENT（止めた後に起こされた待機点型が step を1回始める窓。#1020）に
+     * 当たった台は、「書いた（0 回）」と数えて列から外さず、同じ周期の後の tick に取り直して書く（#1035）。
+     *
+     * 本物の窓を決まった順で作るのは core の `MachineQuiesceTest`（スケジューラのフックを使う）が受け持つ。ここでは接続層の
+     * 配線（[ServerMachines.writeIfReady] が取り出しの `null` を `AutosaveCapture` に通し、handle を読み直す）と、
+     * [AutosaveRotation] の周期とのつながり、書き込みの完了で世代が進むことを確かめる。1回目の取り出しを `null` にし、
+     * その直後の handle の読み直しの1回だけ TRANSIENT を返させて、窓に当たった形を作る。
+     * GameTest のサーバーでは本番の自動保存が切れている（`autosaveEnabled`）ので、自前の [AutosaveRotation] を回す
+     * （全体の自動保存を立てると、並んで走るほかのテストの台も止める）
+     */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = 1200)
+    fun autosaveRetriesACaseCaughtInATransientWindow(helper: GameTestHelper) {
+        val be = placeRunning(helper, CASE)
+        val machine = be.computer.machine!!
+        val rotation = AutosaveRotation<CaseBlockEntity>(ServerMachines.saveConfig)
+        // 片付け: テストが終わったとき（成功・失敗・タイムアウト）に止めている handle を閉じる（忘れると台が止まったまま残る）
+        helper.testInfo.addListener(
+            object : GameTestListener {
+                override fun testStructureLoaded(info: GameTestInfo) {}
+
+                override fun testPassed(info: GameTestInfo, runner: GameTestRunner) = rotation.clear()
+
+                override fun testFailed(info: GameTestInfo, runner: GameTestRunner) = rotation.clear()
+
+                override fun testAddedForRerun(old: GameTestInfo, new: GameTestInfo, runner: GameTestRunner) {}
+            },
+        )
+        var fakedCaptures = 0
+        var transientReads = 0
+        var realCaptures = 0
+        var realWrites = 0
+        val results = ArrayList<Int>()
+        val inner = ServerMachines.autosaveTarget
+        val target = object : AutosaveTarget<CaseBlockEntity> by inner {
+            override fun quiesce(machine: CaseBlockEntity): QuiesceHandle? {
+                val handle = inner.quiesce(machine) ?: return null
+                return object : QuiesceHandle {
+                    override val readiness: SaveReadiness
+                        get() = if (transientReads > 0) {
+                            transientReads--
+                            SaveReadiness.TRANSIENT
+                        } else {
+                            handle.readiness
+                        }
+
+                    override fun close() = handle.close()
+                }
+            }
+
+            override fun writeIfReady(machine: CaseBlockEntity, handle: QuiesceHandle): Int {
+                val writes = ServerMachines.writeIfReady(machine, handle) {
+                    if (fakedCaptures == 0) {
+                        // 窓に当たった取り出し: 写さず、直後の読み直しの1回だけ TRANSIENT
+                        fakedCaptures++
+                        transientReads = 1
+                        null
+                    } else {
+                        realCaptures++
+                        machine.captureAndSubmit(CapturePolicy.SKIP_IF_TRANSIENT)?.writes?.also { realWrites += it }
+                    }
+                }
+                results += writes
+                return writes
+            }
+        }
+        helper.startSequence().thenWaitUntil {
+            helper.assertTrue(machine.state == MachineState.RUNNING && !machine.isBooting, "the machine should boot but was ${machine.state}")
+            helper.assertTrue(be.identity == null, "the case should not be saved yet")
+            // 周期を始める前に、台が待機点（READY）にいるのを待つ（標準 OS の init が動き始めたばかりで step が走っていると、
+            // 止めてから autosaveQuiesceTicks のうちに READY にならず、窓と関係なく飛ばされて、あとの検査が別の文言で落ちる）
+            val readiness = machine.saveReadiness()
+            helper.assertTrue(readiness == SaveReadiness.READY, "the machine should be at a wait point but was $readiness")
+        }.thenExecute {
+            rotation.startCycle(listOf(be))
+        }.thenWaitUntil {
+            if (!rotation.isCycleDone) rotation.tick(target)
+            helper.assertTrue(rotation.isCycleDone, "the autosave cycle should finish (results $results)")
+        }.thenExecute {
+            helper.assertTrue(fakedCaptures == 1, "the first capture should hit the window")
+            helper.assertTrue(results.first() == AutosaveTarget.NOT_READY, "a capture in the window should not count as written: $results")
+            helper.assertTrue(realCaptures >= 1 && realWrites > 0, "the case should be captured later in the same cycle: $results")
+            helper.assertTrue(rotation.writtenInCycle == 1, "the case should be written once but was ${rotation.writtenInCycle}")
+            helper.assertTrue(rotation.skippedInCycle == 0, "the case should not be skipped but was ${rotation.skippedInCycle}")
+        }.thenWaitUntil {
+            // 書き込みの完了を受け取ると世代が進む（完了の受け取りは自動保存の有無によらず毎 tick 回る）
+            helper.assertTrue(be.identity != null, "the autosave should reach the disk")
+        }.thenExecute {
+            rotation.clear()
+            helper.setBlock(CASE, Blocks.AIR)
+        }.thenSucceed()
     }
 }
