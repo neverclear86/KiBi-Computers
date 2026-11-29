@@ -31,6 +31,8 @@ import java.io.ByteArrayInputStream
  * - 関数の本体の大きさと、宣言するローカル変数の数
  * - テーブルの最初の要素数
  * - 型の数（rec グループの中の型も 1 つずつ数える）と、型 1 つの親の型の数（1 つまで）と、struct の型のフィールドの数（型 1 つと、全部の合計。#1009）
+ * - Endive の parse の中の型の解決（`ValType.resolve`）の手間（具体的な型への参照の数 × 参照先の型の大きさ。#1042。[TypeResolveWork]）。
+ *   Endive の parse（ここの検証なしの parse を含む）に入る前に、自前の読みで数える
  * - GC の型（struct・array）があれば、ランタイムの検証の手間が struct の型の大きさ・即値に比例する命令（具体的な型を名指しする命令・値の型が具体的な型のブロックと
  *   `array.new_fixed` など）の手間の合計（#1009。[checkWork]）
  * - 型と関数の本体の検証を、Endive 1.2.0 の検証の写し（[FirstErrorValidator]）でなぞり、Endive が検証の失敗をリストに積む最初のところで断る
@@ -106,9 +108,12 @@ internal object ModulePrescan {
         // 親の番号・鎖の深さ・比べの手間の上限（#1038）。どのモジュールにも当てる
         val costs = TypeCosts.compute(shape ?: TypeShape(), limits)
         deadline?.check("構造の確認")
+        // parse の中の型の解決（ValType.resolve）の手間は、Endive の parse に入る前に、自前の読みで数えて断る（#1042。parse は途中で止められない）
+        TypeResolveWork.check(bytes, limits.maxTypeResolveWork)
+        deadline?.check("構造の確認")
         // 命令の中身は、Endive の検証なしの parse で読む（後の検証が見るものと同じ並び。自前のデコーダーは作らない）。parse は 1 回にし、
         // GC の手間・関数の型の手間の確かめと検証のなぞりで共有する。parse が失敗するモジュールは、ここでは断らずに通す（後のランタイムの parse が同じところで
-        // 失敗して、いつもの理由で断る。重い検証は parse の後なので、そこには届かない）
+        // 失敗して、いつもの理由で断る。重い検証は parse の後なので、そこには届かない。parse の中の型の解決の手間は、上の上限の中に収まる）
         val module = parseUnvalidated(bytes) ?: return
         deadline?.check("構造の確認")
         // 関数の型の確かめも比べも slack 以下なら、関数の型・比べの手間は 0 なので、命令を読まない（GC の型のないふつうのモジュールの早道）。
@@ -286,7 +291,8 @@ internal object ModulePrescan {
      * 型の表と命令は Endive の検証なしの parse（[parseUnvalidated]。[checkFirstValidationError] と共有する）で読む（後の検証が見るものと
      * 同じ並び。自前の読み手の表は使わない）。parse が失敗するモジュールは、ここに来ない（[check] が断らずに通す）。
      *
-     * この parse 自体にも、型の大きさ × 具体的な型への参照の数の手間が残る（`ValType.resolve`。#1042）。
+     * この parse 自体の中の型の解決（`ValType.resolve`。型の大きさ × 具体的な型への参照の数）は、parse の前に [TypeResolveWork] が数えて
+     * 上限（[ModuleLimits.maxTypeResolveWork]）で抑える（#1042）。
      *
      * 数えるのは検証の手間だけ。検証の後のコンパイル（`MachineFactoryCompiler`。`Emitters.valType` が `resolve` する）と `WasmAnalyzer` には、
      * ここで 0 と数えるふつうの命令（`drop`・`local.tee`・`select`・`ref.is_null`・値を運ぶ分岐・`table.get`・`table.set`・`table.grow`・

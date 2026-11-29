@@ -85,6 +85,17 @@ fsync は中身の大きさによらず時間がかかる（開発機の D: ド�
 - 待機点・スケジューラの判定は変えない（窓をなくすのは熱い道の変更で、PR #1036 が採らなかった）。取り直した回数は `ServerMachines.Stats.autosaveTransientRetries`（負荷試験の出力にも出す）
 - 1.20.1 には今この自動保存の経路がない。移植のときに同じ `AutosaveCapture` を通す
 
+#### 追記（#1098）: 断った理由を取り出しの結果で分ける
+
+上の追記（#1035）の「`null` を受けて handle を読み直す」形を改める。プロセスが複数ある台では、2 回の取り出しがそれぞれ別の一瞬の TRANSIENT に当たり、どちらの後の読み直しまでにも `READY` へ戻ることがある。そのとき写しがないのに 0（書いた）を返し、その周期の保存が黙って抜けた（#1035 で塞いだ形の 2 回目）。読み直しや取り直しの回数を増やしても確率が下がるだけで直らない。
+
+- **取り出しの結果を `CaptureAttempt` にする**（core の `persist`。内部の型）: `Captured`（写せた）・`Transient`（待てば写せる）・`Declined`（待っても写せない）。`Transient` は `Machine.captureCopyAttempt` の中、カーネルロックの中の `SKIP_IF_TRANSIENT` の判定が TRANSIENT だった 1 か所だけで付ける。ロックの外で判定を読み直して決めない（同じ競合がまた入る）。ほかの断り（復元の途中・冷えた起動待ち・CRASHED、マシンや entry がない・取り出し済み、接続層の claim の待ち（#869）・置き場がない・持ち主がない）はすべて `Declined`。理由が増えても、待てば写せると分かるもの以外は `Declined` に落ちるので、上の追記で退けた「`null` の理由を列挙して残りを `NOT_READY` にする」形にはならない
+- 差分の基準が使えず全体を取り直す経路（`MachineSaveStore.captureAndSubmitAttempt`）でも、取り直しの断りの理由をそのまま返す（1 回目の写しは差分の写しで入れていない。差分の写しは基準を進めないので、次の tick に最初からやり直してよい）
+- **`AutosaveCapture.writeOrNotReady` は結果だけで決める**: `Captured` はその回数、`Transient` は `NOT_READY`（その場で取り直さない）、`Declined` は 0。handle は読まない（引数からも外した）。今までの `captureSnapshot`・`captureCopy`・`capture`・`recapture`・`captureAndSubmit` は、結果型の関数の上の薄い包み（`valueOrNull`）として残す
+- **「`NOT_READY` は handle が `READY` でないときだけ」の決まりをやめ、周期が有限で終わることは飛ばす段の上限で保つ**: `Transient` を返した時点で handle が `READY` に戻っていることは普通にある（窓が閉じた後、電源を入れ直した直後で handle が止めたときの台・取り出しが起動中の今の台を見ているとき、再起動を繰り返す台）。`AutosaveRotation` の飛ばす段は、`hitWindow` の台を readiness によらず延ばす tick（合計 `autosaveQuiesceTicks`）で数え、使い切ったら `READY` でも `close` して飛ばす（次の周期の先頭に回す。書いたものには数えない）。`hitWindow` でない `READY` の台（予算待ち）は今までどおり飛ばさない。1 台を止めておくのは最長 `2 × autosaveQuiesceTicks` tick
+- 電源を入れ直した直後の台は、前は handle が `READY` なので 0（書いた）として外していた。今は延ばした後に飛ばし、次の周期に回す（その周期の保存は前の世代のまま。書いた数ではなく飛ばした数に出る）
+- `NOT_READY` は予算を使わないので、1 tick の書き込みの上限（予算 + 1）と一巡の tick 数の検査の式は変わらない。`ServerMachines.Stats.autosaveTransientRetries` は `Transient` で `NOT_READY` を返したときに増やす。待機点とスケジューラの判定は変えない
+
 ## マシンの ID と持ち主（epoch 方式）
 
 - BE の NBT に `MachineId`（UUID の正規の小文字。`CanonicalUuid` で検査）・`SaveGeneration`・`OwnerEpoch`（0 以上 2^62 以下）。外れた値は「ID なし」
