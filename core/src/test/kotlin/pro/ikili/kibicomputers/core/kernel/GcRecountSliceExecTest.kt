@@ -53,7 +53,11 @@ class GcRecountSliceExecTest {
 
     private val limit = Duration.ofSeconds(120)
 
-    private fun command(poll: Boolean, keepFirst: Int, count: Int = 120): ByteArray = WitTool.wat(
+    /**
+     * [io] が `false` なら待ち点の呼び出しをせず、待ち点は燃料切れの巻き戻しだけになる（呼び出しは通らない分岐に残し、`_start` を止まりうる関数にする。
+     * 止まりうる関数がないと、燃料切れで巻き戻さずにスレッドを持って待つ）
+     */
+    private fun command(poll: Boolean, keepFirst: Int, count: Int = 120, io: Boolean = true): ByteArray = WitTool.wat(
         """
         (module
           (type %b (array (mut i8)))
@@ -77,7 +81,7 @@ class GcRecountSliceExecTest {
             (i64.store (i32.const 72) (i64.const 1000000))
             (loop %l
               (drop (call %make (local.get %i)))
-              ${if (poll) "(drop (call %poll_oneoff (i32.const 48) (i32.const 256) (i32.const 1) (i32.const 512)))" else "(drop (call %fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))"}
+              ${if (!io) "(if (i32.eq (local.get %i) (i32.const -1)) (then (drop (call %poll_oneoff (i32.const 48) (i32.const 256) (i32.const 1) (i32.const 512)))))" else if (poll) "(drop (call %poll_oneoff (i32.const 48) (i32.const 256) (i32.const 1) (i32.const 512)))" else "(drop (call %fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))"}
               (local.set %i (i32.add (local.get %i) (i32.const 1)))
               (br_if %l (i32.lt_u (local.get %i) (i32.const $count))))
             (call %exit (i32.const 0))))
@@ -114,9 +118,10 @@ class GcRecountSliceExecTest {
         fuelPerTick: Long,
         drivers: ProcessDriverFactory = KernelDrivers.DEFAULT,
         fs: TestMemoryFileSystem = TestMemoryFileSystem(),
+        fuelSlice: Long? = null,
         setup: (Harness, Machine) -> Unit = { _, _ -> },
     ): Run {
-        val m = h.machine(fuelPerTick = fuelPerTick, memoryBytes = 2L shl 20)
+        val m = h.machine(fuelPerTick = fuelPerTick, memoryBytes = 2L shl 20, fuelSlice = fuelSlice)
         setup(h, m)
         m.vfs.mount(VfsPath.ROOT, fs, readOnly = false, source = "disk:root")
         write(m, command)
@@ -367,6 +372,159 @@ class GcRecountSliceExecTest {
             assertEquals(ProcessState.EXITED, first.m.stateOf(first.pid))
             assertEquals(0, h.scheduler.gcRecountHeap.walksNow)
             assertEquals(0L, h.scheduler.gcRecountHeap.reservedNow)
+        }
+    }
+
+    @Test
+    fun `燃料切れの巻き戻しから来た数え直しも、上限に当たったら辿らずに待ち、空いてから数えて巻き直し、最後まで動く`() = timeout(limit) {
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            val first = start(h, command(poll = true, keepFirst = 8), fuelPerTick = 1_000_000, setup = parkedHarnessSetup(4))
+            tickUntilParked(first)
+            h.scheduler.hooks.gcRecountHeapLimit = 1
+            h.scheduler.hooks.gcRecountSliceWork = null
+            // 2 台目は待ち点の呼び出しをしない（数え直すのは燃料切れの巻き戻しだけ）
+            val second = start(h, command(poll = false, keepFirst = 8, io = false), fuelPerTick = 50_000)
+            eventually(60_000, "2 台目が上限で待たない") {
+                second.h.scheduler.tick()
+                Thread.sleep(1)
+                second.m.stateOf(second.pid).isTerminal || second.m.lock.withLockValue { second.m.runtimes[second.pid]?.gcRecount?.reserved == false }
+            }
+            assertTrue(!second.m.stateOf(second.pid).isTerminal, "2 台目が上限で待たずに終わった")
+            second.m.lock.withLockValue {
+                val rt = second.m.runtimes.getValue(second.pid)
+                // 燃料切れの巻き戻しから来た（key がない）。辿らずに、退避した値を持ったまま待ち点で待つ
+                assertNull(rt.gcRecount!!.keys)
+                assertEquals(ProcessState.RUNNABLE, second.m.kernel.processes[second.pid]!!.state)
+                assertTrue(second.m.isAtWaitPoint)
+                assertTrue(rt.process.asyncStack?.isEmpty == false, "退避した値がない")
+            }
+            val secondRecounts = second.m.gcRecountCount
+            h.scheduler.hooks.gcRecountFuel = null
+            runToEnd(first)
+            // 空いたら、続きの step が数えて辿り、止まった燃料切れの呼び出しまで巻き直して最後まで動く
+            runToEnd(second)
+            assertEquals(ProcessState.EXITED, second.m.stateOf(second.pid))
+            assertEquals(0, second.m.lock.withLockValue { second.m.kernel.processes[second.pid]?.exitCode })
+            assertTrue(second.m.gcRecountCount > secondRecounts, "2 台目が数え直していない")
+            assertEquals(0, h.scheduler.gcRecountHeap.walksNow)
+            assertEquals(0L, h.scheduler.gcRecountHeap.reservedNow)
+            assertEquals(0, h.scheduler.gcRecountHeap.waitingNow)
+            assertEquals(0L, h.scheduler.gcRecountFailures.get())
+        }
+    }
+
+    @Test
+    fun `燃料切れの巻き戻しから来た続きが辿り終えて手持ちが残らなければ、続きを外して燃料待ちに並び、次のstepが巻き直す`() = timeout(limit) {
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            val walking = AtomicBoolean()
+            val violations = AtomicInteger()
+            val finished = AtomicInteger()
+            // 最初の区切りは 1 だけ辿って止め、続きの step の区切りで辿り終える。区切りの燃料は大きくし、辿り終えた時点で手持ちが残らないようにする
+            val r = start(h, command(poll = false, keepFirst = 8, io = false), fuelPerTick = 50_000, drivers = watchingDrivers(walking, violations)) { hh, _ ->
+                hh.scheduler.hooks.gcRecountSliceWork = 1
+                hh.scheduler.hooks.gcRecountFuel = { 20_000_000L }
+                hh.scheduler.hooks.afterGcRecountSlice = { _, _, done ->
+                    // 前の区切りで終わっていなかった（walking）なら、続きの step の区切りで辿り終えた
+                    if (done && walking.get()) finished.incrementAndGet()
+                    walking.set(!done)
+                    hh.scheduler.hooks.gcRecountSliceWork = if (done) 1 else 1L shl 30
+                }
+            }
+            eventually(60_000, "続きの step で辿り終えない") {
+                if (finished.get() > 0 || r.m.stateOf(r.pid).isTerminal) return@eventually true
+                r.h.scheduler.tick()
+                Thread.sleep(1)
+                false
+            }
+            assertTrue(finished.get() > 0) {
+                "続きの step で辿り終えずに終わった: ${r.m.stateOf(r.pid)}、終了コード ${r.m.lock.withLockValue { r.m.kernel.processes[r.pid]?.exitCode }}、" +
+                    "数え直し ${h.scheduler.gcRecounts.get()}、区切り ${h.scheduler.gcRecountSlices.get()}、区切りの止まり ${h.scheduler.gcRecountParks.get()}、" +
+                    "巻き戻し ${h.scheduler.fuelUnwinds.get() + h.scheduler.fuelYields.get()}"
+            }
+            // 辿り終えた続きの step は、手持ちが残っていないので巻き直さず、続きを外して（gcRecount なし）燃料待ちに並ぶ。
+            // 借りを返すまで（区切り 1 つ 2,000 万）次の step は来ない
+            eventually(60_000, "続きの step が燃料待ちに並ばない") {
+                r.m.lock.withLockValue {
+                    val rt = r.m.runtimes.getValue(r.pid)
+                    rt.thread == null && r.m.kernel.processes[r.pid]!!.state == ProcessState.RUNNABLE
+                }
+            }
+            r.m.lock.withLockValue {
+                val rt = r.m.runtimes.getValue(r.pid)
+                assertNull(rt.gcRecount, "辿り終えた続きが残っている")
+                assertNull(rt.waitSet)
+                assertTrue(rt.process.asyncStack?.isEmpty == false, "退避した値がない（巻き直すものがない）")
+                assertTrue(r.m.isAtWaitPoint)
+            }
+            assertEquals(0, h.scheduler.gcRecountHeap.walksNow)
+            // 次の step は、ふつうの燃料待ちからの巻き直し（fuelResume）で最後まで動く
+            h.scheduler.hooks.gcRecountFuel = null
+            h.scheduler.hooks.afterGcRecountSlice = { _, _, done -> walking.set(!done) }
+            runToEnd(r)
+            assertEquals(ProcessState.EXITED, r.m.stateOf(r.pid))
+            assertEquals(0, r.m.lock.withLockValue { r.m.kernel.processes[r.pid]?.exitCode })
+            assertEquals(0, violations.get(), "区切りの間に WASM が動いた")
+            assertEquals(0, h.scheduler.gcRecountHeap.walksNow)
+            assertEquals(0L, h.scheduler.gcRecountFailures.get())
+        }
+    }
+
+    @Test
+    fun `上限に当たって待つプロセスは、同じ台のほかのプロセスが燃料を返しても、tickに1回しか試し直さず、ほかのプロセスを譲らせない`() = timeout(limit) {
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            val first = start(h, command(poll = true, keepFirst = 8), fuelPerTick = 1_000_000, setup = parkedHarnessSetup(4))
+            tickUntilParked(first)
+            h.scheduler.hooks.gcRecountHeapLimit = 1
+            h.scheduler.hooks.gcRecountSliceWork = null
+            // 2 台目は、数え直すプロセスと、燃料を使い続ける（スライスを使い切っては足す）プロセスを持つ
+            val second = start(h, command(poll = true, keepFirst = 8), fuelPerTick = 5_000_000, fuelSlice = 50_000)
+            eventually(60_000, "2 台目が上限で待たない") {
+                second.h.scheduler.tick()
+                Thread.sleep(1)
+                second.m.lock.withLockValue { second.m.runtimes[second.pid]?.gcRecount?.reserved == false }
+            }
+            val spin = WitTool.wat(
+                """
+                (module
+                  (import "wasi_snapshot_preview1" "proc_exit" (func %exit (param i32)))
+                  (memory (export "memory") 1)
+                  (func (export "_start") (loop %l (br %l))))
+                """.trimIndent().replace('%', '$'),
+            )
+            val f = second.m.vfs.open(VfsPath.parse("/spin"), OpenOptions(read = true, write = true, create = true, truncate = true))
+            second.m.vfs.write(f, spin, 0, spin.size)
+            val spinner = second.m.exec("/spin", KernelDrivers.DEFAULT, SpawnOptions())
+            val steps = AtomicInteger()
+            h.scheduler.hooks.beforeStepStart = { m, pid -> if (m === second.m && pid == second.pid) steps.incrementAndGet() }
+            // 回り始めるまで待つ
+            eventually(60_000, "回るプロセスが燃料を使わない") {
+                second.h.scheduler.tick()
+                Thread.sleep(2)
+                second.m.lock.withLockValue { second.m.runtimes[spinner]?.fuelGrants ?: 0 } > 0
+            }
+            steps.set(0)
+            val renewals = h.scheduler.fuelSliceRenewals.get()
+            val ticks = 20
+            repeat(ticks) {
+                h.scheduler.tick()
+                Thread.sleep(5)
+            }
+            // 1 台目が持っている間は、2 台目の数え直しは待ったまま
+            if (first.m.lock.withLockValue { first.m.runtimes[first.pid]?.gcRecount?.reserved == true }) {
+                assertEquals(false, second.m.lock.withLockValue { second.m.runtimes[second.pid]?.gcRecount?.reserved })
+            }
+            // 試し直しは tick に 1 回まで（回るプロセスが燃料を返すたびに起こされて、空の step を繰り返さない）
+            assertTrue(steps.get() <= ticks + 2, "試し直し ${steps.get()} 回、tick $ticks 回")
+            // 回るプロセスは、待っているプロセスに譲らずに、同じ tick の中でスライスを足す
+            assertTrue(h.scheduler.fuelSliceRenewals.get() > renewals, "スライスを足していない")
+            second.m.lock.withLockValue { second.m.killRuntimeLocked(second.m.runtimes.getValue(spinner), KillSignal.KILL) }
+            h.scheduler.hooks.beforeStepStart = null
+            h.scheduler.hooks.gcRecountFuel = null
+            runToEnd(first)
+            runToEnd(second)
+            assertEquals(0, second.m.lock.withLockValue { second.m.kernel.processes[second.pid]?.exitCode })
+            assertEquals(0, h.scheduler.gcRecountHeap.walksNow)
+            assertEquals(0, h.scheduler.gcRecountHeap.waitingNow)
         }
     }
 }

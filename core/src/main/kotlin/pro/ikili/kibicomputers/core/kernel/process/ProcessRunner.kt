@@ -447,7 +447,10 @@ internal class ProcessRunner(private val machine: Machine) {
         // RAM の上限で落ちるので、待ち点で待たせる。続きの step が数えられるまで試し直す）
         val pending = PendingGcRecount(run, run.heapEstimate, keys, reserved = false)
         val reserved = scheduler.gcRecountHeap.tryReserve(pending.reservation, pending)
-        if (!reserved) scheduler.gcRecountDeferrals.incrementAndGet()
+        if (!reserved) {
+            scheduler.gcRecountDeferrals.incrementAndGet()
+            pending.heapRetryTick = now
+        }
         pending.reserved = reserved
         lock.withLockValue {
             if (rt.killed || rt.process.state.isTerminal) {
@@ -496,9 +499,12 @@ internal class ProcessRunner(private val machine: Machine) {
      */
     private fun continueGcRecount(rt: ProcessRuntime, pending: PendingGcRecount) {
         if (!pending.reserved && !reserveGcRecount(rt, pending)) {
-            // まだ上限に当たる: 許可も燃料も取らずに、燃料待ちの列の後ろに並び直す（燃料を受け取れる番ごとに、つまりおおむね tick ごとに試し直す）
+            // まだ上限に当たる: 許可も燃料も取らずに、燃料待ちの列の後ろに並び直す。試し直すのは次の tick から（heapRetryTick。
+            // 同じ tick の中でほかのプロセスが燃料を返しても起こさない。Machine.wakeFuelWaitersLocked）。並んでいる間、同じ台のほかのプロセスは
+            // この待ち手に譲らない（燃料を使わないため。Machine.hasFuelWaitersLocked）
             lock.withLockValue {
                 if (rt.killed) throw ProcessKilledException()
+                pending.heapRetryTick = now
                 enqueueFuelWaitLocked(rt, threadless = true, behindCpu = true)
             }
             releasePermitAndCpu(rt, endOfStep = true)
@@ -2485,4 +2491,16 @@ private const val GC_RECOUNT_PARKED: Long = -1
  * @property reserved [reservation] を数えたか。上限に当たって数えられなかったものは、まだ辿っておらず、続きの step が数えられるまで待つ。
  *   カーネルロックの中で読み書きする
  */
-internal class PendingGcRecount(val run: GcRecountRun, val reservation: Long, val keys: List<WaitKey>?, var reserved: Boolean = true)
+internal class PendingGcRecount(val run: GcRecountRun, val reservation: Long, val keys: List<WaitKey>?, var reserved: Boolean = true) {
+    /**
+     * 最後に上限に当たった tick（[reserved] でない間だけ意味を持つ）。燃料待ちの列で、この tick の間はもう起こさない（試し直しを tick に 1 回にする。
+     * `Machine.wakeFuelWaitersLocked`）。カーネルロックの中で読み書きする
+     */
+    var heapRetryTick: Long = -1
+}
+
+/**
+ * 数え直しが途中の状態のヒープの上限に当たって待っている（#1095）。燃料を使わない待ち手なので、燃料待ちの列でほかのプロセスはこれに譲らない
+ * （`Machine.hasFuelWaitersLocked`）。カーネルロックの中で呼ぶ
+ */
+internal val ProcessRuntime.waitsForGcRecountHeap: Boolean get() = gcRecount?.reserved == false

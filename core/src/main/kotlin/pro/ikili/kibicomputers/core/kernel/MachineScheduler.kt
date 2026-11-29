@@ -311,7 +311,7 @@ public class MachineScheduler private constructor(
      * 数え直しの途中の状態が持つヒープの、サーバー全体の上限（#1095）。既定は最大ヒープの 1/8（サーバー全体の RAM の勘定の 1/4。仮の値で、確定は #251）。
      * テストは [KernelTestHooks.gcRecountHeapLimit] で差し替える
      */
-    internal val gcRecountHeap = GcRecountHeapBudget { hooks.gcRecountHeapLimit ?: (Runtime.getRuntime().maxMemory() / 8) }
+    internal val gcRecountHeap = GcRecountHeapBudget(limit = { hooks.gcRecountHeapLimit ?: (Runtime.getRuntime().maxMemory() / 8) })
 
     /** 数え直しの区切りの数（数え口。#1095。区切らずに終わった数え直しは 1 つ） */
     internal val gcRecountSlices = AtomicLong()
