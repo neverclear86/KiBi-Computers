@@ -384,7 +384,7 @@ class AsyncifyLivenessTest {
 
     @Test
     fun `関数の参照を持ったまま待ってからcall_refで呼ぶ形は、止まりうる型でなくても断る`() {
-        // ref.func → 待ち点 → call_ref。参照が funcref の一時ローカルを通るので、出力が検証に通らない（run の型は () -> i32 なので、$v_l は止まりうる型でない）
+        // ref.func → 待ち点 → call_ref。参照を一時ローカルに移せない（run の型は () -> i32 なので、$v_l は止まりうる型でない。#1059 で、使う側を数えずに移す所で断る）
         val crossing = callRefModule(
             """
             (func (export "run") (result i32)
@@ -395,8 +395,8 @@ class AsyncifyLivenessTest {
             """.trimIndent(),
         )
         EndiveRuntime().load(crossing)
-        assertRejected(crossing, "止まりうる関数 #2（export run） の中", "call_ref で呼ぶこと")
-        // ref.as_non_null を通しても、型は戻らない
+        assertRejected(crossing, "止まりうる関数 #2（export run） の中", "関数の参照（ref.func）を持ったまま待つ")
+        // ref.as_non_null を通しても、同じ
         val asNonNull = callRefModule(
             """
             (func (export "run") (result i32)
@@ -408,12 +408,12 @@ class AsyncifyLivenessTest {
             """.trimIndent(),
         )
         EndiveRuntime().load(asNonNull)
-        assertRejected(asNonNull, "call_ref で呼ぶこと")
+        assertRejected(asNonNull, "関数の参照（ref.func）を持ったまま待つ")
     }
 
     @Test
     fun `関数の参照を持ったまま待ってからreturn_call_refで呼ぶ形も、止まりうる型でなくても断る`() {
-        // i32.const 1; ref.func $id; 待ち点; return_call_ref $i_i。参照が funcref の一時ローカルを通るので、call_ref と同じく出力が検証に通らない
+        // i32.const 1; ref.func $id; 待ち点; return_call_ref $i_i。参照を一時ローカルに移せないので、call_ref と同じく断る
         val module = { body: String ->
             WitTool.wat(
                 """
@@ -437,7 +437,7 @@ class AsyncifyLivenessTest {
             """.trimIndent(),
         )
         EndiveRuntime().load(crossing)
-        assertRejected(crossing, "止まりうる関数 #2（export run） の中", "return_call_ref で呼ぶこと")
+        assertRejected(crossing, "止まりうる関数 #2（export run） の中", "関数の参照（ref.func）を持ったまま待つ")
         // 待ち点をまたがなければ、今までどおり変換する
         val direct = module(
             """
@@ -482,7 +482,7 @@ class AsyncifyLivenessTest {
 
     @Test
     fun `関数の参照を持ったまま待ってから型の番号の型付きselectに渡す形も、断る`() {
-        // ref.func ×2; 待ち点; select (result (ref null $v_l)); call_ref。参照が funcref の一時ローカルを通るので、select の入力が型の合わない出力になる
+        // ref.func ×2; 待ち点; select (result (ref null $v_l)); call_ref。参照を一時ローカルに移せないので断る
         val crossing = callRefModule(
             """
             (func (export "run") (result i32)
@@ -495,7 +495,7 @@ class AsyncifyLivenessTest {
             """.trimIndent(),
         )
         EndiveRuntime().load(crossing)
-        assertRejected(crossing, "止まりうる関数 #2（export run） の中", "型付きの select")
+        assertRejected(crossing, "止まりうる関数 #2（export run） の中", "関数の参照（ref.func）を持ったまま待つ")
         // 待ち点をまたがなければ、今までどおり変換する
         val direct = callRefModule(
             """
@@ -510,7 +510,7 @@ class AsyncifyLivenessTest {
             """.trimIndent(),
         )
         for (debug in AsyncifyDebug.entries) assertEquals(1, Asyncify.transform(direct, setOf("w.wait"), debug = debug).instrumented, "$debug")
-        // 結果が funcref の select は、funcref の一時ローカルのままで検証に通るので、今までどおり変換する
+        // 結果が funcref の select も、参照を一時ローカルに移せないので断る（#1059 の前は、funcref の一時ローカルのままで通した。ただし巻き戻しで trap する）
         val funcrefSelect = callRefModule(
             """
             (func (export "run") (result i32)
@@ -522,7 +522,7 @@ class AsyncifyLivenessTest {
               (i32.const 1))
             """.trimIndent(),
         )
-        assertTrue(EndiveRuntime().load(Asyncify.transform(funcrefSelect, setOf("w.wait")).bytes).isAsyncified)
+        assertRejected(funcrefSelect, "関数の参照（ref.func）を持ったまま待つ")
     }
 
     @Test
@@ -568,17 +568,18 @@ class AsyncifyLivenessTest {
         val e = assertThrows<AsyncifyUnsupported> {
             Asyncify.transform(metered.bytes, setOf("w.wait"), Instrumentation.YIELD_IMPORT, metered::originalFunc, fuelSites = metered.sites)
         }
-        assertTrue(e.message!!.contains("call_ref で呼ぶこと"), e.message)
+        assertTrue(e.message!!.contains("関数の参照（ref.func）を持ったまま待つ"), e.message)
         // 読み込みは段2（燃料切れを待ち点にしない）に落ちて、理由を持つ。巻き戻しは入力待ちでだけ起きる
         val program = Program.loadMetered(EndiveRuntime(), wasm, null, setOf("w.wait"))
         assertEquals(false, program.fuelYield)
-        assertTrue(program.fuelYieldRejection?.contains("call_ref で呼ぶこと") == true, program.fuelYieldRejection)
+        assertTrue(program.fuelYieldRejection?.contains("関数の参照（ref.func）を持ったまま待つ") == true, program.fuelYieldRejection)
         assertEquals(48L, runMetered(program.module).first)
     }
 
     @Test
-    fun `関数の参照を持ったまま待ってからcall_ref以外に渡す形は、今までどおり変換する`() {
-        // i32.const 0; ref.func; 待ち点; table.set。funcref の一時ローカルのままで検証に通る（巻き戻せば、null でない参照で trap する）
+    fun `関数の参照を持ったまま待ってからcall_ref以外に渡す形も、断る`() {
+        // i32.const 0; ref.func; 待ち点; table.set。#1059 の前は、funcref の一時ローカルのままで検証に通る形として変換していた（巻き戻せば、null でない参照で trap する）。
+        // 型付きの引数・ローカル・struct のフィールドへ渡す形は検証に通らないので（AsyncifyGcTest）、使う側を数えずに、移す所で断る
         val wasm = callRefModule(
             """
             (func (export "run") (result i32)
@@ -589,9 +590,7 @@ class AsyncifyLivenessTest {
               (i32.const 1))
             """.trimIndent(),
         )
-        val r = Asyncify.transform(wasm, setOf("w.wait"))
-        assertEquals(1, r.instrumented)
-        assertTrue(EndiveRuntime().load(r.bytes).isAsyncified)
+        assertRejected(wasm, "止まりうる関数 #2（export run） の中", "関数の参照（ref.func）を持ったまま待つ")
     }
 
     /**

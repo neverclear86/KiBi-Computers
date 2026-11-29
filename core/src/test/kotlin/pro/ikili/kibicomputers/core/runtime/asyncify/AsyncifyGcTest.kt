@@ -110,7 +110,7 @@ class AsyncifyGcTest {
      * [wasm] を `w.wait` を止まりうる import として変換して動かし、(結果, 巻き戻した回数, 退避先の参照の最大の数) を返す。
      * `w.wait` は呼ばれるたびに巻き戻し、巻き直しで着いたら 41 を返す
      */
-    private fun runUnwindingEveryWait(runtime: EndiveRuntime, wasm: ByteArray, debug: AsyncifyDebug = AsyncifyDebug.NONE): Triple<Long, Int, Int> {
+    private fun runUnwindingEveryWait(runtime: EndiveRuntime, wasm: ByteArray, debug: AsyncifyDebug = AsyncifyDebug.NONE, entry: String = "run"): Triple<Long, Int, Int> {
         val transformed = Asyncify.transform(wasm, setOf("w.wait"), debug = debug).bytes
         assertNull(WitTool.validate(transformed), "変換の出力が検証に通らない")
         val module = runtime.load(transformed)
@@ -131,10 +131,10 @@ class AsyncifyGcTest {
             .asyncStack(stack)
             .build()
         return module.instantiate(config).use { instance ->
-            var result = instance.call("run")
+            var result = instance.call(entry)
             while (instance.asyncState == WasmAsyncState.UNWINDING) {
                 instance.asyncState = WasmAsyncState.REWINDING
-                result = instance.call("run")
+                result = instance.call(entry)
             }
             assertTrue(stack.values.isEmpty() && stack.refs.isEmpty())
             Triple(result[0], unwinds, stack.maxRefs)
@@ -330,6 +330,197 @@ class AsyncifyGcTest {
                     assertEquals(100_000L, instance.call("run")[0], name)
                 }
             }
+        }
+    }
+
+    /**
+     * 待ち点を含む構造・関数のラベルの型を null を許す型に替えた形（#1059）を、条件付きの分岐・multi-value・例外・再帰で確かめるモジュール。
+     * 出口 `t*` の結果は [shapeExpected]
+     */
+    private val shapesModule by lazy {
+        wat(
+            """
+            (module
+              (type %s (struct (field (mut i32))))
+              (type %a (sub (struct (field i32))))
+              (type %b (sub %a (struct (field i32) (field i32))))
+              (tag %e (param (ref %s)))
+              (import "w" "wait" (func %wait (result i32)))
+              (func %use (param (ref %s)) (result i32) (struct.get %s 0 (local.get 0)))
+              (func %use2 (param (ref %s) (ref %s)) (result i32) (i32.const 0))
+              ;; 関数の結果へのラベル（br_if 0）。落ちる側の値を、null を許さない引数で使う
+              (func %f1 (param %p (ref %s)) (param %c i32) (result (ref %s))
+                (drop (call %wait))
+                (drop (call %use (br_if 0 (local.get %p) (local.get %c))))
+                (struct.new %s (i32.const 5)))
+              ;; 待ち点を含む block の結果へのラベル
+              (func %f2 (param %p (ref %s)) (param %c i32) (result i32)
+                (struct.get %s 0
+                  (block %l (result (ref %s))
+                    (drop (call %use (br_if %l (local.get %p) (local.get %c))))
+                    (drop (call %wait))
+                    (struct.new %s (i32.const 9)))))
+              ;; 運ぶ値のない block への br_on_null（落ちる側の参照は、分岐の命令が null を許さない型で積む）
+              (func %f3 (param %q (ref null %s)) (result i32)
+                (local %r i32)
+                (block %l
+                  (local.get %q)
+                  (br_on_null %l)
+                  (drop (call %wait))
+                  (call %use)
+                  (local.set %r))
+                (local.get %r))
+              ;; 3 つの値を運ぶ block への br_on_non_null（落ちる側の 2 つを、null を許さない型に戻す）
+              (func %f4 (param %q (ref null %s)) (result i32)
+                (local %x (ref null %s)) (local %y (ref null %s)) (local %z (ref null %s))
+                (block %l (result (ref %s) (ref %s) (ref %s))
+                  (drop (call %wait))
+                  (struct.new %s (i32.const 4))
+                  (struct.new %s (i32.const 5))
+                  (br_on_non_null %l (local.get %q))
+                  (drop (call %use2))
+                  (struct.new %s (i32.const 1))
+                  (struct.new %s (i32.const 2))
+                  (struct.new %s (i32.const 3)))
+                (local.set %z) (local.set %y) (local.set %x)
+                (i32.add
+                  (i32.add (struct.get %s 0 (local.get %x)) (i32.mul (i32.const 10) (struct.get %s 0 (local.get %y))))
+                  (i32.mul (i32.const 100) (struct.get %s 0 (local.get %z)))))
+              ;; 分岐に運ぶ値が部分型のとき、落ちる側はラベルの型（上位の型）になる
+              (func %f5 (param %p (ref null %b)) (param %c i32) (result i32)
+                (ref.is_null
+                  (block %l (result (ref null %a))
+                    (br_if %l (local.get %p) (local.get %c))
+                    (drop (call %wait)))))
+              ;; 引数・結果が null を許さない loop
+              (func %lp (result i32)
+                (local %t (ref null %s))
+                (struct.new %s (i32.const 0))
+                (loop %l (param (ref %s)) (result (ref %s))
+                  (local.set %t)
+                  (drop (call %wait))
+                  (struct.set %s 0 (local.get %t) (i32.add (struct.get %s 0 (local.get %t)) (i32.const 1)))
+                  (br_if %l (ref.as_non_null (local.get %t)) (i32.lt_u (struct.get %s 0 (local.get %t)) (i32.const 3))))
+                (struct.get %s 0))
+              ;; 引数・結果が null を許さない if
+              (func %ifm (param %c i32) (result i32)
+                (struct.new %s (i32.const 10))
+                (local.get %c)
+                (if (param (ref %s)) (result (ref %s))
+                  (then (drop (call %wait)))
+                  (else (drop (call %wait)) (drop) (struct.new %s (i32.const 20))))
+                (struct.get %s 0))
+              ;; try_table の catch 先が、型を替えたラベル
+              (func %tt (result i32)
+                (struct.get %s 0
+                  (block %h (result (ref %s))
+                    (try_table (catch %e %h)
+                      (drop (call %wait))
+                      (throw %e (struct.new %s (i32.const 11))))
+                    (unreachable))))
+              ;; 結果の型を替えた関数の再帰
+              (func %rec (param %n i32) (result (ref %s))
+                (drop (call %wait))
+                (if (result (ref %s)) (i32.eqz (local.get %n))
+                  (then (struct.new %s (i32.const 0)))
+                  (else (struct.new %s (i32.add (struct.get %s 0 (call %rec (i32.sub (local.get %n) (i32.const 1)))) (local.get %n))))))
+              ;; 結果が複数
+              (func %two (result (ref %s) (ref %s))
+                (drop (call %wait))
+                (struct.new %s (i32.const 1))
+                (struct.new %s (i32.const 2)))
+              (func (export "t1a") (result i32) (struct.get %s 0 (call %f1 (struct.new %s (i32.const 3)) (i32.const 0))))
+              (func (export "t1b") (result i32) (struct.get %s 0 (call %f1 (struct.new %s (i32.const 3)) (i32.const 1))))
+              (func (export "t2a") (result i32) (call %f2 (struct.new %s (i32.const 3)) (i32.const 1)))
+              (func (export "t2b") (result i32) (call %f2 (struct.new %s (i32.const 3)) (i32.const 0)))
+              (func (export "t3a") (result i32) (call %f3 (struct.new %s (i32.const 6))))
+              (func (export "t3b") (result i32) (call %f3 (ref.null %s)))
+              (func (export "t4a") (result i32) (call %f4 (ref.null %s)))
+              (func (export "t4b") (result i32) (call %f4 (struct.new %s (i32.const 7))))
+              (func (export "t5a") (result i32) (call %f5 (ref.null %b) (i32.const 0)))
+              (func (export "t5b") (result i32) (call %f5 (struct.new %b (i32.const 1) (i32.const 2)) (i32.const 0)))
+              (func (export "t5c") (result i32) (call %f5 (struct.new %b (i32.const 1) (i32.const 2)) (i32.const 1)))
+              (func (export "t6") (result i32) (call %lp))
+              (func (export "t7a") (result i32) (call %ifm (i32.const 1)))
+              (func (export "t7b") (result i32) (call %ifm (i32.const 0)))
+              (func (export "t8") (result i32) (call %tt))
+              (func (export "t9") (result i32) (struct.get %s 0 (call %rec (i32.const 3))))
+              (func (export "t10") (result i32)
+                (local %n i32)
+                (call %two)
+                (struct.get %s 0) (local.set %n)
+                (struct.get %s 0) (i32.const 10) (i32.mul) (local.get %n) (i32.add)))
+            """,
+        )
+    }
+
+    private val shapeExpected = mapOf(
+        "t1a" to 5L, "t1b" to 3L, "t2a" to 3L, "t2b" to 9L, "t3a" to 6L, "t3b" to 0L, "t4a" to 321L, "t4b" to 754L,
+        "t5a" to 1L, "t5b" to 0L, "t5c" to 0L, "t6" to 3L, "t7a" to 10L, "t7b" to 20L, "t8" to 11L, "t9" to 6L, "t10" to 12L,
+    )
+
+    @Test
+    fun `nullを許さない参照を運ぶラベルへの条件付きの分岐・loop・if・try_table・再帰・複数の結果は、型を替えても検証に通り、巻き戻して同じ結果になる`() {
+        for ((name, rt) in runtimes) {
+            for ((entry, expected) in shapeExpected) {
+                val (result, unwinds, _) = runUnwindingEveryWait(rt, shapesModule, entry = entry)
+                assertEquals(expected, result, "$name $entry")
+                // 待つ前に分岐で抜ける形（t2a・t3b・t5c）は、巻き戻さない
+                if (entry !in setOf("t2a", "t3b", "t5c")) assertTrue(unwinds > 0, "$name $entry")
+            }
+        }
+    }
+
+    @Test
+    fun `nullを許さない参照を運ぶラベルへのbr_on_nullの下に値を残す形は、検証に通らない出力にせず断る`() {
+        val wasm = wat(
+            """
+            (module
+              (type %s (struct (field i32)))
+              (import "w" "wait" (func %wait (result i32)))
+              (func %use (param (ref %s)) (result i32) (struct.get %s 0 (local.get 0)))
+              (func %f (param %p (ref %s)) (param %q (ref null %s)) (result i32)
+                (struct.get %s 0
+                  (block %l (result (ref %s))
+                    (drop (call %wait))
+                    (local.get %p)
+                    (local.get %q)
+                    (br_on_null %l)
+                    (drop (call %use))))))
+            """,
+        )
+        val e = assertThrows<AsyncifyUnsupported> { Asyncify.transform(wasm, setOf("w.wait")) }
+        assertTrue(e.message!!.contains("br_on_null"), e.message)
+    }
+
+    @Test
+    fun `関数の参照を持ったまま待つ形は、型付きの引数・structのフィールド・ローカルへ渡す形も、検証に通らない出力にせず断る`() {
+        val forms = mapOf(
+            "引数" to """
+                (func %callee (param (ref null %ft) i32) (drop (local.get 1)))
+                (func (export "run") (call %callee (ref.func %one) (call %wait)))
+            """,
+            "structのフィールド" to """
+                (type %clo (struct (field (ref null %ft)) (field i32)))
+                (func (export "run") (drop (struct.new %clo (ref.func %one) (call %wait))))
+            """,
+            "ローカル" to """
+                (func (export "run") (local %r (ref null %ft))
+                  (ref.func %one) (drop (call %wait)) (local.set %r))
+            """,
+        )
+        for ((name, body) in forms) {
+            val wasm = wat(
+                """
+                (module
+                  (type %ft (func (result i32)))
+                  (import "w" "wait" (func %wait (result i32)))
+                  (elem declare func %one)
+                  (func %one (result i32) (i32.const 1))
+                """ + body + ")",
+            )
+            val e = assertThrows<AsyncifyUnsupported>(name) { Asyncify.transform(wasm, setOf("w.wait")) }
+            assertTrue(e.message!!.contains("関数の参照（ref.func）を持ったまま待つ"), "$name: ${e.message}")
         }
     }
 }

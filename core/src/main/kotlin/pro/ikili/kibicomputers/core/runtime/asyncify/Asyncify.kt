@@ -339,9 +339,6 @@ private const val F64 = 0x7C
 private const val V128 = 0x7B
 private const val BOT = -1
 
-/** funcref（略記の `(ref null func)` も同じ番号になる。[code]） */
-private const val FUNCREF = 0x70
-
 /** anyref（参照の退避の import の型。#1059） */
 private const val ANYREF = 0x6E
 
@@ -349,10 +346,9 @@ private const val ANYREF = 0x6E
 private val STORED_HEAP_TYPES = setOf(0x6E, 0x6D, 0x6C, 0x6B, 0x6A, 0x71, 0x6F, 0x72)
 
 /**
- * 型の追跡だけで使う印: `ref.func` が積んだ、型付きの関数の参照（`(ref $t)`。#923）。値の型としては [FUNCREF] と同じに扱い、
- * 一時ローカルに移すと [FUNCREF] になる（`FunctionRewriter` の `alloc`。宣言する型は今までと同じ）。
- * 待ち点をまたいで型を失った（[FUNCREF] になった）参照を `call_ref`・`return_call_ref`・結果が funcref でない型付きの `select` に渡すと、
- * 出力が検証に通らないので断る
+ * 型の追跡だけで使う印: `ref.func` が積んだ、型付きの関数の参照（`(ref $t)`。#923）。値の型としては funcref（0x70）と同じに扱う。
+ * 待ち点をまたいで一時ローカルに移そうとすると、断る（`FunctionRewriter` の `alloc`）。funcref の一時ローカルでは型を失い、
+ * 使う側（`call_ref`・型付きの引数・struct のフィールドなど）の型と合わない出力になり、型を保っても関数の参照は退避できない（巻き戻しで trap する）
  */
 private const val REF_FUNC = 0x170
 
@@ -388,12 +384,9 @@ private fun nullable(t: Int): Int = when {
     else -> t
 }
 
-/**
- * 同じヒープ型の、null を許さない参照（`ref.as_non_null`・`br_on_null`）。関数の参照（funcref・nofuncref・[REF_FUNC]）は変えない
- * （#923 の、待ち点をまたいで型を失った関数の参照を見つける判定（funcref の値）を、今までと同じに保つ）
- */
+/** 同じヒープ型の、null を許さない参照（`ref.as_non_null`・`br_on_null`）。[REF_FUNC]（もう null を許さない）と、型を追えない値は変えない */
 private fun nonNull(t: Int): Int = when {
-    t == FUNCREF || t == 0x73 || t == REF_FUNC || t == BOT -> t
+    t == REF_FUNC || t == BOT -> t
     isTyped(t) -> t and 1.inv()
     t in 0x69..0x74 -> NON_NULL_ABS or t
     else -> t
@@ -1353,10 +1346,20 @@ private class Transformer(
         }
 
         private fun alloc(type: Int): Int {
-            // 型付きの関数の参照（[REF_FUNC]）は、funcref の一時ローカルに移す（#923。宣言する型は #923 の前と同じ）
-            val t = if (type == REF_FUNC) FUNCREF else type
-            return free[t]?.removeFirstOrNull() ?: newLocal(t)
+            // 関数の参照（[REF_FUNC]）は、待ち点をまたいで一時ローカルに移せない: funcref の一時ローカルでは型を失い、参照の先で使うところ
+            // （call_ref・型付きの引数・struct のフィールドなど）の型と合わず、検証に通らない出力になる。型を保っても、関数の参照は退避できず、
+            // 巻き戻しで必ず trap する（#923。#1059 で型付きの参照が届くようになったので、使う側を数えずに、ここで断る）
+            if (type == REF_FUNC) {
+                throw AsyncifyUnsupported("関数の参照（ref.func）を持ったまま待つことには対応していない（待ち点をまたぐと型を失い、退避もできない）")
+            }
+            return free[type]?.removeFirstOrNull() ?: newLocal(type)
         }
+
+        /**
+         * 待ち点を含む構造（と関数の本体）の、囲んでいるラベルの型。外側から積む（[labelTypes]）。loop は引数、それ以外は結果。
+         * 元のコードの型で、null を許さない参照が入っていれば、そのラベルは null を許す型に替えて書いている（#1059）
+         */
+        private val labelStack = ArrayList<List<Int>>()
 
         /** 共有しない一時ローカル（構造の結果） */
         private val dedicated = HashSet<Int>()
@@ -1389,7 +1392,9 @@ private class Transformer(
             }
             val (nodes, _) = buildTree(0)
             val body = Sink()
+            labelStack += sig.results
             emitSuspendBody(body, nodes, sig.results, 0)
+            labelStack.removeAt(labelStack.size - 1)
             val live = if (debug == AsyncifyDebug.SAVE_ALL) null else liveAcrossWaitPoints()
             // 退避するローカル（番号の小さい順に積み、逆の順に取り出す。積むものと取り出すものは、いつもこの1つの並びから作る）
             val saved = localTypes.indices.filter { i ->
@@ -1873,17 +1878,21 @@ private class Transformer(
 
         // --- 型の追跡 ---
 
-        /** `call_ref`・`return_call_ref` が取り出した参照が [FUNCREF] なら断る（待ち点をまたいだ参照。#923） */
-        private fun rejectFuncrefOperand(t: Int, op: String) {
-            if (t == FUNCREF) throw AsyncifyUnsupported("関数の参照を持ったまま待ってから $op で呼ぶことには対応していない（待ち点をまたぐと参照の型が funcref になる）")
-        }
+        /**
+         * 囲んでいるラベルの型（[l] は内側から数える。#1059）。関数の本体、待ち点を含む構造の順に、外側から積んでいる。
+         * loop は引数、それ以外は結果。型は元のコードのもの（null を許さない参照も、そのまま）
+         */
+        private fun labelTypes(l: Int): List<Int>? = labelStack.getOrNull(labelStack.size - 1 - l)
+
+        /** `br`・`br_if` のラベル */
+        private fun branchLabel(ins: AnnotatedInstruction): Int = Reader(wasm, ins.address() + 1, endOf[ins]!!).leb().toInt()
 
         private fun effect(ins: AnnotatedInstruction, st: TypeStack) {
             val op = ins.opcode().opcode()
             when (op) {
                 0x00, 0x0C, 0x0E, 0x0F, 0x12, 0x13 -> st.kill()
                 0x15 -> {
-                    rejectFuncrefOperand(st.pop(), "return_call_ref")
+                    st.pop()
                     st.kill()
                 }
                 0x01 -> Unit
@@ -1895,16 +1904,21 @@ private class Transformer(
                     st.pop()
                     st.kill()
                 }
-                0x0D -> st.pop()
+                // br_if: 落ちる側に残るのは、ラベルの型の値（検証もそう積む。分岐に運ぶ値が部分型でも、ラベルの型になる。#1059）
+                0x0D -> {
+                    st.pop()
+                    labelTypes(branchLabel(ins))?.let { labelTypes ->
+                        st.pop(labelTypes.size)
+                        labelTypes.forEach(st::push)
+                    }
+                }
                 0x10 -> call(st, exactFuncSigs[ins.operand(0).toInt()])
                 0x11 -> {
                     st.pop()
                     call(st, exactSig(ins.operand(0).toInt()))
                 }
                 0x14 -> {
-                    // 型付きの参照は [REF_FUNC]（待ち点をまたいでいない ref.func）か [BOT]。funcref は、待ち点をまたいで
-                    // funcref の一時ローカルに移した参照（正しいモジュールでは、ほかに call_ref に funcref は届かない）。出力が検証に通らないので断る（#923）
-                    rejectFuncrefOperand(st.pop(), "call_ref")
+                    st.pop()
                     call(st, exactSig(ins.operand(0).toInt()))
                 }
                 0x1A -> st.pop()
@@ -1916,20 +1930,12 @@ private class Transformer(
                 }
                 0x1C -> {
                     st.pop()
-                    val a = st.pop()
-                    val b = st.pop()
+                    st.pop(2)
                     // 型付きの select の注釈は vec(valtype)（数は 1 なので 1 バイト）。(ref null <ヒープ型>)・(ref <ヒープ型>) は
-                    // 先頭のバイト（0x63・0x64）の後にヒープ型の sleb が続く。ref.null（0xD0）と同じく、抽象ヒープ型の
-                    // (ref null <抽象>) は略記のバイトにし、型の番号のものと null を許さないものは型を追えない参照（BOT）にする（#891）
+                    // 先頭のバイト（0x63・0x64）の後にヒープ型の sleb が続く。結果の型は [heapRef] で正確に積む（#1059）
                     val r = Reader(wasm, ins.address() + 2, endOf[ins]!!)
                     val t = r.u8()
-                    val result = if (t == 0x63 || t == 0x64) heapRef(r.sleb(), t == 0x63) else t
-                    // 待ち点をまたいで funcref の一時ローカルに移した参照は、結果が funcref でない select（型の番号の (ref null $t) など）に
-                    // 渡すと検証に通らない出力になるので断る（#923。call_ref に届く前に型を失うので、ここで見つける）
-                    if ((a == FUNCREF || b == FUNCREF) && result != FUNCREF) {
-                        throw AsyncifyUnsupported("関数の参照を持ったまま待ってから型付きの select に渡すことには対応していない（待ち点をまたぐと参照の型が funcref になる）")
-                    }
-                    st.push(result)
+                    st.push(if (t == 0x63 || t == 0x64) heapRef(r.sleb(), t == 0x63) else t)
                 }
                 0x20 -> st.push(localTypes[ins.operand(0).toInt()])
                 0x21 -> st.pop()
@@ -1983,16 +1989,32 @@ private class Transformer(
                 in 0xC2..0xC4 -> un(st, I64)
                 0xD0 -> {
                     // ref.null のヒープ型は sleb。抽象ヒープ型（func・struct・any など）は 1 バイトの負の数で、略記のバイトと同じ番号になる。
-                    // 型の番号（0 以上。`ref.null $s`）は型を追えない参照（BOT）にして、値が待ち点をまたぐとき（一時ローカルに移すとき）に断る（#891）
+                    // 型の番号（0 以上。`ref.null $s`）も、[heapRef] で正確な型にする（#1059）
                     st.push(heapRef(Reader(wasm, ins.address() + 1, endOf[ins]!!).sleb(), true))
                 }
                 0xD1 -> un(st, I32)
                 0xD2 -> st.push(REF_FUNC)
                 0xD3 -> bin(st, I32)
-                // ref.as_non_null・br_on_null（落ちる側は null でない）
-                0xD4, 0xD5 -> st.push(nonNull(st.pop()))
-                // br_on_non_null（落ちる側には何も残らない）
-                0xD6 -> st.pop()
+                // ref.as_non_null
+                0xD4 -> st.push(nonNull(st.pop()))
+                // br_on_null: 落ちる側は、ラベルの型の値の上に null でない参照（br_if と同じく、ラベルの型で積む）
+                0xD5 -> {
+                    val ref = nonNull(st.pop())
+                    labelTypes(ins.operand(0).toInt())?.let { labelTypes ->
+                        st.pop(labelTypes.size)
+                        labelTypes.forEach(st::push)
+                    }
+                    st.push(ref)
+                }
+                // br_on_non_null: 落ちる側は、ラベルの型の最後（分岐が運ぶ参照）を除いた値
+                0xD6 -> {
+                    st.pop()
+                    labelTypes(ins.operand(0).toInt())?.let { labelTypes ->
+                        val carried = labelTypes.subList(0, maxOf(labelTypes.size - 1, 0))
+                        st.pop(carried.size)
+                        carried.forEach(st::push)
+                    }
+                }
                 in 0xFB00..0xFBFF -> gcEffect(ins, op, st)
                 in 0xFC00..0xFC03 -> un(st, I32)
                 in 0xFC04..0xFC07 -> un(st, I64)
@@ -2060,6 +2082,12 @@ private class Transformer(
                     val flags = ins.operand(0).toInt()
                     val rt1 = heapRef(ins.operand(2), flags and 1 != 0)
                     val rt2 = heapRef(ins.operand(3), flags and 2 != 0)
+                    // 落ちる側は、ラベルの型の最後を除いた値の上に、引いた型（br_if と同じく、ラベルの型で積む）
+                    labelTypes(ins.operand(1).toInt())?.let { labelTypes ->
+                        val carried = labelTypes.subList(0, maxOf(labelTypes.size - 1, 0))
+                        st.pop(carried.size)
+                        carried.forEach(st::push)
+                    }
                     st.push(if (op == 0xFB18) (if (flags and 2 != 0) nonNull(rt1) else rt1) else rt2)
                 }
                 // any.convert_extern・extern.convert_any（null を許すかは引き継ぐ）
@@ -2181,11 +2209,13 @@ private class Transformer(
                             if (np.isEmpty() && nr.size <= 1) blockType(out, nr) else out.sleb(blockTypeIdx(np, nr).toLong())
                             out.bytes(wasm, btEnd, headerEnd - btEnd)
                         }
+                        labelStack += if (node.open.opcode() == OpCode.LOOP) params else res
                         emitSuspendBody(out, node.body, res, m + 1, params)
                         if (node.els != null) {
                             out.u8(0x05)
                             emitSuspendBody(out, node.els, res, m + 1, params)
                         }
+                        labelStack.removeAt(labelStack.size - 1)
                         out.u8(0x0B)
                         args.forEach(::release)
                         // 結果は専用のローカルに（巻き直し中にも書かれるので、ほかと共有しない）
@@ -2270,6 +2300,47 @@ private class Transformer(
             return temps
         }
 
+        /** 命令が [inner] 個の構造の中にあるとき、そこから見たラベル [l] が、囲む待ち点を含む構造（と関数の本体）なら、その元の型。中の構造なら `null`（変えていない） */
+        private fun outerLabelTypes(l: Long, inner: Int): List<Int>? = if (l < inner) null else labelTypes((l - inner).toInt())
+
+        /**
+         * 条件付きの分岐の落ちる側で、スタックの上の [carried]（分岐が運ぶ値。ラベルの型）のうち、元の型が null を許さない参照のものを
+         * `ref.as_non_null` で戻す（#1059）。null を許す型に替えたラベルへの分岐は、落ちる側もラベルの型（null を許す型）で積むので、
+         * 後ろの命令（null を許さない参照を取る呼び出しなど）が検証に通らなくなる。一番下の対象から上を一時ローカルに移して積み直す
+         * （移すだけで待ち点はまたがないので、巻き直しで読まない。退避しない）
+         */
+        private fun restoreCarried(out: Sink, carried: List<Int>?) {
+            if (carried == null) return
+            val low = carried.indexOfFirst(::isNonNull)
+            if (low < 0) return
+            if (low == carried.size - 1) {
+                out.u8(0xD4)
+                return
+            }
+            val temps = ArrayList<Int>()
+            for (i in carried.size - 1 downTo low) {
+                val t = alloc(carried[i])
+                out.u8(0x21); out.leb(t)
+                temps += t
+            }
+            for (i in low until carried.size) {
+                val t = temps[carried.size - 1 - i]
+                out.u8(0x20); out.leb(t)
+                if (isNonNull(carried[i])) out.u8(0xD4)
+            }
+            temps.forEach(::release)
+        }
+
+        /**
+         * 落ちる側の上に新しい値（`br_on_null` の参照・`br_on_cast` の型）が積まれる分岐では、その下の運ぶ値 [carried] に
+         * null を許さない参照があると、積み直せない（上の値の型を追っていない）ので断る（#1059）
+         */
+        private fun rejectCarried(carried: List<Int>?, what: String) {
+            if (carried != null && carried.any(::isNonNull)) {
+                throw AsyncifyUnsupported("null を許さない参照を運ぶラベルへの $what には対応していない（落ちる側で、運ぶ値を null を許さない型に戻せない）")
+            }
+        }
+
         /** 変えない命令を写す。[inner] はラン（`if` で包んだ）の中で開いている構造の数。それより外への分岐は 1 深くする */
         private fun emitPlain(out: Sink, node: Node, inner: Int) {
             fun label(l: Long) = if (l >= inner) l + 1 else l
@@ -2281,8 +2352,11 @@ private class Transformer(
                     if (ins.address() in chargeAt) holes += longArrayOf(out.size().toLong(), (end - ins.address()).toLong(), ins.operand(0))
                     when (ins.opcode()) {
                         OpCode.BR, OpCode.BR_IF -> {
+                            val l = Reader(wasm, ins.address() + 1, end).leb()
                             out.u8(ins.opcode().opcode())
-                            out.leb(label(Reader(wasm, ins.address() + 1, end).leb()))
+                            out.leb(label(l))
+                            // 落ちる側に残る値は、ラベルの型（null を許す型に替えたもの）になる。元のコードが null を許さない型で使うので戻す（#1059）
+                            if (ins.opcode() == OpCode.BR_IF) restoreCarried(out, outerLabelTypes(l, inner))
                         }
                         OpCode.BR_TABLE -> {
                             val r = Reader(wasm, ins.address() + 1, end)
@@ -2308,8 +2382,15 @@ private class Transformer(
                             if (x in sig.params.size until origLocals && isNonNull(localTypes[x])) out.u8(0xD4)
                         }
                         OpCode.BR_ON_NULL, OpCode.BR_ON_NON_NULL -> {
+                            val l = ins.operand(0)
                             out.u8(ins.opcode().opcode())
-                            out.leb(label(ins.operand(0)))
+                            out.leb(label(l))
+                            val labelTypes = outerLabelTypes(l, inner)
+                            if (ins.opcode() == OpCode.BR_ON_NON_NULL) {
+                                restoreCarried(out, labelTypes?.dropLast(1))
+                            } else {
+                                rejectCarried(labelTypes, "br_on_null")
+                            }
                         }
                         OpCode.BR_ON_CAST, OpCode.BR_ON_CAST_FAIL -> {
                             // 0xFB、sub、flags、ラベル、ヒープ型 2 つ。ラベルの後ろはそのまま写す
@@ -2318,8 +2399,10 @@ private class Transformer(
                             r.leb()
                             r.u8()
                             out.bytes(wasm, ins.address(), r.pos - ins.address())
-                            out.leb(label(r.leb()))
+                            val l = r.leb()
+                            out.leb(label(l))
                             out.bytes(wasm, r.pos, end - r.pos)
+                            rejectCarried(outerLabelTypes(l, inner)?.dropLast(1), if (ins.opcode() == OpCode.BR_ON_CAST) "br_on_cast" else "br_on_cast_fail")
                         }
                         else -> out.bytes(wasm, ins.address(), end - ins.address())
                     }
