@@ -347,6 +347,7 @@ internal class PerSiteLiveness {
     /**
      * 変換した関数 1 つ分。
      *
+     * @property index 変換した後のモジュールでの、この関数の番号（足す import の分も数える。ランタイムコンパイラが出す JVM のメソッドの名前 `func_<番号>` と対応する）
      * @property instructions 元の命令の数
      * @property saved 今の変換で退避するローカルの数（関数ごとの和）
      * @property sites 待ち点（書き出した止まりうる呼び出しと、畳んだ燃料の確かめ）ごとの、要るローカルの数。書き出した順。
@@ -356,6 +357,7 @@ internal class PerSiteLiveness {
      * @property distinctValues 異なる集合ごとの大きさの和（分けたときに、積むコードと取り出すコードがそれぞれ出す値の数）
      */
     class Function(
+        val index: Int,
         val instructions: Int,
         val saved: Int,
         val sites: IntArray?,
@@ -1148,6 +1150,7 @@ private class Transformer(
         yieldSites = 0
         normalRuns = 0
         foldedChecks = 0
+        perSite?.functions?.clear()
         blockTypes.clear()
         blockTypeIndex.clear()
         retypedFuncs.clear()
@@ -1639,25 +1642,35 @@ private class Transformer(
             return siteCount to saved.size
         }
 
-        /** テスト用（#338）: 待ち点ごとに巻き直しで要るローカルを数えて [into] に足す（[PerSiteLiveness]）。[liveAt] が `null` ならすべてを退避した関数 */
+        /**
+         * テスト用（#338）: 待ち点ごとに巻き直しで要るローカルを数えて [into] に足す（[PerSiteLiveness]）。[liveAt] が `null` ならすべてを退避した関数。
+         * 書き出した待ち点の命令と、生存解析が値を入れた待ち点の命令は、同じ集合でなければならない。食い違うと、待ち点ごとの値を少なく数えて
+         * 黙って狂うので、ここで断る
+         */
         private fun countPerSite(into: PerSiteLiveness, saved: Int, liveAt: Map<AnnotatedInstruction, LongArray>?) {
             val sites = siteTemps!!
             val yields = BooleanArray(sites.size) { sites[it].third }
+            val index = func + shift
             if (liveAt == null) {
-                into.functions += PerSiteLiveness.Function(list.size, saved, null, yields, 1, saved)
+                into.functions += PerSiteLiveness.Function(index, list.size, saved, null, yields, 1, saved)
                 return
+            }
+            val recorded = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<AnnotatedInstruction, Boolean>())
+            for ((ins, _, _) in sites) check(recorded.add(ins)) { "待ち点の命令が重なって記録された（関数 $index）" }
+            check(recorded.size == liveAt.size && liveAt.keys.all { it in recorded }) {
+                "書き出した待ち点（${recorded.size}）と、生存解析の待ち点（${liveAt.size}）の命令が合わない（関数 $index）"
             }
             val distinct = HashSet<List<Int>>()
             val sizes = IntArray(sites.size) { j ->
                 val (ins, temps, _) = sites[j]
-                val bits = liveAt[ins] ?: LongArray(0)
+                val bits = checkNotNull(liveAt[ins]) { "待ち点の生存の値がない（関数 $index）" }
                 val set = java.util.TreeSet<Int>()
                 for (x in 0 until origLocals) if ((x ushr 6) < bits.size && bits[x ushr 6] and (1L shl (x and 63)) != 0L) set += x
                 for (t in temps) if (t != kLocal && t !in dedicated) set += t
                 distinct += set.toList()
                 set.size
             }
-            into.functions += PerSiteLiveness.Function(list.size, saved, sizes, yields, distinct.size, distinct.sumOf { it.size })
+            into.functions += PerSiteLiveness.Function(index, list.size, saved, sizes, yields, distinct.size, distinct.sumOf { it.size })
         }
 
         /**
