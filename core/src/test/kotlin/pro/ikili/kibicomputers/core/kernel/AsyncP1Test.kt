@@ -520,8 +520,8 @@ class AsyncP1Test {
 
     /**
      * struct の型と、`struct.new` で初期化した structref のグローバル（GC のオブジェクト）を持ち、標準入力から 1 バイト読んでから、
-     * そのオブジェクトのフィールド（7）で終わる p1 のコマンド（#891）。止まりうる `_start` は型付きの参照型を扱わず
-     * （扱うと型を追えないので変換が断る）、フィールドは止まらない関数 `${'$'}code` で読む
+     * そのオブジェクトのフィールド（7）で終わる p1 のコマンド（#891）。フィールドは止まらない関数 `${'$'}code` で読む
+     * （止まりうる関数のローカルに持つものは [gcLocalCommand]。#1059）
      */
     private val gcGlobalCommand by lazy {
         pro.ikili.kibicomputers.core.wasi.kibi.WitTool.wat(
@@ -547,6 +547,41 @@ class AsyncP1Test {
         // GC のオブジェクトの中身は写さないので、captureState が断る（ADR 0329 の #851 の追記。インスタンスでの確かめは
         // ConstExprInstrumentationTest）。写しの中でだけ殺す
         killedOnlyInCopy(gcGlobalCommand)
+    }
+
+    /**
+     * 止まりうる `_start` のローカル（`(ref null $s)`）に [init] の struct を持ったまま標準入力から 1 バイト読み、
+     * null でなければそのフィールド、null なら 7 で終わる p1 のコマンド（#1059）
+     */
+    private fun gcLocalCommand(init: String): ByteArray = pro.ikili.kibicomputers.core.wasi.kibi.WitTool.wat(
+        """
+        (module
+          (type ${'$'}s (struct (field (mut i32))))
+          (import "wasi_snapshot_preview1" "fd_read" (func ${'$'}fd_read (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "proc_exit" (func ${'$'}exit (param i32)))
+          (memory (export "memory") 1)
+          (func (export "_start")
+            (local ${'$'}x (ref null ${'$'}s))
+            (local.set ${'$'}x $init)
+            (i32.store (i32.const 0) (i32.const 16))
+            (i32.store (i32.const 4) (i32.const 1))
+            (drop (call ${'$'}fd_read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
+            (if (ref.is_null (local.get ${'$'}x))
+              (then (call ${'$'}exit (i32.const 7)))
+              (else (call ${'$'}exit (struct.get ${'$'}s 0 (local.get ${'$'}x)))))))
+        """.trimIndent(),
+    )
+
+    @Test
+    fun `GCのオブジェクトをローカルに持ったまま待つコマンドは待機点型で動き、保存の写しの中でだけ止める`() = timeout(limit) {
+        // #1059: 退避した参照は保存できないので、写しの中でだけ殺す。元のプロセスは巻き直してフィールドの 7 で終わる
+        killedOnlyInCopy(gcLocalCommand("(struct.new ${'$'}s (i32.const 7))"))
+    }
+
+    @Test
+    fun `nullの参照だけをローカルに持ったまま待つコマンドは、待ち点で保存できる`() = timeout(limit) {
+        // #1059: null は参照の並びに積まず、印だけを i64 の並びに積むので、保存の写しで殺さない
+        killedOnlyInCopy(gcLocalCommand("(ref.null ${'$'}s)"), killed = false)
     }
 
     @Test
@@ -588,8 +623,11 @@ class AsyncP1Test {
         }
     }
 
-    /** [command] を `exec` で待機点型として動かし、入力を待つ間の保存の写しの中でだけ殺され、元のプロセスは 7 で終わること */
-    private fun killedOnlyInCopy(command: ByteArray) {
+    /**
+     * [command] を `exec` で待機点型として動かし、入力を待つ間の保存の写しの中でだけ殺され（[killed] が false なら殺されずに ABI 層まで写され）、
+     * 元のプロセスは 7 で終わること
+     */
+    private fun killedOnlyInCopy(command: ByteArray, killed: Boolean = true) {
         val program = Program.loadMetered(EndiveRuntime(), command, null, WasiP1.WAIT_IMPORTS)
         assertTrue(program.module.isAsyncified)
         Harness(execRuntime = EndiveRuntime()).use { h ->
@@ -608,8 +646,13 @@ class AsyncP1Test {
             assertTrue(h.scheduler.dedicatedThreads.isEmpty(), "専用スレッドがある")
             // 可変の v128 のグローバル・GC のオブジェクトを初期値に持つグローバルは取り出せない（ADR 0082）。写しは取れ、その中でだけプロセスを殺す
             val copy = m.captureCopy(pro.ikili.kibicomputers.core.persist.CapturePolicy.KILL_TRANSIENT)!!
-            assertTrue(pid in copy.killedPids, "写しの中で殺していない")
-            assertTrue(copy.abiCaptures[pid] == null, "殺したプロセスの ABI 層を写した")
+            if (killed) {
+                assertTrue(pid in copy.killedPids, "写しの中で殺していない")
+                assertTrue(copy.abiCaptures[pid] == null, "殺したプロセスの ABI 層を写した")
+            } else {
+                assertTrue(pid !in copy.killedPids, "写しの中で殺した")
+                assertTrue(copy.abiCaptures[pid] != null, "ABI 層を写していない")
+            }
             // 元のプロセスは動き続け、グローバルの初期値どおりに終わる
             m.lock.withLockValue { (m.kernel.objects[input] as ByteStream).closeWrite(m.wakeSink) }
             eventually(30_000, "終わらない") {

@@ -11,8 +11,8 @@ import java.util.IdentityHashMap
 /**
  * インスタンスのグローバルとテーブルから辿れる GC のオブジェクト（struct・array）の大きさを数える（#1002。ADR 0048 の「GC のオブジェクト」）。
  *
- * 待機点型のプロセスが待ち点にいる（WASM のスタックが空の）ときだけ呼ぶ。そのとき GC のオブジェクトの根は、グローバルとテーブルだけになる
- * （null でない参照は待ち点をまたげない。巻き戻しで `unreachable` になる。ADR 0329 の「追記（#891）」）。要素セグメントは式を持つだけで、
+ * 待機点型のプロセスが待ち点にいる（WASM のスタックが空の）ときだけ呼ぶ。そのとき GC のオブジェクトの根は、グローバルとテーブルと、
+ * 巻き戻しで退避した参照（#1059。ローカルとオペランドスタックにあったもの。ADR 0329 の「追記（#1059）」）になる。要素セグメントは式を持つだけで、
  * 評価したオブジェクトは持たない（使うたびに評価し直す）。
  *
  * 大きさは確保のときと同じ見積もり（[GcCosts.Layout]）で数える。実物の大きさ（参照でない要素の配列が `Object[]` を持たないなど）では数えない。
@@ -131,12 +131,17 @@ internal class GcLiveCount private constructor(private val layout: GcCosts.Layou
         }
 
         /**
-         * [instance] のグローバルとテーブルから辿れる GC のオブジェクトを数える。テーブルの import を持つモジュール（ほかのインスタンスの
-         * オブジェクトを指しうる）は数えない（`null`）。
+         * [instance] のグローバルとテーブルと [roots]（巻き戻しで退避した参照。#1059）から辿れる GC のオブジェクトを数える。テーブルの import を持つモジュール（ほかのインスタンスの
+         * オブジェクトを指しうる）は数えない（`null`）。[roots] の i31ref は数えない（ローカルにあった値で、入れる先の型がない）
          */
-        fun count(instance: Instance, layout: GcCosts.Layout, maxWork: Long): Result? {
+        fun count(instance: Instance, layout: GcCosts.Layout, maxWork: Long, roots: Array<Any?> = arrayOfNulls(0)): Result? {
             if (instance.imports().tableCount() > 0) return null
             val c = GcLiveCount(layout, maxWork)
+            for (r in roots) {
+                c.root(r, fromGlobal = false)
+                c.drain()
+                if (c.aborted) return Result(null, c.work)
+            }
             for (i in 0 until instance.globalCount()) {
                 c.root(instance.global(i).getRefValue(), fromGlobal = true)
                 c.drain()

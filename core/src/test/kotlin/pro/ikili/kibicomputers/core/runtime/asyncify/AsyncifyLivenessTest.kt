@@ -797,11 +797,12 @@ class AsyncifyLivenessTest {
     }
 
     @Test
-    fun `追えない分岐のbr_on_nullは、解析に届く前に変換を断る`() {
-        // call wait; ref.null func; br_on_null 0; drop（ADR 0329。GC の br_on_* を持つ止まりうる関数は読み込めない）
+    fun `GCの分岐のbr_on_nullは、br_ifと同じく分岐の辺にして変換し、ラベルを付け替えて写す`() {
+        // call wait; ref.null func; br_on_null 0; drop（#1059 の前は、追えない分岐として変換を断った）。null なので、wait の結果（41）を持って関数の終わりへ分岐する
         val wasm = runModule(bytes(0x10, 0x00, 0xD0, 0x70, 0xD5, 0x00, 0x1A))
         for (debug in AsyncifyDebug.entries) {
-            assertThrows<AsyncifyUnsupported>("$debug") { Asyncify.transform(wasm, setOf("w.wait"), debug = debug) }
+            assertNull(WitTool.validate(Asyncify.transform(wasm, setOf("w.wait"), debug = debug).bytes), "$debug")
+            assertEquals(41L, runWithWait(wasm, debug), "$debug")
         }
     }
 
