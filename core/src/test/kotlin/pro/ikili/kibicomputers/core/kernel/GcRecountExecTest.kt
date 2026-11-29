@@ -5,6 +5,10 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
 import pro.ikili.kibicomputers.core.kernel.process.KillSignal
+import pro.ikili.kibicomputers.core.kernel.process.ProcessContext
+import pro.ikili.kibicomputers.core.kernel.process.ProcessDriver
+import pro.ikili.kibicomputers.core.kernel.process.ProcessDriverFactory
+import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.kernel.process.gcRecountFuel
 import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
@@ -12,10 +16,15 @@ import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
+import pro.ikili.kibicomputers.core.runtime.WasmHostFunction
+import pro.ikili.kibicomputers.core.runtime.WasmHostImport
+import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelCosts
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
+import pro.ikili.kibicomputers.core.wasi.p1.P1
 import java.time.Duration
+import java.util.concurrent.atomic.AtomicReference
 import org.junit.jupiter.api.assertTimeoutPreemptively as timeout
 
 /**
@@ -27,7 +36,17 @@ import org.junit.jupiter.api.assertTimeoutPreemptively as timeout
 class GcRecountExecTest {
     private val limit = Duration.ofSeconds(120)
 
-    private fun command(keep: Boolean, poll: Boolean = false, pollFirst: Boolean = false): ByteArray = WitTool.wat(
+    /**
+     * [instantiateAt] があれば、その回の頭で `sched_yield`（止まらない import）を 1 回呼ぶ（テストのドライバーが、そこで 2 つ目のインスタンスを作る）。
+     * ないときのバイト列は今までと同じ。[count] は繰り返す回数
+     */
+    private fun command(
+        keep: Boolean,
+        poll: Boolean = false,
+        pollFirst: Boolean = false,
+        instantiateAt: Int? = null,
+        count: Int = 300,
+    ): ByteArray = WitTool.wat(
         """
         (module
           (type %b (array (mut i8)))
@@ -35,6 +54,7 @@ class GcRecountExecTest {
           (import "wasi_snapshot_preview1" "fd_write" (func %fd_write (param i32 i32 i32 i32) (result i32)))
           (import "wasi_snapshot_preview1" "poll_oneoff" (func %poll_oneoff (param i32 i32 i32 i32) (result i32)))
           (import "wasi_snapshot_preview1" "proc_exit" (func %exit (param i32)))
+          ${if (instantiateAt != null) "(import \"wasi_snapshot_preview1\" \"sched_yield\" (func %sched_yield (result i32)))" else ""}
           (memory (export "memory") 1)
           (global %keep (mut anyref) (ref.null any))
           (func %make (result i32)
@@ -51,11 +71,12 @@ class GcRecountExecTest {
             (i32.store (i32.const 64) (i32.const 1))
             (i64.store (i32.const 72) (i64.const 1000000))
             (loop %l
+              ${if (instantiateAt != null) "(if (i32.eq (local.get %i) (i32.const $instantiateAt)) (then (drop (call %sched_yield))))" else ""}
               ${if (pollFirst) "(drop (call %poll_oneoff (i32.const 48) (i32.const 256) (i32.const 1) (i32.const 512)))" else ""}
               (drop (call %make))
               ${if (pollFirst) "" else if (poll) "(drop (call %poll_oneoff (i32.const 48) (i32.const 256) (i32.const 1) (i32.const 512)))" else "(drop (call %fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))"}
               (local.set %i (i32.add (local.get %i) (i32.const 1)))
-              (br_if %l (i32.lt_u (local.get %i) (i32.const 300))))
+              (br_if %l (i32.lt_u (local.get %i) (i32.const $count))))
             (call %exit (i32.const 0))))
         """.trimIndent().replace('%', '$'),
     )
@@ -64,6 +85,7 @@ class GcRecountExecTest {
     private fun run(
         command: ByteArray,
         fuelPerTick: Long = 50_000,
+        drivers: ProcessDriverFactory = KernelDrivers.DEFAULT,
         setup: (Harness, Machine) -> Unit = { _, _ -> },
         check: (Harness, Machine, Int) -> Unit,
     ) {
@@ -73,7 +95,7 @@ class GcRecountExecTest {
             m.vfs.mount(VfsPath.ROOT, TestMemoryFileSystem(), readOnly = false, source = "test:root")
             val f = m.vfs.open(VfsPath.parse("/cmd"), OpenOptions(read = true, write = true, create = true, truncate = true))
             m.vfs.write(f, command, 0, command.size)
-            val pid = m.exec("/cmd", KernelDrivers.DEFAULT, SpawnOptions())
+            val pid = m.exec("/cmd", drivers, SpawnOptions())
             assertEquals(ProcessKind.WAIT_POINT, m.lock.withLockValue { m.kernel.processes[pid]!!.kind })
             eventually(60_000, "終わらない") {
                 h.scheduler.tick()
@@ -207,6 +229,84 @@ class GcRecountExecTest {
         run(command(keep = true)) { h, m, pid ->
             assertEquals(ProcessState.CRASHED, m.stateOf(pid))
             assertTrue(h.scheduler.gcRecounts.get() > 0, "数え直していない")
+        }
+    }
+
+    /** 2 つ目のインスタンスにするモジュール（燃料を計測し、待機点に変換しない。メモリ・テーブル・GC の命令は持たない） */
+    private val second: Program by lazy {
+        SharedPrograms.loadMetered(WitTool.wat("(module (func (export \"f\") (result i32) (i32.const 1)))"), emptySet())
+    }
+
+    /** 作った直後の記録（数え直しの回数と、そのときのプロセスのインスタンスの数） */
+    private class Instantiated(val recounts: Long, val machineRecounts: Long, val instances: Int)
+
+    /**
+     * [KernelDrivers.DEFAULT] の `sched_yield` を包み、最初の 1 回だけ、元の関数を呼んだ後に `ctx.instantiate` で [second] のインスタンスを作る。
+     * 止まらない import を使うので、巻き直しでもう一度入ることはない
+     */
+    private fun instantiatingDrivers(h: () -> Harness, m: () -> Machine, record: AtomicReference<Instantiated>): ProcessDriverFactory =
+        object : ProcessDriverFactory {
+            override val waitImports: Set<String> get() = KernelDrivers.DEFAULT.waitImports
+
+            override fun create(program: Program): ProcessDriver {
+                val inner = KernelDrivers.DEFAULT.create(program)
+                return object : ProcessDriver by inner {
+                    override fun configure(ctx: ProcessContext, builder: WasmInstanceConfig.Builder) {
+                        inner.configure(ctx, builder)
+                        val index = builder.hostImports.indexOfFirst { it.module == P1.MODULE && it.name == "sched_yield" }
+                        check(index >= 0) { "sched_yield がない" }
+                        val original = builder.hostImports[index]
+                        builder.hostImports[index] = WasmHostImport(
+                            original.module,
+                            original.name,
+                            original.type,
+                            WasmHostFunction { instance, args ->
+                                // 元の関数（呼び元のインスタンスの照合を含む）を先に呼ぶ
+                                val result = original.function.call(instance, args)
+                                if (record.get() == null) {
+                                    ctx.instantiate(second.module) { }
+                                    // 数え直しは同じプロセスのスレッドの待ち点でしか起きないので、ここで読んだ値はずれない
+                                    val mm = m()
+                                    val instances = mm.lock.withLockValue { mm.runtimes.getValue(ctx.pid).instances.size }
+                                    record.set(Instantiated(h().scheduler.gcRecounts.get(), mm.gcRecountCount, instances))
+                                }
+                                result
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+    @Test
+    fun `インスタンスが2つになった後は、待ち点で数え直さない`() = timeout(limit) {
+        // 入出力の待ち（poll_oneoff）で、1 回まわるごとに待ち点が 1 回ちょうど来る。20 回目の頭で 2 つ目を作り、その後に 8 回まわる。
+        // 1 回で約 65,600 バイトを数える（数え直しの閾値の 64 KiB を超える）ので、数え直すなら 8 回とも数え直す。
+        // 数え直さないので確保は積み上がるが、8 回（約 525 KB）なら RAM（2 MiB）に収まる
+        assertTrue(second.module.isFuelMetered, "2 つ目のモジュールが燃料を計測しない")
+        val record = AtomicReference<Instantiated>()
+        val harness = AtomicReference<Harness>()
+        val machine = AtomicReference<Machine>()
+        run(
+            command(keep = false, poll = true, instantiateAt = 20, count = 28),
+            fuelPerTick = 500_000_000,
+            drivers = instantiatingDrivers({ harness.get() }, { machine.get() }, record),
+            setup = { h, m ->
+                harness.set(h)
+                machine.set(m)
+            },
+        ) { h, m, pid ->
+            assertEquals(ProcessState.EXITED, m.stateOf(pid))
+            assertEquals(0, m.lock.withLockValue { m.kernel.processes[pid]?.exitCode })
+            val at = checkNotNull(record.get()) { "2 つ目のインスタンスを作っていない" }
+            assertEquals(2, at.instances)
+            // 陽性の対照: インスタンスが 1 つの間は数え直していた
+            assertTrue(at.recounts > 0, "1 つの間に数え直していない")
+            assertEquals(at.recounts, at.machineRecounts)
+            // 2 つ目を作った後は、待ち点を 8 回通っても数え直さない
+            assertEquals(at.recounts, h.scheduler.gcRecounts.get())
+            assertEquals(at.machineRecounts, m.gcRecountCount)
+            assertEquals(0L, h.scheduler.gcRecountFailures.get())
         }
     }
 }
