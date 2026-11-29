@@ -95,7 +95,13 @@ import java.util.IdentityHashMap
  *   resource を定義しない型の宣言は、写し直しもこの分も数えない。型を付けたコンポーネントの export
  *   （`(export "x" (component $c) (component (type $ct)))`）の部分型の確認も、確かめるたびに両方のコンポーネント型の
  *   import・export のインスタンス型を同じく写し直す（`SubtypeCx::component_type` → `open_instance_type`）ので、
- *   渡す側と付けた型の両方の表の件数を数える（[Walker.remapExplicit]。resource を定義しない型でも数える）
+ *   渡す側と付けた型の両方の表の件数を数える（[Walker.remapExplicit]。resource を定義しない型でも数える）。
+ *   コンポーネント型を export に持つインスタンス型を付けた export（`component_instance_type`）や、`(type (eq ..))` で付けた
+ *   export（`component_any_type_id`）も同じ確認に入るので、範囲は型の確認（[Walker.checkAscribed]）と同じにして種類で分けない
+ *   （中にコンポーネント型を持たない型も数える。大きい側。#1032）。付けた型が export を複数持つインスタンス型のときは、export ごとに
+ *   渡す側の export を写し直すので、名前ごとの分も足す（[Walker.remapPerExport]。渡す側が同じコンポーネントを複数の名前で export した並びも数える。
+ *   入れ子のインスタンスの中も、段ごとに同じく数える（深さでは打ち切らない）。名前を見る手数も [Walker.spend] で数え、見積もりが上限を
+ *   超えたら見ない。名前が 2 つ以上合う段は、渡す側の写し直しの大きさをたどり直すので、手数が見積もりの値より多くなりうる。#1077 のレビュー）
  *
  * 引けない型を最大とするので、実際より大きい側にずれる。
  * #666 で探した形（core のインスタンス化の引数、resource と canon）は、入力の大きさに比例するだけだった（ADR 0262）。
@@ -160,7 +166,7 @@ internal object ComponentValidationCost {
     fun estimate(root: ParsedComponent): Estimate = estimate(root, SATURATED)
 
     /** [budget] を超えたら、写し直しの大きさをたどるのをやめる（見積もりは [budget] を超えたままになる） */
-    private fun estimate(root: ParsedComponent, budget: Long): Estimate {
+    fun estimate(root: ParsedComponent, budget: Long): Estimate {
         val walker = Walker(budget, maxWorkOf(budget))
         walker.component(root, null)
         return Estimate(
@@ -462,9 +468,11 @@ internal object ComponentValidationCost {
         }
 
         /**
-         * 型を付けたコンポーネントの export の確認での、[target] のたどれるインスタンス型の explicit な resource の表の写しを数える（#964 のレビュー）。
+         * 型を付けた export の確認での、[target] のたどれるインスタンス型の explicit な resource の表の写しを数える（#964 のレビュー、#1032）。
          * wasmparser のコンポーネントの部分型の確認（`SubtypeCx::component_type`）は、確かめるたびに import・export の
-         * インスタンス型を `remap_component_instance_type_id` で写し直す（表を丸ごと写す）。写し直しの大きさ（[Info.local]）は
+         * インスタンス型を `remap_component_instance_type_id` で写し直す（表を丸ごと写す）。付けた型がコンポーネント型のほか、
+         * インスタンス型（export の中のコンポーネント型）や `(type (eq ..))` でも同じ確認に入るので、種類で分けずに数える
+         * （中にコンポーネント型を持たない型も数える。大きい側）。写し直しの大きさ（[Info.local]）は
          * 型を付けた export の確認の大きさ（[checkAscribed]。渡す側と付けた型の両方）に入っているので、表の件数だけを足す。引けなければ、それまでの最大
          */
         private fun remapExplicit(target: Info?) {
@@ -476,6 +484,71 @@ internal object ComponentValidationCost {
             }
             cost = add(cost, n)
             remapCost = add(remapCost, n)
+        }
+
+        /**
+         * 型を付けた export の確認で、付けた型 [ascribed] の export ごとに、渡す側 [found] の同じ名前の export を写し直す分を数える
+         * （#1032 のレビュー）。wasmparser の `component_instance_type` は、受ける側の export ごとに `component_entity_type` →
+         * `component_type` を呼び直し、そのたびに新しい `import_mapping` で渡す側のコンポーネントの export を全部写す。渡す側が同じ
+         * コンポーネントを N 個の名前で export した並びは、[Info.refs] が同じ [Info] を 1 つにまとめる（[flatOf] は重なりを 1 回だけ数える）ので、
+         * 付けた型が N 個の export を持つと、[remapExplicit] だけでは 1 回分にしかならない。名前ごとに、渡す側の export の写し直しの大きさと
+         * 表の件数を足し、1 回分（渡す側そのものの写し直しの大きさと表の件数）を超える分だけを足す（名前が重ならない形で 2 重に数えない）。
+         * 付けた型の export の種類は区別しない（コンポーネント型を持たない export も数える。大きい側）。
+         * 入れ子のインスタンスも、wasmparser は `component_entity_type` → `component_instance_type` で同じく export ごとに確かめるので、
+         * 名前の合う export どうしで段ごとに同じく数える（その段の 1 回分は、1 つ上の段の写し直しの大きさに入っている。#1077 のレビュー）。
+         *
+         * 入れ子の深さでは打ち切らない（#1077 のレビュー）。段ごとに呼び出しを重ねず、渡す側と付けた型の組を積んで 1 つずつ
+         * 取り出して回すので、何段包んでも数え漏れない。[flatOf] の深さの上限は展開した大きさで数える大きい側だが、ここで
+         * 打ち切ると名前ごとの分を数えない小さい側にずれるので、使わない。段数は、名前を見る手数（下）で抑える。
+         *
+         * 見積もりそのものの手間も抑える（#1077 のレビュー）。名前を見るごとに手数（[work]）を数え（[spend]）、見積もりが上限を
+         * 超えたら（断るのは決まっている）、それ以上は見ない。付けた型の名前のうち渡す側にもあるのが 1 つだけの段は、その export の
+         * 写し直しの大きさが渡す側そのものの 1 回分を超えないので、足す分は 0 と決まる。写し直しの大きさをたどらずに下の段へ進む
+         * （段数 × 渡す側の大きさの手数がかからない）。2 つ以上ある段は、名前ごとに渡す側の export の写し直しの大きさをたどる
+         * （[flatOf] は、呼ばれた型の下を別にたどり直す）ので、手数が見積もりの値より多くなりうる。足す分が小さいまま、段ごとに
+         * 下の大きい部分木をたどる形は、見積もりが上限に収まっても、手数が [WORK_FACTOR] 倍を超えれば断る（大きい側）
+         */
+        private fun remapPerExport(found: Info?, ascribed: Info?) {
+            if (found == null || ascribed == null) return
+            // 渡す側と付けた型の組を積む（深さで打ち切らず、再帰もしない）
+            val stack = ArrayList<Info>()
+            stack.add(found)
+            stack.add(ascribed)
+            while (stack.isNotEmpty()) {
+                if (cost > budget) return
+                val a = stack.removeAt(stack.size - 1)
+                val f = stack.removeAt(stack.size - 1)
+                val names = a.exports ?: continue
+                val foundExports = f.exports ?: continue
+                if (names.isEmpty() || foundExports.isEmpty()) continue
+                if (!spend(names.size)) return
+                val matched = ArrayList<Info>()
+                val matchedAscribed = ArrayList<Info>()
+                for ((name, na) in names) {
+                    val e = foundExports[name] ?: continue
+                    matched.add(e)
+                    matchedAscribed.add(na)
+                }
+                if (matched.size >= 2) {
+                    val once = add(flatOf(f, 0), explicitOf(f))
+                    var sum = 0L
+                    for (e in matched) {
+                        if (cost > budget) return
+                        val before = sum
+                        sum = add(sum, add(flatOf(e, 0), explicitOf(e)))
+                        // 1 回分を超えた分だけを足す
+                        val extra = maxOf(sum - once, 0L) - maxOf(before - once, 0L)
+                        if (extra > 0) {
+                            cost = add(cost, extra)
+                            remapCost = add(remapCost, extra)
+                        }
+                    }
+                }
+                for (i in matched.indices) {
+                    stack.add(matched[i])
+                    stack.add(matchedAscribed[i])
+                }
+            }
         }
 
         /** [flatOf] で数えた、[info] の explicit な resource の表を写す件数（たどらなかったときは上限） */
@@ -659,7 +732,7 @@ internal object ComponentValidationCost {
             return result
         }
 
-        /** 写し直しの大きさをたどった手数（積んだ [Info.refs] の1つずつ） */
+        /** 写し直しの大きさをたどった手数（積んだ [Info.refs] の1つずつと、[remapPerExport] で付けた型の名前を見た数） */
         var work = 0L
 
         /** 手数が上限 [maxWork] を超えたか */
@@ -673,6 +746,8 @@ internal object ComponentValidationCost {
          * 手数は積んだ参照の数で、積むのは足した宣言の [Info.local]（参照を 1 と数える）の中の参照だけ（たどりの上限に届いた
          * 宣言の参照は積まない）なので、写し直しの見積もりにほぼ収まり、はみ出るのは入れ子の写して作った型がたどりの上限を
          * またぐ分だけ。上限を見積もりの上限の数倍にしているので、見積もりが上限に収まる形を手数で断ることはまずない
+         * （[remapPerExport] で名前が 2 つ以上合う段は別で、渡す側の export の写し直しの大きさを段ごとに別にたどるので、
+         * 手数が見積もりの値より多くなり、見積もりが上限に収まっても断ることがある。大きい側）
          * （同じ型への参照が多い宣言を、取り出すときにも数えていたときは、見積もりの約 2 倍になり、断っていた。#935 のレビュー）
          */
         private fun spend(steps: Int): Boolean {
@@ -762,13 +837,17 @@ internal object ComponentValidationCost {
                             item.target.sort == Sort.FUNC -> found
                             else -> copied(found)
                         }
-                        if (desc != null) checkAscribed(found, info)
-                        // コンポーネントの部分型の確認は、確かめるたびにコンポーネント型のインスタンスの import・export を写し直す
-                        // （`SubtypeCx::component_type` → `open_instance_type`）ので、explicit な resource の表の写しを数える
-                        // （#964 のレビュー。渡す側と付けた型の両方。大きい側）
-                        if (desc is ExternDesc.Component) {
+                        // 型を付けた export の確認（wasmparser の `export_to_entity_type` → `SubtypeCx::component_entity_type`）は、
+                        // コンポーネント型に入ると（直に付けた形のほか、インスタンス型の export（`component_instance_type`）や
+                        // `(type (eq ..))`（`component_any_type_id`）の中のものも）、確かめるたびに `component_type` →
+                        // `open_instance_type` でインスタンスの import・export を表ごと写し直すので、explicit な resource の表の写しを数える
+                        // （#964 のレビュー、#1032。渡す側と付けた型の両方。範囲は [checkAscribed] と同じで種類で分けない。
+                        // 中にコンポーネント型を持たない型も数えるので、大きい側）
+                        if (desc != null) {
+                            checkAscribed(found, info)
                             remapExplicit(found)
                             remapExplicit(info)
+                            remapPerExport(found, info)
                         }
                         val ref = info ?: unknown()
                         // インスタンスの export は、その explicit な resource をこのコンポーネントの表に写す（#964）
