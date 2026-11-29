@@ -44,6 +44,15 @@ class LuaKibiApiTest {
         /** [Run.squeeze] が、目的の sleep で待っているとみなす、次の期限までの長さの下限（#992） */
         const val SQUEEZE_MIN_SLEEP_NANOS = 1_000_000_000L
 
+        /**
+         * `__gc` のテスト（#755・#756・#759）で、`__gc` が次の `__gc` を持つごみを作る連鎖を止める回数（#1017）。
+         * 時間（燃料）は `__gc` の回数にほぼ比例し（1 回およそ 90 万）、連鎖が止まった後の round はほとんど燃料を使わない。
+         * 1,000 回でも、直しを外すと、どのテストも壊れた値を 15 個以上数える（か、Lua がメモリ不足で落ちる）。前の 3,000 回との比べと、
+         * 外した直しの一覧は #1017 の PR の本文にある。減らすときは、直しを外しても、壊れた値を数えて落ちることを確かめ直す
+         * （`refused > 0` などの旗だけで落ちても、確かめに効いているとは限らない）
+         */
+        const val GC_CHAIN_HITS = 1000
+
         const val ADDRESS = "00000000-0000-4000-8000-0000000000a1"
         const val OTHER = "00000000-0000-4000-8000-0000000000a2"
     }
@@ -199,23 +208,35 @@ class LuaKibiApiTest {
 
         /**
          * [condition] がそろうまで tick を進めて待つ。[manualTime] のときは、そろわないまま、プロセスがイベントを待つ待機点にいれば
-         * 時計を 1 歩進める（[advanceClock] が false なら進めない）。条件を見てから進めるので、待ちの前に出した行を見る前に進むのは、
-         * 行を書いてから次の drain までの 1 歩（[CLOCK_STEP_NANOS]）だけ
+         * 時計を進める（[advanceClock] が false なら進めない。[stepClockWhileWaiting]）。条件を見てから進めるので、待ちの前に出した行を
+         * 見る前に進むのは、行を書いてから次の drain までの 1 歩（[CLOCK_STEP_NANOS]）だけ
          */
         fun waitUntil(message: String, advanceClock: Boolean = true, condition: () -> Boolean) = eventually(60_000, message) {
             if (shouldTick()) h.scheduler.tick()
             Thread.sleep(1)
             drain()
-            condition().also { if (!it && advanceClock) stepClockWhileWaiting() }
+            condition() || (advanceClock && stepClockWhileWaiting(condition))
         }
 
-        /** [manualTime] のとき、プロセスがイベントを待つ待機点にいて、タイマーの予定があれば、時計を 1 歩進める（#992） */
-        private fun stepClockWhileWaiting() {
-            val t = timers ?: return
-            if (m.stateOf(pid) != ProcessState.WAITING_EVENT || !m.isAtWaitPoint) return
-            val next = t.nanosToNextDue() ?: return
-            // m.lock の外から呼ぶ（期限の仕事 onTimerDue が中でロックを取る）
-            t.advance(minOf(next, CLOCK_STEP_NANOS))
+        /**
+         * [manualTime] のとき、プロセスがイベントを待つ待機点にいて、タイマーの予定があれば、時計を [CLOCK_STEP_NANOS] ずつ進める（#992）。
+         * 期限に届かない 1 歩の後も、プロセスがまだ待機点で待っていて、ホスト呼び出しが列になければ、本物の時間を待たずに
+         * tick・drain・[condition] を回して次の歩みに進む（#1017。歩みと tick の数は前と同じで、間の `Thread.sleep` だけを省く。
+         * `os.sleep(0.3)` の間にも tick が何回も回る）。期限に届いたか、プロセスが起きたか、[condition] がそろったら抜ける。
+         * 期限で起きたプロセスは、今までどおり [waitUntil] の環が本物の時間を挟んで待つ。[condition] がそろったら `true` を返す
+         */
+        private fun stepClockWhileWaiting(condition: () -> Boolean): Boolean {
+            val t = timers ?: return false
+            while (m.stateOf(pid) == ProcessState.WAITING_EVENT && m.isAtWaitPoint) {
+                val next = t.nanosToNextDue() ?: return false
+                // m.lock の外から呼ぶ（期限の仕事 onTimerDue が中でロックを取る）
+                t.advance(minOf(next, CLOCK_STEP_NANOS))
+                if (next <= CLOCK_STEP_NANOS || m.pendingHostCalls > 0) return false
+                if (shouldTick()) h.scheduler.tick()
+                drain()
+                if (condition()) return true
+            }
+            return false
         }
 
         /** このプロセスが持つ device・pending-call の fd の数 */
@@ -1339,14 +1360,16 @@ class LuaKibiApiTest {
     fun `コルーチンの中の結果を写す間に__gcがos_queueEventを呼んでも、結果は壊れず、積んだイベントも届く`() = timeout(limit) {
         // GC を止めずに回し続け、__gc のたびに次の __gc を持つごみを作る。結果の文字列（長い文字列は 1 つずつ確保する）を写す間に
         // __gc が走り、os.queueEvent が回収（take_kernel_events・kibi_lua_tasks_collect）を入れ子で呼ぼうとする。
-        // キューは parallel が開くので、止めなければ take_kernel_events が写している結果の場所（arena）を戻して取り直す（#755）。
+        // キューが開いていれば、止めなければ take_kernel_events が写している結果の場所（arena）を戻して取り直す（#755）。
         // __gc は結果と同じくらいの大きさの文字列を作り、戻された場所を使い回させる（止めないと、写した値が "Z" などで壊れる）。
-        // __gc の連鎖は 3,000 回で止める（GC の分の時間を抑える）
+        // __gc の連鎖は GC_CHAIN_HITS 回で止める（GC の分の時間を抑える）。キューは連鎖を始める前に開く（#1017。parallel の
+        // pullEvent が開くのを待つと、開くまでの最初の 600 回ほどの __gc は回収を呼ばず、確かめに効かない）
         val out = Run(
             """
+            os.queueEvent("x"); os.pullEventRaw()
             local hits, junk = 0, {}
             local mt = {}
-            mt.__gc = function() hits = hits + 1; os.queueEvent("g"); for k = 1, 8 do junk[k] = string.rep("Z", 1500 + k) end; if hits < 3000 then setmetatable({}, mt) end end
+            mt.__gc = function() hits = hits + 1; os.queueEvent("g"); for k = 1, 8 do junk[k] = string.rep("Z", 1500 + k) end; if hits < $GC_CHAIN_HITS then setmetatable({}, mt) end end
             for i = 1, 16 do setmetatable({}, mt) end
             local big = {}
             for i = 1, 32 do big[i] = string.rep(string.char(65 + i % 26), 1500) .. i end
@@ -1403,7 +1426,7 @@ class LuaKibiApiTest {
                     if r[1] then check(table.unpack(r, 2, r.n))
                     elseif tostring(r[2]):find("while a result is being copied", 1, true) then held = held + 1 end
                 end
-                if hits < 3000 then setmetatable({}, mt) end
+                if hits < $GC_CHAIN_HITS then setmetatable({}, mt) end
             end
             -- イベントのキューを先に開く（開く前に来たイベントは届かない）
             os.queueEvent("x"); os.pullEventRaw()
@@ -1432,7 +1455,7 @@ class LuaKibiApiTest {
      * 写す間の __gc から呼ぶ、入れ子の peripheral の関数（#756）。call（直接のメソッド echo に [nsize] + k 文字の文字列を渡す）と、
      * open_device を通る isPresent・wrap・getMethods、push_device_list を通る getNames・find を順に呼び、
      * 成功なら値が合うか、失敗なら「写している途中」のエラーかを数える（nbad・refused）。どの関数が拒否されたかは byOp に数える。
-     * __gc のたびに次の __gc を持つごみを作り、連鎖は 3,000 回で止める。__gc は結果と同じくらいの大きさの文字列も作り、戻された場所を使い回させる
+     * __gc のたびに次の __gc を持つごみを作り、連鎖は [GC_CHAIN_HITS] 回で止める。__gc は結果と同じくらいの大きさの文字列も作り、戻された場所を使い回させる
      */
     private fun nestedCallPrelude(nsize: Int) = """
         local addr, call, pc = "$ADDRESS", peripheral.call, pcall
@@ -1470,7 +1493,7 @@ class LuaKibiApiTest {
             hits = hits + 1
             for k = 1, 8 do junk[k] = string.rep("Y", $nsize + k) end
             nested(hits)
-            if hits < 3000 then setmetatable({}, mt) end
+            if hits < $GC_CHAIN_HITS then setmetatable({}, mt) end
         end
         for i = 1, 16 do setmetatable({}, mt) end
     """.trimIndent()
@@ -1609,7 +1632,7 @@ class LuaKibiApiTest {
                 hits = hits + 1
                 os.queueEvent("g")
                 for k = 1, 8 do junk[k] = string.rep("Z", 1500 + k) end
-                if hits < 3000 then setmetatable({}, mt) end
+                if hits < $GC_CHAIN_HITS then setmetatable({}, mt) end
             end
             -- イベントのキューを先に開く（開いていないと、回収はカーネルのイベントを取り出さない）
             os.queueEvent("x"); os.pullEventRaw()
