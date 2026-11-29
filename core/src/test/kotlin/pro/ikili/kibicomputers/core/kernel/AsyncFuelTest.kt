@@ -30,6 +30,7 @@ import pro.ikili.kibicomputers.core.runtime.fuel.FuelCosts
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
 import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -249,6 +250,59 @@ class AsyncFuelTest {
                 while (System.nanoTime() < until) Thread.onSpinWait()
             }
         }
+    }
+
+    /**
+     * その tick の残りが 2 スライス以下のときに巻き戻して譲った待ち手（4 スライスの台で、tick の 2 番目に巻き戻した側）だけ、スレッドが
+     * 外れるのを、その tick の燃料が尽きた少し後まで遅らせる（#1085）。tick の最初に巻き戻した側はすぐ外れて CPU の待ち行列に戻るので、
+     * スレッドを持つ待ち手が譲ったとき、CPU の待ち行列にはその側がいて、燃料待ちの列には起こすのを止めた待ち手がいる、という形を毎 tick 作る
+     * （CI の負荷で、2 番目の側のスレッドが外れるのが遅れたときに開いていた窓）。
+     * 終わりを状態に頼ると、起こすのが止まったまま CPU の待ち行列が空になって進まなくなるので、必ず時間の上限を付ける。
+     * 止めるときの割り込みで投げないよう、sleep でなく時間まで回して待つ
+     */
+    private fun delayUnregisterAfterLateYield(h: Harness) {
+        h.scheduler.hooks.beforeUnregister = { m, _ ->
+            val fuel = m.lock.withLockValue { m.kernel.fuel }
+            if (fuel in 1..2 * 20_000L) {
+                val cap = System.nanoTime() + 50_000_000L
+                while (System.nanoTime() < cap && m.lock.withLockValue { m.kernel.fuel > 0 }) Thread.onSpinWait()
+                // 尽きた後も少し付けたままにする（尽きた直後に CPU を取り直す側より、外れるのが先にならないように）
+                val until = minOf(cap, System.nanoTime() + 3_000_000L)
+                while (System.nanoTime() < until) Thread.onSpinWait()
+            }
+        }
+    }
+
+    @Test
+    fun `tickの2番目に巻き戻した側のスレッドが外れるのが遅くても、待機点型2本とスレッドを持って待つ型1本の取り分は偏らない`() = timeout(limit) {
+        // #1085: スレッドを持つ待ち手が譲ったときに起こすのが止まっていても、以前は CPU を取り直した後（CPU の待ち行列にいた待機点型が
+        // その tick の最後のスライスを使い切った後）に止まっていると見て列の後ろへ並んだので、その待機点型の後ろに回り、毎 tick 1 スライスに
+        // 偏った（[18, 18]・12。CI で落ちていた形）。今は譲った時点で決める
+        val ticks = 12
+        val (counts, perTick) = mixed(waitPoints = 2, slicesPerTick = 4, ticks = ticks, setUp = ::delayUnregisterAfterLateYield)
+        val blockingSlices = perTick.sum()
+        assertTrue(perTick.all { it >= 1 }, "スレッドを持って待つ側が動かなかった tick がある: $perTick（巻き戻す側 $counts）")
+        assertTrue(counts.all { it >= ticks }, "巻き戻す側が飢えた: $counts（スレッドを持つ側 $perTick）")
+        val all = counts + blockingSlices
+        assertTrue(all.all { it in 13..19 }, "取り分が偏っている: 巻き戻す側 $counts、スレッドを持つ側 $blockingSlices（$perTick）")
+    }
+
+    @Test
+    fun `tickの2番目に巻き戻した側のスレッドが外れるのが遅くても、3本・4スライスで全員が同じ回数ずつ動く`() = timeout(limit) {
+        assertRoundRobin(processes = 3, slicesPerTick = 4, ticks = 15, setUp = ::delayUnregisterAfterLateYield)
+    }
+
+    @Test
+    fun `tickの2番目に巻き戻した側のスレッドが外れるのが遅くても、5本・4スライスで全員が同じ回数ずつ動く`() = timeout(limit) {
+        assertRoundRobin(processes = 5, slicesPerTick = 4, ticks = 15, setUp = ::delayUnregisterAfterLateYield)
+    }
+
+    @Test
+    fun `tickの2番目に巻き戻した側のスレッドが外れるのが遅くても、スレッドを持たない待ち手が4本いる台でスレッドを持つ側は飢えない`() = timeout(limit) {
+        val ticks = 10
+        val (counts, perTick) = mixed(waitPoints = 4, slicesPerTick = 4, ticks = ticks, setUp = ::delayUnregisterAfterLateYield)
+        assertTrue(perTick.sum() >= ticks * 4 / 5 - 2, "スレッドを持って待つ側が飢えた: $perTick（巻き戻す側 $counts）")
+        assertTrue(counts.all { it >= ticks * 4 / 5 - 2 }, "巻き戻す側が飢えた: $counts（スレッドを持つ側 $perTick）")
     }
 
     @Test
@@ -490,7 +544,11 @@ class AsyncFuelTest {
             val slice = 20_000L
             val m = h.machine(fuelPerTick = slice * slicesPerTick, fuelSlice = slice)
             val runs = ConcurrentHashMap<Int, AtomicInteger>()
-            h.scheduler.hooks.beforeFuelUnwound = { _, pid -> runs.computeIfAbsent(pid) { AtomicInteger() }.incrementAndGet() }
+            val order = ConcurrentLinkedQueue<Int>()
+            h.scheduler.hooks.beforeFuelUnwound = { _, pid ->
+                runs.computeIfAbsent(pid) { AtomicInteger() }.incrementAndGet()
+                order += pid
+            }
             val spins = List(waitPoints) { Spin(h, m, listOf("main", "1000000", "100"), install = it == 0) }
             m.put("/bin/fallback", fallbackModule(100_000_000))
             val stdio = StdioSpec(StdioSource.Closed, StdioSource.Closed, StdioSource.Closed)
@@ -499,16 +557,30 @@ class AsyncFuelTest {
             val processes = waitPoints + 1
             eventually(30_000, "$processes 本とも燃料待ちにならない") { m.fuelWaiterCount == processes }
             val perTick = ArrayList<Int>()
+            // tick ごとの、巻き戻した待機点型の順（落ちたときに順番を追えるように。#1085）
+            val unwound = ArrayList<List<Int>>()
             var prevW = 0
+            var prevB = m.fuelGrantsByProcess()[blocking] ?: 0L
             for (k in 1..ticks) {
                 h.scheduler.tick()
                 awaitTickUsedUp(h, m, k, processes)
                 val w = spins.sumOf { runs[it.pid]?.get() ?: 0 }
-                perTick += slicesPerTick - (w - prevW)
+                unwound += generateSequence { order.poll() }.toList()
+                // スレッドを持つ側のスライスは、その側に渡した手持ちの数で数える（全部のスライス - 巻き戻す側の数と一致する）
+                val b = m.fuelGrantsByProcess()[blocking] ?: 0L
+                assertEquals(
+                    slicesPerTick - (w - prevW),
+                    (b - prevB).toInt(),
+                    "tick $k: スレッドを持つ側のスライスの数が合わない（巻き戻す側 ${spins.map { it.pid }}、巻き戻した順 $unwound）",
+                )
+                perTick += (b - prevB).toInt()
                 prevW = w
+                prevB = b
             }
             val counts = spins.map { runs[it.pid]?.get() ?: 0 }
             assertEquals(ticks * slicesPerTick - counts.sum(), perTick.sum())
+            // 落ちたときに順番を追えるよう、tick ごとの巻き戻した順を出しておく（#1085）
+            println("#1085 mixed: 巻き戻す側 ${spins.map { it.pid }} $counts、スレッドを持つ側 $perTick、巻き戻した順 $unwound")
             // 遅らせる口を入れたときは、tick の境目で起こすのが待ち手で止まり、スレッドが外れてから続きを起こす道（#956）を通った
             if (setUp != null) assertTrue(m.fuelWakeBlockCount > 0, "起こすのが待ち手で止まらなかった")
             // setUp で足した遅らせる口は、止める前に外す

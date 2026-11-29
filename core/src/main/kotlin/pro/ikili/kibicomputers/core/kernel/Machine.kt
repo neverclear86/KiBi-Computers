@@ -2973,7 +2973,7 @@ public class Machine private constructor(
 
     /**
      * 燃料待ちを起こすのが待ち手で止まっているか（#956）。止まっている間、その待ち手から後ろはまだ CPU の待ち行列にいないので、
-     * スライスを使い切って譲ったスレッドを持つ待ち手は、燃料を取り直さずに燃料待ちの列の後ろに並ぶ（ProcessRunner の acquireCpu）。カーネルロックの中で呼ぶ
+     * スライスを使い切って譲ったスレッドを持つ待ち手は、CPU を返す前に燃料待ちの列の後ろに並ぶ（ProcessRunner の onFuelExhausted。#1085）。カーネルロックの中で呼ぶ
      */
     internal fun isFuelWakeBlockedLocked(): Boolean = fuelWakeBlockedBy != null
 
