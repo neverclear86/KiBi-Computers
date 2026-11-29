@@ -6,12 +6,11 @@ import run.endive.runtime.WasmArray
 import run.endive.runtime.WasmExternRef
 import run.endive.runtime.WasmI31Ref
 import run.endive.runtime.WasmStruct
-import java.util.IdentityHashMap
 
 /**
  * インスタンスのグローバルとテーブルから辿れる GC のオブジェクト（struct・array）の大きさを数える（#1002。ADR 0048 の「GC のオブジェクト」）。
  *
- * 待機点型のプロセスが待ち点にいる（WASM のスタックが空の）ときだけ呼ぶ。そのとき GC のオブジェクトの根は、グローバルとテーブルと、
+ * 待機点型のプロセスが待ち点にいる（WASM のスタックが空の）ときだけ使う。そのとき GC のオブジェクトの根は、グローバルとテーブルと、
  * 巻き戻しで退避した参照（#1059。ローカルとオペランドスタックにあったもの。ADR 0329 の「追記（#1059）」）になる。要素セグメントは式を持つだけで、
  * 評価したオブジェクトは持たない（使うたびに評価し直す）。
  *
@@ -26,30 +25,92 @@ import java.util.IdentityHashMap
  * [NULL_SLOTS_PER_WORK] スロットで 1 の走査の分）が [maxWork] を超えたら、やめる（数えていないものが混ざっても必ず終わる）。null のスロットも
  * 走査の分に数える（ほぼ空の大きなテーブルを燃料 0 で走らせない）。グローバルは値の有無にかかわらず 1 つ 1 で数える（null の参照・参照でない
  * グローバルも回る手間はかかる。#1073）。グローバルの分とテーブルの走査の分は、辿る前にまとめて引く（上限を超えるなら 1 つも回らない）
+ *
+ * **区切って続けられる**（#1095。ADR 0048 の「追記（#1095）」）: [advance] は、進んだ手間（[progress]）が渡した分だけ増えたら止まり、
+ * 続きを次の [advance] で辿る。区切りの間の状態（訪れたものの集合・作業の列・途中まで見た配列・struct・テーブルの位置）はこのオブジェクトが持つ。
+ * 区切りの間に WASM を動かしてはいけない（まだ見ていないものへの参照を見終わったものへ移されると、数え落として勘定を下げすぎる）。
+ * 上限（[maxWork]）は区切っても全体の合計で効かせ、先にまとめて引く分（グローバル・テーブルの走査・オブジェクトのスロット）は、
+ * 引くのは最初の 1 回、走査は区切りをまたいでよい（まだ走査していない分は [progress] に入れない）。
+ * 1 つの区切りの手間は、渡した分と、オブジェクト 1 つの [OBJECT_WORK]・根 1 つの分の和までしか超えない（大きな配列・struct・テーブルも途中で止まる）
  */
-internal class GcLiveCount private constructor(private val layout: GcCosts.Layout, private val maxWork: Long) {
-    private val seen: MutableMap<Any, Boolean> = IdentityHashMap()
+internal class GcLiveCount private constructor(
+    private val instance: Instance,
+    private val layout: GcCosts.Layout,
+    private val maxWork: Long,
+    private val roots: Array<Any?>,
+) {
+    private val seen = IdentitySet()
     private val pending = ArrayDeque<Any>()
 
     /** 数えたバイト数 */
     private var live = 0L
 
-    /** 辿った手間（燃料の課金に使う） */
+    /** 辿った手間（燃料の課金に使う。先にまとめて引いた分を含む） */
     private var work = 0L
+
+    /** 先にまとめて引いたが、まだ走査していない手間（グローバル・テーブルの走査・途中まで見たオブジェクトのスロット） */
+    private var deferred = 0L
 
     /** 途中でやめた */
     private var aborted = false
 
+    /** 辿り終えた */
+    private var finished = false
+
+    /** 根の段（[Stage]）と、その中の位置 */
+    private var stage = Stage.START
+    private var index = 0
+
+    /** 走査しているテーブルのスロット（[Stage.TABLES]。`-1` ならまだそのテーブルの走査の分を引いていない） */
+    private var slot = -1
+
+    /** 途中まで見た配列の要素（`null` なら配列を見ていない）と struct、次に見る位置と終わり */
+    private var scanRefs: Array<Any?>? = null
+    private var scanStruct: WasmStruct? = null
+    private var scanAt = 0
+    private var scanEnd = 0
+
+    private enum class Stage { START, ROOTS, GLOBALS, TABLES, DONE }
+
+    /** 進んだ手間（辿った手間から、先に引いてまだ走査していない分を除いたもの。区切りに使う） */
+    val progress: Long get() = work - deferred
+
+    /** 辿った手間（やめたときも、そこまでの分。先にまとめて引いた分を含む） */
+    val totalWork: Long get() = work
+
+    /** 終わったか（辿り終えたか、やめた） */
+    val done: Boolean get() = finished || aborted
+
+    /** 終わった結果（終わる前は `null`）。やめたら [Result.liveBytes] が `null` */
+    fun result(): Result? = when {
+        aborted -> Result(null, work)
+        finished -> Result(live, work)
+        else -> null
+    }
+
+    /** 区切りの間の状態を捨てる（kill・閉じたとき。オブジェクトを生かし続けない）。以後は辿らない */
+    fun discard() {
+        seen.clear()
+        pending.clear()
+        scanRefs = null
+        scanStruct = null
+        aborted = true
+    }
+
     private fun charge(n: Long): Boolean {
-        work += n
+        work = GcCosts.saturatedAdd(work, n)
         if (work > maxWork) aborted = true
         return !aborted
     }
 
-    /**
-     * 根の値 [ref] を足す（グローバルの値なら [fromGlobal]）。グローバルの手間は [count] がまとめて先に引いているので、
-     * [fromGlobal] のときは引かない（二重に数えない。#1073）
-     */
+    /** 先にまとめて引く手間 [n]（走査するまで [progress] に入れない） */
+    private fun chargeDeferred(n: Long): Boolean {
+        if (!charge(n)) return false
+        deferred += n
+        return true
+    }
+
+    /** 根の値 [ref] を足す（グローバルの値なら [fromGlobal]。グローバルの手間は先に引いているので、ここでは引かない。#1073） */
     private fun root(ref: Any?, fromGlobal: Boolean) {
         if (ref == null || aborted) return
         if (!fromGlobal && !charge(1)) return
@@ -60,47 +121,141 @@ internal class GcLiveCount private constructor(private val layout: GcCosts.Layou
         pending.addLast(ref)
     }
 
-    private fun drain() {
-        while (!aborted) {
-            val obj = pending.removeLastOrNull() ?: return
-            when (obj) {
-                is WasmI31Ref -> Unit
-                // `extern.convert_any` が包んだもの: 包みは数えず（確保のときも数えない）、中身を辿る
-                is WasmExternRef -> obj.objectValue()?.let { pending.addLast(it) }
-                is WasmStruct -> visitStruct(obj)
-                is WasmArray -> visitArray(obj)
-                else -> aborted = true
+    /**
+     * 進んだ手間（[progress]）が [budget] だけ増えるまで辿る（1 以上。`Long.MAX_VALUE` なら終わるまで）。終わったら `true`。
+     * 閉じたインスタンスを辿ると Endive の例外が出うる（呼んだ側が扱う）
+     */
+    fun advance(budget: Long): Boolean {
+        val end = GcCosts.saturatedAdd(progress, maxOf(1L, budget))
+        while (!done) {
+            if (progress >= end) return false
+            when {
+                scanRefs != null || scanStruct != null -> scan(end)
+                pending.isNotEmpty() -> visit(pending.removeLast())
+                else -> nextRoot(end)
             }
+        }
+        return true
+    }
+
+    private fun visit(obj: Any) {
+        when (obj) {
+            is WasmI31Ref -> Unit
+            // `extern.convert_any` が包んだもの: 包みは数えず（確保のときも数えない）、中身を辿る
+            is WasmExternRef -> obj.objectValue()?.let { pending.addLast(it) }
+            is WasmStruct -> visitStruct(obj)
+            is WasmArray -> visitArray(obj)
+            else -> aborted = true
         }
     }
 
     private fun visitStruct(s: WasmStruct) {
-        if (seen.put(s, true) != null) return
+        if (!seen.add(s)) return
         val bytes = layout.structBytes(s.typeIdx())
         val n = s.fieldCount()
-        if (bytes < 0 || !charge(OBJECT_WORK + n)) {
+        if (bytes < 0 || !charge(OBJECT_WORK)) {
             aborted = true
             return
         }
+        if (!chargeDeferred(n.toLong())) return
         live = GcCosts.saturatedAdd(live, bytes)
-        for (i in 0 until n) {
-            val r = s.fieldRef(i) ?: continue
-            if (r !is WasmI31Ref) pending.addLast(r)
-        }
+        if (n == 0) return
+        scanStruct = s
+        scanAt = 0
+        scanEnd = n
     }
 
     private fun visitArray(a: WasmArray) {
-        if (seen.put(a, true) != null) return
+        if (!seen.add(a)) return
         val bytes = layout.arrayBytes(a.typeIdx(), a.length())
         val refs = a.elementRefs()
-        if (bytes < 0 || !charge(OBJECT_WORK + (refs?.size ?: 0))) {
+        if (bytes < 0 || !charge(OBJECT_WORK)) {
             aborted = true
             return
         }
+        if (!chargeDeferred((refs?.size ?: 0).toLong())) return
         live = GcCosts.saturatedAdd(live, bytes)
-        if (refs == null) return
-        for (r in refs) {
+        if (refs == null || refs.isEmpty()) return
+        scanRefs = refs
+        scanAt = 0
+        scanEnd = refs.size
+    }
+
+    /** 途中まで見た配列・struct のスロットを、[progress] が [end] に届くまで（か終わりまで）見る */
+    private fun scan(end: Long) {
+        val refs = scanRefs
+        val s = scanStruct
+        val stop = scanAt + minOf((end - progress).coerceAtLeast(1L), (scanEnd - scanAt).toLong()).toInt()
+        for (i in scanAt until stop) {
+            val r = if (refs != null) refs[i] else s!!.fieldRef(i)
             if (r != null && r !is WasmI31Ref) pending.addLast(r)
+        }
+        deferred -= (stop - scanAt).toLong()
+        scanAt = stop
+        if (scanAt >= scanEnd) {
+            scanRefs = null
+            scanStruct = null
+        }
+    }
+
+    /** 次の根を 1 つ足す（テーブルは [progress] が [end] に届くまで走査する）。根がなくなったら終わる */
+    private fun nextRoot(end: Long) {
+        when (stage) {
+            Stage.START -> {
+                // グローバルは値の有無にかかわらず 1 つ 1 を、回る前にまとめて引く（#1073）
+                if (!chargeDeferred(instance.globalCount().toLong())) return
+                stage = Stage.ROOTS
+                index = 0
+            }
+            Stage.ROOTS -> {
+                if (index < roots.size) {
+                    root(roots[index++], fromGlobal = false)
+                } else {
+                    stage = Stage.GLOBALS
+                    index = 0
+                }
+            }
+            Stage.GLOBALS -> {
+                if (index < instance.globalCount()) {
+                    deferred--
+                    root(instance.global(index++).getRefValue(), fromGlobal = true)
+                } else {
+                    stage = Stage.TABLES
+                    index = 0
+                    slot = -1
+                }
+            }
+            Stage.TABLES -> scanTable(end)
+            Stage.DONE -> finished = true
+        }
+    }
+
+    private fun scanTable(end: Long) {
+        if (index >= instance.tableCount()) {
+            stage = Stage.DONE
+            finished = true
+            return
+        }
+        val table = instance.table(index)
+        if (!table.elementType().isObjectRef()) {
+            index++
+            return
+        }
+        val size = table.size()
+        if (slot < 0) {
+            // 走査の分（NULL_SLOTS_PER_WORK スロットで 1）は、走査する前にまとめて引く（上限を超えるなら 1 スロットも走査しない）
+            if (!chargeDeferred(size.toLong() / NULL_SLOTS_PER_WORK)) return
+            slot = 0
+        }
+        // 根を 1 つ足したら（作業の列が空でなくなったら）、先にそれを辿る（1 つずつ足して辿るのと同じ順）
+        while (slot < size && progress < end && pending.isEmpty() && !aborted) {
+            val j = slot++
+            if (slot % NULL_SLOTS_PER_WORK.toInt() == 0) deferred--
+            root(table.objRef(j), fromGlobal = false)
+        }
+        if (slot >= size) {
+            index++
+            slot = -1
         }
     }
 
@@ -136,36 +291,20 @@ internal class GcLiveCount private constructor(private val layout: GcCosts.Layou
         }
 
         /**
-         * [instance] のグローバルとテーブルと [roots]（巻き戻しで退避した参照。#1059）から辿れる GC のオブジェクトを数える。テーブルの import を持つモジュール（ほかのインスタンスの
-         * オブジェクトを指しうる）は数えない（`null`）。[roots] の i31ref は数えない（ローカルにあった値で、入れる先の型がない）
+         * [instance] のグローバルとテーブルと [roots]（巻き戻しで退避した参照。#1059）から辿れる GC のオブジェクトを数え始める（#1095。
+         * [advance] で区切って辿る）。テーブルの import を持つモジュール（ほかのインスタンスのオブジェクトを指しうる）は数えない（`null`）。
+         * [roots] の i31ref は数えない（ローカルにあった値で、入れる先の型がない）。[roots] は始めたときの写しを渡す（区切りの間は変わらない）
          */
-        fun count(instance: Instance, layout: GcCosts.Layout, maxWork: Long, roots: Array<Any?> = arrayOfNulls(0)): Result? {
+        fun start(instance: Instance, layout: GcCosts.Layout, maxWork: Long, roots: Array<Any?> = arrayOfNulls(0)): GcLiveCount? {
             if (instance.imports().tableCount() > 0) return null
-            val c = GcLiveCount(layout, maxWork)
-            // グローバルは値の有無にかかわらず 1 つ 1 を、回る前にまとめて引く（#1073）
-            val globals = instance.globalCount()
-            if (!c.charge(globals.toLong())) return Result(null, c.work)
-            for (r in roots) {
-                c.root(r, fromGlobal = false)
-                c.drain()
-                if (c.aborted) return Result(null, c.work)
-            }
-            for (i in 0 until globals) {
-                c.root(instance.global(i).getRefValue(), fromGlobal = true)
-                c.drain()
-                if (c.aborted) return Result(null, c.work)
-            }
-            for (t in 0 until instance.tableCount()) {
-                val table = instance.table(t)
-                if (!table.elementType().isObjectRef()) continue
-                if (!c.charge(table.size().toLong() / NULL_SLOTS_PER_WORK)) return Result(null, c.work)
-                for (j in 0 until table.size()) {
-                    c.root(table.objRef(j), fromGlobal = false)
-                    c.drain()
-                    if (c.aborted) return Result(null, c.work)
-                }
-            }
-            return Result(c.live, c.work)
+            return GcLiveCount(instance, layout, maxWork, roots)
+        }
+
+        /** [start] して終わるまで辿る（区切らない） */
+        fun count(instance: Instance, layout: GcCosts.Layout, maxWork: Long, roots: Array<Any?> = arrayOfNulls(0)): Result? {
+            val c = start(instance, layout, maxWork, roots) ?: return null
+            c.advance(Long.MAX_VALUE)
+            return c.result()
         }
     }
 }

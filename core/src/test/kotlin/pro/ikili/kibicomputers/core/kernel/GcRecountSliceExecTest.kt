@@ -1,0 +1,372 @@
+package pro.ikili.kibicomputers.core.kernel
+
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import pro.ikili.kibicomputers.core.kernel.boot.BootVolume
+import pro.ikili.kibicomputers.core.kernel.boot.BootVolumeOpener
+import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
+import pro.ikili.kibicomputers.core.kernel.process.KillSignal
+import pro.ikili.kibicomputers.core.kernel.process.ProcessContext
+import pro.ikili.kibicomputers.core.kernel.process.ProcessDriver
+import pro.ikili.kibicomputers.core.kernel.process.ProcessDriverFactory
+import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
+import pro.ikili.kibicomputers.core.kernel.process.ProcessState
+import pro.ikili.kibicomputers.core.kernel.process.Program
+import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
+import pro.ikili.kibicomputers.core.kernel.process.StepResult
+import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
+import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
+import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
+import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
+import pro.ikili.kibicomputers.core.persist.CapturePolicy
+import pro.ikili.kibicomputers.core.persist.MachineIdIndex
+import pro.ikili.kibicomputers.core.persist.MachineOwner
+import pro.ikili.kibicomputers.core.persist.MachineSaveStore
+import pro.ikili.kibicomputers.core.persist.RestoreListener
+import pro.ikili.kibicomputers.core.persist.RestoreOutcome
+import pro.ikili.kibicomputers.core.persist.RestoreRequest
+import pro.ikili.kibicomputers.core.persist.RestoreSource
+import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
+import pro.ikili.kibicomputers.core.runtime.fuel.FuelCosts
+import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
+import java.nio.file.Path
+import java.time.Duration
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import org.junit.jupiter.api.assertTimeoutPreemptively as timeout
+
+/**
+ * `exec` の経路で、待ち点の GC の数え直しを区切って続ける（#1095。ADR 0048 の「追記（#1095）」）。区切りの手間はフック
+ * （[KernelTestHooks.gcRecountSliceWork]）で小さくし、小さい数え直しも区切らせる。
+ *
+ * コマンドは、止まらない葉の関数で 4 KiB の i8 の配列（約 65.6 KB で数える）を作り、待ち点（`poll_oneoff` の 1 ms か、`fd_write`）に入るのを
+ * [count] 回繰り返す。[keepFirst] 回目までの配列は鎖（グローバル）に残すので、数え直しは生きている量を辿る
+ */
+class GcRecountSliceExecTest {
+    @TempDir
+    lateinit var dir: Path
+
+    private val limit = Duration.ofSeconds(120)
+
+    private fun command(poll: Boolean, keepFirst: Int, count: Int = 120): ByteArray = WitTool.wat(
+        """
+        (module
+          (type %b (array (mut i8)))
+          (type %c (struct (field anyref) (field anyref)))
+          (import "wasi_snapshot_preview1" "fd_write" (func %fd_write (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "poll_oneoff" (func %poll_oneoff (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "proc_exit" (func %exit (param i32)))
+          (memory (export "memory") 1)
+          ${if (keepFirst > 0) "(global %keep (mut anyref) (ref.null any))" else ""}
+          (func %make (param %i i32) (result i32)
+            (local %a (ref null %b))
+            (local.set %a (array.new_default %b (i32.const 4096)))
+            ${if (keepFirst > 0) "(if (i32.lt_u (local.get %i) (i32.const $keepFirst)) (then (global.set %keep (struct.new %c (local.get %a) (global.get %keep)))))" else ""}
+            (array.len (local.get %a)))
+          (func (export "_start")
+            (local %i i32)
+            (i32.store (i32.const 0) (i32.const 16))
+            (i32.store (i32.const 4) (i32.const 1))
+            (i32.store8 (i32.const 16) (i32.const 46))
+            (i32.store (i32.const 64) (i32.const 1))
+            (i64.store (i32.const 72) (i64.const 1000000))
+            (loop %l
+              (drop (call %make (local.get %i)))
+              ${if (poll) "(drop (call %poll_oneoff (i32.const 48) (i32.const 256) (i32.const 1) (i32.const 512)))" else "(drop (call %fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))"}
+              (local.set %i (i32.add (local.get %i) (i32.const 1)))
+              (br_if %l (i32.lt_u (local.get %i) (i32.const $count))))
+            (call %exit (i32.const 0))))
+        """.trimIndent().replace('%', '$'),
+    )
+
+    /** WASM を動かし始めた（`resume`）ときに、数え直しを区切っている途中なら [violations] を数えるドライバー */
+    private fun watchingDrivers(walking: AtomicBoolean, violations: AtomicInteger): ProcessDriverFactory =
+        object : ProcessDriverFactory {
+            override val waitImports: Set<String> get() = KernelDrivers.DEFAULT.waitImports
+
+            override fun create(program: Program): ProcessDriver {
+                val inner = KernelDrivers.DEFAULT.create(program)
+                return object : ProcessDriver by inner {
+                    override fun resume(ctx: ProcessContext, ready: List<WaitKey>): StepResult {
+                        if (walking.get()) violations.incrementAndGet()
+                        return inner.resume(ctx, ready)
+                    }
+                }
+            }
+        }
+
+    private fun write(m: Machine, bytes: ByteArray) {
+        val f = m.vfs.open(VfsPath.parse("/cmd"), OpenOptions(read = true, write = true, create = true, truncate = true))
+        m.vfs.write(f, bytes, 0, bytes.size)
+    }
+
+    private class Run(val h: Harness, val m: Machine, val pid: Int)
+
+    /** [command] を動かし始める（[setup] は exec の前にフックを付ける） */
+    private fun start(
+        h: Harness,
+        command: ByteArray,
+        fuelPerTick: Long,
+        drivers: ProcessDriverFactory = KernelDrivers.DEFAULT,
+        fs: TestMemoryFileSystem = TestMemoryFileSystem(),
+        setup: (Harness, Machine) -> Unit = { _, _ -> },
+    ): Run {
+        val m = h.machine(fuelPerTick = fuelPerTick, memoryBytes = 2L shl 20)
+        setup(h, m)
+        m.vfs.mount(VfsPath.ROOT, fs, readOnly = false, source = "disk:root")
+        write(m, command)
+        val pid = m.exec("/cmd", drivers, SpawnOptions())
+        assertEquals(ProcessKind.WAIT_POINT, m.lock.withLockValue { m.kernel.processes[pid]!!.kind })
+        return Run(h, m, pid)
+    }
+
+    private fun runToEnd(r: Run) {
+        eventually(60_000, "終わらない") {
+            r.h.scheduler.tick()
+            r.m.stateOf(r.pid).isTerminal
+        }
+    }
+
+    /** 数え直しの数え口（区切らないときと比べる） */
+    private class Counts(val recounts: Long, val work: Long, val released: Long)
+
+    private fun counts(h: Harness) = Counts(h.scheduler.gcRecounts.get(), h.scheduler.gcRecountWork.get(), h.scheduler.gcRecountReleased.get())
+
+    /** 区切って最後まで動いたことと、燃料・ヒープの数えが合うことを確かめる */
+    private fun assertSlicedRun(r: Run) {
+        val s = r.h.scheduler
+        assertEquals(ProcessState.EXITED, r.m.stateOf(r.pid))
+        assertEquals(0, r.m.lock.withLockValue { r.m.kernel.processes[r.pid]?.exitCode })
+        assertTrue(s.gcRecounts.get() > 0, "数え直していない")
+        assertTrue(s.gcRecountParks.get() > 0, "区切っていない")
+        assertTrue(s.gcRecountSlices.get() > s.gcRecounts.get() * 2, "区切り ${s.gcRecountSlices.get()}、数え直し ${s.gcRecounts.get()}")
+        assertEquals(0L, s.gcRecountFailures.get())
+        // 区切っても、燃料の合計は辿った手間 × GC_RECOUNT_WORK のまま
+        assertEquals(s.gcRecountWork.get() * FuelCosts.GC_RECOUNT_WORK, s.gcRecountFuel.get())
+        assertTrue(s.fuelConsumed.get() >= s.gcRecountFuel.get(), "使った燃料 ${s.fuelConsumed.get()}、数え直しの燃料 ${s.gcRecountFuel.get()}")
+        // 途中の状態はすべて捨てた（ヒープの数えが返っている）
+        assertEquals(0, s.gcRecountHeap.walksNow)
+        assertEquals(0L, s.gcRecountHeap.reservedNow)
+        assertNull(r.m.lock.withLockValue { r.m.runtimes[r.pid]?.gcRecount })
+        // 累計（約 7.9 MB）のうち、RAM（2 MiB）を超える分は返している
+        assertTrue(s.gcRecountReleased.get() > (5L shl 20), "返した量 ${s.gcRecountReleased.get()}")
+    }
+
+    @Test
+    fun `入出力の待ちで区切った数え直しは、WASMを動かさずに続け、終わってから待ちを登録して最後まで動く`() = timeout(limit) {
+        val bytes = command(poll = true, keepFirst = 8)
+        // 区切らない回（比べる元）
+        val whole = Harness(execRuntime = EndiveRuntime()).use { h ->
+            val r = start(h, bytes, fuelPerTick = 500_000_000)
+            runToEnd(r)
+            assertEquals(ProcessState.EXITED, r.m.stateOf(r.pid))
+            assertEquals(0L, h.scheduler.gcRecountParks.get())
+            counts(h)
+        }
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            val walking = AtomicBoolean()
+            val violations = AtomicInteger()
+            val r = start(h, bytes, fuelPerTick = 500_000_000, drivers = watchingDrivers(walking, violations)) { hh, _ ->
+                hh.scheduler.hooks.gcRecountSliceWork = 4
+                hh.scheduler.hooks.afterGcRecountSlice = { _, _, done -> walking.set(!done) }
+            }
+            runToEnd(r)
+            assertSlicedRun(r)
+            assertEquals(0, violations.get(), "区切りの間に WASM が動いた")
+            // 待ち点は区切らないときと同じなので、数え直しの回数・手間・返した量も同じ
+            val sliced = counts(h)
+            assertEquals(whole.recounts, sliced.recounts)
+            assertEquals(whole.work, sliced.work)
+            assertEquals(whole.released, sliced.released)
+        }
+    }
+
+    @Test
+    fun `燃料切れの巻き戻しで区切った数え直しも、続きを辿ってから巻き直して最後まで動く`() = timeout(limit) {
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            val walking = AtomicBoolean()
+            val violations = AtomicInteger()
+            val r = start(h, command(poll = false, keepFirst = 8), fuelPerTick = 50_000, drivers = watchingDrivers(walking, violations)) { hh, _ ->
+                hh.scheduler.hooks.gcRecountSliceWork = 4
+                hh.scheduler.hooks.afterGcRecountSlice = { _, _, done -> walking.set(!done) }
+            }
+            runToEnd(r)
+            assertSlicedRun(r)
+            assertEquals(0, violations.get(), "区切りの間に WASM が動いた")
+            assertTrue(h.scheduler.fuelUnwinds.get() + h.scheduler.fuelYields.get() > 0, "巻き戻していない")
+        }
+    }
+
+    @Test
+    fun `区切りの手間を決めないとき、1つの区切りはスライスの燃料で辿れる分までで、小さい数え直しは区切らない`() = timeout(limit) {
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            val r = start(h, command(poll = true, keepFirst = 8), fuelPerTick = 500_000_000)
+            runToEnd(r)
+            assertEquals(ProcessState.EXITED, r.m.stateOf(r.pid))
+            assertTrue(h.scheduler.gcRecounts.get() > 0, "数え直していない")
+            assertEquals(h.scheduler.gcRecounts.get(), h.scheduler.gcRecountSlices.get())
+            assertEquals(0L, h.scheduler.gcRecountParks.get())
+        }
+    }
+
+    /** 区切りの燃料を大きくして（マシンの燃料を借りにして）、区切りの途中で、スレッドを持たずに燃料を待つところに止める */
+    private fun parkedHarnessSetup(sliceWork: Long): (Harness, Machine) -> Unit = { h, _ ->
+        h.scheduler.hooks.gcRecountSliceWork = sliceWork
+        h.scheduler.hooks.gcRecountFuel = { 20_000_000L }
+    }
+
+    /** 数え直しを区切って、スレッドを持たずに燃料を待っている */
+    private fun parked(r: Run): Boolean = r.m.lock.withLockValue {
+        val rt = r.m.runtimes[r.pid] ?: return@withLockValue false
+        rt.gcRecount != null && rt.thread == null && r.m.kernel.processes[r.pid]!!.state == ProcessState.RUNNABLE && r.m.isAtWaitPoint
+    }
+
+    private fun tickUntilParked(r: Run) {
+        eventually(60_000, "区切りの途中で止まらない") {
+            if (parked(r)) return@eventually true
+            r.h.scheduler.tick()
+            Thread.sleep(1)
+            false
+        }
+    }
+
+    @Test
+    fun `区切りの途中でスレッドを持たずに待つプロセスをkillすると、途中の状態を捨ててRAMを全段に返す`() = timeout(limit) {
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            val r = start(h, command(poll = true, keepFirst = 8), fuelPerTick = 1_000_000, setup = parkedHarnessSetup(4))
+            tickUntilParked(r)
+            assertEquals(1, h.scheduler.gcRecountHeap.walksNow)
+            r.m.lock.withLockValue { r.m.killRuntimeLocked(r.m.runtimes.getValue(r.pid), KillSignal.KILL) }
+            assertEquals(ProcessState.KILLED, r.m.stateOf(r.pid))
+            assertEquals(0, h.scheduler.gcRecountHeap.walksNow)
+            assertEquals(0L, h.scheduler.gcRecountHeap.reservedNow)
+            assertNull(r.m.lock.withLockValue { r.m.runtimes[r.pid]?.gcRecount })
+            // インスタンスを閉じ、GC のオブジェクトの勘定もマシン・サーバーの段から返した
+            assertEquals(0L, r.m.memoryAccount.usedBytes)
+        }
+    }
+
+    @Test
+    fun `区切りの途中でも、マシンは待機点として保存でき、戻したプロセスは0から数え直して最後まで動く`() = timeout(limit) {
+        // 根に参照のないプログラム（参照型の可変のグローバルも、待ち点のローカルの参照もない）は保存できる
+        val fs = TestMemoryFileSystem()
+        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+            h.scheduler.hooks.bootVolumes = BootVolumeOpener { id -> if (id == "root") BootVolume(fs, readOnly = false) else null }
+            val r = start(h, command(poll = true, keepFirst = 0), fuelPerTick = 1_000_000, fs = fs, setup = parkedHarnessSetup(1))
+            // 戻すには init が生きている必要がある
+            r.m.lock.withLockValue { r.m.kernel.initPid = r.pid }
+            tickUntilParked(r)
+            val before = r.m.lock.withLockValue { r.m.kernel.processes[r.pid]!!.wait }
+            assertNotNull(before, "入出力の待ちの key を写しのために置いていない")
+            val snapshot = r.m.captureSnapshot(CapturePolicy.SKIP_IF_TRANSIENT)
+            assertNotNull(snapshot, "区切りの途中で保存できない")
+            // 写しの中で殺していない（保存できるプロセス）
+            assertEquals(ProcessState.RUNNABLE, r.m.stateOf(r.pid))
+            val store = MachineSaveStore(dir.resolve("machines"), MachineIdIndex(), "test")
+            val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
+            val written = store.write(store.assignNewId(owner)!!, owner, snapshot!!)
+            r.m.close()
+            assertEquals(0, h.scheduler.gcRecountHeap.walksNow, "閉じたマシンの途中の状態が残っている")
+            // 区切りの手間・燃料を戻して、ふつうに動かす
+            h.scheduler.hooks.gcRecountSliceWork = null
+            h.scheduler.hooks.gcRecountFuel = null
+            val restored = h.machine(fuelPerTick = 1_000_000, memoryBytes = 2L shl 20)
+            val outcomes = Collections.synchronizedList(ArrayList<RestoreOutcome>())
+            val listener = RestoreListener { _, outcome, _ -> outcomes += outcome }
+            val boot = BootConfig.builder().addBootDisk("none").build()
+            assertTrue(restored.restore(RestoreRequest(RestoreSource(store, written.identity.id, written.identity.generation), boot, listener)))
+            eventually(60_000, "復元が終わらない") {
+                h.scheduler.tick()
+                Thread.sleep(1)
+                outcomes.isNotEmpty()
+            }
+            assertEquals(listOf(RestoreOutcome.RESTORED), outcomes.toList())
+            assertNull(restored.lock.withLockValue { restored.runtimes[r.pid]?.gcRecount }, "途中の状態を戻した")
+            runToEnd(Run(h, restored, r.pid))
+            assertEquals(ProcessState.EXITED, restored.stateOf(r.pid))
+            assertEquals(0, restored.lock.withLockValue { restored.kernel.processes[r.pid]?.exitCode })
+        }
+    }
+
+    @Test
+    fun `途中の状態のヒープの上限に当たったら、辿らずに待ち点で待ち、空いてから数え直して最後まで動く`() = timeout(limit) {
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            // 1 台目を区切りの途中で止めておき、上限（1 バイト）に当てる
+            val first = start(h, command(poll = true, keepFirst = 8), fuelPerTick = 1_000_000, setup = parkedHarnessSetup(4))
+            tickUntilParked(first)
+            assertEquals(1, h.scheduler.gcRecountHeap.walksNow)
+            h.scheduler.hooks.gcRecountHeapLimit = 1
+            // 2 台目は区切らない（ふつうの手間）。1 台目の続きは借り（1 区切り 2,000 万）を返すまで止まったまま
+            h.scheduler.hooks.gcRecountSliceWork = null
+            val second = start(h, command(poll = true, keepFirst = 8), fuelPerTick = 500_000_000)
+            eventually(60_000, "2 台目が上限で待たない") {
+                second.h.scheduler.tick()
+                Thread.sleep(1)
+                second.m.lock.withLockValue { second.m.runtimes[second.pid]?.gcRecount?.reserved == false }
+            }
+            assertTrue(h.scheduler.gcRecountDeferrals.get() > 0)
+            assertEquals(1, h.scheduler.gcRecountHeap.waitingNow)
+            second.m.lock.withLockValue {
+                // 当たった 2 台目は、辿らずに待ち点で待っている（数え直しを飛ばして作り続けない）
+                assertEquals(ProcessState.RUNNABLE, second.m.kernel.processes[second.pid]!!.state)
+                assertTrue(second.m.isAtWaitPoint)
+            }
+            val secondRecounts = second.m.gcRecountCount
+            // 何 tick か回しても、1 台目が持っている間は 2 台目は進まない
+            repeat(5) {
+                h.scheduler.tick()
+                Thread.sleep(2)
+            }
+            if (first.m.lock.withLockValue { first.m.runtimes[first.pid]?.gcRecount?.reserved == true }) {
+                assertEquals(secondRecounts, second.m.gcRecountCount)
+                assertEquals(false, second.m.lock.withLockValue { second.m.runtimes[second.pid]?.gcRecount?.reserved })
+            }
+            // 上限は 1 バイトのまま。1 台目が終われば（持っているものがなくなれば）、2 台目も数え直して最後まで動く
+            h.scheduler.hooks.gcRecountFuel = null
+            runToEnd(first)
+            runToEnd(second)
+            assertEquals(ProcessState.EXITED, first.m.stateOf(first.pid))
+            assertEquals(ProcessState.EXITED, second.m.stateOf(second.pid))
+            assertEquals(0, second.m.lock.withLockValue { second.m.kernel.processes[second.pid]?.exitCode })
+            assertTrue(second.m.gcRecountCount > secondRecounts, "2 台目が数え直していない")
+            assertEquals(0, h.scheduler.gcRecountHeap.walksNow)
+            assertEquals(0L, h.scheduler.gcRecountHeap.reservedNow)
+            assertEquals(0, h.scheduler.gcRecountHeap.waitingNow)
+            assertEquals(0L, h.scheduler.gcRecountFailures.get())
+        }
+    }
+
+    @Test
+    fun `上限に当たって待っているプロセスをkillしても、数えていないヒープは返さない`() = timeout(limit) {
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            val first = start(h, command(poll = true, keepFirst = 8), fuelPerTick = 1_000_000, setup = parkedHarnessSetup(4))
+            tickUntilParked(first)
+            h.scheduler.hooks.gcRecountHeapLimit = 1
+            h.scheduler.hooks.gcRecountSliceWork = null
+            val second = start(h, command(poll = true, keepFirst = 8), fuelPerTick = 500_000_000)
+            eventually(60_000, "2 台目が上限で待たない") {
+                second.h.scheduler.tick()
+                Thread.sleep(1)
+                second.m.lock.withLockValue { second.m.runtimes[second.pid]?.gcRecount?.reserved == false }
+            }
+            val walks = h.scheduler.gcRecountHeap.walksNow
+            val reserved = h.scheduler.gcRecountHeap.reservedNow
+            second.m.lock.withLockValue { second.m.killRuntimeLocked(second.m.runtimes.getValue(second.pid), KillSignal.KILL) }
+            assertEquals(ProcessState.KILLED, second.m.stateOf(second.pid))
+            // 1 台目の数えはそのまま（2 台目は数えていなかったので、返して減らさない）。並んでいた列からは外す
+            assertEquals(walks, h.scheduler.gcRecountHeap.walksNow)
+            assertEquals(0, h.scheduler.gcRecountHeap.waitingNow)
+            assertEquals(reserved, h.scheduler.gcRecountHeap.reservedNow)
+            h.scheduler.hooks.gcRecountFuel = null
+            runToEnd(first)
+            assertEquals(ProcessState.EXITED, first.m.stateOf(first.pid))
+            assertEquals(0, h.scheduler.gcRecountHeap.walksNow)
+            assertEquals(0L, h.scheduler.gcRecountHeap.reservedNow)
+        }
+    }
+}

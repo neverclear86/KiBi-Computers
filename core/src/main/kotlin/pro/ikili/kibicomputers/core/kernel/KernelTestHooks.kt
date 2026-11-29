@@ -44,9 +44,21 @@ internal class KernelTestHooks {
     @Volatile
     var duringGcRecount: ((Machine, Int) -> Unit)? = null
 
-    /** 待ち点の GC の数え直しの費用の差し替え（#1002。辿った手間 → 燃料。`null` なら `gcRecountFuel`） */
+    /** 待ち点の GC の数え直しの費用の差し替え（#1002。区切り 1 つで辿った手間 → 燃料（#1095）。`null` なら `gcRecountFuel`） */
     @Volatile
     var gcRecountFuel: ((Long) -> Long)? = null
+
+    /** GC の数え直しの区切り 1 つの手間の上限の差し替え（#1095。`null` なら手持ちの燃料とスライスから決める） */
+    @Volatile
+    var gcRecountSliceWork: Long? = null
+
+    /** GC の数え直しの途中の状態のヒープの、サーバー全体の上限の差し替え（#1095。バイト。`null` なら最大ヒープの 1/8） */
+    @Volatile
+    var gcRecountHeapLimit: Long? = null
+
+    /** GC の数え直しの区切りを辿った後（カーネルロックの外。プロセスのスレッド。#1095。引数は、終わったか） */
+    @Volatile
+    var afterGcRecountSlice: ((Machine, Int, Boolean) -> Unit)? = null
 
     /**
      * スレッドを持つプロセスが燃料待ちから起こされた後・CPU を取りに行く前（カーネルロックの外。プロセスのスレッド。#742）。

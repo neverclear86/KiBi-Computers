@@ -1518,7 +1518,16 @@ internal class LoadRun(
             Configurator.setLevel(PROGRESS_LOGGER, Log4jLevel.WARN)
         }
         // スライスを差し替えて比べる回（#740）。電源を入れる前に立て、cleanUp で戻す
-        settings.fuelSlice?.let { slice -> CaseBlockEntity.configOverride = java.util.function.UnaryOperator { it.withFuelSlice(slice) } }
+        // マシンの RAM を大きくした回（#1095。-PloadTestMachineRam）。スライスの差し替えと同じく、電源を入れる前に立てて cleanUp で戻す
+        val ramMiB = settings.gc?.machineRamMiB?.takeIf { it > 0 }
+        if (settings.fuelSlice != null || ramMiB != null) {
+            CaseBlockEntity.configOverride = java.util.function.UnaryOperator { c ->
+                var out = c
+                settings.fuelSlice?.let { out = out.withFuelSlice(it) }
+                ramMiB?.let { out = out.toBuilder().memoryBytes(it.toLong() * 1024 * 1024).build() }
+                out
+            }
+        }
         probe.start()
         logCounter?.start()
         // onEachTick は使わない。タイムアウト（200,000 tick）までの全 tick 分を GameTest の予定の表に積み、毎 tick の表の走査が
@@ -3060,6 +3069,8 @@ internal class LoadRun(
         val scheduler = scheduler()
         scheduler.takeGcRecountMaxNanos()
         scheduler.takePermitWaitMaxNanos()
+        scheduler.takeGcRecountSliceMaxNanos()
+        scheduler.takeGcRecountWalksMax()
         gcAtMeasure = GcCounters.read(scheduler)
         for (c in gcActive) c.gcRecountsAtMeasure = c.case.computer.machine?.gcRecountCount ?: 0L
         gcPeakPermitWaiting = 0
@@ -3091,6 +3102,8 @@ internal class LoadRun(
             peakFuelDebt = if (gcPhase) gcPeakFuelDebt else -1,
             minMachineRecounts = recounts.minOrNull() ?: -1,
             maxMachineRecounts = recounts.maxOrNull() ?: -1,
+            maxSliceNanos = scheduler.takeGcRecountSliceMaxNanos(),
+            peakWalks = scheduler.takeGcRecountWalksMax(),
         )
     }
 
@@ -3197,7 +3210,7 @@ internal class LoadRun(
         ServerMachines.Stats.recordSaves = false
         ServerMachines.Stats.saves.clear()
         // スライスの差し替え（#740）を残さない（同じ JVM で続けて動く GameTest のスライスが変わる）
-        if (settings.fuelSlice != null) CaseBlockEntity.configOverride = null
+        if (settings.fuelSlice != null || (settings.gc?.machineRamMiB ?: 0) > 0) CaseBlockEntity.configOverride = null
         // 予算の差し替え（#356）を残さない（同じ JVM の次の台数の回や、ほかの GameTest に効く）
         if (hostCalls) ServerMachines.current?.scheduler?.mainThreadBudgetOverrideNanos = null
     }
