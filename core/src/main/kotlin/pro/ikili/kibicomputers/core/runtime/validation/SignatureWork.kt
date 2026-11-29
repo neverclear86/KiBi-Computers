@@ -26,7 +26,8 @@ import run.endive.wasm.types.ValType
  *   [ModuleLimits.maxGcValidationWork] が数える）
  * - 期待する型が具体的な型になりうる値 1 つの確かめ（`local.set`・`local.tee`・`global.set`・`table.set`・`table.grow`・`table.fill`、型つき `select`、
  *   struct・array の命令の参照のオペランドとフィールド・要素、`br_on_cast*` の型どうしの照合、定数式の結果、要素の式）は、比べの重みだけ
- *   （値 1 つの分はバイト数に比例するので数えない）
+ *   （値 1 つの分はバイト数に比例するので数えない）。1 命令で値を 2 つ以上比べるもの（`struct.new`・`array.new_fixed`・型つき `select` など）は、
+ *   その命令の比べの合計を 1 回の確かめとして slack と比べる（値 1 つずつは slack 以下でも、合計は超えうる）
  * - 親のある型ごとの、親の要素との比べ（`validateTypes`。比べの重みだけ）
  *
  * 届かない場所（`unreachable` の後）も数える（検証はそこも確かめる）。Endive を上げたら、`Validator.java` の `popVals`・`pushVals`・`popVal(`・
@@ -50,8 +51,18 @@ internal class SignatureWork(
 
     private val slack = limits.signatureValidationSlack.toLong()
 
-    /** 比べが全部 O(1) で、関数の型が全部 slack 以下なら、値 1 つ・関数の型の確かめはどれも slack を超えない */
+    /** どの具体的な型との比べも重み 0（比べの手間のある型がない）なら、比べの重みはどれも足さない */
+    private val noCompare = costs.maxValueWeight <= 1
+
+    /**
+     * 値 1 つの重みが全部 slack 以下なら、値 1 つだけを比べる確かめ（`local.set` など）はどれも slack を超えないので数えない。
+     * 1 命令で値を 2 つ以上比べるもの（`struct.new`・`struct.set`・`array.new`・`array.new_fixed`・`array.set`・`array.fill`・`array.copy`・
+     * 型つき `select`・`br_on_cast*`）は、1 つずつは slack 以下でも合計が slack を超えうるので、これでは飛ばさない
+     */
     private val cheapValues = costs.maxValueWeight <= slack
+
+    /** struct の型ごとの、フィールドの比べの重みの合計（まだ出していなければ -1） */
+    private val structCompare = LongArray(costs.count) { -1L }
 
     /** 制御の枠ごとに [FRAME] 個: ラベルの重み・数、終わりの型の重み・数、始めの型の重み・数 */
     private var frames = LongArray(FRAME * 16)
@@ -96,7 +107,7 @@ internal class SignatureWork(
 
     /** 定数式の結果を型 [expected] と比べる（グローバルの初期値・要素の式・テーブルの初期値） */
     fun constResult(expected: ValType?) {
-        if (!cheapValues) add(costs.compareUnits(heap(expected)))
+        if (!cheapValues && !noCompare) add(costs.compareUnits(heap(expected)))
     }
 
     /** 関数の本体を始める。[typeIdx] は関数の型の番号、[localTypes] は宣言したローカル変数の型 */
@@ -223,8 +234,8 @@ internal class SignatureWork(
                 val ht1 = ins.operand(2).toInt()
                 val ht2 = ins.operand(3).toInt()
                 labelPopPush(ins.operand(1))
-                // rt2 <: rt1 の照合と、rt1 の pop
-                add(2 * costs.compareUnits(ht1))
+                // rt2 <: rt1 の照合と、rt1 の pop（2 つの比べを合わせて slack と比べる）
+                if (!noCompare) add(2 * costs.compareUnits(ht1))
                 resolveFunc(ht1)
                 resolveFunc(ht1)
                 resolveFunc(ht2)
@@ -241,33 +252,24 @@ internal class SignatureWork(
             OpCode.SELECT_T -> for (id in ins.operands()) {
                 val h = heap(valueId(id))
                 resolveFunc(h)
-                if (!cheapValues) add(2 * costs.compareUnits(h))
+                // 2 つの値の比べを合わせて slack と比べる
+                if (!noCompare) add(2 * costs.compareUnits(h))
             }
-            else -> if (!cheapValues) valueCompare(ins)
+            else -> if (!noCompare) valueCompare(ins)
         }
     }
 
-    /** 期待する型が具体的な型になりうる、値 1 つの確かめの比べの重み */
+    /**
+     * 期待する型が具体的な型になりうる値の確かめの比べの重み。1 命令の比べの合計を 1 回で slack と比べる（値 1 つずつではない）。
+     * 値 1 つだけを比べる命令は、[cheapValues] なら slack を超えないので飛ばす
+     */
     private fun valueCompare(ins: Instruction) {
         when (ins.opcode()) {
-            OpCode.LOCAL_SET, OpCode.LOCAL_TEE -> add(localWeight(ins.operand(0)))
-            OpCode.GLOBAL_SET -> {
-                val g = ins.operand(0)
-                if (g in globalTypes.indices) add(costs.compareUnits(heap(globalTypes[g.toInt()])))
-            }
-            OpCode.TABLE_SET, OpCode.TABLE_GROW, OpCode.TABLE_FILL -> {
-                val x = ins.operand(0)
-                if (x in tableTypes.indices) add(costs.compareUnits(heap(tableTypes[x.toInt()])))
-            }
+            // 値を 2 つ以上比べる命令
             OpCode.STRUCT_NEW -> {
                 val t = ins.operand(0).toInt()
-                if (costs.isStruct(t)) {
-                    var w = 0L
-                    for (i in 0 until costs.elems(t)) w += costs.elemCompareUnits(t, i)
-                    add(w)
-                }
+                if (costs.isStruct(t)) add(structFieldsCompare(t))
             }
-            OpCode.STRUCT_GET, OpCode.STRUCT_GET_S, OpCode.STRUCT_GET_U -> add(costs.compareUnits(ins.operand(0).toInt()))
             OpCode.STRUCT_SET -> {
                 val t = ins.operand(0).toInt()
                 val f = ins.operand(1)
@@ -286,6 +288,33 @@ internal class SignatureWork(
                 val t2 = ins.operand(1).toInt()
                 add(costs.compareUnits(t1) + costs.compareUnits(t2) + elemUnits(t1))
             }
+            else -> if (!cheapValues) singleValueCompare(ins)
+        }
+    }
+
+    /** struct の型 [t] のフィールドを全部比べる重み（型ごとに 1 回だけ足し上げる） */
+    private fun structFieldsCompare(t: Int): Long {
+        val cached = structCompare[t]
+        if (cached >= 0) return cached
+        var w = 0L
+        for (i in 0 until costs.elems(t)) w += costs.elemCompareUnits(t, i)
+        structCompare[t] = w
+        return w
+    }
+
+    /** 値 1 つだけを比べる確かめの比べの重み */
+    private fun singleValueCompare(ins: Instruction) {
+        when (ins.opcode()) {
+            OpCode.LOCAL_SET, OpCode.LOCAL_TEE -> add(localWeight(ins.operand(0)))
+            OpCode.GLOBAL_SET -> {
+                val g = ins.operand(0)
+                if (g in globalTypes.indices) add(costs.compareUnits(heap(globalTypes[g.toInt()])))
+            }
+            OpCode.TABLE_SET, OpCode.TABLE_GROW, OpCode.TABLE_FILL -> {
+                val x = ins.operand(0)
+                if (x in tableTypes.indices) add(costs.compareUnits(heap(tableTypes[x.toInt()])))
+            }
+            OpCode.STRUCT_GET, OpCode.STRUCT_GET_S, OpCode.STRUCT_GET_U -> add(costs.compareUnits(ins.operand(0).toInt()))
             OpCode.ARRAY_GET, OpCode.ARRAY_GET_S, OpCode.ARRAY_GET_U, OpCode.ARRAY_NEW_DATA, OpCode.ARRAY_NEW_ELEM,
             OpCode.ARRAY_INIT_DATA, OpCode.ARRAY_INIT_ELEM,
             -> add(costs.compareUnits(ins.operand(0).toInt()))

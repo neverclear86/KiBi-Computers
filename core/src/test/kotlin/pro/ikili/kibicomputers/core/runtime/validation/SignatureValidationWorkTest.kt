@@ -10,6 +10,8 @@ import pro.ikili.kibicomputers.core.kernel.vfs.ImageFileSystem
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
+import run.endive.wasm.Parser
+import java.io.ByteArrayInputStream
 import java.util.zip.ZipInputStream
 
 /**
@@ -293,6 +295,96 @@ class SignatureValidationWorkTest {
         )
         assertEquals(0L, work(module("i32", 2)) - work(module("i32", 1)))
         assertTrue(work(module("(ref null %s)", 2)) - work(module("(ref null %s)", 1)) > 0)
+    }
+
+    /** 既定の slack のまま、[wasm] の検証の手間を、断られない最小の予算として求める */
+    private fun workAtDefaultSlack(wasm: ByteArray): Long {
+        var lo = 0L
+        val top = 1L shl 40
+        var hi = top
+        while (lo < hi) {
+            val mid = (lo + hi) / 2
+            val ok = try {
+                ModulePrescan.check(wasm, ModuleLimits(maxSignatureValidationWork = mid), null)
+                true
+            } catch (e: WasmLoadException) {
+                false
+            }
+            if (ok) hi = mid else lo = mid + 1
+        }
+        assertTrue(lo < top, "ほかの理由で断られる")
+        return lo
+    }
+
+    private fun costsOf(wasm: ByteArray): TypeCosts {
+        val module = Parser.builder().withValidation(false).build().parse { ByteArrayInputStream(wasm) }
+        return TypeCosts.compute(TypeShape.of(module.typeSection()), ModuleLimits.DEFAULT)
+    }
+
+    /**
+     * 1 つの rec グループに、深さ 48 の鎖 %t0..%t48（[kind] は `struct` か `func`）と [extra] の型を置く（相手のグループがないので、比べ 1 回の手間は鎖の深さ）。
+     * 本体は `unreachable` の後に [body] を [times] 回
+     */
+    private fun recChain(kind: String, extra: String, body: String, times: Int): ByteArray {
+        val chain = (0..48).joinToString(" ") { if (it == 0) "(type %t0 (sub ($kind)))" else "(type %t$it (sub %t${it - 1} ($kind)))" }
+        return wat("(module (rec $chain $extra) (func (export \"f\") unreachable ${body.repeat(times)}))")
+    }
+
+    @Test
+    fun `値1つの比べの重みがslack以下でも、1命令で比べる値の合計がslackを超えた分を数える`() {
+        val extra = "(type %big (struct ${"(field (mut (ref null %t48))) ".repeat(20)})) (type %arr (array (mut (ref null %t48))))"
+        val costs = costsOf(recChain("struct", extra, "", 1))
+        val slack = ModuleLimits.DEFAULT.signatureValidationSlack.toLong()
+        val cu = costs.compareUnits(48)
+        val arr = costs.compareUnits(50)
+        // 値 1 つの重みは slack 以下（値 1 つだけを比べる命令は数えない）だが、2 つ合わせると slack を超える
+        assertTrue(costs.maxValueWeight <= slack, "${costs.maxValueWeight}")
+        assertTrue(2 * cu > slack && 2 * arr > slack, "$cu $arr")
+        val cases = listOf(
+            // フィールド 20 個の比べ
+            "(drop (struct.new %big)) " to 20 * cu - slack,
+            // 要素 20 個の比べ
+            "(drop (array.new_fixed %arr 20)) " to 20 * cu - slack,
+            // 参照のオペランドとフィールドの比べ
+            "(struct.set %big 0) " to costs.compareUnits(49) + cu - slack,
+            // 参照のオペランドと要素の比べ
+            "(array.set %arr) " to arr + cu - slack,
+            "(drop (array.new %arr)) " to arr + cu - slack,
+            "(array.fill %arr) " to arr + cu - slack,
+            // 参照のオペランド 2 つと要素の比べ
+            "(array.copy %arr %arr) " to 2 * arr + cu - slack,
+            // 2 つの値の比べ
+            "(drop (select (result (ref null %t48)))) " to 2 * cu - slack,
+            // ラベルの pop・push（値 1 つずつで slack 以下）と、rt2 <: rt1 の照合と rt1 の pop
+            "(drop (block (result (ref null %t48)) unreachable (br_on_cast 0 (ref null %t48) (ref null %t48)))) " to 2 * cu - slack,
+            // 値 1 つだけを比べる命令は数えない
+            "(drop (struct.get %big 0)) " to 0L,
+        )
+        for ((body, units) in cases) {
+            val one = workAtDefaultSlack(recChain("struct", extra, body, 1))
+            val two = workAtDefaultSlack(recChain("struct", extra, body, 2))
+            assertEquals(units, two - one, body)
+        }
+    }
+
+    @Test
+    fun `GCの型がなくても、値2つを比べる命令の合計がslackを超えるなら、命令を読む`() {
+        // 関数の型だけの鎖（GC の型（struct・array）はない）。値 1 つの重みも関数の型も slack 以下だが、型つき select と br_on_cast は 2 つ比べる
+        val costs = costsOf(recChain("func", "", "", 1))
+        val slack = ModuleLimits.DEFAULT.signatureValidationSlack.toLong()
+        val cu = costs.compareUnits(48)
+        assertTrue(costs.maxValueWeight <= slack && costs.maxSignatureWeight <= slack && 2 * cu > slack, "$cu")
+        val cases = listOf(
+            "(drop (select (result (ref null %t48)))) " to 2 * cu - slack,
+            "(drop (block (result (ref null %t48)) unreachable (br_on_cast 0 (ref null %t48) (ref null %t48)))) " to 2 * cu - slack,
+        )
+        for ((body, units) in cases) {
+            val one = workAtDefaultSlack(recChain("func", "", body, 1))
+            val two = workAtDefaultSlack(recChain("func", "", body, 2))
+            assertEquals(units, two - one, body)
+            // 予算 0 なら断る（早道で命令を読まずに通さない）
+            assertMessage(rejects(recChain("func", "", body, 1), ModuleLimits(maxSignatureValidationWork = 0)), "関数の型の引数・戻り値とサブタイプの比べの検証の手間")
+        }
     }
 
     /** 同梱の lua.wasm と標準 OS（`image:os`）のコマンド */

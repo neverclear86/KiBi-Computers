@@ -111,9 +111,12 @@ internal object ModulePrescan {
         // 失敗して、いつもの理由で断る。重い検証は parse の後なので、そこには届かない）
         val module = parseUnvalidated(bytes) ?: return
         deadline?.check("構造の確認")
-        // 関数の型の確かめも値 1 つの比べも slack 以下なら、関数の型・比べの手間は 0 なので、命令を読まない（GC の型のないふつうのモジュールの早道）
-        val slack = limits.signatureValidationSlack
-        val signatures = costs.maxSignatureWeight > slack || costs.maxValueWeight > slack
+        // 関数の型の確かめも比べも slack 以下なら、関数の型・比べの手間は 0 なので、命令を読まない（GC の型のないふつうのモジュールの早道）。
+        // GC の型（struct・array）がなければ、1 命令で比べるのは型つき `select`・`br_on_cast*` の 2 つまでなので、比べの重みの最大の 2 倍で見る
+        // （GC の型があれば、フィールド・要素の数だけ比べる命令があるので、いつも命令を読む）
+        val slack = limits.signatureValidationSlack.toLong()
+        val maxCompare = costs.maxValueWeight - 1
+        val signatures = costs.maxSignatureWeight > slack || costs.maxValueWeight > slack || 2 * maxCompare > slack
         if (hasGcTypes || signatures) {
             checkWork(module, limits, deadline)
             deadline?.check("構造の確認")
