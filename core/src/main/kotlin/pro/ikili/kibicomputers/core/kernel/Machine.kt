@@ -115,12 +115,16 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicLongArray
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
+
+/** [Machine.holdBootForTest] の待ちの保険の上限（外し忘れても、起動用のスレッドを止めたままにしない。#1101） */
+private const val BOOT_HOLD_LIMIT_MILLIS: Long = 30_000L
 
 /** マシンの状態 */
 @ApiStatus.Internal
@@ -742,6 +746,46 @@ public class Machine private constructor(
     @Volatile
     internal var bootCancelSignal: CompletableFuture<Unit> = CompletableFuture.completedFuture(Unit)
         private set
+
+    /** [holdBootForTest] が立てた、起動の手順を頭で待たせる口。立っていなければ `null`（テスト用。#1101） */
+    @Volatile
+    private var bootHold: CompletableFuture<Unit>? = null
+
+    /**
+     * テスト用（#1101）。この台の起動の手順（[boot]・[coldBootAfterRestore] が積むもの）を、頭（ディスクを探す前、
+     * カーネルロックの外）で待たせる。返したものを閉じるまで、台は起動中（[isBooting]）のまま、init を作らない。
+     *
+     * 起動を受け付ける前に立てる（受け付けた後に立てても、起動の手順がもう頭を過ぎていれば効かない）。
+     * 待ちは、閉じたとき・起動が取り消されたとき（`stop()`・`close()`・`reboot()`）・保険の上限（30 秒）の
+     * どれかで解ける。閉じるのは何度でもよい。立てていない台の起動に足す手間は、volatile の読み 1 回だけ
+     */
+    public fun holdBootForTest(): AutoCloseable {
+        val hold = CompletableFuture<Unit>()
+        bootHold = hold
+        return AutoCloseable {
+            hold.complete(Unit)
+            if (bootHold === hold) bootHold = null
+        }
+    }
+
+    /**
+     * 起動の手順の頭で、[holdBootForTest] の口があれば、閉じるか起動が取り消されるまで待つ（上限 30 秒）。
+     * 起動用のスレッドで、カーネルロックの外で呼ぶ。割り込まれたら印を戻して返る
+     */
+    internal fun awaitBootHold() {
+        val hold = bootHold ?: return
+        // 取り消しの信号は起動ごとに作り直す（boot・coldBootAfterRestore）。積む前に作るので、ここで読むのはこの起動のもの
+        val cancel = bootCancelSignal
+        try {
+            CompletableFuture.anyOf(hold, cancel).get(BOOT_HOLD_LIMIT_MILLIS, TimeUnit.MILLISECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } catch (e: TimeoutException) {
+            // 外し忘れでも、起動用のスレッドを止めたままにしない
+        } catch (e: ExecutionException) {
+            // どちらも例外では終えない
+        }
+    }
 
     /** 最後に受け付けた [boot] の設定。実行時だけの値（戻したマシンでは、接続層が渡し直す。ADR 0049・#81） */
     @Volatile

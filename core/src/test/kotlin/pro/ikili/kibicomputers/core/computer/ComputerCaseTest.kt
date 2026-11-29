@@ -901,6 +901,65 @@ class ComputerCaseTest {
     }
 
     @Test
+    fun `起動を待たせる口で止めた台は起動中のまま取り出され、口を閉じると起動し終える`() {
+        // #1101: テスト用の口（holdBootForTest）は、起動の手順を頭で待たせる。その間は起動中で、冷えた起動（BOOTING）の写しになる
+        powerInitDisk("disk-a", "hold")
+        val case = ComputerCase<String>(CaseTier.BASIC, States())
+        val env = MachineEnvironment.builder().disks(snapshotOf("disk-a")).build()
+        assertEquals(ComputerStatus.RUNNING, case.turnOn(manager, "a", withDisk(case.tier), true, config, env))
+        val machine = case.machine!!
+        val hold = machine.holdBootForTest()
+        try {
+            assertTrue(machine.boot(BootConfig.builder().addBootDisk("disk-a").build()))
+            // 口を閉じるまでは起動し終えない（何 tick 回しても）
+            repeat(20) {
+                manager.tick()
+                failOnInterrupt({ "tick の間に割り込まれた" }) { Thread.sleep(1) }
+            }
+            assertTrue(machine.isBooting)
+            assertEquals(MachineState.STOPPED, machine.state)
+            assertTrue(case.prepareUnload())
+            val snapshot = try {
+                case.capture(CapturePolicy.KILL_TRANSIENT)!!.build(UUID.randomUUID(), 1, "test")
+            } finally {
+                case.endQuiesce()
+            }
+            assertEquals(ColdBootReason.BOOTING, snapshot.coldBootReason)
+            assertTrue(snapshot.sections.isEmpty(), "冷えた写しは KILLED 節だけ: ${snapshot.sections}")
+            assertTrue(machine.isBooting, "取り出しは起動を止めない")
+        } finally {
+            hold.close()
+        }
+        hold.close() // 何度閉じてもよい
+        tickUntil("起動しない") { machine.state == MachineState.RUNNING && !machine.isBooting }
+        assertEquals(ComputerStatus.RUNNING, case.status)
+    }
+
+    @Test
+    fun `起動を待たせる口で止めた台は、閉じなくてもstopで待ちが解けて止まる`() {
+        powerInitDisk("disk-a", "hold")
+        val case = ComputerCase<String>(CaseTier.BASIC, States())
+        val env = MachineEnvironment.builder().disks(snapshotOf("disk-a")).build()
+        assertEquals(ComputerStatus.RUNNING, case.turnOn(manager, "a", withDisk(case.tier), true, config, env))
+        val machine = case.machine!!
+        val hold = machine.holdBootForTest()
+        try {
+            assertTrue(machine.boot(BootConfig.builder().addBootDisk("disk-a").build()))
+            assertTrue(machine.isBooting)
+            machine.stop()
+            // 口は閉じていないが、取り消しで待ちが解け、init を作らずに起動を終える
+            tickUntil("起動の取り消しで止まらない") { !machine.isBooting }
+            assertEquals(MachineState.STOPPED, machine.state)
+            assertTrue(machine.boot(BootConfig.builder().addBootDisk("disk-a").build()), "止まった後は起動を受け付ける")
+            machine.stop()
+            tickUntil("2 回目の起動の取り消しで止まらない") { !machine.isBooting }
+        } finally {
+            hold.close()
+        }
+        machine.awaitTerminationOrFail()
+    }
+
+    @Test
     fun `起動に失敗したSTOPPEDの台は、知らせの前にそろえるとBOOT_FAILEDでなくOFFになる`() {
         // 知らせ（onBootFailed）が届く前の台。ここを通ると表示は OFF になる（どちらもマシンを外して電源が切れるので、セーブデータには違いが出ない）
         val case = ComputerCase<String>(CaseTier.BASIC, States())
