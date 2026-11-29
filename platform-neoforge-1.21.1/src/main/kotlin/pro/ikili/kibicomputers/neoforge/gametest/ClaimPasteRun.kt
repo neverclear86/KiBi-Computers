@@ -83,6 +83,9 @@ internal class ClaimPasteRun(private val helper: GameTestHelper, private val cou
     private var prefetchDoneAtPaste = true
     private var pasteNanos = 0L
 
+    /** 毎 tick [tick] を呼ぶ予定（#1067。[finish] で止める。失敗の道では試験が終わって [EveryTick] が自分で外れる） */
+    private var everyTick: EveryTick? = null
+
     private enum class Step { SETUP, WAIT_PREFETCH, PASTE, WAIT_CLAIMS, CLEAR, DONE }
 
     private data class Counters(
@@ -111,7 +114,9 @@ internal class ClaimPasteRun(private val helper: GameTestHelper, private val cou
         forceChunks()
         // 原本: 知らない ID の NBT を読ませる（次の tick に KEPT で読み込まれる）
         original = place(originalPos, UUID.randomUUID())
-        helper.onEachTick(::tick)
+        // onEachTick は使わない。タイムアウトまでの全 tick 分を GameTest の予定の表に積み、毎 tick の表の走査が
+        // 「tick の間隔の最大」などに乗っていた（#1029・#1067）。予定の表には 1 項目だけを積む（[EveryTick]）
+        everyTick = EveryTick.start(helper, ::tick)
     }
 
     private fun store(): MachineSaveStore = WorldMachineSaves.current ?: error("no machine save store")
@@ -302,6 +307,10 @@ internal class ClaimPasteRun(private val helper: GameTestHelper, private val cou
             )
         }
         LOGGER.info("Claim paste ({} cases)\n{}", count, sb)
+        // tick をそろえないので、tick の数で書いたタイムアウトは実時間では短い。余裕を結果と一緒に残す（#1067）
+        LOGGER.info("Claim paste finished at test tick {} of {}", helper.tick, helper.testInfo.timeoutTicks)
+        everyTick?.stop()
+        everyTick = null
         helper.succeed()
     }
 
