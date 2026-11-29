@@ -2408,7 +2408,11 @@ test('#1072 スタック: 同じ 2 つの親で木だけが違う push してい
 // プロンプトのループそのものを、本物の git の使い捨てのリポジトリで流す（#1072）。bash がないか git が 2.38 より古ければ飛ばす。
 // git の起動の数を抑えるため（Windows では 1 回が重い）、履歴は git fast-import で 1 回で作り、HEAD を差し替えてループを 2 回だけ流す
 function findBash() {
-  if (process.platform !== 'win32') return 'bash'
+  if (process.platform !== 'win32') {
+    // bash がない環境では spawnSync が失敗する（status=null）ので、起動できるかを確かめて、なければ飛ばす
+    const v = spawnSync('bash', ['--version'], { encoding: 'utf8' })
+    return v.status === 0 ? 'bash' : null
+  }
   // Windows の PATH の bash は WSL のことがあるので、Git for Windows の bash を使う
   const exec = spawnSync('git', ['--exec-path'], { encoding: 'utf8' })
   if (exec.status !== 0) return null
