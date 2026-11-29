@@ -122,11 +122,14 @@ class AsyncifyLivenessTest {
         assertTrue(expected.startsWith("59998\t1008\t0\t"), expected)
         val metered = FuelInjector.inject(resource("lua.wasm"))
         val results = HashMap<AsyncifyDebug, Triple<String, Int, Int>>()
+        val savedLocals = HashMap<AsyncifyDebug, Int>()
         for (debug in AsyncifyDebug.entries) {
             // 本番と同じく課金と確かめの位置を渡す（燃料の確かめを 1 つの呼び出しの場所に畳む形。#338）
             val r = Asyncify.transform(metered.bytes, WasiP1.WAIT_IMPORTS, Instrumentation.YIELD_IMPORT, metered::originalFunc, debug = debug, fuelSites = metered.sites)
             assertEquals(r.yieldSites, r.foldedChecks, "$debug")
-            if (debug == AsyncifyDebug.SAVE_ALL) assertEquals(r.allLocals, r.savedLocals) else assertTrue(r.savedLocals < r.allLocals)
+            // SAVE_ALL も、構造の引数・結果の専用ローカルは退避しない（#1059）ので、すべてのローカルの数にはならない
+            assertTrue(r.savedLocals < r.allLocals, "$debug: ${r.savedLocals} / ${r.allLocals}")
+            savedLocals[debug] = r.savedLocals
             val out = runUnwinding(EndiveRuntime(compile = false).load(r.bytes), grant = 20_000)
             assertEquals(expected, out.first, "$debug")
             assertTrue(out.second > 50, "$debug: 巻き戻しが少ない（${out.second}）")
@@ -135,6 +138,7 @@ class AsyncifyLivenessTest {
         }
         // 生きているものだけを退避すると、退避する値が減る
         assertTrue(results[AsyncifyDebug.NONE]!!.third < results[AsyncifyDebug.SAVE_ALL]!!.third, "$results")
+        assertTrue(savedLocals[AsyncifyDebug.NONE]!! < savedLocals[AsyncifyDebug.SAVE_ALL]!!, "$savedLocals")
     }
 
     @Test

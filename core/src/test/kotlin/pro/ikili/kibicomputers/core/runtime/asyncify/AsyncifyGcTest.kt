@@ -688,4 +688,164 @@ class AsyncifyGcTest {
             }
         }
     }
+
+    /**
+     * null を許さない参照（`(ref %s)`）を引数に持つ loop を、段1（燃料切れも待ち点。挿入の `FuelSites.checks` の位置に畳んだ燃料の確かめ）で
+     * 燃料を 1 ずつ渡して巻き戻しながら動かす（#1059。loop の先頭の畳んだ確かめの直前のラン（`emitCondRun`）が、専用の引数ローカルを
+     * `ref.as_non_null` を付けて積む形）。`run1` は `(param (ref %s))`、`run2` は `(param i32 (ref %s))` で、どちらも 1266 を返す
+     */
+    @Test
+    fun `nullを許さない参照を引数に持つloopの先頭の畳んだ燃料の確かめで、燃料切れのたびに巻き戻しても同じ結果になる`() {
+        val wasm = wat(
+            """
+            (module
+              (type %s (struct (field (mut i32))))
+              (import "w" "wait" (func %wait (result i32)))
+              (func (export "run1") (result i32)
+                (local %c (ref null %s))
+                (local %i i32)
+                (struct.new %s (i32.const 0))
+                (loop %l (param (ref %s)) (result (ref %s))
+                  (local.set %c)
+                  (struct.set %s 0 (local.get %c) (i32.add (struct.get %s 0 (local.get %c)) (local.get %i)))
+                  (local.set %i (i32.add (local.get %i) (i32.const 1)))
+                  (ref.as_non_null (local.get %c))
+                  (br_if %l (i32.lt_u (local.get %i) (i32.const 50))))
+                (struct.get %s 0)
+                (i32.add (call %wait)))
+              (func (export "run2") (result i32)
+                (local %c (ref null %s))
+                (local %i i32)
+                (i32.const 0)
+                (struct.new %s (i32.const 0))
+                (loop %l (param i32 (ref %s)) (result (ref %s))
+                  (local.set %c)
+                  (local.set %i)
+                  (struct.set %s 0 (local.get %c) (i32.add (struct.get %s 0 (local.get %c)) (local.get %i)))
+                  (local.set %i (i32.add (local.get %i) (i32.const 1)))
+                  (local.get %i)
+                  (ref.as_non_null (local.get %c))
+                  (br_if %l (i32.lt_u (local.get %i) (i32.const 50)))
+                  (local.set %c)
+                  drop
+                  (ref.as_non_null (local.get %c)))
+                (struct.get %s 0)
+                (i32.add (call %wait))))
+            """,
+        )
+        val applied = Instrumentation.applyDetailed(wasm, setOf("w.wait"))
+        assertTrue(applied.fuelYield, applied.fuelYieldRejection)
+        assertNull(WitTool.validate(applied.bytes))
+        for ((name, rt) in runtimes) {
+            val module = rt.load(applied.bytes)
+            for (entry in listOf("run1", "run2")) {
+                val stack = Stack()
+                var unwinds = 0
+                val handler = object : WasmFuelHandler {
+                    override fun onFuelExhausted(instance: WasmInstance, needed: Long): Long = throw AssertionError("巻き戻せない燃料切れ")
+
+                    override fun onFuelExhaustedUnwindable(instance: WasmInstance, needed: Long): Long {
+                        if (instance.asyncState == WasmAsyncState.REWINDING) {
+                            instance.asyncState = WasmAsyncState.NORMAL
+                            return needed
+                        }
+                        unwinds++
+                        instance.asyncState = WasmAsyncState.UNWINDING
+                        return 0
+                    }
+                }
+                val config = WasmInstanceConfig.builder()
+                    .hostFunction("w", "wait", WasmFunctionType.of(emptyList(), listOf(WasmValueType.I32))) { _, _ -> longArrayOf(41) }
+                    .asyncStack(stack)
+                    .fuel(0, handler)
+                    .build()
+                module.instantiate(config).use { instance ->
+                    var result = instance.call(entry)
+                    while (instance.asyncState == WasmAsyncState.UNWINDING) {
+                        instance.asyncState = WasmAsyncState.REWINDING
+                        instance.fuel = 1
+                        result = instance.call(entry)
+                    }
+                    // 0 + 1 + … + 49 = 1225、+ 41
+                    assertEquals(1266L, result[0], "$name $entry")
+                    assertTrue(unwinds > 10, "$name $entry: $unwinds")
+                    assertTrue(stack.maxRefs > 0, "$name $entry: 参照を退避していない")
+                    assertTrue(stack.values.isEmpty() && stack.refs.isEmpty(), "$name $entry")
+                }
+            }
+        }
+    }
+
+    /**
+     * 参照を退避するモジュールは、参照の退避の import を足して 2 回書き換える（#1059）。2 回目の前に 1 回目の集計を捨てるので、
+     * 集計は 1 回分になる: 同じ形で、参照の退避の import が要らない funcref を持つモジュール（1 回だけ書き換える）と、ランの数・畳んだ確かめの数が同じ
+     */
+    @Test
+    fun `参照を退避するモジュールを2回書き換えても、ランと畳んだ燃料の確かめの集計は1回分`() {
+        fun transformed(type: String): Asyncify.Result {
+            val wasm = wat(
+                """
+                (module
+                  (import "w" "wait" (func %wait (result i32)))
+                  (func (export "run") (param %p TYPE) (result i32)
+                    (local %i i32)
+                    (loop %l
+                      (local.set %i (i32.add (local.get %i) (i32.const 1)))
+                      (br_if %l (i32.lt_u (local.get %i) (i32.const 10))))
+                    (drop (call %wait))
+                    (i32.add (local.get %i) (ref.is_null (local.get %p)))))
+                """.replace("TYPE", type),
+            )
+            val metered = FuelInjector.inject(wasm)
+            return Asyncify.transform(metered.bytes, setOf("w.wait"), Instrumentation.YIELD_IMPORT, metered::originalFunc, fuelSites = metered.sites)
+        }
+        fun imports(bytes: ByteArray): List<String> {
+            val parsed = run.endive.wasm.Parser.parse(bytes)
+            return (0 until parsed.importSection().importCount()).map { parsed.importSection().getImport(it).name() }
+        }
+        val twice = transformed("anyref")
+        val once = transformed("funcref")
+        assertTrue(WasmAsync.PUSH_REF in imports(twice.bytes), "anyref のモジュールを 2 回書き換えていない")
+        assertTrue(WasmAsync.PUSH_REF !in imports(once.bytes))
+        assertTrue(twice.foldedChecks > 0, "燃料の確かめを畳んでいない")
+        assertEquals(twice.yieldSites, twice.foldedChecks)
+        assertEquals(once.yieldSites, twice.yieldSites)
+        assertEquals(once.foldedChecks, twice.foldedChecks)
+        assertEquals(once.normalRuns, twice.normalRuns)
+        assertEquals(once.savedLocals, twice.savedLocals)
+    }
+
+    /**
+     * 解析が大きすぎてすべてを退避する道（`live == null`。[AsyncifyDebug.SAVE_ALL] と同じ道）でも、構造の結果の専用ローカルは退避しない（#1059）。
+     * 結果が `(ref %f)`・`(ref %s)` の待ち点を含むブロックを通った後の待ち点で巻き戻しても、使い終わった参照を積まない（関数の参照なら trap する）
+     */
+    @Test
+    fun `すべてを退避する道でも、待ち点を含むブロックの結果の専用ローカルは後の待ち点で退避しない`() {
+        val wasm = wat(
+            """
+            (module
+              (type %f (func (result i32)))
+              (type %s (struct (field i32)))
+              (import "w" "wait" (func %wait (result i32)))
+              (elem declare func %one)
+              (func %one (result i32) (i32.const 1))
+              (func (export "f") (result i32)
+                (drop (block (result (ref %f)) (drop (call %wait)) (ref.func %one)))
+                (call %wait))
+              (func (export "s") (result i32)
+                (drop (block (result (ref %s)) (drop (call %wait)) (struct.new %s (i32.const 5))))
+                (call %wait)))
+            """,
+        )
+        for ((name, rt) in runtimes) {
+            for (debug in AsyncifyDebug.entries) {
+                for (entry in listOf("f", "s")) {
+                    val (result, unwinds, maxRefs) = runUnwindingEveryWait(rt, wasm, debug, entry, unwindAt = { it == 2 })
+                    assertEquals(41L, result, "$name $debug $entry")
+                    assertEquals(1, unwinds, "$name $debug $entry")
+                    assertEquals(0, maxRefs, "$name $debug $entry: 使い終わった参照を退避した")
+                }
+            }
+        }
+    }
 }

@@ -37,7 +37,7 @@ internal enum class AsyncifyDebug {
     /** 生きているローカルだけを退避する（本番の形） */
     NONE,
 
-    /** 今までの形: すべてのローカルを退避する（生存解析と出力を比べるため） */
+    /** 今までの形: すべてのローカルを退避する（生存解析と出力を比べるため）。構造の引数・結果の専用ローカルは除く（巻き直しで書き直してから読む。#1059） */
     SAVE_ALL,
 
     /** 生きているローカルだけを退避し、巻き直しの入口で、戻さないローカル（参照型を除く）にごみを入れる（解析の漏れを見つけるため） */
@@ -135,7 +135,7 @@ internal object Asyncify {
      * @property maxLocals 変換した関数の、退避するローカル変数の数の最大
      * @property yieldSites 待ち点にした燃料切れの呼び出しの数（`yieldImport` がないときは 0。[sites] に含む）
      * @property savedLocals 変換した関数の、退避するローカル変数の数の和（#338。生きているものだけ）
-     * @property allLocals 同じく、変換した関数のローカル変数（足した一時ローカルを含み、呼び出しの番号を除く）の数の和（すべてを退避したときの [savedLocals]）
+     * @property allLocals 同じく、変換した関数のローカル変数（足した一時ローカルを含み、呼び出しの番号を除く）の数の和（すべてを退避したときの [savedLocals] に、構造の引数・結果の専用ローカルの数を足したもの。#1059）
      * @property normalRuns 変換した関数に出した `if (state == NORMAL)` の包み（ラン）の数の和（#338。測るため）
      * @property foldedChecks 1 つの呼び出しの場所に畳んだ燃料切れの待ち点の数（#338。[yieldSites] に含む）
      */
@@ -1441,10 +1441,12 @@ private class Transformer(
             emitSuspendBody(body, nodes, sig.results, 0)
             labelStack.removeAt(labelStack.size - 1)
             val live = if (debug == AsyncifyDebug.SAVE_ALL) null else liveAcrossWaitPoints()
-            // 退避するローカル（番号の小さい順に積み、逆の順に取り出す。積むものと取り出すものは、いつもこの1つの並びから作る）
+            // 退避するローカル（番号の小さい順に積み、逆の順に取り出す。積むものと取り出すものは、いつもこの1つの並びから作る）。
+            // 構造の引数・結果の専用ローカル（[dedicated]）は、解析が大きすぎてすべてを退避する道（`live == null`。SAVE_ALL も）でも退避しない。
+            // 巻き直しで書き直してから読む（#447）ので要らず、[clearTemp] が上書きしないので、退避すると使い終わった参照が後の待ち点で積まれる（#1059）
             val saved = localTypes.indices.filter { i ->
                 when {
-                    i == kLocal -> false
+                    i == kLocal || i in dedicated -> false
                     live == null -> true
                     i < origLocals -> live[i]
                     else -> i in savedTemps
