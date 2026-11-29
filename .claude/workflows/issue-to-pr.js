@@ -643,10 +643,10 @@ const STACK_SCHEMA = {
 const STACK_SYNC_SCHEMA = {
   type: 'object',
   properties: {
-    outcome: { type: 'string', enum: ['merged', 'up_to_date', 'conflict', 'failed'], description: 'merged: 取り込みのコミット（と、前の回の取り込みの続きのマージのコミット）を push した。up_to_date: 取り込むものも push するものもなかった。conflict: 字面で解けない衝突（取り込みは戻した）。failed: 作業ツリーが汚れている、取り込みの続きでない push していないコミットがある、push が断られ続けた、など' },
+    outcome: { type: 'string', enum: ['merged', 'up_to_date', 'conflict', 'failed'], description: 'merged: 取り込みのコミット（と、前の回の取り込みの続きのマージのコミット）を push した。up_to_date: 取り込むものも push するものもなかった。conflict: 字面で解けない衝突（取り込みは戻した）。failed: 作業ツリーが汚れている、push していないローカルのコミットの確かめで外れたもの（`NG` の行）がある、push が断られ続けた、など' },
     pushed: { type: 'boolean' },
-    // #1007。省略可能。取り込みの続きでない、push していないローカルのコミットがあって止めた
-    unpushedCommits: { type: 'boolean', description: '取り込みの続きでない、push していないローカルのコミットがあったので push せずに止めた（outcome=failed）なら true' },
+    // #1007・#1072。省略可能。push していないローカルのコミットの確かめで外れたものがあって止めた
+    unpushedCommits: { type: 'boolean', description: 'push していないローカルのコミットの確かめで `NG` の行が 1 つでも出たので、取り込みも push もせずに止めた（outcome=failed）なら true。外れ方は、ふつうのコミット、取り込み元でないものとのマージ、3 つ以上の親のマージ、親は取り込みの続きの形でも衝突の解消や余分な編集を含むマージ（conflict-or-error rc=1・tree-differs）、エラーのどれでも同じく true' },
     headSha: { type: ['string', 'null'] },
     worktree: { type: ['string', 'null'], description: '作業した worktree の絶対パス' },
     summary: { type: 'string' },
