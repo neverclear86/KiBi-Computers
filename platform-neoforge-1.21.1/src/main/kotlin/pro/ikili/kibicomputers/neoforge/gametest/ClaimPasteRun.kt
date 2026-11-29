@@ -54,6 +54,12 @@ internal class ClaimPasteRun(private val helper: GameTestHelper, private val cou
         val results: Map<String, Int>,
         val deferred: Long,
         val maxDeferredMillis: Double,
+        /**
+         * [maxDeferredMillis] が、この場面より前の値を超えていないとき true。`MachineSaveStore.maxDeferredClaimNanos` は置き場ごとの最大で
+         * 戻らない（置き場を開き直すのは「開き直した直後」の用意だけ）ので、超えていなければこの場面の値は分からず、出ている値は
+         * 前の場面の値（この場面の値はそれ以下）。超えていれば、この場面の値そのもの（#1067）
+         */
+        val maxDeferredIsUpperBound: Boolean,
         val prefetchRequests: Long,
         val writerReads: Long,
         val prefetchDoneAtPaste: Boolean,
@@ -83,6 +89,15 @@ internal class ClaimPasteRun(private val helper: GameTestHelper, private val cou
     private var prefetchDoneAtPaste = true
     private var pasteNanos = 0L
 
+    /** 貼る前の `maxDeferredClaimNanos`（置き場ごとの最大。この場面の値かを見分ける。#1067） */
+    private var maxDeferredBeforePaste = 0L
+
+    /** [start] した時刻（`System.nanoTime`）。全体の壁時計の見張りに使う（#1067） */
+    private var startNanos = 0L
+
+    /** 毎 tick [tick] を呼ぶ予定（#1067。[finish] で止める。失敗の道では試験が終わって [EveryTick] が自分で外れる） */
+    private var everyTick: EveryTick? = null
+
     private enum class Step { SETUP, WAIT_PREFETCH, PASTE, WAIT_CLAIMS, CLEAR, DONE }
 
     private data class Counters(
@@ -111,7 +126,10 @@ internal class ClaimPasteRun(private val helper: GameTestHelper, private val cou
         forceChunks()
         // 原本: 知らない ID の NBT を読ませる（次の tick に KEPT で読み込まれる）
         original = place(originalPos, UUID.randomUUID())
-        helper.onEachTick(::tick)
+        // onEachTick は使わない。タイムアウトまでの全 tick 分を GameTest の予定の表に積み、毎 tick の表の走査が
+        // 「tick の間隔の最大」などに乗っていた（#1029・#1067）。予定の表には 1 項目だけを積む（[EveryTick]）
+        startNanos = System.nanoTime()
+        everyTick = EveryTick.start(helper, ::tick)
     }
 
     private fun store(): MachineSaveStore = WorldMachineSaves.current ?: error("no machine save store")
@@ -119,6 +137,8 @@ internal class ClaimPasteRun(private val helper: GameTestHelper, private val cou
     private fun tick() {
         // 試験の呼び出しの間隔（20 TPS なら 50 ms。claim が重い tick はその分だけ延びる）
         val now = System.nanoTime()
+        // 全体の壁時計の見張り。tick をそろえないので tick の数は時間の目安にならず、止まったときはここで落とす（#1067）
+        if (now - startNanos > TOTAL_LIMIT_NANOS) helper.fail("claim paste did not finish within ${TOTAL_LIMIT_NANOS / 1_000_000_000L} s (step $step, scene ${Scene.entries[scene]})")
         if (lastTick != 0L) tickMax = maxOf(tickMax, now - lastTick)
         lastTick = now
         when (step) {
@@ -227,6 +247,7 @@ internal class ClaimPasteRun(private val helper: GameTestHelper, private val cou
         before = Counters.of(store())
         prefetchDoneAtPaste = store().ownerPrefetchDone
         pasteNanos = System.nanoTime()
+        maxDeferredBeforePaste = store().maxDeferredClaimNanos
         tickMax = 0
         lastTick = System.nanoTime()
         pasted = positions.mapIndexed { i, rel -> place(rel, ids[i]) }
@@ -257,6 +278,8 @@ internal class ClaimPasteRun(private val helper: GameTestHelper, private val cou
             after.deferred - before.deferred,
             // 最大は置き場ごとの値なので、この場面で待ちにしたときだけ出す
             if (after.deferred > before.deferred) st.maxDeferredClaimNanos / 1e6 else 0.0,
+            // 置き場の最大が貼る前から増えていなければ、出す値は前の場面のもの（この場面の値はそれ以下）
+            after.deferred > before.deferred && st.maxDeferredClaimNanos <= maxDeferredBeforePaste,
             after.prefetchRequests - before.prefetchRequests,
             after.writerReads - before.writerReads,
             prefetchDoneAtPaste,
@@ -294,14 +317,19 @@ internal class ClaimPasteRun(private val helper: GameTestHelper, private val cou
         for (r in rows) {
             sb.append(
                 String.format(
-                    Locale.ROOT, "| %s | %d | %.1f | %d / %.1f | %d | %d | %.1f | %d / %d / %d | %d | %s | %.1f | %d | %.0f | %s |\n",
-                    r.scene.label, r.claims, r.claimMillis, r.reads, r.readMillis, r.prefetchHits, r.deferred, r.maxDeferredMillis,
+                    Locale.ROOT, "| %s | %d | %.1f | %d / %.1f | %d | %d | %s | %d / %d / %d | %d | %s | %.1f | %d | %.0f | %s |\n",
+                    r.scene.label, r.claims, r.claimMillis, r.reads, r.readMillis, r.prefetchHits, r.deferred,
+                    if (r.maxDeferredIsUpperBound) "≤" + String.format(Locale.ROOT, "%.1f", r.maxDeferredMillis) else String.format(Locale.ROOT, "%.1f", r.maxDeferredMillis),
                     r.prefetchRequests, r.writerReads, r.sideReads, r.timeouts, if (r.prefetchDoneAtPaste) "はい" else "いいえ", r.maxTickMillis, r.pendingAfter,
                     r.drainMillis, r.results,
                 ),
             )
         }
         LOGGER.info("Claim paste ({} cases)\n{}", count, sb)
+        // tick をそろえないので tick の数は時間の目安にならない。終わった tick と実時間を結果と一緒に残す（#1067）
+        LOGGER.info("Claim paste finished at test tick {} after {} s", helper.tick, (System.nanoTime() - startNanos) / 1_000_000_000L)
+        everyTick?.stop()
+        everyTick = null
         helper.succeed()
     }
 
@@ -313,5 +341,17 @@ internal class ClaimPasteRun(private val helper: GameTestHelper, private val cou
 
         /** 書き込みの列が詰まっている場面で、書き込みのスレッドを眠らせる時間（ミリ秒。#877） */
         private const val BUSY_WRITER_MILLIS = 5_000L
+
+        /**
+         * この測定の GameTest のタイムアウト（tick）。tick をそろえないと、待ちの間の tick は 1 秒に約 8,600 本（待ちの claim が 1,000 件あるときで約 4,900 本）で、
+         * 前の 200,000 tick は 23〜40 秒ほどで来てしまう。見積もりでは、壁時計の見張り（待ちの claim の 60 秒、先読みの 30 秒、[TOTAL_LIMIT_NANOS]）には届かず、
+         * claim の待ちの上限（既定 30 秒）も場面までに使った tick によっては届かない（測って確かめたものではない）。
+         * 使う tick は台数にもほぼ比例する（1,000 台で約 54,000）。そこで tick の数ではなく壁時計で見張り、tick のタイムアウトは届かない大きさにする。
+         * [EveryTick] は予定の表に 1 項目しか積まないので、長くしても毎 tick の費用は増えない（#1067）
+         */
+        const val TIMEOUT_TICKS: Int = 100_000_000
+
+        /** 全体の壁時計の上限（ナノ秒）。止まったときに [tick] が落とす。ふつうは 1,000 台で 1〜2 分 */
+        private const val TOTAL_LIMIT_NANOS = 900_000_000_000L
     }
 }

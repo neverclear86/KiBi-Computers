@@ -60,6 +60,10 @@ internal enum class AsyncifyDebug {
  * - 待ち点の間の命令の並び（ラン）は `if (state == NORMAL)` で包む。巻き直し中は飛ばされる。ランの中の分岐は、包んだ分だけ深さを足す
  * - 呼び出しは `if (state == NORMAL || k == K)` で包む（K はその関数の中の呼び出しの番号）
  * - `if` の条件は一時ローカルに入れておく。巻き直し中は戻したローカルで同じ枝に入る
+ * - 燃料の残りの確かめ（`if (fuel < 0) fuel = kibi.fuel(fuel)`。[transform] の `fuelSites` の `checks` の位置）が待ち点なら、
+ *   待ち点の構造としては出さず、1 つの呼び出しの場所に畳む（#338）: 直前のランが条件を積み（NORMAL でなければ 1）、
+ *   `if <条件> { if (state == NORMAL || k == K) { fuel を積む; call kibi.async_fuel; <巻き戻しの確かめ>; fuel に入れる } }`。
+ *   条件は一時ローカルに移さず退避もしない。巻き直しでは条件が 1 なので中に入り、番号の合う呼び出しだけをやり直す
  * - ブロックの最後のランは `if (result T…) … else <ダミーの値> end` にする（巻き直し中に結果の型をそろえるため）
  * - 引数を持つ待ち点の構造（multi-value。#425）は、引数もほかの値と同じく一時ローカルに移しておき、構造の直前に積み直す。
  *   構造の中では、入口で引数を専用の一時ローカルに移す（巻き直しの間も。巻き直しでは止まった呼び出しより前の構造も通るので、
@@ -68,7 +72,8 @@ internal enum class AsyncifyDebug {
  *   loop の2回目以降の繰り返しで止まったときは、今の繰り返しの値と違う（先頭への分岐は、構造の外の一時ローカルを書き直さない）。
  *   止まった呼び出しより前にあって、巻き直しで通るだけの構造では、引数の一時ローカルは構造の後で解放される（再利用されることもある）ので、
  *   積み直す値は引数ですらない別の値になりうる。どちらでも正しいのは、次の2つによる:
- *   (a) 専用の引数ローカルを読むのは、最初の待ち点より前のラン（NORMAL のときだけ動く）と、待ち点のない枝の最後のランだけ。
+ *   (a) 専用の引数ローカルを読むのは、最初の待ち点より前のラン（`emitRun` の prefix と、畳んだ燃料の確かめの直前のラン `emitCondRun` の prefix。
+ *   どちらも NORMAL のときだけ動く）と、待ち点のない枝の最後のランだけ。
  *   今の繰り返しの値は、最初の待ち点の直前に一時ローカルへ移って退避・復元され、その後は専用の引数ローカルを読まない。
  *   (b) 巻き直しの間（REWINDING のまま）に読まれるのは、中身が空の最後のラン（後ろに待ち点もコードもない。包みのない `local.get`）だけで、
  *   そこでは専用の引数ローカル（中身が空の枝）のほかに、共有の一時ローカル（keep・呼び出しの結果）と結果の専用ローカルも読まれ、
@@ -131,6 +136,8 @@ internal object Asyncify {
      * @property yieldSites 待ち点にした燃料切れの呼び出しの数（`yieldImport` がないときは 0。[sites] に含む）
      * @property savedLocals 変換した関数の、退避するローカル変数の数の和（#338。生きているものだけ）
      * @property allLocals 同じく、変換した関数のローカル変数（足した一時ローカルを含み、呼び出しの番号を除く）の数の和（すべてを退避したときの [savedLocals]）
+     * @property normalRuns 変換した関数に出した `if (state == NORMAL)` の包み（ラン）の数の和（#338。測るため）
+     * @property foldedChecks 1 つの呼び出しの場所に畳んだ燃料切れの待ち点の数（#338。[yieldSites] に含む）
      */
     class Result(
         val bytes: ByteArray,
@@ -143,6 +150,8 @@ internal object Asyncify {
         val yieldSites: Int,
         val savedLocals: Int,
         val allLocals: Int,
+        val normalRuns: Int = 0,
+        val foldedChecks: Int = 0,
     )
 
     private fun parse(wasm: ByteArray): WasmModule = try {
@@ -244,6 +253,7 @@ internal object Asyncify {
             // 位置は挿入の結果から渡されたもの。合わなければ内部の誤り。ほかの変換の誤りと同じく、変換できない（[AsyncifyUnsupported]）として断る
             // （燃料の数を壊さないように、黙って続けない。p1 は段1 → 段2 と試して読み込みを断り、コンポーネントは待機点に変換せずに動く）
             fuelSites?.let { check(it.charges.size == module.codeSection().functionBodyCount()) { "燃料の計測コードの位置が、関数の数と合わない" } }
+            fuelSites?.checks?.let { check(it.size == module.codeSection().functionBodyCount()) { "燃料の確かめの位置が、関数の数と合わない" } }
             Transformer(wasm, module, waitImports, yieldImport, originalFunc, checkpoint, externalSuspendTypes, debug, fuelSites, typeOnlyIndirect).run()
         }
 
@@ -1038,6 +1048,7 @@ private class Transformer(
         }
         return Asyncify.Result(
             out.toByteArray(), bodies.size, instrumented, sites, codeBefore, codeAfter, maxLocals, yieldSites, savedTotal, localsTotal,
+            normalRuns, foldedChecks,
         )
     }
 
@@ -1110,6 +1121,8 @@ private class Transformer(
     private var sites = 0
     private var maxLocals = 0
     private var yieldSites = 0
+    private var normalRuns = 0
+    private var foldedChecks = 0
 
     /** 型セクションの、変換の前からある型の数。足す型の番号はこの後に続く */
     private val typeBase = module.typeSection().subTypeCount()
@@ -1152,6 +1165,8 @@ private class Transformer(
                 sites += stats.first
                 maxLocals = maxOf(maxLocals, stats.second)
                 yieldSites += rw.yieldSites
+                normalRuns += rw.normalRuns
+                foldedChecks += rw.foldedChecks
             } else {
                 copyPlainFunction(bodies[i], start, end, fn)
             }
@@ -1303,6 +1318,17 @@ private class Transformer(
         /** 課金の `i64.const` を出した、$body の中の位置と元の命令の長さ・元の課金（[rewrite] が定数を差し替える） */
         private val holes = ArrayList<LongArray>()
 
+        /** 燃料の残りの確かめの `if` の位置（#338。`FuelSites.checks`。なければ空で、畳まない） */
+        private val checkAt = HashSet<Int>()
+
+        /** 出した `if (state == NORMAL)` の包み（ランの数。#338 の測定用） */
+        var normalRuns = 0
+            private set
+
+        /** 1 つの呼び出しの場所に畳んだ燃料切れの待ち点の数（#338） */
+        var foldedChecks = 0
+            private set
+
         init {
             localTypes += sig.params
             module.codeSection().getFunctionBody(func - importedFuncs).localTypes().forEach { localTypes += exact(it) }
@@ -1318,6 +1344,14 @@ private class Transformer(
                     // 位置は挿入の結果から渡されたもの。ずれていたら内部の誤り（燃料の数を壊さないように、黙って続けない）
                     check(at in starts && wasm[at].toInt() == 0x42) { "燃料の課金の位置 $at が i64.const でない" }
                     chargeAt += at
+                }
+                sites.checks?.let { checks ->
+                    for (c in checks[func - importedFuncs]) {
+                        val at = bodyStart + c
+                        // 課金と同じく、ずれていたら内部の誤り
+                        check(at in starts && wasm[at].toInt() == 0x04) { "燃料の確かめの位置 $at が if でない" }
+                        checkAt += at
+                    }
                 }
             }
         }
@@ -1548,6 +1582,9 @@ private class Transformer(
          * 元のローカル（引数と宣言したもの）のうち、どれかの待ち点（止まりうる呼び出し）の後で読まれうるもの（#338）。
          * 巻き直しの道（ランと呼び出しを飛ばして止まった呼び出しまで進む）は元のローカルを読まない（一時ローカルだけを読む）ので、
          * 戻す必要があるのは、止まった呼び出しから戻った後に元のプログラムが読むものだけ。
+         * 例外は畳んだ燃料の確かめ（[emitFoldedCheck]）で、巻き直しで番号の合う確かめに着いたとき、`kibi.async_fuel` の引数として
+         * fuel のローカル（挿入が足したもの。変換から見ると元のローカル。`try_table` を含む関数ではグローバルなので当たらない）を読む。退避していないので値は古いが、巻き直しの `kibi.async_fuel` は引数を見ない
+         * （[needsArgsOnRewind]）ので、戻さなくてよい（この解析はその読みを数えなくてよい）。
          *
          * 関数の本体の制御フロー（分岐・loop の後ろ向きの辺・`br_table`・`try_table` の catch 先への辺）で後ろ向きの生存解析をする。
          * catch 先への辺は、`try_table` の中の投げうる命令（呼び出しと `throw`・`throw_ref`）から、囲むすべての `try_table` の catch 先へ張る
@@ -2148,8 +2185,8 @@ private class Transformer(
          * 戻したローカルから「外から最後に入ったときの引数」を積んでいる（loop の2回目以降で止まったなら、今の繰り返しの値ではない）。
          * 止まった呼び出しより前の構造なら、移した値は使わない。loop の先頭への分岐で積まれた引数も、同じ入口で移す。
          *
-         * 専用の引数ローカルを読むのは、最初の待ち点より前のラン（`emitRun` の prefix。NORMAL のときだけ動く）と、待ち点のない
-         * 最後のランだけ（#447 の不変条件。クラスの KDoc を参照）。最初の待ち点の後の `pending` は退避する一時ローカルと結果の
+         * 専用の引数ローカルを読むのは、最初の待ち点より前のラン（`emitRun` の prefix と、畳んだ燃料の確かめ（#338）の直前のラン `emitCondRun` の
+         * prefix。どちらも `if (state == NORMAL)` の中で、NORMAL のときだけ動く）と、待ち点のない最後のランだけ（#447 の不変条件。クラスの KDoc を参照）。最初の待ち点の後の `pending` は退避する一時ローカルと結果の
          * 専用ローカルに替わるので、巻き直しで入口に書いた古い値は読まれない。中身が空の最後のラン（`!hasCode`）は包みのない
          * `local.get` で `pending`（専用の引数ローカル・共有の一時ローカル・結果の専用ローカル）を積み、REWINDING のままでも読まれて
          * 外側の構造の結果の専用ローカルへ送られる。古い値でも害がないのは、その連鎖の行き先が NORMAL のときだけ動くランの prefix か、
@@ -2171,6 +2208,23 @@ private class Transformer(
                         is Leaf -> effect(node.ins, st)
                         is Struct -> structEffect(node, st)
                     }
+                    continue
+                }
+                if (node is Struct && node.open.address() in checkAt) {
+                    // 燃料の残りの確かめ（#338）: 1 つの呼び出しの場所に畳む（[emitFoldedCheck]）
+                    val (get, set) = checkShape(node)
+                    check(st.types.lastOrNull() == I32) { "燃料の確かめの条件が i32 でない" }
+                    val keep = st.types.subList(0, st.types.size - 1).map(::alloc)
+                    // 条件をよけておく一時ローカル（条件の下に移す値があるときだけ。退避しない）
+                    val cond = if (keep.isEmpty()) -1 else alloc(I32)
+                    pending.forEach(::release)
+                    emitCondRun(out, pending, run, keep, cond)
+                    if (cond >= 0) release(cond)
+                    run.clear()
+                    savedTemps += keep
+                    emitFoldedCheck(out, get, set, m + 1)
+                    pending = keep
+                    st = TypeStack(pending.map { localTypes[it] })
                     continue
                 }
                 val consumed: Int
@@ -2258,6 +2312,7 @@ private class Transformer(
                     clearTemp(out, p)
                 }
             } else {
+                normalRuns++
                 out.u8(0x23); out.leb(stateGlobal); out.u8(0x45)
                 out.u8(0x04); blockType(out, results)
                 for (p in pending) getForCode(out, p)
@@ -2300,6 +2355,7 @@ private class Transformer(
         /** ランを `if (state == NORMAL)` で包んで出す。[prefix] を積んでから始め、最後にスタックを [suffix] に移す */
         private fun emitRun(out: Sink, prefix: List<Int>, nodes: List<Node>, suffix: List<Int>) {
             if (prefix.isEmpty() && nodes.isEmpty() && suffix.isEmpty()) return
+            normalRuns++
             out.u8(0x23); out.leb(stateGlobal); out.u8(0x45)
             out.u8(0x04); out.u8(0x40)
             for (p in prefix) getForCode(out, p)
@@ -2308,6 +2364,82 @@ private class Transformer(
                 out.u8(0x21); out.leb(s)
             }
             out.u8(0x0B)
+        }
+
+        /**
+         * 燃料の確かめの直前のラン（#338）。[emitRun] と同じく `if (state == NORMAL)` で包むが、結果を i32 にして、ランの最後に
+         * スタックの一番上にある確かめの条件（`fuel < 0`）を残す。巻き直し・巻き戻しの間（NORMAL でない）は 1 を残す
+         * （畳んだ確かめに入り、止まった呼び出しかを番号で見る。[emitFoldedCheck]）。条件の下の値は [suffix] に移す。
+         * そのときは条件を [cond]（退避しない一時ローカル）によけてから移し、積み直す
+         */
+        private fun emitCondRun(out: Sink, prefix: List<Int>, nodes: List<Node>, suffix: List<Int>, cond: Int) {
+            normalRuns++
+            out.u8(0x23); out.leb(stateGlobal); out.u8(0x45)
+            out.u8(0x04); out.u8(I32)
+            for (p in prefix) getForCode(out, p)
+            for (n in nodes) emitPlain(out, n, 0)
+            if (suffix.isNotEmpty()) {
+                out.u8(0x21); out.leb(cond)
+                for (s in suffix.reversed()) {
+                    out.u8(0x21); out.leb(s)
+                }
+                out.u8(0x20); out.leb(cond)
+            }
+            out.u8(0x05)
+            out.u8(0x41); out.sleb(1)
+            out.u8(0x0B)
+        }
+
+        /**
+         * 燃料の確かめ `if (fuel < 0) { fuel = kibi.fuel(fuel) }`（挿入が `FuelSites.checks` の位置に出したもの）を、
+         * 1 つの呼び出しの場所に畳んで出す（#338。ADR 0329 の「ランをまとめる」）。条件は直前のラン（[emitCondRun]）が積む。
+         *
+         * `if <条件> { if (state == NORMAL || k == K) { fuel を積む; call kibi.async_fuel; <巻き戻しなら k = K で $unwind へ>; fuel に入れる } }`
+         *
+         * 待ち点の構造として出す形（条件を一時ローカルに移して退避し、`if` の中に引数と結果のランを 2 つ持つ）より小さく、
+         * 待たない道では条件の出し入れがない。巻き直しの間は、条件が 1 なので中に入り、番号が合う呼び出しだけをやり直す。
+         * そのとき積む fuel は退避していない古い値（か、テスト用のごみ）だが、巻き直しで着いた `kibi.async_fuel` は引数を見ない
+         * （[needsArgsOnRewind]）ので害はない。[m] は $body の中で開いている待ち点の構造の数（畳んだ `if` を含む）
+         */
+        private fun emitFoldedCheck(out: Sink, get: Leaf, set: Leaf, m: Int) {
+            val k = siteCount++
+            foldedChecks++
+            out.u8(0x04); out.u8(0x40)
+            out.u8(0x23); out.leb(stateGlobal); out.u8(0x45)
+            out.u8(0x20); out.leb(kLocal); out.u8(0x41); out.sleb(k.toLong()); out.u8(0x46)
+            out.u8(0x72)
+            out.u8(0x04); out.u8(0x40)
+            emitPlain(out, get, 0)
+            out.u8(0x10); out.leb(asyncFuelFunc)
+            yieldSites++
+            out.u8(0x23); out.leb(stateGlobal); out.u8(0x41); out.sleb(UNWINDING.toLong()); out.u8(0x46)
+            out.u8(0x04); out.u8(0x40)
+            out.u8(0x41); out.sleb(k.toLong()); out.u8(0x21); out.leb(kLocal)
+            out.u8(0x0C); out.leb(m + 3)
+            out.u8(0x0B)
+            emitPlain(out, set, 0)
+            out.u8(0x0B)
+            out.u8(0x0B)
+        }
+
+        /**
+         * 燃料の確かめの `if`（`FuelSites.checks` の位置）の中身が、挿入の出す形（残りを読む、燃料切れの呼び出し、残りに書く）かを確かめ、
+         * 読む命令と書く命令を返す。位置は挿入の結果から渡されたもので、命令の形を真似て探してはいない（#389 と同じ方針）。
+         * 合わなければ内部の誤りとして、変換できない（`AsyncifyUnsupported`）として断る
+         */
+        private fun checkShape(n: Struct): Pair<Leaf, Leaf> {
+            val b = n.body
+            val (params, results, _) = blockSig(n.open)
+            val ok = n.els == null && params.isEmpty() && results.isEmpty() && b.size == 3 && b.all { it is Leaf } && run {
+                val get = (b[0] as Leaf).ins
+                val set = (b[2] as Leaf).ins
+                isYieldCall((b[1] as Leaf).ins) && get.operand(0) == set.operand(0) && (
+                    (get.opcode() == OpCode.LOCAL_GET && set.opcode() == OpCode.LOCAL_SET) ||
+                        (get.opcode() == OpCode.GLOBAL_GET && set.opcode() == OpCode.GLOBAL_SET)
+                    )
+            }
+            check(ok) { "燃料の確かめの位置 ${n.open.address()} の中身が、確かめの形でない" }
+            return b[0] as Leaf to b[2] as Leaf
         }
 
         private fun emitCallSite(out: Sink, ins: AnnotatedInstruction, args: List<Int>, argNonNull: List<Boolean>, results: List<Int>, m: Int): List<Int> {

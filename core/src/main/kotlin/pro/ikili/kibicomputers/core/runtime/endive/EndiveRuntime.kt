@@ -1786,8 +1786,9 @@ private class EndiveWasmModule(
  * @property work 辿った手間（[GcLiveCount.OBJECT_WORK]。燃料の課金に使う）
  * @property releasedBytes 返したバイト数。下げなかった（途中でやめた・数え直しの間に確保があった・閉じた）なら -1、数え直したが下がらなければ 0
  * @property failed 閉じていないインスタンスを辿って、思いがけない例外が出た（数え直しの不具合。ログに出し、勘定は下げない）
+ * @property nanos 辿るのにかかった時間（ナノ秒。#1063。数え直す頃だと分かってから、結果を反映し終えるまで）
  */
-internal class GcRecount(val work: Long, val releasedBytes: Long, val failed: Boolean = false)
+internal class GcRecount(val work: Long, val releasedBytes: Long, val failed: Boolean = false, val nanos: Long = 0)
 
 /** 数え直しの思いがけない例外のログ（#1002。インスタンスごとに最初の 1 回だけ出す） */
 private val GC_RECOUNT_LOG: System.Logger = System.getLogger("kibicomputers.wasm")
@@ -1840,6 +1841,8 @@ private class EndiveWasmInstance(override val module: EndiveWasmModule, private 
         if (!module.countsGcAllocations) return null
         val gc = gcAllocations ?: return null
         if (closed || !gc.recountDue()) return null
+        // 時間は数え直しが実際に走るときだけ取る（数え直す頃でない待ち点に nanoTime を足さない。#1063）
+        val start = System.nanoTime()
         val epoch = gc.recountEpoch()
         val counted = gc.countedBytes()
         if (counted < 0) return null
@@ -1872,9 +1875,10 @@ private class EndiveWasmInstance(override val module: EndiveWasmModule, private 
         val live = result?.liveBytes
         if (live == null) {
             gc.skipRecount(epoch, result?.work ?: 0)
-            return GcRecount(result?.work ?: 0, -1, failed)
+            return GcRecount(result?.work ?: 0, -1, failed, System.nanoTime() - start)
         }
-        return GcRecount(result.work, gc.applyRecount(live, epoch, result.work))
+        val released = gc.applyRecount(live, epoch, result.work)
+        return GcRecount(result.work, released, nanos = System.nanoTime() - start)
     }
 
     /** GC のオブジェクトを作る前に、[bytes] バイトを RAM に数える（`kibi.gc_alloc`。#939）。数えられなければ [WasmTrapKind.OUT_OF_MEMORY] のトラップ */
