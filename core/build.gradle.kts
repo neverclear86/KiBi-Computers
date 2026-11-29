@@ -203,8 +203,10 @@ fun Test.coreTestDefaults(classFilter: (FileTreeElement) -> Boolean = { true }) 
     // 止まったテストのスレッドダンプの要約（ThreadDumpOnTimeout が「#927 ダンプ」で始まる行を出す）も写す（#927）
     // ComponentStackExhaustionLockTest の rewindSweep が毎回出す、巻き戻さずに終わった回・回し直し・探し直しの数の行（「#983 回し直し」。
     // 通った回でも CI のログで頻度が見える）も写す（#983）
+    // スタックの底を掃くテスト（MemoryAccountStackExhaustionTest・TmpFileSystemStackExhaustionTest）が毎回出す、余裕を引いた分け方で
+    // 除いた深さの数の行（「#1043 余裕」。本番と同じ段数の確かめでは落ちていた形が、通った回でどれだけ出たかが見える）も写す（#1043）
     val testLogger = logger
-    val copiedPrefixes = listOf("#868 遅れ", "#916 遅れ", "#927 ダンプ", "#983 回し直し")
+    val copiedPrefixes = listOf("#868 遅れ", "#916 遅れ", "#927 ダンプ", "#983 回し直し", "#1043 余裕")
     addTestOutputListener { descriptor, event ->
         if (copiedPrefixes.any { event.message.startsWith(it) }) testLogger.lifecycle("${descriptor.className} > ${descriptor.name}: ${event.message.trimEnd()}")
     }

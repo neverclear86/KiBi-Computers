@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import pro.ikili.kibicomputers.core.kernel.process.StackHeadroom
 import pro.ikili.kibicomputers.core.runtime.endive.WrittenPagesMemory
+import pro.ikili.kibicomputers.core.testing.STACK_CHECK_SLACK_FRAMES
 import run.endive.wasm.types.MemoryLimits
 import java.time.Duration
 import java.util.concurrent.atomic.AtomicReference
@@ -20,8 +21,9 @@ import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
  * 最後に浅いところで、数えた分をまとめて返し（[WrittenPagesMemory.releaseAll] など。インスタンスを閉じるときと同じ）、
  * プロセス・マシン・サーバー全体の使用量が 0 に戻ることを確かめる。次の 2 つを見る。
  *
- * - 入口の確かめがあること: 確保の直前に、同じ深さで [StackHeadroom.MEMORY_ACCOUNT_FRAMES] 段の確かめが通らなかった深さ
- *   （確保の後でも通らなかった深さ。JIT でフレームが変わった場合を除く）では、確保が必ず断られる
+ * - 入口の確かめがあること: 確保の直前に、同じ深さで [StackHeadroom.MEMORY_ACCOUNT_FRAMES] 段から [STACK_CHECK_SLACK_FRAMES] 段を引いた
+ *   確かめが通らなかった深さ（確保の後でも通らなかった深さ。JIT でフレームが変わった場合を除く）では、確保が必ず断られる。
+ *   余裕を引くのは、JIT の inline で本番の確かめの位置が試験の確かめより浅くなりうるため（#1043）
  * - 確かめた余裕で足りること: 確かめが通った深さでは、確保が最後まで終わるか、何も数えずに断られる。途中で尽きて数えた分が残れば、ずれとして見つかる
  *
  * ホストの関数の本体から入る道（[hostBody]）は、包みの確かめ（[StackHeadroom.HOST_CALL_FRAMES]）が通った後、本体が深くなってから確保に入る。
@@ -65,6 +67,10 @@ class MemoryAccountStackExhaustionTest {
         var status = NOT_RUN
         var lackedBefore = false
         var lackedAfter = false
+
+        /** 余裕を引かない本番と同じ段数の確かめが、確保の前後で通らなかったか（#1043 の前の分け方。除いた深さの数を出すためだけに測る） */
+        var strictLackedBefore = false
+        var strictLackedAfter = false
         var reservedBytes = 0L
         var reservedPages = 0
     }
@@ -104,7 +110,8 @@ class MemoryAccountStackExhaustionTest {
     }
 
     private fun operate(run: Run, f: Fixture) {
-        f.lackedBefore = lacks(StackHeadroom.MEMORY_ACCOUNT_FRAMES)
+        f.strictLackedBefore = lacks(StackHeadroom.MEMORY_ACCOUNT_FRAMES)
+        f.lackedBefore = lacks(LACKING_FRAMES)
         try {
             when (run.op) {
                 Op.WRITE -> f.memory!!.writeByte(0, 1)
@@ -117,16 +124,21 @@ class MemoryAccountStackExhaustionTest {
         } catch (_: StackOverflowError) {
             f.status = REFUSED
         }
-        f.lackedAfter = lacks(StackHeadroom.MEMORY_ACCOUNT_FRAMES)
+        f.lackedAfter = lacks(LACKING_FRAMES)
+        f.strictLackedAfter = lacks(StackHeadroom.MEMORY_ACCOUNT_FRAMES)
     }
 
     private class Result(val used: List<Fixture>, val drifts: List<String>) {
         val completed = used.count { it.status == COMPLETED }
         val refused = used.count { it.status == REFUSED }
 
-        /** 確保の前後で確かめが通らなかった（フレームが変わっていない）深さの数と、そのうち確保が断られなかった深さ */
+        /** 確保の前後で余裕を引いた確かめが通らなかった（フレームが変わっていない）深さの数と、そのうち確保が断られなかった深さ */
         val lacking = used.filter { it.lackedBefore && it.lackedAfter }
         val lackingButCompleted = lacking.count { it.status != REFUSED }
+
+        /** 本番と同じ段数では通らなかったが、余裕を引いた確かめでは通った（#1043 で除いた）深さと、そのうち確保が断られなかった深さ */
+        val excluded = used.filter { it.strictLackedBefore && it.strictLackedAfter && !(it.lackedBefore && it.lackedAfter) }
+        val excludedButCompleted = excluded.count { it.status != REFUSED }
     }
 
     private fun sweep(op: Op, hostBody: Boolean): Result = timeout(Duration.ofSeconds(120)) {
@@ -163,6 +175,10 @@ class MemoryAccountStackExhaustionTest {
         println(
             "#856 $op${if (hostBody) "（ホストの関数の本体）" else ""}: 深さ ${used.size}、通った ${result.completed}、断られた ${result.refused}、" +
                 "確かめが通らない深さ ${result.lacking.size}、うち断られなかった ${result.lackingButCompleted}、ずれた ${drifts.size}",
+        )
+        println(
+            "#1043 余裕 $op${if (hostBody) "（ホストの関数の本体）" else ""}: 余裕を引いた分け方で除いた深さ ${result.excluded.size}、" +
+                "うち断られなかった ${result.excludedButCompleted}",
         )
         drifts.take(10).forEach { println("#856 $op: $it") }
         result
@@ -225,5 +241,8 @@ class MemoryAccountStackExhaustionTest {
         const val POOL_SIZE = 6000
 
         const val RESERVE_BYTES = 64L
+
+        /** 「確かめが通らない深さ」を分ける段数（本番の [StackHeadroom.MEMORY_ACCOUNT_FRAMES] から [STACK_CHECK_SLACK_FRAMES] を引く。#1043） */
+        const val LACKING_FRAMES = StackHeadroom.MEMORY_ACCOUNT_FRAMES - STACK_CHECK_SLACK_FRAMES
     }
 }
