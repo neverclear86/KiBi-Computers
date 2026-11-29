@@ -4,6 +4,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import run.endive.wasm.Parser
 import run.endive.wasm.types.ActiveDataSegment
 import run.endive.wasm.types.ActiveElement
+import run.endive.wasm.types.BlockType
 import run.endive.wasm.types.CodeSection
 import run.endive.wasm.types.DataSection
 import run.endive.wasm.types.ElementSection
@@ -29,8 +30,8 @@ import java.io.ByteArrayInputStream
  * - 各セクションの要素の数が上限以下で、残りのバイト数以下（要素は 1 バイト以上なので、それより多いのは壊れている）
  * - 関数の本体の大きさと、宣言するローカル変数の数
  * - テーブルの最初の要素数
- * - 型の数（rec グループの中の型も 1 つずつ数える）と、struct の型のフィールドの数（型 1 つと、全部の合計。#1009）
- * - GC の型（struct・array）があれば、ランタイムの検証の手間が struct の型の大きさ・即値に比例する命令（具体的な型を名指しする命令と
+ * - 型の数（rec グループの中の型も 1 つずつ数える）と、型 1 つの親の型の数（1 つまで）と、struct の型のフィールドの数（型 1 つと、全部の合計。#1009）
+ * - GC の型（struct・array）があれば、ランタイムの検証の手間が struct の型の大きさ・即値に比例する命令（具体的な型を名指しする命令・値の型が具体的な型のブロックと
  *   `array.new_fixed` など）の手間の合計（#1009。[checkGcWork]）
  *
  * ほかの命令の中身や型の正しさは確かめない（ランタイムの検証に任せる）。
@@ -52,6 +53,9 @@ internal object ModulePrescan {
     private const val SEC_DATA = 11
     private const val SEC_DATA_COUNT = 12
     private const val SEC_TAG = 13
+
+    /** 型 1 つの親の型の数の上限。WebAssembly の仕様（GC）が決める値で、設定にはしない */
+    private const val MAX_SUPER_TYPES = 1
 
     /** [bytes] を確かめる。だめなら [WasmLoadException] */
     @Throws(WasmLoadException::class)
@@ -102,7 +106,7 @@ internal object ModulePrescan {
      *
      * 読み方は Endive 1.2.0 の `Parser.parseTypeSection` と合わせる（ずれると、ここで見た型の並びと Endive が検証する並びが違い、上限が効かなくなる）。
      * 値の型のコードと型の形の識別子は、`readVarUInt32`（最短でない符号化も受け付ける）で読む。
-     * `0x4E` は subtype のベクター、`0x50`・`0x4F` は親の型の番号のベクターと comptype、ほかは comptype だけ。comptype は
+     * `0x4E` は subtype のベクター、`0x50`・`0x4F` は親の型の番号のベクター（仕様どおり 1 つまで。2 つ以上は断る）と comptype、ほかは comptype だけ。comptype は
      * `0x5E`（array）・`0x5F`（struct）・`0x60`（関数）で、ほかは断る（Endive も断る）。読み終わったあとにセクションの読み残しがあれば断る
      * （Endive は section size mismatch で断る）
      */
@@ -114,7 +118,11 @@ internal object ModulePrescan {
         fun subType(head: Long) {
             var form = head
             if (form == 0x50L || form == 0x4FL) {
-                repeat(s.count("親の型", limits.maxTypes)) { s.u32() }
+                // WebAssembly の仕様（GC）は、親の型を 1 つまでにする（sub final? x* comptype の |x*| ≤ 1）。Endive 1.2.0 は 2 つ以上も断らず、
+                // 親の数だけ型の検証（`validateStructSubtype`）・`SubType.hashCode()`・`ValType.heapTypeSubtype` が走るので、仕様どおり断る（#1009）
+                val supers = s.count("親の型", limits.maxTypes)
+                if (supers > MAX_SUPER_TYPES) fail("型 $types の親の型の数 $supers が上限 $MAX_SUPER_TYPES を超える（仕様では親は 1 つまで）")
+                repeat(supers) { s.u32() }
                 form = s.u32()
             }
             when (form) {
@@ -180,13 +188,21 @@ internal object ModulePrescan {
      * 要素の式と offset、データの offset、テーブルの初期値）の全部の命令について、次を足し上げる（struct でない型は 0 と数える）。
      *
      * - 型を名指しする命令（`struct.new`・`struct.new_default`・`struct.get`・`struct.get_s`・`struct.get_u`・`struct.set`・`ref.null`・
-     *   `ref.test`・`ref.cast`（null つきも）・型つきの `select`）: 名指しした型のフィールドの数。`br_on_cast`・`br_on_cast_fail` は、
+     *   `ref.test`・`ref.cast`（null つきも））: 名指しした型のフィールドの数。`br_on_cast`・`br_on_cast_fail` は、
      *   1 つ目の型を 2 回、2 つ目の型を 1 回作るので、その分
+     * - 値の型を即値に持つ命令（型つきの `select` と、ブロックの型が値の型の `block`・`loop`・`if`・`try_table`）: 長い形の
+     *   `(ref null? 具体的な型)` なら、その型のフィールドの数。短い形の抽象の型（funcref・externref・anyref など）は、型の番号が 0 でも
+     *   Endive が resolve しない（`resolvedFunctionTypeId` が立たない）ので 0。ブロックの型が関数の型の番号・空のときも 0
      * - スタックの参照の型を作り直す命令（`ref.as_non_null`・`br_on_null`・`br_on_non_null`）: 即値がなく、どの型かは型の推論をしないと
      *   分からないので、いちばん大きな struct の型のフィールドの数
      * - `array.new_fixed`: 要素の数（1 つで重くできるので、1 つの要素の数にも上限（[ModuleLimits.maxArrayNewFixed]）を置く）
      *
-     * array の型は大きさが決まっている（フィールド 1 つ）ので数えない。関数の型の大きさ（引数・戻り値）とサブタイプの鎖は #1038 で扱う。
+     * array の型は大きさが決まっている（フィールド 1 つ。親の型は [checkTypes] が 1 つまでに絞る）ので数えない。関数の型の大きさ
+     * （引数・戻り値）とサブタイプの鎖は #1038 で扱う。
+     *
+     * Endive 1.2.0 が検証の中で `ValType.resolve` を呼ぶ場所は、`Validator.valType(long)`（型つきの `select` と、`getReturns` のブロックの型）と
+     * `Validator.valType(opcode, typeIdx)`（`ref.null`・`ref.func`・struct と array の命令・`br_on_*`・`ref.as_non_null` など）の 2 つだけ。
+     * `ref.func` は関数の型（#1038）、array の命令は array の型（数えない）。Endive を上げたら `.resolve(` と `valType(` を grep し直す。
      * 届かない場所（`unreachable` の後）も数える（検証はそこも確かめる）。テーブルの初期値は、式を書かないテーブルにも Endive が
      * `ref.null <要素の型>` を補うので、その分も数える。
      *
@@ -236,6 +252,21 @@ internal object ModulePrescan {
 
         /** 型の番号（ヒープの型。抽象の型は負）[heapType] が struct の型なら、そのフィールドの数。ほかは 0 */
         fun fields(heapType: Long): Long = if (heapType in structFields.indices) structFields[heapType.toInt()].toLong() else 0L
+
+        /**
+         * 値の型の id [id] を Endive が `ValType.resolve` するときの手間。Endive は `Builder.build()` が `resolvedFunctionTypeId` を立てた型
+         * （長い形の `(ref null? 具体的な型)`）だけ、参照先の `SubType.hashCode()` を取り直す。短い形の抽象の型（funcref・externref・anyref など）と
+         * 抽象のヒープの型は、型の番号が 0 でも立たないので、0 と数える
+         */
+        fun valTypeWork(id: Long): Long {
+            if (!ValType.isValid(id)) return 0L
+            val resolved = try {
+                ValType.builder().fromId(id).build().resolvedFunctionTypeId()
+            } catch (e: RuntimeException) {
+                return 0L
+            }
+            return if (resolved >= 0) fields(resolved.toLong()) else 0L
+        }
         var work = 0L
         var seen = 0
         fun add(ins: Instruction) {
@@ -246,9 +277,12 @@ internal object ModulePrescan {
                 -> work += fields(ins.operand(0))
                 OpCode.BR_ON_CAST, OpCode.BR_ON_CAST_FAIL -> work += 2 * fields(ins.operand(2)) + fields(ins.operand(3))
                 // 即値は値の型の id（参照の型なら、上位 32 ビットが型の番号）。Endive は 2 つ以上なら resolve の前に断るが、全部数える
-                OpCode.SELECT_T -> for (id in ins.operands()) {
-                    val t = ValType.builder().fromId(id)
-                    if (t.isReference) work += fields(t.typeIdx().toLong())
+                OpCode.SELECT_T -> for (id in ins.operands()) work += valTypeWork(id)
+                // ブロックの型が値の型のとき、Endive の `getReturns` が `ValType.resolve` する（parse は id を作るだけで resolve しない）。
+                // 関数の型の番号・空のブロックの型は、ここでは resolve しない
+                OpCode.BLOCK, OpCode.LOOP, OpCode.IF, OpCode.TRY_TABLE -> {
+                    val blockType = ins.operand(0)
+                    if (BlockType.isValueType(blockType)) work += valTypeWork(BlockType.valueTypeId(blockType))
                 }
                 OpCode.REF_AS_NON_NULL, OpCode.BR_ON_NULL, OpCode.BR_ON_NON_NULL -> work += maxFields
                 OpCode.ARRAY_NEW_FIXED -> {

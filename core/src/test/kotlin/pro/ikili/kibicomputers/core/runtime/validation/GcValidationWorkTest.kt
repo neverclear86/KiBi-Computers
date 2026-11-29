@@ -166,7 +166,8 @@ class GcValidationWorkTest {
 
     @Test
     fun `具体的なstructの型を使う命令は、その型のフィールドの数で数える`() {
-        // %s は 5 フィールド、%t は 1 フィールド。ref.as_non_null などはスタックの型が分からないので、いちばん大きな %s の 5 で数える
+        // %s は 5 フィールド、%t は 1 フィールド。ref.as_non_null などはスタックの型が分からないので、いちばん大きな %s の 5 で数える。
+        // 値の型の block の結果の型も数える（br_on_cast の 15 に block の (ref %s) の 5 で 20、br_on_non_null の 5 に block の (ref %t) の 1 で 6）
         val cases = listOf(
             "(drop (ref.null %s))" to 5,
             "(drop (struct.get %s 0 (local.get 0)))" to 5,
@@ -177,11 +178,29 @@ class GcValidationWorkTest {
             "(drop (ref.cast (ref %s) (local.get 0)))" to 5,
             "(drop (ref.cast (ref null %s) (local.get 0)))" to 5,
             "(drop (select (result (ref null %s)) (local.get 0) (local.get 0) (i32.const 1)))" to 5,
-            "(drop (block (result (ref %s)) (drop (br_on_cast 0 (ref null %s) (ref %s) (local.get 0))) unreachable))" to 15,
-            "(drop (block (result (ref null %s)) (drop (br_on_cast_fail 0 (ref null %s) (ref %s) (local.get 0))) unreachable))" to 15,
+            "(drop (block (result (ref %s)) (drop (br_on_cast 0 (ref null %s) (ref %s) (local.get 0))) unreachable))" to 20,
+            "(drop (block (result (ref null %s)) (drop (br_on_cast_fail 0 (ref null %s) (ref %s) (local.get 0))) unreachable))" to 20,
             "(drop (ref.as_non_null (local.get 1)))" to 5,
             "(drop (block (br_on_null 0 (local.get 1))))" to 5,
-            "(drop (block (result (ref %t)) (br_on_non_null 0 (local.get 1)) unreachable))" to 5,
+            "(drop (block (result (ref %t)) (br_on_non_null 0 (local.get 1)) unreachable))" to 6,
+            // ブロックの型が値の型のとき、Endive は getReturns で resolve する（parse は resolve しない）
+            "(drop (block (result (ref null %s)) unreachable))" to 5,
+            "(drop (block (result (ref %s)) unreachable))" to 5,
+            "(drop (loop (result (ref null %s)) unreachable))" to 5,
+            "(drop (if (result (ref null %s)) (i32.const 1) (then unreachable) (else unreachable)))" to 5,
+            "(drop (try_table (result (ref null %s)) unreachable))" to 5,
+            // 値の型が具体的でないもの・array の型は数えない
+            "(drop (block (result i32) unreachable)) (block unreachable) (loop unreachable)" to 0,
+            "(drop (block (result (ref null %a)) unreachable))" to 0,
+            // 短い形の抽象の参照の型は、型の番号が 0（%s）でも Endive が resolve しないので数えない
+            "(drop (select (result externref) (ref.null extern) (ref.null extern) (i32.const 1)))" to 0,
+            "(drop (select (result funcref) (ref.null func) (ref.null func) (i32.const 1)))" to 0,
+            "(drop (select (result anyref) (ref.null any) (ref.null any) (i32.const 1)))" to 0,
+            "(drop (select (result eqref) (ref.null eq) (ref.null eq) (i32.const 1)))" to 0,
+            "(drop (select (result structref) (ref.null struct) (ref.null struct) (i32.const 1)))" to 0,
+            "(drop (select (result i31ref) (ref.null i31) (ref.null i31) (i32.const 1)))" to 0,
+            "(drop (select (result i32) (i32.const 1) (i32.const 1) (i32.const 1)))" to 0,
+            "(drop (block (result externref) unreachable)) (drop (block (result anyref) unreachable))" to 0,
             // array の型と抽象の型は数えない
             "(drop (ref.null %a)) (drop (ref.null any)) (drop (ref.test (ref %a) (local.get 2)))" to 0,
         )
@@ -349,6 +368,43 @@ class GcValidationWorkTest {
         assertMessage(rejects(wasm, ModuleLimits(maxTotalStructFields = 6)), "フィールドの数の合計", "上限 6")
     }
 
+    /** 型のセクションだけのモジュール（[types] が型のセクションの中身）。型の番号は検証しないので、親の番号は何でもよい */
+    private fun typeModule(vararg types: Int): ByteArray {
+        val header = byteArrayOf(0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00)
+        val body = ByteArray(types.size) { types[it].toByte() }
+        return header + byteArrayOf(1, body.size.toByte()) + body
+    }
+
+    @Test
+    fun `親の型は1つまでで、2つ以上は断る`() {
+        // 型 2 つ: 1 つ目は親なしの struct、2 つ目は sub（0x50）で親が [parents]
+        fun module(vararg parents: Int) = typeModule(2, 0x5F, 1, 0x7F, 0x00, 0x50, parents.size, *parents, 0x5F, 1, 0x7F, 0x00)
+        assertDoesNotThrow { ModulePrescan.check(module(0), ModuleLimits.DEFAULT, null) }
+        assertDoesNotThrow { ModulePrescan.check(module(), ModuleLimits.DEFAULT, null) }
+        assertMessage(rejects(module(0, 0), ModuleLimits.DEFAULT), "型 1 の親の型の数 2", "上限 1")
+        assertMessage(rejects(module(0, 0, 0, 0, 0), ModuleLimits.DEFAULT), "親の型の数 5")
+        // 親の型の数は、親の番号のバイトを読む前に断る（残りのバイトに収まらない数でも、読み間違えない）
+        assertMessage(rejects(typeModule(1, 0x4F, 0x7F), ModuleLimits.DEFAULT), "親の型")
+        // array・関数の型でも同じ（sub 0x50 と final 0x4F）
+        assertMessage(rejects(typeModule(1, 0x4F, 2, 0, 0, 0x5E, 0x7F, 0x00), ModuleLimits.DEFAULT), "親の型の数 2")
+        assertMessage(rejects(typeModule(1, 0x50, 2, 0, 0, 0x60, 0, 0), ModuleLimits.DEFAULT), "親の型の数 2")
+        // rec グループの中の型も同じ
+        assertMessage(rejects(typeModule(1, 0x4E, 1, 0x50, 2, 0, 0, 0x5F, 0), ModuleLimits.DEFAULT), "親の型の数 2")
+    }
+
+    @Test
+    fun `親の型が1つのサブタイプの鎖は通る`() {
+        val wasm = wat(
+            """
+            (module
+              (type %a (sub (struct (field i32))))
+              (type %b (sub %a (struct (field i32) (field i64))))
+              (type %c (sub %b (struct (field i32) (field i64) (field f32))))
+              (func (export "f") (drop (struct.new_default %c))))
+            """.trimIndent(),
+        )
+        assertDoesNotThrow { Program.loadMetered(runtime, wasm, ModuleLimits.DEFAULT) }
+    }
     @Test
     fun `知らない形の型は断る`() {
         // 型のセクション: 型 1 つ、形 0x5D

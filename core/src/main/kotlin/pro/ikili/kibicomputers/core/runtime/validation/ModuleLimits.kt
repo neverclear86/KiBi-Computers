@@ -26,7 +26,8 @@ internal class ModuleLimits(
     val maxArrayNewFixed: Int = 10_000,
     /**
      * ランタイムの検証の手間のうち、型の大きさ・即値に比例する分の上限（仮の値。確定は #251。#1009）。関数の本体と全部の定数式の、
-     * 具体的な struct の型を使う命令（`struct.new`・`struct.get`・`ref.null`・`ref.cast` など。スタックの型を作り直す `ref.as_non_null` などは
+     * 具体的な struct の型を使う命令（`struct.new`・`struct.get`・`ref.null`・`ref.cast`、値の型が `(ref null? 具体的な型)` の型つき `select` と
+     * `block`・`loop`・`if`・`try_table` など。スタックの型を作り直す `ref.as_non_null` などは
      * いちばん大きな struct の型）のフィールドの数と、`array.new_fixed` の要素の数の合計で数える（[ModulePrescan]）。
      *
      * Endive 1.2.0 の検証は、正しいモジュールで 1 単位あたり約 0.15 µs（読み込みで最大 4 回走るので、合わせて約 0.6 µs）、
