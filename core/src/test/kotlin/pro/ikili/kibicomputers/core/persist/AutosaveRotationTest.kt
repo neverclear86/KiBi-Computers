@@ -268,26 +268,23 @@ class AutosaveRotationTest {
     }
 
     /**
-     * [target] を包み、取り出しを [AutosaveCapture] に通す相手（#1035。接続層の `writeIfReady` と同じ形）。
-     * [capture] が `null` を返したら写さなかった扱いで、[transientAt] の tick だけ handle が TRANSIENT を返す
+     * [target] を包み、取り出しを [AutosaveCapture] に通す相手（#1035・#1098。接続層の `writeIfReady` と同じ形）。
+     * handle は包まない（[capture] が [CaptureAttempt.Transient] を返しても、handle は本物の判定のまま。窓は読み直しまでに閉じる）
      */
-    private class CaptureTarget(val target: Target, val capture: CaptureTarget.(FakeMachine) -> Int?) : AutosaveTarget<FakeMachine> by target {
+    private class CaptureTarget(val target: Target, val capture: (FakeMachine) -> CaptureAttempt<Int>) : AutosaveTarget<FakeMachine> by target {
         val transientAt = HashMap<FakeMachine, Int>()
-
-        override fun quiesce(machine: FakeMachine): QuiesceHandle {
-            val inner = target.quiesce(machine)
-            return object : QuiesceHandle {
-                override val readiness: SaveReadiness
-                    get() = if (transientAt[machine] == target.now) SaveReadiness.TRANSIENT else inner.readiness
-
-                override fun close() = inner.close()
-            }
-        }
 
         override fun writeIfReady(machine: FakeMachine, handle: QuiesceHandle): Int {
             if (handle.readiness != SaveReadiness.READY) return AutosaveTarget.NOT_READY
-            return AutosaveCapture.writeOrNotReady(handle) { capture(this@CaptureTarget, machine) }
+            return AutosaveCapture.writeOrNotReady { capture(machine) }
         }
+    }
+
+    /** [machine] を書いたことにして、その回数を返す */
+    private fun Target.written(machine: FakeMachine): CaptureAttempt<Int> {
+        machine.writeCalls++
+        machine.writtenAt = now
+        return CaptureAttempt.Captured(machine.writes)
     }
 
     @Test
@@ -297,16 +294,15 @@ class AutosaveRotationTest {
         val flaky = FakeMachine(0)
         val others = List(5) { FakeMachine(it + 1) }
         var windows = 0
-        val wrapped = CaptureTarget(target) { machine ->
+        lateinit var wrapped: CaptureTarget
+        wrapped = CaptureTarget(target) { machine ->
             if (machine === flaky && windows == 0) {
-                // 取り出しの時に TRANSIENT（止めた後に起こされた待機点型の一瞬。#1020）: 写さず、この tick だけ TRANSIENT
+                // 取り出しの時に TRANSIENT（止めた後に起こされた待機点型の一瞬。#1020）: 写さない
                 windows++
-                transientAt[machine] = target.now
-                null
+                wrapped.transientAt[machine] = target.now
+                CaptureAttempt.Transient
             } else {
-                machine.writeCalls++
-                machine.writtenAt = target.now
-                machine.writes
+                target.written(machine)
             }
         }
         runCycle(rotation, target, listOf(flaky) + others, via = wrapped)
@@ -316,6 +312,38 @@ class AutosaveRotationTest {
         assertEquals(6, rotation.writtenInCycle)
         assertEquals(0, rotation.skippedInCycle)
         assertTrue(others.all { it.writeCalls == 1 })
+    }
+
+    /**
+     * #1098: 2回の取り出しがどちらも別々の一瞬の TRANSIENT で断られ、どちらの後も handle が READY に戻っている順序。
+     * 前は2回目の後の読み直しが READY なので「書いた（0 回）」と数え、写しがないのに列から外していた
+     */
+    @Test
+    fun `別々の窓に2回続けて当たりhandleがREADYのままでも、実際に書くまでwrittenInCycleは増えない`() {
+        val rotation = AutosaveRotation<FakeMachine>(config)
+        val target = Target()
+        val flaky = FakeMachine(0)
+        val results = ArrayList<CaptureAttempt<Int>>()
+        val wrapped = CaptureTarget(target) { machine ->
+            val attempt = if (results.size < 2) CaptureAttempt.Transient else target.written(machine)
+            results += attempt
+            attempt
+        }
+        rotation.startCycle(listOf(flaky))
+        val writtenPerTick = ArrayList<Int>()
+        while (!rotation.isCycleDone) {
+            target.now++
+            rotation.tick(wrapped)
+            writtenPerTick += rotation.writtenInCycle
+            assertTrue(target.now < 100, "一巡しない")
+        }
+        assertEquals(listOf(CaptureAttempt.Transient, CaptureAttempt.Transient), results.take(2))
+        assertEquals(3, results.size, "取り出しは tick ごとに1回（その場で取り直さない）")
+        assertEquals(1, flaky.writeCalls)
+        // tick 1 で止め、tick 2・3 で窓に当たり、tick 4 で書く
+        assertEquals(listOf(0, 0, 0, 1), writtenPerTick, "書いた tick まで writtenInCycle は 0 のまま")
+        assertEquals(1, rotation.writtenInCycle)
+        assertEquals(0, rotation.skippedInCycle)
     }
 
     @Test
@@ -329,15 +357,12 @@ class AutosaveRotationTest {
         val wrapped = CaptureTarget(target) { machine ->
             val age = target.now - machine.quiescedAt
             if (hit.isEmpty() && age >= config.autosaveQuiesceTicks) {
-                // 上限に達した台の最初の取り出しが窓に当たる: 写さず、この tick だけ TRANSIENT
+                // 上限に達した台の最初の取り出しが窓に当たる: 写さない
                 hit += machine
                 hitAt = target.now
-                transientAt[machine] = target.now
-                null
+                CaptureAttempt.Transient
             } else {
-                machine.writeCalls++
-                machine.writtenAt = target.now
-                machine.writes
+                target.written(machine)
             }
         }
         runCycle(rotation, target, machines, via = wrapped)
@@ -351,8 +376,12 @@ class AutosaveRotationTest {
         assertTrue(machines.all { it.writeCalls == 1 })
     }
 
+    /**
+     * 取り出しが TRANSIENT を返し続け、handle は READY のままの台（#1098。電源を入れ直した直後で、handle が止めたときの台、
+     * 取り出しが起動中の今の台を見ている場合など）。延ばすのは上限までで飛ばし、書いたものには数えず、周期は終わる
+     */
     @Test
-    fun `窓に当たり続ける台でも、延ばすのはautosaveQuiesceTicksまでで、周期は終わる`() {
+    fun `handleがREADYのまま窓に当たり続ける台は、2倍のautosaveQuiesceTicksまでに飛ばされ、周期は終わる`() {
         val rotation = AutosaveRotation<FakeMachine>(config)
         val target = Target()
         val flaky = FakeMachine(0)
@@ -360,24 +389,34 @@ class AutosaveRotationTest {
         var calls = 0
         val wrapped = CaptureTarget(target) { machine ->
             if (machine === flaky) {
-                // 取り出しのたびに窓に当たる（READY を見ても、取り出しの時にまた TRANSIENT）
                 calls++
-                transientAt[machine] = target.now
-                null
+                CaptureAttempt.Transient
             } else {
-                machine.writeCalls++
-                machine.writes
+                target.written(machine)
             }
         }
         runCycle(rotation, target, listOf(flaky) + others, via = wrapped, maxTicks = 100)
         assertEquals(0, flaky.writeCalls)
         assertEquals(1, rotation.skippedInCycle, "延ばしても書けない台は飛ばし、次の周期の先頭に回す")
-        assertEquals(5, rotation.writtenInCycle)
-        assertTrue(calls <= config.autosaveQuiesceTicks + 4, "取り出しの回数 $calls")
+        assertEquals(5, rotation.writtenInCycle, "飛ばした台は書いたものに数えない")
+        assertEquals(2 * config.autosaveQuiesceTicks, flaky.closedAt - flaky.quiescedAt, "止めておくのは最長で 2 × autosaveQuiesceTicks")
+        assertEquals(2 * config.autosaveQuiesceTicks, calls, "取り出しは tick ごとに1回")
+        // 次の周期の先頭に回る
+        val order = ArrayList<FakeMachine>()
+        val recording = object : AutosaveTarget<FakeMachine> by target {
+            override fun quiesce(machine: FakeMachine): QuiesceHandle {
+                order += machine
+                return target.quiesce(machine)
+            }
+        }
+        rotation.startCycle(others + flaky)
+        target.now++
+        rotation.tick(recording)
+        assertEquals(flaky, order.first())
     }
 
     @Test
-    fun `READYのまま写せない台（取り出しがいつもnull）は書いたものとして数え、周期が終わる`() {
+    fun `READYのまま待っても写せない台（取り出しがDeclined）は書いたものとして数え、周期が終わる`() {
         val rotation = AutosaveRotation<FakeMachine>(config)
         val target = Target()
         val unsaveable = FakeMachine(0)
@@ -386,14 +425,13 @@ class AutosaveRotationTest {
         val wrapped = CaptureTarget(target) { machine ->
             if (machine === unsaveable) {
                 unsaveableCalls++
-                null
+                CaptureAttempt.Declined
             } else {
-                machine.writeCalls++
-                machine.writes
+                target.written(machine)
             }
         }
         val ticks = runCycle(rotation, target, listOf(unsaveable) + others, via = wrapped)
-        assertEquals(2, unsaveableCalls, "取り直しは1回だけで、次の tick に持ち越さない")
+        assertEquals(1, unsaveableCalls, "取り直さず、次の tick に持ち越さない")
         assertEquals(1, unsaveable.closedAt - unsaveable.quiescedAt, "止めた次の tick に列から外す")
         assertEquals(6, rotation.writtenInCycle)
         assertEquals(0, rotation.skippedInCycle)

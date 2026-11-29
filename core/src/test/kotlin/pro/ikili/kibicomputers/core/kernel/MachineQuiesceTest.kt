@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
@@ -12,8 +13,10 @@ import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.kernel.process.StepResult
 import pro.ikili.kibicomputers.core.persist.AutosaveCapture
 import pro.ikili.kibicomputers.core.persist.AutosaveTarget
+import pro.ikili.kibicomputers.core.persist.CaptureAttempt
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import pro.ikili.kibicomputers.core.persist.SaveReadiness
+import pro.ikili.kibicomputers.core.persist.map
 import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -153,7 +156,7 @@ class MachineQuiesceTest {
             val captures = AtomicInteger()
             val capture = AutosaveCapture.Capture {
                 captures.incrementAndGet()
-                m.captureSnapshot(CapturePolicy.SKIP_IF_TRANSIENT)?.let { 1 }
+                m.captureSnapshotAttempt(CapturePolicy.SKIP_IF_TRANSIENT).map { 1 }
             }
             val entered = CountDownLatch(1)
             val release = CountDownLatch(1)
@@ -167,9 +170,11 @@ class MachineQuiesceTest {
             try {
                 gate.open()
                 h.tickUntilTrue("起こされた step が始まらない") { entered.count == 0L }
+                // 窓の中の断りは、カーネルロックの中の判定で TRANSIENT と分かる（#1098）
+                assertSame(CaptureAttempt.Transient, m.captureSnapshotAttempt(CapturePolicy.SKIP_IF_TRANSIENT))
                 assertEquals(
                     AutosaveTarget.NOT_READY,
-                    AutosaveCapture.writeOrNotReady(handle, capture),
+                    AutosaveCapture.writeOrNotReady(capture),
                     "step を始めた一瞬の取り出しは、書いたものとして数えない",
                 )
                 assertEquals(1, captures.get(), "TRANSIENT なら取り直さない")
@@ -181,7 +186,7 @@ class MachineQuiesceTest {
             h.tickUntilTrue("READY に戻らない") { handle.readiness == SaveReadiness.READY }
             var writes = AutosaveTarget.NOT_READY
             h.tickUntilTrue("写しが取れない") {
-                writes = AutosaveCapture.writeOrNotReady(handle, capture)
+                writes = AutosaveCapture.writeOrNotReady(capture)
                 writes != AutosaveTarget.NOT_READY
             }
             assertEquals(1, writes, "READY に戻った後の取り出しで写す")

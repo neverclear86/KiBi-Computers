@@ -202,9 +202,9 @@ public class DeltaBaseUnavailableException(message: String) : IOException(messag
 public fun interface SnapshotCapturer {
     /**
      * [deltaBase] を基準に取り出す（`null` なら全体）。[retry] なら、止めている間に取り出し済みでも取り出す（取り直し）。
-     * 取り出せなければ `null`
+     * 取り出せなければ、断った理由（#1098。[CaptureAttempt.Transient] は待てば写せる、[CaptureAttempt.Declined] は待っても写せない）
      */
-    public fun capture(deltaBase: DeltaBase?, retry: Boolean): MachineSnapshotSource?
+    public fun capture(deltaBase: DeltaBase?, retry: Boolean): CaptureAttempt<MachineSnapshotSource>
 }
 
 /**

@@ -4,10 +4,12 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
+import pro.ikili.kibicomputers.core.persist.CaptureAttempt
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import pro.ikili.kibicomputers.core.runtime.FakeInstance
 import pro.ikili.kibicomputers.core.runtime.MemoryChunkCounts
@@ -43,6 +45,9 @@ class CaptureCrashedTest {
             assertTrue(h.events.none { it.second == MachineState.CRASHED }, "知らせを配った")
             assertNull(m.captureSnapshot(CapturePolicy.SKIP_IF_TRANSIENT))
             assertNull(m.captureSnapshot(CapturePolicy.KILL_TRANSIENT))
+            // CRASHED は待っても写せない断り（#1098。自動保存は書いたものとして数え、周期を終わらせる）
+            assertSame(CaptureAttempt.Declined, m.captureSnapshotAttempt(CapturePolicy.SKIP_IF_TRANSIENT))
+            assertSame(CaptureAttempt.Declined, m.captureSnapshotAttempt(CapturePolicy.KILL_TRANSIENT))
             assertFalse(m.isSettlingForSave)
             m.close()
         }

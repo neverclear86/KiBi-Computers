@@ -48,6 +48,7 @@ import pro.ikili.kibicomputers.core.persist.MachineSaveStore
 import pro.ikili.kibicomputers.core.persist.PendingSave
 import pro.ikili.kibicomputers.core.persist.QuiesceHandle
 import pro.ikili.kibicomputers.core.persist.RestoreOutcome
+import pro.ikili.kibicomputers.core.persist.map
 import pro.ikili.kibicomputers.core.persist.RestoreQueue
 import pro.ikili.kibicomputers.core.persist.SaveReadiness
 import pro.ikili.kibicomputers.core.persist.WriteResult
@@ -682,12 +683,12 @@ object ServerMachines {
         override fun plannedWrites(machine: CaseBlockEntity): Int = machine.plannedWrites
 
         override fun writeIfReady(machine: CaseBlockEntity, handle: QuiesceHandle): Int =
-            writeIfReady(machine, handle) { machine.captureAndSubmit(CapturePolicy.SKIP_IF_TRANSIENT)?.writes }
+            writeIfReady(machine, handle) { machine.captureAndSubmitAttempt(CapturePolicy.SKIP_IF_TRANSIENT).map { it.writes } }
     }
 
     /**
-     * [AutosaveTarget.writeIfReady] の中身。[capture] は1回の取り出し（写して書き込みに回したらその回数、写さなかったら `null`）。
-     * 本番は `captureAndSubmit(SKIP_IF_TRANSIENT)`。GameTest が取り出しを差し替えて、READY を見た後の一瞬の TRANSIENT（#1020）に
+     * [AutosaveTarget.writeIfReady] の中身。[capture] は1回の取り出し（写して書き込みに回したらその回数、写さなかったら断った理由。#1098）。
+     * 本番は `captureAndSubmitAttempt(SKIP_IF_TRANSIENT)`。GameTest が取り出しを差し替えて、READY を見た後の一瞬の TRANSIENT（#1020）に
      * 当たった形を作るために分けている（#1035）
      */
     internal fun writeIfReady(machine: CaseBlockEntity, handle: QuiesceHandle, capture: AutosaveCapture.Capture): Int {
@@ -701,8 +702,9 @@ object ServerMachines {
         val start = System.nanoTime()
         return try {
             // NBT の世代は、書き終わった完了を受け取ったときに進めて setChanged する（規則 2）。
-            // 取り出しの時に TRANSIENT だった（READY を見た後の一瞬。#1020）なら NOT_READY で次の tick に取り直す（#1035）
-            val writes = AutosaveCapture.writeOrNotReady(handle, capture)
+            // 取り出しの時に TRANSIENT だった（READY を見た後の一瞬。#1020）なら NOT_READY で次の tick に取り直す（#1035）。
+            // 断った理由は取り出しの結果で分け、handle は読み直さない（#1098）
+            val writes = AutosaveCapture.writeOrNotReady(capture)
             if (writes == AutosaveTarget.NOT_READY) Stats.autosaveTransientRetries++
             writes
         } finally {
