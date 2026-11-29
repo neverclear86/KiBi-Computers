@@ -18,8 +18,13 @@ import pro.ikili.kibicomputers.core.runtime.WasmTableBudget
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
 import run.endive.runtime.ByteBufferMemory
+import run.endive.runtime.Instance
 import run.endive.runtime.WasmRuntimeException
+import run.endive.wasm.Parser
+import run.endive.wasm.types.ActiveDataSegment
+import run.endive.wasm.types.Instruction
 import run.endive.wasm.types.MemoryLimits
+import run.endive.wasm.types.OpCode
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.function.IntFunction
@@ -669,6 +674,44 @@ class WrittenPagesMemoryTest {
         m.releaseAll()
         assertEquals(0L, budget.used)
     }
+
+    @Test
+    fun `ROMの区画に初めて書く写しの途中でスタックが尽きたら、数えた分を返して区画はROMのまま`() {
+        // #1046: 数えた後の確保と写し（commit の try の中）で StackOverflowError が入っても、勘定が残らない
+        val budget = Budget(Long.MAX_VALUE)
+        val failure = StackOverflowError("差し込んだ失敗")
+        val chunks = FailAt(1, failure)
+        val m = WrittenPagesMemory(MemoryLimits(1, 1), budget, chunkFactory = chunks)
+        // データセグメント（16 番地に "hello"）で 0 番の区画を ROM にする。ROM の区画の確保は chunkFactory を通らない
+        val segment = ActiveDataSegment(0, listOf(Instruction(0, OpCode.I32_CONST, longArrayOf(16))), "hello".toByteArray())
+        m.initialize(emptyInstance(), arrayOf(segment))
+        assertEquals(1, m.romChunks)
+        assertEquals(0, chunks.calls)
+        assertEquals(table, budget.used)
+        val e = assertThrows<StackOverflowError> { m.writeByte(100, 1) }
+        assertSame(failure, e)
+        assertEquals(1, chunks.calls)
+        // 数えた 4 KiB は返り、区画は読み取り専用の ROM のまま中身が残る
+        assertEquals(table, budget.used)
+        assertEquals(0, m.writtenChunks)
+        assertEquals(0 to 0, m.chunkCounts())
+        assertEquals("hello", String(m.readBytes(16, 5)))
+        assertEquals(0, m.read(100).toInt())
+        // 次の書き込みは成功し、ROM の中身を写して 1 回だけ数える
+        m.writeByte(100, 1)
+        m.writeByte(200, 2)
+        assertEquals(1, m.writtenChunks)
+        assertEquals(1 to 1, m.chunkCounts())
+        assertEquals("hello", String(m.readBytes(16, 5)))
+        assertEquals(1, m.read(100).toInt())
+        assertEquals(table + chunk, budget.used)
+        m.releaseAll()
+        assertEquals(0L, budget.used)
+    }
+
+    /** データセグメントの定数式（i32.const）を評価するためだけの、何もないモジュールのインスタンス */
+    private fun emptyInstance(): Instance =
+        Instance.builder(Parser.parse(byteArrayOf(0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00))).build()
 
     @Test
     fun `commitRangeの途中で区画の確保が落ちたら、入れた区画だけを数えに入れて残りを返す`() {
