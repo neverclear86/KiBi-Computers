@@ -29,12 +29,18 @@ import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 class WasiP1CwdProgramTest {
     private val limit = Duration.ofSeconds(60)
 
-    private fun load(name: String): Program {
-        val bytes = requireNotNull(javaClass.getResourceAsStream("/kibicomputers/wasm/$name")) { "$name がリソースにない" }.use { it.readBytes() }
-        return SharedPrograms.load(bytes)
-    }
+    private fun bytes(name: String): ByteArray =
+        requireNotNull(javaClass.getResourceAsStream("/kibicomputers/wasm/$name")) { "$name がリソースにない" }.use { it.readBytes() }
+
+    private fun load(name: String): Program = SharedPrograms.load(bytes(name))
 
     private val cwdProgram: Program by lazy { load("cwd-wasi.wasm") }
+
+    /**
+     * 燃料を計測し、待機点に変換した cwd_wasi（製品の `Machine.exec` と同じ形）。
+     * 計測するプロセスは、マシンの燃料が 0 から始まり最初の tick で補充されるまで、ゲストのコードを 1 命令も動かさない（#1115）
+     */
+    private val meteredCwdProgram: Program by lazy { SharedPrograms.loadMetered(bytes("cwd-wasi.wasm"), WasiP1.WAIT_IMPORTS) }
 
     private fun Machine.setUpRoot() = run {
         vfs.mount(VfsPath.ROOT, TestMemoryFileSystem(), readOnly = false, source = "test:root")
@@ -118,18 +124,19 @@ class WasiP1CwdProgramTest {
             m.setUpRoot()
             val output = m.newStream(64 * 1024)
             val options = SpawnOptions(
-                allowUnmetered = true,
                 args = listOf("cwd-wasi", "fallback", "/home/user"),
                 cwd = "/home/user",
                 stdio = StdioSpec(StdioSource.Closed, StdioSource.Object(output, HandleRights.WRITE), StdioSource.Closed),
                 fds = SpawnOptions.ROOT_PREOPEN,
             )
-            // 起動して、プログラムが環境変数を読む前に cwd のディレクトリを消す（待機点型は tick を進めるまで動かない）
-            val pid = run {
-                m.spawn(cwdProgram, WasiP1Driver(cwdProgram.module), options).also {
-                    m.vfs.removeDirectory(VfsPath.parse("/home/user"))
-                }
-            }
+            // 起動して、プログラムが環境変数を読む前に cwd のディレクトリを消す。
+            // 燃料を計測するプログラムは、マシンの燃料が 0 から始まり最初の tick で補充されるまで動かない（KernelState.fuel・FuelAccount）
+            // ので、spawn と最初の tick の間に cwd を消せる。計測しないプログラムは、spawn の直後に専用のスレッドで（tick を待たずに）
+            // 動き出し、消す前に chdir を済ませることがあるので、この並びにできない（#1115）
+            val pid = m.spawn(meteredCwdProgram, WasiP1Driver(meteredCwdProgram.module), options)
+            m.vfs.removeDirectory(VfsPath.parse("/home/user"))
+            // 燃料を 1 単位でも渡していれば数えるので、ゲストがまだ動いていないことを数えた値で確かめる
+            assertEquals(0L, h.scheduler.fuelConsumedTotal, "最初の tick の前にゲストが動いた")
             eventually(20_000, "終わらない") {
                 h.scheduler.tick()
                 m.stateOf(pid).isTerminal
