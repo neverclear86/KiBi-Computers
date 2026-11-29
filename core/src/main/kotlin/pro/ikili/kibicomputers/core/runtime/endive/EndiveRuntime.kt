@@ -33,6 +33,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
 import pro.ikili.kibicomputers.core.runtime.WasmValueType
 import pro.ikili.kibicomputers.core.runtime.fuel.GcCosts
+import pro.ikili.kibicomputers.core.runtime.validation.CompileWork
 import pro.ikili.kibicomputers.core.runtime.validation.LoadDeadline
 import run.endive.compiler.InterpreterFallback
 import run.endive.compiler.MachineFactoryCompiler
@@ -131,12 +132,20 @@ public class EndiveRuntime internal constructor(
      * その半分（から、このモジュールのパースと検証に使った時間を引いたもの）と [COMPILE_RETRY_BUDGET_NANOS] の小さい方に収める（[retryBudget]。#446）
      */
     @Throws(WasmLoadException::class)
-    override fun load(bytes: ByteArray, timeLeftNanos: Long): WasmModule {
+    override fun load(bytes: ByteArray, timeLeftNanos: Long): WasmModule = load(bytes, timeLeftNanos, Long.MAX_VALUE)
+
+    /**
+     * [maxCompileWork] は、コンパイルの手間の上限（#1079。[CompileWork]）。パースと検証の後、コンパイルに入る前に見積もり、超えれば
+     * [WasmLoadException] で断る（コンパイルは途中で止められないので、入る前に断る）。インタプリタに回す関数（SIMD を使う関数）と、
+     * モジュール全体をインタプリタで動かすときは数えない。`Long.MAX_VALUE` なら見積もらない
+     */
+    @Throws(WasmLoadException::class)
+    override fun load(bytes: ByteArray, timeLeftNanos: Long, maxCompileWork: Long): WasmModule {
         val start = clock()
         val interpreted = parseModule(bytes)
         if (!compile) return interpreted
         val budget = retryBudget(timeLeftNanos, clock() - start)
-        val compiled = compileModule(interpreted.module, budget, moduleLabel(bytes))
+        val compiled = compileModule(interpreted.module, budget, maxCompileWork, moduleLabel(bytes))
         // コンパイルできなければ、インタプリタで動かす（パースと検証は通っているので、動かせる WASM を断らない）
         val module = compiled.module ?: return interpreted.also { it.interpreterUse = compiled.use }
         // パースした命令の列（module）はここで手放す。持つのは関数の本体を除いたモジュール（インタプリタで動かす関数の本体は残る）と
@@ -211,7 +220,8 @@ public class EndiveRuntime internal constructor(
      * インタプリタに回す関数がなければ、JVM のメソッドの上限を超える関数は、Endive がその関数だけインタプリタに回す
      * （[InterpreterFallback.SILENT]。#680）。回す関数を決めて渡すと、Endive の制約でこの自動の切り替えを使えない（[InterpreterFallback.FAIL]）ので、
      * 失敗の例外から大きすぎる関数を読み取って足し、やり直す（[compileWithFallback]。#446）。
-     * [budgetNanos] は、[MAX_COMPILE_RETRIES] 回を超えるやり直しに掛ける時間の上限（[retryBudget]）。
+     * [budgetNanos] は、[MAX_COMPILE_RETRIES] 回を超えるやり直しに掛ける時間の上限（[retryBudget]）。[maxCompileWork] はコンパイルの手間の上限
+     * （#1079。SIMD を使う関数を決めた後、コンパイルの前に [CompileWork] で見積もる）。
      *
      * ただし、例外処理（タグ）を使うモジュールでは、関数ごとにインタプリタとコンパイルしたコードを混ぜない
      * （混ぜると、Lua のコルーチンの戻り値が欠けるなど、結果が変わった。#341）。1つでもコンパイルできない関数があれば、
@@ -222,7 +232,7 @@ public class EndiveRuntime internal constructor(
      *
      * [label] は、ログでモジュールを見分ける名前（[moduleLabel]。出すときだけ作る）。
      */
-    private fun compileModule(module: EndiveModule, budgetNanos: Long, label: () -> String): Compilation {
+    private fun compileModule(module: EndiveModule, budgetNanos: Long, maxCompileWork: Long, label: () -> String): Compilation {
         val mixable = module.tagSection().map { it.tagCount() == 0 }.orElse(true) && module.importSection().count(ExternalType.TAG) == 0
         val simd = simdFunctions(module)
         val describe = { functions: Set<Int> -> describeFunctions(functions, functionNames(module)) }
@@ -238,6 +248,8 @@ public class EndiveRuntime internal constructor(
             }
             return Compilation.whole(InterpreterReason.SIMD_WITH_EXCEPTIONS)
         }
+        // コンパイルは途中で止められないので、手間が上限を超えるなら入る前に断る（#1079）
+        if (maxCompileWork != Long.MAX_VALUE) CompileWork.check(module, simd, maxCompileWork)
         val imported = module.importSection().count(ExternalType.FUNCTION)
         val defined = imported until imported + module.codeSection().functionBodies().size
         val result = compileWithFallback(simd, mixable, defined, { largeFunctions(module) }, clock, budgetNanos, label, describe) { interpreted ->

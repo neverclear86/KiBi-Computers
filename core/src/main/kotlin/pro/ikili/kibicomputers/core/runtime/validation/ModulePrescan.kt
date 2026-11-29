@@ -214,7 +214,8 @@ internal object ModulePrescan {
      *
      * 数えるのは検証の手間だけ。検証の後のコンパイル（`MachineFactoryCompiler`。`Emitters.valType` が `resolve` する）と `WasmAnalyzer` には、
      * ここで 0 と数えるふつうの命令（`drop`・`local.tee`・`select`・`ref.is_null`・値を運ぶ分岐・`table.get`・`table.set`・`table.grow`・
-     * `table.fill`）で、同じ「struct の型の大きさ × 命令の数」の手間が残る（#1079）
+     * `table.fill`）で、同じ「struct の型の大きさ × 命令の数」の手間が残る。そちらは、パースと検証の後、コンパイルに入る前に
+     * [CompileWork] が見積もって断る（#1079。[ModuleLimits.maxCompileWork]）
      */
     private fun checkGcWork(bytes: ByteArray, limits: ModuleLimits, deadline: LoadDeadline?) {
         var types: TypeSection? = null

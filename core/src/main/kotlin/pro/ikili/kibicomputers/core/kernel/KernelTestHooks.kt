@@ -67,6 +67,13 @@ internal class KernelTestHooks {
     @Volatile
     var afterFuelWait: ((Machine, Int) -> Unit)? = null
 
+    /**
+     * スレッドを持つプロセスが燃料切れの処理（ProcessRunner の `onFuelExhausted`）で次の手持ちを受け取り、状態を戻した後
+     * （カーネルロックの外。プロセスのスレッド。#1085）。待っている間に `WAITING_FUEL` にした状態が戻ったかを確かめるのに使う
+     */
+    @Volatile
+    var afterFuelExhaustedGrant: ((Machine, Int) -> Unit)? = null
+
     /** プロセスがコンソールの TTY に書いた後・自分のスレッドで表示デバイスに書く前（#419。カーネルロックの外） */
     @Volatile
     var beforeConsoleFlush: ((Machine, Int) -> Unit)? = null

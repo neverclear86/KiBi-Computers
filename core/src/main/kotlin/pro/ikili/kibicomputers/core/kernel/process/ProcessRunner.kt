@@ -807,18 +807,21 @@ internal class ProcessRunner(private val machine: Machine) {
      * （[Machine.addFuelWaiterLocked]。#742、ADR 0047）。燃料待ちから起こされた後に取れなかったときは、スライスを使っていないので前側に入れる
      * （後ろのままだと、起こされても取れなかった側が毎回後ろに回る）
      *
-     * [yielded] は、スライスを使い切って譲った直後に取り直すところ（スレッドを持つ待ち手）。最初の1回で、燃料待ちを起こすのが
-     * 待ち手で止まっていたら（[Machine.isFuelWakeBlockedLocked]。#956）、燃料が残っていても取らずに燃料待ちの列の後ろに並ぶ
+     * [queued] は、呼んだ側がもう燃料待ちの列に入れ、許可と CPU を返したところ（スライスを使い切って譲ったときに、燃料待ちを起こすのが
+     * 待ち手で止まっていた。[onFuelExhausted]、#956、#1085）。最初の1回は CPU を取りに行かず、燃料待ちの列で起こされるのを待つ
      */
     private fun acquireCpu(
         rt: ProcessRuntime,
         precheck: (() -> Boolean)?,
         afterSlice: Boolean = false,
-        yielded: Boolean = false,
+        queued: Boolean = false,
         onNoFuelLocked: (() -> Unit)? = null,
     ): Long? {
         var behindCpu = afterSlice
-        var deferToBlocked = yielded
+        if (queued) {
+            awaitFuelWake(rt)
+            behindCpu = false
+        }
         while (true) {
             if (!rt.holdsCpu) {
                 try {
@@ -838,13 +841,6 @@ internal class ProcessRunner(private val machine: Machine) {
                 machine.fuelAccount.refill(observed)
                 when {
                     precheck != null && !precheck() -> Outcome.REARM
-                    deferToBlocked && machine.isFuelWakeBlockedLocked() -> {
-                        // 譲った直後で、燃料待ちを起こすのが待ち手で止まっている（#956）: 止まった待ち手とその後ろは、スレッドが外れるまで
-                        // CPU の待ち行列にいない。ここで燃料を取ると、譲ったのに CPU を取り直して続けて動き、止まっている間のスライスを
-                        // ひとり占めする（燃料が残っていても、列の後ろに並んで順番を待つ）。燃料がないのではないので、onNoFuelLocked は呼ばない
-                        enqueueFuelWaitLocked(rt, threadless = false, behindCpu = true)
-                        Outcome.NO_FUEL
-                    }
                     tryGrantLocked(rt, observed, threadless = false, behindCpu)?.also { grant = it } == null -> {
                         onNoFuelLocked?.invoke()
                         Outcome.NO_FUEL
@@ -855,17 +851,20 @@ internal class ProcessRunner(private val machine: Machine) {
             if (outcome == Outcome.GO) return grant
             releasePermitAndCpu(rt)
             if (outcome == Outcome.REARM) return null
-            try {
-                waitForFuel(rt)
-                behindCpu = false
-                deferToBlocked = false
-                hooks.afterFuelWait?.invoke(machine, rt.pid)
-            } catch (e: Throwable) {
-                // 起こされた（CPU の位置を予約された）後に止められたら、CPU に着かないので予約を外す（#742）
-                machine.cpu.cancelReservation(rt)
-                if (e is InterruptedException) throw ProcessKilledException(e)
-                throw e
-            }
+            awaitFuelWake(rt)
+            behindCpu = false
+        }
+    }
+
+    /** 燃料待ちの列で起こされるのを待つ（[acquireCpu]）。起こされた（CPU の位置を予約された）後に止められたら、CPU に着かないので予約を外す（#742） */
+    private fun awaitFuelWake(rt: ProcessRuntime) {
+        try {
+            waitForFuel(rt)
+            hooks.afterFuelWait?.invoke(machine, rt.pid)
+        } catch (e: Throwable) {
+            machine.cpu.cancelReservation(rt)
+            if (e is InterruptedException) throw ProcessKilledException(e)
+            throw e
         }
     }
 
@@ -1033,10 +1032,20 @@ internal class ProcessRunner(private val machine: Machine) {
      * マシンの燃料が残っていれば（スライスを使い切っただけ。#47）、CPU を返して FIFO の後ろに並び直す。状態は変えない（燃料を待つのではない）。
      * ただし、CPU を取り直したときにその tick の燃料がもう残っていない（か一時停止）なら、そこから先は燃料を待つので、
      * `WAITING_FUEL` にして `fuelBlockingWaits` に数えてから待つ（譲った回数の `fuelYields` にも数えたまま）。
-     * 残っていない（か一時停止）なら、`WAITING_FUEL` にして次の tick の補充（か再開）を待つ
+     * 残っていない（か一時停止）なら、`WAITING_FUEL` にして次の tick の補充（か再開）を待つ。
+     *
+     * 譲るときに燃料待ちを起こすのが待ち手で止まっていたら（[Machine.isFuelWakeBlockedLocked]。#956）、CPU を返す前に燃料待ちの列の後ろに並ぶ
+     * （待機点型が巻き戻して譲るときと同じ。[waitFuelUnwound]）。止まった待ち手とその後ろはスレッドが外れるまで CPU の待ち行列にいないので、
+     * CPU の待ち行列に並ぶと、すぐに取り直して止まっている間のスライスをひとり占めする（#956）。並ぶ位置は譲った時点で決める（#1085）:
+     * 以前は CPU を取り直した後に、まだ止まっていれば列の後ろに並んだので、譲った時点で CPU の待ち行列にいた側がその tick の最後の
+     * スライスを使い切って先に列の後ろへ入ると、その後ろに回り、毎 tick 後ろに回って取り分が 1 スライスに偏った。
+     * 燃料がないのではないので、並んだ時点では `WAITING_FUEL` にせず `fuelBlockingWaits` にも数えない。数えるのは、燃料待ちを起こす側が
+     * 燃料がなくて起こせなかったとき（[Machine.wakeFuelWaitersLocked]。次の tick の補充までスレッドを持って待つ）と、起こされた後に取れなかったとき（そこで数える）。
+     * どちらで数えても、同じ待ちを二重には数えない（[ProcessRuntime.fuelQueuedYieldCounted]）
      */
     private fun onFuelExhausted(rt: ProcessRuntime, instance: WasmInstance, remaining: Long): Long {
         var waitingFuel = false
+        var queued = false
         val previous = lock.withLockValue {
             verifyInstanceLocked(rt, instance)
             if (rt.killed) throw ProcessKilledException()
@@ -1048,11 +1057,24 @@ internal class ProcessRunner(private val machine: Machine) {
             // ここまでの入口の確かめで、このロックの区間を放すだけの余裕はあるので、尽きたらロックを放して StackOverflowError が上がる
             StackHeadroom.ensure(StackHeadroom.FUEL_YIELD_FRAMES)
             val yielding = yieldingLocked(remaining)
+            // CPU を持っている間は、最後に補充した tick が手持ちを渡した tick（FuelAccount）。giveBack で書き換わる前に読む
+            val grantedTick = machine.fuelAccount.lastRefillTick
             giveBackLocked(remaining)
             scheduler.deactivate(rt)
             val prev = rt.process.state
             if (yielding) {
                 scheduler.fuelYields.incrementAndGet()
+                // 書き戻して起こした後で、起こすのが待ち手で止まっていれば、CPU を返す前に燃料待ちの列の後ろに並ぶ（#956、#1085）。
+                // 止めた待ち手のスレッドが外れると、列の順に起こされて CPU の位置を予約する
+                if (machine.isFuelWakeBlockedLocked()) {
+                    enqueueFuelWaitLocked(rt, threadless = false, behindCpu = true)
+                    rt.fuelQueuedYield = true
+                    rt.fuelQueuedYieldCounted = false
+                    machine.countYieldQueueLocked()
+                    queued = true
+                    // 手持ちを渡した後に tick が進んでいたら、ディスパッチャーがその tick の列を見終えた後かもしれないので、見直させる（#396）
+                    if (now != grantedTick) scheduler.dispatcher.signal()
+                }
             } else {
                 // 数えてから状態を変える（ロックを外して数えると、WAITING_FUEL を見た側がまだ数えていない値を読む）
                 scheduler.fuelBlockingWaits.incrementAndGet()
@@ -1063,16 +1085,26 @@ internal class ProcessRunner(private val machine: Machine) {
         }
         releasePermitAndCpu(rt)
         // その tick の最後のスライスを使い切った（譲るのではない）なら、取れなければ燃料待ちの列の後ろに並ぶ（#742）。
-        // 譲ったときは CPU の待ち行列の後ろに回るので、そこで燃料がないと分かったら、CPU の待ち行列にいたほかの待ち手と同じく前側に入る
-        val grant = acquireCpu(rt, precheck = null, afterSlice = waitingFuel, yielded = !waitingFuel) {
+        // 譲ったときは CPU の待ち行列の後ろに回るので、そこで燃料がないと分かったら、CPU の待ち行列にいたほかの待ち手と同じく前側に入る。
+        // 譲るときに燃料待ちの列に並んだ（queued）なら、起こされるのを待ってから取る
+        val grant = acquireCpu(rt, precheck = null, afterSlice = waitingFuel, queued = queued) {
             // 譲った後、CPU を取り直したら燃料が残っていなかった: ここから次の tick（か再開）を待つ
+            // 列で待っている間に、起こせないまま数え済み（[Machine.wakeFuelWaitersLocked]）なら、二重に数えない
             if (!waitingFuel) {
                 waitingFuel = true
-                scheduler.fuelBlockingWaits.incrementAndGet()
-                rt.process.state = ProcessState.WAITING_FUEL
+                if (!rt.fuelQueuedYieldCounted) {
+                    rt.fuelQueuedYieldCounted = true
+                    scheduler.fuelBlockingWaits.incrementAndGet()
+                    rt.process.state = ProcessState.WAITING_FUEL
+                }
             }
         }!!
-        lock.withLockValue { rt.process.state = previous }
+        lock.withLockValue {
+            rt.fuelQueuedYield = false
+            rt.fuelQueuedYieldCounted = false
+            rt.process.state = previous
+        }
+        hooks.afterFuelExhaustedGrant?.invoke(machine, rt.pid)
         return grant
     }
 
