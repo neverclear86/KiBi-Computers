@@ -31,7 +31,10 @@ import run.endive.runtime.WasmStruct
  * 区切りの間に WASM を動かしてはいけない（まだ見ていないものへの参照を見終わったものへ移されると、数え落として勘定を下げすぎる）。
  * 上限（[maxWork]）は区切っても全体の合計で効かせ、先にまとめて引く分（グローバル・テーブルの走査・オブジェクトのスロット）は、
  * 引くのは最初の 1 回、走査は区切りをまたいでよい（まだ走査していない分は [progress] に入れない）。
- * 1 つの区切りの手間は、渡した分と、オブジェクト 1 つの [OBJECT_WORK]・根 1 つの分の和までしか超えない（大きな配列・struct・テーブルも途中で止まる）
+ * 1 つの区切りの手間は、渡した分と、オブジェクト 1 つの [OBJECT_WORK]・根 1 つの分の和までしか超えない（大きな配列・struct・テーブルも途中で止まる）。
+ * 作業の列から取り出したものが、もう訪れたもの（同じオブジェクトを指す参照）や `extern.convert_any` の包みのときも、取り出し 1 回で 1 の手間に数える
+ * （[revisits]。数えないと、同じオブジェクトを指す参照を大量に持つ配列の取り出しが、1 つの区切りの中で全部終わってしまう）。
+ * これは上限（[maxWork]）には入れない（上限は、確保した量から見積もった、辿るスロットとオブジェクトの手間の見積もり）。燃料の課金と区切りには入る
  */
 internal class GcLiveCount private constructor(
     private val instance: Instance,
@@ -47,6 +50,12 @@ internal class GcLiveCount private constructor(
 
     /** 辿った手間（燃料の課金に使う。先にまとめて引いた分を含む） */
     private var work = 0L
+
+    /**
+     * 作業の列から取り出したが、新しく数えなかったもの（もう訪れたもの・`extern.convert_any` の包み）の数。1 つ 1 の手間で、
+     * [progress]・[totalWork] には入るが、上限（[maxWork]）には入れない
+     */
+    private var revisits = 0L
 
     /** 先にまとめて引いたが、まだ走査していない手間（グローバル・テーブルの走査・途中まで見たオブジェクトのスロット） */
     private var deferred = 0L
@@ -73,18 +82,18 @@ internal class GcLiveCount private constructor(
     private enum class Stage { START, ROOTS, GLOBALS, TABLES, DONE }
 
     /** 進んだ手間（辿った手間から、先に引いてまだ走査していない分を除いたもの。区切りに使う） */
-    val progress: Long get() = work - deferred
+    val progress: Long get() = work - deferred + revisits
 
     /** 辿った手間（やめたときも、そこまでの分。先にまとめて引いた分を含む） */
-    val totalWork: Long get() = work
+    val totalWork: Long get() = GcCosts.saturatedAdd(work, revisits)
 
     /** 終わったか（辿り終えたか、やめた） */
     val done: Boolean get() = finished || aborted
 
     /** 終わった結果（終わる前は `null`）。やめたら [Result.liveBytes] が `null` */
     fun result(): Result? = when {
-        aborted -> Result(null, work)
-        finished -> Result(live, work)
+        aborted -> Result(null, totalWork)
+        finished -> Result(live, totalWork)
         else -> null
     }
 
@@ -142,7 +151,10 @@ internal class GcLiveCount private constructor(
         when (obj) {
             is WasmI31Ref -> Unit
             // `extern.convert_any` が包んだもの: 包みは数えず（確保のときも数えない）、中身を辿る
-            is WasmExternRef -> obj.objectValue()?.let { pending.addLast(it) }
+            is WasmExternRef -> {
+                revisits++
+                obj.objectValue()?.let { pending.addLast(it) }
+            }
             is WasmStruct -> visitStruct(obj)
             is WasmArray -> visitArray(obj)
             else -> aborted = true
@@ -150,7 +162,10 @@ internal class GcLiveCount private constructor(
     }
 
     private fun visitStruct(s: WasmStruct) {
-        if (!seen.add(s)) return
+        if (!seen.add(s)) {
+            revisits++
+            return
+        }
         val bytes = layout.structBytes(s.typeIdx())
         val n = s.fieldCount()
         if (bytes < 0 || !charge(OBJECT_WORK)) {
@@ -166,7 +181,10 @@ internal class GcLiveCount private constructor(
     }
 
     private fun visitArray(a: WasmArray) {
-        if (!seen.add(a)) return
+        if (!seen.add(a)) {
+            revisits++
+            return
+        }
         val bytes = layout.arrayBytes(a.typeIdx(), a.length())
         val refs = a.elementRefs()
         if (bytes < 0 || !charge(OBJECT_WORK)) {

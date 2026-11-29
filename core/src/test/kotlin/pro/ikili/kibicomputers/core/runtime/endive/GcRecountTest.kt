@@ -330,7 +330,8 @@ class GcRecountTest {
         val cases = listOf(
             // 鎖の 20 個を指すグローバル（根は 1 つ）
             Triple("push", 20L, 20 * cellWork),
-            Triple("cycle", null, cellWork),
+            // 自分を指す参照の取り出しは、もう訪れたものなので新しく数えないが、取り出し 1 回で手間 1（#1095）
+            Triple("cycle", null, cellWork + 1),
             // externref の包みは数えず、中身を辿る
             Triple("ext", null, cellWork),
             // i31ref のグローバルは辿るものがない

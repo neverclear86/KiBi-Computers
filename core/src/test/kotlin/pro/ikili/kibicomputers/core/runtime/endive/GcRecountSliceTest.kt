@@ -57,6 +57,8 @@ class GcRecountSliceTest {
                       (array.set %r (local.get %a) (local.get %n) (call %cell (ref.null any)))
                       (br_if %l (local.get %n)))
                     (global.set %arr (local.get %a)))
+                  (func (export "same") (param %n i32)
+                    (global.set %arr (array.new %r (call %cell (ref.null any)) (local.get %n))))
                   (func (export "fill") (param %n i32)
                     (loop %l
                       (local.set %n (i32.sub (local.get %n) (i32.const 1)))
@@ -118,6 +120,16 @@ class GcRecountSliceTest {
     fun `大きな参照の配列1本も、要素の途中で区切って続ける`() {
         compare(budget = 64, minSlices = 1_000) { inst ->
             inst.call("array", 20_000)
+            inst.call("garbage", 2_000)
+        }
+    }
+
+    @Test
+    fun `同じオブジェクトを指す参照ばかりの配列も、取り出しを手間に数えて区切る`() {
+        // 要素は 1 つのオブジェクトを指す参照ばかり。2 つ目以降の取り出しは新しく数えないが、1 回で 1 の手間に数えるので、
+        // 取り出しの全部が 1 つの区切りの中で終わらない（許可を持つ時間が要素の数に比例しない）
+        compare(budget = 64, minSlices = 500) { inst ->
+            inst.call("same", 20_000)
             inst.call("garbage", 2_000)
         }
     }

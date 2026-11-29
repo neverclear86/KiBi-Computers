@@ -10,7 +10,10 @@ package pro.ikili.kibicomputers.core.kernel.sched
  * （1 台だけの大きなマシンが数え直せなくならないように）。
  *
  * 当たったものは、当たった順に並ぶ（[tryReserve] の `ticket`）。先に並んだものが数えられるまで、後から来たものは空いていても数えない
- * （小さい数え直しが追い越し続けて、大きい数え直しの台がいつまでも待たないように）。並んだまま数え直しをやめるときは [cancel] で外す。
+ * （小さい数え直しが追い越し続けて、大きい数え直しの台がいつまでも待たないように）。ただし、上限の [SMALL_DIVISOR] 分の 1 以下の小さい数え直しは、
+ * 上限に収まれば、列に並んだものを追い越して数える（重い台が列にいる間、関係のない軽い台の待ち点が、重い数え直しが終わるまで秒〜十秒単位で
+ * 止まらないように。小さいものは数個の区切りで終わり、途中の状態もすぐ返るので、列の先頭を待たせる時間は短い）。
+ * 並んだまま数え直しをやめるときは [cancel] で外す。
  *
  * どのスレッドから呼んでもよい（末端のロック。カーネルロックの中からも呼ぶ）
  *
@@ -29,7 +32,9 @@ internal class GcRecountHeapBudget(private val limit: () -> Long) {
     @Synchronized
     fun tryReserve(bytes: Long, ticket: Any): Boolean {
         val ahead = waiting.firstOrNull()
-        if (walks > 0 && ((ahead != null && ahead !== ticket) || reservedBytes + bytes > limit())) {
+        val max = limit()
+        val overtaken = ahead != null && ahead !== ticket && bytes > max / SMALL_DIVISOR
+        if (walks > 0 && (overtaken || reservedBytes + bytes > max)) {
             if (!waiting.any { it === ticket }) waiting.addLast(ticket)
             return false
         }
@@ -77,5 +82,10 @@ internal class GcRecountHeapBudget(private val limit: () -> Long) {
         val m = maxWalks
         maxWalks = walks
         return m
+    }
+
+    companion object {
+        /** 上限のこの分の 1 以下の見積もりの数え直しは、列に並んだものを追い越して数える */
+        const val SMALL_DIVISOR: Long = 64
     }
 }

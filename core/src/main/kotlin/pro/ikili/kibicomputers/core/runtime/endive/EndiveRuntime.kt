@@ -1899,7 +1899,10 @@ private class EndiveWasmInstance(override val module: EndiveWasmModule, private 
         @Volatile
         private var discarded = false
 
-        // 訪れたものの集合（IdentityHashMap。1 つ 12〜36 バイト）と作業の列は、オブジェクト 1 つ（最小 64 バイトで数える）に 32 バイトほどで見積もる
+        // 訪れたものの集合（IdentitySet）と作業の列は、オブジェクト 1 つ（最小 64 バイトで数える）に 32 バイトほどで見積もる。
+        // 集合の表は枠が要素の 2〜4 倍（1 枠は参照 1 つ。4〜8 バイト）で 1 要素あたり 8〜32 バイト、大きくした直後は古い表（半分の大きさ）も持つので、
+        // 参照を圧縮しない JVM では最大 48 バイトほど。作業の列は取り出す前のもの 1 つあたり 8 バイトほどで、辿り残しが多いときだけ効く。
+        // 平均として 32 バイトに置く（最大でも 1.5 倍ほどの見積もり違いで、上限（ヒープの最大値の 1/8）の余裕に収まる）
         override val heapEstimate: Long = counted / 2 + HEAP_ESTIMATE_SLACK
 
         override var lastSliceWork: Long = 0
