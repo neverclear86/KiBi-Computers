@@ -758,6 +758,12 @@ public class Machine private constructor(
      * 起動を受け付ける前に立てる（受け付けた後に立てても、起動の手順がもう頭を過ぎていれば効かない）。
      * 待ちは、閉じたとき・起動が取り消されたとき（`stop()`・`close()`・`reboot()`）・保険の上限（30 秒）の
      * どれかで解ける。閉じるのは何度でもよい。立てていない台の起動に足す手間は、volatile の読み 1 回だけ
+     *
+     * 注意: 待っている間、この台の起動の手順は、スケジューラ共有の起動用のスレッド（`maxConcurrentMachines` 本。
+     * ほかの台の起動・復元・VFS の書き出しも使う）を 1 本握ったままになる（上限 30 秒）。口を立てている間は、
+     * 同じスケジューラの起動用のスレッドが 1 本減るので、口を tick をまたいで立てると、同じスケジューラで並んで動く
+     * ほかのテストの起動を遅らせうる。テストの本体の中（同じ tick か、`try`/`finally` の中）で立てて閉じ、
+     * 長く立てたままにしない
      */
     public fun holdBootForTest(): AutoCloseable {
         val hold = CompletableFuture<Unit>()
@@ -770,7 +776,8 @@ public class Machine private constructor(
 
     /**
      * 起動の手順の頭で、[holdBootForTest] の口があれば、閉じるか起動が取り消されるまで待つ（上限 30 秒）。
-     * 起動用のスレッドで、カーネルロックの外で呼ぶ。割り込まれたら印を戻して返る
+     * 起動用のスレッドで、カーネルロックの外で呼ぶ。割り込まれたら印を戻して返る。待つ間は、
+     * スケジューラ共有の起動用のスレッドを 1 本握る（[holdBootForTest] の注意を参照）
      */
     internal fun awaitBootHold() {
         val hold = bootHold ?: return
