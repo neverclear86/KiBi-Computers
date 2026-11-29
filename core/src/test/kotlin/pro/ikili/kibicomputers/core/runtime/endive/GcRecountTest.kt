@@ -322,6 +322,54 @@ class GcRecountTest {
         }
     }
 
+    @Test
+    fun `nullでない参照のグローバルは、先払いの1だけで根として二重には引かない`() {
+        val globals = globalCount(module)
+        // struct `%s` 1 つを辿る手間: OBJECT_WORK + フィールド 2 つ
+        val cellWork = GcLiveCount.OBJECT_WORK + 2
+        val cases = listOf(
+            // 鎖の 20 個を指すグローバル（根は 1 つ）
+            Triple("push", 20L, 20 * cellWork),
+            Triple("cycle", null, cellWork),
+            // externref の包みは数えず、中身を辿る
+            Triple("ext", null, cellWork),
+            // i31ref のグローバルは辿るものがない
+            Triple("i31", null, 0L),
+            // テーブルのスロット（null でないもの）は根として 1 を引く。4 スロットの走査は 4 / 8 = 0
+            Triple("table", null, cellWork + 1),
+        )
+        forEachRuntime { name, module ->
+            for ((export, arg, traversed) in cases) {
+                module.instantiate(config(budget(16))).use { inst ->
+                    if (arg != null) inst.call(export, arg) else inst.call(export)
+                    val r = recountAfterGarbage(inst, "$name $export")
+                    assertEquals(globals + traversed, r.work, "$name $export")
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `グローバルの先払いが上限を超えるなら、1つも回らずにやめて、先払いの分だけ手間に数える`() {
+        val extra = (0 until 500).joinToString(" ") { "(global %n$it (mut anyref) (ref.null any))" }
+        val bytes = gcModule(extra)
+        val globals = globalCount(bytes)
+        assertTrue(globals > 500, "$globals")
+        for ((name, rt) in runtimes) {
+            val memory = budget()
+            rt.load(bytes).instantiate(config(memory)).use { inst ->
+                inst.call("push", 20)
+                inst.call("garbage", garbageCells)
+                val before = memory.usedBytes
+                // 上限（100）がグローバルの数より小さい。辿る前にやめるので、手間は先払いの分だけ（オブジェクトは 1 つも辿らない）
+                val r = checkNotNull(recountGcObjectsIfDue(inst, maxWork = 100)) { name }
+                assertEquals(-1L, r.releasedBytes, name)
+                assertEquals(globals, r.work, name)
+                assertEquals(before, memory.usedBytes, name)
+            }
+        }
+    }
+
     /** 大きなテーブル（10 万スロット）を持つモジュール */
     private val bigModule by lazy {
         FuelInjector.inject(
