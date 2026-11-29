@@ -953,6 +953,49 @@ class ComponentLoaderTest {
         assertDoesNotThrow { ComponentLoader.load(small, policy = ComponentImportPolicy { null }) }
     }
 
+    /**
+     * [typedComponentExports] のコンポーネント型 `$CT` を、別の形の型を付けた export で [k] 回確かめる（#1032）。
+     * `instance` は、`$CT` を export に持つインスタンス型 `$IT` を付けて、import した `$i` を export する。
+     * `eq` は、`$CT` そのものを `(type (eq $CT))` で export する
+     */
+    private fun wrappedTypedExports(form: String, r: Int, d: Int, k: Int): String {
+        val ct = "(type ${'$'}CT (component (alias outer 1 ${'$'}U${d - 1} (type ${'$'}u)) (import \"u\" (instance (type ${'$'}u)))))"
+        val body = when (form) {
+            "instance" ->
+                "$ct (type ${'$'}IT (instance (alias outer 1 ${'$'}CT (type ${'$'}ct)) (export \"c\" (component (type ${'$'}ct))))) " +
+                    "(import \"i\" (instance ${'$'}i (type ${'$'}IT))) " +
+                    (0 until k).joinToString(" ") { "(export \"e$it\" (instance ${'$'}i) (instance (type ${'$'}IT)))" }
+            "eq" -> "$ct " + (0 until k).joinToString(" ") { "(export \"t$it\" (type ${'$'}CT) (type (eq ${'$'}CT)))" }
+            else -> error(form)
+        }
+        return withInstanceChain(r, d, body)
+    }
+
+    @Test
+    fun `インスタンス型で包んだ形とeqで付けた形の型を付けたexportも、resourceの表の写しを数える`() {
+        // #1032: 型を付けた export の確認（`export_to_entity_type` → `component_entity_type`）は、インスタンス型の export
+        // （`component_instance_type`）や `(type (eq ..))`（`component_any_type_id`）の中のコンポーネント型でも `component_type` →
+        // `open_instance_type` に入り、確かめるたびに鎖のインスタンス型を表ごと写し直す。前はコンポーネントの形しか数えなかった
+        val r = 1_000
+        val d = 64
+        for (form in listOf("instance", "eq")) {
+            val base = estimateOf(wat(wrappedTypedExports(form, r, d, k = 0)))
+            val one = estimateOf(wat(wrappedTypedExports(form, r, d, k = 1)))
+            val delta = one.remapCost - base.remapCost
+            // 渡す側と付けた型の両方で、鎖の d × r 件ずつ（2 回より多く数えていない）
+            assertTrue(delta >= 2L * d * r) { "$form: $delta" }
+            assertTrue(delta < 3L * d * r) { "$form: $delta" }
+            rejectedBeforeValidation(wat(wrappedTypedExports(form, r, d, k = 20)))
+            // 小さな形は通る（text が正しいことの確認）
+            val small = wat(wrappedTypedExports(form, r = 20, d = 4, k = 3))
+            try {
+                ComponentLoader.load(small, policy = ComponentImportPolicy { null })
+            } catch (e: WasmLoadException) {
+                throw AssertionError("$form: ${e.message}", e)
+            }
+        }
+    }
+
     @Test
     fun `インスタンス化の写し直しは、たどれるインスタンス型のresourceの表の写しも数える`() {
         // #964 のレビュー: インスタンス化の `remap_component_entity` も、コンポーネントの import のインスタンス型を表ごと写す。
@@ -996,6 +1039,53 @@ class ComponentLoaderTest {
         val wrapped = instantiated("(component ${'$'}c $types (instance ${'$'}l $bag) (export \"x\" (instance ${'$'}l)))")
         assertEquals(direct.explicitCost + r, wrapped.explicitCost)
         nearly((n.toLong() + 1) * r / 16, wrapped.scanCost - direct.scanCost)
+    }
+
+    @Test
+    fun `exportし直したもの・aliasで引いたもの・importの宣言で写したインスタンスも、resourceのパスの長さを引き継ぐ`() {
+        // #1032: 写して作る型（`copied`）がパスの長さを引き継ぐこと。前置きをそろえ、並びで export するものだけを変える。
+        // $l2 のパスの長さは 3。$r は $l2 を export し直したもの、$z は並び $w から alias で引いた $l2、
+        // $o は、resource を持つインスタンスを export するインスタンス型を import したもの（長さ 2）
+        val r = 16
+        val n = 100
+        val resExports = (0 until r).joinToString(" ") { """(export "q$it" (type (sub resource)))""" }
+        val prelude = """
+            ${resourceInstance(r)}
+            (import "o" (instance ${'$'}o (export "x" (instance $resExports))))
+            (instance ${'$'}l1 (export "a" (instance ${'$'}i))) (instance ${'$'}l2 (export "b" (instance ${'$'}l1)))
+            (export ${'$'}r "r" (instance ${'$'}l2))
+            (instance ${'$'}w (export "y" (instance ${'$'}l2)))
+            (alias export ${'$'}w "y" (instance ${'$'}z))
+        """
+        fun bagOf(target: String) = estimateOf(wat("(component $prelude ${exportBags(n, 1, target)})"))
+        val base = bagOf("${'$'}i")
+        for ((target, depth) in listOf("${'$'}l2" to 3, "${'$'}r" to 3, "${'$'}z" to 3, "${'$'}o" to 2)) {
+            val e = bagOf(target)
+            assertEquals(base.explicitCost, e.explicitCost) { target }
+            // 差は n × r × (長さ - 1) ノード
+            nearly(n.toLong() * r * (depth - 1) / 16, e.scanCost - base.scanCost)
+        }
+        // 前置きが正しいことの確認（小さな形は検証を通る）
+        val small = wat("(component $prelude ${exportBags(3, 1, "${'$'}z")})")
+        assertDoesNotThrow { ComponentLoader.load(small, policy = ComponentImportPolicy { null }) }
+    }
+
+    @Test
+    fun `引けないインスタンスを包んだ並びは、それまでの最大のパスの長さで数える`() {
+        // #1032: 引けない参照の代わり（`unknown()`）は、それまでに見た最大のパスの長さを持つ。$l2 までで最大は 3。
+        // 存在しない export の alias で引いた $m を並び $b で包むと、$b の長さは 3 + 1 = 4 になる。
+        // $b を n 回 export する形と、$m を直に n 回 export する形（長さ 3）を比べる。$b を作るときにも $m を 1 回（r 件・長さ 3）写す
+        val r = 16
+        val n = 100
+        val prelude = """
+            ${resourceInstance(r)}
+            (instance ${'$'}l1 (export "a" (instance ${'$'}i))) (instance ${'$'}l2 (export "b" (instance ${'$'}l1)))
+            (alias export ${'$'}i "missing" (instance ${'$'}m))
+        """
+        val direct = estimateOf(wat("(component $prelude ${exportBags(n, 1, "${'$'}m")})"))
+        val wrapped = estimateOf(wat("(component $prelude (instance ${'$'}b (export \"m\" (instance ${'$'}m))) ${exportBags(n, 1, "${'$'}b")})"))
+        assertEquals(direct.explicitCost + r, wrapped.explicitCost)
+        nearly((n.toLong() * r * (4 - 3) + r * 3) / 16, wrapped.scanCost - direct.scanCost)
     }
 
     @Test

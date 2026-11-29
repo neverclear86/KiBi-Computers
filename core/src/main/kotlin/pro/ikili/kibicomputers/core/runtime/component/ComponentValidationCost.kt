@@ -92,7 +92,10 @@ import java.util.IdentityHashMap
  *   resource を定義しない型の宣言は、写し直しもこの分も数えない。型を付けたコンポーネントの export
  *   （`(export "x" (component $c) (component (type $ct)))`）の部分型の確認も、確かめるたびに両方のコンポーネント型の
  *   import・export のインスタンス型を同じく写し直す（`SubtypeCx::component_type` → `open_instance_type`）ので、
- *   渡す側と付けた型の両方の表の件数を数える（[Walker.remapExplicit]。resource を定義しない型でも数える）
+ *   渡す側と付けた型の両方の表の件数を数える（[Walker.remapExplicit]。resource を定義しない型でも数える）。
+ *   コンポーネント型を export に持つインスタンス型を付けた export（`component_instance_type`）や、`(type (eq ..))` で付けた
+ *   export（`component_any_type_id`）も同じ確認に入るので、範囲は型の確認（[Walker.checkAscribed]）と同じにして種類で分けない
+ *   （中にコンポーネント型を持たない型も数える。大きい側。#1032）
  *
  * 引けない型を最大とするので、実際より大きい側にずれる。
  * #666 で探した形（core のインスタンス化の引数、resource と canon）は、入力の大きさに比例するだけだった（ADR 0262）。
@@ -429,9 +432,11 @@ internal object ComponentValidationCost {
         }
 
         /**
-         * 型を付けたコンポーネントの export の確認での、[target] のたどれるインスタンス型の explicit な resource の表の写しを数える（#964 のレビュー）。
+         * 型を付けた export の確認での、[target] のたどれるインスタンス型の explicit な resource の表の写しを数える（#964 のレビュー、#1032）。
          * wasmparser のコンポーネントの部分型の確認（`SubtypeCx::component_type`）は、確かめるたびに import・export の
-         * インスタンス型を `remap_component_instance_type_id` で写し直す（表を丸ごと写す）。写し直しの大きさ（[Info.local]）は
+         * インスタンス型を `remap_component_instance_type_id` で写し直す（表を丸ごと写す）。付けた型がコンポーネント型のほか、
+         * インスタンス型（export の中のコンポーネント型）や `(type (eq ..))` でも同じ確認に入るので、種類で分けずに数える
+         * （中にコンポーネント型を持たない型も数える。大きい側）。写し直しの大きさ（[Info.local]）は
          * 型を付けた export の確認の大きさ（[checkAscribed]。渡す側と付けた型の両方）に入っているので、表の件数だけを足す。引けなければ、それまでの最大
          */
         private fun remapExplicit(target: Info?) {
@@ -676,11 +681,14 @@ internal object ComponentValidationCost {
                             item.target.sort == Sort.FUNC -> found
                             else -> copied(found)
                         }
-                        if (desc != null) checkAscribed(found, info)
-                        // コンポーネントの部分型の確認は、確かめるたびにコンポーネント型のインスタンスの import・export を写し直す
-                        // （`SubtypeCx::component_type` → `open_instance_type`）ので、explicit な resource の表の写しを数える
-                        // （#964 のレビュー。渡す側と付けた型の両方。大きい側）
-                        if (desc is ExternDesc.Component) {
+                        // 型を付けた export の確認（wasmparser の `export_to_entity_type` → `SubtypeCx::component_entity_type`）は、
+                        // コンポーネント型に入ると（直に付けた形のほか、インスタンス型の export（`component_instance_type`）や
+                        // `(type (eq ..))`（`component_any_type_id`）の中のものも）、確かめるたびに `component_type` →
+                        // `open_instance_type` でインスタンスの import・export を表ごと写し直すので、explicit な resource の表の写しを数える
+                        // （#964 のレビュー、#1032。渡す側と付けた型の両方。範囲は [checkAscribed] と同じで種類で分けない。
+                        // 中にコンポーネント型を持たない型も数えるので、大きい側）
+                        if (desc != null) {
+                            checkAscribed(found, info)
                             remapExplicit(found)
                             remapExplicit(info)
                         }
