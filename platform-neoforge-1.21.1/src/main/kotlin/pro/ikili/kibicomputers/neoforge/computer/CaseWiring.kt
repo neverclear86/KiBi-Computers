@@ -113,9 +113,16 @@ internal class CaseWiring(
     var limitLogCount: Int = 0
         private set
 
+    /**
+     * テスト用（#1101）。[connect] が起動を受け付けさせる直前に、作ったマシンを渡して呼ぶ（起動を待たせる口
+     * [Machine.holdBootForTest] を、起動の前に立てるため）。このケースだけに効く。使い終わったら `null` に戻す
+     */
+    var beforeBootForTest: ((Machine) -> Unit)? = null
+
     /** 電源が入った（[machine] を作った）。デバイスをつなぎ（[attach]）、[boot] の候補から起動する */
     fun connect(level: Level, casePos: BlockPos, machine: Machine, speakerAddress: String, boot: BootConfig = ProvisionalBoot.BOOT_CONFIG) {
         attach(level, casePos, machine, speakerAddress)
+        beforeBootForTest?.invoke(machine)
         machine.boot(boot)
     }
 

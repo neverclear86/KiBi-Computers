@@ -41,7 +41,9 @@ internal class BootSequence(private val machine: Machine, private val config: Bo
 
     fun run() {
         try {
-            if (!machine.beginBoot()) {
+            // テスト用の口（#1101）で待たせる。ロックもディスクの予約も持たない頭で待つ。口がなければ volatile の読み 1 回だけ。
+            // 待つ間に割り込まれたら、beginBoot に進まずに取り消しとして終える
+            if (!machine.awaitBootHold() || !machine.beginBoot()) {
                 machine.endBoot(null, "")
                 return
             }
