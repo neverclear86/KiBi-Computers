@@ -17,7 +17,7 @@ import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
  * 関数の本体と全部の定数式の検証の手間の合計（[ModuleLimits.maxGcValidationWork]。型を名指しする命令（`struct.new`・`struct.get`・`struct.set`・
  * `ref.null`・`ref.test`・`ref.cast`・`br_on_cast*` など）、値の型が具体的な型の型つき `select`・ブロックの型、いちばん大きな struct で数える
  * `ref.as_non_null`・`br_on_null`・`br_on_non_null`、`array.new_fixed` の要素の数）と、数える途中の時間の上限。どれも Endive の検証に入る前の
- * [ModulePrescan] で断る。検証の後のコンパイルに残る手間は #1009 の範囲の外（[ModulePrescan.checkGcWork] の KDoc）
+ * [ModulePrescan] で断る。検証の後のコンパイルに残る手間は #1009 の範囲の外（[ModulePrescan.checkWork] の KDoc）
  */
 class GcValidationWorkTest {
     private val runtime = EndiveRuntime()
@@ -452,7 +452,7 @@ class GcValidationWorkTest {
         fun deadline() = LoadDeadline(1_000_000L, cpuClock = { if (++calls > expireAfter) Long.MAX_VALUE / 2 else 0L })
     }
 
-    /** [gc] なら使わない struct の型を持つ（[ModulePrescan.checkGcWork] に入る）、[bodies] 個の関数の本体に [nops] 個ずつ `nop` を並べたモジュール */
+    /** [gc] なら使わない struct の型を持つ（[ModulePrescan.checkWork] に入る）、[bodies] 個の関数の本体に [nops] 個ずつ `nop` を並べたモジュール */
     private fun nops(gc: Boolean, bodies: Int, nops: Int): ByteArray = wat(
         """
         (module
@@ -469,7 +469,7 @@ class GcValidationWorkTest {
 
     @Test
     fun `GCの型を持つモジュールの手間の数えでも、65536命令ごとと関数の本体256個ごとに時間の上限を確かめる`() {
-        // GC の型の有無だけが違う 2 つの差が、checkGcWork の中の確かめの回数と、数え終わった後の 1 回。parse の後の確かめと、
+        // GC の型の有無だけが違う 2 つの差が、checkWork の中の確かめの回数と、数え終わった後の 1 回。parse の後の確かめと、
         // 検証のなぞり（#1037）の確かめは、どちらにもある
         val manyInstructions = 3 * 65_536 + 100
         assertEquals(1 + 3, clockCalls(nops(true, 1, manyInstructions)) - clockCalls(nops(false, 1, manyInstructions)))
