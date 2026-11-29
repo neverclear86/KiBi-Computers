@@ -44,6 +44,7 @@ import pro.ikili.kibicomputers.core.kernel.process.ProcessArgs
 import pro.ikili.kibicomputers.core.kernel.process.ProcessDriver
 import pro.ikili.kibicomputers.core.kernel.process.ProcessDriverFactory
 import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
+import pro.ikili.kibicomputers.core.kernel.process.waitsForGcRecountHeap
 import pro.ikili.kibicomputers.core.kernel.process.ProcessLifecycle
 import pro.ikili.kibicomputers.core.kernel.process.ProcessHandle
 import pro.ikili.kibicomputers.core.kernel.process.ProcessObject
@@ -2881,8 +2882,11 @@ public class Machine private constructor(
     /** 燃料待ちの数（テスト用） */
     internal val fuelWaiterCount: Int get() = lock.withLockValue { fuelWaiters.size }
 
-    /** 終わっていない燃料待ちがいるか（スライスを使い切ったときに、譲るかを決めるのに使う。#47）。カーネルロックの中で呼ぶ */
-    internal fun hasFuelWaitersLocked(): Boolean = fuelWaiters.any { !it.process.state.isTerminal }
+    /**
+     * 終わっていない燃料待ちがいるか（スライスを使い切ったときに、譲るかを決めるのに使う。#47）。カーネルロックの中で呼ぶ。
+     * 数え直しが途中の状態のヒープの上限に当たって待っている待ち手（`waitsForGcRecountHeap`。#1095）は数えない（燃料を使わないので、譲っても進まない）
+     */
+    internal fun hasFuelWaitersLocked(): Boolean = fuelWaiters.any { !it.process.state.isTerminal && !it.waitsForGcRecountHeap }
 
     /**
      * 燃料待ちに入れる。カーネルロックの中で呼ぶ。
@@ -2945,6 +2949,9 @@ public class Machine private constructor(
                 }
                 continue
             }
+            // 数え直しが途中の状態のヒープの上限に当たって、この tick にもう試し直した待ち手（#1095）は、次の tick まで列に残す
+            // （同じ台のほかのプロセスが燃料を返すたびに空の step を繰り返さない）。起こすのも止めない（後ろの待ち手は起こす）
+            if (rt.gcRecount?.let { !it.reserved && it.heapRetryTick == scheduler.now } == true) continue
             if (rt.fuelWaitThreadless && rt.thread != null) {
                 // 燃料待ちに入った step のスレッドがまだ外れていない（#956）: ここで起こすと、CPU の待ち行列に入るのはスレッドが外れてから
                 // （pendingSchedule）になり、列で後ろの待ち手に先を越される。この待ち手から後ろは列に残し、スレッドが外れたら続きを起こす

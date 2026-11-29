@@ -135,7 +135,8 @@ neoForge {
             // -PloadTestOs=standard-gc（#1063）で、GC のオブジェクトの数え直しが走る台を測る。-PloadTestGcMachines=<n> で作っては待つ台数（既定は全台）、
             // -PloadTestGcElements=<n> で 1 回に作って捨てる配列の要素の数（既定 4096 = 約 64 KiB）、-PloadTestGcWaitMillis=<ms> で待つ時間（既定 50）、
             // -PloadTestGcHeavyMachines=<n> で最悪の手間（RAM いっぱいの鎖・大きなテーブル）の台数（既定は busy と、サーバー全体の RAM の勘定に収まる数の小さい方）
-            for ((property, name) in listOf("gcMachines" to "loadTestGcMachines", "gcElements" to "loadTestGcElements", "gcWaitMillis" to "loadTestGcWaitMillis", "gcHeavyMachines" to "loadTestGcHeavyMachines")) {
+            // -PloadTestMachineRam=<MiB> でマシンの RAM を差し替える（#1095。数え直しの区切りを、RAM を大きくした台で測る。既定は 0 = 設定のまま）
+            for ((property, name) in listOf("gcMachines" to "loadTestGcMachines", "gcElements" to "loadTestGcElements", "gcWaitMillis" to "loadTestGcWaitMillis", "gcHeavyMachines" to "loadTestGcHeavyMachines", "machineRam" to "loadTestMachineRam")) {
                 systemProperty("kibicomputers.loadTest.$property", providers.gradleProperty(name).getOrElse("0"))
             }
             // -PloadTestDevices=<n> で、n 台に1台の割合でケースの隣に他 MOD 役のデバイス（#153）を置く（既定は 0 = 置かない）

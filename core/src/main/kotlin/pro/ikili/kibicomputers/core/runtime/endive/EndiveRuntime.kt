@@ -1795,12 +1795,34 @@ private class EndiveWasmModule(
 /**
  * GC のオブジェクトの勘定を生きている量で数え直した結果（#1002）。
  *
- * @property work 辿った手間（[GcLiveCount.OBJECT_WORK]。燃料の課金に使う）
+ * @property work 辿った手間（[GcLiveCount.OBJECT_WORK]。区切ったときは全部の区切りの合計。燃料の課金は区切りごとに [GcRecountRun.lastSliceWork] で行う）
  * @property releasedBytes 返したバイト数。下げなかった（途中でやめた・数え直しの間に確保があった・閉じた）なら -1、数え直したが下がらなければ 0
  * @property failed 閉じていないインスタンスを辿って、思いがけない例外が出た（数え直しの不具合。ログに出し、勘定は下げない）
- * @property nanos 辿るのにかかった時間（ナノ秒。#1063。数え直す頃だと分かってから、結果を反映し終えるまで）
+ * @property nanos 辿るのにかかった時間（ナノ秒。#1063。区切ったときは区切りごとの時間の合計で、区切りの間に待った時間は入れない。#1095）
  */
 internal class GcRecount(val work: Long, val releasedBytes: Long, val failed: Boolean = false, val nanos: Long = 0)
+
+/**
+ * 区切って続けられる数え直し 1 回（#1095。ADR 0048 の「追記（#1095）」）。[advance] を、終わる（結果を返す）まで呼ぶ。
+ * 区切りの間に WASM を動かしてはいけない（呼ぶ側が、待ち点で止めたまま続ける）。区切りの間の状態はホストのヒープにだけ持ち、保存しない。
+ * 1 つのプロセスのスレッドだけが続ける（[discard] はカーネルロックの中から、別のスレッドの kill が呼びうる）
+ */
+internal interface GcRecountRun {
+    /** 区切りの間に持つヒープの見積もり（バイト。訪れたものの集合と作業の列。#1095 のサーバー全体の上限に数える） */
+    val heapEstimate: Long
+
+    /** 直前の [advance] で辿った手間（燃料の課金に使う） */
+    val lastSliceWork: Long
+
+    /** 直前の [advance] にかかった時間（ナノ秒） */
+    val lastSliceNanos: Long
+
+    /** 進んだ手間が [budget] だけ増えるまで辿る。終わったら結果（勘定に反映した後のもの）、続きがあれば `null` */
+    fun advance(budget: Long): GcRecount?
+
+    /** 区切りの間の状態を捨てる（kill・閉じたとき。オブジェクトを生かし続けない）。勘定もきっかけも変えない */
+    fun discard()
+}
 
 /** 数え直しの思いがけない例外のログ（#1002。インスタンスごとに最初の 1 回だけ出す） */
 private val GC_RECOUNT_LOG: System.Logger = System.getLogger("kibicomputers.wasm")
@@ -1811,7 +1833,14 @@ private val GC_RECOUNT_LOG: System.Logger = System.getLogger("kibicomputers.wasm
  * [maxWork] は辿る手間の上限（テストが小さくする。`null` なら数えている量から決める）
  */
 internal fun recountGcObjectsIfDue(instance: WasmInstance, maxWork: Long? = null, beforeCount: Runnable? = null): GcRecount? =
-    (instance as? EndiveWasmInstance)?.recountGcIfDue(maxWork, beforeCount)
+    beginGcRecount(instance, maxWork, beforeCount)?.advance(Long.MAX_VALUE)
+
+/**
+ * [recountGcObjectsIfDue] の区切れる版（#1095）: 数え直す頃なら、数え直しを始めて返す（まだ辿らない。[GcRecountRun.advance] で辿る）。
+ * 数え直す頃でなければ `null`。[beforeCount] は最初の [GcRecountRun.advance] の、辿る直前に呼ぶ
+ */
+internal fun beginGcRecount(instance: WasmInstance, maxWork: Long? = null, beforeCount: Runnable? = null): GcRecountRun? =
+    (instance as? EndiveWasmInstance)?.beginGcRecount(maxWork, beforeCount)
 
 /**
  * [module] のインスタンスを [recountGcObjectsIfDue] が数え直しうるか（Endive のモジュールで、GC のオブジェクトを作る命令を持つ。#1002）。
@@ -1821,6 +1850,9 @@ internal fun mayRecountGcObjects(module: WasmModule): Boolean = (module as? Endi
 
 /** 数え直しで辿る手間の上限に足す余裕 */
 private const val RECOUNT_WORK_SLACK: Long = 1L shl 16
+
+/** 区切りの間に持つヒープの見積もりに足す余裕（#1095。[GcRecountRun.heapEstimate]） */
+private const val HEAP_ESTIMATE_SLACK: Long = 4L * 1024
 
 private class EndiveWasmInstance(override val module: EndiveWasmModule, private val config: WasmInstanceConfig) : WasmInstance {
     private var raw: Instance? = null
@@ -1843,54 +1875,127 @@ private class EndiveWasmInstance(override val module: EndiveWasmModule, private 
     var gcAllocations: GcAllocations? = null
 
     /**
-     * 数え直す頃なら（[GcAllocations.recountDue]）、グローバルとテーブルから辿れる GC のオブジェクトを数え直し、勘定を下げる（#1002。[GcLiveCount]）。
-     * WASM のスタックが空のとき（待機点型のプロセスの待ち点）だけ呼ぶ。GC のオブジェクトを作る命令を持たないモジュールは、すぐ `null` を返す。
+     * 数え直す頃なら（[GcAllocations.recountDue]）、グローバルとテーブルから辿れる GC のオブジェクトの数え直しを始める（#1002。[GcLiveCount]）。
+     * 辿るのは [GcRecountRun.advance]（区切って続けられる。#1095）。WASM のスタックが空のとき（待機点型のプロセスの待ち点）だけ呼び、
+     * 終わるまで WASM を動かさない。GC のオブジェクトを作る命令を持たないモジュールは、すぐ `null` を返す。
      * 閉じたインスタンス（別のスレッドの kill と重なった）を辿って出た例外は捨て、下げない。
      * 閉じていないのに出た例外（数え直しの不具合や、Endive の表現が変わったなど）も下げないが、[GcRecount.failed] にし、
      * インスタンスごとに最初の 1 回だけログに出す（数え直しが壊れたまま、静かに #939 の振る舞いに戻らないように）
      */
-    fun recountGcIfDue(maxWorkOverride: Long? = null, beforeCount: Runnable? = null): GcRecount? {
+    fun beginGcRecount(maxWorkOverride: Long? = null, beforeCount: Runnable? = null): GcRecountRun? {
         if (!module.countsGcAllocations) return null
         val gc = gcAllocations ?: return null
         if (closed || !gc.recountDue()) return null
-        // 時間は数え直しが実際に走るときだけ取る（数え直す頃でない待ち点に nanoTime を足さない。#1063）
-        val start = System.nanoTime()
         val epoch = gc.recountEpoch()
         val counted = gc.countedBytes()
         if (counted < 0) return null
-        var failed = false
-        val result = try {
-            val inst = instance()
-            // 巻き戻しで退避した参照（#1059。待ち点では、WASM のスタックとローカルにあったオブジェクトはここにある）も根にする。
-            // 写しはこのスレッドで、退避先のモニターの中で取る（辿るのはその外）
-            val roots = config.asyncStack?.refRoots() ?: EMPTY_ROOTS
-            // 辿る手間の上限: 数えている量のオブジェクトを辿るのにかかる手間（フィールド 1 つで 16 バイト以上、手間 1）の 2 倍と、根の分
-            // （グローバルとテーブルのスロットと、退避した参照。テーブルはテーブルの勘定に入っていて数えている量に含まれないので、別に足す）と、余裕
-            val maxWork = maxWorkOverride ?: GcCosts.saturatedAdd(
-                GcCosts.saturatedAdd(counted / GcCosts.REF_ELEMENT_BYTES * 2, GcCosts.saturatedAdd(GcLiveCount.rootWork(inst), roots.size.toLong())),
-                RECOUNT_WORK_SLACK,
-            )
-            beforeCount?.run()
-            GcLiveCount.count(inst, module.gcLayout, maxWork, roots)
-        } catch (e: Exception) {
-            if (!closed) {
-                failed = true
-                if (!recountFailureLogged) {
-                    recountFailureLogged = true
-                    GC_RECOUNT_LOG.log(System.Logger.Level.WARNING, "GC のオブジェクトの勘定を数え直せなかった（勘定は下げない）", e)
+        return Recount(gc, epoch, counted, maxWorkOverride, beforeCount)
+    }
+
+    /** 数え直し 1 回（[beginGcRecount]）。辿り始める（根の写しを取る）のは最初の [advance] */
+    private inner class Recount(
+        private val gc: GcAllocations,
+        private val epoch: Long,
+        private val counted: Long,
+        private val maxWorkOverride: Long?,
+        private var beforeCount: Runnable?,
+    ) : GcRecountRun {
+        private var walk: GcLiveCount? = null
+        private var started = false
+        private var totalNanos = 0L
+
+        /** 前の区切りまでに課金した手間（[lastSliceWork] の合計） */
+        private var charged = 0L
+        private var failed = false
+
+        @Volatile
+        private var discarded = false
+
+        // 訪れたものの集合（IdentitySet）と作業の列は、オブジェクト 1 つ（最小 64 バイトで数える）に 32 バイトほどで見積もる。
+        // 集合の表は枠が要素の 2〜4 倍（1 枠は参照 1 つ。4〜8 バイト）で 1 要素あたり 8〜32 バイト、大きくした直後は古い表（半分の大きさ）も持つので、
+        // 参照を圧縮しない JVM では最大 48 バイトほど。作業の列は取り出す前のもの 1 つあたり 8 バイトほどで、辿り残しが多いときだけ効く。
+        // 平均として 32 バイトに置く（最大でも 1.5 倍ほどの見積もり違いで、上限（ヒープの最大値の 1/8）の余裕に収まる）
+        override val heapEstimate: Long = counted / 2 + HEAP_ESTIMATE_SLACK
+
+        override var lastSliceWork: Long = 0
+            private set
+
+        override var lastSliceNanos: Long = 0
+            private set
+
+        override fun advance(budget: Long): GcRecount? {
+            val start = System.nanoTime()
+            var finished: GcLiveCount.Result? = null
+            var stop = false
+            try {
+                if (discarded || closed || gc.recountEpoch() != epoch) {
+                    // 閉じた・捨てた・確保があった（区切りの間は WASM が動かないので、保険）: 下げない
+                    stop = true
+                } else {
+                    var w = walk
+                    if (!started) {
+                        started = true
+                        val inst = instance()
+                        // 巻き戻しで退避した参照（#1059。待ち点では、WASM のスタックとローカルにあったオブジェクトはここにある）も根にする。
+                        // 写しはこのスレッドで、退避先のモニターの中で取る（辿るのはその外）。区切りの間は WASM が動かないので、始めに 1 回だけ取る
+                        val roots = config.asyncStack?.refRoots() ?: EMPTY_ROOTS
+                        // 辿る手間の上限: 数えている量のオブジェクトを辿るのにかかる手間（フィールド 1 つで 16 バイト以上、手間 1）の 2 倍と、根の分
+                        // （グローバルとテーブルのスロットと、退避した参照。テーブルはテーブルの勘定に入っていて数えている量に含まれないので、別に足す）と、余裕。
+                        // 区切っても、1 回の数え直しの合計で効かせる
+                        val maxWork = maxWorkOverride ?: GcCosts.saturatedAdd(
+                            GcCosts.saturatedAdd(counted / GcCosts.REF_ELEMENT_BYTES * 2, GcCosts.saturatedAdd(GcLiveCount.rootWork(inst), roots.size.toLong())),
+                            RECOUNT_WORK_SLACK,
+                        )
+                        beforeCount?.run()
+                        beforeCount = null
+                        w = GcLiveCount.start(inst, module.gcLayout, maxWork, roots)
+                        walk = w
+                    }
+                    if (w == null) {
+                        stop = true
+                    } else if (w.advance(budget)) {
+                        finished = w.result()
+                    }
                 }
+            } catch (e: Exception) {
+                if (!closed && !discarded) {
+                    failed = true
+                    if (!recountFailureLogged) {
+                        recountFailureLogged = true
+                        GC_RECOUNT_LOG.log(System.Logger.Level.WARNING, "GC のオブジェクトの勘定を数え直せなかった（勘定は下げない）", e)
+                    }
+                }
+                stop = true
             }
-            null
+            val w = walk
+            lastSliceNanos = System.nanoTime() - start
+            totalNanos += lastSliceNanos
+            if (finished == null && !stop) {
+                // 区切りの燃料は進んだ手間で課金する（大きな配列・テーブルの先にまとめて引いた分を、最初の区切りの借りにしない）
+                lastSliceWork = w!!.progress - charged
+                charged += lastSliceWork
+                return null
+            }
+            val work = w?.totalWork ?: 0
+            // 終わった区切りで、残り（やめたときの、先に引いてまだ走査していない分を含む）を課金する。合計は辿った手間と同じ
+            lastSliceWork = work - charged
+            charged = work
+            w?.discard()
+            walk = null
+            // 数えられなかった（知らない参照・手間の上限・テーブルの import・閉じた）: 下げずに、次は同じだけ確保してから試す
+            // （毎回の待ち点で辿り直すと、待ちごとに数えている量に比例する手間がかかる）
+            val live = finished?.liveBytes
+            if (live == null) {
+                gc.skipRecount(epoch, work)
+                return GcRecount(work, -1, failed, totalNanos)
+            }
+            val released = gc.applyRecount(live, epoch, work)
+            return GcRecount(work, released, nanos = totalNanos)
         }
-        // 数えられなかった（知らない参照・手間の上限・テーブルの import・閉じた）: 下げずに、次は同じだけ確保してから試す
-        // （毎回の待ち点で辿り直すと、待ちごとに数えている量に比例する手間がかかる）
-        val live = result?.liveBytes
-        if (live == null) {
-            gc.skipRecount(epoch, result?.work ?: 0)
-            return GcRecount(result?.work ?: 0, -1, failed, System.nanoTime() - start)
+
+        override fun discard() {
+            discarded = true
         }
-        val released = gc.applyRecount(live, epoch, result.work)
-        return GcRecount(result.work, released, nanos = System.nanoTime() - start)
     }
 
     /** GC のオブジェクトを作る前に、[bytes] バイトを RAM に数える（`kibi.gc_alloc`。#939）。数えられなければ [WasmTrapKind.OUT_OF_MEMORY] のトラップ */
