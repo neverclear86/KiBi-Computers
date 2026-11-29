@@ -345,6 +345,8 @@ internal object ModulePrescan {
         // フィールドの数は、Endive が読んだ型の表（後の検証が見るもの）から取る。自前の読み手の表には頼らない
         val structFields = structFieldCounts(typeSection, limits)
         val maxFields = structFields.maxOrNull()?.toLong() ?: 0L
+        // struct の型の数（フィールドが 0 の struct も数える。structFields は struct でない型も 0 になるので、そこからは数えられない）
+        val structTypeCount = (0 until typeSection.subTypeCount()).count { typeSection.getSubType(it).compType().structType() != null }
         // 関数の型とサブタイプの比べの手間（#1038）も、Endive が読んだ型の表から作り、自前の読み手と同じ上限を当てる
         val sig = signatureWork(TypeCosts.compute(TypeShape.of(typeSection), limits), limits, module)
         sig.subtypeChecks()
@@ -423,7 +425,7 @@ internal object ModulePrescan {
             body.instructions().forEach(::add)
             if (deadline != null && i and 0xff == 0xff) deadline.check("構造の確認")
         }
-        return WorkEstimate(work, sig.work, structFields.count { it > 0 }, maxFields)
+        return WorkEstimate(work, sig.work, structTypeCount, maxFields)
     }
 
     /** Endive の parse の結果から、関数・タグ・グローバル・テーブルの型を import を先に並べて [SignatureWork] を作る */

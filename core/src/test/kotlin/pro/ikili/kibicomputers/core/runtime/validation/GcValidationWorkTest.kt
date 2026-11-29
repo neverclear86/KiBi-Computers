@@ -516,4 +516,20 @@ class GcValidationWorkTest {
         assertMessage(rejects(wasm, ModuleLimits(maxGcValidationWork = 41)), "検証の手間", "上限 41")
         assertMessage(assertThrows<WasmLoadException> { ModulePrescan.estimateWork(wasm, ModuleLimits(maxGcValidationWork = 41)) }, "上限 41")
     }
+
+    @Test
+    fun `手間の見積もりのstructの型の数は、フィールドが0のstructも数え、arrayと関数の型は数えない`() {
+        val wasm = wat(
+            """
+            (module
+              (type %e (struct))
+              (type %s (struct (field i32)))
+              (type %a (array i32))
+              (func (export "f") (param (ref null %e))))
+            """.trimIndent(),
+        )
+        val estimate = ModulePrescan.estimateWork(wasm, ModuleLimits.DEFAULT)!!
+        assertEquals(2, estimate.structTypes)
+        assertEquals(1L, estimate.maxStructFields)
+    }
 }
