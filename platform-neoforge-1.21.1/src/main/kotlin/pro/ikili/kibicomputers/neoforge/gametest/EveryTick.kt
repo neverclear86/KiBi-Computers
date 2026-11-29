@@ -1,6 +1,7 @@
 package pro.ikili.kibicomputers.neoforge.gametest
 
 import net.minecraft.gametest.framework.GameTestHelper
+import net.minecraft.server.MinecraftServer
 import net.neoforged.bus.api.EventPriority
 import net.neoforged.neoforge.common.NeoForge
 import net.neoforged.neoforge.event.tick.ServerTickEvent
@@ -18,33 +19,43 @@ import net.neoforged.neoforge.event.tick.ServerTickEvent
  *
  * - [task] の中（表を回している途中）では積み直さない。回している途中に足すと、同じ tick にもう一度走ることがある（#874。
  *   `ClaimIoGameTests` の `onEachTick` のコメント）
- * - 積む Runnable は 1 つのインスタンスを使い回し（表のキーは Runnable なので、同じものを積めば項目は増えずに上書きになる）、
- *   その tick に走ったときだけ積み直す（tick rate が止まっていて GameTest が回らなかった tick は、積んだ項目を残したままにする）
+ * - 積む Runnable は 1 つのインスタンスを使い回す。表のキーは Runnable なので、同じものを積めば項目は増えずに値（走らせる tick）の
+ *   上書きになる。tick rate が止まっていて GameTest が回らなかった tick（`GameTestInfo.tickCount` も進まない）の [ServerTickEvent.Post] でも
+ *   同じ値で積み直すだけなので、重なりも抜けも出ない（この冪等さに頼っている。分岐では守っていない）
  * - 試験が終わった（成功・失敗・タイムアウト）か [stop] したら、次の [ServerTickEvent.Post] で外し、参照を残さない
+ * - 試験が終わらないまま捨てられたとき（`/test stop`・`/test run*` の前の stop・ワールドを抜ける。バニラの `GameTestTicker.clear()` は
+ *   `testInfos` を消すだけで試験を done にしない）も、次の [ServerTickEvent.Post] で外す。ゲームの時間が進んだのに `helper.tick` が進まなければ、
+ *   もう GameTest に回されていないので捨てる。サーバーが別のものに替わったときも捨てる（古い ServerLevel の時間は止まっているので、時間では見分けられない）
  *
  * メインスレッドだけで使う
  */
 internal class EveryTick private constructor(private val helper: GameTestHelper, task: Runnable) {
     private val runnable = Runnable {
-        ranAt = helper.tick
         if (!stopped) task.run()
     }
 
     private var stopped = false
 
-    /** 最後に走った tick（まだなら -1）。走っていない項目は表に残っているので、積み直さない */
-    private var ranAt = -1L
+    /** 前回の [reschedule] で見たゲームの時間と `helper.tick`（まだなら -1）。回されなくなった試験を見分ける */
+    private var seenGameTime = -1L
+    private var seenTick = -1L
 
     /** これ以上呼ばない（[task] の中から呼んでもよい） */
     fun stop() {
         stopped = true
     }
 
-    /** 積み直す。外すなら false */
-    private fun reschedule(): Boolean {
+    /** 動いている間は true。外されたら false（確かめ用） */
+    internal fun isActive(): Boolean = this in active
+
+    /** 積み直す。外すなら false。[server] は今動いているサーバー、[gameTime] はこの試験のレベルのゲームの時間（確かめ用に差し替えられる） */
+    internal fun reschedule(server: MinecraftServer, gameTime: Long = helper.level.gameTime): Boolean {
         if (stopped || helper.testInfo.isDone) return false
-        // この tick に走っていない（tick rate が止まっていて GameTest が回らなかった）なら、積んだ項目がまだ残っている
-        if (ranAt != helper.tick) return true
+        if (helper.level.server !== server) return false
+        // 前回からゲームの時間が進んだのに helper.tick が進まない: GameTestTicker から外された（終わらないまま捨てられた）試験
+        if (gameTime != seenGameTime && helper.tick == seenTick) return false
+        seenGameTime = gameTime
+        seenTick = helper.tick
         val next = helper.tick + 1
         if (next >= helper.testInfo.timeoutTicks) return false
         helper.runAtTickTime(next, runnable)
@@ -74,7 +85,10 @@ internal class EveryTick private constructor(private val helper: GameTestHelper,
             if (installed) return
             installed = true
             NeoForge.EVENT_BUS.addListener(EventPriority.NORMAL, false, ServerTickEvent.Post::class.java) {
-                if (active.isNotEmpty()) active.removeIf { !it.reschedule() }
+                if (active.isNotEmpty()) {
+                    val server = it.server
+                    active.removeIf { every -> !every.reschedule(server) }
+                }
             }
         }
     }
