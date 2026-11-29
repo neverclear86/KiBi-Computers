@@ -8,11 +8,19 @@ import run.endive.wasm.types.BlockType
 import run.endive.wasm.types.CodeSection
 import run.endive.wasm.types.DataSection
 import run.endive.wasm.types.ElementSection
+import run.endive.wasm.types.ExternalType
+import run.endive.wasm.types.FunctionImport
+import run.endive.wasm.types.FunctionSection
+import run.endive.wasm.types.GlobalImport
 import run.endive.wasm.types.GlobalSection
+import run.endive.wasm.types.ImportSection
 import run.endive.wasm.types.Instruction
 import run.endive.wasm.types.OpCode
 import run.endive.wasm.types.SectionId
+import run.endive.wasm.types.TableImport
 import run.endive.wasm.types.TableSection
+import run.endive.wasm.types.TagImport
+import run.endive.wasm.types.TagSection
 import run.endive.wasm.types.TypeSection
 import run.endive.wasm.types.ValType
 import java.io.ByteArrayInputStream
@@ -32,7 +40,10 @@ import java.io.ByteArrayInputStream
  * - テーブルの最初の要素数
  * - 型の数（rec グループの中の型も 1 つずつ数える）と、型 1 つの親の型の数（1 つまで）と、struct の型のフィールドの数（型 1 つと、全部の合計。#1009）
  * - GC の型（struct・array）があれば、ランタイムの検証の手間が struct の型の大きさ・即値に比例する命令（具体的な型を名指しする命令・値の型が具体的な型のブロックと
- *   `array.new_fixed` など）の手間の合計（#1009。[checkGcWork]）
+ *   `array.new_fixed` など）の手間の合計（#1009。[checkWork]）
+ * - 関数の型の引数・戻り値の数、親の型が自分より前にあることとサブタイプの鎖の深さ、具体的な型との比べ 1 回の手間（#1038。[TypeCosts]。どのモジュールにも当てる）
+ * - 関数の型の大きさとサブタイプの比べに比例する検証の手間の合計（#1038。[SignatureWork]）。関数の型の確かめも値 1 つの比べも
+ *   [ModuleLimits.signatureValidationSlack] 以下のモジュール（GC の型がなければ命令を読まない早道）では 0 なので数えない
  *
  * ほかの命令の中身や型の正しさは確かめない（ランタイムの検証に任せる）。
  */
@@ -67,6 +78,7 @@ internal object ModulePrescan {
         val r = Reader(bytes, HEADER.size, bytes.size)
         var hasGcTypes = false
         var seenTypes = false
+        var shape: TypeShape? = null
         while (r.pos < r.end) {
             val id = r.u8()
             val size = r.u32()
@@ -79,7 +91,9 @@ internal object ModulePrescan {
                     // Endive も型のセクションが 2 つあれば断る。ここで見る型の表と Endive が読む表を、1 つに決めておく
                     if (seenTypes) fail("型のセクションが 2 つある")
                     seenTypes = true
-                    hasGcTypes = checkTypes(s, limits)
+                    val read = TypeShape()
+                    hasGcTypes = checkTypes(s, limits, read)
+                    shape = read
                 }
                 SEC_IMPORT -> s.count("import", limits.maxImports)
                 SEC_FUNCTION -> s.count("関数", limits.maxFunctions)
@@ -94,9 +108,14 @@ internal object ModulePrescan {
                 else -> fail("知らないセクション $id")
             }
         }
+        // 親の番号・鎖の深さ・比べの手間の上限（#1038）。どのモジュールにも当てる
+        val costs = TypeCosts.compute(shape ?: TypeShape(), limits)
         deadline?.check("構造の確認")
-        if (hasGcTypes) {
-            checkGcWork(bytes, limits, deadline)
+        // 関数の型の確かめも値 1 つの比べも slack 以下なら、関数の型・比べの手間は 0 なので、命令を読まない（GC の型のないふつうのモジュールの早道）
+        val slack = limits.signatureValidationSlack
+        val signatures = costs.maxSignatureWeight > slack || costs.maxValueWeight > slack
+        if (hasGcTypes || signatures) {
+            checkWork(bytes, limits, deadline)
             deadline?.check("構造の確認")
         }
     }
@@ -110,24 +129,27 @@ internal object ModulePrescan {
      * `0x5E`（array）・`0x5F`（struct）・`0x60`（関数）で、ほかは断る（Endive も断る）。読み終わったあとにセクションの読み残しがあれば断る
      * （Endive は section size mismatch で断る）
      */
-    private fun checkTypes(s: Reader, limits: ModuleLimits): Boolean {
+    private fun checkTypes(s: Reader, limits: ModuleLimits, shape: TypeShape): Boolean {
         val groups = s.count("型", limits.maxTypes)
         var types = 0
         var totalFields = 0L
         var gc = false
         fun subType(head: Long) {
             var form = head
+            var superIdx = -1L
             if (form == 0x50L || form == 0x4FL) {
                 // WebAssembly の仕様（GC）は、親の型を 1 つまでにする（sub final? x* comptype の |x*| ≤ 1）。Endive 1.2.0 は 2 つ以上も断らず、
                 // 親の数だけ型の検証（`validateStructSubtype`）・`SubType.hashCode()`・`ValType.heapTypeSubtype` が走るので、仕様どおり断る（#1009）
                 val supers = s.count("親の型", limits.maxTypes)
                 if (supers > MAX_SUPER_TYPES) fail("型 $types の親の型の数 $supers が上限 $MAX_SUPER_TYPES を超える（仕様では親は 1 つまで）")
-                repeat(supers) { s.u32() }
+                // 親の番号は TypeCosts が「自分より前」と鎖の深さを確かめる（#1038）
+                if (supers == 1) superIdx = s.u32()
                 form = s.u32()
             }
             when (form) {
                 0x5EL -> {
-                    s.fieldType()
+                    shape.beginType(TypeShape.ARRAY, superIdx)
+                    shape.addElem(s.fieldType())
                     gc = true
                 }
                 0x5FL -> {
@@ -136,12 +158,16 @@ internal object ModulePrescan {
                     if (count > s.end - s.pos) fail("struct の型 $types のフィールドの数 $count が型のセクションの大きさに合わない")
                     totalFields += count
                     if (totalFields > limits.maxTotalStructFields) fail("struct の型のフィールドの数の合計が上限 ${limits.maxTotalStructFields} を超える")
-                    repeat(count.toInt()) { s.fieldType() }
+                    shape.beginType(TypeShape.STRUCT, superIdx)
+                    repeat(count.toInt()) { shape.addElem(s.fieldType()) }
                     gc = true
                 }
                 0x60L -> {
-                    repeat(s.count("関数の型の引数", Int.MAX_VALUE)) { s.valType() }
-                    repeat(s.count("関数の型の戻り値", Int.MAX_VALUE)) { s.valType() }
+                    // 引数・戻り値の数の上限（#1038）。Endive の WasmLimits の同じ値は、Endive のどこからも使われていない
+                    shape.beginType(TypeShape.FUNC, superIdx)
+                    repeat(s.count("型 $types の関数の型の引数", limits.maxFunctionParams)) { shape.addElem(s.valType()) }
+                    shape.markParams()
+                    repeat(s.count("型 $types の関数の型の戻り値", limits.maxFunctionResults)) { shape.addElem(s.valType()) }
                 }
                 else -> fail("知らない型の形 0x${form.toString(16)}")
             }
@@ -149,6 +175,7 @@ internal object ModulePrescan {
         }
         repeat(groups) {
             val head = s.u32()
+            shape.beginGroup()
             if (head == 0x4EL) {
                 repeat(s.count("rec グループの型", limits.maxTypes)) { subType(s.u32()) }
             } else {
@@ -198,11 +225,12 @@ internal object ModulePrescan {
      * - `array.new_fixed`: 要素の数（1 つで重くできるので、1 つの要素の数にも上限（[ModuleLimits.maxArrayNewFixed]）を置く）
      *
      * array の型は大きさが決まっている（フィールド 1 つ。親の型は [checkTypes] が 1 つまでに絞る）ので数えない。関数の型の大きさ
-     * （引数・戻り値）とサブタイプの鎖は #1038 で扱う。
+     * （引数・戻り値。関数の型を参照の型にする resolve も）とサブタイプの比べは、同じ parse・同じ命令の走査で [SignatureWork] が数える（#1038。
+     * 予算は [ModuleLimits.maxSignatureValidationWork] で別。この予算の数え方は変えない）。
      *
      * Endive 1.2.0 が検証の中で `ValType.resolve` を呼ぶ場所は、`Validator.valType(long)`（型つきの `select` と、`getReturns` のブロックの型）と
      * `Validator.valType(opcode, typeIdx)`（`ref.null`・`ref.func`・struct と array の命令・`br_on_*`・`ref.as_non_null` など）の 2 つだけ。
-     * `ref.func` は関数の型（#1038）、array の命令は array の型（数えない）。Endive を上げたら `.resolve(` と `valType(` を grep し直す。
+     * `ref.func` と関数の型を指す参照の型は [SignatureWork]（#1038）、array の命令は array の型（数えない）。Endive を上げたら `.resolve(` と `valType(` を grep し直す。
      * 届かない場所（`unreachable` の後）も数える（検証はそこも確かめる）。テーブルの初期値は、式を書かないテーブルにも Endive が
      * `ref.null <要素の型>` を補うので、その分も数える。
      *
@@ -217,8 +245,11 @@ internal object ModulePrescan {
      * `table.fill`）で、同じ「struct の型の大きさ × 命令の数」の手間が残る。そちらは、パースと検証の後、コンパイルに入る前に
      * [CompileWork] が見積もって断る（#1079。[ModuleLimits.maxCompileWork]）
      */
-    private fun checkGcWork(bytes: ByteArray, limits: ModuleLimits, deadline: LoadDeadline?) {
+    private fun checkWork(bytes: ByteArray, limits: ModuleLimits, deadline: LoadDeadline?) {
         var types: TypeSection? = null
+        var imports: ImportSection? = null
+        var functions: FunctionSection? = null
+        var tags: TagSection? = null
         val code = ArrayList<CodeSection>(1)
         val globals = ArrayList<GlobalSection>(1)
         val elements = ArrayList<ElementSection>(1)
@@ -228,6 +259,9 @@ internal object ModulePrescan {
             Parser.builder()
                 .withValidation(false)
                 .includeSectionId(SectionId.TYPE)
+                .includeSectionId(SectionId.IMPORT)
+                .includeSectionId(SectionId.FUNCTION)
+                .includeSectionId(SectionId.TAG)
                 .includeSectionId(SectionId.TABLE)
                 .includeSectionId(SectionId.GLOBAL)
                 .includeSectionId(SectionId.ELEMENT)
@@ -237,6 +271,9 @@ internal object ModulePrescan {
                 .parse(ByteArrayInputStream(bytes)) { section ->
                     when (section) {
                         is TypeSection -> types = section
+                        is ImportSection -> imports = section
+                        is FunctionSection -> functions = section
+                        is TagSection -> tags = section
                         is CodeSection -> code += section
                         is GlobalSection -> globals += section
                         is ElementSection -> elements += section
@@ -252,8 +289,12 @@ internal object ModulePrescan {
         }
         deadline?.check("構造の確認")
         // フィールドの数は、Endive が読んだ型の表（後の検証が見るもの）から取る。自前の読み手の表には頼らない
-        val structFields = structFieldCounts(types ?: return, limits)
+        val typeSection = types ?: return
+        val structFields = structFieldCounts(typeSection, limits)
         val maxFields = structFields.maxOrNull()?.toLong() ?: 0L
+        // 関数の型とサブタイプの比べの手間（#1038）も、Endive が読んだ型の表から作り、自前の読み手と同じ上限を当てる
+        val sig = signatureWork(TypeCosts.compute(TypeShape.of(typeSection), limits), limits, imports, functions, tags, globals, tables)
+        sig.subtypeChecks()
 
         /** 型の番号（ヒープの型。抽象の型は負）[heapType] が struct の型なら、そのフィールドの数。ほかは 0 */
         fun fields(heapType: Long): Long = if (heapType in structFields.indices) structFields[heapType.toInt()].toLong() else 0L
@@ -276,6 +317,7 @@ internal object ModulePrescan {
         var seen = 0
         fun add(ins: Instruction) {
             if (deadline != null && ++seen and 0xffff == 0) deadline.check("構造の確認")
+            sig.instruction(ins)
             when (ins.opcode()) {
                 OpCode.STRUCT_NEW, OpCode.STRUCT_NEW_DEFAULT, OpCode.STRUCT_GET, OpCode.STRUCT_GET_S, OpCode.STRUCT_GET_U,
                 OpCode.STRUCT_SET, OpCode.REF_NULL, OpCode.REF_TEST, OpCode.REF_TEST_NULL, OpCode.CAST_TEST, OpCode.CAST_TEST_NULL,
@@ -303,23 +345,72 @@ internal object ModulePrescan {
             }
         }
         // 定数式（Endive の validateTables・validateGlobals・validateElements・validateData が確かめるもの）
-        for (section in tables) for (i in 0 until section.tableCount()) section.getTable(i).initialize()?.forEach(::add)
-        for (section in globals) for (g in section.globals()) g.initInstructions().forEach(::add)
+        for (section in tables) {
+            for (i in 0 until section.tableCount()) {
+                val table = section.getTable(i)
+                table.initialize()?.forEach(::add)
+                sig.constResult(table.elementType())
+            }
+        }
+        for (section in globals) {
+            for (g in section.globals()) {
+                g.initInstructions().forEach(::add)
+                sig.constResult(g.valueType())
+            }
+        }
         for (section in elements) {
             for (el in section.elements()) {
                 if (el is ActiveElement) el.offset().forEach(::add)
-                for (init in el.initializers()) init.forEach(::add)
+                for (init in el.initializers()) {
+                    init.forEach(::add)
+                    sig.constResult(el.type())
+                }
             }
         }
         for (section in data) {
             for (segment in section.dataSegments()) if (segment is ActiveDataSegment) segment.offsetInstructions().forEach(::add)
         }
+        val importedFunctions = imports?.count(ExternalType.FUNCTION) ?: 0
         for (section in code) {
             for ((i, body) in section.functionBodies().withIndex()) {
+                val typeIdx = if (functions != null && i < functions!!.functionCount()) functions!!.getFunctionType(i) else -1
+                sig.beginFunction(typeIdx, body.localTypes())
                 body.instructions().forEach(::add)
                 if (deadline != null && i and 0xff == 0xff) deadline.check("構造の確認")
             }
         }
+    }
+
+    /** Endive の parse の結果から、関数・タグ・グローバル・テーブルの型を import を先に並べて [SignatureWork] を作る */
+    private fun signatureWork(
+        costs: TypeCosts,
+        limits: ModuleLimits,
+        imports: ImportSection?,
+        functions: FunctionSection?,
+        tags: TagSection?,
+        globals: List<GlobalSection>,
+        tables: List<TableSection>,
+    ): SignatureWork {
+        val funcTypes = ArrayList<Int>()
+        val tagTypes = ArrayList<Int>()
+        val globalTypes = ArrayList<ValType>()
+        val tableTypes = ArrayList<ValType>()
+        if (imports != null) {
+            for (i in 0 until imports.importCount()) {
+                when (val im = imports.getImport(i)) {
+                    is FunctionImport -> funcTypes += im.typeIndex()
+                    is TagImport -> tagTypes += im.tagType().typeIdx()
+                    is GlobalImport -> globalTypes += im.type()
+                    is TableImport -> tableTypes += im.entryType()
+                    else -> Unit
+                }
+            }
+        }
+        if (functions != null) for (i in 0 until functions.functionCount()) funcTypes += functions.getFunctionType(i)
+        if (tags != null) for (i in 0 until tags.tagCount()) tagTypes += tags.getTag(i).typeIdx()
+        for (section in globals) for (g in section.globals()) globalTypes += g.valueType()
+        for (section in tables) for (i in 0 until section.tableCount()) tableTypes += section.getTable(i).elementType()
+        return SignatureWork(costs, limits, funcTypes.toIntArray(), tagTypes.toIntArray(), globalTypes, tableTypes)
     }
 
     private fun checkTables(s: Reader, limits: ModuleLimits) {
@@ -386,12 +477,25 @@ internal object ModulePrescan {
             return result
         }
 
-        /** 符号つき LEB128 の 33 ビット（ヒープの型）。値は使わないので読み飛ばす */
-        fun skipS33() {
+        /**
+         * ヒープの型（符号つき LEB128）。Endive 1.2.0 と同じく `readVarSInt32` で読む（最大 5 バイト、最短でない符号化も受け、Int の範囲の外は断る）。
+         * 具体的な型（0 以上）ならその番号、抽象の型（負）なら -1
+         */
+        fun heapType(): Int {
+            var result = 0L
+            var shift = 0
             var n = 0
-            while (u8() and 0x80 != 0) {
-                if (++n >= 5) fail("整数が長すぎる")
-            }
+            var b: Int
+            do {
+                n++
+                b = u8()
+                if (b and 0x80 != 0 && n >= 5) fail("整数が長すぎる")
+                result = result or ((b and 0x7f).toLong() shl shift)
+                shift += 7
+            } while (b and 0x80 != 0)
+            if (b and 0x40 != 0) result = result or -(1L shl shift)
+            if (result < Int.MIN_VALUE || result > Int.MAX_VALUE) fail("整数が 32 ビットを超える")
+            return if (result >= 0) result.toInt() else -1
         }
 
         /** ベクターの数を読み、上限と残りのバイト数で確かめる */
@@ -402,21 +506,21 @@ internal object ModulePrescan {
             return n.toInt()
         }
 
-        /** struct・array のフィールドの型（i8・i16 か値の型と、可変かの 1 バイト）を読み飛ばす */
-        fun fieldType() {
-            valType() // i8・i16（0x78・0x77）も、後ろに何も付かない 1 つの型のコードとして同じに読める
+        /** struct・array のフィールドの型（i8・i16 か値の型と、可変かの 1 バイト）を読む。具体的な型を指す参照ならその番号、ほかは -1 */
+        fun fieldType(): Int {
+            val heap = valType() // i8・i16（0x78・0x77）も、後ろに何も付かない 1 つの型のコードとして同じに読める
             u8()
+            return heap
         }
 
         /**
          * 値の型（参照の型を含む）を読み飛ばす。型のコードは Endive と同じ `readVarUInt32`（最大 5 バイトで、最短でない符号化も受ける）で読み、
-         * 0x63・0x64 のときだけヒープの型が付く。ほかのコードは、どんなバイトでも 1 つの型として読む（検査は Endive に任せる）
+         * 0x63・0x64 のときだけヒープの型が付く。ほかのコードは、どんなバイトでも 1 つの型として読む（検査は Endive に任せる）。
+         * 具体的な型を指す参照ならその番号、ほかは -1
          */
-        fun valType() = valTypeFrom(u32())
+        fun valType(): Int = valTypeFrom(u32())
 
-        /** 型のコード [code] を読んだあとの、値の型の残り（参照の型のヒープの型）を読み飛ばす */
-        fun valTypeFrom(code: Long) {
-            if (code == 0x63L || code == 0x64L) skipS33() // (ref null? ヒープの型)
-        }
+        /** 型のコード [code] を読んだあとの、値の型の残り（参照の型のヒープの型）を読む。具体的な型を指す参照ならその番号、ほかは -1 */
+        fun valTypeFrom(code: Long): Int = if (code == 0x63L || code == 0x64L) heapType() else -1
     }
 }

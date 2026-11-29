@@ -1,0 +1,313 @@
+package pro.ikili.kibicomputers.core.runtime.validation
+
+import pro.ikili.kibicomputers.core.runtime.WasmLoadException
+import run.endive.wasm.types.TypeSection
+import run.endive.wasm.types.ValType
+
+/**
+ * 型の表の、サブタイプの比べの手間に関わる形（#1038）。自前の読み手（[ModulePrescan] の型のセクション）と、Endive が読んだ型の表の
+ * 両方から同じ形で作り、同じ [TypeCosts.compute] に通す（2 つの読み方が食い違っても、どちらの表にも上限が効くように）。
+ *
+ * 型（平らな番号。rec グループの中の型を 1 つずつ数えた番号）ごとに、形（関数・struct・array）、親の型の番号、要素（関数なら引数と戻り値、
+ * struct ならフィールド、array なら要素。参照の型が具体的な型を指せばその番号、ほかは -1）を持つ。
+ */
+internal class TypeShape {
+    var count: Int = 0
+        private set
+    private var kind = ByteArray(16)
+    private var superOf = IntArray(16)
+    private var group = IntArray(16)
+    private var elemStart = IntArray(17)
+    private var paramCount = IntArray(16)
+    private var elems = IntArray(16)
+    private var elemCount = 0
+    private var groupBase = IntArray(8)
+    private var groups = 0
+
+    /** rec グループを 1 つ始める */
+    fun beginGroup() {
+        if (groups + 1 >= groupBase.size) groupBase = groupBase.copyOf(groupBase.size * 2)
+        groupBase[groups] = count
+        groups++
+        groupBase[groups] = count
+    }
+
+    /** 型を 1 つ始める。[superIdx] は親の型の番号（なければ -1） */
+    fun beginType(k: Int, superIdx: Long) {
+        if (count + 1 >= kind.size) {
+            val n = kind.size * 2
+            kind = kind.copyOf(n)
+            superOf = superOf.copyOf(n)
+            group = group.copyOf(n)
+            paramCount = paramCount.copyOf(n)
+            elemStart = elemStart.copyOf(n + 1)
+        }
+        kind[count] = k.toByte()
+        // 番号が Int に収まらない親は、どの型よりも後ろ（compute が断る）
+        superOf[count] = if (superIdx < 0) -1 else superIdx.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        group[count] = groups - 1
+        elemStart[count] = elemCount
+        paramCount[count] = 0
+        count++
+        elemStart[count] = elemCount
+        groupBase[groups] = count
+    }
+
+    /** 今の型に要素を 1 つ足す（[heapType] は具体的な型の番号か -1） */
+    fun addElem(heapType: Int) {
+        if (elemCount == elems.size) elems = elems.copyOf(elems.size * 2)
+        elems[elemCount++] = heapType
+        elemStart[count] = elemCount
+    }
+
+    /** 今の関数の型の、ここまでの要素を引数とする（後ろは戻り値） */
+    fun markParams() {
+        paramCount[count - 1] = elemCount - elemStart[count - 1]
+    }
+
+    /** 自前の読み手で、平らな番号 [t] の型の要素の数 */
+    fun elemsOf(t: Int): Int = elemStart[t + 1] - elemStart[t]
+
+    internal fun kindOf(t: Int): Int = kind[t].toInt()
+    internal fun superOf(t: Int): Int = superOf[t]
+    internal fun groupOf(t: Int): Int = group[t]
+    internal fun groupCount(): Int = groups
+    internal fun groupBase(g: Int): Int = groupBase[g]
+    internal fun groupSize(g: Int): Int = groupBase[g + 1] - groupBase[g]
+    internal fun elem(t: Int, i: Int): Int = elems[elemStart[t] + i]
+    internal fun params(t: Int): Int = paramCount[t]
+
+    companion object {
+        const val FUNC: Int = 0
+        const val STRUCT: Int = 1
+        const val ARRAY: Int = 2
+
+        /** 値の型 [v] が具体的な型を指す参照なら、その番号。ほかは -1 */
+        fun heapOf(v: ValType?): Int = if (v != null && v.isReference() && v.typeIdx() >= 0) v.typeIdx() else -1
+
+        /** Endive が読んだ型の表 [types] から作る */
+        fun of(types: TypeSection): TypeShape {
+            val shape = TypeShape()
+            for (g in 0 until types.typeCount()) {
+                shape.beginGroup()
+                for (st in types.getRecType(g).subTypes()) {
+                    val supers = st.typeIdx()
+                    // 親が 2 つ以上は自前の読み手が断る。Endive の表でも同じに断る
+                    if (supers.size > 1) fail("型 ${shape.count} の親の型の数 ${supers.size} が上限 1 を超える（仕様では親は 1 つまで）")
+                    val superIdx = if (supers.isEmpty()) -1L else supers[0].toLong() and 0xFFFF_FFFFL
+                    val comp = st.compType()
+                    val func = comp.funcType()
+                    val struct = comp.structType()
+                    val array = comp.arrayType()
+                    when {
+                        func != null -> {
+                            shape.beginType(FUNC, superIdx)
+                            for (p in func.params()) shape.addElem(heapOf(p))
+                            shape.markParams()
+                            for (r in func.returns()) shape.addElem(heapOf(r))
+                        }
+                        struct != null -> {
+                            shape.beginType(STRUCT, superIdx)
+                            for (f in struct.fieldTypes()) shape.addElem(heapOf(f.storageType().valType()))
+                        }
+                        array != null -> {
+                            shape.beginType(ARRAY, superIdx)
+                            shape.addElem(heapOf(array.fieldType().storageType().valType()))
+                        }
+                        else -> fail("型 ${shape.count} の形が分からない")
+                    }
+                }
+            }
+            return shape
+        }
+    }
+}
+
+/**
+ * 型の表から作る、Endive の検証の値 1 つの手間の重み（#1038）。
+ *
+ * Endive 1.2.0 の検証は、オペランドを 1 つ確かめるたびに `ValType.matches` を呼ぶ。期待する型が具体的な型で、実際の型と番号が違えば、
+ * `ValType.heapTypeSubtype` が実際の型の親の鎖を再帰で 1 段ずつたどり、段ごとに `TypeSection.canonicallyEquivalent` を呼ぶ。後者は、
+ * 2 つの rec グループの大きさと中の位置が違えば（型の形・要素の数・親の数が違っても）すぐ false を返すが、同じなら グループの全部の型を構造で比べ、グループの外への参照は
+ * 結果を覚えずに再帰で比べ直す（指数の手間になりうる）。そこで、期待する型 e の比べ 1 回の手間の上界を
+ *
+ * - `cmp(e) = 鎖の深さの最大 + （e のグループに相手のグループがあれば）(鎖の深さの最大 + 1) × eff(e のグループ)`
+ * - `eff(G) = G の型の大きさ（要素・親・型そのもの）の合計 + Σ（G の外への参照 r について、r のグループに相手がいれば eff(r のグループ)）`
+ *
+ * で見積もる（相手は、大きさと中の型の形・要素の数・親の有無が同じ別のグループ。相手のいないグループの比べは O(1) で終わる）。ここで次を断る（どれも、どのモジュールにも当てる）。
+ *
+ * - 親の型の番号が自分より前にない（WebAssembly の仕様（GC）どおり。Endive 1.2.0 は同じ rec グループの前向きの参照・自分自身も受け付け、
+ *   循環した親で `heapTypeSubtype` が止まらなくなる）
+ * - 親の鎖の深さ（[ModuleLimits.maxSubtypeDepth]）
+ * - 比べ 1 回の手間（[ModuleLimits.maxTypeComparisonWork]）と、比べの再帰の深さ（[ModuleLimits.maxTypeComparisonDepth]。Endive の再帰は
+ *   スタックを使うので、スレッドのスタックの大きさで結果が変わらないよう、数えた深さで断る）
+ *
+ * 自前の計算は再帰で書かず、平らな番号順・グループ順のループで作る（グループの外への参照は、正しいモジュールなら前のグループを指す。
+ * 後ろへの参照は Endive が `validateTypes` で断るので、重さ 1 と数える）。値は上限 + 1 で飽和させる。
+ */
+internal class TypeCosts private constructor(
+    private val shape: TypeShape,
+    /** 型ごとの比べの手間の上界（全部 0 なら null） */
+    private val cmp: LongArray?,
+    /** 鎖の深さの最大 */
+    val maxDepth: Int,
+) {
+    /** 期待する型が具体的な型 [heapType]（ほかは -1 か範囲の外）の値 1 つを確かめる重み（単位の 1 は、値 1 つの確かめ） */
+    fun weight(heapType: Int): Long = 1 + compareUnits(heapType)
+
+    /** 具体的な型 [heapType] との比べ 1 回の重み（値 1 つの確かめを単位にしたもの。[COMPARE_STEPS_PER_UNIT] 段で 1） */
+    fun compareUnits(heapType: Int): Long {
+        val c = cmp ?: return 0
+        if (heapType < 0 || heapType >= c.size) return 0
+        val steps = c[heapType]
+        return (steps + COMPARE_STEPS_PER_UNIT - 1) / COMPARE_STEPS_PER_UNIT
+    }
+
+    /** 型 [t] の要素 [i] の比べの重み */
+    fun elemCompareUnits(t: Int, i: Int): Long = compareUnits(shape.elem(t, i))
+
+    /** 型の数 */
+    val count: Int get() = shape.count
+
+    fun isFunc(t: Int): Boolean = t in 0 until shape.count && shape.kindOf(t) == TypeShape.FUNC
+    fun isStruct(t: Int): Boolean = t in 0 until shape.count && shape.kindOf(t) == TypeShape.STRUCT
+    fun isArray(t: Int): Boolean = t in 0 until shape.count && shape.kindOf(t) == TypeShape.ARRAY
+    fun elems(t: Int): Int = if (t in 0 until shape.count) shape.elemsOf(t) else 0
+
+    /** 関数の型 [t] の引数の数（関数の型でなければ 0） */
+    fun paramCount(t: Int): Int = if (isFunc(t)) shape.params(t) else 0
+
+    /** 関数の型 [t] の戻り値の数（関数の型でなければ 0） */
+    fun resultCount(t: Int): Int = if (isFunc(t)) shape.elemsOf(t) - shape.params(t) else 0
+
+    /** 関数の型 [t] の引数を確かめる重み（関数の型でなければ 0） */
+    fun paramWeight(t: Int): Long {
+        if (!isFunc(t)) return 0
+        var w = 0L
+        for (i in 0 until shape.params(t)) w += weight(shape.elem(t, i))
+        return w
+    }
+
+    /** 関数の型 [t] の戻り値を確かめる重み（関数の型でなければ 0） */
+    fun resultWeight(t: Int): Long {
+        if (!isFunc(t)) return 0
+        var w = 0L
+        for (i in shape.params(t) until shape.elemsOf(t)) w += weight(shape.elem(t, i))
+        return w
+    }
+
+    /** 関数の型の、引数と戻り値の重みの合計の最大 */
+    val maxSignatureWeight: Long
+
+    /** 値 1 つの重みの最大（どの具体的な型を期待しても、これを超えない） */
+    val maxValueWeight: Long
+
+    init {
+        var sig = 0L
+        for (t in 0 until shape.count) if (shape.kindOf(t) == TypeShape.FUNC) sig = maxOf(sig, paramWeight(t) + resultWeight(t))
+        maxSignatureWeight = sig
+        var v = 1L
+        if (cmp != null) for (t in cmp.indices) v = maxOf(v, weight(t))
+        maxValueWeight = v
+    }
+
+    /** 親のある型ごとに、Endive の `validateTypes` が親の要素と 1 つずつ比べる手間（比べの重みの分だけ。要素の数は型のセクションのバイト数に比例する）を [each] に渡す */
+    fun forEachSubtypeCheck(each: (Long) -> Unit) {
+        if (cmp == null) return
+        for (t in 0 until shape.count) {
+            val s = shape.superOf(t)
+            if (s < 0 || s >= shape.count) continue
+            var w = 0L
+            for (i in 0 until shape.elemsOf(s)) w += compareUnits(shape.elem(s, i))
+            each(w)
+        }
+    }
+
+    companion object {
+        /**
+         * 比べの 1 段（`heapTypeSubtype` の 1 回、`canonicallyEquivalent` の要素 1 つ）を、値 1 つの確かめ（`popVal`）の何分の 1 と数えるか。
+         * 比べの 1 段は割り当てをしない数十ナノ秒の処理で、オペランドが足りないときの `popVal`（例外を積む。約 1.3 µs・800 バイト）より軽い
+         */
+        const val COMPARE_STEPS_PER_UNIT: Long = 4
+
+        private const val NONE = -1
+
+        /** [shape] から作り、上限（[limits]）を当てる。だめなら [WasmLoadException] */
+        @Throws(WasmLoadException::class)
+        fun compute(shape: TypeShape, limits: ModuleLimits): TypeCosts {
+            val n = shape.count
+            // 親の番号と鎖の深さ。親が自分より前にあることを確かめてから深さを足すので、ループ 1 回で出る
+            var depth: IntArray? = null
+            var maxDepth = 0
+            for (t in 0 until n) {
+                val s = shape.superOf(t)
+                if (s == NONE) continue
+                if (s >= t) fail("型 $t の親の型 $s が自分より前にない（仕様では親は前の型）")
+                val d = (depth ?: IntArray(n).also { depth = it })
+                d[t] = d[s] + 1
+                if (d[t] > limits.maxSubtypeDepth) fail("型 $t のサブタイプの鎖の深さ ${d[t]} が上限 ${limits.maxSubtypeDepth} を超える")
+                if (d[t] > maxDepth) maxDepth = d[t]
+            }
+            // 同じ大きさの rec グループの数
+            val groups = shape.groupCount()
+            // 比べが O(1) で終わらない相手: グループの大きさと、中の位置ごとの型の形（関数・struct・array）・要素の数・親の有無が同じ別のグループ
+            // （Endive の比べは、ここが違えば要素を見る前に false を返す）。形は 64 ビットのハッシュで比べ、ぶつかれば相手がいる側に倒れる
+            val keys = LongArray(groups)
+            val keyCount = HashMap<Long, Int>()
+            for (g in 0 until groups) {
+                val base = shape.groupBase(g)
+                var h = shape.groupSize(g).toLong() * -0x61c8864680b583ebL
+                for (t in base until base + shape.groupSize(g)) {
+                    val v = (shape.kindOf(t).toLong() shl 40) or (shape.elemsOf(t).toLong() shl 1) or (if (shape.superOf(t) != NONE) 1L else 0L)
+                    h = (h xor v) * -0x40a7b892e31b1a47L
+                    h = h xor (h ushr 29)
+                }
+                keys[g] = h
+                keyCount.merge(h, 1, Int::plus)
+            }
+            fun partner(g: Int) = (keyCount[keys[g]] ?: 0) >= 2
+            if (maxDepth == 0 && keyCount.values.none { it >= 2 }) return TypeCosts(shape, null, 0)
+            val cap = limits.maxTypeComparisonWork + 1
+            val eff = LongArray(groups)
+            val nest = IntArray(groups)
+            for (g in 0 until groups) {
+                val base = shape.groupBase(g)
+                val end = base + shape.groupSize(g)
+                var e = 0L
+                var depthHere = 1
+                for (t in base until end) {
+                    e += 1L + shape.elemsOf(t) + (if (shape.superOf(t) != NONE) 1 else 0)
+                    val s = shape.superOf(t)
+                    val refs = shape.elemsOf(t)
+                    for (i in -1 until refs) {
+                        val r = if (i < 0) s else shape.elem(t, i)
+                        if (r < 0 || r >= base) continue // 抽象の型・グループの中・後ろへの参照は、要素として数えた 1 だけ
+                        val rg = shape.groupOf(r)
+                        if (!partner(rg)) continue
+                        e += eff[rg]
+                        if (nest[rg] + 1 > depthHere) depthHere = nest[rg] + 1
+                    }
+                    if (e >= cap) e = cap
+                }
+                eff[g] = e
+                nest[g] = depthHere
+            }
+            val cmp = LongArray(n)
+            for (t in 0 until n) {
+                val g = shape.groupOf(t)
+                var c = maxDepth.toLong()
+                if (partner(g)) {
+                    if (nest[g] > limits.maxTypeComparisonDepth) {
+                        fail("型 $t との比べの再帰の深さ ${nest[g]} が上限 ${limits.maxTypeComparisonDepth} を超える")
+                    }
+                    c += (maxDepth + 1L) * eff[g]
+                }
+                if (c > limits.maxTypeComparisonWork) fail("型 $t との比べ 1 回の手間 $c が上限 ${limits.maxTypeComparisonWork} を超える")
+                cmp[t] = c
+            }
+            return TypeCosts(shape, cmp, maxDepth)
+        }
+    }
+}
+
+private fun fail(message: String): Nothing = throw WasmLoadException("WASM の構造が上限を超える、または壊れている: $message")
