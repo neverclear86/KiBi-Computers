@@ -12,6 +12,7 @@ import org.apache.logging.log4j.core.config.Configurator
 import pro.ikili.kibicomputers.core.computer.ComputerStatus
 import pro.ikili.kibicomputers.core.display.TextBuffer
 import pro.ikili.kibicomputers.core.input.Key
+import pro.ikili.kibicomputers.core.input.KeyModifiers
 import pro.ikili.kibicomputers.core.input.KeyboardEvent
 import pro.ikili.kibicomputers.core.input.KeyboardEventCodec
 import pro.ikili.kibicomputers.core.kernel.MachineState
@@ -107,6 +108,19 @@ internal enum class LoadOs(
         "seq 3300 >/tmp/l; echo ok", "ok", 15_393,
         bootDisk = BootConfig.IMAGE_DISK_PREFIX + "loadtest-p2", computeProcess = "spin", ci = false,
     ),
+
+    /**
+     * 標準 OS のシェルから、GC のオブジェクトを作り続ける p1 のコマンドを動かす（#1063。GC のオブジェクトの数え直し（#1002）が走る台の負荷試験）。
+     * 起動ディスクは、標準 OS のイメージに `/bin/gc`（core のテストの `gc-load.wat`）を足した `image:loadtest-gc`（接続層の dev ソースセットの
+     * リソース。jar には入らない）。全台が入力待ちになった後、GC の段階（[LoadPhase.GC_CONTROL] から [LoadPhase.GC_TABLES]）と、
+     * 燃料 1 あたりの CPU 時間を比べる計算の段階（[LoadPhase.COMPUTE]）を測って終える（GC のオブジェクトは状態の保存をまたがないので、
+     * 自動保存・アンロード・復元には進まない。ADR 0048）。計算・出力のコマンドは標準 OS と同じ。CI では動かさない
+     */
+    STANDARD_GC(
+        "standard-gc", "標準 OS のシェル（GC のコマンド）", '$', "while :; do :; done", "i=0; while :; do i=$((i+1)); echo \$i; done",
+        "seq 3300 >/tmp/l; echo ok", "ok", 15_393,
+        bootDisk = BootConfig.IMAGE_DISK_PREFIX + "loadtest-gc", ci = false,
+    ),
     ;
 
     companion object {
@@ -166,6 +180,27 @@ internal enum class LoadPhase(val label: String) {
 
     /** [OUTPUT] の画面を、1人が全部見ている（画面の同期が送られる） */
     WATCHED("一部が出力し続け、1人が見る"),
+
+    /**
+     * GC のコマンドで、作らずに待つだけ（#1063。[LoadOs.STANDARD_GC] だけ）: [GcLoadSettings.machines] 台が、作っては待つ段階と同じ間隔で
+     * 待つが、GC のオブジェクトを作らないので数え直さない。タイマーで起きる費用と JVM の GC を、数え直しの費用と見分ける対照
+     */
+    GC_CONTROL("GC: 作らずに待つだけ（対照）"),
+
+    /** GC のコマンドで、捨てる配列を作っては待つ（#1063）: [GcLoadSettings.machines] 台が、入出力の待ちのたびに数え直す */
+    GC_CHURN("GC: 捨てる配列を作っては待つ"),
+
+    /** GC のコマンドで、待たずに作り続ける（#1063）: 計算させる台数（busy）が、燃料切れの巻き戻しのたびに数え直す */
+    GC_CHURN_FUEL("GC: 待たずに作り続ける"),
+
+    /**
+     * GC のコマンドで、RAM の残りが捨てる配列 2 個分になるまで鎖を伸ばしてから、作っては待つ（#1063。最悪の手間）: RAM の残りが少ないときの
+     * きっかけで、ほぼ待ちのたびに鎖の全部を辿る。台数はサーバー全体の RAM の勘定に収まる数（[GcRunInfo.heavyMachines]）
+     */
+    GC_CHAIN("GC: RAM いっぱいの鎖（最悪の手間）"),
+
+    /** GC のコマンドで、ほぼ空の大きなテーブル 16 本を持って、作っては待つ（#1063。根の走査の手間）。台数は [GC_CHAIN] と同じ */
+    GC_TABLES("GC: ほぼ空の大きなテーブル"),
 
     /**
      * 並べた範囲のチャンクの強制読み込みを外し、一斉にアンロードさせる（#81）。アンロードで全台を取り出して書く（延ばせない書き込みの最悪値）。
@@ -240,6 +275,8 @@ internal data class LoadSettings(
     val hostCallers: Int = 0,
     val hostCallMicros: Long = DEFAULT_HOST_CALL_MICROS,
     val hostCallParallel: Int = 1,
+    /** GC の負荷試験の設定（#1063。[LoadOs.STANDARD_GC] のときだけ。ほかは `null`） */
+    val gc: GcLoadSettings? = null,
 ) {
     companion object {
         /**
@@ -328,18 +365,21 @@ internal data class FuelCounts(
     val yields: Long = 0,
     val consumed: Long = 0,
     val unwindCost: Long = 0,
+    /** 使った燃料のうち、GC のオブジェクトの数え直しの費用（#1063。`MachineScheduler.gcRecountFuel`。[consumed] にも含む） */
+    val gcRecountFuel: Long = 0,
 ) {
     operator fun minus(o: FuelCounts): FuelCounts = FuelCounts(
         unwinds - o.unwinds, blockingWaits - o.blockingWaits, overdrafts - o.overdrafts,
         permits - o.permits, renewals - o.renewals, yields - o.yields, consumed - o.consumed, unwindCost - o.unwindCost,
+        gcRecountFuel - o.gcRecountFuel,
     )
 
-    /** 計算の進みに使った燃料（使った燃料から巻き戻しの費用を引いたもの） */
-    val computed: Long get() = consumed - unwindCost
+    /** 計算の進みに使った燃料（使った燃料から巻き戻しの費用と数え直しの費用を引いたもの） */
+    val computed: Long get() = consumed - unwindCost - gcRecountFuel
 
     override fun toString(): String =
         "巻き戻し $unwinds 回 / スレッドを持って待った $blockingWaits 回 / 前借り $overdrafts 回 / 許可 $permits 回 / その場で足した $renewals 回 / " +
-            "譲った $yields 回 / 使った燃料 $consumed（うち巻き戻しの費用 $unwindCost）"
+            "譲った $yields 回 / 使った燃料 $consumed（うち巻き戻しの費用 $unwindCost" + (if (gcRecountFuel != 0L) "、数え直しの費用 $gcRecountFuel" else "") + "）"
 
     companion object {
         val ZERO = FuelCounts(0, 0, 0)
@@ -349,6 +389,7 @@ internal data class FuelCounts(
             FuelCounts(
                 it.fuelUnwindCount, it.fuelBlockingWaitCount, it.fuelOverdraftCount,
                 it.permitAcquisitionCount, it.fuelSliceRenewalCount, it.fuelYieldCount, it.fuelConsumedTotal, it.fuelUnwindCostTotal,
+                it.gcRecountFuelTotal,
             )
         } ?: ZERO
     }
@@ -496,6 +537,8 @@ internal data class PhaseResult(
      * コンパイルの回数は JVM 全体、プロセスの数はこのサーバーのもの
      */
     val interpreter: InterpreterCounts = InterpreterCounts.ZERO,
+    /** 測った区間の、GC の数え直しと許可の待ち（#1063。[LoadOs.STANDARD_GC] の回の、測る区間のある段階だけ。ほかは `null`） */
+    val gc: GcPhaseStats? = null,
 )
 
 /**
@@ -816,6 +859,8 @@ internal class LoadReport(
     val fuelSlice: Long = 0,
     /** 1台に計算するプロセスが N 本の台（[LoadPhase.COMPUTE_MULTI]）の電源を切るのにかかった時間（[LoadPhase.OUTPUT] の始め。1 tick の中。#740）。その段階がなければ -1 */
     val powerOffMultiMillis: Double = -1.0,
+    /** GC の負荷試験の回の条件（#1063。その回でなければ `null`） */
+    val gcInfo: GcRunInfo? = null,
 ) {
     fun phase(phase: LoadPhase): PhaseResult = phases.first { it.phase == phase }
 
@@ -1051,6 +1096,8 @@ internal class LoadReport(
         }
         // インタプリタに回した数え口（#931）。どの段階も 0 なら1行だけ
         sb.append(interpreterSection(phases.map { it.phase.label to it.interpreter }))
+        // GC の数え直しと許可の待ち（#1063）。その回でなければ何も足さない
+        sb.append(gcSection(gcInfo, phases, fuelPerTick))
         val withFuel = phases.filter { it.fuel != null }
         if (withFuel.isNotEmpty()) {
             sb.append("\n燃料切れの数え口（#821。測った区間の増分。サーバー全体）:\n\n")
@@ -1110,6 +1157,12 @@ internal class LoadRun(
 
         /** この台のホスト呼び出しを実行した件数（マシンがなければ 0） */
         fun hostCallsRun(): Long = case.computer.machine?.hostCallRunCount ?: 0L
+
+        /** GC の段階（#1063）で、GC のコマンドを打ち込んだときの、この台の数え直しの回数 */
+        var gcRecountsAtPhase = 0L
+
+        /** GC の段階（#1063）で、GC のコマンドを打ち込んでからの、この台の数え直しの回数（マシンがなければ 0） */
+        fun gcRecountsSincePhase(): Long = (case.computer.machine?.gcRecountCount ?: 0L) - gcRecountsAtPhase
     }
 
     /**
@@ -1405,6 +1458,35 @@ internal class LoadRun(
 
     /** 毎 tick [onTick] を呼ぶ予定（#1029。[cleanUp] で止める） */
     private var everyTick: EveryTick? = null
+
+    /** GC の負荷試験の回か（#1063） */
+    private val gcMode: Boolean = settings.os == LoadOs.STANDARD_GC
+
+    /** GC のコマンドが動いている台（#1063。次の段階の始めに Ctrl+C で止める） */
+    private var gcActive: List<Computer> = emptyList()
+
+    /** Ctrl+C で止めて、GC のコマンドが終わるのを待っている台（#1063）。空になってから、次の段階のコマンドを打ち込む */
+    private var gcStopping: List<Computer> = emptyList()
+
+    /** [gcStopping] が空になったら打ち込むもの（#1063。段階の [setUp] が決める） */
+    private var gcDeferred: (() -> Unit)? = null
+
+    /** 今の GC の段階で打ち込んだコマンド（#1063） */
+    private var gcCommand = ""
+
+    /** 今の GC の段階で、コマンドを打ち込んだ段階の中の tick（#1063。打ち込む前は -1） */
+    private var gcTypedTick = -1
+
+    /** 測りはじめたときの GC の数え口（#1063。GC の回で測っていなければ `null`） */
+    private var gcAtMeasure: GcCounters? = null
+    private var gcPeakPermitWaiting = 0
+    private var gcPeakFuelDebt = 0L
+
+    /** 段階の終わりに読んだ GC の数え口（#1063。[next]。[finish] が結果に入れる） */
+    private var endGc: GcPhaseStats? = null
+
+    /** 最悪の手間の段階の条件（#1063。[LoadPhase.GC_CHAIN] の始めに決める） */
+    private var gcInfo: GcRunInfo? = null
 
     fun start() {
         if (settings.hostCallers > 0) checkHostCallSettings()
@@ -1763,7 +1845,22 @@ internal class LoadRun(
     }
 
     /** 段階の順番。計算・出力させる台がなければ、その段階は飛ばす */
-    private val sequence: List<LoadPhase> = buildList {
+    private val sequence: List<LoadPhase> = if (gcMode) {
+        // GC の負荷試験（#1063）: GC の段階と、燃料 1 あたりの CPU 時間を比べる計算の段階で終える。GC のオブジェクトは状態の保存を
+        // またがない（ADR 0048）ので、自動保存・アンロード・復元には進まない（GC の台を残すと、保存の写しの中で殺されて数が変わる）
+        buildList {
+            add(LoadPhase.EMPTY)
+            add(LoadPhase.PLACED)
+            add(LoadPhase.BOOT)
+            add(LoadPhase.IDLE)
+            add(LoadPhase.GC_CONTROL)
+            add(LoadPhase.GC_CHURN)
+            if (settings.busy > 0) add(LoadPhase.GC_CHURN_FUEL)
+            add(LoadPhase.GC_CHAIN)
+            add(LoadPhase.GC_TABLES)
+            if (settings.busy > 0) add(LoadPhase.COMPUTE)
+        }
+    } else buildList {
         add(LoadPhase.EMPTY)
         add(LoadPhase.PLACED)
         add(LoadPhase.BOOT)
@@ -1794,6 +1891,7 @@ internal class LoadRun(
         endFuel = FuelCounts.current()
         endCpu = osBean?.processCpuTime ?: -1
         endInterpreter = InterpreterCounts.current(ServerMachines.current?.scheduler)
+        readGcCounters(p)
         readProcessGrants(p)
         readHostCalls(p)
         verify(p)
@@ -2162,9 +2260,12 @@ internal class LoadRun(
         threads.getThreadInfo(threads.allThreadIds, 0).count { it != null && it.threadName.startsWith(BOOT_THREAD_PREFIX) }
 
     private fun steady(p: LoadPhase) {
+        // GC の回（#1063）: 前の段階の GC のコマンドが Ctrl+C で終わるのを待ってから、この段階のコマンドを打ち込む
+        if (gcStopping.isNotEmpty()) return awaitGcStopped()
         val from = measureFrom ?: return when (p) {
             LoadPhase.IDLE -> awaitTmp()
             LoadPhase.COMPUTE -> awaitCompute()
+            LoadPhase.GC_CONTROL, LoadPhase.GC_CHURN, LoadPhase.GC_CHURN_FUEL, LoadPhase.GC_CHAIN, LoadPhase.GC_TABLES -> awaitGc(p)
             LoadPhase.COMPUTE_MULTI -> awaitComputeMulti()
             LoadPhase.HOST_CALLS -> awaitHostCalls()
             else -> awaitOutput()
@@ -2179,6 +2280,7 @@ internal class LoadRun(
             peakFuelThreadWaits = 0
             fuelAtMeasure = FuelCounts.current()
             cpuAtMeasure = osBean?.processCpuTime ?: -1
+            if (gcMode) startGcWindow()
             if (p == LoadPhase.COMPUTE_MULTI) {
                 for (c in multiSet) {
                     val shells = computingShellPids(c)
@@ -2196,6 +2298,7 @@ internal class LoadRun(
         }
         if (recording && phaseTick % 10 == 0) {
             sampleKernelThreads()
+            if (gcAtMeasure != null) sampleGc()
             if (p == LoadPhase.COMPUTE || p == LoadPhase.COMPUTE_MULTI) {
                 peakFuelThreadWaits = maxOf(peakFuelThreadWaits, computingSet.sumOf { fuelThreadWaits(it) })
             }
@@ -2519,8 +2622,11 @@ internal class LoadRun(
             LoadPhase.HOST_CALLS_UNBUDGETED -> scheduler().mainThreadBudgetOverrideNanos = Long.MAX_VALUE
             LoadPhase.COMPUTE -> {
                 computingSet = computeSet
-                for (c in computeSet) type(c, settings.os.computeCommand)
+                // GC の回（#1063）は、前の段階の GC のコマンドが終わってから打ち込む（計算させる台は GC の台と重なる）
+                stopGc()
+                deferUntilGcStopped { for (c in computeSet) type(c, settings.os.computeCommand) }
             }
+            LoadPhase.GC_CONTROL, LoadPhase.GC_CHURN, LoadPhase.GC_CHURN_FUEL, LoadPhase.GC_CHAIN, LoadPhase.GC_TABLES -> setUpGc(p)
             LoadPhase.COMPUTE_MULTI -> {
                 // 1本の台は電源を切る（電源ボタンは押すたびに入・切が入れ替わるので、今計算している台だけを押す）。
                 // 1台に1本の台を切る時間は、段階を飛ばす回（OUTPUT の始めに切る）と同じものとしてここで測る
@@ -2695,6 +2801,7 @@ internal class LoadRun(
                 // アンロードの段階は予約した書き込みを全部待ってから終わるので、書き込み待ちで冷えた起動にする台はないはず
                 if (it.writeTimeouts > 0) LOGGER.warn("{} computers cold-booted because their writes did not finish: {}", it.writeTimeouts, it)
             }
+            LoadPhase.GC_CONTROL, LoadPhase.GC_CHURN, LoadPhase.GC_CHURN_FUEL, LoadPhase.GC_CHAIN, LoadPhase.GC_TABLES -> verifyGc(p)
             LoadPhase.OUTPUT, LoadPhase.WATCHED -> for (c in outputSet) {
                 if (c.case.computer.machine?.state != MachineState.RUNNING) fail("an output machine stopped: ${lines(c.screen.text)}")
                 if (!showsOutput(c)) fail("output should be shown: ${lines(c.screen.text)}")
@@ -2731,7 +2838,9 @@ internal class LoadRun(
         phase = p
         phaseTick = -1 // step() が 0 にする
         measureFrom = when (p) {
-            LoadPhase.OUTPUT, LoadPhase.IDLE, LoadPhase.COMPUTE, LoadPhase.COMPUTE_MULTI, LoadPhase.HOST_CALLS -> null
+            LoadPhase.OUTPUT, LoadPhase.IDLE, LoadPhase.COMPUTE, LoadPhase.COMPUTE_MULTI, LoadPhase.HOST_CALLS,
+            LoadPhase.GC_CONTROL, LoadPhase.GC_CHURN, LoadPhase.GC_CHURN_FUEL, LoadPhase.GC_CHAIN, LoadPhase.GC_TABLES,
+            -> null
             else -> 0
         }
         phaseStartNanos = System.nanoTime()
@@ -2755,6 +2864,9 @@ internal class LoadRun(
         cpuAtMeasure = -1
         peakFuelThreadWaits = 0
         hostCallWindow = null
+        gcAtMeasure = null
+        gcTypedTick = -1
+        gcCommand = ""
     }
 
     private fun finish() {
@@ -2801,8 +2913,10 @@ internal class LoadRun(
             minProcessGrants = endMinProcessGrants,
             maxProcessGrants = endMaxProcessGrants,
             hostCalls = endHostCalls,
+            gc = endGc,
         )
         endHostCalls = null
+        endGc = null
         if (p == LoadPhase.COMPUTE) {
             computeSet.firstNotNullOfOrNull { it.case.computer.machine?.config }?.let {
                 reportFuelPerTick = it.fuelPerTick
@@ -2817,10 +2931,186 @@ internal class LoadRun(
             settings, placeMillis, powerOnMillis, powerOffMillis, outputWaitTicks, baselineHeap, results.toList(), autosaveResult, unloadResult, productionResult,
             restoreResult,
             fuelPerTick = reportFuelPerTick, fuelSlice = reportFuelSlice, powerOffMultiMillis = powerOffMultiMillis,
+            gcInfo = gcInfo,
         )
         cleanUp()
         onDone(report)
         helper.succeed()
+    }
+
+    // ---- GC の負荷試験（#1063） ----
+
+    /** [p] の GC の台（先頭から取る） */
+    private fun gcSet(p: LoadPhase): List<Computer> = when (p) {
+        LoadPhase.GC_CONTROL, LoadPhase.GC_CHURN -> computers.subList(0, minOf(settings.gc!!.machines, computers.size))
+        LoadPhase.GC_CHURN_FUEL -> computeSet
+        else -> computers.subList(0, minOf(gcInfo?.heavyMachines ?: 0, computers.size))
+    }
+
+    /** GC の段階を始める: 前の段階の GC のコマンドを止め、この段階のコマンドを決めて、止まったら打ち込む */
+    private fun setUpGc(p: LoadPhase) {
+        val gc = settings.gc ?: fail("the GC phases need -PloadTestOs=${LoadOs.STANDARD_GC.id}")
+        stopGc()
+        if (p == LoadPhase.GC_CHAIN) gcInfo = heavyInfo(gc)
+        val tables = gcInfo?.tableElements ?: 0
+        gcCommand = when (p) {
+            LoadPhase.GC_CONTROL -> "gc c 0 ${gc.waitMillis}"
+            LoadPhase.GC_CHURN -> "gc c ${gc.elements} ${gc.waitMillis}"
+            LoadPhase.GC_CHURN_FUEL -> "gc f ${gc.elements}"
+            LoadPhase.GC_CHAIN -> "gc l ${GcLoadSettings.HEAVY_GARBAGE_ELEMENTS} ${gc.waitMillis}"
+            else -> "gc t $tables ${GcLoadSettings.HEAVY_GARBAGE_ELEMENTS} ${gc.waitMillis}"
+        }
+        val set = gcSet(p)
+        deferUntilGcStopped {
+            for (c in set) {
+                c.gcRecountsAtPhase = c.case.computer.machine?.gcRecountCount ?: 0L
+                c.unwindsAtPhase = c.case.computer.machine?.fuelUnwindCount ?: 0L
+                type(c, gcCommand)
+            }
+            gcActive = set
+            gcTypedTick = phaseTick
+        }
+    }
+
+    /**
+     * 最悪の手間の段階の条件を決める: 台数は、指定がなければ計算させる台数（busy）と、サーバー全体の RAM の勘定の残りの半分に収まる台数の
+     * 小さい方。鎖のコマンドはマシンの RAM のほとんどまで伸ばすので、全体の勘定で断られると、数え直しのきっかけ（マシンとプロセスの残りしか
+     * 見ない。ADR 0048）の前に RAM の不足で止まる
+     */
+    private fun heavyInfo(gc: GcLoadSettings): GcRunInfo {
+        val scheduler = scheduler()
+        val memory = computers.firstNotNullOfOrNull { it.case.computer.machine?.config?.memoryBytes } ?: fail("no running machine")
+        val limit = scheduler.memoryLimitBytes
+        val used = scheduler.memoryUsedBytes
+        val fits = ((limit - used) / 2 / memory).toInt()
+        val n = (if (gc.heavyMachines > 0) gc.heavyMachines else minOf(settings.busy, fits)).coerceIn(1, computers.size)
+        if (n > fits) {
+            LOGGER.warn("{} heavy GC machines with {} bytes of RAM each may not fit in the server-wide memory budget ({} of {} bytes used)", n, memory, used, limit)
+        }
+        return GcRunInfo(gc, memory, limit, used, n, GcLoadSettings.tableElements(memory))
+    }
+
+    /** GC のコマンドが動いている台に Ctrl+C を送り、終わるのを待つ台にする */
+    private fun stopGc() {
+        if (gcActive.isEmpty()) return
+        for (c in gcActive) interrupt(c)
+        gcStopping = gcActive
+        gcActive = emptyList()
+    }
+
+    /** [action] を、Ctrl+C で止めた GC のコマンドが終わってから（止めるものがなければ今）動かす */
+    private fun deferUntilGcStopped(action: () -> Unit) {
+        if (gcStopping.isEmpty()) action() else gcDeferred = action
+    }
+
+    /** Ctrl+C で止めた GC のコマンドが、全部の台で終わったら、決めておいたものを打ち込む */
+    private fun awaitGcStopped() {
+        if (phaseTick % 10 != 0) return
+        val left = gcStopping.filter(::hasGcProcess)
+        if (left.isEmpty()) {
+            gcStopping = emptyList()
+            gcDeferred?.invoke()
+            gcDeferred = null
+        } else if (phaseTick >= settings.outputTimeoutTicks) {
+            fail("${left.size} GC commands did not stop after Ctrl+C within ${settings.outputTimeoutTicks} ticks: ${left.first().case.computer.machine?.describeProcesses()}")
+        }
+    }
+
+    private fun hasGcProcess(c: Computer): Boolean = processStates(c).any { it.first.substringAfterLast('/') == GC_PROCESS }
+
+    /** 鎖・テーブルを作り終えて `r` を出したか */
+    private fun gcReady(c: Computer): Boolean = lines(c.screen.text).any { it == "r" }
+
+    /**
+     * GC の段階のはじめ: GC の台が全部、コマンドを動かし（プロセスがある）、思った道に入るまで待ってから測りはじめる。
+     * 対照の段階はプロセスがあるだけ、ほかは台ごとに 1 回以上数え直した（待機点型で読み込まれた。#1002 はほかの形を数え直さない）こと、
+     * 待たずに作り続ける段階はさらに燃料切れで巻き戻した（燃料切れも待ち点にできる形で読み込まれた）こと、鎖とテーブルは作り終えたこと
+     */
+    private fun awaitGc(p: LoadPhase) {
+        if (phaseTick % 10 != 0 || gcTypedTick < 0) return
+        fun ready(c: Computer): Boolean {
+            if (!hasGcProcess(c)) return false
+            if (p == LoadPhase.GC_CONTROL) return true
+            if (c.gcRecountsSincePhase() <= 0) return false
+            if (p == LoadPhase.GC_CHURN_FUEL && c.unwindsSincePhase() <= 0) return false
+            return (p != LoadPhase.GC_CHAIN && p != LoadPhase.GC_TABLES) || gcReady(c)
+        }
+        val waiting = gcActive.filter { !ready(it) }
+        if (waiting.isEmpty()) {
+            measureFrom = phaseTick
+        } else if (phaseTick - gcTypedTick >= settings.outputTimeoutTicks) {
+            val c = waiting.first()
+            fail(
+                "${waiting.size} of ${gcActive.size} machines did not start `$gcCommand` within ${settings.outputTimeoutTicks} ticks " +
+                    "(recounts ${c.gcRecountsSincePhase()}, unwinds ${c.unwindsSincePhase()}): ${c.case.computer.machine?.describeProcesses()} / ${lines(c.screen.text)}",
+            )
+        }
+    }
+
+    /** 測りはじめ: GC の数え口を読み、最大を読み捨てる */
+    private fun startGcWindow() {
+        val scheduler = scheduler()
+        scheduler.takeGcRecountMaxNanos()
+        scheduler.takePermitWaitMaxNanos()
+        gcAtMeasure = GcCounters.read(scheduler)
+        gcPeakPermitWaiting = 0
+        gcPeakFuelDebt = 0
+    }
+
+    /** 10 tick ごと: 許可の列の長さと、GC の台の燃料の借り（カーネルロックを取る）を数える */
+    private fun sampleGc() {
+        gcPeakPermitWaiting = maxOf(gcPeakPermitWaiting, scheduler().permitWaitingNow)
+        for (c in gcActive) {
+            val balance = c.case.computer.machine?.fuelBalance ?: continue
+            if (-balance > gcPeakFuelDebt) gcPeakFuelDebt = -balance
+        }
+    }
+
+    /** 段階の終わり（[next]。検証の前）に、測った区間の GC の数え口を読む */
+    private fun readGcCounters(p: LoadPhase) {
+        val at = gcAtMeasure ?: return
+        val scheduler = scheduler()
+        val gcPhase = gcTypedTick >= 0 && p.name.startsWith("GC_")
+        val recounts = if (gcPhase) gcActive.map { it.gcRecountsSincePhase() } else emptyList()
+        endGc = GcPhaseStats(
+            machines = if (gcPhase) gcActive.size else 0,
+            command = if (gcPhase) gcCommand else "",
+            counters = GcCounters.read(scheduler) - at,
+            maxRecountNanos = scheduler.takeGcRecountMaxNanos(),
+            maxPermitWaitNanos = scheduler.takePermitWaitMaxNanos(),
+            peakPermitWaiting = gcPeakPermitWaiting,
+            peakFuelDebt = if (gcPhase) gcPeakFuelDebt else -1,
+            minMachineRecounts = recounts.minOrNull() ?: -1,
+            maxMachineRecounts = recounts.maxOrNull() ?: -1,
+        )
+    }
+
+    /**
+     * GC の段階の終わりの確かめ: GC の台が全部まだ動いていて（RAM の不足などで GC のコマンドが落ちてプロンプトに戻っていない）、
+     * 数え直しの不具合がなく、インタプリタに回していない（速さが変わる）。数え直す段階は、台ごとに 1 回以上数え直した。対照は数え直さない
+     */
+    private fun verifyGc(p: LoadPhase) {
+        for (c in gcActive) {
+            if (c.case.computer.machine?.state != MachineState.RUNNING) fail("a GC machine stopped in the $p phase: ${lines(c.screen.text)}")
+            if (!hasGcProcess(c)) fail("`$gcCommand` ended in the $p phase: ${lines(c.screen.text)}")
+        }
+        val stats = endGc ?: fail("the GC counters were not read in the $p phase")
+        if (stats.counters.failures != 0L) fail("${stats.counters.failures} GC recounts failed in the $p phase")
+        val interpreted = endInterpreter - interpreterAtPhase
+        if (!interpreted.isZero) fail("the GC command should run compiled in the $p phase: $interpreted")
+        if (p == LoadPhase.GC_CONTROL) {
+            if (stats.counters.recounts != 0L) fail("the control phase should not recount: $stats")
+        } else if (stats.minMachineRecounts <= 0) {
+            fail("every GC machine should recount in the $p phase: $stats")
+        }
+    }
+
+    /** 台に Ctrl+C を打つ（TTY が前のプロセスに INTERRUPT を送る） */
+    private fun interrupt(c: Computer) {
+        val events = listOf(KeyboardEvent.KeyDown(Key.C, KeyModifiers.CONTROL, false), KeyboardEvent.KeyUp(Key.C, KeyModifiers.NONE))
+        for (packet in KeyboardEventCodec.encode(events)) {
+            if (c.keyboard.receive(LOAD_TYPIST, packet) < 0) fail("the keyboard rejected the input")
+        }
     }
 
     private fun type(c: Computer, line: String) {
@@ -3015,6 +3305,9 @@ internal class LoadRun(
 
         /** `Machine.describeProcesses` に出る、燃料をスレッドを持ったまま待つプロセスの状態（core の `ProcessState.WAITING_FUEL`。内部の型なので名前で見る） */
         private const val WAITING_FUEL = "WAITING_FUEL"
+
+        /** GC の負荷試験のコマンドのプロセスの名前（`/bin/gc`。#1063） */
+        private const val GC_PROCESS = "gc"
 
         /** 標準 OS のシェルのプロセスの名前（`argv[0]` の最後の部分。バックグラウンドのジョブもシェル自身を起動する） */
         private const val SHELL = "sh"

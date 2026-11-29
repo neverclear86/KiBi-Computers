@@ -401,6 +401,8 @@ internal class ProcessRunner(private val machine: Machine) {
         val during = hooks.duringGcRecount
         val r = recountGcObjectsIfDue(instance, beforeCount = during?.let { h -> Runnable { h(machine, rt.pid) } }) ?: return 0
         scheduler.gcRecounts.incrementAndGet()
+        machine.countGcRecount()
+        scheduler.noteGcRecountNanos(r.nanos)
         scheduler.gcRecountWork.addAndGet(r.work)
         if (r.releasedBytes > 0) scheduler.gcRecountReleased.addAndGet(r.releasedBytes)
         if (r.failed) scheduler.gcRecountFailures.incrementAndGet()

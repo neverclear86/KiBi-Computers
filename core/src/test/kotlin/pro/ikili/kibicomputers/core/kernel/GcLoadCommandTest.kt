@@ -1,0 +1,131 @@
+package pro.ikili.kibicomputers.core.kernel
+
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
+import pro.ikili.kibicomputers.core.kernel.process.KillSignal
+import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
+import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
+import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
+import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
+import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
+import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
+import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
+import java.time.Duration
+import org.junit.jupiter.api.assertTimeoutPreemptively as timeout
+
+/**
+ * 負荷試験の GC のコマンド（`gc-load.wat`。接続層の `image:loadtest-gc` の `/bin/gc`。#1063）を `exec` の経路
+ * （挿入 → 待機点への変換 → コンパイルあり）で動かし、モードごとに、思った形（待機点型・燃料切れも待ち点にできる）で読み込まれ、
+ * 思った道で数え直しが走り、累計でマシンの RAM の何倍作っても止まらないことを確かめる。負荷試験が静かに別のものを測らないための確かめ
+ */
+class GcLoadCommandTest {
+    private val limit = Duration.ofSeconds(120)
+
+    private val ram = 2L shl 20
+
+    private val wasm: ByteArray by lazy {
+        WitTool.wat(checkNotNull(javaClass.getResource("/kibicomputers/wat/gc-load.wat")) { "gc-load.wat がない" }.readText())
+    }
+
+    /** 動かしている間に数え口を見るもの（[until] が真になったら止める） */
+    private class Run(val h: Harness, val m: Machine, val pid: Int) {
+        val scheduler: MachineScheduler get() = h.scheduler
+    }
+
+    /**
+     * `gc <args>` を動かし、[until] が真になるまで tick を進める。途中でプロセスが終わったら失敗にする（どのモードも Ctrl+C まで終わらない）。
+     * 終わったら [check] を呼び、プロセスを止める
+     */
+    private fun run(args: List<String>, fuelPerTick: Long, until: (Run) -> Boolean, check: (Run) -> Unit) {
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            val m = h.machine(fuelPerTick = fuelPerTick, memoryBytes = ram)
+            m.vfs.mount(VfsPath.ROOT, TestMemoryFileSystem(), readOnly = false, source = "test:root")
+            val f = m.vfs.open(VfsPath.parse("/gc"), OpenOptions(read = true, write = true, create = true, truncate = true))
+            m.vfs.write(f, wasm, 0, wasm.size)
+            val pid = m.exec("/gc", KernelDrivers.DEFAULT, SpawnOptions(args = listOf("gc") + args))
+            m.lock.withLockValue {
+                assertEquals(ProcessKind.WAIT_POINT, m.kernel.processes[pid]!!.kind)
+                // 燃料切れも待ち点にできる（段1の変換）。断られると、燃料切れの巻き戻しの道の数え直しが起きない
+                assertTrue(m.runtimes.getValue(pid).program.fuelYield, "燃料切れを待ち点にできない形で読み込まれた")
+            }
+            val r = Run(h, m, pid)
+            eventually(60_000, "条件がそろわない: $args") {
+                h.scheduler.tick()
+                val state = m.stateOf(pid)
+                if (state.isTerminal) throw AssertionError("gc ${args.joinToString(" ")} が終わった: $state")
+                until(r)
+            }
+            check(r)
+            assertEquals(0L, h.scheduler.gcRecountFailures.get())
+            assertEquals(h.scheduler.gcRecounts.get(), m.gcRecountCount, "台ごとの数え口とサーバー全体の数え口が合わない")
+            m.lock.withLockValue { m.killLocked(pid, KillSignal.KILL) }
+            eventually(10_000, "止まらない") {
+                h.scheduler.tick()
+                m.stateOf(pid).isTerminal
+            }
+        }
+    }
+
+    @Test
+    fun `作っては待つモードは、入出力の待ちのたびに数え直し、累計でRAMの何倍作っても止まらない`() = timeout(limit) {
+        // 1 tick の燃料を大きくして、燃料切れの巻き戻しを起こさない（入出力の待ちの道だけ）
+        run(listOf("c", "4096", "1"), fuelPerTick = 500_000_000, until = { it.scheduler.gcRecountReleased.get() > 8 * ram }) { r ->
+            assertTrue(r.scheduler.gcRecounts.get() > 0)
+            assertTrue(r.scheduler.gcRecountNanosTotal > 0, "数え直しの時間を測っていない")
+            assertTrue(r.scheduler.takeGcRecountMaxNanos() > 0, "数え直し 1 回の時間の最大を測っていない")
+            assertEquals(0L, r.scheduler.takeGcRecountMaxNanos(), "読んだら 0 に戻る")
+        }
+    }
+
+    @Test
+    fun `大きさ0の対照は、同じように待つが作らないので数え直さない`() = timeout(limit) {
+        val start = System.nanoTime()
+        run(listOf("c", "0", "1"), fuelPerTick = 500_000_000, until = { System.nanoTime() - start > 300_000_000 }) { r ->
+            assertEquals(0L, r.scheduler.gcRecounts.get())
+        }
+    }
+
+    @Test
+    fun `待たずに作り続けるモードは、燃料切れの巻き戻しで数え直す`() = timeout(limit) {
+        run(listOf("f", "4096"), fuelPerTick = 50_000, until = { it.scheduler.gcRecountReleased.get() > 8 * ram }) { r ->
+            assertTrue(r.scheduler.gcRecounts.get() > 0)
+            assertTrue(r.m.fuelUnwindCount > 0, "巻き戻していない")
+        }
+    }
+
+    @Test
+    fun `鎖のモードは、RAMのほとんどまで鎖を伸ばし、待ちのたびにほぼ鎖の全部を辿る`() = timeout(limit) {
+        // 鎖は RAM（2 MiB）から捨てる配列 2 個分（約 128 KiB）と線形メモリ（64 KiB）を除いた分で、約 2 万節（手間 1 節 5）
+        val bigWork = 50_000L
+        var lastRecounts = 0L
+        var lastWork = 0L
+        var bigRecounts = 0L
+        run(
+            listOf("l", "4096", "1"),
+            fuelPerTick = 500_000_000,
+            until = { r ->
+                val n = r.scheduler.gcRecounts.get()
+                val w = r.scheduler.gcRecountWork.get()
+                if (n > lastRecounts && (w - lastWork) / (n - lastRecounts) >= bigWork) bigRecounts += n - lastRecounts
+                lastRecounts = n
+                lastWork = w
+                bigRecounts >= 20 && r.scheduler.gcRecountReleased.get() > 4 * ram
+            },
+        ) { r ->
+            // 辿った手間の平均は、鎖の全部（手間約 10 万）に近い（数え直しの多くが鎖を伸ばした後のもの）
+            assertTrue(r.scheduler.gcRecountWork.get() / r.scheduler.gcRecounts.get() >= bigWork / 2, "手間 ${r.scheduler.gcRecountWork.get()}")
+            assertTrue(r.m.fuelBalance <= 500_000_000)
+        }
+    }
+
+    @Test
+    fun `テーブルのモードは、ほぼ空の大きなテーブルを根として走査する`() = timeout(limit) {
+        // 16 本 × 2,000 要素（1 要素 36 バイトで約 1.1 MiB）。null の要素は 8 個で手間 1 なので、1 回の手間は約 4,000
+        run(listOf("t", "2000", "4096", "1"), fuelPerTick = 500_000_000, until = { it.scheduler.gcRecountReleased.get() > 8 * ram }) { r ->
+            val avg = r.scheduler.gcRecountWork.get() / r.scheduler.gcRecounts.get()
+            assertTrue(avg >= 3_000, "1 回の手間 $avg")
+        }
+    }
+}

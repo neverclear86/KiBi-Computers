@@ -132,6 +132,12 @@ neoForge {
             systemProperty("kibicomputers.loadTest.claimPaste", providers.gradleProperty("loadTestClaimPaste").getOrElse(""))
             // -PloadTestOs=standard で、Lua の REPL ではなく標準 OS のシェルで測る。standard-p2 は、標準 OS のシェルから p2 のコマンドで計算させる（#821）
             systemProperty("kibicomputers.loadTest.os", providers.gradleProperty("loadTestOs").getOrElse("lua"))
+            // -PloadTestOs=standard-gc（#1063）で、GC のオブジェクトの数え直しが走る台を測る。-PloadTestGcMachines=<n> で作っては待つ台数（既定は全台）、
+            // -PloadTestGcElements=<n> で 1 回に作って捨てる配列の要素の数（既定 4096 = 約 64 KiB）、-PloadTestGcWaitMillis=<ms> で待つ時間（既定 50）、
+            // -PloadTestGcHeavyMachines=<n> で最悪の手間（RAM いっぱいの鎖・大きなテーブル）の台数（既定は busy と、サーバー全体の RAM の勘定に収まる数の小さい方）
+            for ((property, name) in listOf("gcMachines" to "loadTestGcMachines", "gcElements" to "loadTestGcElements", "gcWaitMillis" to "loadTestGcWaitMillis", "gcHeavyMachines" to "loadTestGcHeavyMachines")) {
+                systemProperty("kibicomputers.loadTest.$property", providers.gradleProperty(name).getOrElse("0"))
+            }
             // -PloadTestDevices=<n> で、n 台に1台の割合でケースの隣に他 MOD 役のデバイス（#153）を置く（既定は 0 = 置かない）
             systemProperty("kibicomputers.dev.testDevices", "true")
             systemProperty("kibicomputers.loadTest.devices", providers.gradleProperty("loadTestDevices").getOrElse("0"))
@@ -236,7 +242,38 @@ val zipLoadTestP2Image = tasks.register<Zip>("zipLoadTestP2Image") {
     isPreserveFileTimestamps = false
     isReproducibleFileOrder = true
 }
-dev.resources.srcDir(files(layout.buildDirectory.dir("generated/loadtest-images")) { builtBy(zipLoadTestP2Image) })
+
+// 負荷試験の GC の数え直し（#1063。-PloadTestOs=standard-gc）の起動ディスク `image:loadtest-gc`。標準 OS のイメージに、GC のオブジェクトを
+// 作り続ける p1 のコマンド（core のテストの gc-load.wat。GC の命令は C から出せないので WAT で書き、build-logic の WatToWasm で WASM にする）を
+// `/bin/gc` として足す。core の単体テスト（GcLoadCommandTest）も同じ WAT を読む。置き場は loadtest-p2 と同じ（dev のリソース。jar には入らない）
+val compileLoadTestGcWasm = tasks.register<pro.ikili.kibicomputers.buildlogic.WatToWasm>("compileLoadTestGcWasm") {
+    group = "build"
+    description = "Builds the GC command of the load test (gc.wasm) from core's gc-load.wat."
+    source = core.layout.projectDirectory.file("src/test/resources/kibicomputers/wat/gc-load.wat")
+    output = layout.buildDirectory.file("generated/loadtest-gc/gc.wasm")
+}
+val zipLoadTestGcImage = tasks.register<Zip>("zipLoadTestGcImage") {
+    group = "build"
+    description = "Builds the load test image (loadtest-gc.zip): the standard OS image plus a GC-allocating p1 command as /bin/gc."
+    from(coreOsImage.flatMap { it.archiveFile }.map { zipTree(it) })
+    from(compileLoadTestGcWasm.flatMap { it.output }) {
+        into("bin")
+        rename { "gc" }
+    }
+    // `/bin/gc` が入らないイメージをエラーなしで作らない（`-PloadTestOs=standard-gc` の時間切れまで気づけない）
+    doLast {
+        val image = archiveFile.get().asFile
+        val entries = zipTree(image).matching { include("bin/gc") }.files
+        if (entries.size != 1 || entries.single().length() == 0L) {
+            throw GradleException("${image.name} に /bin/gc（gc-load.wat）が入っていない。compileLoadTestGcWasm の出力を確かめる")
+        }
+    }
+    archiveFileName = "loadtest-gc.zip"
+    destinationDirectory = layout.buildDirectory.dir("generated/loadtest-images/kibicomputers/images")
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
+}
+dev.resources.srcDir(files(layout.buildDirectory.dir("generated/loadtest-images")) { builtBy(zipLoadTestP2Image, zipLoadTestGcImage) })
 
 dependencies {
     // core は MOD の一部として jar に直接入れるので、ここではコンパイル時だけ参照する
