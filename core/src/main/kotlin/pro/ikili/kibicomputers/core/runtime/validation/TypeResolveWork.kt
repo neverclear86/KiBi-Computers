@@ -271,11 +271,12 @@ internal object TypeResolveWork {
         if (withInit) s.constExpr()
     }
 
-    /** 要素セグメント 1 つ。読み方は Endive の `parseSingleElement` と同じ */
+    /**
+     * 要素セグメント 1 つ。読み方は Endive の `parseSingleElement` と同じ。
+     * flags は u32 で読み、下位 3 ビットだけで分岐する（Endive と同じく、8 以上の値も断らない）
+     */
     private fun element(s: Reader, c: Counter) {
-        val flags = s.u32()
-        if (flags > 7) throw Malformed()
-        val f = flags.toInt()
+        val f = (s.u32() and 7L).toInt()
         val active = f and 1 == 0
         val hasTableIdx = active && f and 2 != 0
         val alwaysFuncRef = active && !hasTableIdx

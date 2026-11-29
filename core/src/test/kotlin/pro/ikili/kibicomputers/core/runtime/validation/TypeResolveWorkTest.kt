@@ -123,6 +123,16 @@ class TypeResolveWorkTest {
     }
 
     @Test
+    fun `要素セグメントのflagは、Endiveと同じく下位3ビットだけで読む`() {
+        // 0x0D（= 8 | 5）は flag 5 と同じに読み、断らない（壊れているとしていちばん重い型で数えない）
+        val els = WasmBin().u(2)
+        els.u(0x0D).b(0x63, 0x00).u(1).b(0xD0, 0x00, 0x0B)
+        els.u(0x09).b(0x00).u(1).u(0) // flag 1 と同じ。数えない
+        val wasm = WasmBin.module(1 to TypeResolveShapes.types(10), 9 to els)
+        assertEquals(w10, TypeResolveWork.estimate(wasm))
+    }
+
+    @Test
     fun `ローカルの宣言は、個数0の組も組ごとに数える`() {
         assertBoundary(TypeResolveShapes.localGroups(10, 5), 5 * w10)
         assertEquals(5 * w10, TypeResolveWork.estimate(TypeResolveShapes.localGroups(10, 5, count = 3)))
