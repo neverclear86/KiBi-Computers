@@ -717,7 +717,8 @@ private class Transformer(
         pending += idx
         while (pending.isNotEmpty()) {
             val i = pending.removeAt(pending.size - 1)
-            // 検証が上位の型の非循環を保証するが、同じ型を 2 度たどらないための集合で守る
+            // 上位の型の非循環は、読み込みの前の ModulePrescan（TypeCosts）が「親は自分より前の型」で保証する（#1038。Endive 1.2.0 の検証は
+            // 同じ rec グループの前向きの親・自分自身も受け付けるので保証しない）。上限なしの読み込みでも止まるよう、同じ型を 2 度たどらない集合で守る
             if (!suspendTypeIdx.add(i)) continue
             // 関数の型の上位は関数の型（検証が保証する）。struct・array（null）は飛ばす
             typeSigs.getOrNull(i)?.let { t -> (t.params to t.results).let { if (suspendTypes.add(it)) added(it) } }

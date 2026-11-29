@@ -41,6 +41,43 @@ internal class ModuleLimits(
      * [maxCompileWork] で抑える（#1079）
      */
     val maxGcValidationWork: Long = 1_000_000,
+    /** 関数の型 1 つの引数の数（仮の値。確定は #251。V8・Endive の `WasmLimits` と同じ値。#1038） */
+    val maxFunctionParams: Int = 1_000,
+    /** 関数の型 1 つの戻り値の数（仮の値。確定は #251。V8・Endive の `WasmLimits` と同じ値。#1038） */
+    val maxFunctionResults: Int = 1_000,
+    /**
+     * サブタイプの鎖の深さ（親をたどる段の数。仮の値、確定は #251。V8・Endive の `WasmLimits.MAX_SUBTYPE_DEPTH` と同じ値。#1038）。
+     * Endive 1.2.0 の `ValType.heapTypeSubtype` は鎖を再帰でたどり、段ごとに型の構造の比べを呼ぶ
+     */
+    val maxSubtypeDepth: Int = 63,
+    /**
+     * 具体的な型との比べ 1 回の手間の上界（[TypeCosts]。仮の値、確定は #251。#1038）。Endive 1.2.0 の `canonicallyEquivalent` は、同じ大きさの
+     * rec グループどうしを構造で比べ、グループの外への参照は結果を覚えずに比べ直すので、型のセクションだけで指数の手間にできる。
+     * 検証のほか、実行時の `ref.test`・`ref.cast`・`call_indirect` の 1 回もこれで抑える。フィールドが上限（[maxStructFields]）の struct を
+     * 1 つずつの rec グループに置いた正しい形（比べ 1 回が約 10^4）を通すよう、その 10 倍にした
+     */
+    val maxTypeComparisonWork: Long = 100_000,
+    /**
+     * 具体的な型との比べの、グループの外への参照をたどる再帰の深さ（仮の値、確定は #251。#1038）。Endive の比べは 1 段に 7 フレームほどの
+     * 再帰（256 段で 2,000 フレーム弱・200 KB ほどのスタック）なので、スレッドのスタックで結果が変わらないよう、数えた深さで断る
+     */
+    val maxTypeComparisonDepth: Int = 256,
+    /**
+     * ランタイムの検証の手間のうち、関数の型の引数・戻り値の数とサブタイプの比べに比例する分の上限（仮の値。確定は #251。#1038）。
+     * 呼び出し・ブロックの型・分岐・`return`・`throw`・`try_table` の catch・関数の入口など、値の並びを確かめる 1 回（[ModulePrescan] の「確かめ」）
+     * ごとに、値の重み（値 1 つで 1、期待する型が具体的な型なら比べの重み [TypeCosts.compareUnits] を足す）の合計のうち
+     * [signatureValidationSlack] を超えた分を足し上げる。
+     *
+     * 1 単位は値 1 つの確かめで、[maxGcValidationWork] と同じく、オペランドが足りない正しくないモジュールでも約 1.3 µs・約 800 バイトのヒープ
+     * （Endive が足りないオペランドのたびに例外を積む）なので、10^6 で最悪 約 1.3 秒・800 MB 弱
+     */
+    val maxSignatureValidationWork: Long = 1_000_000,
+    /**
+     * [maxSignatureValidationWork] で数えない、確かめ 1 回あたりの重み（仮の値、確定は #251。#1038）。確かめ 1 回は命令の 1 バイト以上に当たるので、
+     * これ以下の分はバイト数に比例する（`i32.add` の 1 バイトで 2 つと同じ桁）。WASI p1 の `path_open`（引数 9・戻り値 1）を含む、
+     * ふつうのモジュールは全部これ以下に収まり、命令を読まずに済む
+     */
+    val signatureValidationSlack: Int = 16,
     /**
      * Endive のコンパイルの手間の上限（仮の値。確定は #251。#1079）。パースと検証の後、コンパイルに入る前に [CompileWork] で見積もる
      * （型の大きさ × 型を作り直す命令の数と、スタックの高さ × ブロック・分岐の数）。単位は、温まった JVM でだいたい 1 ナノ秒。
@@ -102,6 +139,10 @@ internal class ModuleLimits(
         require(maxGcValidationWork >= 0) { "maxGcValidationWork は 0 以上: $maxGcValidationWork" }
         require(maxCompileWork >= 0) { "maxCompileWork は 0 以上: $maxCompileWork" }
         require(maxTypeResolveWork >= 0) { "maxTypeResolveWork は 0 以上: $maxTypeResolveWork" }
+        require(maxSubtypeDepth >= 0) { "maxSubtypeDepth は 0 以上: $maxSubtypeDepth" }
+        require(maxTypeComparisonWork in 0..Int.MAX_VALUE) { "maxTypeComparisonWork は 0〜Int.MAX_VALUE: $maxTypeComparisonWork" }
+        require(maxSignatureValidationWork >= 0) { "maxSignatureValidationWork は 0 以上: $maxSignatureValidationWork" }
+        require(signatureValidationSlack >= 0) { "signatureValidationSlack は 0 以上: $signatureValidationSlack" }
         require(timeLimitNanos > 0) { "timeLimitNanos は正: $timeLimitNanos" }
     }
 
