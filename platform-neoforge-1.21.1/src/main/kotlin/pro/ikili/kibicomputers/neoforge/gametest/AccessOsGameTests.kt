@@ -19,6 +19,7 @@ import pro.ikili.kibicomputers.core.display.TextBuffer
 import pro.ikili.kibicomputers.core.input.Key
 import pro.ikili.kibicomputers.core.input.KeyboardEvent
 import pro.ikili.kibicomputers.core.input.KeyboardEventCodec
+import pro.ikili.kibicomputers.core.persist.RestoreOutcome
 import pro.ikili.kibicomputers.neoforge.computer.AccessRequests
 import pro.ikili.kibicomputers.neoforge.computer.CaseAccess
 import pro.ikili.kibicomputers.neoforge.computer.CaseBlockEntity
@@ -142,7 +143,13 @@ object AccessOsGameTests {
             helper.assertTrue(machine != null && !machine.isRestoring, "the case should finish restoring: ${be.computer}")
             helper.assertTrue(be.wiring.connectedMachine === machine, "the restored machine should be wired")
             helper.assertTrue(be.wiring.connectedScreen != null, "the screen should be connected after restoring")
-            helper.assertTrue(be.restoreStarts == 1, "the machine should be restored, not booted again: ${be.restoreStarts}")
+            // 保存元がない・戻せずに冷えた起動に落ちた場合も restoreStarts は 1 になるので、保存元と結果まで見る（#1049。
+            // MachineRestoreGameTests と同じ。冷えた起動で起こし直した sh が答えても通らないようにする）
+            helper.assertTrue(
+                be.restoreStarts == 1 && be.lastRestoreSource != null && be.lastRestoreOutcome == RestoreOutcome.RESTORED,
+                "the machine should be restored, not booted again: starts=${be.restoreStarts}, source=${be.lastRestoreSource}, " +
+                    "outcome=${be.lastRestoreOutcome}, claim=${be.lastClaim}, ${be.computer}",
+            )
             alex.clear()
             typeLine(helper, "access add Carl110p")
         }.thenWaitUntil {
