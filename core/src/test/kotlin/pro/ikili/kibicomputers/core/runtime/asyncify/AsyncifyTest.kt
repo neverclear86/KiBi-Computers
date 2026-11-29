@@ -455,7 +455,7 @@ class AsyncifyTest {
     }
 
     @Test
-    fun `型付きの参照型は、止まりうる関数がなければ通り、あれば断る`() {
+    fun `型付きの参照型は、止まりうる関数がなくてもあっても変換する`() {
         for (where in listOf("type", "global", "table")) {
             // 止まりうる import がない／あっても呼ぶ関数がない: 本体を書き換えずに通す
             for (import in listOf(false, true)) {
@@ -464,9 +464,10 @@ class AsyncifyTest {
                 assertEquals(r.codeBefore, r.codeAfter, where)
                 run.endive.wasm.Parser.parse(r.bytes)
             }
-            // 止まりうる関数がある: 型を追えないので断る
-            val e = assertThrows<AsyncifyUnsupported>(where) { Asyncify.transform(typedRefModule(where, import = true, callWait = true), setOf("w.wait")) }
-            assertTrue(e.message!!.contains("型付きの参照型") && e.message!!.contains("止まりうる関数があるので"), e.message)
+            // 止まりうる関数がある: 型の番号の参照も型を追える（#1059。前は断った）。出力は検証に通り、読み込める
+            val r = Asyncify.transform(typedRefModule(where, import = true, callWait = true), setOf("w.wait"))
+            assertEquals(1, r.instrumented, where)
+            assertTrue(EndiveRuntime(compile = false).load(r.bytes).isAsyncified, where)
         }
     }
 

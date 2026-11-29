@@ -16,8 +16,6 @@ import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.WasmModule
 import pro.ikili.kibicomputers.core.runtime.WasmSharedFuel
 import pro.ikili.kibicomputers.core.runtime.WasmStateException
-import pro.ikili.kibicomputers.core.runtime.WasmTrapException
-import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
 import pro.ikili.kibicomputers.core.runtime.WasmValueType
 import pro.ikili.kibicomputers.core.runtime.component.link.ComponentHost
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
@@ -117,11 +115,22 @@ class ConstExprInstrumentationTest {
     private class Stack : WasmAsyncStack {
         val values = ArrayList<Long>()
 
+        /** 巻き戻しで退避した参照（#1059） */
+        val refs = ArrayList<Any>()
+
         override fun push(value: Long) {
             values += value
         }
 
         override fun pop(): Long = values.removeAt(values.size - 1)
+
+        override fun pushRef(value: Any) {
+            refs += value
+        }
+
+        override fun popRef(): Any = refs.removeAt(refs.size - 1)
+
+        override fun refRoots(): Array<Any?> = refs.toTypedArray()
     }
 
     /**
@@ -512,7 +521,7 @@ class ConstExprInstrumentationTest {
 
     /**
      * 止まりうる関数（`run`）と、型を持たない参照（anyref・externref・i31ref）のグローバル・要素セグメントを、GC の提案の定数式で初期化するモジュール。
-     * `(ref i31)` のような型付きの参照型のグローバルは持たない（持つと、止まりうる関数があるときは変換が断る。下のテスト）
+     * `(ref i31)` のような型付きの参照型のグローバルは持たない（持つものは下のテスト。#1059 の前は、止まりうる関数があると変換が断っていた）
      */
     private val gcSuspendWat = """
         (module
@@ -635,18 +644,20 @@ class ConstExprInstrumentationTest {
     }
 
     @Test
-    fun `止まりうる関数があって、struct・arrayの型と型付きの参照型のグローバルを持つと、型を追えないために断る`() {
+    fun `止まりうる関数があって、struct・arrayの型と型付きの参照型のグローバルを持っても変換し、巻き戻しと巻き直しで正しく動く`() {
+        // #1059 の前は型付きの参照型を追えずに断っていた
         val typed = gcObjectSuspendWat.replace("(global ${'$'}st structref", "(global ${'$'}st (ref ${'$'}s)")
         check(typed != gcObjectSuspendWat)
         val bytes = WitTool.wat(typed)
-        val e = assertThrows<AsyncifyUnsupported> { Asyncify.transform(bytes, setOf("w.wait")) }
-        assertTrue(e.message!!.contains("型付きの参照型"), e.message)
-        assertTrue(!e.message!!.contains("Exception"), e.message)
-        val loaded = assertThrows<WasmLoadException> { Program.loadMetered(runtime, bytes, null, setOf("w.wait")) }
-        val reason = Program.unsuspendableReason(loaded)
-        assertTrue(reason?.contains("型付きの参照型") == true, loaded.message)
-        assertTrue(!reason!!.contains("Exception"), reason)
-        // 止まりうる関数がなければ断らない（#384）
+        val r = Asyncify.transform(bytes, setOf("w.wait"))
+        assertEquals(1, r.instrumented)
+        assertNull(WitTool.validate(r.bytes))
+        assertEquals(10L to 8L, drive(runtime.load(r.bytes)))
+        assertEquals(10L to 8L, drive(EndiveRuntime(compile = false).load(r.bytes)))
+        val applied = Instrumentation.apply(bytes, setOf("w.wait"))
+        assertNull(WitTool.validate(applied))
+        assertEquals(10L to 8L, drive(runtime.load(applied)))
+        // 止まりうる関数がなくても写せる（#384）
         assertNull(WitTool.validate(Asyncify.transform(bytes, emptySet()).bytes))
     }
 
@@ -717,10 +728,11 @@ class ConstExprInstrumentationTest {
     }
 
     @Test
-    fun `止まりうる関数があって型付きの参照型（ref i31）のグローバルを持つと、定数式ではなく型を追えないために断る`() {
+    fun `止まりうる関数があって型付きの参照型（ref i31）のグローバルを持っても変換し、巻き戻しと巻き直しで正しく動く`() {
         val bytes = WitTool.wat(gcSuspendWat.replace("(global \$i i31ref", "(global \$i (ref i31)"))
-        val e = assertThrows<AsyncifyUnsupported> { Asyncify.transform(bytes, setOf("w.wait")) }
-        assertTrue(e.message!!.contains("型付きの参照型"), e.message)
+        val r = Asyncify.transform(bytes, setOf("w.wait"))
+        assertNull(WitTool.validate(r.bytes))
+        assertEquals(10L to 5L, drive(runtime.load(r.bytes)))
         // 止まりうる関数がなければ、そのまま写す（#384）
         assertNull(WitTool.validate(Asyncify.transform(bytes, emptySet()).bytes))
     }
@@ -741,26 +753,29 @@ class ConstExprInstrumentationTest {
     )
 
     @Test
-    fun `止まりうる関数の、待ち点を含むブロックの直下にGCの命令があると、対応していない命令として断る`() {
-        for (body in listOf(
+    fun `止まりうる関数の、待ち点を含むブロックの直下のGCの命令も変換し、巻き戻しと巻き直しで正しく動く`() {
+        // #1059 の前は、対応していない命令として断っていた。drive は 2 回巻き戻すので、後ろに待ち点をもう 1 つ（2 を返す）置く
+        for ((inner, expected) in listOf(
             // 待ち点の後
-            "(drop (call \$wait)) (struct.get \$s 0 (struct.new \$s (i32.const 1)))",
+            "(drop (call \$wait)) (struct.get \$s 0 (struct.new \$s (i32.const 1)))" to 3L,
             // 待ち点の前
-            "(drop (struct.new \$s (i32.const 1))) (call \$wait)",
+            "(drop (struct.new \$s (i32.const 1))) (call \$wait)" to 3L,
             // array の命令、待ち点を含む if の then の直下
-            "(if (result i32) (i32.const 1) (then (drop (call \$wait)) (array.len (array.new_default \$a (i32.const 2)))) (else (i32.const 0)))",
+            "(if (result i32) (i32.const 1) (then (drop (call \$wait)) (array.len (array.new_default \$a (i32.const 2)))) (else (i32.const 0)))" to 4L,
+            // 待ち点をまたいで、null を許さない struct をオペランドスタックに持つ
+            "(struct.get \$s 0 (block (result (ref \$s)) (struct.new \$s (i32.const 4)) (drop (call \$wait))))" to 6L,
         )) {
+            val body = "(i32.add (block (result i32) $inner) (call \$wait))"
             val bytes = gcSuspendModule(body)
-            val e = assertThrows<AsyncifyUnsupported>(body) { Asyncify.transform(bytes, setOf("w.wait")) }
-            assertTrue(e.message!!.contains("SIMD・アトミック・GC などの拡張"), e.message)
-            assertTrue(!e.message!!.contains("Exception"), e.message)
-            // 計測あり（挿入 → 変換）でも、変換できない作りとして断る（読み込みの検証の失敗にしない）
-            val loaded = assertThrows<WasmLoadException> { Program.loadMetered(runtime, bytes, null, setOf("w.wait")) }
-            val reason = Program.unsuspendableReason(loaded)
-            assertTrue(reason?.contains("GC などの拡張") == true, loaded.message)
-            assertTrue(!reason!!.contains("Exception"), reason)
-            // 止まりうる関数がなければ、そのまま写す（#384）
-            assertNull(WitTool.validate(Asyncify.transform(bytes, emptySet()).bytes))
+            val r = Asyncify.transform(bytes, setOf("w.wait"))
+            assertEquals(1, r.instrumented, body)
+            assertNull(WitTool.validate(r.bytes), body)
+            assertEquals(expected to 0L, drive(runtime.load(r.bytes)), body)
+            assertEquals(expected to 0L, drive(EndiveRuntime(compile = false).load(r.bytes)), body)
+            val applied = Instrumentation.apply(bytes, setOf("w.wait"))
+            assertNull(WitTool.validate(applied), body)
+            assertEquals(expected to 0L, drive(runtime.load(applied)), body)
+            assertEquals(expected to 0L, plain(runtime.load(bytes)), body)
         }
     }
 
@@ -787,20 +802,8 @@ class ConstExprInstrumentationTest {
         assertEquals(10L to 0L, plain(runtime.load(bytes)))
     }
 
-    /** `run` を 1 回呼んで、`w.wait` で巻き戻す。呼び出しが投げた例外（なければ `null`）を返す */
-    private fun unwindOnce(module: WasmModule): Throwable? {
-        val builder = WasmInstanceConfig.builder()
-            .hostFunction("w", "wait", WasmFunctionType.of(emptyList(), listOf(WasmValueType.I32))) { instance, _ ->
-                instance.asyncState = WasmAsyncState.UNWINDING
-                longArrayOf(0)
-            }
-            .asyncStack(Stack())
-        if (module.isFuelMetered) builder.fuel(1L shl 40, null)
-        return module.instantiate(builder.build()).use { instance -> runCatching { instance.call("run") }.exceptionOrNull() }
-    }
-
     @Test
-    fun `structrefのローカルが待ち点をまたぐとき、nullなら巻き戻して巻き直せ、nullでなければ巻き戻しで止まる`() {
+    fun `structrefのローカルが待ち点をまたぐとき、nullでもnullでなくても巻き戻して巻き直せる`() {
         fun module(init: String) = gcSuspendModule(
             """
             (local ${'$'}x structref)
@@ -808,47 +811,43 @@ class ConstExprInstrumentationTest {
             (i32.add (i32.add (call ${'$'}wait) (call ${'$'}wait)) (ref.is_null (local.get ${'$'}x)))
             """.trimIndent(),
         )
-        // null: 巻き戻しの検査を通る（null のまま戻す）ので、巻き直せる。1 + 2 + 1
-        val r = Asyncify.transform(module("(block (result structref) (ref.null struct))"), setOf("w.wait"))
-        assertNull(WitTool.validate(r.bytes))
-        assertEquals(4L to 0L, drive(runtime.load(r.bytes)))
-        assertEquals(4L to 0L, drive(EndiveRuntime(compile = false).load(r.bytes)))
-        // null でない: 参照は保存できないので、巻き戻しの中の unreachable で止まる
-        val o = Asyncify.transform(module("(block (result structref) (struct.new ${'$'}s (i32.const 1)))"), setOf("w.wait"))
-        assertNull(WitTool.validate(o.bytes))
-        for (rt in listOf(runtime, EndiveRuntime(compile = false))) {
-            val e = unwindOnce(rt.load(o.bytes))
-            // 巻き戻しの null の検査の unreachable で止まる（struct.new などの別の理由のトラップではない）
-            assertEquals(WasmTrapKind.UNREACHABLE, (e as? WasmTrapException)?.kind, "巻き戻しの検査で止まらなかった: $e")
+        // null: 1 + 2 + 1。null でない: 参照の並びに退避して戻す（#1059）。1 + 2 + 0
+        for ((init, expected) in listOf(
+            "(block (result structref) (ref.null struct))" to 4L,
+            "(block (result structref) (struct.new ${'$'}s (i32.const 1)))" to 3L,
+        )) {
+            val r = Asyncify.transform(module(init), setOf("w.wait"))
+            assertNull(WitTool.validate(r.bytes))
+            assertEquals(expected to 0L, drive(runtime.load(r.bytes)), init)
+            assertEquals(expected to 0L, drive(EndiveRuntime(compile = false).load(r.bytes)), init)
         }
     }
 
     @Test
-    fun `structrefの値がオペランドスタックに載ったまま待つときも、nullなら巻き直せ、nullでなければ巻き戻しで止まる`() {
+    fun `structrefの値がオペランドスタックに載ったまま待つときも、nullでもnullでなくても巻き直せる`() {
         fun module(value: String) = gcSuspendModule("(i32.add (call ${'$'}use $value (call ${'$'}wait)) (call ${'$'}wait))")
-        // use(null, 1) = 1 + 1、+ 2
-        val r = Asyncify.transform(module("(block (result structref) (ref.null struct))"), setOf("w.wait"))
-        assertNull(WitTool.validate(r.bytes))
-        assertEquals(4L to 0L, drive(runtime.load(r.bytes)))
-        val o = Asyncify.transform(module("(block (result structref) (struct.new ${'$'}s (i32.const 1)))"), setOf("w.wait"))
-        assertNull(WitTool.validate(o.bytes))
-        for (rt in listOf(runtime, EndiveRuntime(compile = false))) {
-            val e = unwindOnce(rt.load(o.bytes))
-            assertEquals(WasmTrapKind.UNREACHABLE, (e as? WasmTrapException)?.kind, "巻き戻しの検査で止まらなかった: $e")
+        // use(null, 1) = 1 + 1、+ 2。use(struct, 1) = 1、+ 2
+        for ((value, expected) in listOf(
+            "(block (result structref) (ref.null struct))" to 4L,
+            "(block (result structref) (struct.new ${'$'}s (i32.const 1)))" to 3L,
+        )) {
+            val r = Asyncify.transform(module(value), setOf("w.wait"))
+            assertNull(WitTool.validate(r.bytes))
+            assertEquals(expected to 0L, drive(runtime.load(r.bytes)), value)
+            assertEquals(expected to 0L, drive(EndiveRuntime(compile = false).load(r.bytes)), value)
         }
     }
 
     @Test
-    fun `ref_nullの型の番号（struct・arrayの型）の値が待ち点をまたぐと、正しくないモジュールを出さずに断る`() {
-        // 型の番号の ref.null $s は、略記のバイトを持たないので一時ローカルの型にできない
+    fun `ref_nullの型の番号（struct・arrayの型）の値が待ち点をまたいでも、正しいモジュールに変換して巻き直せる`() {
+        // 型の番号の ref.null $s は、型の番号つきの参照型（(ref null $s)）の一時ローカルに置く（#1059）。use(null, 1) = 2、+ 2
         val crossing = gcSuspendModule("(i32.add (call ${'$'}use (ref.null ${'$'}s) (call ${'$'}wait)) (call ${'$'}wait))")
-        val e = assertThrows<AsyncifyUnsupported> { Asyncify.transform(crossing, setOf("w.wait")) }
-        assertTrue(e.message!!.contains("型付きの参照型"), e.message)
-        assertTrue(!e.message!!.contains("Exception"), e.message)
-        val loaded = assertThrows<WasmLoadException> { Program.loadMetered(runtime, crossing, null, setOf("w.wait")) }
-        val reason = Program.unsuspendableReason(loaded)
-        assertTrue(reason?.contains("型付きの参照型") == true, loaded.message)
-        assertTrue(!reason!!.contains("Exception"), reason)
+        val c = Asyncify.transform(crossing, setOf("w.wait"))
+        assertNull(WitTool.validate(c.bytes))
+        assertEquals(4L to 0L, drive(runtime.load(c.bytes)))
+        val applied = Instrumentation.apply(crossing, setOf("w.wait"))
+        assertNull(WitTool.validate(applied))
+        assertEquals(4L to 0L, drive(runtime.load(applied)))
         // 待ち点をまたがなければ（すぐ捨てる・待ち点の前に使い切る）、そのまま写して動く
         val dropped = gcSuspendModule("(drop (ref.null ${'$'}s)) (i32.add (call ${'$'}wait) (call ${'$'}wait))")
         val r = Asyncify.transform(dropped, setOf("w.wait"))
@@ -862,28 +861,28 @@ class ConstExprInstrumentationTest {
     }
 
     @Test
-    fun `型付きのselectの型の番号・nullを許さない参照の値が待ち点をまたぐと、正しくないモジュールを出さずに断る`() {
-        // 待ち点を含むブロックの直下では struct.new を断るので、null でない値は入れ子のブロックで作り、ref.as_non_null で (ref struct) にする。
-        // (ref $s) は ref.as_non_null (ref.null $s) で作る（実行すると null でトラップするので、変換の結果の検証だけにする）
+    fun `型付きのselectの型の番号・nullを許さない参照の値が待ち点をまたいでも、正しいモジュールに変換する`() {
         val made = "(ref.as_non_null (block (result structref) (struct.new \$s (i32.const 1))))"
+        // (ref $s) は ref.as_non_null (ref.null $s) で作る（実行すると null でトラップするので、変換の結果の検証だけにする）
         val nonNullS = "(ref.as_non_null (ref.null \$s))"
         for ((value, expected) in listOf(
-            // use(null, 5) + 1 + 2
-            "(select (result (ref null \$s)) (ref.null \$s) (ref.null \$s) (i32.const 0))" to 9L,
+            // use(null, 1) + 2
+            "(select (result (ref null \$s)) (ref.null \$s) (ref.null \$s) (i32.const 0))" to 4L,
             "(select (result (ref \$s)) $nonNullS $nonNullS (i32.const 0))" to null,
-            // use(struct, 5) + 1 + 2
-            "(select (result (ref struct)) $made $made (i32.const 0))" to 8L,
+            // use(struct, 1) + 2
+            "(select (result (ref struct)) $made $made (i32.const 0))" to 3L,
+            "(struct.new \$s (i32.const 1))" to 3L,
         )) {
             val crossing = gcSuspendModule("(i32.add (call \$use $value (call \$wait)) (call \$wait))")
-            val e = assertThrows<AsyncifyUnsupported>(value) { Asyncify.transform(crossing, setOf("w.wait")) }
-            assertTrue(e.message!!.contains("型付きの参照型"), e.message)
-            val loaded = assertThrows<WasmLoadException>(value) { Program.loadMetered(runtime, crossing, null, setOf("w.wait")) }
-            assertTrue(Program.unsuspendableReason(loaded)?.contains("型付きの参照型") == true, loaded.message)
-            // 待ち点をまたがなければ、そのまま写して動く
-            val used = gcSuspendModule("(i32.add (call \$use $value (i32.const 5)) (i32.add (call \$wait) (call \$wait)))")
-            val u = Asyncify.transform(used, setOf("w.wait"))
-            assertNull(WitTool.validate(u.bytes), value)
-            if (expected != null) assertEquals(expected to 0L, drive(runtime.load(u.bytes)), value)
+            val c = Asyncify.transform(crossing, setOf("w.wait"))
+            assertNull(WitTool.validate(c.bytes), value)
+            val applied = Instrumentation.apply(crossing, setOf("w.wait"))
+            assertNull(WitTool.validate(applied), value)
+            if (expected != null) {
+                assertEquals(expected to 0L, drive(runtime.load(c.bytes)), value)
+                assertEquals(expected to 0L, drive(EndiveRuntime(compile = false).load(c.bytes)), value)
+                assertEquals(expected to 0L, drive(runtime.load(applied)), value)
+            }
         }
         // 抽象ヒープ型の (ref null struct) は structref と同じ型にして、待ち点をまたいで巻き直せる。use(null, 1) = 2、+ 2
         val abstract = gcSuspendModule(
