@@ -79,7 +79,9 @@ const FIX_BASE_DIFF = '段階の始めに worktree で `git rev-parse HEAD` を�
 // associateWith で接続層の internal な型も使う）も入れる。core や dev-driver だけの直しでは GameTest も回らないので、
 // compileDevKotlin を入れないと、src/dev/ の壊れが push の後の CI まで分からない
 // レビューの直しと確認事項の反映の終わりに、push できなかったコミットが残っていないかを申告させる（#1007）。
-// pushed=false には「直す必要がなかった」と「コミットしたが push できなかった」の 2 つの意味があるので、それを見分ける
+// pushed=false には「直す必要がなかった」と「コミットしたが push できなかった」の 2 つの意味があるので、それを見分ける。
+// ここは取り込みの続きの例外を持たない厳しい形のまま（`origin/<branch>..HEAD` が空でなければ申告。#1072 でも緩めない）。
+// 申告されたコミットは、マージの段階の unpushedCheckStep（merge-tree の木で比べる確かめ）に届く前に、ここで止まる
 function unpushedReportStep(branch) {
   return `最後に（push しなかったときも）、\`git fetch origin\` してから \`git rev-list origin/${branch}..HEAD\` を見る。空でなければ（コミットしたが push できなかったものが残っている）、unpushedCommits=true・pushed=false で、summary に残ったコミットの hash と push できなかった理由を書く（reset・stash で消さない）。空なら unpushedCommits=false。`
 }
@@ -641,10 +643,10 @@ const STACK_SCHEMA = {
 const STACK_SYNC_SCHEMA = {
   type: 'object',
   properties: {
-    outcome: { type: 'string', enum: ['merged', 'up_to_date', 'conflict', 'failed'], description: 'merged: 取り込みのコミット（と、前の回の取り込みの続きのマージのコミット）を push した。up_to_date: 取り込むものも push するものもなかった。conflict: 字面で解けない衝突（取り込みは戻した）。failed: 作業ツリーが汚れている、取り込みの続きでない push していないコミットがある、push が断られ続けた、など' },
+    outcome: { type: 'string', enum: ['merged', 'up_to_date', 'conflict', 'failed'], description: 'merged: 取り込みのコミット（と、前の回の取り込みの続きのマージのコミット）を push した。up_to_date: 取り込むものも push するものもなかった。conflict: 字面で解けない衝突（取り込みは戻した）。failed: 作業ツリーが汚れている、push していないローカルのコミットの確かめで外れたもの（`NG` の行）がある、push が断られ続けた、など' },
     pushed: { type: 'boolean' },
-    // #1007。省略可能。取り込みの続きでない、push していないローカルのコミットがあって止めた
-    unpushedCommits: { type: 'boolean', description: '取り込みの続きでない、push していないローカルのコミットがあったので push せずに止めた（outcome=failed）なら true' },
+    // #1007・#1072。省略可能。push していないローカルのコミットの確かめで外れたものがあって止めた
+    unpushedCommits: { type: 'boolean', description: 'push していないローカルのコミットの確かめで `NG` の行が 1 つでも出たので、取り込みも push もせずに止めた（outcome=failed）なら true。外れ方は、ふつうのコミット、取り込み元でないものとのマージ、3 つ以上の親のマージ、親は取り込みの続きの形でも衝突の解消や余分な編集を含むマージ（conflict-or-error rc=1・tree-differs）、エラーのどれでも同じく true' },
     headSha: { type: ['string', 'null'] },
     worktree: { type: ['string', 'null'], description: '作業した worktree の絶対パス' },
     summary: { type: 'string' },
@@ -1165,19 +1167,52 @@ function mergeNodeTestStep(ref, scope = 'この PR') {
   return `取り込みの結果によらず（Already up to date で新しいコミットができなかったときも）、${scope}の差分（\`git diff --name-only origin/${ref}...HEAD\`）に \`.claude/workflows/\` か \`.claude/workflow-tests/\` のファイルがあるときは、worktree の中で \`node --test .claude/workflow-tests/\` を前景で回す（1 秒かからない）。落ちたら push もマージもせず status=needs_human・failedStep=test で、落ちたテストの名前を理由に書く。差分にワークフローがなければ回さない。**\`./gradlew\` は起動しない**（build・GameTest は手元では回さない。先頭のコミットの CI が確かめる。#985）。`
 }
 
-// 先頭のコミット（HEAD）を PR に載せる手順（#985）。Already up to date でも、push していないコミットが残っていることがある（前の回の続きなど）
-// srcRef は取り込み元（ふつうのマージとスタックの一番下の段は main、スタックの上の段は一つ下の段のブランチ）
-function mergePushStep(pr, branch, srcRef) {
-  return `\`git fetch origin\` のあとに、${unpushedCheckStep(branch, srcRef)}外れたコミットがあれば、push もマージもせず status=needs_human・failedStep=merge で、理由に「レビューを通っていない、push していないローカルのコミットがある（push すると main に入る）」と、外れたコミットの hash と件名を書く（reset・stash・revert で消さない。人が判断する）。外れたコミットがなければ、\`git rev-parse HEAD\` と \`gh pr view ${pr} --json headRefOid\` を比べる。違えば（取り込みのコミットや、前の回の取り込みの続きのマージのコミットがある）、通常の \`git push origin ${branch}\` で push する（force push はしない）。同じなら push しない。`
+// 先頭のコミット（HEAD）を PR に載せる手順（#985）。Already up to date でも、push していないコミットが残っていることがある（前の回の続きなど）。
+// push していないコミットの確かめ（unpushedCheckStep）は、この段階の取り込みより前に済ませてある（#1072）
+function mergePushStep(pr, branch) {
+  return `\`git rev-parse HEAD\` と \`gh pr view ${pr} --json headRefOid\` を比べる。違えば（この回の取り込みのコミットや、手順 1 の確かめを通った、前の回の取り込みの続きのマージのコミットがある）、通常の \`git push origin ${branch}\` で push する（force push はしない）。同じなら push しない。`
 }
 
-// push していないローカルのコミットのうち、前の回（とこの回）の取り込みの続きのマージのコミットだけを通す確かめ（#1007）。
+// 衝突のない自動マージの木と比べるときの注意（#1010・#1072）。detectStack の手順 e と unpushedCheckStep で同じ文を使う
+const MERGE_TREE_NOTE = '`git diff-tree --cc` で代えない（片側を丸ごと採った衝突の解消や `git merge -s ours` は、`--cc` では空になって見落とす）。PowerShell では `"<c>^{tree}"` を引用符で囲む。'
+
+// push していないローカルのコミットを 1 つずつ見るループ（#1007・#1072）。Git Bash で流す。外れたコミットごとに `NG <hash> <種類>` を 1 行出す。
+// 種類: parents=<n>（親がちょうど 2 つでない）、second-parent（2 つ目の親が取り込み元からも push 済みの先頭からも辿れない）、
+// conflict-or-error rc=<n>（merge-tree が 0 以外。1 は衝突の解消を含む、128 などはエラー。どちらも外れ）、tree-differs（衝突はないが木が違う＝余分な編集）。
+// テスト（issue-to-pr.test.mjs）が、プロンプトからこのループを取り出して、本物の git の使い捨てのリポジトリで流す
+function unpushedCheckLoop(branch, srcRef) {
+  return `for c in $(git rev-list HEAD ^origin/${branch} ^origin/${srcRef}); do
+  set -- $(git rev-list --parents -n 1 $c)
+  if [ $# -ne 3 ]; then echo "NG $c parents=$(($#-1))"; continue; fi
+  if ! git merge-base --is-ancestor $3 origin/${srcRef} && ! git merge-base --is-ancestor $3 origin/${branch}; then echo "NG $c second-parent"; continue; fi
+  t=$(git merge-tree --write-tree $2 $3 2>/dev/null); rc=$?
+  if [ $rc -ne 0 ]; then echo "NG $c conflict-or-error rc=$rc"; continue; fi
+  [ "$(printf '%s\\n' "$t" | head -n1)" = "$(git rev-parse "$c^{tree}")" ] || echo "NG $c tree-differs"
+done`
+}
+
+// push していないローカルのコミットのうち、前の回の取り込みの続きのマージで、中身が衝突のない自動マージと同じものだけを通す確かめ（#1007・#1072）。
 // レビューは GitHub 上の差分（`gh pr diff`）しか読まないので、ローカルにしかないコミットはレビューを通っていない。
 // `origin/<branch>..HEAD` だけで数えると、push していない取り込みで入った取り込み元の普通のコミットまで数えてしまうので、取り込み元も除く。
-// 例外の判定は件名（`Merge ` で始まる、など）でなく親で行う（件名は任意に書ける）。マージのコミットの中身（衝突の解消の手直し）は、ここでは調べない
-// （この流れ自身が作る取り込みの続き。detectStack は、この実行にない段のレビューの後のマージの木を、衝突のない自動マージと比べる。#1010）
+// 例外の判定は件名（`Merge ` で始まる、など）でなく親で行い（件名は任意に書ける）、親が同じでも中身に余分な編集や衝突の解消が混ざったものは
+// 通さないよう、`git merge-tree --write-tree` の木と比べる（#1072）。
+// この確かめは、どの段階でも、その段階が取り込みのマージを作る前に置く（範囲は「この段階を始める前からあった、push していないコミット」）。
+// この回に字面で解いた衝突は確かめずに push する（#1033・#1083 からの割り切り。detectStack は、この実行にない段のレビューの後のマージを同じ木で比べる。#1010）
 function unpushedCheckStep(branch, srcRef) {
-  return `push していないローカルのコミットを確かめる（#1007。レビューは GitHub 上の差分しか読まないので、ローカルにしかないコミットはレビューを通っていない）: \`git rev-list HEAD ^origin/${branch} ^origin/${srcRef}\` の各コミット \`<c>\` について、\`git rev-list --parents -n 1 <c>\` で親がちょうど 2 つ（3 つ以上のマージは不可）で、かつ \`git merge-base --is-ancestor <c>^2 origin/${srcRef}\` か \`git merge-base --is-ancestor <c>^2 origin/${branch}\` のどちらかが真（2 つ目の親が取り込み元か、このブランチの push 済みの先頭から辿れる。取り込みの続きのマージ。後者は、push が断られて取り込み直したときの、origin/${branch} を合わせるマージ）かを見る。1 つでも外れたら（ふつうのコミット、取り込み元でないものとのマージ）、**push しない**。`
+  return `push していないローカルのコミットを確かめる（#1007・#1072。レビューは GitHub 上の差分しか読まないので、ローカルにしかないコミットはレビューを通っていない）。対象は \`git rev-list HEAD ^origin/${branch} ^origin/${srcRef}\` の各コミット \`<c>\` で、通すのは、\`git rev-list --parents -n 1 <c>\` で親がちょうど 2 つ（3 つ以上のマージは不可）、かつ \`git merge-base --is-ancestor <c>^2 origin/${srcRef}\` か \`git merge-base --is-ancestor <c>^2 origin/${branch}\` のどちらかが真（2 つ目の親が取り込み元か、このブランチの push 済みの先頭から辿れる。取り込みの続きのマージ。後者は、push が断られて取り込み直したときの、origin/${branch} を合わせるマージ）、かつ \`git merge-tree --write-tree <c>^1 <c>^2\` の終了コードが 0（1 の衝突も、128 などのエラーも、0 以外はすべて外れ）で、出力の 1 行目（木の hash）が \`git rev-parse "<c>^{tree}"\` と同じ（衝突のない自動マージと中身が同じ。衝突の解消も余分な編集も含まない）ものだけ。${MERGE_TREE_NOTE}件名や作った時刻では決めない。worktree の中で、Git Bash（Bash ツール）で次をそのまま流す（自分で書き換えない）:
+\`\`\`bash
+${unpushedCheckLoop(branch, srcRef)}
+\`\`\`
+\`NG\` の行が 1 つでも出たら（ふつうのコミット、取り込み元でないものとのマージ、衝突の解消を含むマージ（\`conflict-or-error rc=1\`）、衝突はないが木が違うマージ（\`tree-differs\`）、エラー）、**push しない**。外れたコミットの説明には、\`NG\` の行（hash と種類）と件名（\`git log -1 --format=%s <c>\`）を書く。`
+}
+
+// push していないコミットで止まったときに、理由に書く案内（#1007・#1072）。Fable の確かめが「push して進めればよい」と勧めないように事実を書く
+// 衝突の解消を含むマージや、前の回の流れ自身が字面で解いて push できなかったマージも、今はここで人に上がる。人を介さずにレビューへ戻す形は #1104
+const UNPUSHED_GUIDANCE = 'push するとレビューなしで main に入る。ローカルのコミットは reset・stash・revert で消さない。人が中身を確かめ、残すなら PR のブランチに push してから resume すると、CI とレビューを通ってからマージする（push せずに resume しただけでは、また同じ確かめで止まる）。捨てるかどうかも人が決める'
+
+// マージの段階（ふつうの PR とスタック）の、push していないコミットの確かめと止まり方（#1007・#1072）。failedStep=ci にしない（不安定なテストの回し直しに入る）
+function unpushedMergeStop(branch, srcRef) {
+  return `${unpushedCheckStep(branch, srcRef)}外れたコミットがあれば、取り込みも push もマージもせず status=needs_human・failedStep=merge で、理由に「レビューを通っていない、push していないローカルのコミットがある（push すると main に入る）」と、外れたコミットの \`NG\` の行（hash と種類）と件名、「${UNPUSHED_GUIDANCE}」を書く（reset・stash・revert で消さない。人が判断する）。`
 }
 
 // PR に needs-human が付いていないかを確かめる手順（#1008）。実行の途中（CI 待ち・レビューのあいだ）に人が付けたラベルで止まる。
@@ -1190,8 +1225,8 @@ function labelCheckStep(pr, what) {
 function mergePrompt(info, impl, note) {
   return `${REPO} の PR #${impl.pr}（ブランチ ${impl.branch}、worktree ${impl.worktree}）をマージする。他の PR のマージとは直列に行っている。${note ? `\n${note}` : ''}
 0. ${labelCheckStep(impl.pr, '取り込み・push・マージをせず')}。
-1. worktree で \`git fetch origin\` し、\`git merge origin/main\` で main を取り込む（rebase と force push はしない）。衝突が字面の解消で済まない（ロジックの判断が要る）なら、\`git merge --abort\` で戻し、マージせず status=needs_human・failedStep=conflict で理由を返す。${mergeNodeTestStep('main')}
-2. ${mergePushStep(impl.pr, impl.branch, 'main')}
+1. worktree で \`git fetch origin\` する。main を取り込む前に（この回の取り込みのマージを作る前に）、${unpushedMergeStop(impl.branch, 'main')}外れたコミットがなければ、\`git merge origin/main\` で main を取り込む（rebase と force push はしない）。衝突が字面の解消で済まない（ロジックの判断が要る）なら、\`git merge --abort\` で戻し、マージせず status=needs_human・failedStep=conflict で理由を返す。${mergeNodeTestStep('main')}
+2. ${mergePushStep(impl.pr, impl.branch)}
 3. \`gh pr checks ${impl.pr} --watch --interval 30\` で、先頭のコミットの CI がすべて終わって通るのを待つ（pending が残っている間はマージしない）。「通った」は、\`gh pr checks ${impl.pr} --json name,state,bucket\` の全チェックが pass か skipping のとき（必須の \`build\` だけでは決めない）。取り込みが Already up to date で push もせず、先頭のコミットの CI がもう通っていれば、待たずにそのまま手順 4 に進む。通らなければ status=needs_human・failedStep=ci で、落ちたチェックと run の ID を理由に書く。**CI は自分で回し直さない**（\`gh run rerun\` はしない。不安定なテストかどうかは、このスクリプトが別の段階で確かめて、回し直すかを決める）。
    CI の待ちには、下の「CI の待ちの上限」を当てる。待ちをあきらめたら、マージせず status=needs_human・failedStep=ci で、理由に「CI が終わる前に待ちの上限（または接続の失敗）で待つのをやめた」と、まだ終わっていないチェックと run の ID を書く（このスクリプトが別の段階で CI を確かめ直す）。
 4. マージの前に \`gh api repos/${REPO}/pulls/${impl.pr} --jq '{base: .base.ref, stack: .stack}'\` を確かめる。stack が null でないか、base が main でなければ（実装の後でスタックに積まれた、など。#936）、\`gh pr merge\` を実行せず status=needs_human・failedStep=merge で「スタックの PR になっている」と返す。続けて、もう 1 回 ${labelCheckStep(impl.pr, 'マージせず')}（手順 3 の CI の待ちの間に付いたもの）。\`gh pr merge ${impl.pr} --squash --delete-branch\` でマージする。「base branch policy prohibits the merge」で断られたら、\`gh pr view ${impl.pr} --json mergeStateStatus,statusCheckRollup\` で理由を確かめ、CI の待ちが理由なら 3 からもう1回やり直す。2回目も断られたら status=needs_human・failedStep=merge で理由を返す。マージできたら status=merged・failedStep=null。
@@ -1431,7 +1466,7 @@ function detectStack(pr, label) {
    e. レビューの後のコミット: \`git rev-list <headRefOid> ^<reviewedSha> ^<baseRefOid>\`（base から辿れるもの＝取り込んだ main や下の段のコミットは除く。\`<reviewedSha>..<headRefOid>\` で数えない。base の分が混ざる）。laterCount に \`git rev-list --count <headRefOid> ^<reviewedSha> ^<baseRefOid>\`、laterCommits にそのコミットを全部、1 つずつ入れる（省かない。数が laterCount と合わないと通らない）。各コミット \`<c>\` について:
       - sha、parentCount（\`git rev-list --parents -n 1 <c>\` の親の数）、secondParent（2 つ目の親の 40 桁。親が 1 つなら null）
       - secondParentInBase: 親が 2 つ以上のとき \`git merge-base --is-ancestor <c>^2 <baseRefOid>\` の終了コードが 0 か（親が 1 つなら false）
-      - mergeTreeClean・mergeTreeMatches: 親がちょうど 2 つのときだけ \`git merge-tree --write-tree <c>^1 <c>^2\` を実行する。終了コードが 0（衝突なし）なら mergeTreeClean=true で、そのときの出力の 1 行目（木の hash）が \`git rev-parse "<c>^{tree}"\` と同じなら mergeTreeMatches=true。終了コードが 1（衝突）か、親が 2 つでないなら、両方 false。\`git diff-tree --cc\` で代えない（片側を丸ごと採った衝突の解消や \`git merge -s ours\` は、\`--cc\` では空になって見落とす）。PowerShell では \`"<c>^{tree}"\` を引用符で囲む。
+      - mergeTreeClean・mergeTreeMatches: 親がちょうど 2 つのときだけ \`git merge-tree --write-tree <c>^1 <c>^2\` を実行する。終了コードが 0（衝突なし）なら mergeTreeClean=true で、そのときの出力の 1 行目（木の hash）が \`git rev-parse "<c>^{tree}"\` と同じなら mergeTreeMatches=true。終了コードが 1（衝突）か、親が 2 つでないなら、両方 false。${MERGE_TREE_NOTE}
    f. reviewed は、a で conclusionOk=true・reviewedSha がある、c・d が真、e のコミットがどれも親がちょうど 2 つで、2 つ目の親が base から辿れる（か e のコミットの 1 つ）、mergeTreeClean・mergeTreeMatches がどちらも true（衝突の解消も余分な変更も含まない取り込みのマージ）のときだけ true。どれかが欠けたら false。`,
     { label, phase: 'Merge', schema: STACK_SCHEMA, ...M.select },
   ).then(x => x.result)
@@ -1531,7 +1566,7 @@ function stackSyncPrompt(plan, i) {
     : `作業場所: このブランチをもうチェックアウトしている worktree があれば（\`git worktree list --porcelain\` の \`branch refs/heads/${m.branch}\`）、そこで作業する（同じブランチは 2 つの worktree で開けない）。なければリポジトリのルートで \`git worktree add ${dir} ${m.branch}\`（ローカルにブランチがなければ \`git worktree add -b ${m.branch} ${dir} origin/${m.branch}\`）で作る。${dir !== prDir ? `\`${dir}\` がもうあって、ほかのブランチを開いた worktree なら、それは別の流れのものなので触らず、ブランチも切り替えず、\`${prDir}\` に同じ手順で作る。` : ''}${m.issue != null && !shared ? worktreeCheck(m.issue) : ''}`
   return `${REPO} の${stackLabel(plan)}の ${i + 1}/${plan.members.length} 段目、PR #${m.pr}（ブランチ ${m.branch}）に、\`origin/${src}\` を取り込んで push する（#936。取り込みは下の段から順に行い、この段階はスクリプトが段ごとに呼ぶ）。**Gradle は動かさない**（確かめは、全段の取り込みのあとの各段の先頭のコミットの CI が行う。#985）。${where}
 1. \`git status --porcelain\` で作業ツリーが汚れていたら（コミットしていない変更がある）、何もせず outcome=failed・pushed=false で、summary に残っているファイルを書く。reset・stash・checkout で消さない。
-2. \`git fetch origin\` する。手順 3 の取り込みより前に（ここで合わせるマージを作る前に）、${unpushedCheckStep(m.branch, src)}外れたコミットがあれば、取り込みもせず outcome=failed・pushed=false・unpushedCommits=true で、summary に「レビューを通っていない、push していないローカルのコミット（push すると main に入る）」と、外れたコミットの hash と件名を書く（reset・stash・revert で消さない。人が判断する）。外れたコミットがなければ、ローカルのブランチが \`origin/${m.branch}\` より遅れていれば \`git merge --ff-only origin/${m.branch}\`、分かれていれば \`git merge origin/${m.branch}\` で合わせる（push していない取り込みの続きは捨てない。reset しない）。
+2. \`git fetch origin\` する。手順 3 の取り込みより前に（ここで合わせるマージを作る前に）、${unpushedCheckStep(m.branch, src)}外れたコミットがあれば、取り込みもせず outcome=failed・pushed=false・unpushedCommits=true で、summary に「レビューを通っていない、push していないローカルのコミット（push すると main に入る）」と、外れたコミットの \`NG\` の行（hash と種類）と件名を書く（reset・stash・revert で消さない。人が判断する）。外れたコミットがなければ、ローカルのブランチが \`origin/${m.branch}\` より遅れていれば \`git merge --ff-only origin/${m.branch}\`、分かれていれば \`git merge origin/${m.branch}\` で合わせる（push していない取り込みの続きは捨てない。reset しない）。
 3. \`git merge origin/${src}\` する。rebase はしない。衝突が字面の解消で済む（両方の変更を残せば済む、など）なら解いてコミットする。ロジックの判断が要るなら \`git merge --abort\` で戻し、push せず outcome=conflict・pushed=false で、summary に衝突したファイルと判断が要る理由を書く。
 4. push するもの（取り込みのコミットや、手順 2 の確かめで残った、前の回の取り込みの続きのマージのコミット）があれば、通常の \`git push origin ${m.branch}\` で push し、outcome=merged・pushed=true。なければ何もせず outcome=up_to_date・pushed=false。push が non-fast-forward で断られたら、\`git fetch origin\` して \`git merge origin/${m.branch}\` してから 1 回だけ push し直す。それでも断られたら outcome=failed。
 5. headSha に \`git rev-parse HEAD\`、worktree に作業した worktree の絶対パスを入れる。
@@ -1545,8 +1580,8 @@ function stackMergePrompt(info, impl, note, plan) {
   const prs = plan.members.map(m => `#${m.pr}`).join('・')
   const cmd = `gh stack merge ${impl.pr} --yes --squash`
   return `${REPO} の${stackLabel(plan)}を、一番上の段 PR #${impl.pr}（ブランチ ${impl.branch}、worktree ${impl.worktree}）の木で取り込みを確かめ、全段の CI を待ってから、スタックごとマージする（#936）。他の PR のマージとは直列に行っている。下の段から順の取り込み（一番下の段は main、上の段は一つ下の段のブランチ）は、この段階の前に済ませて push してある。${note ? `\n${note}` : ''}
-1. worktree で \`git fetch origin\` し、\`git merge origin/${belowRef}\` する（ふつうは Already up to date）。${belowRef === 'main' ? '' : 'main は直接取り込まない（下の段を通して入っている）。'}rebase と force push はしない。\`gh stack sync\`・\`gh stack rebase\`・\`gh stack push\`・\`gh stack submit\` は force-with-lease で push するので使わない。衝突が字面の解消で済まないなら、\`git merge --abort\` で戻し、マージせず status=needs_human・failedStep=conflict で理由を返す。${mergeNodeTestStep('main', 'スタック全体')}
-2. ${mergePushStep(impl.pr, impl.branch, belowRef)}
+1. worktree で \`git fetch origin\` する。取り込む前に（ここで取り込みのマージを作る前に）、${unpushedMergeStop(impl.branch, belowRef)}外れたコミットがなければ、\`git merge origin/${belowRef}\` する（ふつうは Already up to date）。${belowRef === 'main' ? '' : 'main は直接取り込まない（下の段を通して入っている）。'}rebase と force push はしない。\`gh stack sync\`・\`gh stack rebase\`・\`gh stack push\`・\`gh stack submit\` は force-with-lease で push するので使わない。衝突が字面の解消で済まないなら、\`git merge --abort\` で戻し、マージせず status=needs_human・failedStep=conflict で理由を返す。${mergeNodeTestStep('main', 'スタック全体')}
+2. ${mergePushStep(impl.pr, impl.branch)}
 3. 全段の PR（${prs}）について、それぞれ \`gh pr checks <n> --watch --interval 30\` で、先頭のコミットの CI がすべて終わって通るのを待つ（下の段に push すると下の段の CI、上の段に push すると上の段の CI が走る。どの段も、pending が残っている間はマージしない。「通った」は、\`gh pr checks <n> --json name,state,bucket\` の全チェックが pass か skipping のとき）。もう通っている段は待たなくてよい。どれかが通らなければ status=needs_human・failedStep=ci で、PR の番号・落ちたチェック・run の ID を理由に書く。**CI は自分で回し直さない**（\`gh run rerun\` はしない）。
    CI の待ちには、下の「CI の待ちの上限」を当てる（\`<n>\` は各段の PR の番号。上限は全段を合わせて測る）。待ちをあきらめたら、マージせず status=needs_human・failedStep=ci で、理由に「CI が終わる前に待ちの上限（または接続の失敗）で待つのをやめた」と、まだ終わっていない PR・チェック・run の ID を書く。
 4. 実行の前に、全段（${prs}）について \`gh pr view <n> --json labels --jq '[.labels[].name]'\` でラベルを確かめる（手順 3 の CI の待ちの間に人が付けたもの。#1008）。どれかの段に \`needs-human\` が付いていれば（人の回答待ち）、マージせず、status=needs_human・failedStep=labeled・labeledPr=<付いていた段のうち一番下の段の PR の番号> で、理由に付いていた段の PR の番号を書いて返す（質問のコメントもラベルの付け外しもしない）。
@@ -1669,7 +1704,7 @@ async function mergeStackTop(info, impl, plan) {
       if (s && s.outcome === 'failed' && s.unpushedCommits === true) {
         // 取り込みの失敗と読み違えないように、別の文にする（#1007）。push して進めればよい、と読まれないよう事実を書く
         const done_ = synced.length ? `（${synced.join('、')} は取り込んで push 済み）` : ''
-        return { status: 'needs_human', failedStep: 'merge', reason: `${label}: ${i + 1} 段目 PR #${m.pr}（ブランチ ${m.branch}）の作業場所（${s.worktree ?? '-'}）に、レビューを通っていない、push していないローカルのコミットがある（取り込みの続きのマージではない）。push するとレビューなしで main に入るので、push・取り込み・確かめ・マージはしていない${done_}。ローカルのコミットは消していない。そのコミットを PR に載せてレビューを通すか、捨てるかを人が決める。詳細: ${s.summary}` }
+        return { status: 'needs_human', failedStep: 'merge', reason: `${label}: ${i + 1} 段目 PR #${m.pr}（ブランチ ${m.branch}）の作業場所（${s.worktree ?? '-'}）に、レビューを通っていない、push していないローカルのコミットがある（取り込みの続きのマージでないか、取り込みのマージでも衝突の解消や余分な編集を含み、衝突のない自動マージと木が違う。#1072）。push・取り込み・確かめ・マージはしていない${done_}。${UNPUSHED_GUIDANCE}。${m.inRun ? '' : 'この段はこの実行の流れにないので、push したあとは、その段を先に resume してレビューを通してから、一番上の段を resume する。'}詳細: ${s.summary}` }
       }
       if (!s || s.outcome === 'conflict' || s.outcome === 'failed') {
         const why = !s ? '取り込みの段階が結果を返さなかった' : s.outcome === 'conflict' ? `字面で解けない衝突: ${s.summary}` : s.summary

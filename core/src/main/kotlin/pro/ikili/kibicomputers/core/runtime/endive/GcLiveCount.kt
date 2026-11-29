@@ -22,9 +22,10 @@ import java.util.IdentityHashMap
  *
  * 再帰でなく明示のスタックで辿り（長いリストで JVM のスタックを使い切らない）、循環と共有は同一性の集合で 1 回だけ数える。
  * 知らない参照（exnref の `WasmException`、ホストのオブジェクトなど）に当たったら、数えずにやめる（数え落として勘定を下げすぎない）。
- * 辿る手間（オブジェクト 1 つで [OBJECT_WORK]、参照のスロット 1 つで 1、根のテーブルは [NULL_SLOTS_PER_WORK] スロットで 1 の走査の分）が
- * [maxWork] を超えたら、やめる（数えていないものが混ざっても必ず終わる）。null のスロットも走査の分に数える（ほぼ空の大きなテーブルを
- * 燃料 0 で走らせない）。テーブルの走査の分は、辿る前にまとめて引く（上限を超えるなら 1 つも走査しない）
+ * 辿る手間（オブジェクト 1 つで [OBJECT_WORK]、参照のスロット 1 つで 1、グローバル 1 つで 1、根のテーブルは null でないスロット 1 つで 1 と
+ * [NULL_SLOTS_PER_WORK] スロットで 1 の走査の分）が [maxWork] を超えたら、やめる（数えていないものが混ざっても必ず終わる）。null のスロットも
+ * 走査の分に数える（ほぼ空の大きなテーブルを燃料 0 で走らせない）。グローバルは値の有無にかかわらず 1 つ 1 で数える（null の参照・参照でない
+ * グローバルも回る手間はかかる。#1073）。グローバルの分とテーブルの走査の分は、辿る前にまとめて引く（上限を超えるなら 1 つも回らない）
  */
 internal class GcLiveCount private constructor(private val layout: GcCosts.Layout, private val maxWork: Long) {
     private val seen: MutableMap<Any, Boolean> = IdentityHashMap()
@@ -45,10 +46,13 @@ internal class GcLiveCount private constructor(private val layout: GcCosts.Layou
         return !aborted
     }
 
-    /** 根の値 [ref] を足す（グローバルの値なら [fromGlobal]） */
+    /**
+     * 根の値 [ref] を足す（グローバルの値なら [fromGlobal]）。グローバルの手間は [count] がまとめて先に引いているので、
+     * [fromGlobal] のときは引かない（二重に数えない。#1073）
+     */
     private fun root(ref: Any?, fromGlobal: Boolean) {
         if (ref == null || aborted) return
-        if (!charge(1)) return
+        if (!fromGlobal && !charge(1)) return
         if (ref is WasmI31Ref) {
             if (fromGlobal) live = GcCosts.saturatedAdd(live, GcCosts.I31_BYTES)
             return
@@ -116,7 +120,8 @@ internal class GcLiveCount private constructor(private val layout: GcCosts.Layou
         const val NULL_SLOTS_PER_WORK: Long = 8
 
         /**
-         * [instance] の根（グローバルとテーブルのスロット）だけで使いうる手間の最大。根は 1 つにつき 1 で、テーブルの走査の分が加わる。
+         * [instance] の根（グローバルとテーブルのスロット）だけで使いうる手間の最大。グローバルは 1 つ 1（null・参照でないものも。#1073）、
+         * テーブルは null でないスロット 1 つで 1 で、テーブルの走査の分が加わる。
          * 根はオブジェクトの勘定（数えている量）に入っていない（テーブルはテーブルの勘定）ので、辿る手間の上限にはこれを足す
          */
         fun rootWork(instance: Instance): Long {
@@ -137,12 +142,15 @@ internal class GcLiveCount private constructor(private val layout: GcCosts.Layou
         fun count(instance: Instance, layout: GcCosts.Layout, maxWork: Long, roots: Array<Any?> = arrayOfNulls(0)): Result? {
             if (instance.imports().tableCount() > 0) return null
             val c = GcLiveCount(layout, maxWork)
+            // グローバルは値の有無にかかわらず 1 つ 1 を、回る前にまとめて引く（#1073）
+            val globals = instance.globalCount()
+            if (!c.charge(globals.toLong())) return Result(null, c.work)
             for (r in roots) {
                 c.root(r, fromGlobal = false)
                 c.drain()
                 if (c.aborted) return Result(null, c.work)
             }
-            for (i in 0 until instance.globalCount()) {
+            for (i in 0 until globals) {
                 c.root(instance.global(i).getRefValue(), fromGlobal = true)
                 c.drain()
                 if (c.aborted) return Result(null, c.work)
