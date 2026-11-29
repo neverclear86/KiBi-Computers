@@ -180,6 +180,16 @@ internal class LinkedComponent private constructor(
         }
 
         override fun pop(): Long = values.removeAt(values.size - 1)
+
+        private val refs = ArrayList<Any>()
+
+        override fun pushRef(value: Any) {
+            refs += value
+        }
+
+        override fun popRef(): Any = refs.removeAt(refs.size - 1)
+
+        override fun refRoots(): Array<Any?> = refs.toTypedArray()
     }
 
     companion object {

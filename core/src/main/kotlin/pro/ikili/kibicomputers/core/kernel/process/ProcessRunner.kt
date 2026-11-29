@@ -1013,6 +1013,12 @@ internal class ProcessRunner(private val machine: Machine) {
                     override fun push(value: Long) = stack.push(value)
 
                     override fun pop(): Long = stack.pop()
+
+                    override fun pushRef(value: Any) = stack.pushRef(value)
+
+                    override fun popRef(): Any = stack.popRef()
+
+                    override fun refRoots(): Array<Any?> = stack.refRoots()
                 },
             )
         }
@@ -1089,6 +1095,12 @@ internal class ProcessRunner(private val machine: Machine) {
                 override fun push(value: Long) = stack.push(value)
 
                 override fun pop(): Long = stack.pop()
+
+                override fun pushRef(value: Any) = stack.pushRef(value)
+
+                override fun popRef(): Any = stack.popRef()
+
+                override fun refRoots(): Array<Any?> = stack.refRoots()
             }
         } else {
             null
@@ -1152,6 +1164,12 @@ internal class ProcessRunner(private val machine: Machine) {
                     override fun push(value: Long) = stack.push(value)
 
                     override fun pop(): Long = stack.pop()
+
+                    override fun pushRef(value: Any) = stack.pushRef(value)
+
+                    override fun popRef(): Any = stack.popRef()
+
+                    override fun refRoots(): Array<Any?> = stack.refRoots()
                 },
             )
         } else {

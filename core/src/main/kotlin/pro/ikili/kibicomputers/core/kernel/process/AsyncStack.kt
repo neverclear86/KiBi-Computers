@@ -15,17 +15,51 @@ internal class AsyncStackOverflowException(message: String) : RuntimeException(m
  * 読み書きはどれもこのインスタンスのモニターの中で行うので、走っている途中のプロセスのものを、カーネルロックの中から写しても
  * 壊れない（[copyForSnapshot]。待機点型のコンポーネントは静的に保存できず、step の終わりを待たずに写して殺す。#757）。
  * そのとき写した中身は巻き戻し・巻き直しの途中のものでありうるが、写しの中で殺すので使わない
+ *
+ * 参照の並び（#1059）: null でない GC のオブジェクトなど（[pushRef]）を、値とは別の後入れ先出しの並びに持つ（i64 の並びには、参照を積んだかの印が入る。
+ * ADR 0329 の「追記（#1059）」）。参照は保存できない（GC のオブジェクトは保存をまたがない）ので、参照を持つ間のプロセスは保存の写しで殺す
+ * （[heldRefs]。`WasiP1Driver.capturePayload`）。待ち点では、GC のオブジェクトの勘定を数え直すときの根になる（[refRoots]）。
+ * 上限（[MAX_VALUES]）は値と参照で別々に数える（参照 1 つには印が 1 つあるので、参照の数は値の数を超えない）
  */
 internal class AsyncStack {
     private var values = LongArray(INITIAL_CAPACITY)
 
     private var count = 0
 
-    /** 積んでいる値の数 */
+    private var refs: Array<Any?> = EMPTY_REFS
+
+    private var refCount = 0
+
+    /** 積んでいる値と参照の数（巻き戻しの費用と、空かどうかの確かめに使う） */
     val size: Int
-        get() = synchronized(this) { count }
+        get() = synchronized(this) { count + refCount }
 
     val isEmpty: Boolean get() = size == 0
+
+    /** 積んでいる参照の数（#1059。0 でなければ保存できない） */
+    val heldRefs: Int
+        get() = synchronized(this) { refCount }
+
+    /** null でない参照 [value] を積む（#1059）。上限を超えたら [AsyncStackOverflowException] */
+    fun pushRef(value: Any): Unit = synchronized(this) {
+        if (refCount == refs.size) {
+            if (refCount >= MAX_VALUES) throw AsyncStackOverflowException("退避する参照が上限（$MAX_VALUES 個）を超えた")
+            refs = refs.copyOf(minOf(maxOf(refs.size * 2, INITIAL_CAPACITY), MAX_VALUES))
+        }
+        refs[refCount++] = value
+    }
+
+    /** 最後に積んだ参照を取り出す（#1059）。空なら [IllegalStateException] */
+    fun popRef(): Any = synchronized(this) {
+        check(refCount > 0) { "退避した参照がない" }
+        val v = refs[--refCount]
+        // 取り出した参照を配列に残さない（オブジェクトを長く生かさない）
+        refs[refCount] = null
+        checkNotNull(v) { "退避した参照が null" }
+    }
+
+    /** 積んでいる参照の写し（#1059。下から順。GC のオブジェクトの勘定を数え直すときの根） */
+    fun refRoots(): Array<Any?> = synchronized(this) { refs.copyOf(refCount) }
 
     /** [value] を積む。上限を超えたら [AsyncStackOverflowException] */
     fun push(value: Long): Unit = synchronized(this) {
@@ -45,21 +79,30 @@ internal class AsyncStack {
     /** 積んでいる値の写し（下から順。テストと保存用） */
     fun toLongArray(): LongArray = synchronized(this) { values.copyOf(count) }
 
-    /** 同じ値を積んだ別のインスタンス（保存の写し。#81） */
+    /**
+     * 同じ値を積んだ別のインスタンス（保存の写し。#81）。参照は写さず、数だけを写す（#1059。写しがオブジェクトを生かさないように。
+     * 参照を持つ写しは保存できないので、中身は使わない）
+     */
     fun copyForSnapshot(): AsyncStack {
         val copy = AsyncStack()
         synchronized(this) {
             if (count > copy.values.size) copy.values = LongArray(count)
             values.copyInto(copy.values, 0, 0, count)
             copy.count = count
+            if (refCount > 0) {
+                copy.refs = arrayOfNulls(refCount)
+                copy.refCount = refCount
+            }
         }
         return copy
     }
 
-    /** 空にする（プロセスが終わったとき） */
+    /** 空にする（プロセスが終わったとき。kill も。参照を放す） */
     fun clear(): Unit = synchronized(this) {
         count = 0
         if (values.size > INITIAL_CAPACITY) values = LongArray(INITIAL_CAPACITY)
+        refCount = 0
+        refs = EMPTY_REFS
     }
 
     companion object {
@@ -67,6 +110,8 @@ internal class AsyncStack {
         const val MAX_VALUES: Int = 65_536
 
         private const val INITIAL_CAPACITY = 64
+
+        private val EMPTY_REFS = arrayOfNulls<Any>(0)
     }
 }
 

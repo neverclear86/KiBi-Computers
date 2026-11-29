@@ -122,11 +122,14 @@ class AsyncifyLivenessTest {
         assertTrue(expected.startsWith("59998\t1008\t0\t"), expected)
         val metered = FuelInjector.inject(resource("lua.wasm"))
         val results = HashMap<AsyncifyDebug, Triple<String, Int, Int>>()
+        val savedLocals = HashMap<AsyncifyDebug, Int>()
         for (debug in AsyncifyDebug.entries) {
             // 本番と同じく課金と確かめの位置を渡す（燃料の確かめを 1 つの呼び出しの場所に畳む形。#338）
             val r = Asyncify.transform(metered.bytes, WasiP1.WAIT_IMPORTS, Instrumentation.YIELD_IMPORT, metered::originalFunc, debug = debug, fuelSites = metered.sites)
             assertEquals(r.yieldSites, r.foldedChecks, "$debug")
-            if (debug == AsyncifyDebug.SAVE_ALL) assertEquals(r.allLocals, r.savedLocals) else assertTrue(r.savedLocals < r.allLocals)
+            // SAVE_ALL も、構造の引数・結果の専用ローカルは退避しない（#1059）ので、すべてのローカルの数にはならない
+            assertTrue(r.savedLocals < r.allLocals, "$debug: ${r.savedLocals} / ${r.allLocals}")
+            savedLocals[debug] = r.savedLocals
             val out = runUnwinding(EndiveRuntime(compile = false).load(r.bytes), grant = 20_000)
             assertEquals(expected, out.first, "$debug")
             assertTrue(out.second > 50, "$debug: 巻き戻しが少ない（${out.second}）")
@@ -135,6 +138,7 @@ class AsyncifyLivenessTest {
         }
         // 生きているものだけを退避すると、退避する値が減る
         assertTrue(results[AsyncifyDebug.NONE]!!.third < results[AsyncifyDebug.SAVE_ALL]!!.third, "$results")
+        assertTrue(savedLocals[AsyncifyDebug.NONE]!! < savedLocals[AsyncifyDebug.SAVE_ALL]!!, "$savedLocals")
     }
 
     @Test
@@ -409,9 +413,22 @@ class AsyncifyLivenessTest {
         assertEquals(0, prepared.transform(emptySet()).instrumented)
     }
 
+    /**
+     * [wasm] をすべてのデバッグの切り替えで変換でき、出力が検証に通る（待ち点をまたぐ関数の参照は、正確な型の一時ローカルに移す。#1059。
+     * 退避はできないので、null でない参照を持ったまま巻き戻すと trap する。動かす確かめは AsyncifyGcTest）
+     */
+    private fun assertConverts(wasm: ByteArray) {
+        for (debug in AsyncifyDebug.entries) {
+            val out = Asyncify.transform(wasm, setOf("w.wait"), debug = debug)
+            assertEquals(1, out.instrumented, "$debug")
+            assertNull(WitTool.validate(out.bytes), "$debug: 変換の出力が検証に通らない")
+        }
+    }
+
     @Test
-    fun `関数の参照を持ったまま待ってからcall_refで呼ぶ形は、止まりうる型でなくても断る`() {
-        // ref.func → 待ち点 → call_ref。参照が funcref の一時ローカルを通るので、出力が検証に通らない（run の型は () -> i32 なので、$v_l は止まりうる型でない）
+    fun `関数の参照を持ったまま待ってからcall_refで呼ぶ形は、止まりうる型でなければ型を保って変換する`() {
+        // ref.func → 待ち点 → call_ref。参照を (ref $t) の一時ローカルに移すので検証に通る（run の型は () -> i32 なので、$v_l は止まりうる型でない。
+        // #1059 の前は funcref の一時ローカルに移して型を失うので断っていた）
         val crossing = callRefModule(
             """
             (func (export "run") (result i32)
@@ -422,8 +439,8 @@ class AsyncifyLivenessTest {
             """.trimIndent(),
         )
         EndiveRuntime().load(crossing)
-        assertRejected(crossing, "止まりうる関数 #2（export run） の中", "call_ref で呼ぶこと")
-        // ref.as_non_null を通しても、型は戻らない
+        assertConverts(crossing)
+        // ref.as_non_null を通しても、同じ
         val asNonNull = callRefModule(
             """
             (func (export "run") (result i32)
@@ -435,12 +452,12 @@ class AsyncifyLivenessTest {
             """.trimIndent(),
         )
         EndiveRuntime().load(asNonNull)
-        assertRejected(asNonNull, "call_ref で呼ぶこと")
+        assertConverts(asNonNull)
     }
 
     @Test
-    fun `関数の参照を持ったまま待ってからreturn_call_refで呼ぶ形も、止まりうる型でなくても断る`() {
-        // i32.const 1; ref.func $id; 待ち点; return_call_ref $i_i。参照が funcref の一時ローカルを通るので、call_ref と同じく出力が検証に通らない
+    fun `関数の参照を持ったまま待ってからreturn_call_refで呼ぶ形も、止まりうる型でなければ型を保って変換する`() {
+        // i32.const 1; ref.func $id; 待ち点; return_call_ref $i_i。call_ref と同じく、(ref $t) の一時ローカルに移す（#1059）
         val module = { body: String ->
             WitTool.wat(
                 """
@@ -464,7 +481,7 @@ class AsyncifyLivenessTest {
             """.trimIndent(),
         )
         EndiveRuntime().load(crossing)
-        assertRejected(crossing, "止まりうる関数 #2（export run） の中", "return_call_ref で呼ぶこと")
+        assertConverts(crossing)
         // 待ち点をまたがなければ、今までどおり変換する
         val direct = module(
             """
@@ -508,8 +525,8 @@ class AsyncifyLivenessTest {
     }
 
     @Test
-    fun `関数の参照を持ったまま待ってから型の番号の型付きselectに渡す形も、断る`() {
-        // ref.func ×2; 待ち点; select (result (ref null $v_l)); call_ref。参照が funcref の一時ローカルを通るので、select の入力が型の合わない出力になる
+    fun `関数の参照を持ったまま待ってから型の番号の型付きselectに渡す形も、型を保って変換する`() {
+        // ref.func ×2; 待ち点; select (result (ref null $v_l)); call_ref。(ref $t) の一時ローカルに移すので、select の入力の型が合う（#1059）
         val crossing = callRefModule(
             """
             (func (export "run") (result i32)
@@ -522,7 +539,7 @@ class AsyncifyLivenessTest {
             """.trimIndent(),
         )
         EndiveRuntime().load(crossing)
-        assertRejected(crossing, "止まりうる関数 #2（export run） の中", "型付きの select")
+        assertConverts(crossing)
         // 待ち点をまたがなければ、今までどおり変換する
         val direct = callRefModule(
             """
@@ -537,7 +554,7 @@ class AsyncifyLivenessTest {
             """.trimIndent(),
         )
         for (debug in AsyncifyDebug.entries) assertEquals(1, Asyncify.transform(direct, setOf("w.wait"), debug = debug).instrumented, "$debug")
-        // 結果が funcref の select は、funcref の一時ローカルのままで検証に通るので、今までどおり変換する
+        // 結果が funcref の select も、今までどおり変換する（巻き戻せば、null でない参照で trap する）
         val funcrefSelect = callRefModule(
             """
             (func (export "run") (result i32)
@@ -549,7 +566,7 @@ class AsyncifyLivenessTest {
               (i32.const 1))
             """.trimIndent(),
         )
-        assertTrue(EndiveRuntime().load(Asyncify.transform(funcrefSelect, setOf("w.wait")).bytes).isAsyncified)
+        assertConverts(funcrefSelect)
     }
 
     @Test
@@ -595,17 +612,17 @@ class AsyncifyLivenessTest {
         val e = assertThrows<AsyncifyUnsupported> {
             Asyncify.transform(metered.bytes, setOf("w.wait"), Instrumentation.YIELD_IMPORT, metered::originalFunc, fuelSites = metered.sites)
         }
-        assertTrue(e.message!!.contains("call_ref で呼ぶこと"), e.message)
+        assertTrue(e.message!!.contains("null を許さない関数の参照を、燃料切れで止まりうる待ち点をまたいで持つ"), e.message)
         // 読み込みは段2（燃料切れを待ち点にしない）に落ちて、理由を持つ。巻き戻しは入力待ちでだけ起きる
         val program = Program.loadMetered(EndiveRuntime(), wasm, null, setOf("w.wait"))
         assertEquals(false, program.fuelYield)
-        assertTrue(program.fuelYieldRejection?.contains("call_ref で呼ぶこと") == true, program.fuelYieldRejection)
+        assertTrue(program.fuelYieldRejection?.contains("null を許さない関数の参照を、燃料切れで止まりうる待ち点をまたいで持つ") == true, program.fuelYieldRejection)
         assertEquals(48L, runMetered(program.module).first)
     }
 
     @Test
     fun `関数の参照を持ったまま待ってからcall_ref以外に渡す形は、今までどおり変換する`() {
-        // i32.const 0; ref.func; 待ち点; table.set。funcref の一時ローカルのままで検証に通る（巻き戻せば、null でない参照で trap する）
+        // i32.const 0; ref.func; 待ち点; table.set。(ref $t) の一時ローカルのままで検証に通る（巻き戻せば、null でない参照で trap する）
         val wasm = callRefModule(
             """
             (func (export "run") (result i32)
@@ -616,9 +633,7 @@ class AsyncifyLivenessTest {
               (i32.const 1))
             """.trimIndent(),
         )
-        val r = Asyncify.transform(wasm, setOf("w.wait"))
-        assertEquals(1, r.instrumented)
-        assertTrue(EndiveRuntime().load(r.bytes).isAsyncified)
+        assertConverts(wasm)
     }
 
     /**
@@ -824,11 +839,12 @@ class AsyncifyLivenessTest {
     }
 
     @Test
-    fun `追えない分岐のbr_on_nullは、解析に届く前に変換を断る`() {
-        // call wait; ref.null func; br_on_null 0; drop（ADR 0329。GC の br_on_* を持つ止まりうる関数は読み込めない）
+    fun `GCの分岐のbr_on_nullは、br_ifと同じく分岐の辺にして変換し、ラベルを付け替えて写す`() {
+        // call wait; ref.null func; br_on_null 0; drop（#1059 の前は、追えない分岐として変換を断った）。null なので、wait の結果（41）を持って関数の終わりへ分岐する
         val wasm = runModule(bytes(0x10, 0x00, 0xD0, 0x70, 0xD5, 0x00, 0x1A))
         for (debug in AsyncifyDebug.entries) {
-            assertThrows<AsyncifyUnsupported>("$debug") { Asyncify.transform(wasm, setOf("w.wait"), debug = debug) }
+            assertNull(WitTool.validate(Asyncify.transform(wasm, setOf("w.wait"), debug = debug).bytes), "$debug")
+            assertEquals(41L, runWithWait(wasm, debug), "$debug")
         }
     }
 
