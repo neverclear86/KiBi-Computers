@@ -1300,21 +1300,41 @@ public class MachineSaveStore @JvmOverloads constructor(
      * [deltaBaseFor] → [capturer] で取り出し → [submit] をまとめて行う（#83・#84）。[submit] が [DeltaBaseUnavailableException] を投げたら
      * （何も入れていない）、その場で全体を取り直して（`capturer.capture(null, retry = true)`）入れる。取り出せなければ `null`
      */
-    public fun captureAndSubmit(current: MachineIdentity?, self: MachineOwner, capturer: SnapshotCapturer, tag: Any?): CaptureSubmitResult? {
+    public fun captureAndSubmit(current: MachineIdentity?, self: MachineOwner, capturer: SnapshotCapturer, tag: Any?): CaptureSubmitResult? =
+        captureAndSubmitAttempt(current, self, capturer, tag).valueOrNull
+
+    /**
+     * [captureAndSubmit] と同じで、取り出せなかった理由を分けて返す（#1098）。取り直しが断ったときも、その理由を返す
+     * （1回目の写しは差分の写しで入れていない。差分の写しは基準を進めないので、次に最初からやり直してよい）
+     */
+    public fun captureAndSubmitAttempt(
+        current: MachineIdentity?,
+        self: MachineOwner,
+        capturer: SnapshotCapturer,
+        tag: Any?,
+    ): CaptureAttempt<CaptureSubmitResult> {
         val base = current?.let { deltaBaseFor(it, self) }
         var start = System.nanoTime()
-        val source = capturer.capture(base, false)
+        val first = capturer.capture(base, false)
         var captureNanos = System.nanoTime() - start
-        if (source == null) return null
+        val source = when (first) {
+            is CaptureAttempt.Captured -> first.value
+            CaptureAttempt.Transient -> return CaptureAttempt.Transient
+            CaptureAttempt.Declined -> return CaptureAttempt.Declined
+        }
         return try {
-            CaptureSubmitResult(submit(current, self, source, tag), captureNanos, false)
+            CaptureAttempt.Captured(CaptureSubmitResult(submit(current, self, source, tag), captureNanos, false))
         } catch (e: DeltaBaseUnavailableException) {
             LOG.log(System.Logger.Level.WARNING, "Delta base of ${current?.id} is unavailable; capturing a full snapshot again: ${e.message}")
             start = System.nanoTime()
-            val full = capturer.capture(null, true)
+            val again = capturer.capture(null, true)
             captureNanos += System.nanoTime() - start
-            if (full == null) return null
-            CaptureSubmitResult(submit(current, self, full, tag), captureNanos, true)
+            val full = when (again) {
+                is CaptureAttempt.Captured -> again.value
+                CaptureAttempt.Transient -> return CaptureAttempt.Transient
+                CaptureAttempt.Declined -> return CaptureAttempt.Declined
+            }
+            CaptureAttempt.Captured(CaptureSubmitResult(submit(current, self, full, tag), captureNanos, true))
         }
     }
 

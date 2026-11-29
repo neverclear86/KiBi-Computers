@@ -3,6 +3,7 @@ package pro.ikili.kibicomputers.core.kernel
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
@@ -1305,6 +1306,11 @@ class BootTest {
         reached.awaitOrFail()
         assertEquals(pro.ikili.kibicomputers.core.persist.SaveReadiness.TRANSIENT, m.saveReadiness())
         assertNull(m.captureSnapshot(pro.ikili.kibicomputers.core.persist.CapturePolicy.SKIP_IF_TRANSIENT))
+        // 起動中は待てば写せる断り（#1098）
+        assertSame(
+            pro.ikili.kibicomputers.core.persist.CaptureAttempt.Transient,
+            m.captureSnapshotAttempt(pro.ikili.kibicomputers.core.persist.CapturePolicy.SKIP_IF_TRANSIENT),
+        )
         val copy = m.captureCopy(pro.ikili.kibicomputers.core.persist.CapturePolicy.KILL_TRANSIENT)!!
         assertEquals(pro.ikili.kibicomputers.core.persist.ColdBootReason.BOOTING, copy.coldBootReason)
         assertEquals(0, copy.processes.size)

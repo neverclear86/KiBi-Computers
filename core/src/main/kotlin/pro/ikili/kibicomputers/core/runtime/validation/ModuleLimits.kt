@@ -91,6 +91,20 @@ internal class ModuleLimits(
      * lua.wasm（燃料の計測コードと待機点への変換の後）の見積もりは、これの 2 % ほど（6.1 × 10^6。ローカル変数の数の軸を足した後）
      */
     val maxCompileWork: Long = 400_000_000,
+    /**
+     * Endive の parse の中の型の解決（`ValType.resolve`）の手間の上限（仮の値。確定は #251。#1042）。具体的な型への参照（型のセクションの中、
+     * import・table・global・要素セグメントの型、ローカルの宣言の組）1 つを、参照先の型の大きさで重みを付けて数える（[TypeResolveWork]。
+     * 単位は [maxCompileWork] と同じ）。parse は途中で止められないので、Endive の parse の前（構造の確認と、燃料の計測コードの挿入・
+     * 待機点への変換の後のバイト列）で数えて断る。
+     *
+     * 手元（温まった JVM）で Endive 1.2.0 の検証なしの parse を測ると、1 単位あたり約 0.9 ns（関数の型への参照は約 1 ns）。上限がないと、
+     * 50 KB のモジュール（10,000 フィールドの struct を 10,000 回指す: 型のセクションの中・ローカルの宣言の組・global のどれでも 2 × 10^9 単位）で
+     * parse 1 回が約 1.7 秒、型のセクションの中で全部のフィールドが指す約 3 MB の形（今の型の上限の中で 2 × 10^11 単位）では数分かかった。
+     * 読み込み 1 回で parse は 4 回ほど走り、温まっていない JVM では 2〜3 倍遅いので、parse 1 回が 0.1 秒ほど（合わせて読み込みの時間の上限
+     * [timeLimitNanos] の既定の 8 秒の 1〜2 割）に収まるようにした。lua.wasm（燃料の計測コードの挿入・待機点への変換の後も）と標準 OS のコマンドは 0、
+     * 負荷試験の GC のコマンド（`gc-load.wat`）は 4
+     */
+    val maxTypeResolveWork: Long = 100_000_000,
     /** import の数 */
     val maxImports: Int = 10_000,
     /** 定義する関数の数 */
@@ -128,6 +142,7 @@ internal class ModuleLimits(
         require(maxBytes > 0) { "maxBytes は正: $maxBytes" }
         require(maxGcValidationWork >= 0) { "maxGcValidationWork は 0 以上: $maxGcValidationWork" }
         require(maxCompileWork >= 0) { "maxCompileWork は 0 以上: $maxCompileWork" }
+        require(maxTypeResolveWork >= 0) { "maxTypeResolveWork は 0 以上: $maxTypeResolveWork" }
         require(maxSubtypeDepth >= 0) { "maxSubtypeDepth は 0 以上: $maxSubtypeDepth" }
         require(maxTypeComparisonWork in 0..Int.MAX_VALUE) { "maxTypeComparisonWork は 0〜Int.MAX_VALUE: $maxTypeComparisonWork" }
         require(maxSignatureValidationWork >= 0) { "maxSignatureValidationWork は 0 以上: $maxSignatureValidationWork" }

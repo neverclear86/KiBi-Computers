@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
@@ -107,7 +108,7 @@ class DeltaSaveStoreTest {
                 // 取り出しの後に置き場の基準が変わる
                 store.write(g1, p, src(null))
             }
-            src(base)
+            CaptureAttempt.Captured(src(base))
         }
         val result = store.captureAndSubmit(g1, p, capturer, null)!!
         val written = store.pollCompleted().single { it.pending === result.pending }.result!!
@@ -118,12 +119,44 @@ class DeltaSaveStoreTest {
         assertNotNull(calls[0].first)
         assertEquals(null to true, calls[1])
         // ふだんは取り直さずに差分
-        val again = store.captureAndSubmit(written.identity, p, { base, _ -> src(base) }, null)!!
+        val again = store.captureAndSubmit(written.identity, p, { base, _ -> CaptureAttempt.Captured(src(base)) }, null)!!
         val againWritten = store.pollCompleted().single().result!!
         assertFalse(again.retried)
         assertTrue(againWritten.delta)
-        // 取り出せなければ null
-        assertNull(store.captureAndSubmit(againWritten.identity, p, { _, _ -> null }, null))
+        // 取り出せなければ null。理由は分けて返す（#1098）
+        assertNull(store.captureAndSubmit(againWritten.identity, p, { _, _ -> CaptureAttempt.Declined }, null))
+        assertSame(CaptureAttempt.Transient, store.captureAndSubmitAttempt(againWritten.identity, p, { _, _ -> CaptureAttempt.Transient }, null))
+        assertSame(CaptureAttempt.Declined, store.captureAndSubmitAttempt(againWritten.identity, p, { _, _ -> CaptureAttempt.Declined }, null))
+    }
+
+    /**
+     * 基準が使えず全体を取り直すとき、取り直しが TRANSIENT で断ったら、その理由を返す（#1098。前は `null` に潰れ、自動保存が
+     * 書いたものとして数えていた）。1回目の差分の写しは入れていないので、次に最初からやり直せる
+     */
+    @Test
+    fun `全体の取り直しがTRANSIENTで断ったら、Transientを返して何も入れない`() {
+        val g1 = full(store, store.assignNewId(p)!!)
+        val capturer = SnapshotCapturer { base, retry ->
+            if (retry) {
+                CaptureAttempt.Transient
+            } else {
+                // 取り出しの後に置き場の基準が変わる
+                store.write(g1, p, src(null))
+                CaptureAttempt.Captured(src(base))
+            }
+        }
+        assertSame(CaptureAttempt.Transient, store.captureAndSubmitAttempt(g1, p, capturer, null))
+        assertTrue(store.pollCompleted().isEmpty(), "何も入れない")
+        val h1 = full(store, store.assignNewId(p)!!)
+        val declining = SnapshotCapturer { base, retry ->
+            if (retry) {
+                CaptureAttempt.Declined
+            } else {
+                store.write(h1, p, src(null))
+                CaptureAttempt.Captured(src(base))
+            }
+        }
+        assertSame(CaptureAttempt.Declined, store.captureAndSubmitAttempt(h1, p, declining, null))
     }
 
     @Test

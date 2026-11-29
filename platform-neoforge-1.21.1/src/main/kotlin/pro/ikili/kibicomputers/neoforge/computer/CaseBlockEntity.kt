@@ -36,6 +36,7 @@ import pro.ikili.kibicomputers.core.kernel.MachineConfig
 import pro.ikili.kibicomputers.core.kernel.MachineHost
 import pro.ikili.kibicomputers.core.kernel.MachineState
 import pro.ikili.kibicomputers.core.kernel.MachineEnvironment
+import pro.ikili.kibicomputers.core.persist.CaptureAttempt
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import pro.ikili.kibicomputers.core.persist.Claim
 import pro.ikili.kibicomputers.core.persist.ClaimResult
@@ -48,6 +49,7 @@ import pro.ikili.kibicomputers.core.persist.RestoreOutcome
 import pro.ikili.kibicomputers.core.persist.RestoreSource
 import pro.ikili.kibicomputers.core.persist.SaveCompletion
 import pro.ikili.kibicomputers.core.persist.adoptsCompletion
+import pro.ikili.kibicomputers.core.persist.map
 import pro.ikili.kibicomputers.neoforge.machine.MachineKey
 import pro.ikili.kibicomputers.neoforge.machine.WorldMachineSaves
 import pro.ikili.kibicomputers.neoforge.machine.ServerMachines
@@ -551,16 +553,24 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
      *
      * @return 予約した書き込み（[PendingSave.writes] が書き込みの回数の見積もり）
      */
-    internal fun captureAndSubmit(policy: CapturePolicy): PendingSave? {
+    internal fun captureAndSubmit(policy: CapturePolicy): PendingSave? = captureAndSubmitAttempt(policy).valueOrNull
+
+    /**
+     * [captureAndSubmit] と同じで、取り出さなかった理由を分けて返す（#1098。自動保存が使う）。[CaptureAttempt.Transient] は
+     * [CapturePolicy.SKIP_IF_TRANSIENT] でカーネルの判定が TRANSIENT だったときだけ。claim の待ち（#869）・置き場がない・
+     * 持ち主がないは、待っても（この周期の中では）写せないので [CaptureAttempt.Declined]
+     */
+    internal fun captureAndSubmitAttempt(policy: CapturePolicy): CaptureAttempt<PendingSave> {
         // claim が待っている台は取り出さない（取り出すと置き場が新しい ID を振り、元の ID の状態を失う。#869）
-        if (isClaimDeferred) return null
-        val store = WorldMachineSaves.current ?: return null
-        val self = owner ?: return null
+        if (isClaimDeferred) return CaptureAttempt.Declined
+        val store = WorldMachineSaves.current ?: return CaptureAttempt.Declined
+        val self = owner ?: return CaptureAttempt.Declined
         val capturer = computer.capturer(policy, ServerMachines.saveConfig.fullSaveRule)
-        val submitted = store.captureAndSubmit(currentIdentity, self, capturer, this) ?: return null
-        pendingSave = submitted.pending
-        ServerMachines.recordSubmit(submitted)
-        return submitted.pending
+        return store.captureAndSubmitAttempt(currentIdentity, self, capturer, this).map { submitted ->
+            pendingSave = submitted.pending
+            ServerMachines.recordSubmit(submitted)
+            submitted.pending
+        }
     }
 
     /**
