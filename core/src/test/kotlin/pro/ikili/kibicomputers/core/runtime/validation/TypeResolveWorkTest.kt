@@ -111,6 +111,74 @@ class TypeResolveWorkTest {
     }
 
     @Test
+    fun `初期値つきのtableの型を数え、定数式を読み飛ばす`() {
+        // 0x40 0x00 の後に値の型・limits・定数式（Endive の parseTableSection の、初期値つきの形）。初期値なしの形と並べる
+        val tables = WasmBin().u(3)
+        tables.b(0x40, 0x00, 0x63, 0x00, 0x00).u(0).b(0xD0, 0x00, 0x0B) // (ref null 0) min 0 = ref.null 0
+        tables.b(0x40, 0x00, 0x64, 0x00, 0x01).u(1).u(4).b(0xD0, 0x00, 0x0B) // (ref 0) min 1 max 4
+        tables.b(0x63, 0x00, 0x00).u(0) // 初期値なし
+        val wasm = WasmBin.module(1 to TypeResolveShapes.types(10), 4 to tables)
+        // 構造の確認（ModulePrescan）は初期値つきの table を別の理由で断るので、見積もりだけを確かめる
+        assertEquals(3 * w10, TypeResolveWork.estimate(wasm))
+        // Endive が parse したモジュールでも、3 つとも型 0 への参照と読む
+        val module = parse(wasm)
+        for (i in 0 until 3) assertEquals(0, module.tableSection().getTable(i).elementType().resolvedFunctionTypeId())
+    }
+
+    @Test
+    fun `初期値つきのtableが読めないときは、残りの項目をいちばん重い型への参照と数える`() {
+        // 2 つ目の予約のバイトが 0 でない（Endive も断る）。読めなかった項目を含めて、残り 1 つを数える
+        val tables = WasmBin().u(2)
+        tables.b(0x40, 0x00, 0x63, 0x00, 0x00).u(0).b(0xD0, 0x00, 0x0B)
+        tables.b(0x40, 0x01)
+        assertEquals(2 * w10, TypeResolveWork.estimate(WasmBin.module(1 to TypeResolveShapes.types(10), 4 to tables)))
+        // 型は読めた後で、定数式が知らない命令（nop）で読めない: 読めた型の分（w10）と、その項目を数え直した分（w10）
+        val bad = WasmBin().u(1).b(0x40, 0x00, 0x63, 0x00, 0x00).u(0).b(0x01, 0x0B)
+        assertEquals(2 * w10, TypeResolveWork.estimate(WasmBin.module(1 to TypeResolveShapes.types(10), 4 to bad)))
+    }
+
+    @Test
+    fun `importのセクションに読めない項目があれば、その項目と残りを、いちばん重い型への参照と数える`() {
+        val imports = WasmBin().u(4)
+        fun name(n: String) = imports.u(n.length.toLong()).bytes(n.toByteArray())
+        name("m")
+        name("t")
+        imports.b(0x01, 0x63, 0x00, 0x00).u(0) // 読める table（w10）
+        name("m")
+        name("x")
+        imports.b(0x09) // 知らない種類。ここから先の 3 項目（読めなかった項目を含む）を数える
+        val wasm = WasmBin.module(1 to TypeResolveShapes.types(10), 2 to imports)
+        assertBoundary(wasm, 4 * w10)
+        // 項目の数が読めないセクションは数えない（Endive も読めずに止まる）
+        val noCount = WasmBin().b(0x80, 0x80, 0x80, 0x80, 0x80)
+        assertEquals(0, TypeResolveWork.estimate(WasmBin.module(1 to TypeResolveShapes.types(10), 2 to noCount)))
+    }
+
+    /** 型 0（10 フィールドの struct）と型 1（`() -> ()`）を持ち、コードのセクションに [code] を置いたモジュール */
+    private fun withCode(code: WasmBin): ByteArray = WasmBin.module(1 to TypeResolveShapes.types(10), 10 to code)
+
+    @Test
+    fun `関数の本体のローカルの宣言が読めないときは、本体の残りのバイト数の半分を、いちばん重い型への参照と数える`() {
+        // 本体: 組 2 つ。1 つ目は読める（w10）。2 つ目は型のコードが 5 バイトで終わらず読めない。その後ろに 4 バイト残る → 4 / 2 + 1 = 3
+        val body = WasmBin().u(2).u(1).b(0x63, 0x00).u(1).b(0x80, 0x80, 0x80, 0x80, 0x80).b(0x01, 0x02, 0x03, 0x0B)
+        val code = WasmBin().u(1).u(body.out.size().toLong()).bin(body)
+        // 構造の確認はこの形を別の理由で断るので、見積もりだけを確かめる
+        assertEquals(w10 + 3 * w10, TypeResolveWork.estimate(withCode(code)))
+    }
+
+    @Test
+    fun `関数の本体の大きさが残りを超えるときは、セクションの残りのバイト数の半分を数えて止める`() {
+        // 本体の大きさ 100 に対して、後ろには 4 バイトしかない → 4 / 2 + 1 = 3
+        val code = WasmBin().u(2).u(100).b(0x01, 0x02, 0x03, 0x04)
+        assertEquals(3 * w10, TypeResolveWork.estimate(withCode(code)))
+        // 本体の大きさそのものが読めない（5 バイトで終わらない）。読んだ後に 3 バイト残る → 3 / 2 + 1 = 2
+        val noSize = WasmBin().u(2).b(0x80, 0x80, 0x80, 0x80, 0x80).b(0x01, 0x02, 0x03)
+        assertEquals(2 * w10, TypeResolveWork.estimate(withCode(noSize)))
+        // 関数の数が読めない
+        assertEquals(0, TypeResolveWork.estimate(withCode(WasmBin().b(0x80, 0x80, 0x80, 0x80, 0x80))))
+    }
+
+    @Test
     fun `要素セグメントは参照の型を持つflag 5・6・7だけ数え、定数式を読み飛ばす`() {
         val els = WasmBin().u(5)
         els.b(0x05, 0x63, 0x00).u(2).b(0xD0, 0x00, 0x0B, 0xD0, 0x00, 0x0B) // パッシブ、式 2 つ
@@ -311,21 +379,58 @@ class TypeResolveWorkTest {
         )
     }
 
+    /** 待ち点（fd_read）をまたいで、具体的な型への参照と i32 を交互にスタックに積む p1 のモジュール（変換が、退避する値のためのローカルを型ごとの組で足す形） */
+    private fun waitingModule(): ByteArray = wat(
+        """
+        (module
+          (type %s (struct ${"(field i32) ".repeat(10)}))
+          (import "wasi_snapshot_preview1" "fd_read" (func %read (param i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (func (export "_start") (local %r (ref null %s))
+            (local.get %r) (i32.const 1) (local.get %r) (i32.const 2) (local.get %r) (i32.const 3)
+            (call %read (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+            (drop) (drop) (drop) (drop) (drop) (drop) (drop)))
+        """.trimIndent(),
+    )
+
+    @Test
+    fun `待機点への変換の前に、燃料の計測コードの挿入の後のバイト列を渡す`() {
+        // 変換（Asyncify.transform）は、挿入の後のバイト列を Endive の parse に最大 2 回かける。その前に、呼び出し元が数えられる
+        val wasm = waitingModule()
+        val received = mutableListOf<ByteArray>()
+        val applied = Instrumentation.applyDetailed(wasm, WasiP1.WAIT_IMPORTS, afterFuel = { received += it })
+        assertEquals(1, received.size)
+        // 渡されるのは変換の前のバイト列（変換の後の結果とは違い、挿入だけのバイト列と同じ）
+        assertTrue(received.single().contentEquals(Instrumentation.applyDetailed(wasm, emptySet()).bytes))
+        assertTrue(!received.single().contentEquals(applied.bytes))
+        // 燃料の計測コードの挿入は、具体的な型への参照を増やさない（今は、i32・i64 のローカルの組と数値の型の import・global だけを足す）。
+        // 挿入の後のバイト列の見積もりが元と同じことを、いろいろな形で確かめる。ここが崩れたら、変換の中の parse の手間を、元のバイト列の見積もりで見込めない
+        val shapes = listOf(
+            wasm,
+            TypeResolveShapes.globals(10, 3),
+            TypeResolveShapes.localGroups(10, 5, count = 2),
+            TypeResolveShapes.typeRefs(10, 2, 3),
+            TypeResolveShapes.funcTypeRefs(7, 4),
+        )
+        for (shape in shapes) {
+            val injected = Instrumentation.applyDetailed(shape, emptySet()).bytes
+            assertEquals(TypeResolveWork.estimate(shape), TypeResolveWork.estimate(injected))
+        }
+        // 変換しない（待ち点の import がない）ときは呼ばない（挿入の後のバイト列は、呼び出し元が変換の後の確かめで数える）
+        var called = 0
+        Instrumentation.applyDetailed(wasm, emptySet(), afterFuel = { called++ })
+        assertEquals(0, called)
+        // 投げた例外は、そのまま出る
+        val e = assertThrows<WasmLoadException> {
+            Instrumentation.applyDetailed(wasm, WasiP1.WAIT_IMPORTS, afterFuel = { throw WasmLoadException("止める") })
+        }
+        assertEquals("止める", e.message)
+    }
+
     @Test
     fun `待機点への変換の後のバイト列でも数える`() {
         // 待ち点（fd_read）をまたいで、具体的な型への参照と i32 を交互にスタックに積む。変換は、退避する値のためのローカルを型ごとの組で足す
-        val wasm = wat(
-            """
-            (module
-              (type %s (struct ${"(field i32) ".repeat(10)}))
-              (import "wasi_snapshot_preview1" "fd_read" (func %read (param i32 i32 i32 i32) (result i32)))
-              (memory (export "memory") 1)
-              (func (export "_start") (local %r (ref null %s))
-                (local.get %r) (i32.const 1) (local.get %r) (i32.const 2) (local.get %r) (i32.const 3)
-                (call %read (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
-                (drop) (drop) (drop) (drop) (drop) (drop) (drop)))
-            """.trimIndent(),
-        )
+        val wasm = waitingModule()
         val before = TypeResolveWork.estimate(wasm)
         val after = TypeResolveWork.estimate(Instrumentation.applyDetailed(wasm, WasiP1.WAIT_IMPORTS).bytes)
         assertTrue(after > before, "変換の前 $before、後 $after")
@@ -397,18 +502,7 @@ class TypeResolveWorkTest {
         val limits = ModuleLimits(maxTypeResolveWork = 3 * w10)
         assertDoesNotThrow { Program.loadMetered(runtime, wasm, limits) }
         // 変換の後で超えるモジュールの断る理由は、変換の段の名前を持つ（待機点を渡したときだけ）
-        val waiting = wat(
-            """
-            (module
-              (type %s (struct ${"(field i32) ".repeat(10)}))
-              (import "wasi_snapshot_preview1" "fd_read" (func %read (param i32 i32 i32 i32) (result i32)))
-              (memory (export "memory") 1)
-              (func (export "_start") (local %r (ref null %s))
-                (local.get %r) (i32.const 1) (local.get %r) (i32.const 2) (local.get %r) (i32.const 3)
-                (call %read (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
-                (drop) (drop) (drop) (drop) (drop) (drop) (drop)))
-            """.trimIndent(),
-        )
+        val waiting = waitingModule()
         val tight = ModuleLimits(maxTypeResolveWork = TypeResolveWork.estimate(waiting))
         val withWaits = assertThrows<WasmLoadException> { Program.loadMetered(runtime, waiting, tight, WasiP1.WAIT_IMPORTS) }
         assertTrue(withWaits.message!!.contains("待機点への変換の後"), withWaits.message)

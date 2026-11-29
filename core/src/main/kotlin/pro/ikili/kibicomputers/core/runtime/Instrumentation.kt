@@ -46,13 +46,23 @@ internal object Instrumentation {
      *
      * [checkpoint] は書き換えの途中で呼ぶ（検証の時間の上限。#40）。引数はどの段階か（エラーメッセージに使う）
      *
+     * [afterFuel] は、待機点への変換にかける前（[waitImports] が空でないときだけ）に、燃料の計測コードを挿入した後のバイト列を渡して呼ぶ。
+     * 変換は、このバイト列を Endive の parse に最大 2 回（段1と、断られたときの段2）かけるので、parse の前に確かめたいこと
+     * （型の解決の手間の上限。#1042）をここで確かめられる。例外を投げれば、そのまま呼び出し元に出る
+     *
      * @throws AsyncifyUnsupported 変換できない作り（段2で断られた理由）
      * @throws WasmLoadException WASM として読めない、予約した名前を使っている、時間の上限を超えた
      */
     @Throws(WasmLoadException::class)
-    fun applyDetailed(wasm: ByteArray, waitImports: Set<String>, checkpoint: (stage: String) -> Unit = {}): Applied {
+    fun applyDetailed(
+        wasm: ByteArray,
+        waitImports: Set<String>,
+        checkpoint: (stage: String) -> Unit = {},
+        afterFuel: (ByteArray) -> Unit = {},
+    ): Applied {
         val metered = FuelInjector.inject(wasm) { checkpoint(STAGE_FUEL) }
         if (waitImports.isEmpty()) return Applied(metered.bytes, false, null)
+        afterFuel(metered.bytes)
         return try {
             val r = Asyncify.transform(metered.bytes, waitImports, YIELD_IMPORT, metered::originalFunc, fuelSites = metered.sites) { checkpoint(STAGE_ASYNCIFY) }
             Applied(r.bytes, true, null)
