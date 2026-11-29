@@ -164,7 +164,8 @@ internal object ComponentValidationCost {
         val walker = Walker(budget, maxWorkOf(budget))
         walker.component(root, null)
         return Estimate(
-            walker.checks, walker.maxSize, walker.cost, walker.remapCost, walker.work, walker.scanCost, walker.explicitCost, walker.nestedCost,
+            walker.checks, walker.maxSize, walker.cost, walker.remapCost, walker.work, walker.scanCost, walker.explicitCost,
+            walker.nestedCost,
         )
     }
 
@@ -498,7 +499,8 @@ internal object ComponentValidationCost {
          * wasmparser の `component_type`（`component_types.rs` 3213 行）は、呼ばれるたびに新しい `Remapping` で、渡す側の import
          * （最初の `open_instance_type` の中で写す。受ける側の import は 3272 行で浅く集めるだけで、写し直さない）と渡す側の export
          * （3286 行付近）と受ける側の export（2 つ目の `open_instance_type`）を写し直し、`open_instance_type`（3527 行）は
-         * entity を 1 つごとに写し直して対応表を消す（3644 行）。見積もりは両方の側の [Info.nested] を全部足すので、大きい側になる。写し直し（`remap_component_type_id`、2870 行）は対応表が空でも型を全部たどるので、入れ子の段ごとに、
+         * entity を 1 つごとに写し直して対応表を消す（3644 行）。見積もりは両方の側の [Info.nested] を全部足すので、大きい側になる。
+         * 写し直し（`remap_component_type_id`、2870 行）は対応表が空でも型を全部たどるので、入れ子の段ごとに、
          * その下の部分木を全部たどり直す。比べる中に入れ子のコンポーネント（型）があれば `component_type` が再帰する
          */
         private fun nestedChecked(n: Long) {

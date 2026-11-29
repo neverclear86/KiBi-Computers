@@ -1726,7 +1726,9 @@ class ComponentLoaderTest {
         val types = StringBuilder("""(type ${'$'}c0 (component $funcs))""")
         for (k in 1..depth) {
             types.append("\n")
-            types.append("""(type ${'$'}c$k (component (alias outer 1 ${'$'}c${k - 1} (type ${'$'}p)) (export "x" (component (type ${'$'}p)))))""")
+            types.append(
+                """(type ${'$'}c$k (component (alias outer 1 ${'$'}c${k - 1} (type ${'$'}p)) (export "x" (component (type ${'$'}p)))))""",
+            )
         }
         types.append("\n(type ${'$'}cd (component (alias outer 1 ${'$'}c$depth (type ${'$'}p)) (export \"x\" (component (type ${'$'}p)))))")
         return types.toString()
@@ -1749,17 +1751,35 @@ class ComponentLoaderTest {
         )
     }
 
-    /** #1023 の形のインスタンス化の版: `$cd` を [imports] 個 import するコンポーネントに、import した `$cd` のコンポーネントを渡して [instances] 回インスタンス化する */
-    private fun nestedComponentArgs(leaves: Int, depth: Int, imports: Int, instances: Int): ByteArray {
+    /**
+     * #1023 の形のインスタンス化の版: `$cd` を [imports] 個 import するコンポーネント `$r` に、import した `$cd` の
+     * コンポーネントを渡して [instances] 回インスタンス化する。[importedTarget] なら `$r` は実物ではなく、
+     * `$cd` を [imports] 個 import するコンポーネント型 `$rt` を付けて import したもの
+     */
+    private fun nestedComponentArgs(
+        leaves: Int,
+        depth: Int,
+        imports: Int,
+        instances: Int,
+        importedTarget: Boolean = false,
+    ): ByteArray {
         val importDecls = (0 until imports).joinToString(" ") { """(import "c$it" (component (type ${'$'}t)))""" }
         val args = (0 until imports).joinToString(" ") { """(with "c$it" (component ${'$'}a))""" }
         val instanceDecls = (0 until instances).joinToString(" ") { "(instance (instantiate ${'$'}r $args))" }
+        val target = if (importedTarget) {
+            """
+            (type ${'$'}rt (component (alias outer 1 ${'$'}cd (type ${'$'}t)) $importDecls))
+            (import "r" (component ${'$'}r (type ${'$'}rt)))
+            """
+        } else {
+            """(component ${'$'}r (alias outer 1 ${'$'}cd (type ${'$'}t)) $importDecls)"""
+        }
         return wat(
             """
             (component
               ${nestedComponentTypes(leaves, depth)}
               (import "a" (component ${'$'}a (type ${'$'}cd)))
-              (component ${'$'}r (alias outer 1 ${'$'}cd (type ${'$'}t)) $importDecls)
+              $target
               $instanceDecls
             )
             """,
@@ -1814,6 +1834,25 @@ class ComponentLoaderTest {
     }
 
     @Test
+    fun `import したコンポーネントをインスタンス化するときも、受ける側の入れ子のたどり直しを数える`() {
+        // #1023 のレビュー: 受ける側がコンポーネント型（`$rt`）から来たときは、型の import の入れ子の分（importNested）が
+        // 受ける側になる。それを落とすと受ける側が 0 になり、見積もりが約半分になる
+        val bomb = nestedComponentArgs(leaves = 2000, depth = 15, imports = 100, instances = 2, importedTarget = true)
+        val b = estimateOf(bomb)
+        assertEquals(200L, b.checkCount)
+        // 渡す側だけなら約 1,285 万で、この下限（2,560 万）に届かない
+        assertTrue(b.nestedCost >= 200L * 2 * 16 * 4_000) { "${b.nestedCost}" }
+        rejectedBeforeValidation(bomb)
+
+        val small = nestedComponentArgs(leaves = 3, depth = 2, imports = 4, instances = 2, importedTarget = true)
+        val s = estimateOf(small)
+        assertEquals(8L, s.checkCount)
+        assertTrue(s.nestedCost > 0) { "${s.nestedCost}" }
+        // コンポーネントの import を許す（見積もりと検証の後の、import の許可の確かめで断らないように）
+        assertDoesNotThrow { ComponentLoader.load(small, policy = ComponentImportPolicy { null }) }
+    }
+
+    @Test
     fun `入れ子のコンポーネント型がなければ、段ごとのたどり直しは数えない`() {
         // #963 の形（コンポーネント型は import の (func) だけで、入れ子がない）は、段ごとの分が 0 のまま
         val component = ascribedExports(imports = 3, nested = 2, perNested = 5) {
@@ -1835,8 +1874,8 @@ class ComponentLoaderTest {
 
     @Test
     fun `インスタンス化でできたインスタンスの型を付けたexportも、入れ子のたどり直しを両方の側で数える`() {
-        // #1023: 入れ子のコンポーネントを export するコンポーネント `$m` をインスタンス化したインスタンス `$i` に、インスタンス型 `$it` を付けて
-        // export する。渡す側（インスタンス）の入れ子の分を落とすと、付けた型の側だけの半分になる
+        // #1023: 入れ子のコンポーネントを export するコンポーネント `$m` をインスタンス化したインスタンス `$i` に、
+        // インスタンス型 `$it` を付けて export する。渡す側（インスタンス）の入れ子の分を落とすと、付けた型の側だけの半分になる
         val leaves = 100
         val depth = 3
         val exports = 20
@@ -1847,7 +1886,11 @@ class ComponentLoaderTest {
               ${nestedComponentTypes(leaves, depth)}
               (type ${'$'}it (instance (alias outer 1 ${'$'}cd (type ${'$'}t)) (export "x" (component (type ${'$'}t)))))
               (import "a" (component ${'$'}a (type ${'$'}cd)))
-              (component ${'$'}m (alias outer 1 ${'$'}cd (type ${'$'}t)) (import "a" (component ${'$'}ai (type ${'$'}t))) (export "x" (component ${'$'}ai)))
+              (component ${'$'}m
+                (alias outer 1 ${'$'}cd (type ${'$'}t))
+                (import "a" (component ${'$'}ai (type ${'$'}t)))
+                (export "x" (component ${'$'}ai))
+              )
               (instance ${'$'}i (instantiate ${'$'}m (with "a" (component ${'$'}a))))
               $decls
             )
@@ -1921,7 +1964,9 @@ class ComponentLoaderTest {
         val byInstance = estimateOf(unresolvableArgs(prelude, moduleArgs = 0, instanceArgs = 10))
         assertEquals(10L, byInstance.checkCount)
         assertTrue(byInstance.nestedCost >= 10 * side) { "${byInstance.nestedCost}" }
-        assertDoesNotThrow { ComponentLoader.load(unresolvableArgs(prelude, moduleArgs = 2, instanceArgs = 2), policy = ComponentImportPolicy { null }) }
+        assertDoesNotThrow {
+            ComponentLoader.load(unresolvableArgs(prelude, moduleArgs = 2, instanceArgs = 2), policy = ComponentImportPolicy { null })
+        }
     }
 
     @Test
