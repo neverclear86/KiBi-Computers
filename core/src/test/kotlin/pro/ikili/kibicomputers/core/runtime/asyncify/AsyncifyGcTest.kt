@@ -108,19 +108,28 @@ class AsyncifyGcTest {
 
     /**
      * [wasm] を `w.wait` を止まりうる import として変換して動かし、(結果, 巻き戻した回数, 退避先の参照の最大の数) を返す。
-     * `w.wait` は呼ばれるたびに巻き戻し、巻き直しで着いたら 41 を返す
+     * `w.wait` は呼ばれるたびに巻き戻し（[unwindAt] が、巻き直しでない何回目の呼び出しかを受けて `false` なら巻き戻さずに 41 を返す）、巻き直しで着いたら 41 を返す
      */
-    private fun runUnwindingEveryWait(runtime: EndiveRuntime, wasm: ByteArray, debug: AsyncifyDebug = AsyncifyDebug.NONE, entry: String = "run"): Triple<Long, Int, Int> {
+    private fun runUnwindingEveryWait(
+        runtime: EndiveRuntime,
+        wasm: ByteArray,
+        debug: AsyncifyDebug = AsyncifyDebug.NONE,
+        entry: String = "run",
+        unwindAt: (Int) -> Boolean = { true },
+    ): Triple<Long, Int, Int> {
         val transformed = Asyncify.transform(wasm, setOf("w.wait"), debug = debug).bytes
         assertNull(WitTool.validate(transformed), "変換の出力が検証に通らない")
         val module = runtime.load(transformed)
         val stack = Stack()
         var unwinds = 0
+        var calls = 0
         val config = WasmInstanceConfig.builder()
             .hostFunction("w", "wait", WasmFunctionType.of(emptyList(), listOf(WasmValueType.I32))) { instance, _ ->
                 if (instance.asyncState == WasmAsyncState.REWINDING) {
                     assertTrue(stack.values.isEmpty() && stack.refs.isEmpty(), "巻き直しの後に退避した値が残っている")
                     instance.asyncState = WasmAsyncState.NORMAL
+                    longArrayOf(41)
+                } else if (!unwindAt(++calls)) {
                     longArrayOf(41)
                 } else {
                     unwinds++
@@ -161,11 +170,38 @@ class AsyncifyGcTest {
         val parsed = run.endive.wasm.Parser.parse(Asyncify.transform(structModule, setOf("w.wait")).bytes)
         val names = (0 until parsed.importSection().importCount()).map { parsed.importSection().getImport(it).name() }
         assertTrue(WasmAsync.PUSH_REF in names && WasmAsync.POP_REF in names, "$names")
-        // 数値と funcref だけのモジュール（lua.wasm）は足さない（出力を変えない）
-        val lua = requireNotNull(javaClass.getResourceAsStream("/kibicomputers/wasm/lua.wasm")).use { it.readBytes() }
-        val luaOut = run.endive.wasm.Parser.parse(Asyncify.transform(lua, WasiP1.WAIT_IMPORTS).bytes)
-        val luaNames = (0 until luaOut.importSection().importCount()).map { luaOut.importSection().getImport(it).name() }
-        assertTrue(WasmAsync.PUSH_REF !in luaNames && WasmAsync.POP_REF !in luaNames, "$luaNames")
+    }
+
+    /**
+     * GC を使わないモジュール（lua.wasm と標準 OS のすべてのコマンド）は、変換しても参照の退避の import を足さず、変換の出力が検証に通る。
+     * 出力のバイト列を #1059 の前の変換と比べるものではない（前の変換はこのテストからは動かせない）
+     */
+    @Test
+    fun `GCを使わないlua・標準OSのコマンドには、参照の退避のimportを足さず、出力は検証に通る`() {
+        val programs = LinkedHashMap<String, ByteArray>()
+        programs["lua.wasm"] = requireNotNull(javaClass.getResourceAsStream("/kibicomputers/wasm/lua.wasm")).use { it.readBytes() }
+        val os = requireNotNull(javaClass.getResourceAsStream("${pro.ikili.kibicomputers.core.kernel.vfs.ImageFileSystem.RESOURCE_DIR}/os.zip")) { "同梱の OS イメージがない" }
+        java.util.zip.ZipInputStream(os).use { zip ->
+            while (true) {
+                val e = zip.nextEntry ?: break
+                if (e.isDirectory) continue
+                val bytes = zip.readBytes()
+                // wasm の印（\0asm）で始まるものだけ
+                if (bytes.size >= 4 && bytes[0] == 0.toByte() && bytes[1] == 'a'.code.toByte() && bytes[2] == 's'.code.toByte() && bytes[3] == 'm'.code.toByte()) {
+                    programs[e.name] = bytes
+                }
+            }
+        }
+        assertTrue(programs.size > 10, "標準 OS のコマンドを読めていない: ${programs.keys}")
+        for ((name, bytes) in programs) {
+            for (fuel in listOf(false, true)) {
+                val out = if (fuel) Instrumentation.applyDetailed(bytes, WasiP1.WAIT_IMPORTS).bytes else Asyncify.transform(bytes, WasiP1.WAIT_IMPORTS).bytes
+                val parsed = run.endive.wasm.Parser.parse(out)
+                val names = (0 until parsed.importSection().importCount()).map { parsed.importSection().getImport(it).name() }
+                assertTrue(WasmAsync.PUSH_REF !in names && WasmAsync.POP_REF !in names, "$name fuel=$fuel: $names")
+                assertNull(WitTool.validate(out), "$name fuel=$fuel: 変換の出力が検証に通らない")
+            }
+        }
     }
 
     @Test
@@ -494,33 +530,107 @@ class AsyncifyGcTest {
     }
 
     @Test
-    fun `関数の参照を持ったまま待つ形は、型付きの引数・structのフィールド・ローカルへ渡す形も、検証に通らない出力にせず断る`() {
+    fun `関数の参照を持ったまま待つ形は、型付きの引数・structのフィールド・ローカルへ渡す形も型を保って変換し、巻き戻すとtrapする`() {
+        // ref.func の値を、正確な型（(ref $ft)）の一時ローカルに移す（#1059）。検証に通り、巻き戻さなければ動く。関数の参照は退避できないので、
+        // null でない参照を持ったまま巻き戻すと trap する（今までの funcref と同じ）
         val forms = mapOf(
             "引数" to """
                 (func %callee (param (ref null %ft) i32) (drop (local.get 1)))
-                (func (export "run") (call %callee (ref.func %one) (call %wait)))
+                (func (export "run") (result i32) (call %callee (ref.func %one) (call %wait)) (i32.const 5))
             """,
             "structのフィールド" to """
                 (type %clo (struct (field (ref null %ft)) (field i32)))
-                (func (export "run") (drop (struct.new %clo (ref.func %one) (call %wait))))
+                (func (export "run") (result i32) (drop (struct.new %clo (ref.func %one) (call %wait))) (i32.const 5))
             """,
             "ローカル" to """
-                (func (export "run") (local %r (ref null %ft))
-                  (ref.func %one) (drop (call %wait)) (local.set %r))
+                (func (export "run") (result i32) (local %r (ref null %ft))
+                  (ref.func %one) (drop (call %wait)) (local.set %r) (i32.const 5))
+            """,
+            "call_ref" to """
+                (func (export "run") (result i32) (i32.add (i32.const 4) (i32.wrap_i64 (call_ref %ft (ref.func %one) (drop (call %wait))))))
             """,
         )
         for ((name, body) in forms) {
             val wasm = wat(
                 """
                 (module
-                  (type %ft (func (result i32)))
+                  (type %ft (func (result i64)))
                   (import "w" "wait" (func %wait (result i32)))
                   (elem declare func %one)
-                  (func %one (result i32) (i32.const 1))
+                  (func %one (result i64) (i64.const 1))
                 """ + body + ")",
             )
-            val e = assertThrows<AsyncifyUnsupported>(name) { Asyncify.transform(wasm, setOf("w.wait")) }
-            assertTrue(e.message!!.contains("関数の参照（ref.func）を持ったまま待つ"), "$name: ${e.message}")
+            for ((rtName, rt) in runtimes) {
+                assertEquals(5L, runUnwindingEveryWait(rt, wasm, unwindAt = { false }).first, "$name $rtName")
+                assertThrows<WasmTrapException>("$name $rtName") { runUnwindingEveryWait(rt, wasm) }
+            }
+        }
+    }
+
+    /**
+     * 関数の参照を、止まりうる関数への直接の `call` の引数にする形（#1059）。引数は巻き直しで読まれない（呼ばれた側が自分のローカルを戻す）ので、
+     * 退避せず、巻き戻しても trap しない。null を許さない引数（`(ref $ft)`）の、参照が取られない関数は、引数の型を null を許す型に替える
+     */
+    private val funcArgModule by lazy {
+        wat(
+            """
+            (module
+              (type %ft (func (result i64)))
+              (type %v (struct (field (ref %ft))))
+              (type %s (struct (field i32)))
+              (import "w" "wait" (func %wait (result i32)))
+              (elem declare func %one)
+              (func %one (result i64) (i64.const 1))
+              (func %h (param funcref) (result i32) (call %wait))
+              (func %ht (param (ref %ft)) (result i32) (call %wait))
+              ;; 引数を待ち点の後で使う（呼ばれた側の生きているローカル。関数の参照は退避できないので、巻き戻すと trap する）
+              (func %use (param %f (ref %ft)) (result i32) (i32.add (call %wait) (i32.wrap_i64 (call_ref %ft (local.get %f)))))
+              (func %maybe (result i32) (call %wait))
+              (func (export "a") (result i32) (call %h (ref.func %one)))
+              (func (export "b") (result i32) (call %ht (ref.func %one)))
+              (func (export "c") (result i32) (call %ht (struct.get %v 0 (struct.new %v (ref.func %one)))))
+              (func (export "u") (result i32) (call %use (ref.func %one)))
+              ;; 待ち点で一時ローカルに移した関数の参照を、止まりうるが待たなかった呼び出しの後で捨ててから、別の待ち点で待つ
+              (func (export "d") (result i32)
+                (struct.get %v 0 (struct.new %v (ref.func %one)))
+                (call %maybe) (drop) (drop)
+                (call %wait))
+              ;; struct を一時ローカルに移した待ち点の後で捨ててから、別の待ち点で待つ
+              (func (export "e") (result i32)
+                (struct.new %s (i32.const 1)) (call %wait) (drop) (drop)
+                (call %wait)))
+            """,
+        )
+    }
+
+    @Test
+    fun `関数の参照を止まりうる関数への直接のcallの引数にする形は、引数を退避せず、巻き戻してもtrapしない`() {
+        for ((name, rt) in runtimes) {
+            for (debug in listOf(AsyncifyDebug.NONE, AsyncifyDebug.POISON_UNSAVED)) {
+                for (entry in listOf("a", "b", "c")) {
+                    val (result, unwinds, _) = runUnwindingEveryWait(rt, funcArgModule, debug, entry)
+                    assertEquals(41L, result, "$name $debug $entry")
+                    assertEquals(1, unwinds, "$name $debug $entry")
+                }
+                // 呼ばれた側が待ち点の後で使う関数の参照は、退避できないので trap する（巻き戻さなければ動く）
+                assertEquals(42L, runUnwindingEveryWait(rt, funcArgModule, debug, "u", unwindAt = { false }).first, "$name $debug")
+                assertThrows<WasmTrapException>("$name $debug") { runUnwindingEveryWait(rt, funcArgModule, debug, "u") }
+            }
+        }
+    }
+
+    @Test
+    fun `使い終わった参照の一時ローカルは、後の待ち点で退避しない`() {
+        for ((name, rt) in runtimes) {
+            // 1 回目の待ち点（%maybe の中）は待たず、2 回目だけで巻き戻す。捨てた関数の参照を退避すると trap する
+            assertEquals(41L, runUnwindingEveryWait(rt, funcArgModule, entry = "d", unwindAt = { it == 2 }).first, name)
+            // 捨てた struct は、後の待ち点で参照の並びに積まない（積むと、保存の写しで殺され、GC の数え直しの根になる）
+            val (result, unwinds, maxRefs) = runUnwindingEveryWait(rt, funcArgModule, entry = "e", unwindAt = { it == 2 })
+            assertEquals(41L, result, name)
+            assertEquals(1, unwinds, name)
+            assertEquals(0, maxRefs, "$name: 捨てた struct を退避した")
+            // 1 回目の待ち点では、生きている struct を積む
+            assertEquals(1, runUnwindingEveryWait(rt, funcArgModule, entry = "e", unwindAt = { it == 1 }).third, name)
         }
     }
 }

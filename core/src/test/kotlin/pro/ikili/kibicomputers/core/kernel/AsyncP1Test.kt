@@ -584,6 +584,78 @@ class AsyncP1Test {
         killedOnlyInCopy(gcLocalCommand("(ref.null ${'$'}s)"), killed = false)
     }
 
+    @org.junit.jupiter.api.io.TempDir
+    lateinit var saveDir: java.nio.file.Path
+
+    @Test
+    fun `nullの参照だけをローカルに持ったまま待つコマンドを保存して戻すと、巻き直しでnullに戻して続きから終わる`() = timeout(limit) {
+        // #1059: 参照の退避の import を持つモジュールを、保存の写しから戻す（instantiateForRestore の道）。巻き直しは印 0 を取り出して ref.null に戻し、
+        // ローカルが null のまま続くので、7 で終わる（null でなければフィールドの値で終わる）
+        val command = gcLocalCommand("(ref.null ${'$'}s)")
+        val program = Program.loadMetered(EndiveRuntime(), command, null, WasiP1.WAIT_IMPORTS)
+        assertTrue(program.module.isAsyncified)
+        val store = pro.ikili.kibicomputers.core.persist.MachineSaveStore(
+            java.nio.file.Files.createDirectories(saveDir.resolve("saves")),
+            pro.ikili.kibicomputers.core.persist.MachineIdIndex(),
+            "test",
+        )
+        val owner = pro.ikili.kibicomputers.core.persist.MachineOwner("minecraft:overworld", 0, 64, 0)
+        val fs = TestMemoryFileSystem()
+        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+            h.scheduler.hooks.bootVolumes = BootVolumeOpener { id -> if (id == "root") BootVolume(fs, readOnly = false) else null }
+            val m = h.machine(fuelPerTick = 10_000_000)
+            m.vfs.mount(VfsPath.ROOT, fs, readOnly = false, source = "disk:root")
+            val f = m.vfs.open(VfsPath.parse("/cmd"), OpenOptions(read = true, write = true, create = true, truncate = true))
+            m.vfs.write(f, command, 0, command.size)
+            val input = m.lock.withLockValue { ByteStream(16).also { m.kernel.objects.add(it) }.id }
+            val stdio = StdioSpec(StdioSource.Object(input, HandleRights.READ), StdioSource.Closed, StdioSource.Closed)
+            val pid = m.exec("/cmd", KernelDrivers.DEFAULT, SpawnOptions(stdio = stdio))
+            m.lock.withLockValue { m.kernel.initPid = pid }
+            assertEquals(ProcessKind.WAIT_POINT, m.lock.withLockValue { m.kernel.processes[pid]!!.kind })
+            eventually(30_000, "入力を待たない") {
+                h.scheduler.tick()
+                m.stateOf(pid) == ProcessState.WAITING_EVENT && m.isAtWaitPoint
+            }
+            val copy = requireNotNull(
+                m.captureCopy(pro.ikili.kibicomputers.core.persist.CapturePolicy.SKIP_IF_TRANSIENT, null, pro.ikili.kibicomputers.core.persist.FullSaveRule(1.0)),
+            ) { "待っている間は保存できる" }
+            assertTrue(pid !in copy.killedPids, "写しの中で殺した")
+            val written = store.write(store.assignNewId(owner)!!, owner, copy.toSource())
+            m.close()
+
+            val console = StringBuffer()
+            val host = object : MachineHost {
+                override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) {}
+
+                override fun onConsoleOutput(machine: Machine, bytes: ByteArray) {
+                    console.append(String(bytes, Charsets.UTF_8))
+                }
+            }
+            val r = h.machine(fuelPerTick = 10_000_000, host = host)
+            val outcomes = Collections.synchronizedList(ArrayList<pro.ikili.kibicomputers.core.persist.RestoreOutcome>())
+            val request = pro.ikili.kibicomputers.core.persist.RestoreRequest(
+                pro.ikili.kibicomputers.core.persist.RestoreSource(store, written.identity.id, written.identity.generation),
+                BootConfig.builder().addBootDisk("none").build(),
+                pro.ikili.kibicomputers.core.persist.RestoreListener { _, outcome, _ -> outcomes += outcome },
+            )
+            assertTrue(r.restore(request))
+            eventually(60_000, "復元が終わらない") {
+                h.scheduler.tick()
+                outcomes.isNotEmpty()
+            }
+            assertEquals(listOf(pro.ikili.kibicomputers.core.persist.RestoreOutcome.RESTORED), outcomes.toList())
+            assertEquals(ProcessState.WAITING_EVENT, r.stateOf(pid))
+            // 戻したマシンで入力を閉じると、続きから読んで（0 バイト）、null のローカルのまま 7 で終わる
+            r.lock.withLockValue { (r.kernel.objects[input] as ByteStream).closeWrite(r.wakeSink) }
+            eventually(30_000, "終わらない: $console") {
+                h.scheduler.tick()
+                "init exited with code" in console.toString()
+            }
+            assertTrue("kibi: init exited with code 7" in console.toString(), console.toString())
+            r.close()
+        }
+    }
+
     @Test
     fun `RAMの上限を超えるGCの配列を作るコマンドは、作る前にout_of_memoryで止まる`() = timeout(limit) {
         // #939: exec の経路（挿入 → 変換 → コンパイルあり）で、array.new_default の長さを RAM に数える
