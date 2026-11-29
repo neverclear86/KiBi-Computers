@@ -18,6 +18,7 @@ import pro.ikili.kibicomputers.core.runtime.component.link.ComponentProgram
 import pro.ikili.kibicomputers.core.runtime.validation.LoadDeadline
 import pro.ikili.kibicomputers.core.runtime.validation.ModuleLimits
 import pro.ikili.kibicomputers.core.runtime.validation.ModulePrescan
+import pro.ikili.kibicomputers.core.runtime.validation.TypeResolveWork
 import java.security.MessageDigest
 
 /**
@@ -240,12 +241,22 @@ internal class Program private constructor(
         fun loadMetered(runtime: WasmRuntime, bytes: ByteArray, limits: ModuleLimits? = null, waitImports: Set<String> = emptySet()): Program {
             val deadline = limits?.let { LoadDeadline(it.timeLimitNanos) }
             if (limits != null) ModulePrescan.check(bytes, limits, deadline)
+            // 待機点への変換（Asyncify.transform）は、燃料の計測コードを挿入した後のバイト列を Endive の parse に最大 2 回（段1と、断られたときの段2）かけるので、
+            // 変換にかける前にも数える（#1042）。変換しない（[waitImports] が空の）ときは、このバイト列がそのまま下の確かめに渡るので、ここでは数えない
+            val afterFuel: (ByteArray) -> Unit = { metered ->
+                if (limits != null) TypeResolveWork.check(metered, limits.maxTypeResolveWork, "燃料の計測コードの挿入の後")
+            }
             val applied = try {
-                Instrumentation.applyDetailed(bytes, waitImports) { stage -> deadline?.check(stage) }
+                Instrumentation.applyDetailed(bytes, waitImports, checkpoint = { stage -> deadline?.check(stage) }, afterFuel = afterFuel)
             } catch (e: AsyncifyUnsupported) {
                 throw WasmLoadException("待機点に変換できない: ${e.message ?: "理由不明"}", e)
             }
             val injected = applied.bytes
+            // 待機点への変換はローカルの宣言の組と関数の型を足す（具体的な型への参照が増えうる）ので、ランタイムが parse する前のバイト列でも数える（#1042）。
+            // 変換の中の parse が読むのは上の挿入の後のバイト列、ランタイムの parse が読むのはここのバイト列。
+            // [waitImports] が空なら変換はかけない（燃料の挿入だけ）ので、断る理由の段の名前も変換に触れない
+            val stage = if (waitImports.isEmpty()) "燃料の計測コードの挿入の後" else "燃料の計測コードの挿入と待機点への変換の後"
+            if (limits != null) TypeResolveWork.check(injected, limits.maxTypeResolveWork, stage)
             val module = runtime.load(injected, deadline?.remainingNanos ?: Long.MAX_VALUE, limits?.maxCompileWork ?: Long.MAX_VALUE)
             deadline?.check("パース・検証・コンパイル")
             val hash = ModuleHash.of(injected)
