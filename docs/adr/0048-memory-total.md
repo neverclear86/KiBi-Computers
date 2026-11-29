@@ -69,6 +69,7 @@ GC の提案の struct・array（#891 で p1 の製品の経路で動くよう�
   - GC の型（struct・array）がないモジュール（lua.wasm、標準 OS、wasi-sdk のコンポーネント）は、型のセクションを読むだけで、命令は見ない。ある場合は、Endive の検証なしの parse（型・テーブル・グローバル・要素・コード・データのセクションだけ）で命令を読んで数える（parse に失敗するものは通し、後のランタイムの parse がいつもの理由で断る）
   - 挿入の側（`GcPlan`）も、struct の型ごとのバイト数を最初の 1 回だけ計算して覚える（命令ごとに全フィールドを走査しない）。挿入の出力は変わらない（`Instrumentation.VERSION` は上げない）
   - 上限を超える GC のプログラムを動かしていた保存データは、戻すときの読み込みで断られる（保存形式は変わらない）
+  - この予算が抑えるのは Endive の検証の手間だけ。検証の後のコンパイル（`MachineFactoryCompiler`。`Emitters.valType` が `resolve` する）と `WasmAnalyzer` には、予算が 0 と数えるふつうの命令（`drop`・`local.tee`・`select`・`ref.is_null`・値を運ぶ分岐・`table.get`・`table.set`・`table.grow`・`table.fill`）で、同じ「struct の型の大きさ × 命令の数」の手間が残る（10,000 フィールドの struct で `local.get; drop` を 2 万回並べた 80 KB のモジュールのコンパイルが約 3.4 秒。#1079 で扱う）。parse の中の `ValType.resolve` は #1042、関数の型とサブタイプの鎖は #1038
 
 ## プロセスの生成が RAM で失敗したとき
 

@@ -818,4 +818,20 @@ class GcAllocationTest {
         assertEquals(GcCosts.OBJECT_BYTES + 2 * GcCosts.REF_ELEMENT_BYTES + GcCosts.I31_BYTES, structs[1])
         for (idx in listOf(0L, 3L, 0L, 3L, 4L, -1L)) assertThrows<WasmLoadException>("型 $idx") { structs[idx] }
     }
+
+    @Test
+    fun `GcPlanは関数の本体を256個ごとにcheckpointを呼び、投げた例外をそのまま外に出す`() {
+        // GC のオブジェクトを作る命令がないので、needed は全部の本体を見る（#1009。検証の時間の上限 #40）
+        val module = WitTool.wat("(module ${"(func) ".repeat(600)})")
+        var calls = 0
+        val plan = GcPlan(Parser.parse(module)) { calls++ }
+        assertEquals(false, plan.needed)
+        // 本体の番号 255 と 511 のところで 1 回ずつ
+        assertEquals(2, calls)
+        val stop = WasmLoadException("時間切れ")
+        var seen = 0
+        val thrown = assertThrows<WasmLoadException> { GcPlan(Parser.parse(module)) { if (++seen == 2) throw stop } }
+        assertTrue(thrown === stop, thrown.toString())
+        assertEquals(2, seen)
+    }
 }

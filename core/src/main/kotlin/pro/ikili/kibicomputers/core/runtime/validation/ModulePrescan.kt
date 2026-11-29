@@ -210,7 +210,11 @@ internal object ModulePrescan {
      * 同じ並び。自前の読み手の表は使わない）。parse が失敗するモジュールは、ここでは断らずに通す（後のランタイムの parse が同じところで
      * 失敗して、いつもの理由で断る。重い検証は parse の後なので、そこには届かない）。
      *
-     * この parse 自体にも、型の大きさ × 具体的な型への参照の数の手間が残る（`ValType.resolve`。#1042）
+     * この parse 自体にも、型の大きさ × 具体的な型への参照の数の手間が残る（`ValType.resolve`。#1042）。
+     *
+     * 数えるのは検証の手間だけ。検証の後のコンパイル（`MachineFactoryCompiler`。`Emitters.valType` が `resolve` する）と `WasmAnalyzer` には、
+     * ここで 0 と数えるふつうの命令（`drop`・`local.tee`・`select`・`ref.is_null`・値を運ぶ分岐・`table.get`・`table.set`・`table.grow`・
+     * `table.fill`）で、同じ「struct の型の大きさ × 命令の数」の手間が残る（#1079）
      */
     private fun checkGcWork(bytes: ByteArray, limits: ModuleLimits, deadline: LoadDeadline?) {
         var types: TypeSection? = null

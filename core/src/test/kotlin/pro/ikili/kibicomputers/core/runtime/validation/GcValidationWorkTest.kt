@@ -1,5 +1,6 @@
 package pro.ikili.kibicomputers.core.runtime.validation
 
+import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertDoesNotThrow
@@ -12,8 +13,11 @@ import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 
 /**
- * GC の命令の検証の手間の上限（#1009）: struct のフィールドの数、`struct.new`・`struct.new_default`・`array.new_fixed` の手間の合計、
- * `array.new_fixed` 1 つの要素の数。どれも Endive の parse に入る前の [ModulePrescan] で断る
+ * GC の命令の検証の手間の上限（#1009）: struct の型のフィールドの数（型 1 つと合計）、型 1 つの親の型の数、`array.new_fixed` 1 つの要素の数と、
+ * 関数の本体と全部の定数式の検証の手間の合計（[ModuleLimits.maxGcValidationWork]。型を名指しする命令（`struct.new`・`struct.get`・`struct.set`・
+ * `ref.null`・`ref.test`・`ref.cast`・`br_on_cast*` など）、値の型が具体的な型の型つき `select`・ブロックの型、いちばん大きな struct で数える
+ * `ref.as_non_null`・`br_on_null`・`br_on_non_null`、`array.new_fixed` の要素の数）と、数える途中の時間の上限。どれも Endive の検証に入る前の
+ * [ModulePrescan] で断る。検証の後のコンパイルに残る手間は #1009 の範囲の外（[ModulePrescan.checkGcWork] の KDoc）
  */
 class GcValidationWorkTest {
     private val runtime = EndiveRuntime()
@@ -429,5 +433,47 @@ class GcValidationWorkTest {
         val broken = wasm.copyOf().also { it[at + 1] = 0x7F }
         assertDoesNotThrow { ModulePrescan.check(broken, ModuleLimits(maxGcValidationWork = 0), null) }
         assertThrows<WasmLoadException> { Program.load(runtime, broken, ModuleLimits.DEFAULT) }
+    }
+
+    /** 呼ばれた回数を数え、[expireAfter] 回を超えたら時間切れの値を返す時計で [ModulePrescan.check] を回し、時計を呼んだ回数を返す */
+    private class CountingClock(private val expireAfter: Int = Int.MAX_VALUE) {
+        var calls = 0
+        fun deadline() = LoadDeadline(1_000_000L, cpuClock = { if (++calls > expireAfter) Long.MAX_VALUE / 2 else 0L })
+    }
+
+    /** [gc] なら使わない struct の型を持つ（[ModulePrescan.checkGcWork] に入る）、[bodies] 個の関数の本体に [nops] 個ずつ `nop` を並べたモジュール */
+    private fun nops(gc: Boolean, bodies: Int, nops: Int): ByteArray = wat(
+        """
+        (module
+          ${if (gc) "(type %s (struct (field i32)))" else ""}
+          ${"(func ${"nop ".repeat(nops)}) ".repeat(bodies)})
+        """.trimIndent(),
+    )
+
+    private fun clockCalls(wasm: ByteArray): Int {
+        val clock = CountingClock()
+        ModulePrescan.check(wasm, ModuleLimits.DEFAULT, clock.deadline())
+        return clock.calls
+    }
+
+    @Test
+    fun `GCの型を持つモジュールの手間の数えでも、65536命令ごとと関数の本体256個ごとに時間の上限を確かめる`() {
+        // GC の型の有無だけが違う 2 つの差が、checkGcWork の中の確かめの回数。parse の後と数え終わった後の 2 回は、どちらにもある
+        val manyInstructions = 3 * 65_536 + 100
+        assertEquals(2 + 3, clockCalls(nops(true, 1, manyInstructions)) - clockCalls(nops(false, 1, manyInstructions)))
+        // 本体の番号 255 と 511 のところ（命令は本体ごとに end だけなので、65536 命令には届かない）
+        assertEquals(2 + 2, clockCalls(nops(true, 512, 0)) - clockCalls(nops(false, 512, 0)))
+    }
+
+    @Test
+    fun `GCの型を持つモジュールの手間の数えが時間の上限を超えたら、数えている途中で断る`() {
+        for ((bodies, count) in listOf(1 to 3 * 65_536 + 100, 512 to 0)) {
+            val before = clockCalls(nops(false, bodies, count))
+            // GC の型のないものと同じところまでと、parse の後の 1 回は間に合い、数えている途中の最初の確かめで切れる
+            val clock = CountingClock(expireAfter = before + 1)
+            val e = assertThrows<WasmLoadException> { ModulePrescan.check(nops(true, bodies, count), ModuleLimits.DEFAULT, clock.deadline()) }
+            assertTrue(e.message!!.contains("時間の上限") && e.message!!.contains("構造の確認"), e.message)
+            assertEquals(before + 2, clock.calls, "bodies=$bodies")
+        }
     }
 }
