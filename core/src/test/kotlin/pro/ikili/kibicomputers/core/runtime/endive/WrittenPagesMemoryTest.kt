@@ -27,6 +27,7 @@ import run.endive.wasm.types.MemoryLimits
 import run.endive.wasm.types.OpCode
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.ReadOnlyBufferException
 import java.util.function.IntFunction
 import java.util.function.Supplier
 import kotlin.random.Random
@@ -676,8 +677,8 @@ class WrittenPagesMemoryTest {
     }
 
     @Test
-    fun `ROMの区画に初めて書く写しの途中でスタックが尽きたら、数えた分を返して区画はROMのまま`() {
-        // #1046: 数えた後の確保と写し（commit の try の中）で StackOverflowError が入っても、勘定が残らない
+    fun `ROMの区画に初めて書く区画の確保でスタックが尽きたら、数えた分を返して区画はROMのまま`() {
+        // #1046: 数えた後の確保（commit の try の中。写しが始まる前）で StackOverflowError が入っても、勘定が残らない
         val budget = Budget(Long.MAX_VALUE)
         val failure = StackOverflowError("差し込んだ失敗")
         val chunks = FailAt(1, failure)
@@ -704,6 +705,42 @@ class WrittenPagesMemoryTest {
         assertEquals(1 to 1, m.chunkCounts())
         assertEquals("hello", String(m.readBytes(16, 5)))
         assertEquals(1, m.read(100).toInt())
+        assertEquals(table + chunk, budget.used)
+        m.releaseAll()
+        assertEquals(0L, budget.used)
+    }
+
+    @Test
+    fun `ROMの区画に初めて書く写しが落ちたら、数えた分を返して区画はROMのまま`() {
+        // #1046: 確保は成功し、写し（commit の try の中）で例外が出ても、勘定が残らない。
+        // 確保した区画を読み取り専用にして返すと、写し先の array() が ReadOnlyBufferException を投げる（写しの前段で落ちる）
+        val budget = Budget(Long.MAX_VALUE)
+        var allocated = 0
+        var readOnly = true
+        val m = WrittenPagesMemory(
+            MemoryLimits(1, 1),
+            budget,
+            chunkFactory = Supplier {
+                allocated++
+                val buffer = ByteBuffer.allocate(WrittenPagesMemory.CHUNK_SIZE).order(ByteOrder.LITTLE_ENDIAN)
+                if (readOnly) buffer.asReadOnlyBuffer() else buffer
+            },
+        )
+        val segment = ActiveDataSegment(0, listOf(Instruction(0, OpCode.I32_CONST, longArrayOf(16))), "hello".toByteArray())
+        m.initialize(emptyInstance(), arrayOf(segment))
+        assertEquals(1, m.romChunks)
+        assertEquals(0, allocated)
+        assertThrows<ReadOnlyBufferException> { m.writeByte(100, 1) }
+        assertEquals(1, allocated, "確保までは進んだ（写しで落ちた）")
+        assertEquals(table, budget.used)
+        assertEquals(0, m.writtenChunks)
+        assertEquals(0 to 0, m.chunkCounts())
+        assertEquals("hello", String(m.readBytes(16, 5)))
+        // 次の書き込みは成功し、ROM の中身を写して 1 回だけ数える
+        readOnly = false
+        m.writeByte(100, 1)
+        assertEquals(1, m.writtenChunks)
+        assertEquals("hello", String(m.readBytes(16, 5)))
         assertEquals(table + chunk, budget.used)
         m.releaseAll()
         assertEquals(0L, budget.used)
