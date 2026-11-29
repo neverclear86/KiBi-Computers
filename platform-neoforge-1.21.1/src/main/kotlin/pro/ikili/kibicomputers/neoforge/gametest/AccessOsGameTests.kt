@@ -4,7 +4,6 @@ import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
 import net.minecraft.gametest.framework.GameTest
 import net.minecraft.gametest.framework.GameTestHelper
-import net.minecraft.nbt.CompoundTag
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.Items
 import net.minecraft.world.level.block.Blocks
@@ -20,7 +19,6 @@ import pro.ikili.kibicomputers.core.display.TextBuffer
 import pro.ikili.kibicomputers.core.input.Key
 import pro.ikili.kibicomputers.core.input.KeyboardEvent
 import pro.ikili.kibicomputers.core.input.KeyboardEventCodec
-import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import pro.ikili.kibicomputers.neoforge.computer.AccessRequests
 import pro.ikili.kibicomputers.neoforge.computer.CaseAccess
 import pro.ikili.kibicomputers.neoforge.computer.CaseBlockEntity
@@ -125,14 +123,13 @@ object AccessOsGameTests {
         first.replacePlayerAccess(PlayerAccess.ownedBy(CaseAccess.ref(alex)))
         helper.assertTrue(first.pressPowerButton() == ComputerStatus.RUNNING, "case should run but was ${first.computer}")
         var copy: CaseBlockEntity? = null
-        helper.startSequence().thenWaitUntil { assertPrompt(helper, first) }.thenExecute {
-            first.computer.prepareUnload()
-            try {
-                helper.assertTrue(saveNow(first, CapturePolicy.KILL_TRANSIENT) > 0, "the case should be saved")
-            } finally {
-                first.computer.endQuiesce()
-            }
-            val tag: CompoundTag = first.saveWithFullMetadata(helper.level.registryAccess())
+        val save = ReadySave()
+        // `$` は sh の step の途中の fd_write で出るので、プロンプトが見えても待機点とは限らない。READY を待って止めたまま書き、
+        // 写しの中で sh を殺していないことを take で確かめる（#954・#979 と同じ競合。#1049）。書いた tick のうちに置き直す
+        helper.startSequence().thenWaitUntil { assertPrompt(helper, first) }.thenWaitUntil {
+            saveWhenReady(helper, first, save)
+        }.thenExecute {
+            val tag = save.take(helper)
             helper.setBlock(CASE, Blocks.AIR)
             helper.setBlock(CASE, KiBiBlocks.CASES.getValue(CaseTier.BASIC).get())
             val be = helper.getBlockEntity<CaseBlockEntity>(CASE)
