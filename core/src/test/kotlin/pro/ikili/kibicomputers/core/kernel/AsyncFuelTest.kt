@@ -333,6 +333,10 @@ class AsyncFuelTest {
                 // tick を進めずに、後ろの 2 本がこの tick の残りの燃料を使い切る
                 awaitTickUsedUp(h, m, k, 2)
                 assertTrue(total() > before, "tick $k の残りの燃料で、後ろの待ち手が動いていない")
+                // afterUnregister は、victim のスレッドがカーネルのロックを放した後に呼ばれる。victim の終了（ロックの中）も、後ろの 2 本の
+                // 残りのスライスも victim のスレッドの進みを要らないので、負荷で victim のスレッドがロックを放してからフックに入るまでの間に
+                // 止められると、ここが先に着く。フックが記録するまで待つ
+                eventually(30_000, "止めた待ち手のスレッドが外れたところを見ていない") { afterKill.get() != null }
                 // 起こしていなければ、止めた待ち手（終わったもの）と後ろの 2 本が列に残り、止めている待ち手もそのまま
                 assertNotNull(afterKill.get(), "止めた待ち手のスレッドが外れたところを見ていない")
                 val (waiting, blocked) = afterKill.get()
