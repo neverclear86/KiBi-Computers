@@ -32,7 +32,7 @@ import pro.ikili.kibicomputers.core.kernel.process.crashReason
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
 import java.time.Duration
-import org.junit.jupiter.api.assertTimeoutPreemptively as timeout
+import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /** コンポーネントのプロセス（#263）: カーネルの中でリンクし、core インスタンスをまたいで動かす。読み込みの途中の失敗（#692）も確かめる */
 class ComponentProcessTest {
@@ -98,7 +98,8 @@ class ComponentProcessTest {
             }
             assertNotEquals(MachineState.CRASHED, m.state, "マシンが壊れた: ${rt.lastError}")
             assertEquals(ProcessState.EXITED, rt.process.state, "${rt.lastError}")
-            assertEquals(7, rt.process.exitCode)
+            // 終了コードは片付け（finishLocked）が状態の後に書くので、マシンのロックの中で読む（#1031）
+            assertEquals(7, lockedCheck(m) { rt.process.exitCode })
             assertEquals(50_000 + 2 * pids.get(), result.get())
             assertEquals(2, hostCalls.get())
             assertEquals(0, driver.configureCalls.get(), "コンポーネントのプロセスでは configure を呼ばない")
@@ -235,15 +236,16 @@ class ComponentProcessTest {
     /** 読み込みの途中で終わったプロセスが、作ったものをみな返したこと */
     private fun assertCleanedUp(m: Machine, rt: ProcessRuntime, before: Long) {
         assertNotEquals(MachineState.CRASHED, m.state, "マシンが壊れた: ${rt.lastError}")
-        assertEquals(before, m.memoryAccount.usedBytes, "マシンの RAM を返す")
-        assertEquals(0L, rt.memory.usedBytes, "プロセスの RAM を返す")
+        // 終わりの片付け（finishLocked）はマシンのロックの中で、状態を変えてから進むので、勘定もロックの中で読む（#1031）
         lockedCheck(m) {
+            assertEquals(before, m.memoryAccount.usedBytes, "マシンの RAM を返す")
+            assertEquals(0L, rt.memory.usedBytes, "プロセスの RAM を返す")
             assertTrue(rt.instances.isEmpty(), "作った core インスタンスを閉じる")
             assertNull(rt.component)
         }
     }
 
-    private fun lockedCheck(m: Machine, block: () -> Unit) = m.lock.withLockValue { block() }
+    private fun <T> lockedCheck(m: Machine, block: () -> T): T = m.lock.withLockValue { block() }
 
     /**
      * 作っている途中のプロセスが、core インスタンスの固定費（[pro.ikili.kibicomputers.core.kernel.process.CORE_INSTANCE_OVERHEAD_BYTES]。
@@ -298,8 +300,11 @@ class ComponentProcessTest {
             assertEquals(KillResult.DELIVERED, m.lock.withLockValue { m.killLocked(rt.process.pid, KillSignal.TERMINATE) })
             h.tickUntilTrue("終わらない") { rt.process.state.isTerminal }
             assertEquals(ProcessState.KILLED, rt.process.state, "${rt.lastError}")
-            assertEquals(0L, rt.memory.usedBytes, "プロセスの RAM を返す")
-            lockedCheck(m) { assertTrue(rt.instances.isEmpty(), "作った core インスタンスを閉じる") }
+            // 終わりの片付け（finishLocked）は状態を KILLED にしてから RAM を返すので、勘定はマシンのロックの中で読む（#1031）
+            lockedCheck(m) {
+                assertEquals(0L, rt.memory.usedBytes, "プロセスの RAM を返す")
+                assertTrue(rt.instances.isEmpty(), "作った core インスタンスを閉じる")
+            }
             m.stop()
         }
     }
@@ -550,8 +555,7 @@ class ComponentProcessTest {
             h.tickUntilTrue("spin が動かない") { spin.get() > 0 }
             for (i in 0 until 12) {
                 h.deepRecursionCrashesOnlyItself(m, if (i % 2 == 0) ProcessKind.BLOCKING else ProcessKind.WAIT_POINT, spin)
-                assertTrue(m.lock.tryLock(5, java.util.concurrent.TimeUnit.SECONDS), "$i 回目の後にマシンのロックが取れない: ${m.lock}")
-                m.lock.unlock()
+                m.lock.awaitAcquirable("$i 回目の後にマシンのロックが取れない")
             }
             m.stop()
             h.tickUntilTrue("止まらない") { m.state == MachineState.STOPPED }

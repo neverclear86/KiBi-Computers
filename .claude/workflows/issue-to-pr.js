@@ -9,7 +9,7 @@ export const meta = {
     { title: 'CI', detail: 'PR の CI を待つ（1 回の待ちは最大 60 分。接続の失敗が続いたら未完了として返す）。main と衝突していたら取り込む。落ちたら直す。3 回待ち直しても終わらなければ直さずに人に上げる。待ちの段階が結果を返さなければ 1 回だけ呼び直す' },
     { title: 'Review', detail: '正しさ・ルール違反のレビュー、公開 API の Java 相互運用レビュー、指摘の検証' },
     { title: 'Fix', detail: '確かな指摘を直して CI を待ち直す' },
-    { title: 'Merge', detail: '1件ずつ main を取り込み、確認してからマージする。Stacked PRs は 1 つの単位にし、下の段から順に取り込んで全段の CI を待ち、gh stack merge でまとめてマージする（拒否されたら 1 回だけ聞く）。手元では Gradle を動かさず（#985）、取り込みで新しいコミットができたら push して、先頭のコミットの CI が通ってからマージする（取り込むものがなく CI が通っていれば、そのままマージする）。push の後の CI が不安定なテストで落ちたら、Issue に記録して 1 回だけ回し直す（merge: false なら飛ばす）' },
+    { title: 'Merge', detail: '1件ずつ main を取り込み、確認してからマージする。Stacked PRs は 1 つの単位にし、下の段から順に取り込んで全段の CI を待ち、gh stack merge でまとめてマージする（拒否されたら 1 回だけ聞く）。手元では Gradle を動かさず（#985）、取り込みで新しいコミットができたら push して、先頭のコミットの CI が通ってからマージする（取り込むものがなく CI が通っていれば、そのままマージする）。push の後の CI が不安定なテストで落ちたら、Issue に記録して 1 回だけ回し直す（スタックは全段を 1 回で確かめ、回し直しはスタック全体で 1 回。#974）（merge: false なら飛ばす）' },
     { title: 'Report', detail: 'PR に結果をまとめる。人の確認が要るものは Fable が前提と推奨を確かめてから質問して needs-human を付ける。マージ済みなら、Gradle が終わってから worktree を片付ける。報告と質問の投稿が結果を返さなければ 1 回だけ呼び直す。結果を返さなかった段階は、最後の結果の stalled に載る（止まったエージェントを /workflows でスキップすると、ここに載り、読むだけの段階なら呼び直される）' },
   ],
 }
@@ -45,11 +45,16 @@ const EXIT_WAIT_LOOP = `e=<名前>.exit; for i in $(seq 1 ${WAIT_LOOP_COUNT}); d
 // 孤児のログの結果を採るとき、起動のあとにコードが変わっていないかをこれで確かめる
 const TREE_RECORD = `t=$(mktemp -u); GIT_INDEX_FILE=$t git read-tree HEAD && GIT_INDEX_FILE=$t git add -A && GIT_INDEX_FILE=$t git write-tree > <名前>.tree; rm -f $t`
 
+// 回し直しの前に置く待ち（#958・#966）。起動の失敗も依存の取得の失敗も、すぐ回すとまた落ちやすいので、
+// 直前に落ちた回から 90 秒以上置く。待つのはエージェントが前景の Bash で行う（Monitor は使わない。#962。スクリプトのタイマーは使わない）
+const RETRY_WAIT_SECONDS = 90
+const RETRY_WAIT = `直前に落ちた回の \`.exit\` の最終更新（孤児のログで \`.exit\` がなければ \`.log\` の最終更新）から ${RETRY_WAIT_SECONDS} 秒以上置いてから、新しい連番で起動する。置く間は、前景の Bash で待つ（例: \`f=<落ちた回の名前>.exit; until [ $(( $(date +%s) - $(stat -c %Y "$f") )) -ge ${RETRY_WAIT_SECONDS} ]; do sleep 5; done\`。Monitor は使わず、ターンも終えない）。`
+
 // 依存の取得の失敗の回し直しに --offline を付ける決まり（#985）。落ちるのは主に、Forge 1.20.1 の createMinecraftArtifacts の
 // コンポーネントのメタデータのルールが、キャッシュの期限の切れた資源（mcp_config の zip、forge の userdev の jar）を取り直す HEAD で、
 // --offline なら期限によらずキャッシュを使う。依存を変えた差分では、キャッシュにないものがあるので付けない
 const DEPENDENCY_FILES = '`gradle/libs.versions.toml`、`**/build.gradle.kts`、`settings.gradle.kts`、`build-logic/**`、`gradle.properties`、`platform-*/gradle.properties`、`gradle/*.properties`、`gradle/wrapper/**`'
-const OFFLINE_RETRY_RULE = `- **依存の取得の失敗の回し直しには \`--offline\` を付ける**（#985）。ただし、この段階の差分（実装の段階なら \`origin/main\` に対する PR の差分、直しの段階なら段階の始めのコミットからの自分の変更。main を取り込んだなら、main から入った分も含める）に ${DEPENDENCY_FILES} のどれかがあれば付けない（依存を変えたので、キャッシュにないものがある）。\`--offline\` の回し直しが \`No cached version available for offline mode\`・\`No cached version of\`・\`offline mode\` で落ちたら、それはコードの失敗でもネットワークの 2 回目でもないので、\`--offline\` を付けずに新しい連番でもう 1 回だけ回し直す（1 つのコマンドの走りは、最初の 1 本を入れて最大 3 本まで）。その回もネットワークで落ちたら、「依存の取得の失敗（ネットワーク）が 2 回続いた」として返す。`
+const OFFLINE_RETRY_RULE = `- **依存の取得の失敗の回し直しには \`--offline\` を付ける**（#985）。ただし、この段階の差分（実装の段階なら \`origin/main\` に対する PR の差分、直しの段階なら段階の始めのコミットからの自分の変更。main を取り込んだなら、main から入った分も含める）に ${DEPENDENCY_FILES} のどれかがあれば付けない（依存を変えたので、キャッシュにないものがある）。\`--offline\` の回し直しが \`No cached version available for offline mode\`・\`No cached version of\`・\`offline mode\` で落ちたら、それはコードの失敗でもネットワークの 2 回目でもないので、\`--offline\` を付けずに、上と同じく ${RETRY_WAIT_SECONDS} 秒以上置いてから、新しい連番でもう 1 回だけ回し直す（1 つのコマンドの走りは、最初の 1 本を入れて最大 3 本まで）。その回もネットワークで落ちたら、「依存の取得の失敗（ネットワーク）が 2 回続いた」として返す。`
 
 // ビルドに入らないファイルだけの差分（#985）。Gradle を回さず、ワークフローの検査（node --test）だけを回す。
 // docs/syscalls は SyscallDocTest（core/build.gradle.kts が :core:test の入力にしている）が実装・WIT と突き合わせ、
@@ -95,11 +100,11 @@ ${nonBuildRule(`${FIX_BASE_DIFF}。`)}`
 
 // Gradle を動かす段階に共通の決まり（#855）。ログは worktree の外（.worktrees/.logs/issue-<n>/）に残し、片付けで消えないようにする。
 // GameTest の同時実行は Gradle の側（build-logic の kibicomputers.gametest-lock）で止めるので、ここでは待ち方だけを書く。
-// Gradle の起動の失敗（#958）は、エージェントが段階の中で 1 回だけ回し直す（マージの段階は Gradle を動かさないので、スクリプトの回し直しはない。#985）
+// Gradle の起動の失敗（#958）と依存の取得の失敗（#904）は、エージェントが段階の中で、直前に落ちた回から 90 秒置いて（#966）1 回だけ回し直す（マージの段階は Gradle を動かさないので、スクリプトの回し直しはない。#985）
 function gradleRules(number, stage) {
   const logs = `.worktrees/.logs/issue-${number}`
   const startup = `**Gradle の起動の失敗**（#958。タスクが 1 つも動く前に、Gradle がロックの競合通知に使う UDP ソケットを bind できなかったもの）は、次をすべて満たすときだけに当てる: 終了コードが 0 以外、ログに \`FileLockContentionHandler\` と \`BindException: Address already in use\` の両方がある、見出しが \`Gradle could not start your build\` か \`Unable to start the daemon process\`（デーモンの起動の形。\`Could not parse daemon handshake response\` の下に同じ原因が出る）、ログに \`> Task :\` の行も \`BUILD FAILED in\` の行もない。タスクの中（テストや開発用の HTTP サーバーなど）の \`BindException\` は本物の失敗で、これに当たらない。`
-  const startupRule = `- ${startup}これも同じ内容で 1 回だけ回し直す。すぐ回すとまた落ちやすい（6 秒後・14 秒後の回し直しが続けて落ちた実例がある）ので、落ちた回の \`.exit\` の最終更新から 90 秒以上置いてから、新しい連番で起動する。置く間は、前景の Bash で待つ（例: \`f=<落ちた回の名前>.exit; until [ $(( $(date +%s) - $(stat -c %Y "$f") )) -ge 90 ]; do sleep 5; done\`。Monitor は使わず、ターンも終えない）。\`./gradlew --stop\` もプロセスの kill も OS の設定の変更もしない。2 回目も起動の失敗なら、それ以上は回さず、「Gradle の起動の失敗（BindException）が 2 回続いた」と理由に書いて、ビルドの失敗として返す。依存の取得の失敗とは別に数える（コマンドごとに、それぞれ 1 回まで）。`
+  const startupRule = `- ${startup}これも同じ内容で 1 回だけ回し直す。すぐ回すとまた落ちやすい（6 秒後・14 秒後の回し直しが続けて落ちた実例がある）ので、${RETRY_WAIT}\`./gradlew --stop\` もプロセスの kill も OS の設定の変更もしない。2 回目も起動の失敗なら、それ以上は回さず、「Gradle の起動の失敗（BindException）が 2 回続いた」と理由に書いて、ビルドの失敗として返す。依存の取得の失敗とは別に数える（コマンドごとに、それぞれ 1 回まで）。`
   return `Gradle（\`./gradlew\`）の動かし方（#855。必ず守る）:
 - \`./gradlew\` は Bash の \`run_in_background\` で起動する。出力はリポジトリのルートの \`${logs}/\`（worktree の外）に \`${stage}-<内容>-<連番>.log\` として書き、終わったら終了コードを同じ名前の \`.exit\` に書く。
 - **ログの名前は、毎回まだ使っていないものにする（例の \`-1\` をそのまま使わない）。** 同じ Issue の中では段階の名前が重なる（CI の直しや衝突の取り込みは呼ばれるたびに同じ名前で、確かめのあとの再実装や resume でも同じ段階をもう一度通る）。前の回の \`.exit\` が残っている名前を使うと、「\`.exit\` ができるまで待つ」が動いている最中にすぐ満たされ、古い終了コードを読んでしまう。起動の前に前景で、\`.log\`・\`.exit\`・\`.tree\` のどれもない連番を選ぶ: \`d=<ルート>/${logs}; mkdir -p $d; n=1; while [ -e $d/${stage}-build-$n.log ] || [ -e $d/${stage}-build-$n.exit ] || [ -e $d/${stage}-build-$n.tree ]; do n=$((n+1)); done; echo $d/${stage}-build-$n\`。起動の直前に、worktree の中で前景で、作業ツリーの木の hash を \`<名前>.tree\` に書く（#962。孤児のログの結果を採るときに使う）: \`cd <worktree> && ${TREE_RECORD}\`。出た名前で起動する: \`cd <worktree> && (./gradlew build --console=plain > <名前>.log 2>&1; echo $? > <名前>.exit)\`。1 本のサブシェルに複数の \`./gradlew\` をつながない（返す羽目になったとき、後ろは起動しないまま残る）。
@@ -108,7 +113,7 @@ function gradleRules(number, stage) {
 - GameTest（\`runGameTestServer\`・\`runJarGameTestServer\`・\`runLoadTestServer\`）は、マシンの中で同時に 1 本だけ動く（Gradle がユーザーホームの \`kibicomputers/locks/gametest.lock\` を取る）。ほかが動いていれば「Waiting for the GameTest lock ... Held by: ...」を 30 秒ごとに出して待つので、止めずに待つ。待ちの時間は失敗ではない。
 - GameTest が落ちたら、\`<worktree>/platform-*/run/logs/latest.log\` を \`${logs}/${stage}-<内容>-<連番>-<バージョン>-latest.log\` に写す（worktree を片付けても調べられるように）。
 - \`./gradlew --stop\` は使わない（デーモンはほかの worktree と共有しているので、そちらのビルドまで止まる）。
-- **依存の取得の失敗（コードと関係のない、ネットワークの層の失敗）は、同じ内容で 1 回だけ回し直す**（#904）。当たるのは、\`UnknownHostException\`、名前解決の失敗（Windows では「そのようなホストは不明です。 (maven.neoforged.net)」のように日本語で出る）、\`Connection refused\`・\`Connection reset\`、\`Read timed out\`・\`connect timed out\`、HTTP の 5xx、原因がこれらの \`Could not GET\`・\`Could not HEAD\`・\`Could not resolve\`。回し直しは新しい連番で起動し、その \`.exit\` を待つ。2 回目も同じように落ちたら、それ以上は回さず、「依存の取得の失敗（ネットワーク）が 2 回続いた」と理由に書いて、ビルドの失敗として返す。\`Could not find <座標>\`（404。版の誤り）、Zig・Lua・wasi-sdk などの SHA-256 の不一致、コンパイルやテストの失敗は、回し直さない（本物の失敗）。
+- **依存の取得の失敗（コードと関係のない、ネットワークの層の失敗）は、同じ内容で 1 回だけ回し直す**（#904）。当たるのは、\`UnknownHostException\`、名前解決の失敗（Windows では「そのようなホストは不明です。 (maven.neoforged.net)」のように日本語で出る）、\`Connection refused\`・\`Connection reset\`、\`Read timed out\`・\`connect timed out\`、HTTP の 5xx、原因がこれらの \`Could not GET\`・\`Could not HEAD\`・\`Could not resolve\`。すぐ回すとまた落ちやすい（38〜43 秒後の回し直しが 4 例続けて落ち、88 秒後は通った。#966）ので、${RETRY_WAIT}この待ちは、下の \`--offline\` の回し直しにも、\`--offline\` を外したもう 1 回にも当てる（そのときは \`--offline\` の回の \`.exit\` から数える）。\`./gradlew --stop\` もプロセスの kill も OS・DNS の設定の変更もしない。回し直しの \`.exit\` を待つ。2 回目も同じように落ちたら、それ以上は回さず、「依存の取得の失敗（ネットワーク）が 2 回続いた」と理由に書いて、ビルドの失敗として返す。\`Could not find <座標>\`（404。版の誤り）、Zig・Lua・wasi-sdk などの SHA-256 の不一致、コンパイルやテストの失敗は、回し直さない（本物の失敗）。
 ${OFFLINE_RETRY_RULE}
 ${startupRule}
 - **返す値の \`gradleStillRunning\` と \`runningLogs\`**（#904）: Gradle が終わって終了コードを読めたら、\`gradleStillRunning=false\`・\`runningLogs=[]\`。どうしても終わりを待てずに返すことになったら（決まりに反するので、本当に最後の手段）、失敗（needs_human・blocked・build_failed など）に見せかけず、\`gradleStillRunning=true\` にし、\`runningLogs\` に \`.exit\` のないログの名前を入れて返す。このスクリプトが、Gradle の終わりを待つ指示を付けてこの段階を 1 回だけやり直す。`
@@ -620,6 +625,34 @@ const FLAKY_SCHEMA = withGradlePending({
   required: ['outcome', 'runId', 'headSha', 'issue', 'summary'],
 })
 
+// スタックのマージの段階（#974）の確かめの結果。段ごとの先頭のコミット・run・状態を stages に返す（落ちた段を理由の文から読まない）
+const FLAKY_STACK_SCHEMA = {
+  ...FLAKY_SCHEMA,
+  properties: {
+    ...FLAKY_SCHEMA.properties,
+    outcome: { type: 'string', enum: ['rerun', 'pending', 'not_flaky'], description: 'スタック全体の結果。rerun: CI が落ちた段がすべて不安定なテストと判断し、落ちた段ごとに Issue に記録して落ちたジョブを回し直した。pending: どれかの段の先頭のコミットの CI がまだ終わっていなかった（どの段も回し直していない）。not_flaky: 1 段でも PR の変更が原因か原因が分からない、どれかの段が衝突している、回し直す run がない、など（どの段も回し直していない）' },
+    runId: { type: ['string', 'integer', 'null'], description: '回し直した（pending なら、待っている）run の ID のうち 1 つ（全部は stages に書く）。なければ null' },
+    headSha: { type: ['string', 'null'], description: '一番上の段の `gh pr view --json headRefOid` の先頭のコミット' },
+    issue: { type: ['integer', 'null'], description: 'outcome=rerun のとき、不安定なテストを記録した Issue の番号（複数なら 1 つ目。全部は stages に書く）' },
+    stages: {
+      type: 'array',
+      description: '全段（下の段から順）の状態',
+      items: {
+        type: 'object',
+        properties: {
+          pr: { type: 'integer' },
+          headSha: { type: ['string', 'null'], description: 'その段の `gh pr view <n> --json headRefOid`' },
+          runId: { type: ['string', 'integer', 'null'], description: 'その段の先頭のコミットの、落ちた（回し直した・待っている）run の ID。通っている段は null でよい' },
+          ci: { type: 'string', enum: ['passed', 'failed', 'pending', 'rerun'], description: 'その段の CI。rerun はこの段階で回し直した段' },
+          issue: { type: ['integer', 'null'], description: 'この段の失敗を記録した Issue の番号。なければ null' },
+        },
+        required: ['pr', 'headSha', 'runId', 'ci', 'issue'],
+      },
+    },
+  },
+  required: [...FLAKY_SCHEMA.required, 'stages'],
+}
+
 const CLEANUP_SCHEMA = {
   type: 'object',
   properties: {
@@ -964,13 +997,13 @@ async function waitCiResolvingConflicts(info, impl, label, conflictState) {
   return ci
 }
 
-// 落ちた run の artifact を worktree の外に取る手順（#394）。CI の直し（ci-fix）とマージの段階の不安定なテストの確かめ（merge-flaky）で使う
+// 落ちた run の artifact を worktree の外に取る手順（#394）。CI の直し（ci-fix）とマージの段階の不安定なテストの確かめ（merge-flaky・stack-merge-flaky）で使う
 function ciReportsStep(number) {
   return `落ちた run の artifact \`test-reports-attempt-<試行の番号>\`（テスト結果の XML と GameTest のログ）を、worktree の外に取る: \`gh run download <run-id> -n test-reports-attempt-<n> -D <ルート>/.worktrees/.logs/issue-${number}/ci-reports-<run-id>-<n>\`（中のパスは手元のビルド出力と同じなので、worktree の中に展開しない）。artifact が無いとき（コンパイルで落ちた、upload の段まで進まなかったなど）は、\`gh run view <run-id> --log-failed\` から原因を探す。`
 }
 
 // PR と関係のない不安定なテストと見なす条件と、そのときの記録・回し直しの手順（#961）。
-// CI の直し（ci-fix）とマージの段階の確かめ（merge-flaky）で同じ文を使う（2 か所に写して別々に直すことにならないように）。
+// CI の直し（ci-fix）とマージの段階の確かめ（merge-flaky・スタックの stack-merge-flaky。#974）で同じ文を使う（2 か所に写して別々に直すことにならないように）。
 // 返し方（pushed=false・rerun=true、outcome=rerun など）は呼ぶ側が続けて書く
 const FLAKY_CRITERIA = 'PR の変更と関係のない不安定なテスト（PR が触っていない所のテストで、手元で繰り返しても再現しない、main でも同じテストが落ちたことがある、など）'
 const FLAKY_RECORD_AND_RERUN = 'コードは直さない。落ちたテストの `<testcase>` の抜粋（`<failure>` と関係する system-out。XML の全文は GitHub のコメントの上限 65,536 文字を超えることがあるので貼らない）と run の URL を添えて新しい Issue を作り（同じテストの Issue がもうあれば、そこにコメントする）、AGENTS.md の手順で適切な Epic のサブ Issue にする。PR にその Issue の番号をコメントしてから、`gh run rerun <run-id> --failed` で落ちたジョブを回し直し、`gh run view <run-id> --json status` で queued か in_progress になったのを確かめる'
@@ -1155,22 +1188,40 @@ function labeledStop(impl, res) {
 // CI がまだ終わっていなかった（pending）ときは、待つためにマージの段階を呼び直す。その待ちのあとに CI が落ちたら、
 // もう 1 回だけ確かめ直す（待ちは回し直しの回数に数えない。確かめも、マージの段階の呼び直しも、最大 2 回）。
 // 回し直したあとも CI が落ちたら、今までどおり needs_human・failedStep=ci で止まる
-async function rerunFlakyCi(info, impl, res) {
-  const first = await rerunFlakyOnce(info, impl, res, false)
+// stack（stackPlan の結果）があれば、スタックのマージの段階（#974）の CI の失敗として、全段を 1 回の確かめで見る。
+// 上限（回し直しは合わせて 1 回、確かめと呼び直しは最大 2 回）は、スタック全体に当てる（段ごとに数えない）
+async function rerunFlakyCi(info, impl, res, stack = null) {
+  const first = await rerunFlakyOnce(info, impl, res, false, stack)
   if (!first.waitedForCi) return first.result
   // 待ったあとの CI が落ちた（failedStep=ci のまま）。待ちの前には見られなかった落ち方なので、確かめ直す
   log(`PR #${impl.pr}: CI の待ちのあとも CI が通らなかった。不安定なテストかを確かめ直す`)
-  return (await rerunFlakyOnce(info, impl, first.result, true)).result
+  return (await rerunFlakyOnce(info, impl, first.result, true, stack)).result
+}
+
+// 確かめの結果の run の書き方。スタック（#974）なら、回し直した（pending なら待っている）段ごとに PR と run を並べる
+function flakyRuns(f) {
+  const want = f.outcome === 'rerun' ? 'rerun' : 'pending'
+  const st = Array.isArray(f.stages) ? f.stages.filter(x => x?.ci === want && x.runId != null) : []
+  if (!st.length) return `run ${f.runId ?? '-'}`
+  return st.map(x => `PR #${x.pr} の run ${x.runId}`).join('・')
+}
+
+// 不安定なテストを記録した Issue の書き方（スタックでは段ごとに付きうる。同じテストなら同じ Issue）
+function flakyIssues(f) {
+  const nums = [...new Set([f.issue, ...(Array.isArray(f.stages) ? f.stages.map(x => x?.issue) : [])].filter(n => n != null))]
+  return nums.map(n => `#${n}`).join('・')
 }
 
 // 確かめと呼び直しを 1 回。last=true の回は、pending でももう待たない。
 // waitedForCi: pending で待ち直した結果、また failedStep=ci で止まった（もう 1 回確かめてよい）とき true
-async function rerunFlakyOnce(info, impl, res, last) {
-  log(`PR #${impl.pr}: マージの段階の push の後の CI が通らなかった。不安定なテストかを確かめる`)
+async function rerunFlakyOnce(info, impl, res, last, stack = null) {
+  log(`PR #${impl.pr}: ${stack ? 'スタックの' : ''}マージの段階の push の後の CI が通らなかった。不安定なテストかを確かめる`)
+  // スタックの段階は stack- を付けた別のラベルにする（ふつうの PR の merge-flaky と数えたものが混ざらないように）
+  const kind = `${stack ? 'stack-' : ''}merge-flaky`
   // 確かめの段階は、手元で再現を見るために Gradle を動かしうるので、Gradle を待たずに返した回のやり直し（#904）を残す
   const { result: f, stillPending } = await withGradleWait(
     `PR #${impl.pr} の CI の不安定なテストの確かめ`, info.number, impl.worktree,
-    note => step(flakyPrompt(info, impl, res, note), { label: `merge-flaky${note ? '-wait' : ''}:${impl.pr}`, phase: 'Merge', schema: FLAKY_SCHEMA, ...M.merge }),
+    note => step(flakyPrompt(info, impl, res, note, stack), { label: `${kind}${note ? '-wait' : ''}:${impl.pr}`, phase: 'Merge', schema: stack ? FLAKY_STACK_SCHEMA : FLAKY_SCHEMA, ...M.merge }),
     // 回し直した（または CI を待つだけの）回は、コードを変えておらず、ビルドも確かめなくてよい。gradleStillRunning=true が付いても
     // 待つやり直しはしない（CI の直しの rerun と同じ理由。やり直すと Issue と run の回し直しがもう 1 回起きる）。
     // 残った Gradle は、merge-rerun が Gradle を動かさないので、片付け（cleanupWorktree の待ち）が受け止める
@@ -1181,14 +1232,15 @@ async function rerunFlakyOnce(info, impl, res, last) {
   if (stillPending) return { result: { ...res, reason: `${before}。${pendingReason('不安定なテストかの確かめの段階', f)}（CI は回し直していない）` } }
   if (f.outcome !== 'rerun' && !(f.outcome === 'pending' && !last)) {
     log(`PR #${impl.pr}: 不安定なテストとは判断しなかった。回し直さない`)
-    const why = f.outcome === 'pending' ? `待ったあとも CI が終わっていなかった（run ${f.runId ?? '-'}）` : `不安定なテストとは判断しなかった: ${f.summary ?? '-'}`
+    const why = f.outcome === 'pending' ? `待ったあとも CI が終わっていなかった（${flakyRuns(f)}）` : `不安定なテストとは判断しなかった: ${f.summary ?? '-'}`
     return { result: { ...res, reason: `${before}。${why}（CI は回し直していない）` } }
   }
   const what = f.outcome === 'rerun'
-    ? `push の後の CI が PR と関係のない不安定なテスト${f.issue ? `（#${f.issue}）` : ''}で落ちたので、run ${f.runId ?? '-'} の落ちたジョブを 1 回だけ回し直した`
-    : `push の後の CI がまだ終わっていなかった（run ${f.runId ?? '-'}）ので、CI を待つためにマージの段階を 1 回だけ呼び直した`
+    ? `push の後の CI が PR と関係のない不安定なテスト${flakyIssues(f) ? `（${flakyIssues(f)}）` : ''}で落ちたので、${flakyRuns(f)} の落ちたジョブを 1 回だけ回し直した`
+    : `push の後の CI がまだ終わっていなかった（${flakyRuns(f)}）ので、CI を待つためにマージの段階を 1 回だけ呼び直した`
   log(`PR #${impl.pr}: ${what}`)
-  const r = await mergeOnce(info, impl, rerunNote(f), 'merge-rerun')
+  // スタックでは、呼び直すのはマージの段階（stack-merge-rerun）だけ。下の段からの取り込み（stack-sync）はやり直さない（push が増えて CI が走り直す）
+  const r = await mergeOnce(info, impl, rerunNote(f, stack), 'merge-rerun', stack)
   const prefix = `${before}。${what}`
   if (!r) return { result: { ...res, retried: true, reason: `${prefix}。回し直しのあとのマージの段階が失敗した` } }
   const result = { ...r, retried: true, reason: r.status === 'merged' ? prefix : `${prefix}。回し直しのあとの理由: ${r.reason ?? '-'}` }
@@ -1197,23 +1249,58 @@ async function rerunFlakyOnce(info, impl, res, last) {
 }
 
 // 不安定なテストかを確かめる段階（merge-flaky）の指示（#961）。条件と記録・回し直しの手順は、CI の直しの段と同じ文（FLAKY_*）を使う
-function flakyPrompt(info, impl, res, waitNote) {
+// stack があれば、スタックのマージの段階（stack-merge-flaky。#974）の指示にする（stackFlakyPrompt）
+function flakyPrompt(info, impl, res, waitNote, stack = null) {
+  const kind = `${stack ? 'stack-' : ''}merge-flaky${waitNote ? '-wait' : ''}`
+  const tail = `手元で再現するかを確かめるために Gradle を動かすときは、worktree の中で動かし、次の決まりに従う（動かさずに判断できるなら、動かさなくてよい）。
+${gradleRules(info.number, kind)}`
+  if (stack) return stackFlakyPrompt(info, impl, res, waitNote, stack, tail)
   return `${REPO} の PR #${impl.pr}（ブランチ ${impl.branch}、worktree ${impl.worktree}）のマージの段階で、main を取り込んだ先頭のコミットの CI が通らず、マージせずに止まった（理由: ${res.reason ?? '-'}）。マージの段階のエージェントは CI を回し直さない。ここで、CI の直しの段と同じ条件で不安定なテストかを確かめ、そうなら記録して 1 回だけ回し直す。**コードは直さず、コミットも push もしない**（マージの段階で push すると、レビューを通っていないコードがそのままマージされる。PR の変更が原因なら outcome=not_flaky で返す）。${waitNote ? `\n${waitNote}` : ''}
 1. \`gh pr view ${impl.pr} --json headRefOid,mergeable,statusCheckRollup\` で先頭のコミットと check を取り、headSha に入れる。\`mergeable\` が CONFLICTING なら、回し直さずに outcome=not_flaky で返す（summary に main との衝突と書く）。
 2. 先頭のコミットの run を \`gh run list --commit <headRefOid> --json databaseId,status,conclusion,attempt,headSha,workflowName\` で引く。headSha が先頭のコミットと同じ run だけを扱う（前のコミットの落ちた run を回し直しても意味がない）。queued・in_progress・pending の check が残っていれば、回し直さずに outcome=pending で返す（runId に待っている run）。先頭のコミットの run が 1 つもない、または落ちた run が cancel されたもの（conclusion が cancelled）なら、不安定なテストとは別なので outcome=not_flaky で返し、summary に書く。
 3. 落ちた run（conclusion が failure）について、${ciReportsStep(info.number)}試行の番号は \`gh run view <run-id> --json attempt\` で取る。
 4. ${FLAKY_CRITERIA}と判断したときは、${FLAKY_RECORD_AND_RERUN}。\`gh run rerun\` は 1 回だけ実行する。そのうえで outcome=rerun で返す（issue に Issue の番号、runId に回し直した run の ID）。
 5. それ以外（PR の変更が原因、原因が分からない、など）は、回し直さずに outcome=not_flaky で返し、summary に理由を書く。
-手元で再現するかを確かめるために Gradle を動かすときは、worktree の中で動かし、次の決まりに従う（動かさずに判断できるなら、動かさなくてよい）。
-${gradleRules(info.number, `merge-flaky${waitNote ? '-wait' : ''}`)}`
+${tail}`
+}
+
+// スタックのマージの段階の確かめ（#974）。全段を 1 回で見て、CI が落ちた段がすべて不安定なテストのときだけ、その全部を 1 回ずつ回し直す
+// （一部の段だけを回し直しても、残りの段の失敗でまた止まるだけなので）。run は段ごとの先頭のコミットで引く（一番上の段の木の HEAD では
+// 下の段の run が見つからない）。「PR が触っていない所」は、その段の base との差分でなく main からその段までの累積の差分で比べる
+// （上の段の CI は下の段の変更も含んで回る）。条件と記録・回し直しの手順は、ふつうの PR と同じ文（FLAKY_*）を使う
+function stackFlakyPrompt(info, impl, res, waitNote, plan, tail) {
+  const list = plan.members.map((m, i) => `${i + 1} 段目 PR #${m.pr}（ブランチ ${m.branch}、base ${i === 0 ? 'main' : plan.members[i - 1].branch}）`).join('、')
+  const bt = '`'
+  return `${REPO} の${stackLabel(plan)}のマージの段階（一番上の段 PR #${impl.pr}、ブランチ ${impl.branch}、worktree ${impl.worktree}）で、どれかの段の先頭のコミットの CI が通らず、マージせずに止まった（理由: ${res.reason ?? '-'}）。マージの段階のエージェントは CI を回し直さない。ここで、CI の直しの段と同じ条件で不安定なテストかを全段について確かめ、そうなら記録して 1 回だけ回し直す。**コードは直さず、コミットも push もしない**（マージの段階で push すると、レビューを通っていないコードがスタックごとマージされる。PR の変更が原因なら outcome=not_flaky で返す）。${bt}gh pr merge${bt}・${bt}gh stack merge${bt} などのマージもしない。${waitNote ? `\n${waitNote}` : ''}
+段（下から）: ${list}。stages には全段を下の段から順に入れる（pr・headSha・runId・ci・issue）。
+1. 全段について、それぞれ ${bt}gh pr view <n> --json headRefOid,mergeable,statusCheckRollup${bt} で先頭のコミットと check を取り、その段の headSha に入れる（一番上の段 PR #${impl.pr} のものは、返す値の headSha にも入れる）。どれかの段の ${bt}mergeable${bt} が CONFLICTING なら（一番下の段は main と、上の段は一つ下の段のブランチと）、どの段も回し直さずに outcome=not_flaky で返す（summary に衝突した段を書く）。
+2. 各段の先頭のコミットの run を、**その段の** headRefOid で ${bt}gh run list --commit <その段の headRefOid> --json databaseId,status,conclusion,attempt,headSha,workflowName${bt} と引く（一番上の段の worktree の HEAD で全段を引かない）。headSha がその段の先頭のコミットと同じ run だけを扱う（前のコミットの落ちた run を回し直しても意味がない）。全チェックが pass か skipping の段は ci=passed。どれかの段に queued・in_progress・pending の check が残っていれば、どの段も回し直さずに outcome=pending で返す（その段を ci=pending にし、runId に待っている run）。CI が落ちた段（ci=failed）に、先頭のコミットの run が 1 つもない、または落ちた run が cancel されたもの（conclusion が cancelled）なら、不安定なテストとは別なので outcome=not_flaky で返し、summary に書く。
+3. CI が落ちた段の落ちた run（conclusion が failure）について、それぞれ ${ciReportsStep(info.number)}試行の番号は ${bt}gh run view <run-id> --json attempt${bt} で取る。
+4. 判断は落ちた段ごとに行う。「PR が触っていない所」は、その段の base との差分ではなく、main からその段までの累積の差分（${bt}git diff --name-only origin/main...origin/<その段のブランチ>${bt}）と比べる（上の段の CI は下の段の変更も含んで回るので、その段だけの差分で比べると、下の段の変更が原因の失敗を「触っていない」と取り違える）。CI が落ちた段が**すべて**、${FLAKY_CRITERIA}と判断したときだけ、落ちた段ごとに次を行う: ${FLAKY_RECORD_AND_RERUN}。コメントする PR は、その run が落ちた段の PR。同じテストが 2 つの段で落ちたなら、記録の Issue は 1 つにする（2 つ目の段では、その Issue にコメントして同じ番号を使う）。${bt}gh run rerun${bt} は落ちた run ごとに 1 回だけ実行する。そのうえで outcome=rerun で返す（回し直した段は ci=rerun・runId に回し直した run・issue に記録した Issue の番号。返す値の issue と runId には、そのうちの 1 つ）。
+5. 1 段でも、PR の変更（累積の差分）が原因か、原因が分からないなら、どの段も回し直さずに outcome=not_flaky で返し、summary に段ごとの理由を書く（一部の段だけを回し直しても、残りの段の失敗でまた止まる）。
+「手元で繰り返しても再現しない」は、**落ちた段の先頭のコミット（その段の headSha）の木**で確かめる（その段の CI が回したのと同じコード）。一番上の段 PR #${impl.pr} の失敗なら、worktree ${impl.worktree} をそのまま使う（HEAD がその段の headSha と同じことを ${bt}git rev-parse HEAD${bt} で確かめる）。下の段の失敗を ${impl.worktree} で確かめない（一番上の段の木には上の段の変更も入っているので、その段の CI とは違うコードで判断することになる）。下の段の失敗を手元で確かめるときは、一番上の段の worktree の HEAD もブランチも変えずに、${bt}git worktree add --detach <リポジトリのルート>/.worktrees/stack-flaky-pr-<その段の PR> <その段の headSha>${bt} で別の作業場所を作り（もうあれば、${bt}git -C <そこ> rev-parse HEAD${bt} がその headSha のときだけ使い、違えば ${bt}git worktree remove${bt} してから作り直す）、そこで Gradle を動かす（下の決まりの「worktree」は、この作業場所に読み替える。ログの名前の内容にその段の PR の番号を入れる）。その Gradle の ${bt}.exit${bt} を読んだあとで ${bt}git worktree remove <そこ>${bt} で片付ける（Gradle の終わりを待てずに gradleStillRunning=true で返すときは片付けない）。手元で確かめずに判断できるなら、作らなくてよい。summary に、どの段をどの木（コミット）で確かめたかを書く。
+${tail}`
 }
 
 // 不安定なテストの回し直しのあとに、マージの段階をもう 1 回呼ぶときの指示（#961）。マージの段階は Gradle を動かさない（#985）ので、
 // 前は要った「同じ先頭のコミットなら build と GameTest を飛ばす」「確かめの段階が残した Gradle を待つ」の手順はない
-function rerunNote(f) {
+// stack（#974）があれば、段ごとの先頭のコミットと run を並べ、回し直した段の次の試行を待つよう書く
+function rerunNote(f, stack = null) {
+  const issues = flakyIssues(f)
   const did = f.outcome === 'rerun'
-    ? `PR と関係のない不安定なテスト${f.issue ? `（Issue #${f.issue}）` : ''}と判断して、run ${f.runId ?? '-'} の落ちたジョブを回し直した`
-    : `CI がまだ終わっていなかったと判断した（run ${f.runId ?? '-'}。回し直してはいない）`
+    ? `PR と関係のない不安定なテスト${issues ? `（Issue ${issues}）` : ''}と判断して、${flakyRuns(f)} の落ちたジョブを回し直した`
+    : `CI がまだ終わっていなかったと判断した（${flakyRuns(f)}。回し直してはいない）`
+  if (stack) {
+    const st = Array.isArray(f.stages) ? f.stages : []
+    const rows = stack.members.map(m => {
+      const x = st.find(y => y?.pr === m.pr)
+      const what = !x ? '状態は不明' : x.ci === 'rerun' ? `run ${x.runId ?? '-'} を回し直した` : x.ci === 'pending' ? `run ${x.runId ?? '-'} がまだ終わっていなかった` : x.ci === 'passed' ? 'CI は通っていた' : `CI が落ちていた（run ${x.runId ?? '-'}）`
+      return `PR #${m.pr}（先頭のコミット ${x?.headSha ?? '-'}）: ${what}`
+    }).join('、')
+    return `**CI の回し直しのあとのやり直し（#961・#974）**: 前回のスタックのマージの段階では、どれかの段の先頭のコミットの CI が通らなかった。不安定なテストかを確かめる段階が、${did}（${f.summary ?? '-'}）。段ごとの状態: ${rows}。次を守って、手順 1 からもう 1 回だけやり直す:
+1. 手順 1 の取り込みは「Already up to date」でよい（一番上の段の先頭のコミット${f.headSha ? `は ${f.headSha} のまま` : 'が変わっていない'}なら、手順 2 で push するものもない）。下の段からの取り込みはやり直さない（この段階の前に済んでいる）。
+2. 手順 3 では全段の CI を確かめる。回し直した段は、同じ run の次の試行が終わるまで待つ。まだ終わっていなかった段は、その run が終わるまで待つ。もう通っている段は待たない。**自分では \`gh run rerun\` しない。今回もどれかの段の CI が通らなければ、回し直さずに status=needs_human・failedStep=ci で返す。**`
+  }
   return `**CI の回し直しのあとのやり直し（#961）**: 前回のマージの段階では、push の後の先頭のコミットの CI が通らなかった。不安定なテストかを確かめる段階が、${did}（${f.summary ?? '-'}）。次を守って、手順 1 からもう 1 回だけやり直す:
 1. 手順 1 の取り込みは「Already up to date」でよい（先頭のコミット${f.headSha ? `は ${f.headSha} のまま` : 'が変わっていない'}なら、手順 2 で push するものもない）。
 2. 手順 3 では、回し直した CI（同じ run の次の試行。main を取り込んで push したなら新しい run）が終わるまで待つ。**自分では \`gh run rerun\` しない。今回も CI が通らなければ、回し直さずに status=needs_human・failedStep=ci で返す。**`
@@ -1504,8 +1591,12 @@ async function mergeStackTop(info, impl, plan) {
     }
     log(`PR #${impl.pr}: ${label}の取り込みが済んだ（${synced.join('、')}）。全段の CI を待ってマージする`)
     // d. 一番上の段の木で取り込みを確かめ、全段の CI を待ち、gh stack merge する（手元で Gradle は動かさない。#985）。
-    // 不安定なテストの CI の回し直し（#961）は、1 つの PR を見る作りなので、スタックには使わない（落ちたら止まって人に上がる）
-    const res = (await mergeOnce(info, impl, null, 'merge', now)) ?? { status: 'needs_human', failedStep: null, reason: 'スタックのマージの段階が失敗した' }
+    // 全段の CI のどれかが落ちたら（failedStep=ci）、ふつうの PR と同じ上限で、全段を 1 回の確かめで見て、不安定なテストなら
+    // 落ちた段の run を回し直し、スタックのマージの段階だけを呼び直す（#974。回し直しはスタック全体で 1 回。mergeLock は持ったまま）。
+    // 呼び直しの結果にも、下の分岐（labeled・merged・permission_denied・github_rejected）をそのまま当てる
+    const first = await mergeOnce(info, impl, null, 'merge', now)
+    const flaky = first?.status === 'needs_human' && first.failedStep === 'ci'
+    const res = (flaky ? await rerunFlakyCi(info, impl, first, now) : first) ?? { status: 'needs_human', failedStep: null, reason: 'スタックのマージの段階が失敗した' }
     const prefix = `${label}: 下の段から順に取り込んだ（${synced.join('、')}）。`
     if (res.status === 'needs_human' && res.failedStep === 'labeled') {
       // CI の待ちの間に人がどれかの段に needs-human を付けた（#1008）。新しく聞かず、付いた段（分からなければ一番上の段）を指す
@@ -1513,7 +1604,7 @@ async function mergeStackTop(info, impl, plan) {
       log(`PR #${impl.pr}: ${label}の \`gh stack merge\` の直前に needs-human が付いていた。新しく聞かずに止まる`)
       return { ...res, syncedWorktrees, noQuestion: true, pointerPr, reason: `${prefix}全段の CI は待ったが、\`gh stack merge\` の直前に needs-human が付いていた（人の回答待ち。論点は PR #${pointerPr}）ので、マージしていない。新しい質問はしていない。${res.reason ?? '-'}` }
     }
-    if (res.status === 'merged') return { ...res, syncedWorktrees, retried: true, reason: `${prefix}全段の CI を確かめ、\`gh stack merge ${impl.pr} --yes --squash\` でまとめてマージした` }
+    if (res.status === 'merged') return { ...res, syncedWorktrees, retried: true, reason: `${prefix}${flaky ? `${res.reason ?? '-'}。` : ''}全段の CI を確かめ、\`gh stack merge ${impl.pr} --yes --squash\` でまとめてマージした` }
     if (res.stackMergeOutcome === 'permission_denied') {
       return {
         ...res,

@@ -16,6 +16,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.ReadOnlyBufferException
 import java.util.function.IntFunction
+import java.util.function.Supplier
 import run.endive.runtime.Memory as EndiveMemory
 
 /**
@@ -44,6 +45,12 @@ import run.endive.runtime.Memory as EndiveMemory
  * （表は区画の 1/512 なので、小さい RAM でも起動を妨げない）。数えないもの: [parked]（保存の待機点で作るので断れない。保存できるのは p1 だけ）と、
  * grow のときに古い表と新しい表が一瞬並ぶ分（一時的なもの）
  *
+ * 数えた後の確保の失敗（#1015）: `memory.grow`（表・端の区画・[parked] の伸長）、初めて書いた区画（`commit`）、[commitRange] も、
+ * 数えた後の確保が失敗したら（[OutOfMemoryError] など）、まだ使っていない数えた分を [budget] に返してから同じ例外を投げ直す（包まない）。
+ * 数える順番（数えてから確保）は変えない。勘定（[writtenChunks]・[tableBytes]）は確保がすべて済んでから足すので、失敗しても表と勘定は
+ * 食い違わない。[commitRange] が途中で落ちたら、表に入れ終えた区画だけを数えに入れ、残りを返す（入れた区画は書ける区画のまま残る）。
+ * `chunkFactory` は数えた後の区画の確保の失敗をテストで差し込む口で、ふつうは渡さない（`tableFactory` は grow の表と [parked] の伸長にも使う）
+ *
  * 変わった区画の追跡（#83、ADR 0083）: [parkWritten] は、書き換えた区画を同じ配列を指す読み取り専用の見え方に差し替え、
  * 元の書ける区画を [parked] に置く。次に書いたときの例外で [parked] から戻す（数え直さない・写さない）。なので
  * 「書ける区画 = 最後の [parkWritten] から変わった区画」「[parked] にある区画 = その時と同じ区画」になる。
@@ -51,7 +58,8 @@ import run.endive.runtime.Memory as EndiveMemory
 internal class WrittenPagesMemory(
     private val limits: MemoryLimits,
     private val budget: WasmTableBudget?,
-    tableFactory: IntFunction<Array<ByteBuffer?>>? = null,
+    private val tableFactory: IntFunction<Array<ByteBuffer?>>? = null,
+    private val chunkFactory: Supplier<ByteBuffer>? = null,
     private val onGrowRefused: Runnable? = null,
 ) : EndiveMemory {
     init {
@@ -78,7 +86,7 @@ internal class WrittenPagesMemory(
         if (reserved && !budget!!.tryReserveBytes(initialTable)) throw PageTableRefused(pages)
         chunks = try {
             val size = pages * CHUNKS_PER_PAGE
-            tableFactory?.apply(size) ?: Array(size) { ZERO_CHUNK }
+            tableFactory?.apply(size)?.also { java.util.Arrays.fill(it, ZERO_CHUNK) } ?: Array(size) { ZERO_CHUNK }
         } catch (t: Throwable) {
             if (reserved) budget!!.releaseBytes(initialTable)
             throw t
@@ -138,15 +146,30 @@ internal class WrittenPagesMemory(
             onGrowRefused?.run()
             return -1
         }
+        // 数えた後の確保（表・端の区画・parked の伸長）は、差し替える前にすべてローカルで行う。失敗したら数えた分を返して
+        // 同じ例外を投げ直す（#1015。勘定にも表にも触っていないので、grow の前のまま）
         val old = chunks
-        val fresh = arrayOfNulls<ByteBuffer>(next * CHUNKS_PER_PAGE)
-        System.arraycopy(old, 0, fresh, 0, old.size)
-        java.util.Arrays.fill(fresh, old.size, fresh.size, ZERO_CHUNK)
-        fresh[headChunk] = newChunk()
-        fresh[tailChunk] = newChunk()
+        val fresh = try {
+            newTable(next * CHUNKS_PER_PAGE).also {
+                System.arraycopy(old, 0, it, 0, old.size)
+                java.util.Arrays.fill(it, old.size, it.size, ZERO_CHUNK)
+                it[headChunk] = countedChunk()
+                it[tailChunk] = countedChunk()
+            }
+        } catch (t: Throwable) {
+            if (counting) budget!!.releaseBytes(edges.toLong() * CHUNK_SIZE + growTable)
+            throw t
+        }
+        val newParked = try {
+            grownParked(fresh.size)
+        } catch (t: Throwable) {
+            if (counting) budget!!.releaseBytes(edges.toLong() * CHUNK_SIZE + growTable)
+            throw t
+        }
+        // ここから先は確保をしない
         if (!released) writtenChunks += edges
         if (counting) tableBytes += growTable
-        growParked(fresh.size)
+        parked = newParked
         chunks = fresh
         nPages = next
         return prev
@@ -232,11 +255,17 @@ internal class WrittenPagesMemory(
             return rom.getOrPut(index) { newChunk() }
         }
         val counted = !released
-        if (counted && budget != null && !budget.tryReserveBytes(CHUNK_SIZE.toLong())) {
+        val reserved = counted && budget != null
+        if (reserved && !budget!!.tryReserveBytes(CHUNK_SIZE.toLong())) {
             throw RamExhausted(index shl CHUNK_SHIFT)
         }
-        val fresh = newChunk()
-        if (chunk !== ZERO_CHUNK) chunk.get(0, fresh.array(), 0, CHUNK_SIZE)
+        val fresh = try {
+            countedChunk().also { if (chunk !== ZERO_CHUNK) chunk.get(0, it.array(), 0, CHUNK_SIZE) }
+        } catch (t: Throwable) {
+            // 数えた後の確保の失敗（#1015）: 数えた分を返して投げ直す。表は元の読み取り専用の区画のまま
+            if (reserved) budget!!.releaseBytes(CHUNK_SIZE.toLong())
+            throw t
+        }
         table[index] = fresh
         if (counted) writtenChunks++
         return fresh
@@ -250,6 +279,8 @@ internal class WrittenPagesMemory(
      * 何も数えず・確保せずに `false`（区画は読み取り専用のまま。後で書けば普通に数える）。
      * 範囲が外なら範囲外の例外（[length] が 0 なら、[address] が大きさ以下で範囲内）。
      * 閉じた後と、[budget] がないときは、数えずに確保だけして `true`。
+     * 数えた後の確保が途中で失敗したら（#1015）、表に入れ終えた区画だけを [writtenChunks] に入れ、残りの数えた分を返してから
+     * 同じ例外を投げ直す（入れた区画は書ける区画のまま。表と勘定は食い違わない）。
      * 初めて書いたときの数え方（`commit(index)`）と同じロックで行う
      */
     @Synchronized
@@ -268,15 +299,26 @@ internal class WrittenPagesMemory(
         var fresh = 0
         for (i in first..last) if (table[i]!!.isReadOnly && park?.get(i) == null) fresh++
         val counted = !released
-        if (fresh > 0 && counted && budget != null && !budget.tryReserveBytes(fresh.toLong() * CHUNK_SIZE, keepBytes)) return false
-        for (i in first..last) {
-            val chunk = table[i]!!
-            if (!chunk.isReadOnly) continue
-            // もう数えた区画（parkWritten したもの）は、数えずに戻すだけ
-            if (unpark(i) != null) continue
-            val copy = newChunk()
-            if (chunk !== ZERO_CHUNK) chunk.get(0, copy.array(), 0, CHUNK_SIZE)
-            table[i] = copy
+        val reserved = fresh > 0 && counted && budget != null
+        if (reserved && !budget!!.tryReserveBytes(fresh.toLong() * CHUNK_SIZE, keepBytes)) return false
+        var installed = 0
+        try {
+            for (i in first..last) {
+                val chunk = table[i]!!
+                if (!chunk.isReadOnly) continue
+                // もう数えた区画（parkWritten したもの）は、数えずに戻すだけ
+                if (unpark(i) != null) continue
+                val copy = countedChunk()
+                if (chunk !== ZERO_CHUNK) chunk.get(0, copy.array(), 0, CHUNK_SIZE)
+                table[i] = copy
+                installed++
+            }
+        } catch (t: Throwable) {
+            // 数えた後の確保が途中で失敗した（#1015）: 入れ終えた区画だけを数えに入れ、残りを返して投げ直す
+            if (counted) writtenChunks += installed
+            val rest = fresh - installed
+            if (reserved && rest > 0) budget!!.releaseBytes(rest.toLong() * CHUNK_SIZE)
+            throw t
         }
         if (counted) writtenChunks += fresh
         return true
@@ -352,9 +394,24 @@ internal class WrittenPagesMemory(
     }
 
     private fun growParked(size: Int) {
-        val park = parked ?: return
-        if (park.size < size) parked = park.copyOf(size)
+        parked = grownParked(size)
     }
+
+    /** [size] に伸ばした [parked]（伸ばさなくてよければ今のもの）。[parked] には書かない */
+    private fun grownParked(size: Int): Array<ByteBuffer?>? {
+        val park = parked ?: return null
+        if (park.size >= size) return park
+        val grown = newTable(size)
+        System.arraycopy(park, 0, grown, 0, park.size)
+        java.util.Arrays.fill(grown, park.size, size, null)
+        return grown
+    }
+
+    /** 区画の表（または [parked]）の配列。中身は呼ぶ側が埋める（テストの口 `tableFactory` が返す中身に頼らない） */
+    private fun newTable(size: Int): Array<ByteBuffer?> = tableFactory?.apply(size) ?: arrayOfNulls(size)
+
+    /** 数えた後に確保する書ける区画（#1015。テストの口 `chunkFactory` で失敗を差し込める） */
+    private fun countedChunk(): ByteBuffer = chunkFactory?.get() ?: newChunk()
 
     /**
      * 大きさを [pages] に戻す（#82。保存した状態からインスタンスを作り直すとき）。`memory.grow` と違い、端の区画を数えない

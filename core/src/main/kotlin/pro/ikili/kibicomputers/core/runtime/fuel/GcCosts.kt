@@ -97,6 +97,42 @@ internal object GcCosts {
         return slotBytes(at.fieldType().storageType().valType())
     }
 
+    /**
+     * 型の番号ごとの、オブジェクト 1 つの見積もり（#1002。生きている量で数え直すときに使う）。
+     * 確保のときと同じ [structBytes]・[arrayElementBytes] で作るので、数え直しが確保のときより大きく数えることはない（`array.new_elem` の項目の式が作る分を除く）。
+     *
+     * @property fixed 型の番号ごとの固定費（struct は [structBytes]、array は [OBJECT_BYTES]）。struct・array の型でなければ -1
+     * @property perElement 型の番号ごとの、配列の要素 1 つのバイト数（[arrayElementBytes]）。struct なら 0
+     */
+    class Layout(private val fixed: LongArray, private val perElement: LongArray) {
+        /** struct の型 [typeIdx] のオブジェクト 1 つのバイト数。struct の型でなければ -1 */
+        fun structBytes(typeIdx: Int): Long = if (typeIdx in fixed.indices && perElement[typeIdx] == 0L) fixed[typeIdx] else -1
+
+        /** array の型 [typeIdx] の、長さ [length] の配列 1 つのバイト数。array の型でなければ -1 */
+        fun arrayBytes(typeIdx: Int, length: Int): Long {
+            if (typeIdx !in fixed.indices || perElement[typeIdx] <= 0L) return -1
+            return saturatedAdd(fixed[typeIdx], perElement[typeIdx] * length)
+        }
+    }
+
+    /** [types] の [Layout] を作る（モジュールごとに 1 回） */
+    fun layout(types: TypeSection): Layout {
+        val n = types.subTypeCount()
+        val fixed = LongArray(n) { -1 }
+        val perElement = LongArray(n)
+        for (i in 0 until n) {
+            val comp = types.getSubType(i).compType()
+            when {
+                comp.structType() != null -> fixed[i] = structBytes(types, i.toLong())
+                comp.arrayType() != null -> {
+                    fixed[i] = OBJECT_BYTES
+                    perElement[i] = arrayElementBytes(types, i.toLong())
+                }
+            }
+        }
+        return Layout(fixed, perElement)
+    }
+
     /** struct の型 [typeIdx] のフィールドの数（燃料に使う） */
     fun structFields(types: TypeSection, typeIdx: Long): Int =
         subType(types, typeIdx)?.compType()?.structType()?.fieldTypes()?.size ?: throw WasmLoadException("型 $typeIdx が struct でない")
@@ -161,7 +197,8 @@ internal object GcCosts {
 
     /**
      * 定数式 [expr] を評価して、作るオブジェクトのバイト数と、結果の整数の値（分かれば）を返す。配列の長さが分からなければ `null`。
-     * 式そのものの正しさは Endive の検証と `invalidPassiveElementInitializer`（#893）が確かめるので、ここでは値の数と長さだけを追う
+     * 式そのものの正しさ（命令が取る値の型など）は Endive の検証と `EndiveRuntime.invalidConstExpr`（#893・#942。計測ありでは挿入の後の読み込み）が
+     * 確かめるので、ここでは値の数と長さだけを追う
      */
     private fun evaluate(expr: List<Instruction>, types: TypeSection, structs: StructBytes, globals: List<Long?>): Evaluated? {
         if (expr.none { isConstAllocation(it.opcode()) || it.opcode() == OpCode.REF_I31 }) {

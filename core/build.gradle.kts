@@ -98,37 +98,39 @@ val serialTestClasses: Set<String> = (
         "pro.ikili.kibicomputers.core.display.ScreenSyncTrafficFairnessTest",
         "pro.ikili.kibicomputers.core.kernel.ScaleTest",
         "pro.ikili.kibicomputers.core.kernel.LuaParallelScaleTest",
-        // 2^31 回の計算が stop より先に終わると落ちる（並列の 4 本で 1 回落ちた。#984 の測定。直すのは #994）
-        "pro.ikili.kibicomputers.core.kernel.RealWasmSchedulerTest",
         // 入れ子の JUnit の @Timeout(300 ms) の中で、持ち主のロックを待つスレッドが park してからダンプを撮るのを確かめる（#927）
         "pro.ikili.kibicomputers.core.testing.ThreadDumpOnTimeoutTest",
     )
     ).toSet()
 
-// 組の釣り合いのために、時間のかかるクラスの時間（秒。2026-11-27 の手元の :core:test・:core:testSerial の XML から。#991 で読み込んだ
-// WASM をテストの JVM の中で使い回すようにした後の値。並列の fork の回の値なので、直列の組のクラスと比べると少し大きめに出る。
-// 目安なので、ずれても組の漏れは起きない）。ComponentProcessTest・LuaCoroutineRestoreTest は #993 でテストの中身を軽くした後の値で、
-// ShellLineEditTest は #993 の後に 2〜6 秒になったので外した
+// 組の釣り合いのために、時間のかかるクラスの時間（秒。目安なので、ずれても組の漏れは起きない）。
+// 2026-11-29 に main の 063685e6（#1012・#1016・#1019 の後）で測った値（#1000）。Windows の手元で、CI と同じ
+// `:core:test -Pkibi.test.shard=k/4 -Pkibi.test.forks=1 --rerun :core:testSerial --rerun` を k = 1..4 の順に 1 本ずつ回し、
+// XML（build/test-results/test と testSerial）の testsuite の time をトップレベルのクラスごとに足した値を、2 回の通し（古い一覧の組と
+// 新しい一覧の組）で平均した。直列の組のクラスも CI の組の時間に入るので、一覧に入れる。1 つの JVM の中では最初に WASM（lua.wasm など）を
+// 読んだクラスがコンパイルの費用を払うので、組の中身が変わると数秒ずれる（BasicCommandsTest は 16 秒と 9 秒、StackExhaustionLockTest は
+// 102 秒と 126 秒だった）。上位 20 クラスを入れる（LuaShrinkReallocTest・LuaCoroutineRestoreTest・ComponentExecTest は 3〜7 秒になったので外した）
 val heavyTestClassSeconds = mapOf(
-    "kernel.StackExhaustionLockTest" to 157,
-    "kernel.vfs.DiskFileSystemStackExhaustionTest" to 92,
-    "kernel.LuaKibiApiTest" to 84,
-    "kernel.LuaShrinkReallocTest" to 59,
-    "kernel.vfs.TmpFileSystemTreeStackExhaustionTest" to 49,
+    "kernel.StackExhaustionLockTest" to 114,
+    "kernel.vfs.DiskFileSystemStackExhaustionTest" to 76,
+    "kernel.vfs.TmpFileSystemTreeStackExhaustionTest" to 43,
+    "kernel.LuaKibiApiTest" to 25,
     "kernel.AsyncFuelP2Test" to 22,
-    "runtime.component.ComponentLoaderTest" to 19,
-    "kernel.BasicCommandsTest" to 17,
+    "runtime.component.ComponentLoaderTest" to 21,
     "kernel.ShellTest" to 17,
     "kernel.AsyncFuelTest" to 16,
-    "device.ScreenDeviceBudgetTest" to 16,
-    "runtime.asyncify.AsyncifyLivenessTest" to 15,
     "kernel.ComponentStackExhaustionLockTest" to 14,
-    "kernel.LuaTermFsKeysTest" to 12,
-    "kernel.ComponentExecTest" to 11,
-    "kernel.ComponentProcessTest" to 11,
-    "kernel.InstantiateStackExhaustionKernelTest" to 10,
-    "kernel.LuaKibiApiRestoreTest" to 9,
-    "kernel.LuaCoroutineRestoreTest" to 9,
+    "runtime.asyncify.AsyncifyLivenessTest" to 14,
+    "kernel.BasicCommandsTest" to 12,
+    "kernel.InstantiateStackExhaustionKernelTest" to 11,
+    "device.ScreenDeviceBudgetTest" to 10,
+    "kernel.LuaTermFsKeysTest" to 9,
+    "runtime.endive.EndiveCompilerTest" to 9,
+    "kernel.LuaKibiApiRestoreTest" to 8,
+    "kernel.LuaParallelScaleTest" to 8,
+    "kernel.ViEditorTest" to 8,
+    "kernel.ComponentProcessTest" to 7,
+    "wasi.p1.WasiP1PowerTest" to 7,
 ).mapKeys { "pro.ikili.kibicomputers.core.${it.key}" }
 
 // -Pkibi.test.shard=k/N（1 ≤ k ≤ N）。書式の誤りは構成の段階で落とす（黙って全部や 0 件を回さない）
@@ -199,8 +201,10 @@ fun Test.coreTestDefaults(classFilter: (FileTreeElement) -> Boolean = { true }) 
     // 負荷の下で閾値を超えてからそろった遅れ（StackExhaustionLockTest が「#868 遅れ」で、TestDrivers.kt の eventually が「#916 遅れ」で
     // 始まる行を標準出力に出す）は、通った回もコンソールと CI のログに写す（#868・#916。標準出力のすべては写さない）
     // 止まったテストのスレッドダンプの要約（ThreadDumpOnTimeout が「#927 ダンプ」で始まる行を出す）も写す（#927）
+    // ComponentStackExhaustionLockTest の rewindSweep が毎回出す、巻き戻さずに終わった回・回し直し・探し直しの数の行（「#983 回し直し」。
+    // 通った回でも CI のログで頻度が見える）も写す（#983）
     val testLogger = logger
-    val copiedPrefixes = listOf("#868 遅れ", "#916 遅れ", "#927 ダンプ")
+    val copiedPrefixes = listOf("#868 遅れ", "#916 遅れ", "#927 ダンプ", "#983 回し直し")
     addTestOutputListener { descriptor, event ->
         if (copiedPrefixes.any { event.message.startsWith(it) }) testLogger.lifecycle("${descriptor.className} > ${descriptor.name}: ${event.message.trimEnd()}")
     }

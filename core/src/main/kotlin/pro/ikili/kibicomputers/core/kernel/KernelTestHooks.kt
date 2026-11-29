@@ -38,6 +38,17 @@ internal class KernelTestHooks {
     var beforeFuelUnwound: ((Machine, Int) -> Unit)? = null
 
     /**
+     * 待ち点の GC の数え直し（#1002）で、インスタンスを辿る直前（カーネルロックの外。プロセスのスレッド）。例外を投げると、辿って出た例外として扱う。
+     * ここで別のスレッドの kill と同じくインスタンスを閉じると、辿っている最中に閉じた場合を作れる
+     */
+    @Volatile
+    var duringGcRecount: ((Machine, Int) -> Unit)? = null
+
+    /** 待ち点の GC の数え直しの費用の差し替え（#1002。辿った手間 → 燃料。`null` なら `gcRecountFuel`） */
+    @Volatile
+    var gcRecountFuel: ((Long) -> Long)? = null
+
+    /**
      * スレッドを持つプロセスが燃料待ちから起こされた後・CPU を取りに行く前（カーネルロックの外。プロセスのスレッド。#742）。
      * ここで止めると、起こされたスレッドが CPU の待ち行列に着くまでの間を広げられる
      */

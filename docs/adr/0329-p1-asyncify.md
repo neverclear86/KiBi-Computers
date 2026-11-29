@@ -198,18 +198,43 @@ step の途中で燃料が尽きたときも、止まりうる関数の中なら
 - `FuelInjector` が、GC のオブジェクトを作る命令の前に、隠した import `kibi.gc_alloc` でバイト数を RAM に数える呼び出しを足し、`array.new*`・`array.fill`・`array.copy`・`array.init_data`・`array.init_elem` の燃料を長さに比例させる。作る命令を持つモジュールだけ import が 2 つ（`kibi.fuel`・`kibi.gc_alloc`）になり、定義済みの関数の番号が 2 つずれる（`FuelInjector.Result.originalFunc` が戻す）。待機点への変換は、`kibi.gc_alloc` を止まらない import として扱う（待つ import の集合に入れない）。足すコードは MVP の命令（`local.tee`・`i64.*`・`call`・`drop`）だけなので、止まりうる関数の断りの条件は変わらない。待ち点を含まない入れ子のブロックで作るオブジェクトが、巻き戻しと巻き直しで正しく動くことを確かめた（`GcAllocationTest`）
 - 出力が変わる（GC のオブジェクトを作る命令を持つモジュールだけ）ので、`Instrumentation.VERSION` を 4 → 5 にした。保存済みの計測ありのプロセスは一度だけ `MODULE_MISMATCH` の冷えた起動になる（保存形式は変えない。#924 と同じ手順）
 - 確保した分は、インスタンスを閉じるまで返さない。GC のオブジェクトは待ち点の保存をまたがない（上の #851・#891 の追記の `captureState` の断り）ので、作り直したインスタンスは 0 から数え直す
+- #1002 で、待ち点に入るときに、グローバルとテーブルから辿れる生きている量まで勘定を下げるようにした（ADR 0048 の「生きている量で数え直す」）。挿入するコードは変えないので、`Instrumentation.VERSION` は上げない
+- 作業中に見つけた、配列の命令の負のオフセットで JVM の例外が漏れる件は、別の Issue（#1003）にした（下の「追記（#1003）」）
 
 ### 追記（#893）: パッシブ・宣言の要素セグメントの式の検証
 
 Endive 1.2.0 の `Validator.validateElements` は、アクティブの要素の式しか `validateConstantExpression` に通さない（上流の main も同じ）。パッシブ・宣言の要素セグメントの式は、定数式に使えない命令・型の合わない値でも検証を通っていた。#893 で次のようにした。
 
-- **判定の場所**: `EndiveRuntime.parseModule` の、`Parser.parse` の直後で、#706 の判定（`foreignFuncRefInitializer`）より先（`invalidPassiveElementInitializer`）。`load`・`describe`・`Program.load`・`Program.loadMetered`（挿入・変換の後の読み込み）は、どれもここを通る。#706 より先に置くのは、正しくない WASM を「対応していない作り」と報告しないため。
-- **規則**: 定数式の命令だけで、スタックにちょうど 1 つの値が残り、その型が要素の型に合う（`ValType.matches`）。`global.get` は不変のグローバルだけ、`ref.func` は関数の総数の範囲、`ref.null` のヒープ型は型の番号の範囲か抽象ヒープ型（範囲の外は `ValType` の解決が場所のない `InvalidException` を投げるので、先に見て場所を付けて断る）。**命令が取る値の型も確かめる**（Endive はアクティブの要素・グローバルの式でも、取る値の型を確かめない）: 算術は同じ型の数、`ref.i31` は i32、`struct.new` はフィールドの型（i8・i16 は i32）、`array.new`・`array.new_fixed` は要素の型と長さ（i32）、`*.new_default` は既定値が作れる型（null を持てない参照のフィールド・要素は断る）、変換は externref・anyref。最初の版は数だけを確かめたが、`(elem (ref null $SF) (struct.new $SF (i32.const -5)))`（`$SF` は funcref のフィールド 1 つの struct）が通り、`table.init` → `struct.get` → `table.set` → `call_indirect` で、インタプリタでは `ArrayIndexOutOfBoundsException` がそのまま漏れ、コンパイルありでは関数 0 が呼べる値（`(i32.const 0)`）まで作れたので、取る値の型も確かめることにした。`any.convert_extern`・`extern.convert_any` の結果が null を持てるかは、取った値に従う（仕様）。最初の版は常に null を持てる型で積んで、正しい WASM（`(elem (ref extern) (extern.convert_any (ref.i31 (i32.const 0))))` など）を断っていた。
+- **判定の場所**: `EndiveRuntime.parseModule` の、`Parser.parse` の直後で、#706 の判定（`foreignFuncRefInitializer`）より先（`invalidPassiveElementInitializer`。#942 で `invalidConstExpr` に広げた）。`load`・`describe`・`Program.load`・`Program.loadMetered`（挿入・変換の後の読み込み）は、どれもここを通る。#706 より先に置くのは、正しくない WASM を「対応していない作り」と報告しないため。
+- **規則**: 定数式の命令だけで、スタックにちょうど 1 つの値が残り、その型が要素の型に合う（`ValType.matches`。#942 で、`none` の穴をふさいだ `valTypeMatches` にした。下の「追記（#942）」）。`global.get` は不変のグローバルだけ、`ref.func` は関数の総数の範囲、`ref.null` のヒープ型は型の番号の範囲か抽象ヒープ型（範囲の外は `ValType` の解決が場所のない `InvalidException` を投げるので、先に見て場所を付けて断る）。**命令が取る値の型も確かめる**（Endive はアクティブの要素・グローバルの式でも、取る値の型を確かめない）: 算術は同じ型の数、`ref.i31` は i32、`struct.new` はフィールドの型（i8・i16 は i32）、`array.new`・`array.new_fixed` は要素の型と長さ（i32）、`*.new_default` は既定値が作れる型（null を持てない参照のフィールド・要素は断る）、変換は externref・anyref。最初の版は数だけを確かめたが、`(elem (ref null $SF) (struct.new $SF (i32.const -5)))`（`$SF` は funcref のフィールド 1 つの struct）が通り、`table.init` → `struct.get` → `table.set` → `call_indirect` で、インタプリタでは `ArrayIndexOutOfBoundsException` がそのまま漏れ、コンパイルありでは関数 0 が呼べる値（`(i32.const 0)`）まで作れたので、取る値の型も確かめることにした。`any.convert_extern`・`extern.convert_any` の結果が null を持てるかは、取った値に従う（仕様）。最初の版は常に null を持てる型で積んで、正しい WASM（`(elem (ref extern) (extern.convert_any (ref.i31 (i32.const 0))))` など）を断っていた。
 - **文面**: `WASM の検証に通らない: 要素セグメント i（パッシブ|宣言）の項目 j: …`（番号はセクションの中の番号）。原因なしの `WasmLoadException` で、`AsyncifyUnsupported` にはしない。
 - **Endive がもう断っている形**: 式の先頭の `ref.func` の範囲（flag 1・3 の関数の番号の並びを含む）は、`Validator` のコンストラクター（`declaredFunctions`）が `InvalidException` で断る。この判定に届くのは先頭でない `ref.func` だけ。
 - **probe の結果**（修正の前。funcref の表に `table.init` で置いて `call_indirect`）: `v128.const` の下位 32 ビットが関数の番号として表に入る。0 なら関数 0 が呼べ、関数の数ちょうどならインタプリタで「unknown function」のトラップ、-5 ならインタプリタで `ArrayIndexOutOfBoundsException` がそのまま漏れた（コンパイルありでは「indirect call type mismatch」のトラップ）。`ref.null extern` は null として入った。`drop` の項目は `table.init`・`array.new_elem` で `MalformedException` のトラップになった。
-- **残っていること（#893 の範囲の外）**: グローバルの初期値とアクティブの要素の式は、Endive が式の結果の型だけを確かめ、命令が取る値の型を確かめない。同じ形（`(global (ref $SF) (struct.new $SF (i32.const -5)))`）で、正しくない値・JVM の例外に届く。上の判定を、グローバル・アクティブの要素にも使う別の Issue（#942）にした。Endive のアクティブの要素・表の初期値の型の規則は、`any.convert_extern`・`extern.convert_any` の結果の null の可否が違うので、正しい WASM を断る（上流への報告は #940）。
+- **残っていたこと（#893 の範囲の外）**: グローバルの初期値とアクティブの要素の式は、Endive が式の結果の型だけを確かめ、命令が取る値の型を確かめない。同じ形（`(global (ref $SF) (struct.new $SF (i32.const -5)))`）で、正しくない値・JVM の例外に届く。#942 で、上の判定をグローバル・表の初期値・アクティブの要素・データのオフセットにも使うようにした（下の「追記（#942）」）。Endive のアクティブの要素・表の初期値の型の規則は、`any.convert_extern`・`extern.convert_any` の結果の null の可否が違うので、正しい WASM を断る（上流への報告は #940）。
 - Endive が直ったら、この判定とテスト（`PassiveElementValidationTest`）を外す。
+
+### 追記（#942）: グローバル・表・アクティブの要素・データの定数式の検証
+
+#893 の判定（`EndiveRuntime.invalidPassiveElementInitializer`）を `EndiveRuntime.invalidConstExpr` に広げ、Endive 1.2.0 が命令が取る値の型を確かめない（`Validator.validateConstantExpression` は `pop()` するだけ）残りの場所の定数式も、同じ規則で確かめるようにした。判定の場所（`parseModule` の `Parser.parse` の直後、#706 より先）、文面の形（`WASM の検証に通らない: <場所>: <理由>`。原因なしの `WasmLoadException`）、場所の番号（セクションの中の番号。グローバルは import を数えない）は #893 と同じ。
+
+| 場所 | 期待する型 | `global.get` で読めるグローバル | 文面の場所 |
+| --- | --- | --- | --- |
+| グローバルの初期値 | グローバルの型 | import したものと、自分より前のグローバル | `グローバル i の初期値` |
+| 表の初期値 | 表の要素の型 | import したものだけ | `表 i の初期値` |
+| 要素セグメントのオフセット（アクティブ） | i32 | 全グローバル | `要素セグメント i（アクティブ）のオフセット` |
+| 要素セグメントの項目（アクティブ・パッシブ・宣言） | 要素の型 | 全グローバル | `要素セグメント i（<種類>）の項目 j` |
+| データセグメントのオフセット（アクティブ） | i32 | 全グローバル | `データセグメント i のオフセット` |
+
+- **表の初期値は import したグローバルだけ**: Issue の本文は「要素・表の初期値は全グローバル」としていたが、仕様では表のセクションはグローバルのセクションより前にあり、表の初期値から見えるのは import したグローバルだけ。`wasm-tools validate` も `(global $gd funcref (ref.func $f)) (table 1 funcref (global.get $gd))` を断る（`ConstExprValidationTest` で確かめている）。Endive の検証は全グローバルで通すが、インスタンスを作るときに表の初期値をグローバルの初期化より前に評価する（`Instance` のコンストラクター）ので、定義したグローバルを読む形は動かない。仕様どおり import したものだけにした。文面は `global.get が読むグローバル n（import を数えた番号）はここでは読めない（import したものだけ）`（n は `global.get` の番号で import を数える。場所の `グローバル i の初期値` の i はセクションの中の番号で import を数えないので、書き分ける。`ConstExprValidationTest` が import ありのモジュールで確かめている）。
+- **データのオフセットも含めた**: Issue のチェックリストにはなかったが、Endive の `validateData` も同じ `validateConstantExpression` を使うので、`(data (i32.add (i64.const 0) (i64.const 0)) "a")` が通っていた。同じ関数・同じ場所で直せるので含めた。
+- **オフセットは i32 に固定**（Endive の `validateConstantExpression` と同じ）。table64・memory64 のモジュールは、Endive 1.2.0 の `Parser.parse` が定数式の検証より前に `MalformedException`（`(memory i64 1)` なら `invalid memory limit: 4`）で断るので、今は i32 に固定しても新しく断るものはない。Endive が memory64・table64 を読めるようになったら、i64 の表・メモリのオフセットを i64 で確かめるように直す（そのままでは正しいモジュールを断る）。アクティブの要素の項目の期待する型は要素の型（要素の型が表の型に合うことは Endive が確かめる）。
+- **文面の期待する型の呼び名**: 結果の型が合わないときの文面を、場所ごとに `要素の型`・`グローバルの型`・`表の要素の型`・`オフセットの型` にした（パッシブ・宣言の要素の文面は変わらない）。ただし読み込みから見えるのは `要素の型`（アクティブの要素の項目。表の型には合うが要素の型には合わない形で、`ConstExprValidationTest` が確かめている）だけ。ほかの 3 つ（と、グローバルの初期値の「import したものか前のグローバルだけ」の範囲）は、Endive の `validateConstantExpression` が結果の型と後ろのグローバルを先に断るので、今は届かない。Endive が直って判定が先に届くようになったときのための呼び名で、仕様として検査はしていない。
+- **Endive が先に断る形には届かない**: 後ろのグローバルを読む初期値、スタックが足りない式、結果の型が合わない式は、Endive の `Parser.parse` が断る。正しい WASM のうち、`(global (ref any) (any.convert_extern <null を持てない extern>))` のように Endive の規則で断られるもの（#940）は、こちらでは直せない。
+- **計測ありの経路**: `Program.loadMetered` では、正しくない式が挿入・変換を通ってから、最後の `runtime.load` でこの判定に断られる（`FuelInjector`・`Asyncify` の定数式の写しには型の検査を足さない。#893 と同じ理由）。初期値の式を持つ表は `FuelInjector` が「初期値の式を持つテーブルには対応していない」で、グローバルを import するモジュールは「グローバルの import には対応していない」で、この判定より先に断る（前からの制約）。そのため、表の初期値の判定は、計測ありの経路では今は届かない。`ConstExprValidationTest` は計測ありの経路の文面も見て、この判定に届く形では `WASM の検証に通らない: <場所>` で断ること、先に挿入が断る形ではその文面であることを固定している。
+- **`none` の部分型**: 型が合うかの判定に Endive 1.2.0 の `ValType.matches` をそのまま使うと、`heapTypeSubtype` が `none` を any と番号の struct・array の型の部分型としか扱わない（仕様では any の階層の全部の型の部分型）ので、`(struct.new $X (ref.null none) …)`（`$X` のフィールドが `eqref`・`structref`・`arrayref`・`i31ref`）や `array.new`・`array.new_fixed` の同じ形、パッシブの `(elem eqref (ref.null none))` のような正しい WASM を、グローバル・表の初期値・要素の項目のどこでも断っていた（`ref.null none` は Binaryen が any の階層の null に出す標準の形。パッシブ・宣言の要素の分は #893 から）。`EndiveRuntime.valTypeMatches` で、取った値が `none` の参照のときだけ、目的の型が any の階層（any・eq・i31・struct・array・none と、番号の struct・array の型）で null の可否が合えば通すようにした。`nofunc`・`noextern`・`noexn` と、宣言した部分型・別の rec グループの同じ形の型は、Endive の判定が正しく扱うので任せる。`ConstExprValidationTest` が、正しい形が全部の読み込みの経路で通って動くことと、階層・null の可否が違う形を断ることを確かめる。Endive 自身の検証（関数の本体と、定数式の結果の型）も同じ穴で、`(global eqref (ref.null none))` などの正しい WASM を断るが、こちらでは直せない（上流への報告と後始末は #1013）。
+- **`Instrumentation.VERSION` は上げない**: 挿入・変換の出力は変わらず、断るものが増えるだけ（#851・#893 と同じ）。保存形式も変えない。今まで読み込めた正しくない WASM を保存したプロセスは、復元のときに `WasmLoadException` で失敗するようになるが、対象は正しくない WASM だけなので許容する（上の `none` の穴を直したので、新しく断るのは `wasm-tools validate` も断る形だけ。正しい WASM のうち、この判定が新しく断るものはないことを、`ConstExprValidationTest` の正しい式の側のテストで確かめている）。
+- **負荷**: 判定は読み込みのときに 1 回だけ（関数の型とグローバルの一覧は 1 回だけ作り、場所ごとには読める数の上限だけを変える）。共有の状態を持たない。コストは「命令が取る値の数（式の長さの和に比例）× 型の照合 1 回のコスト」で、式の長さだけには比例しない。型の照合（`valTypeMatches` → Endive 1.2.0 の `ValType.matches` → `heapTypeSubtype`）は、取った値と期待する型の番号が違うと上位の型を 1 段ずつたどり、各段で `TypeSection.canonicallyEquivalent`（`crossModuleCanonicallyEquivalent`）に入る。これは rec グループの全部の型を毎回構造で比べ（グループの大きさに比例）、グループの外の型への参照は結果を覚えずに再帰で比べ直す（`refIdxCanonicallyEquals`。同じ形の型の鎖を 2 系列作ると、深さに対して倍々に増える）ので、型セクションの形しだいで大きくなる（Endive のソースを読んで確かめた。実行しての計測はしていない）。同じ照合は Endive 自身の検証（関数の本体と、定数式の結果の型）も 1 命令・1 式ごとに呼ぶので、この判定が新しい最悪の場合を足すわけではない（照合の回数が、定数式の取る値の分だけ増える）。Endive の型の照合の最悪の場合を抑えるのは、この判定の範囲の外。
+- Endive が直ったら、この判定とテスト（`ConstExprValidationTest`・`PassiveElementValidationTest`）を外す。
 
 ### 追記（#937）: 関数の型の部分型を使う間接呼び出し
 
@@ -222,6 +247,41 @@ Endive 1.2.0 の `Validator.validateElements` は、アクティブの要素の�
 - **`Instrumentation.VERSION` を 3 → 4 にした。** #851・#891 の直しは「正しくない出力（検証に通らない）だった形だけが変わる」ので上げなかったが、この直しは、検証に通る出力だった形（上位の型を宣言したモジュール、GC の抽象参照や型付きの参照を引数に持つコンポーネント）の出力を変えうる。ADR 0082 の規則どおり上げ、保存済みの計測ありのプロセスは一度だけ `MODULE_MISMATCH` の冷えた起動になる（保存形式は変えない。#389 と同じ手順）。
 - 参照は null しか退避できないのは変わらない。待ち点に着いたときに、間接呼び出しの anyref・eqref などの引数（巻き直しで要る一時ローカル）が null でなければ、巻き戻しで `unreachable` で止まる。
 - テスト: `AsyncifySubtypeTest`（Issue の例と、2 段の上位の型・結果の共変を巻き戻して巻き直す、部分型の import・`call_ref` の解析、上位の型の `return_call_indirect` の断り、`sub` のない並び違いの型は止まりうるとみなさない、外の型の階層の照合）。
+
+### 追記（#1003）: GC の配列の命令の範囲の外で漏れる JVM の例外
+
+#939 の作業中に、Endive 1.2.0 の GC の配列の命令が、オフセットと長さを符号付きの `int` のまま足して範囲を確かめる（`offset + len > arr.length()` の形）ことを見つけた。インタプリタ（`InterpreterMachine`）もコンパイルあり（`compiler/internal/Shaded`）も同じ形。#1003 で次のようにした。
+
+- **probe の結果**（修正の前。コンパイルありとインタプリタだけ、計測ありと計測なしの 4 通りで、どれも同じ結果。配列の長さは 10、データ・要素のセグメントの長さも 10）:
+
+  | 形 | 結果 |
+  | --- | --- |
+  | `array.fill`（数値・参照の要素）のオフセット -1・`INT_MIN`・`0x7FFFFFFF`、長さ 2 | `ArrayIndexOutOfBoundsException` が漏れる |
+  | `array.fill` のオフセット 1、長さ `0x7FFFFFFF` | 漏れる（1〜9 を書いてから） |
+  | `array.copy`（数値・参照）の宛先か元のオフセットが -1・`INT_MIN`・`0x7FFFFFFF`、長さ 2 | 漏れる |
+  | `array.init_data` の宛先のオフセットが負・`0x7FFFFFFF`、元のオフセットが負 | 漏れる（元の `0x7FFFFFFF` は Endive が `out of bounds memory access` のトラップにする） |
+  | `array.init_elem` の宛先か元のオフセットが負・`0x7FFFFFFF` | 漏れる |
+  | `array.new_data`・`array.new_elem` のオフセットが負（`array.new_elem` は `0x7FFFFFFF` も）、長さ 2 | 漏れる |
+  | `array.new_data`・`array.new_elem` の長さ -1 | 計測ありは `kibi.gc_alloc`（#939）の `OUT_OF_MEMORY`、計測なしは `NegativeArraySizeException` が漏れる |
+  | `array.new`・`array.new_default`（数値・参照）の長さ -1 | 同上（計測ありは `OUT_OF_MEMORY`、計測なしは `NegativeArraySizeException` が漏れる） |
+  | `elem.drop` した後の `array.init_elem`、元のオフセットが負で、元のオフセット + 長さが 0 以下（長さ 1 以上。例: 宛先 0・元 -1・長さ 1） | **`NullPointerException` が漏れる**（落としたセグメントは null になり、確かめが「元のオフセット + 長さ > 0」だけなので通る）。`data.drop` 後の `array.init_data`・落とした後の `array.new_data`・`array.new_elem` は、同じ組でも Endive のトラップか漏れる `IndexOutOfBoundsException` で、NPE にはならない |
+  | 長さが `0x7FFFFFFF` で和が桁あふれしない組（`array.copy`・`init_*` のオフセット 1） | Endive のトラップ（正しい） |
+  | 長さ 0 で負のオフセット、負の長さ（`fill`・`copy`・`init_*`）、`new_*` の長さ 0 で負のオフセット | **何もせずに成功する**（仕様ではトラップ） |
+
+- **漏れたときの行き先**（修正の前）: `EndiveWasmInstance.call` の `rethrow` が、知らない例外をそのまま投げ、`ProcessRunner.exceptionExit` がそのプロセスだけを `CRASHED` にしていた（理由は `internal error (ArrayIndexOutOfBoundsException)`）。マシンとほかのプロセスは止まらない。ゲストの `try_table` は、Endive が `WasmException` しか捕まえないので捕まえない。start 関数で漏れたときも、`translateInstantiateFailure` の `else -> rethrow(e)` に届いて同じ扱い。
+- **方式: ランタイムの例外の変換**（`EndiveRuntime.rethrow` の `arrayBoundsTrap`）。`hostThrowable` の外しの後に、`IndexOutOfBoundsException`（その下の `ArrayIndexOutOfBoundsException` も）と `NegativeArraySizeException` を、`WasmTrapKind.OTHER` の `out of bounds array or segment access` のトラップにする。コンソールの理由は `trap`（`OTHER` の文）。読み込みのときの書き換え（`FuelInjector` の前に符号なしの確かめを足す）と比べて選んだ:
+  - サーバーへの負荷: 変換は例外の道だけを通り、普段の命令は変わらない。書き換えは配列の命令ごとに確かめが増える。
+  - 状態保存との相性: 変換は出力を変えないので `Instrumentation.VERSION` を上げず、保存済みのプロセスが冷えた起動にならない。書き換えは上げる。
+  - 実装の単純さ: `array.fill`（スタックが [ref, off, val, len]）と `array.copy`（[dref, doff, sref, soff, len]）は、オフセットを読むのに参照か任意の型の値をローカルに逃がす必要がある。型付きの参照型のローカルは止まりうる関数の断り（#384 の `untypedReason`、`Asyncify` の `newLocal`）に新しく当たり、#939 の「足すコードは MVP の命令だけ」の不変条件が崩れる。計測なしのモジュール（`load` を直に使う道）も守れない。
+- **見分け方は型だけ。** 同じ場所で何度も起きた暗黙の例外は、HotSpot の `OmitStackTraceInFastThrow` でメッセージもスタックもなくなるので、メッセージやスタックの先頭のクラスでは見分けない。文も固定。`NullPointerException`・`ClassCastException` などには広げない。Endive が包まずに直に呼ぶ自前のコード（`WrittenPagesMemory`・`BudgetedTable` など）の範囲外の不具合も、この変換でトラップに見えるが、どちらもそのプロセスだけを `CRASHED` で終えるのは変わらない（#41）。ホストの関数が投げた `IndexOutOfBoundsException` は `HostThrowable` に包まれているので、今までどおりそのまま投げる。
+- **種類は `OTHER` にそろえる。** Endive 自身の配列の範囲外（`out of bounds array access`）も `trapKind` で `OTHER` になるので、同じ命令の範囲外がオフセットの符号で種類を変えない。要素のセグメントの範囲外は、Endive 自身のトラップなら `TABLE_OUT_OF_BOUNDS`、変換したものは `OTHER` で、変換した例外からはどちらの範囲外かが分からない。新しい列挙値は足さない。
+- **変換する範囲が広がる命令**: 計測なしのモジュールの負の長さの `array.new`・`array.new_default` も `NegativeArraySizeException` になるので、この変換で `internal error` から `OTHER` のトラップに変わる（計測ありは今までどおり `OUT_OF_MEMORY`。`ArrayBoundsTrapTest` が 4 通りで確かめる）。
+- **残っていること**（変換では直らない。上流への報告と後始末は #1057）:
+  - 落とした要素セグメントへの `array.init_elem`（上の表の `NullPointerException` の行）。`NullPointerException` は型だけでは Endive の範囲の確かめの漏れと自前のコードの不具合を見分けられないので、変換しない（広げると関係ないバグがトラップに見える）。今までどおり `internal error (NullPointerException)` でそのプロセスだけが `CRASHED` になり、マシンとほかのプロセスは止まらない。`ArrayBoundsTrapTest` が今の振る舞いを固定する。
+  - 何もせずに成功する形（上の表の最後の行）。漏れも状態の破壊もないので塞いでいない（`ArrayBoundsTrapTest` が今の振る舞いを固定する）。塞ぐなら `FuelInjector` で長さが負のときにトラップさせる形になり、`VERSION` が上がる。
+  - 部分的な書き込み（`array.fill` のオフセット 1、長さ `0x7FFFFFFF` は 1〜9 を書いてから漏れる）。トラップはゲストに捕まらずプロセスが終わるので、外からは見えない。
+- テスト: `ArrayBoundsTrapTest`（上の表の組が 4 通りでトラップになる、範囲の中と Endive がもう断っていた形は今までどおり、何もせずに成功する形の固定、`try_table` で捕まえない、start 関数、ホストの関数の例外は変えない。コンパイルありの経路でインタプリタに落ちていないことも確かめる）、`ArrayBoundsCrashTest`（`exec` の p1 のコマンドで、そのプロセスだけが `crashed: trap` になり、ほかのプロセスが動き続ける）。
+- Endive が直ったら、`arrayBoundsTrap` の枝とテストの固定した振る舞いを外す。
 
 ## #338 での改善
 

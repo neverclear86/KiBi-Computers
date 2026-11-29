@@ -47,6 +47,13 @@ internal object FuelCosts {
     const val GC_ALLOCATION: Long = 4
 
     /**
+     * 待ち点で GC のオブジェクトの勘定を生きている量で数え直すとき（#1002）の、辿った手間 1（参照のスロット 1 つ。オブジェクト 1 つは 4）あたりの燃料。
+     * 巻き戻しの費用（[ASYNC_VALUE]）と同じく、マシンの燃料から借りとして引く。数え直しは確保した量が前回の生きている量に届くたびなので、
+     * 確保 1 バイトあたりの課金は一定に収まる（16 バイトの確保につき、最大でおおよそ 1）
+     */
+    const val GC_RECOUNT_WORK: Long = 1
+
+    /**
      * `array.new`・`array.new_default`・`array.new_data`・`array.fill`・`array.copy`・`array.init_data`: 要素の数を右にこれだけずらした分（1 要素で 1。#939）。
      * Endive は要素を `long`（8 バイト）で持つので、`memory.fill` の 8 バイトで 1 と合う
      */
@@ -993,7 +1000,7 @@ internal object FuelInjector {
          * Endive の `Parser.parse`（検証あり）を通すが、Endive 1.2.0 の検証は、グローバルの初期値と能動な要素セグメント（flag 0・2・4・6）の
          * 定数式しか確かめない。パッシブ・宣言の要素セグメント（flag 5・7）の初期値は検証されずにここへ届くので、この分岐は届く経路がある
          * （`drop` などの命令で断る。型が合わないだけの `v128.const` は、命令としては定数式なので写す。型の合わないものは、挿入の後の読み込みで
-         * `EndiveRuntime.parseModule` が断る。#893）
+         * `EndiveRuntime.parseModule` が断る。#893。命令が取る値の型も、挿入の後の読み込みで断る。#942）
          */
         fun copyConstExpr(out: Sink, remap: (Long) -> Long, globalRemap: (Long) -> Long) {
             while (true) {
