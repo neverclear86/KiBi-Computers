@@ -1,0 +1,27 @@
+# Kotlin/Wasm の実物（#1071）
+
+実際の GC 言語のツールチェーンで作ったモジュール。GC の検証の手間の予算（`ModuleLimits.maxGcValidationWork`。#1009）などの見積もりが、正しい実物を断らないかを確かめる（`RealGcModuleTest`。測った値は ADR 0048 の「実物での計測（#1071）」）。
+
+リポジトリの中の、外部のツールチェーンで作ってコミットした `.wasm` はここだけ（ほかのテストの WASM は、ビルドのときに `zig cc` か WAT から作る）。メインのビルドと CI は Kotlin/Wasm のツールチェーンに依存しない。
+
+## 作り方
+
+ソースは `poc/gc-languages/kotlin-wasm/`（メインのビルドに入らない独立したビルド。式の言語の字句解析・構文解析・評価と在庫の集計をする、クラスの階層・interface・コレクション・ラムダ・例外・文字列テンプレートを使う約 400 行）。リポジトリのルートから:
+
+```sh
+./gradlew -p poc/gc-languages/kotlin-wasm compileDevelopmentExecutableKotlinWasmWasi compileProductionExecutableKotlinWasmWasiOptimize
+```
+
+| ファイル | 元 | SHA-256 |
+| --- | --- | --- |
+| `exprcalc-development.wasm`（789,009 バイト） | `build/compileSync/wasmWasi/main/developmentExecutable/kotlin/gc-languages-kotlin-wasm.wasm`（最適化なし） | `1385ad0b02048ad32ee02eaeeb210127eb40bc4b459fe127eb84d1d8b9ff7d60` |
+| `exprcalc-production.wasm`（284,146 バイト） | `build/compileSync/wasmWasi/main/productionExecutable/kotlin/gc-languages-kotlin-wasm.wasm`（binaryen の前） | `389a739e73b852dcfb2afa13dbc4af2222889548bdf80845f14995cfcefe1edd` |
+| `exprcalc-optimized.wasm`（76,146 バイト） | `build/compileSync/wasmWasi/main/productionExecutable/optimized/gc-languages-kotlin-wasm.wasm`（binaryen の後。ふつうの production の配布物） | `d0fad2b0fc7c9cb728e13e9e330815fcd87fcf8b1c42fddf81b6aeca77833f61` |
+
+- ツールチェーン: Kotlin 2.4.21（`gradle/libs.versions.toml` の `kotlin` と同じ）の Kotlin Multiplatform plugin、`wasmWasi { binaries.executable() }`。binaryen は plugin が取得する既定の版。Windows 10 で作った。
+- 作り直したら、この表、`RealGcModuleTest` の SHA-256、ADR 0048 の表を一緒に直す。
+- 止まりうる `call_ref` の変換（#1090）も、Kotlin/Wasm の実物はこの場所に置く。
+
+## ライセンス
+
+出力には Kotlin の標準ライブラリ（Apache License 2.0。`LICENSE-APACHE`）が入っている。ソース（`poc/gc-languages/kotlin-wasm/`）はこのリポジトリのもの。
