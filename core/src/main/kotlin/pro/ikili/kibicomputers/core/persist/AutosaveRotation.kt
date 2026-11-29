@@ -46,7 +46,8 @@ public interface AutosaveTarget<T> {
  *    止めたまま次の tick に回す（飛ばさない）。後ろの台が先に書けるよう追い越すのは、前の台が READY でないときだけ。
  *    書き込み待ちのメモリの上限で回せない台（[AutosaveTarget.NO_CAPACITY]）があれば、その台と後ろの台は予算を使わずに次の tick に回す
  * 2. **飛ばす**: 止めてから [MachineSaveConfig.autosaveQuiesceTicks] tick 経っても READY にならない台は `close` して飛ばし、
- *    次の周期の先頭に回す
+ *    次の周期の先頭に回す。ただし、その tick の書く段で、READY を見た後の取り出しの窓に当たって [AutosaveTarget.NOT_READY] を
+ *    返した台は、飛ばさずに次の tick に取り直す（#1035。窓に当たるたびに1 tick、合計で [MachineSaveConfig.autosaveQuiesceTicks] tick まで）
  * 3. **止める**: 止めている台の書き込みの回数の合計が「予算 × autosaveQuiesceTicks」を超えないように、列から次の台を止める
  *
  * その tick の残りの予算が 1 以上なら次の台を書き始め、超えた分は次の tick の予算から引く（1 tick の書き込みは最大で予算 + 1）。
@@ -61,6 +62,12 @@ public class AutosaveRotation<T : Any>(config: MachineSaveConfig) {
 
     private class Quiesced(val handle: QuiesceHandle, val planned: Int) {
         var age: Int = 0
+
+        /** この tick に、READY を見た後の取り出しの窓に当たった（[AutosaveTarget.writeIfReady] が [AutosaveTarget.NOT_READY] を返した。#1035） */
+        var hitWindow: Boolean = false
+
+        /** 窓に当たって、飛ばすのを延ばした tick の数 */
+        var windowGraceTicks: Int = 0
     }
 
     /** まだ止めていない台（今の周期） */
@@ -126,7 +133,10 @@ public class AutosaveRotation<T : Any>(config: MachineSaveConfig) {
         lastTickWrites = 0
         if (isCycleDone) return
         cycleTicks++
-        for (q in quiesced.values) q.age++
+        for (q in quiesced.values) {
+            q.age++
+            q.hitWindow = false
+        }
         var budget = config.autosaveWritesPerTick - debt
         debt = 0
         // 1. 書く
@@ -137,7 +147,11 @@ public class AutosaveRotation<T : Any>(config: MachineSaveConfig) {
             // READY の台は追い越さない（予算が尽きたら、後ろの台も次の tick）
             if (budget <= 0) break
             val writes = target.writeIfReady(machine, q.handle)
-            if (writes == AutosaveTarget.NOT_READY) continue
+            if (writes == AutosaveTarget.NOT_READY) {
+                // READY を見た後の窓に当たった（#1035）。この tick の飛ばす段で外さず、次の tick に取り直させる
+                q.hitWindow = true
+                continue
+            }
             // 書き込み待ちのメモリの上限（#84）: この台と後ろの台は止めたまま次の tick（予算は使わない）
             if (writes == AutosaveTarget.NO_CAPACITY) break
             budget -= writes
@@ -152,6 +166,12 @@ public class AutosaveRotation<T : Any>(config: MachineSaveConfig) {
         while (skip.hasNext()) {
             val (machine, q) = skip.next()
             if (q.age < config.autosaveQuiesceTicks || q.handle.readiness == SaveReadiness.READY) continue
+            // 窓に当たった台は、待つ tick を使い切っていても、次の tick に1回取り直す（予算待ちで age が上限に達した台でも
+            // 同じ周期で書く。延ばすのは窓に当たるたびに1 tick で、合計が autosaveQuiesceTicks までなので、周期は有限）
+            if (q.hitWindow && q.windowGraceTicks < config.autosaveQuiesceTicks) {
+                q.windowGraceTicks++
+                continue
+            }
             q.handle.close()
             skip.remove()
             carry += machine

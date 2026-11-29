@@ -319,6 +319,64 @@ class AutosaveRotationTest {
     }
 
     @Test
+    fun `予算待ちでageが上限に達した台が窓に当たっても、飛ばさずに次のtickに取り直して書く`() {
+        val rotation = AutosaveRotation<FakeMachine>(config)
+        val target = Target()
+        // 予算 16・待つ 4 tick で 100 台なら、列の 48 番目以降は、書く番が来た時点で止めてから 4 tick 経っている（定常状態）
+        val machines = List(100) { FakeMachine(it) }
+        val hit = ArrayList<FakeMachine>()
+        var hitAt = -1
+        val wrapped = CaptureTarget(target) { machine ->
+            val age = target.now - machine.quiescedAt
+            if (hit.isEmpty() && age >= config.autosaveQuiesceTicks) {
+                // 上限に達した台の最初の取り出しが窓に当たる: 写さず、この tick だけ TRANSIENT
+                hit += machine
+                hitAt = target.now
+                transientAt[machine] = target.now
+                null
+            } else {
+                machine.writeCalls++
+                machine.writtenAt = target.now
+                machine.writes
+            }
+        }
+        runCycle(rotation, target, machines, via = wrapped)
+        assertEquals(1, hit.size, "上限に達した台が書く番に来る")
+        val flaky = hit.single()
+        assertEquals(config.autosaveQuiesceTicks, hitAt - flaky.quiescedAt, "窓に当たったのは age が上限の台")
+        assertEquals(1, flaky.writeCalls, "窓に当たった台も同じ周期で書く")
+        assertEquals(hitAt + 1, flaky.writtenAt, "次の tick に取り直す")
+        assertEquals(100, rotation.writtenInCycle)
+        assertEquals(0, rotation.skippedInCycle, "飛ばさない")
+        assertTrue(machines.all { it.writeCalls == 1 })
+    }
+
+    @Test
+    fun `窓に当たり続ける台でも、延ばすのはautosaveQuiesceTicksまでで、周期は終わる`() {
+        val rotation = AutosaveRotation<FakeMachine>(config)
+        val target = Target()
+        val flaky = FakeMachine(0)
+        val others = List(5) { FakeMachine(it + 1) }
+        var calls = 0
+        val wrapped = CaptureTarget(target) { machine ->
+            if (machine === flaky) {
+                // 取り出しのたびに窓に当たる（READY を見ても、取り出しの時にまた TRANSIENT）
+                calls++
+                transientAt[machine] = target.now
+                null
+            } else {
+                machine.writeCalls++
+                machine.writes
+            }
+        }
+        runCycle(rotation, target, listOf(flaky) + others, via = wrapped, maxTicks = 100)
+        assertEquals(0, flaky.writeCalls)
+        assertEquals(1, rotation.skippedInCycle, "延ばしても書けない台は飛ばし、次の周期の先頭に回す")
+        assertEquals(5, rotation.writtenInCycle)
+        assertTrue(calls <= config.autosaveQuiesceTicks + 4, "取り出しの回数 $calls")
+    }
+
+    @Test
     fun `READYのまま写せない台（取り出しがいつもnull）は書いたものとして数え、周期が終わる`() {
         val rotation = AutosaveRotation<FakeMachine>(config)
         val target = Target()

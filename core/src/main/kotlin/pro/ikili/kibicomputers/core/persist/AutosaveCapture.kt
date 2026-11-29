@@ -12,7 +12,8 @@ import org.jetbrains.annotations.ApiStatus
  * 決まり:
  * - 写しが取れたら（`null` でない）、その回数を返す。取り直さない（写しを返した取り出しは差分の基準などを進めている）
  * - `null` なら [QuiesceHandle.readiness] を読み直す。READY でなければ [AutosaveTarget.NOT_READY]（次の tick に取り直す。
- *   READY にならなければ [AutosaveRotation] が `autosaveQuiesceTicks` の後に飛ばす）
+ *   止めてからの tick 数が上限の台でも、[AutosaveRotation] は窓に当たった tick の飛ばす段で外さず、次の tick に取り直させる。
+ *   READY にならない台は、[AutosaveRotation] が `autosaveQuiesceTicks` の後に飛ばす）
  * - READY なら、窓が読み直しの前に閉じた場合に備えて、その場で1回だけ取り直す（`null` の取り出しは何も変えないので安全）
  * - 取り直しも `null` なら、もう一度読み、READY でなければ [AutosaveTarget.NOT_READY]、READY なら 0（待っても写せない台:
  *   ID の確定待ち・保存の場所がない・CRASHED など。今までどおり書いたものとして数える）
