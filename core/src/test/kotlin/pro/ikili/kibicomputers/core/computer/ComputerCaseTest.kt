@@ -960,6 +960,34 @@ class ComputerCaseTest {
     }
 
     @Test
+    fun `起動を待たせる口の待ちは、割り込まれると印を戻して起動を続けない答えを返す`() {
+        // #1101: 割り込まれた待ちは false を返し、BootSequence は beginBoot に進まずに取り消しとして終える
+        powerInitDisk("disk-a", "hold")
+        val case = ComputerCase<String>(CaseTier.BASIC, States())
+        val env = MachineEnvironment.builder().disks(snapshotOf("disk-a")).build()
+        assertEquals(ComputerStatus.RUNNING, case.turnOn(manager, "a", withDisk(case.tier), true, config, env))
+        val machine = case.machine!!
+        val hold = machine.holdBootForTest()
+        try {
+            assertTrue(machine.boot(BootConfig.builder().addBootDisk("disk-a").build()))
+            assertTrue(machine.isBooting)
+            // 起動中（取り消しの信号がまだ終わっていない）の待ちを、印を立てたこのスレッドで呼ぶ
+            Thread.currentThread().interrupt()
+            val proceed = try {
+                machine.awaitBootHold()
+            } finally {
+                assertTrue(Thread.interrupted(), "割り込みの印を戻していない")
+            }
+            assertFalse(proceed)
+        } finally {
+            hold.close()
+        }
+        // 閉じていない口がない台の待ちは、すぐに続けてよい答えを返す
+        assertTrue(machine.awaitBootHold())
+        tickUntil("起動しない") { machine.state == MachineState.RUNNING && !machine.isBooting }
+    }
+
+    @Test
     fun `起動に失敗したSTOPPEDの台は、知らせの前にそろえるとBOOT_FAILEDでなくOFFになる`() {
         // 知らせ（onBootFailed）が届く前の台。ここを通ると表示は OFF になる（どちらもマシンを外して電源が切れるので、セーブデータには違いが出ない）
         val case = ComputerCase<String>(CaseTier.BASIC, States())

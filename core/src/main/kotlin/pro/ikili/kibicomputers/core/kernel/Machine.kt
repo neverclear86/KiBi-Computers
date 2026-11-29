@@ -776,22 +776,29 @@ public class Machine private constructor(
 
     /**
      * 起動の手順の頭で、[holdBootForTest] の口があれば、閉じるか起動が取り消されるまで待つ（上限 30 秒）。
-     * 起動用のスレッドで、カーネルロックの外で呼ぶ。割り込まれたら印を戻して返る。待つ間は、
-     * スケジューラ共有の起動用のスレッドを 1 本握る（[holdBootForTest] の注意を参照）
+     * 起動用のスレッドで、カーネルロックの外で呼ぶ。待つ間は、スケジューラ共有の起動用のスレッドを 1 本握る
+     * （[holdBootForTest] の注意を参照）。
+     *
+     * 起動を続けてよければ `true`。待っている間に割り込まれたら、印を戻して `false` を返す。呼び手の [BootSequence] は
+     * [beginBoot] に進まず、取り消しとして init を作らずに起動を終える（[beginBoot] は、前の起動のスレッドが残っていて
+     * 待つときにしか割り込みの印を見ないので、ここで見分ける）。口が立っていない・閉じた・取り消された・上限に
+     * 達したときは `true`（取り消しは [beginBoot] が見る）
      */
-    internal fun awaitBootHold() {
-        val hold = bootHold ?: return
+    internal fun awaitBootHold(): Boolean {
+        val hold = bootHold ?: return true
         // 取り消しの信号は起動ごとに作り直す（boot・coldBootAfterRestore）。積む前に作るので、ここで読むのはこの起動のもの
         val cancel = bootCancelSignal
         try {
             CompletableFuture.anyOf(hold, cancel).get(BOOT_HOLD_LIMIT_MILLIS, TimeUnit.MILLISECONDS)
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
+            return false
         } catch (e: TimeoutException) {
             // 外し忘れでも、起動用のスレッドを止めたままにしない
         } catch (e: ExecutionException) {
             // どちらも例外では終えない
         }
+        return true
     }
 
     /** 最後に受け付けた [boot] の設定。実行時だけの値（戻したマシンでは、接続層が渡し直す。ADR 0049・#81） */
