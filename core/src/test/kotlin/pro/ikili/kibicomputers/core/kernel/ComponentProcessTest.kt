@@ -248,7 +248,10 @@ class ComponentProcessTest {
 
     private fun <T> lockedCheck(m: Machine, block: () -> T): T = m.lock.withLockValue { block() }
 
-    /** 終わりの片付け（`finishLocked`）を抜けた直後に、マシンのロックの中で読んだ勘定（#1044） */
+    /**
+     * 終わりの片付け（`finishLocked`）が終わりにした直後に、同じロックの区間の中で記録した勘定（#1044・#1099）。
+     * [calls] は、その pid でフックが呼ばれた回数
+     */
     private data class FinishSnapshot(
         val state: ProcessState,
         val machineUsed: Long,
@@ -256,28 +259,29 @@ class ComponentProcessTest {
         val overhead: Long,
         val instancesEmpty: Boolean,
         val componentNull: Boolean,
+        val calls: Int,
     )
 
     /**
-     * [m] のプロセスが終わりの片付けを抜けるたびに（`afterFinish`。`exit`・`exceptionExit` が `finishLocked` の直後に、
-     * ロックの外でプロセスのスレッドから呼ぶ）、マシンのロックを取って勘定を記録する（#1044）。
-     * 片付けの後に別の道（作っている途中のスレッドなど）が返すのではなく、`finishLocked` が 1 回で全部返していることを、
-     * テストのスレッドが後でロックを取れた時機に頼らずに確かめる。フックの中では assert を投げない（プロセスのスレッドの例外になる）
+     * [m] のプロセスを `finishLocked` が終わりにするたびに（`afterFinishLocked`。`finishLocked` の末尾で、同じカーネルロックの区間の中で
+     * 呼ぶ。#1099）、勘定を記録する（#1044）。片付けの後に別の道（作っている途中のスレッドなど）がロックの外で返すのではなく、
+     * `finishLocked` が 1 回で全部返していることを、ロックを取り直した時機に頼らずに確かめる。
+     * フックはロックの中で呼ぶので、ロックを取り直さず、待たず、assert も投げない（投げると呼び出し元の片付けが飛ぶ）
      */
     private fun recordFinishes(h: Harness, m: Machine): Map<Int, FinishSnapshot> {
         val snapshots = ConcurrentHashMap<Int, FinishSnapshot>()
-        h.scheduler.hooks.afterFinish = { mm, pid ->
+        h.scheduler.hooks.afterFinishLocked = { mm, rt ->
             if (mm === m) {
-                mm.lock.withLockValue {
-                    val rt = mm.runtimes[pid]
-                    if (rt != null) {
-                        snapshots[pid] = FinishSnapshot(
+                runCatching {
+                    snapshots.compute(rt.pid) { _, prev ->
+                        FinishSnapshot(
                             rt.process.state,
                             mm.memoryAccount.usedBytes,
                             rt.memory.usedBytes,
                             rt.coreInstanceOverheadBytes,
                             rt.instances.isEmpty(),
                             rt.component == null,
+                            (prev?.calls ?: 0) + 1,
                         )
                     }
                 }
@@ -287,12 +291,13 @@ class ComponentProcessTest {
     }
 
     /**
-     * [rt] が終わりの片付けを抜けた時点で、作ったものをみな返していたこと（#1044）。[machineBefore] が `null` なら、
-     * マシンの勘定は見ない（ほかのプロセスが RAM を使い続けるとき）
+     * [rt] を `finishLocked` が終わりにした時点（同じロックの区間）で、作ったものをみな返していたこと（#1044・#1099）。
+     * [machineBefore] が `null` なら、マシンの勘定は見ない（ほかのプロセスが RAM を使い続けるとき）
      */
     private fun assertReleasedAtFinish(snapshots: Map<Int, FinishSnapshot>, rt: ProcessRuntime, machineBefore: Long?) {
-        eventually(10_000, "終わりの片付けの後のフックが呼ばれない") { snapshots.containsKey(rt.pid) }
+        eventually(10_000, "終わりの片付けの中のフックが呼ばれない") { snapshots.containsKey(rt.pid) }
         val s = snapshots.getValue(rt.pid)
+        assertEquals(1, s.calls, "finishLocked がプロセスを終わりにするのは 1 回だけ")
         assertEquals(ProcessState.KILLED, s.state)
         if (machineBefore != null) assertEquals(machineBefore, s.machineUsed, "finishLocked の後にマシンの RAM が残る")
         assertEquals(0L, s.processUsed, "finishLocked の後にプロセスの RAM が残る")
