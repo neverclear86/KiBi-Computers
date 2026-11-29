@@ -139,6 +139,12 @@ internal class ProcessRuntime(
     var waitSet: WaitSet? = null
 
     /**
+     * 区切って続けている GC の数え直し（#1095。ADR 0048 の「追記（#1095）」）。立っている間の step は、WASM を動かさずに続きを辿る。
+     * カーネルロックの中で読み書きする（中身を辿るのはプロセスのスレッドだけ）。保存しない（戻したプロセスは 0 から数える）
+     */
+    var gcRecount: PendingGcRecount? = null
+
+    /**
      * 終わりを待っているホスト側の処理（#358。[HostCompletion] のオブジェクトID → 処理）。閉じていないものは、プロセスの終わりで閉じる。
      * カーネルロックの中で読み書きする
      */

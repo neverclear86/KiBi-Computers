@@ -8,6 +8,7 @@ import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.kernel.process.ProgramCache
 import pro.ikili.kibicomputers.core.kernel.sched.Dispatcher
 import pro.ikili.kibicomputers.core.kernel.sched.FairShareGroup
+import pro.ikili.kibicomputers.core.kernel.sched.GcRecountHeapBudget
 import pro.ikili.kibicomputers.core.kernel.sched.KernelThread
 import pro.ikili.kibicomputers.core.kernel.sched.PermitPool
 import pro.ikili.kibicomputers.core.kernel.sched.WorkerPool
@@ -307,6 +308,44 @@ public class MachineScheduler private constructor(
 
     /** 前に読んでからの、数え直し 1 回の時間の最大（ナノ秒）を読み、0 に戻す（接続層の負荷試験が測る区間の始めと終わりに読む。#1063） */
     public fun takeGcRecountMaxNanos(): Long = gcRecountMaxNanos.getAndSet(0)
+
+    /**
+     * 数え直しの途中の状態が持つヒープの、サーバー全体の上限（#1095）。既定は最大ヒープの 1/8（サーバー全体の RAM の勘定の 1/4。仮の値で、確定は #251）。
+     * テストは [KernelTestHooks.gcRecountHeapLimit] で差し替える
+     */
+    internal val gcRecountHeap = GcRecountHeapBudget(limit = { hooks.gcRecountHeapLimit ?: (Runtime.getRuntime().maxMemory() / 8) })
+
+    /** 数え直しの区切りの数（数え口。#1095。区切らずに終わった数え直しは 1 つ） */
+    internal val gcRecountSlices = AtomicLong()
+
+    /** 数え直しを区切って、許可と CPU を返した回数（数え口。#1095。燃料切れの巻き戻し・譲り（[fuelUnwinds]・[fuelYields]）とは別に数える） */
+    internal val gcRecountParks = AtomicLong()
+
+    /** 途中の状態のヒープの上限（[gcRecountHeap]）に当たって、待ち点で数え直しをすぐには始められなかった回数（数え口。#1095。プロセスはその待ち点で、数えられるまで待つ。待ち点ごとに 1 回数え、試し直しは数えない） */
+    internal val gcRecountDeferrals = AtomicLong()
+
+    /** 数え直しの区切り 1 つの時間の最大（ナノ秒。#1095。許可を持って辿った時間。負荷試験が [takeGcRecountSliceMaxNanos] で読んで 0 に戻す） */
+    internal val gcRecountSliceMaxNanos = AtomicLong()
+
+    /** 数え直しの区切り 1 つの時間 [nanos] を数え口に足す（#1095） */
+    internal fun noteGcRecountSliceNanos(nanos: Long) {
+        if (nanos > gcRecountSliceMaxNanos.get()) gcRecountSliceMaxNanos.accumulateAndGet(nanos, ::maxOf)
+    }
+
+    /** [gcRecountSlices] の今の値（接続層の負荷試験が読む。#1095） */
+    public val gcRecountSliceCount: Long get() = gcRecountSlices.get()
+
+    /** [gcRecountParks] の今の値（接続層の負荷試験が読む。#1095） */
+    public val gcRecountParkCount: Long get() = gcRecountParks.get()
+
+    /** [gcRecountDeferrals] の今の値（接続層の負荷試験が読む。#1095） */
+    public val gcRecountDeferralCount: Long get() = gcRecountDeferrals.get()
+
+    /** 前に読んでからの、数え直しの区切り 1 つの時間の最大（ナノ秒）を読み、0 に戻す（接続層の負荷試験が読む。#1095） */
+    public fun takeGcRecountSliceMaxNanos(): Long = gcRecountSliceMaxNanos.getAndSet(0)
+
+    /** 前に読んでからの、途中の状態を同時に持った数え直しの数の最大を読み、今の数に戻す（接続層の負荷試験が読む。#1095） */
+    public fun takeGcRecountWalksMax(): Int = gcRecountHeap.takeMaxWalks()
 
     /** 許可の列に並んでから受け取った回数の累計（並ばずに取れた分は数えない。接続層の負荷試験が読む。#1063） */
     public val permitQueuedGrantCount: Long get() = permits.queuedGrants

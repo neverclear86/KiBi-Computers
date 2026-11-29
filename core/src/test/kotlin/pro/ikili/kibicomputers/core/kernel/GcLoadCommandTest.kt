@@ -37,7 +37,7 @@ class GcLoadCommandTest {
 
         /**
          * プロセスを動かしているワーカーがいない（カーネルロックの中で `RUNNING` でない）ときに、ロックを持ったまま [block] で数え口を読む。
-         * ワーカーは数え直しの数え口（回数・手間）をロックの外で足し、燃料の数え口を後でロックを取ってから足す（`ProcessRunner.recountGcIfDue`）。
+         * ワーカーは数え直しの数え口（回数・手間）をロックの外で足し、燃料の数え口を後でロックを取ってから足す（`ProcessRunner.startGcRecount`・`continueGcRecount`）。
          * その間はずっと `RUNNING` のままで、`RUNNING` から出るのは燃料を足すのと同じロックの中なので、ここで読んだ数え口どうしは合っている。
          * tick は進めない（待ちに入ったプロセスは、次の tick まで起きない）
          */
@@ -156,13 +156,11 @@ class GcLoadCommandTest {
     }
 
     @Test
-    fun `鎖のモードの数え直しの費用は、マシンの燃料の借りとして負の残高で読める`() = timeout(limit) {
-        // 1 tick の燃料（50 万）より、鎖を辿る 1 回の費用（手間約 10 万 × GC_RECOUNT_WORK 32 で約 320 万）が大きいので、
-        // 数え直しのたびに残高が負になる（負荷試験の「燃料の借りの最大」が頼る読み口 Machine.fuelBalance）
+    fun `鎖のモードの数え直しは区切って辿り、費用を手持ちから払って燃料を大きく借りない`() = timeout(limit) {
+        // 鎖を辿る 1 回の手間（約 10 万）× GC_RECOUNT_WORK 32 で約 320 万は、1 tick の燃料（50 万）より大きい。
+        // #1063 まではこれを 1 回で辿って借りにし、残高が約 −320 万まで下がった（負荷試験の「燃料の借りの最大」）。
+        // #1095 では 1 スライス（12.5 万）で辿れる分ずつ区切り、続きは手持ちから払うので、借りは最初の区切りの分（1 スライス）までになる
         val bigWork = 50_000L
-        var lastRecounts = 0L
-        var lastWork = 0L
-        var bigRecounts = 0L
         var lowestBalance = 0L
         run(
             listOf("l", "4096", "1"),
@@ -170,18 +168,17 @@ class GcLoadCommandTest {
             until = { r ->
                 lowestBalance = minOf(lowestBalance, r.m.fuelBalance)
                 val n = r.scheduler.gcRecounts.get()
-                val w = r.scheduler.gcRecountWork.get()
-                if (n > lastRecounts && (w - lastWork) / (n - lastRecounts) >= bigWork) bigRecounts += n - lastRecounts
-                lastRecounts = n
-                lastWork = w
-                bigRecounts >= 5
+                n >= 5 && r.scheduler.gcRecountWork.get() / n >= bigWork
             },
         ) { r ->
             // 手間はロックの外、燃料はその後でロックの中で足すので、ワーカーが足している最中でないときに読む
             val (work, fuel) = r.settled { r.scheduler.gcRecountWork.get() to r.scheduler.gcRecountFuelTotal }
             assertEquals(work * FuelCosts.GC_RECOUNT_WORK, fuel, "数え直しの燃料が手間 × GC_RECOUNT_WORK と合わない")
-            // 補充は 1 tick に 50 万までなので、借りがなければ残高は −50 万より下がらない
-            assertTrue(lowestBalance < -500_000, "燃料が借りとして負になっていない: 残高の最小 $lowestBalance")
+            // 同じ tick の中でその場で次のスライスを足せるときは、返さずに続ける（返すのは tick が進んだ・燃料がなくなったとき）
+            assertTrue(r.scheduler.gcRecountParks.get() > 0, "許可を返していない")
+            assertTrue(r.scheduler.gcRecountSlices.get() > r.scheduler.gcRecounts.get() * 10, "区切りが少ない")
+            // 補充は 1 tick に 50 万までで、借りは最初の区切りの 1 スライス（12.5 万）まで。1 回を借りにすると約 −320 万まで下がる
+            assertTrue(lowestBalance > -1_000_000, "燃料を大きく借りた: 残高の最小 $lowestBalance")
         }
     }
 

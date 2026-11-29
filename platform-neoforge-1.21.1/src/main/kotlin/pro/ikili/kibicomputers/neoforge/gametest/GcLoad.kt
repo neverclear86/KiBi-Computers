@@ -22,12 +22,15 @@ internal data class GcLoadSettings(
     val elements: Int,
     val waitMillis: Int,
     val heavyMachines: Int,
+    /** マシンの RAM の差し替え（MiB。`-PloadTestMachineRam`。#1095 の RAM を大きくした回。0 なら既定のまま） */
+    val machineRamMiB: Int = 0,
 ) {
     companion object {
         const val MACHINES_PROPERTY: String = "kibicomputers.loadTest.gcMachines"
         const val ELEMENTS_PROPERTY: String = "kibicomputers.loadTest.gcElements"
         const val WAIT_MILLIS_PROPERTY: String = "kibicomputers.loadTest.gcWaitMillis"
         const val HEAVY_MACHINES_PROPERTY: String = "kibicomputers.loadTest.gcHeavyMachines"
+        const val MACHINE_RAM_PROPERTY: String = "kibicomputers.loadTest.machineRam"
 
         /** 鎖・テーブルの段階で、待ちごとに作って捨てる配列の要素の数（約 64 KiB。鎖のコマンドは RAM の残りをこの 2 個分にする） */
         const val HEAVY_GARBAGE_ELEMENTS: Int = 4096
@@ -44,6 +47,7 @@ internal data class GcLoadSettings(
             elements = LoadSettings.intProperty(ELEMENTS_PROPERTY).takeIf { it > 0 } ?: 4096,
             waitMillis = LoadSettings.intProperty(WAIT_MILLIS_PROPERTY).takeIf { it > 0 } ?: 50,
             heavyMachines = LoadSettings.intProperty(HEAVY_MACHINES_PROPERTY).coerceAtMost(count),
+            machineRamMiB = LoadSettings.intProperty(MACHINE_RAM_PROPERTY).coerceAtLeast(0),
         )
 
         /** テーブルの段階の 1 本の要素の数: テーブルの要素の RAM が、マシンの RAM の半分に収まる数（[MAX_TABLE_ELEMENTS] まで） */
@@ -67,10 +71,17 @@ internal data class GcCounters(
     val permitWaitNanos: Long,
     val jvmGcCount: Long,
     val jvmGcMillis: Long,
+    /** 数え直しの区切りの数（#1095） */
+    val slices: Long = 0,
+    /** 数え直しを区切って許可と CPU を返した回数（#1095） */
+    val parks: Long = 0,
+    /** 途中の状態のヒープの上限に当たって、数え直しをすぐに始められず待った回数（#1095。待ち点ごとに 1 回） */
+    val deferrals: Long = 0,
 ) {
     operator fun minus(o: GcCounters): GcCounters = GcCounters(
         recounts - o.recounts, work - o.work, released - o.released, fuel - o.fuel, failures - o.failures, nanos - o.nanos,
         permitQueued - o.permitQueued, permitWaitNanos - o.permitWaitNanos, jvmGcCount - o.jvmGcCount, jvmGcMillis - o.jvmGcMillis,
+        slices - o.slices, parks - o.parks, deferrals - o.deferrals,
     )
 
     companion object {
@@ -80,6 +91,7 @@ internal data class GcCounters(
             s.gcRecountCount, s.gcRecountWorkTotal, s.gcRecountReleasedTotal, s.gcRecountFuelTotal, s.gcRecountFailureCount, s.gcRecountNanosTotal,
             s.permitQueuedGrantCount, s.permitWaitNanosTotal,
             gcBeans.sumOf { it.collectionCount.coerceAtLeast(0) }, gcBeans.sumOf { it.collectionTime.coerceAtLeast(0) },
+            s.gcRecountSliceCount, s.gcRecountParkCount, s.gcRecountDeferralCount,
         )
     }
 }
@@ -96,6 +108,8 @@ internal data class GcCounters(
  * @property peakFuelDebt 10 tick ごとに数えた、GC の台のマシンの燃料の借り（負の燃料の深さ）の最大（GC の段階でなければ -1）
  * @property minMachineRecounts GC の台ごとの、測った区間（測りはじめから終わりまで）の数え直しの回数の最小（GC の段階でなければ -1）
  * @property maxMachineRecounts [minMachineRecounts] の最大
+ * @property maxSliceNanos 測った区間の、数え直しの区切り 1 つの時間の最大（#1095。許可を持って辿った時間）
+ * @property peakWalks 測った区間の、途中の状態を同時に持った数え直しの数の最大（#1095）
  */
 internal data class GcPhaseStats(
     val machines: Int,
@@ -107,6 +121,8 @@ internal data class GcPhaseStats(
     val peakFuelDebt: Long,
     val minMachineRecounts: Long,
     val maxMachineRecounts: Long,
+    val maxSliceNanos: Long = 0,
+    val peakWalks: Int = 0,
 )
 
 /**
@@ -171,6 +187,20 @@ internal fun gcSection(info: GcRunInfo?, phases: List<PhaseResult>, fuelPerTick:
                 if (c.work > 0) String.format(Locale.ROOT, "%.1f", c.nanos.toDouble() / c.work) else "-",
                 c.released / mib, c.fuel, c.failures,
                 if (g.minMachineRecounts >= 0) "${g.minMachineRecounts} / ${g.maxMachineRecounts}" else "-",
+            ),
+        )
+    }
+    sb.append("\n| 段階 | 区切り（回 / 数え直し 1 回あたり） | 区切り 1 つの最大 | 区切って返した | 上限で待った | 途中の状態の同時の最大 |\n")
+    sb.append("| --- | --: | --: | --: | --: | --: |\n")
+    for (p in withGc) {
+        val g = p.gc!!
+        val c = g.counters
+        sb.append(
+            String.format(
+                Locale.ROOT, "| %s | %d（%s） | %.2f ms | %d | %d | %d |\n",
+                p.phase.label, c.slices,
+                if (c.recounts > 0) String.format(Locale.ROOT, "%.1f", c.slices.toDouble() / c.recounts) else "-",
+                g.maxSliceNanos / 1e6, c.parks, c.deferrals, g.peakWalks,
             ),
         )
     }
