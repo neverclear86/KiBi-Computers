@@ -49,6 +49,9 @@ internal class PermitPool(
 
     private class Node(val task: Runnable?, val key: Any?, val condition: Condition?, val group: Group) {
         var granted = false
+
+        /** 列に並んだ時刻（`System.nanoTime`。#1063。並ばずに取れた待ち手は列に入らないので、時刻を取らない） */
+        var enqueuedNanos = 0L
     }
 
     /** 組1つの待ち手と貸し出しの数（中のロックの中で読み書きする） */
@@ -115,6 +118,25 @@ internal class PermitPool(
 
     /** 今の取り残しが始まった tick（中のロックの中で読み書きする） */
     private var episodeStart = 0L
+
+    /**
+     * 列に並んでから許可を受け取った回数（数え口。#1063）。書くのは中のロックの中だけ（渡すとき。[handOffLocked]）で、
+     * 読むのはどのスレッドからでもよい。並ばずに取れた（[tryTakeLocked]）待ち手は数えず、時刻も取らない
+     */
+    @Volatile
+    var queuedGrants: Long = 0L
+        private set
+
+    /** [queuedGrants] の待ち手が列に並んでいた時間の合計（ナノ秒。数え口。#1063。書き方は [queuedGrants] と同じ） */
+    @Volatile
+    var queuedWaitNanos: Long = 0L
+        private set
+
+    /** [queuedGrants] の待ち手が列に並んでいた時間の最大（ナノ秒。#1063。[takeMaxQueuedWaitNanos] が読んで 0 に戻す） */
+    private val maxQueuedWaitNanos = AtomicLong()
+
+    /** 前に読んでからの、列で 1 回に待った時間の最大（ナノ秒）を読み、0 に戻す（#1063） */
+    fun takeMaxQueuedWaitNanos(): Long = maxQueuedWaitNanos.getAndSet(0)
 
     /** 許可を渡し終えた後に、ワーカーへ渡せなかった回数（数え口。#870。渡し直しの失敗も数える） */
     val handOffFailures: AtomicLong = AtomicLong()
@@ -446,6 +468,7 @@ internal class PermitPool(
 
     /** [node] を組の列の後ろに並べる（組が上限の内で、まだ巡回になければ巡回の後ろに入れる） */
     private fun enqueueLocked(node: Node) {
+        node.enqueuedNanos = System.nanoTime()
         val g = node.group
         g.queue.addLast(node)
         queued++
@@ -506,6 +529,10 @@ internal class PermitPool(
         g.held++
         if (g.queue.isNotEmpty() && g.held < perGroupLimit) rotation.addLast(g) else g.inRotation = false
         next.granted = true
+        val waited = System.nanoTime() - next.enqueuedNanos
+        queuedGrants++
+        queuedWaitNanos += waited
+        if (waited > maxQueuedWaitNanos.get()) maxQueuedWaitNanos.accumulateAndGet(waited, ::maxOf)
         if (next.condition != null) {
             next.condition.signal()
             return null
