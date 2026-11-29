@@ -11,6 +11,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
+import pro.ikili.kibicomputers.core.runtime.fuel.FuelCosts
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 import java.time.Duration
 import org.junit.jupiter.api.assertTimeoutPreemptively as timeout
@@ -116,7 +117,34 @@ class GcLoadCommandTest {
         ) { r ->
             // 辿った手間の平均は、鎖の全部（手間約 10 万）に近い（数え直しの多くが鎖を伸ばした後のもの）
             assertTrue(r.scheduler.gcRecountWork.get() / r.scheduler.gcRecounts.get() >= bigWork / 2, "手間 ${r.scheduler.gcRecountWork.get()}")
-            assertTrue(r.m.fuelBalance <= 500_000_000)
+        }
+    }
+
+    @Test
+    fun `鎖のモードの数え直しの費用は、マシンの燃料の借りとして負の残高で読める`() = timeout(limit) {
+        // 1 tick の燃料（50 万）より、鎖を辿る 1 回の費用（手間約 10 万 × GC_RECOUNT_WORK 32 で約 320 万）が大きいので、
+        // 数え直しのたびに残高が負になる（負荷試験の「燃料の借りの最大」が頼る読み口 Machine.fuelBalance）
+        val bigWork = 50_000L
+        var lastRecounts = 0L
+        var lastWork = 0L
+        var bigRecounts = 0L
+        var lowestBalance = 0L
+        run(
+            listOf("l", "4096", "1"),
+            fuelPerTick = 500_000,
+            until = { r ->
+                lowestBalance = minOf(lowestBalance, r.m.fuelBalance)
+                val n = r.scheduler.gcRecounts.get()
+                val w = r.scheduler.gcRecountWork.get()
+                if (n > lastRecounts && (w - lastWork) / (n - lastRecounts) >= bigWork) bigRecounts += n - lastRecounts
+                lastRecounts = n
+                lastWork = w
+                bigRecounts >= 5
+            },
+        ) { r ->
+            assertEquals(r.scheduler.gcRecountWork.get() * FuelCosts.GC_RECOUNT_WORK, r.scheduler.gcRecountFuelTotal, "数え直しの燃料が手間 × GC_RECOUNT_WORK と合わない")
+            // 補充は 1 tick に 50 万までなので、借りがなければ残高は −50 万より下がらない
+            assertTrue(lowestBalance < -500_000, "燃料が借りとして負になっていない: 残高の最小 $lowestBalance")
         }
     }
 

@@ -94,7 +94,7 @@ internal data class GcCounters(
  * @property maxPermitWaitNanos 測った区間の、許可の列で 1 回に待った時間の最大
  * @property peakPermitWaiting 10 tick ごとに数えた、許可の列に並んでいる待ち手の数の最大
  * @property peakFuelDebt 10 tick ごとに数えた、GC の台のマシンの燃料の借り（負の燃料の深さ）の最大（GC の段階でなければ -1）
- * @property minMachineRecounts GC の台ごとの、段階に入ってからの数え直しの回数の最小（GC の段階でなければ -1）
+ * @property minMachineRecounts GC の台ごとの、測った区間（測りはじめから終わりまで）の数え直しの回数の最小（GC の段階でなければ -1）
  * @property maxMachineRecounts [minMachineRecounts] の最大
  */
 internal data class GcPhaseStats(

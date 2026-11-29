@@ -1163,6 +1163,12 @@ internal class LoadRun(
 
         /** GC の段階（#1063）で、GC のコマンドを打ち込んでからの、この台の数え直しの回数（マシンがなければ 0） */
         fun gcRecountsSincePhase(): Long = (case.computer.machine?.gcRecountCount ?: 0L) - gcRecountsAtPhase
+
+        /** GC の段階（#1063）の測りはじめの、この台の数え直しの回数 */
+        var gcRecountsAtMeasure = 0L
+
+        /** GC の段階（#1063）の測った区間（測りはじめから）の、この台の数え直しの回数の増分（マシンがなければ 0） */
+        fun gcRecountsSinceMeasure(): Long = (case.computer.machine?.gcRecountCount ?: 0L) - gcRecountsAtMeasure
     }
 
     /**
@@ -2951,17 +2957,19 @@ internal class LoadRun(
     private fun setUpGc(p: LoadPhase) {
         val gc = settings.gc ?: fail("the GC phases need -PloadTestOs=${LoadOs.STANDARD_GC.id}")
         stopGc()
-        if (p == LoadPhase.GC_CHAIN) gcInfo = heavyInfo(gc)
-        val tables = gcInfo?.tableElements ?: 0
-        gcCommand = when (p) {
-            LoadPhase.GC_CONTROL -> "gc c 0 ${gc.waitMillis}"
-            LoadPhase.GC_CHURN -> "gc c ${gc.elements} ${gc.waitMillis}"
-            LoadPhase.GC_CHURN_FUEL -> "gc f ${gc.elements}"
-            LoadPhase.GC_CHAIN -> "gc l ${GcLoadSettings.HEAVY_GARBAGE_ELEMENTS} ${gc.waitMillis}"
-            else -> "gc t $tables ${GcLoadSettings.HEAVY_GARBAGE_ELEMENTS} ${gc.waitMillis}"
-        }
-        val set = gcSet(p)
         deferUntilGcStopped {
+            // 前の段階の GC のコマンドが終わって、捨てる前の配列と前借りが勘定から消えてから、最悪の手間の台数を決める
+            // （Ctrl+C を送った直後に読むと、前の段階の量が入り、A・B の回で台数がそろう保証がない）
+            if (p == LoadPhase.GC_CHAIN) gcInfo = heavyInfo(gc)
+            val tables = gcInfo?.tableElements ?: 0
+            gcCommand = when (p) {
+                LoadPhase.GC_CONTROL -> "gc c 0 ${gc.waitMillis}"
+                LoadPhase.GC_CHURN -> "gc c ${gc.elements} ${gc.waitMillis}"
+                LoadPhase.GC_CHURN_FUEL -> "gc f ${gc.elements}"
+                LoadPhase.GC_CHAIN -> "gc l ${GcLoadSettings.HEAVY_GARBAGE_ELEMENTS} ${gc.waitMillis}"
+                else -> "gc t $tables ${GcLoadSettings.HEAVY_GARBAGE_ELEMENTS} ${gc.waitMillis}"
+            }
+            val set = gcSet(p)
             for (c in set) {
                 c.gcRecountsAtPhase = c.case.computer.machine?.gcRecountCount ?: 0L
                 c.unwindsAtPhase = c.case.computer.machine?.fuelUnwindCount ?: 0L
@@ -3053,6 +3061,7 @@ internal class LoadRun(
         scheduler.takeGcRecountMaxNanos()
         scheduler.takePermitWaitMaxNanos()
         gcAtMeasure = GcCounters.read(scheduler)
+        for (c in gcActive) c.gcRecountsAtMeasure = c.case.computer.machine?.gcRecountCount ?: 0L
         gcPeakPermitWaiting = 0
         gcPeakFuelDebt = 0
     }
@@ -3071,7 +3080,7 @@ internal class LoadRun(
         val at = gcAtMeasure ?: return
         val scheduler = scheduler()
         val gcPhase = gcTypedTick >= 0 && p.name.startsWith("GC_")
-        val recounts = if (gcPhase) gcActive.map { it.gcRecountsSincePhase() } else emptyList()
+        val recounts = if (gcPhase) gcActive.map { it.gcRecountsSinceMeasure() } else emptyList()
         endGc = GcPhaseStats(
             machines = if (gcPhase) gcActive.size else 0,
             command = if (gcPhase) gcCommand else "",
@@ -3087,7 +3096,7 @@ internal class LoadRun(
 
     /**
      * GC の段階の終わりの確かめ: GC の台が全部まだ動いていて（RAM の不足などで GC のコマンドが落ちてプロンプトに戻っていない）、
-     * 数え直しの不具合がなく、インタプリタに回していない（速さが変わる）。数え直す段階は、台ごとに 1 回以上数え直した。対照は数え直さない
+     * 数え直しの不具合がなく、インタプリタに回していない（速さが変わる）。数え直す段階は、台ごとに、測った区間の中で 1 回以上数え直した。対照は数え直さない
      */
     private fun verifyGc(p: LoadPhase) {
         for (c in gcActive) {
@@ -3101,7 +3110,7 @@ internal class LoadRun(
         if (p == LoadPhase.GC_CONTROL) {
             if (stats.counters.recounts != 0L) fail("the control phase should not recount: $stats")
         } else if (stats.minMachineRecounts <= 0) {
-            fail("every GC machine should recount in the $p phase: $stats")
+            fail("every GC machine should recount in the measured window of the $p phase: $stats")
         }
     }
 
