@@ -326,4 +326,27 @@ class AsyncifyFuelEstimateTest {
         // 正しい位置なら変換できる
         transform(metered.sites)
     }
+
+    @Test
+    fun `燃料の確かめの位置の中身が確かめの形でなければ、変換できないとして断る`() {
+        // 待ち点（w.wait の呼び出し）を含む利用者の if を持つ止まりうる関数 run: `if (w.wait()) { w.wait(); drop }`
+        val b = WasmBinary()
+        val wait = b.importFunc("w", "wait", emptyList(), listOf(i32))
+        b.mutableI64Global(0)
+        val run = b.func(emptyList(), listOf(i32), WasmBinary.code(0x10, wait, 0x04, 0x40, 0x10, wait, 0x1A, 0x0B, 0x41, 7))
+        b.exportFunc("run", run)
+        val m = FuelInjector.inject(b.build())
+        val ifs = Parser.parse(m.bytes).codeSection().getFunctionBody(0).instructions().filter { it.opcode() == OpCode.IF }
+        assertEquals(2, ifs.size)
+        // 1 つ目は入口の燃料の確かめ（挿入が位置を返す）。2 つ目が利用者の if。位置は関数の本体の先頭からのバイト数
+        val entryCheck = m.sites.checks!![0].single()
+        val bodyStart = ifs[0].address() - entryCheck
+        val userIf = ifs[1].address() - bodyStart
+        fun transform(sites: FuelSites) = Asyncify.transform(m.bytes, setOf("w.wait"), Instrumentation.YIELD_IMPORT, m::originalFunc, fuelSites = sites)
+        // 位置が if で命令の先頭でも、中身が挿入の出す形（残りを読む・燃料切れの呼び出し・残りに書く）でなければ断る
+        val wrongBody = assertThrows<AsyncifyUnsupported> { transform(FuelSites(m.sites.charges, checks = arrayOf(intArrayOf(userIf)))) }
+        assertTrue(wrongBody.message!!.contains("確かめの形でない"), wrongBody.message)
+        // 正しい位置なら変換でき、確かめを畳む
+        assertEquals(1, transform(m.sites).foldedChecks)
+    }
 }

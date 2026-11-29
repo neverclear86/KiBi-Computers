@@ -154,10 +154,8 @@ class AsyncifyLivenessTest {
         // 本番は畳む形（上のテスト）。畳まない形（確かめの位置を渡さない）は、測って比べるために残している（#338）
         val expected = reference()
         val metered = FuelInjector.inject(resource("lua.wasm"))
-        val unfolded = Asyncify.transform(
-            metered.bytes, WasiP1.WAIT_IMPORTS, Instrumentation.YIELD_IMPORT, metered::originalFunc,
-            debug = AsyncifyDebug.POISON_UNSAVED, fuelSites = metered.sites.withoutChecks(),
-        )
+        // 畳む効果だけを比べるので、2 つとも同じデバッグの形（NONE。POISON_UNSAVED は退避しないローカルごとに `const` と `local.set` を足してコードが増える）で変換する
+        val unfolded = Asyncify.transform(metered.bytes, WasiP1.WAIT_IMPORTS, Instrumentation.YIELD_IMPORT, metered::originalFunc, fuelSites = metered.sites.withoutChecks())
         assertEquals(0, unfolded.foldedChecks)
         val folded = Asyncify.transform(metered.bytes, WasiP1.WAIT_IMPORTS, Instrumentation.YIELD_IMPORT, metered::originalFunc, fuelSites = metered.sites)
         assertTrue(folded.yieldSites > 1000, "${folded.yieldSites}")
@@ -166,7 +164,12 @@ class AsyncifyLivenessTest {
         assertTrue(folded.normalRuns < unfolded.normalRuns, "${folded.normalRuns} / ${unfolded.normalRuns}")
         assertTrue(folded.codeAfter < unfolded.codeAfter, "${folded.codeAfter} / ${unfolded.codeAfter}")
         assertTrue(folded.savedLocals <= unfolded.savedLocals, "${folded.savedLocals} / ${unfolded.savedLocals}")
-        val out = runUnwinding(EndiveRuntime(compile = false).load(unfolded.bytes), grant = 20_000)
+        // 畳まない形でも、退避しないローカルを壊した値に差し替えて（POISON_UNSAVED）、燃料切れのたびに巻き戻して出力が同じことを確かめる
+        val poisoned = Asyncify.transform(
+            metered.bytes, WasiP1.WAIT_IMPORTS, Instrumentation.YIELD_IMPORT, metered::originalFunc,
+            debug = AsyncifyDebug.POISON_UNSAVED, fuelSites = metered.sites.withoutChecks(),
+        )
+        val out = runUnwinding(EndiveRuntime(compile = false).load(poisoned.bytes), grant = 20_000)
         assertEquals(expected, out.first)
         println("畳まない形: 巻き戻し ${out.second} 回、退避した値の数の最大 ${out.third}")
     }
