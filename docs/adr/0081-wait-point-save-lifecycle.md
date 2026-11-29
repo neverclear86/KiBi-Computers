@@ -81,7 +81,7 @@ fsync は中身の大きさによらず時間がかかる（開発機の D: ド�
 - **判定は handle（止めたときの台）で読む**: 取り出しは slot の今の台から取るので、電源を入れ直した直後は別の台（起動中で TRANSIENT）になりうる。今の台の判定で決めると `tick` の判定（handle）と食い違う
 - **取り直しは1回だけで、写しが取れたら取り直さない**: 窓は数ロック分の長さで、読み直しの前に閉じることがある（そのときに 0 にすると直らない）ので1回取り直す。`null` の取り出しはロックの中で何も変えずに返るので、もう一度呼んでも安全。写しを返した取り出しは差分の基準などを進めているので、二度は取らない
 - 窓は1回の起こしにつき1度で閉じる（止めている間は燃料待ちの起こしがない）。`NOT_READY` は予算を使わないので、1 tick の書き込みが予算 + 1 以下で、一巡の tick 数の検査の式も変わらない
-- **止めてからの tick 数が上限の台が窓に当たったとき**: `Quiesced.age` は予算待ちの間も進むので、定常状態（台数が `autosaveQuiesceTicks × 予算` を超える。既定なら 64 台超）の列の後ろの台は、書く番が来た時点で `age == autosaveQuiesceTicks` になる。その台が窓に当たって `NOT_READY` を返すと、同じ tick の「飛ばす」段（`age >= autosaveQuiesceTicks` かつ READY でない）にそのまま掛かり、次の tick に取り直せない。そこで、その tick の「書く」段で `NOT_READY` を返した台には `hitWindow` を立て、「飛ばす」段はそれを見て外さず、次の tick に取り直させる。延ばすのは窓に当たるたびに 1 tick で、1 台につき合計 `autosaveQuiesceTicks` tick まで（窓に当たり続ける台でも周期は終わり、飛ばした台は次の周期の先頭に回る）。書く段の前に READY でなかった台（本当に待っている台）は延ばさない
+- **止めてからの tick 数が上限の台が窓に当たったとき**: `Quiesced.age` は予算待ちの間も進むので、定常状態（列が `autosaveQuiesceTicks` tick の間に書ききれない。止める上限は `autosaveQuiesceTicks × 予算` 回で、既定（`autosaveQuiesceTicks` 4・`autosaveWritesPerTick` 4。ADR 0084）なら 16 回なので、回数 1 の台で 16 台超、ID を振る回数 2 の台で 8 台超）の列の後ろの台は、書く番が来た時点で `age == autosaveQuiesceTicks` になる。その台が窓に当たって `NOT_READY` を返すと、同じ tick の「飛ばす」段（`age >= autosaveQuiesceTicks` かつ READY でない）にそのまま掛かり、次の tick に取り直せない。そこで、その tick の「書く」段で `NOT_READY` を返した台には `hitWindow` を立て、「飛ばす」段はそれを見て外さず、次の tick に取り直させる。延ばすのは窓に当たるたびに 1 tick で、1 台につき合計 `autosaveQuiesceTicks` tick まで（窓に当たり続ける台でも周期は終わり、飛ばした台は次の周期の先頭に回る）。書く段の前に READY でなかった台（本当に待っている台）は延ばさない
 - 待機点・スケジューラの判定は変えない（窓をなくすのは熱い道の変更で、PR #1036 が採らなかった）。取り直した回数は `ServerMachines.Stats.autosaveTransientRetries`（負荷試験の出力にも出す）
 - 1.20.1 には今この自動保存の経路がない。移植のときに同じ `AutosaveCapture` を通す
 
