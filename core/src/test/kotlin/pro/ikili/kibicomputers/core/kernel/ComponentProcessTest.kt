@@ -264,15 +264,15 @@ class ComponentProcessTest {
         val lockHeld: Boolean,
     )
 
+    /** [recordFinishes] のフックの中で出た例外（pid ごと） */
+    private val recordErrors = ConcurrentHashMap<Int, Throwable>()
+
     /**
      * [m] のプロセスを `finishLocked` が終わりにするたびに（`afterFinishLocked`。`finishLocked` の末尾で、同じカーネルロックの区間の中で
      * 呼ぶ。#1099）、勘定を記録する（#1044）。片付けの後に別の道（作っている途中のスレッドなど）がロックの外で返すのではなく、
      * `finishLocked` が 1 回で全部返していることを、ロックを取り直した時機に頼らずに確かめる。
      * フックはロックの中で呼ぶので、ロックを取り直さず、待たず、assert も投げない（投げると呼び出し元の片付けが飛ぶ）
      */
-    /** [recordFinishes] のフックの中で出た例外（pid ごと） */
-    private val recordErrors = ConcurrentHashMap<Int, Throwable>()
-
     private fun recordFinishes(h: Harness, m: Machine): Map<Int, FinishSnapshot> {
         val snapshots = ConcurrentHashMap<Int, FinishSnapshot>()
         h.scheduler.hooks.afterFinishLocked = { mm, rt ->
