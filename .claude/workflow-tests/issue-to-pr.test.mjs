@@ -1750,6 +1750,49 @@ test('#1010 報告: CI が通っていなければ、先頭のコミットは「
   assert.match(r.promptOf('report'), /結論: 人の確認が必要/)
 })
 
+test('#1010 報告: 最後のラウンドの指摘を直して push したが、レビューし直していない先頭は「不明」と書く（途中のラウンドの直しは、次のラウンドでレビューするので書く）', async () => {
+  const PUSHED = { pushed: true, summary: 'ok', gradleStillRunning: false, runningLogs: [] }
+  // 2 ラウンドとも指摘があり、2 回目の直しはレビューし直さない
+  const last = await run({
+    ci: [{ ...OK_CI, headSha: sha('1') }, { ...OK_CI, headSha: sha('2') }, { ...OK_CI, headSha: sha('3') }],
+    review: [{ findings: [FINDING] }, { findings: [FINDING] }],
+    verify: [{ confirmed: [0], notes: '' }, { confirmed: [0], notes: '' }],
+    fix: [PUSHED, PUSHED],
+  })
+  const p = last.promptOf('report')
+  assert.ok(p.includes('- 先頭のコミット: `不明`'))
+  assert.ok(!p.includes(sha('3')))
+  // 1 回目の直しのあとのラウンドでレビューして指摘がなければ、そのときの先頭を書く
+  const mid = await run({
+    ci: [{ ...OK_CI, headSha: sha('1') }, { ...OK_CI, headSha: sha('2') }],
+    review: [{ findings: [FINDING] }, { findings: [] }],
+    verify: [{ confirmed: [0], notes: '' }],
+    fix: [PUSHED],
+  })
+  assert.ok(mid.promptOf('report').includes(`- 先頭のコミット: \`${sha('2')}\``))
+})
+
+test('#1010 スタック: 遅らせた報告（下の段が waitStackTop を待った後）にも、CI 待ちの時点の先頭を書き、その間に進んだ先頭（stack-detect の headRefOid）は書かない', async () => {
+  const later = sha('9')
+  const low = { ...LOWER, pr: 906, branch: 'issue-904-x', headSha: later }
+  const up = { ...TOP, pr: 907, branch: 'issue-905-y', baseRef: 'issue-904-x', headSha: later }
+  const members = [low, up]
+  const r = await run({
+    select: [{ issues: TWO_ISSUES }],
+    implement: prompt => prompt.includes('Issue #904') ? IMPL : UPPER_IMPL,
+    ci: prompt => ({ ...OK_CI, headSha: prompt.includes('906') ? sha('1') : sha('2') }),
+    'stack-detect': prompt => ({ stackNumber: 925, members, baseRef: prompt.includes('PR #907') ? 'issue-904-x' : 'main' }),
+    'stack-check': () => ({ stackNumber: 925, members, baseRef: 'issue-904-x' }),
+  }, { issues: [904, 905] })
+  const reports = Object.fromEntries(r.promptsOf('report').map(x => [x.opts.label, x.prompt]))
+  const lower = reports['report:906']
+  const upper = reports['report:907']
+  assert.ok(lower && upper)
+  assert.ok(lower.includes(`- 先頭のコミット: \`${sha('1')}\``))
+  assert.ok(upper.includes(`- 先頭のコミット: \`${sha('2')}\``))
+  assert.ok(!lower.includes(later) && !upper.includes(later))
+})
+
 // ---- 作業場所と片付け（#936） ----
 const SAME_ISSUE_UPPER = { ...IMPL, pr: 907, branch: 'issue-904-up', worktree: 'D:/KiBi/.worktrees/issue-904', baseRef: 'issue-904-low' }
 const SAME_ISSUE_STACK = stackOf({ ...LOWER, pr: 900, branch: 'issue-904-low' }, { ...TOP, pr: 907, branch: 'issue-904-up', baseRef: 'issue-904-low' })

@@ -1807,7 +1807,9 @@ async function report(info, r) {
   const ciState = !r.ci ? 'CI の確認に失敗' : r.ci.passed ? 'CI 通過' : `CI 失敗（${r.ci.failingChecks.join(', ')}）`
   // レビューと CI が見た先頭のコミット（#1010）。最後に CI が通った先頭（CI 待ちがチェックの前後で同じと確かめた値）だけを書く。
   // 投稿のときに読むと、その間に上の段の取り込み（stack-sync。字面で解いた衝突を含みうる）や人の push が入った先頭まで「レビュー済み」になる
-  const reviewedHead = (r.ci?.passed && sha40(r.ci.headSha)) || '不明'
+  // 最後のラウンドの指摘を直して push したとき（fixedUnreviewed）の先頭は、その直しをレビューし直していないので「不明」にする
+  // （書くと、後の下の段の判定が、レビューしていない直しのコミットまでレビュー済みとして通す）
+  const reviewedHead = (r.ci?.passed && !fixedUnreviewed.length && sha40(r.ci.headSha)) || '不明'
   const ready = r.ready
   const merged = r.merge?.status === 'merged'
   const mergeState = r.merge
