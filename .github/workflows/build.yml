@@ -146,6 +146,11 @@ jobs:
           path: ~/.gradle/kibicomputers/downloads
           key: wasm-sources-${{ hashFiles('gradle/lua.properties') }}
 
+      # テストの段の前の時刻（#1000）。これより前に始まった testsuite は、ビルドキャッシュから戻った古い結果とみなす
+      # （core を変えない run では、組 1 の :core:test がキャッシュから戻り、XML も前の回のものが復元される）
+      - name: Record the start of core tests
+        run: echo "KIBI_CORE_TEST_START=$(date -u +%s)" >> "$GITHUB_ENV"
+
       # core のテストが固まったとき（デッドロック型の不安定さ）に、ジョブの上限（6 時間）でキャンセル扱いにならないよう上限を付ける。
       # 段のタイムアウトは失敗扱いなので、下の upload の段が動く。
       # ランナーは 4 vCPU なので、組の中は JVM 1 本で回す（組どうしは別のマシンで干渉しない）。
@@ -176,6 +181,28 @@ jobs:
           count=$((parallel + serial))
           echo "core のテスト（組 ${{ matrix.shard }}/${{ strategy.job-total }}）: ${count} 件（test ${parallel}・testSerial ${serial}）" | tee -a "$GITHUB_STEP_SUMMARY"
           test "$count" -gt 0
+
+      # クラスごとの秒数（#1000。組分けの目安 heavyTestClassSeconds を CI の Linux の実測で直すため）。
+      # 上位を Step Summary に出し、全クラスの JSON を artifact test-timings-core-<k>-attempt-<n> に残す
+      # （test-reports- で始めない。失敗のときの artifact と、集約の build のジョブのまとめに混ざらないように）。
+      # キャッシュから戻ったクラスは秒数に入れない。複数の run は `node .github/scripts/core-test-timings.mjs aggregate <dir>` でまとめる。
+      # 測るための段なので、この段の失敗はジョブの結果に入れない
+      - name: Record test timings
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          node .github/scripts/core-test-timings.mjs record --start "$KIBI_CORE_TEST_START" \
+            --shard "${{ matrix.shard }}/${{ strategy.job-total }}" --out "core-test-timings-${{ matrix.shard }}.json" \
+            core/build/test-results/test core/build/test-results/testSerial | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload test timings
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-timings-core-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: core-test-timings-${{ matrix.shard }}.json
+          if-no-files-found: warn
+          retention-days: 14
 
       - name: Mark the root of test reports
         if: failure() || cancelled()

@@ -2934,7 +2934,17 @@ public class Machine private constructor(
                 fuelWaiters.remove(rt)
                 continue
             }
-            if (!hasFuel && !rt.process.unmetered) continue
+            if (!hasFuel && !rt.process.unmetered) {
+                // 譲って列に並んだスレッドを持つ待ち手（#1085）は、起こせないまま次の tick の補充までスレッドを持って待つので、ここで燃料待ちに数える
+                // （起こされた後に取れなかったときだけ数えると、tick をまたぐ待ちが数え口と状態に出ない）
+                if (rt.fuelQueuedYield && !rt.fuelQueuedYieldCounted) {
+                    rt.fuelQueuedYieldCounted = true
+                    queuedYieldFuelBlocks++
+                    scheduler.fuelBlockingWaits.incrementAndGet()
+                    rt.process.state = ProcessState.WAITING_FUEL
+                }
+                continue
+            }
             if (rt.fuelWaitThreadless && rt.thread != null) {
                 // 燃料待ちに入った step のスレッドがまだ外れていない（#956）: ここで起こすと、CPU の待ち行列に入るのはスレッドが外れてから
                 // （pendingSchedule）になり、列で後ろの待ち手に先を越される。この待ち手から後ろは列に残し、スレッドが外れたら続きを起こす
@@ -2945,6 +2955,7 @@ public class Machine private constructor(
             }
             fuelWaiters.remove(rt)
             rt.fuelWaitBehindCpu = false
+            rt.fuelQueuedYield = false
             woken++
             if (rt.fuelWaitThreadless) {
                 rt.fuelWaitThreadless = false
@@ -2973,9 +2984,25 @@ public class Machine private constructor(
 
     /**
      * 燃料待ちを起こすのが待ち手で止まっているか（#956）。止まっている間、その待ち手から後ろはまだ CPU の待ち行列にいないので、
-     * スライスを使い切って譲ったスレッドを持つ待ち手は、燃料を取り直さずに燃料待ちの列の後ろに並ぶ（ProcessRunner の acquireCpu）。カーネルロックの中で呼ぶ
+     * スライスを使い切って譲ったスレッドを持つ待ち手は、CPU を返す前に燃料待ちの列の後ろに並ぶ（ProcessRunner の onFuelExhausted。#1085）。カーネルロックの中で呼ぶ
      */
     internal fun isFuelWakeBlockedLocked(): Boolean = fuelWakeBlockedBy != null
+
+    /** 譲って燃料待ちの列に並んだスレッドを持つ待ち手を、起こせないまま燃料待ちに数えた回数（#1085。カーネルロックの中で足す。テスト用） */
+    private var queuedYieldFuelBlocks = 0L
+
+    /** [queuedYieldFuelBlocks] の今の値（#1085。テスト用） */
+    internal val queuedYieldFuelBlockCount: Long get() = lock.withLockValue { queuedYieldFuelBlocks }
+
+    /** 譲るとき、CPU を返す前に燃料待ちの列へ並んだ回数（#1085。カーネルロックの中で足す。テスト用） */
+    private var yieldQueues = 0L
+
+    /** [yieldQueues] の今の値（#1085。テスト用） */
+    internal val yieldQueueCount: Long get() = lock.withLockValue { yieldQueues }
+
+    internal fun countYieldQueueLocked() {
+        yieldQueues++
+    }
 
     /** 燃料待ちを起こすのを止めている待ち手の pid（いなければ null。#956。テスト用） */
     internal val fuelWakeBlockedPid: Int? get() = lock.withLockValue { fuelWakeBlockedBy?.pid }

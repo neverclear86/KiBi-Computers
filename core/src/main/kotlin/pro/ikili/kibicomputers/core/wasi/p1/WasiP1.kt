@@ -21,6 +21,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmMemory
 import pro.ikili.kibicomputers.core.runtime.WasmMemoryAccessException
 import pro.ikili.kibicomputers.core.runtime.WasmModule
+import pro.ikili.kibicomputers.core.runtime.WasmStateException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
 import pro.ikili.kibicomputers.core.runtime.WasmValueType
@@ -311,8 +312,13 @@ internal class WasiP1Driver(private val module: WasmModule) : SnapshotCapableDri
      */
     override fun capturePayload(rt: ProcessRuntime, mode: StateCaptureMode): AbiPayload? {
         if (rt.instances.size > 1) return null
-        val instance = rt.instances.firstOrNull()?.captureState(mode)
         val process = rt.process
+        // 巻き戻しで GC のオブジェクトなどの参照を退避した（#1059）: 参照は保存できない（GC のオブジェクトは保存をまたがない。ADR 0082）。
+        // 可変の GC 参照のグローバルと同じく、保存の写しの中でこのプロセスを殺す。null の参照だけなら退避先は空で、今までどおり保存できる
+        process.asyncStack?.heldRefs?.takeIf { it > 0 }?.let {
+            throw WasmStateException("待ち点をまたいで GC のオブジェクトなどの参照を $it 個持っている")
+        }
+        val instance = rt.instances.firstOrNull()?.captureState(mode)
         val stack = process.asyncStack?.toLongArray() ?: LongArray(0)
         if (instance == null && stack.isNotEmpty()) return null
         val source = rt.program.moduleSource

@@ -460,7 +460,28 @@ public interface WasmAsyncStack {
 
     /** 最後に積んだ値を取り出す。空なら例外を投げる */
     public fun pop(): Long
+
+    /**
+     * null でない参照 [value]（GC のオブジェクトなど。#1059）を1つ積む。値（[push]）とは別の後入れ先出しの並び。上限を超えたら例外を投げる。
+     * 既定は対応しない（例外）。参照の退避の import（[WasmAsync.PUSH_REF]）を持つモジュールだけが呼ぶ
+     */
+    public fun pushRef(value: Any) {
+        throw UnsupportedOperationException("この退避先は参照を積めない")
+    }
+
+    /** 最後に積んだ参照を取り出す。空なら例外を投げる（#1059） */
+    public fun popRef(): Any {
+        throw UnsupportedOperationException("この退避先は参照を積めない")
+    }
+
+    /**
+     * 積んでいる参照の写し（#1059。GC のオブジェクトの勘定を数え直すときの根。下から順）。待ち点（WASM のスタックが空）で、
+     * WASM を動かしているスレッドから呼ぶ
+     */
+    public fun refRoots(): Array<Any?> = EMPTY_REFS
 }
+
+private val EMPTY_REFS = arrayOfNulls<Any>(0)
 
 /** 待機点への変換をかけたモジュールが使う名前（#329）。カーネルの内部のもので、プレイヤーには見せない。 */
 @ApiStatus.Internal
@@ -494,4 +515,18 @@ public object WasmAsync {
     /** [FUEL] の型（[WasmFuel.IMPORT_TYPE] と同じ `(i64) -> (i64)`） */
     @JvmField
     public val FUEL_TYPE: WasmFunctionType = WasmFuel.IMPORT_TYPE
+
+    /**
+     * null でない参照（any・extern の階層の GC のオブジェクト）を1つ積む import の名前（#1059）。型は `(anyref) -> ()`。
+     * any・extern の階層の参照を待ち点をまたいで持つ止まりうる関数があるモジュールだけが持つ（[PUSH]・[POP] と組で）。
+     * ランタイムは [WasmAsyncStack.pushRef] につなぐ
+     */
+    public const val PUSH_REF: String = "async_push_ref"
+
+    /** [PUSH_REF] で積んだ参照を1つ取り出す import の名前（#1059）。型は `() -> (anyref)`。ランタイムは [WasmAsyncStack.popRef] につなぐ */
+    public const val POP_REF: String = "async_pop_ref"
+
+    /** 予約した import の名前（プログラムが同じ名前を使っていたら、変換が断る） */
+    @JvmField
+    public val RESERVED_IMPORTS: Set<String> = setOf(PUSH, POP, FUEL, PUSH_REF, POP_REF)
 }

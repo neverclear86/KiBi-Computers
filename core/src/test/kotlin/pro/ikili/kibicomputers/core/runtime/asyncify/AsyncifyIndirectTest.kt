@@ -220,12 +220,10 @@ class AsyncifyIndirectTest {
             assertTrue(java.util.Collections.indexOfSubList(tableSection, form.bytes) >= 0, "$name: テーブルのセクションが $tableSection")
             assertEquals(IndirectNarrowing.NARROWED, Asyncify.indirectNarrowing(wasm), name)
             assertEquals(emptySet<String>(), exports(wasm), name)
-            // 型付きの参照型のテーブルを持つモジュールは、止まりうる関数があると変換が断る（型付きの参照型に未対応）ので、解析だけを見る
-            if (form.bytes[0] != 0x63) {
-                val result = Asyncify.transform(wasm, setOf("w.wait"))
-                assertEquals(1, result.instrumented, name)
-                assertEquals(7L, run(result.bytes), name)
-            }
+            // 型付きの参照型のテーブルを持つモジュールも変換する（#1059）
+            val result = Asyncify.transform(wasm, setOf("w.wait"))
+            assertEquals(1, result.instrumented, name)
+            assertEquals(7L, run(result.bytes), name)
             // 同じ形で $f の参照を取れば、止まりうる
             assertEquals(setOf("run"), exports(module("(elem declare func \$f)", table = form.elem, tables = form.tables)), name)
         }

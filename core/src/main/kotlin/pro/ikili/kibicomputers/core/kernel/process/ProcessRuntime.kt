@@ -168,6 +168,17 @@ internal class ProcessRuntime(
     var fuelWaitBehindCpu: Boolean = false
 
     /**
+     * スライスを使い切って譲ったスレッドを持つ待ち手が、CPU を返す前に燃料待ちの列へ並んでいる間（#1085。ProcessRunner の `onFuelExhausted`）。
+     * 燃料がなくて待っているのではないので、並んだ時点では `WAITING_FUEL` にも `fuelBlockingWaits` にも入れないが、起こす側が燃料がなくて
+     * 起こせなかったときは、次の tick の補充までスレッドを持ったまま燃料を待つので、そこで数える（[Machine.wakeFuelWaitersLocked]）。
+     * カーネルロックの中で読み書きする
+     */
+    var fuelQueuedYield: Boolean = false
+
+    /** [fuelQueuedYield] の待ちを、燃料待ちとして数え済み（`WAITING_FUEL` にして `fuelBlockingWaits` に足した）。カーネルロックの中で読み書きする */
+    var fuelQueuedYieldCounted: Boolean = false
+
+    /**
      * 燃料切れで巻き戻すよう頼んだ（#339）。step の中でだけ立つ（ドライバーが [ProcessContext.takeFuelUnwind] で消す）。
      * プロセスのスレッドだけが読み書きする
      */
