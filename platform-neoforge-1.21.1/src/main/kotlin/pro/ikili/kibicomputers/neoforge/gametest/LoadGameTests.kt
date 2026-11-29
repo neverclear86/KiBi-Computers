@@ -122,7 +122,7 @@ object LoadGameTests {
             for (count in pasteCounts) {
                 tests += TestFunction(
                     "kibicomputers_claim_paste_$count", "loadgametests.claim_paste_$count", "$MEASURE_NAMESPACE:${SmokeGameTests.EMPTY}",
-                    MEASURE_TIMEOUT_TICKS, 0, true,
+                    ClaimPasteRun.TIMEOUT_TICKS, 0, true,
                 ) { ClaimPasteRun(it, count).start() }
             }
             return tests
