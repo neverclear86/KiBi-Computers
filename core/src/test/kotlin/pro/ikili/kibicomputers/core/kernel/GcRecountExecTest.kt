@@ -45,6 +45,7 @@ class GcRecountExecTest {
         poll: Boolean = false,
         pollFirst: Boolean = false,
         instantiateAt: Int? = null,
+        nullGlobals: Int = 0,
         count: Int = 300,
     ): ByteArray = WitTool.wat(
         """
@@ -57,6 +58,7 @@ class GcRecountExecTest {
           ${if (instantiateAt != null) "(import \"wasi_snapshot_preview1\" \"sched_yield\" (func %sched_yield (result i32)))" else ""}
           (memory (export "memory") 1)
           (global %keep (mut anyref) (ref.null any))
+          ${(0 until nullGlobals).joinToString(" ") { "(global %n$it (mut anyref) (ref.null any))" }}
           (func %make (result i32)
             (local %a (ref null %b))
             (local.set %a (array.new_default %b (i32.const 4096)))
@@ -335,5 +337,30 @@ class GcRecountExecTest {
             assertTrue(m.gcRecountCount > at.machineRecounts, "マシンの数え直しの回数が増えていない")
             assertEquals(0L, h.scheduler.gcRecountFailures.get())
         }
+    }
+
+    @Test
+    fun `nullのグローバルを回る手間も、数え直しの手間と実際に引く燃料に数える`() = timeout(limit) {
+        // 待ち点で生きているオブジェクトはない（keep = false）。違いは使わない null のグローバルの数だけ（#1073）
+        val extra = 500
+        val perRecount = mutableListOf<Long>()
+        for (n in listOf(0, extra)) {
+            run(command(keep = false, poll = true, nullGlobals = n), fuelPerTick = 500_000_000) { h, m, pid ->
+                assertEquals(ProcessState.EXITED, m.stateOf(pid))
+                val recounts = h.scheduler.gcRecounts.get()
+                val work = h.scheduler.gcRecountWork.get()
+                val fuel = h.scheduler.gcRecountFuel.get()
+                assertTrue(recounts > 0, "数え直していない")
+                assertEquals(0L, h.scheduler.gcRecountFailures.get())
+                // 数え直しごとの手間は、グローバルの数（どの回も同じ）
+                assertEquals(0L, work % recounts, "手間 $work、数え直し $recounts 回")
+                assertEquals(work * FuelCosts.GC_RECOUNT_WORK, fuel)
+                assertTrue(h.scheduler.fuelConsumed.get() >= fuel, "使った燃料 ${h.scheduler.fuelConsumed.get()}、数え直しの燃料 $fuel")
+                perRecount += work / recounts
+            }
+        }
+        // 直す前は、どちらも 0 だった（null の参照と参照でないグローバルは課金していなかった）
+        assertTrue(perRecount[0] > 0, "グローバルを回る手間を数えていない: $perRecount")
+        assertEquals(extra.toLong(), perRecount[1] - perRecount[0], "1 回の手間: $perRecount")
     }
 }

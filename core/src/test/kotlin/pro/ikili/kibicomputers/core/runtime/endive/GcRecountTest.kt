@@ -15,6 +15,8 @@ import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelInjector
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
+import run.endive.wasm.Parser
+import run.endive.wasm.types.GlobalImport
 
 /**
  * GC のオブジェクトの RAM の勘定を、生きている量で数え直す（#1002。ADR 0048 の「GC のオブジェクト」）。
@@ -36,7 +38,10 @@ class GcRecountTest {
     /** `%` を `$` に直す */
     private fun w(text: String): String = text.replace('%', '$')
 
-    private val module by lazy {
+    private val module by lazy { gcModule() }
+
+    /** [extraGlobals] は、`%ext` の後に足すグローバルの宣言（#1073） */
+    private fun gcModule(extraGlobals: String = ""): ByteArray =
         FuelInjector.inject(
             WitTool.wat(
                 w(
@@ -47,6 +52,7 @@ class GcRecountTest {
                       (type %r (array (mut anyref)))
                       (global %keep (mut anyref) (ref.null any))
                       (global %ext (mut externref) (ref.null extern))
+                      $extraGlobals
                       (table %t 4 anyref)
                       (func %cell (param %next anyref) (result (ref %s)) (struct.new %s (i32.const 1) (local.get %next)))
                       (func (export "garbage") (param %n i32)
@@ -77,6 +83,13 @@ class GcRecountTest {
                 ),
             ),
         ).bytes
+
+    /** 挿入した後の [bytes] のグローバルの数（import したものを含む。数え直しはグローバル 1 つを手間 1 に数える。#1073） */
+    private fun globalCount(bytes: ByteArray): Long {
+        val m = Parser.parse(bytes)
+        val imports = m.importSection()
+        val imported = (0 until imports.importCount()).count { imports.getImport(it) is GlobalImport }
+        return (imported + m.globalSection().globalCount()).toLong()
     }
 
     /** struct `%s` 1 つ: 64 + 16（i32）+ 32（anyref。i31ref の分を足す） */
@@ -283,6 +296,80 @@ class GcRecountTest {
     }
 
 
+    @Test
+    fun `nullの参照と参照でないグローバルも、回る手間を1つ1で数え直しの手間に数える`() {
+        val nulls = 500
+        val scalars = 500
+        val extra = (0 until nulls).joinToString(" ") { "(global %n$it (mut anyref) (ref.null any))" } + " " +
+            (0 until scalars).joinToString(" ") { "(global %i$it (mut i32) (i32.const $it))" }
+        val variants = listOf(module, gcModule(extra))
+        // 挿入の後も、足したグローバルはそのまま残る
+        assertEquals((nulls + scalars).toLong(), globalCount(variants[1]) - globalCount(variants[0]))
+        for ((name, rt) in runtimes) {
+            val results = variants.map { bytes ->
+                val memory = budget()
+                rt.load(bytes).instantiate(config(memory)).use { inst ->
+                    inst.call("push", 20)
+                    val r = recountAfterGarbage(inst, name)
+                    assertTrue(r.releasedBytes > 0, "$name ${r.releasedBytes}")
+                    // 生きている量はどちらも同じ（テーブルと、持ち続ける 20 個）
+                    assertEquals(table + 20 * cell, memory.usedBytes, name)
+                    r.work
+                }
+            }
+            // 直す前は、null の参照と参照でないグローバルを回っても手間 0 だった
+            assertEquals((nulls + scalars).toLong(), results[1] - results[0], "$name $results")
+        }
+    }
+
+    @Test
+    fun `nullでない参照のグローバルは、先払いの1だけで根として二重には引かない`() {
+        val globals = globalCount(module)
+        // struct `%s` 1 つを辿る手間: OBJECT_WORK + フィールド 2 つ
+        val cellWork = GcLiveCount.OBJECT_WORK + 2
+        val cases = listOf(
+            // 鎖の 20 個を指すグローバル（根は 1 つ）
+            Triple("push", 20L, 20 * cellWork),
+            Triple("cycle", null, cellWork),
+            // externref の包みは数えず、中身を辿る
+            Triple("ext", null, cellWork),
+            // i31ref のグローバルは辿るものがない
+            Triple("i31", null, 0L),
+            // テーブルのスロット（null でないもの）は根として 1 を引く。4 スロットの走査は 4 / 8 = 0
+            Triple("table", null, cellWork + 1),
+        )
+        forEachRuntime { name, module ->
+            for ((export, arg, traversed) in cases) {
+                module.instantiate(config(budget(16))).use { inst ->
+                    if (arg != null) inst.call(export, arg) else inst.call(export)
+                    val r = recountAfterGarbage(inst, "$name $export")
+                    assertEquals(globals + traversed, r.work, "$name $export")
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `グローバルの先払いが上限を超えるなら、1つも回らずにやめて、先払いの分だけ手間に数える`() {
+        val extra = (0 until 500).joinToString(" ") { "(global %n$it (mut anyref) (ref.null any))" }
+        val bytes = gcModule(extra)
+        val globals = globalCount(bytes)
+        assertTrue(globals > 500, "$globals")
+        for ((name, rt) in runtimes) {
+            val memory = budget()
+            rt.load(bytes).instantiate(config(memory)).use { inst ->
+                inst.call("push", 20)
+                inst.call("garbage", garbageCells)
+                val before = memory.usedBytes
+                // 上限（100）がグローバルの数より小さい。辿る前にやめるので、手間は先払いの分だけ（オブジェクトは 1 つも辿らない）
+                val r = checkNotNull(recountGcObjectsIfDue(inst, maxWork = 100)) { name }
+                assertEquals(-1L, r.releasedBytes, name)
+                assertEquals(globals, r.work, name)
+                assertEquals(before, memory.usedBytes, name)
+            }
+        }
+    }
+
     /** 大きなテーブル（10 万スロット）を持つモジュール */
     private val bigModule by lazy {
         FuelInjector.inject(
@@ -357,6 +444,8 @@ class GcRecountTest {
 
     @Test
     fun `ほぼ空の大きなテーブルの走査も手間に数え、上限を超えるなら走査せずにやめ、次のきっかけを遠くする`() {
+        // グローバル（挿入が足したもの）は 1 つ 1 で数える（#1073）
+        val globals = globalCount(bigModule)
         for ((name, rt) in runtimes) {
             val module = rt.load(bigModule)
             val memory = budget(128)
@@ -365,17 +454,17 @@ class GcRecountTest {
                 // 10 万スロットを 8 スロットで手間 1 に数える（null のスロットだけでも、燃料 0 では走らせない）
                 inst.call("garbage", garbageCells)
                 val r = checkNotNull(recountGcObjectsIfDue(inst)) { name }
-                assertEquals(12_500L, r.work, name)
+                assertEquals(12_500L + globals, r.work, name)
                 assertTrue(r.releasedBytes > 0, "$name ${r.releasedBytes}")
                 assertEquals(before, memory.usedBytes, name)
-                // 次のきっかけは、辿った手間のバイト換算（12,500 × 16 = 200,000 バイト）まで確保してから
+                // 次のきっかけは、辿った手間のバイト換算（（12,500 + グローバルの数）× 16 = 約 200,000 バイト）まで確保してから
                 inst.call("garbage", garbageCells)
                 assertNull(recountGcObjectsIfDue(inst), name)
                 inst.call("garbage", 1300)
-                // 上限が走査の分より小さければ、1 スロットも走査せずにやめる（勘定は下げない）
+                // 上限が走査の分より小さければ、1 スロットも走査せずにやめる（勘定は下げない。グローバルの分は先に引いている）
                 val cut = checkNotNull(recountGcObjectsIfDue(inst, maxWork = 1000)) { name }
                 assertEquals(-1L, cut.releasedBytes, name)
-                assertEquals(12_500L, cut.work, name)
+                assertEquals(12_500L + globals, cut.work, name)
             }
         }
     }
