@@ -28,6 +28,15 @@ class GcValidationWorkTest {
     private fun rejects(wasm: ByteArray, limits: ModuleLimits): WasmLoadException =
         assertThrows<WasmLoadException> { ModulePrescan.check(wasm, limits, null) }
 
+    /** [wasm] が GC の手間の確かめを通る（断るなら、その後の検証のなぞり（#1037）の理由だけ） */
+    private fun passesGcWork(wasm: ByteArray, limits: ModuleLimits, what: String) {
+        try {
+            ModulePrescan.check(wasm, limits, null)
+        } catch (e: WasmLoadException) {
+            assertTrue(e.message!!.startsWith("WASM の検証に通らない: "), "$what: ${e.message}")
+        }
+    }
+
     private fun assertMessage(e: WasmLoadException, vararg parts: String) {
         val message = e.message!!
         assertTrue(message.startsWith("WASM の構造が上限を超える、または壊れている: "), message)
@@ -220,7 +229,9 @@ class GcValidationWorkTest {
                     $instruction $instruction))
                 """.trimIndent(),
             )
-            assertDoesNotThrow("$instruction は ${2 * units}") { ModulePrescan.check(wasm, ModuleLimits(maxGcValidationWork = 2L * units), null) }
+            // 手間を数えるための形で、検証に通らないもの（ブロックの中の高さの食い違いなど）もある。手間の確かめは検証のなぞり（#1037）より先なので、
+            // 手間の上限の中なら、断るとしても検証のなぞりの理由で断る
+            passesGcWork(wasm, ModuleLimits(maxGcValidationWork = 2L * units), "$instruction は ${2 * units}")
             if (units > 0) assertMessage(rejects(wasm, ModuleLimits(maxGcValidationWork = 2L * units - 1)), "検証の手間")
         }
     }
@@ -458,11 +469,12 @@ class GcValidationWorkTest {
 
     @Test
     fun `GCの型を持つモジュールの手間の数えでも、65536命令ごとと関数の本体256個ごとに時間の上限を確かめる`() {
-        // GC の型の有無だけが違う 2 つの差が、checkGcWork の中の確かめの回数。parse の後と数え終わった後の 2 回は、どちらにもある
+        // GC の型の有無だけが違う 2 つの差が、checkGcWork の中の確かめの回数と、数え終わった後の 1 回。parse の後の確かめと、
+        // 検証のなぞり（#1037）の確かめは、どちらにもある
         val manyInstructions = 3 * 65_536 + 100
-        assertEquals(2 + 3, clockCalls(nops(true, 1, manyInstructions)) - clockCalls(nops(false, 1, manyInstructions)))
+        assertEquals(1 + 3, clockCalls(nops(true, 1, manyInstructions)) - clockCalls(nops(false, 1, manyInstructions)))
         // 本体の番号 255 と 511 のところ（命令は本体ごとに end だけなので、65536 命令には届かない）
-        assertEquals(2 + 2, clockCalls(nops(true, 512, 0)) - clockCalls(nops(false, 512, 0)))
+        assertEquals(1 + 2, clockCalls(nops(true, 512, 0)) - clockCalls(nops(false, 512, 0)))
     }
 
     @Test

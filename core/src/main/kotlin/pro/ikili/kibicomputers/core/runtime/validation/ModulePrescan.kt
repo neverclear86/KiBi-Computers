@@ -1,18 +1,14 @@
 package pro.ikili.kibicomputers.core.runtime.validation
 
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
+import run.endive.wasm.InvalidException
 import run.endive.wasm.Parser
+import run.endive.wasm.WasmModule
 import run.endive.wasm.types.ActiveDataSegment
 import run.endive.wasm.types.ActiveElement
 import run.endive.wasm.types.BlockType
-import run.endive.wasm.types.CodeSection
-import run.endive.wasm.types.DataSection
-import run.endive.wasm.types.ElementSection
-import run.endive.wasm.types.GlobalSection
 import run.endive.wasm.types.Instruction
 import run.endive.wasm.types.OpCode
-import run.endive.wasm.types.SectionId
-import run.endive.wasm.types.TableSection
 import run.endive.wasm.types.TypeSection
 import run.endive.wasm.types.ValType
 import java.io.ByteArrayInputStream
@@ -33,8 +29,11 @@ import java.io.ByteArrayInputStream
  * - 型の数（rec グループの中の型も 1 つずつ数える）と、型 1 つの親の型の数（1 つまで）と、struct の型のフィールドの数（型 1 つと、全部の合計。#1009）
  * - GC の型（struct・array）があれば、ランタイムの検証の手間が struct の型の大きさ・即値に比例する命令（具体的な型を名指しする命令・値の型が具体的な型のブロックと
  *   `array.new_fixed` など）の手間の合計（#1009。[checkGcWork]）
+ * - 型と関数の本体の検証を、Endive 1.2.0 の検証の写し（[FirstErrorValidator]）でなぞり、Endive が検証の失敗をリストに積む最初のところで断る
+ *   （#1037。[checkFirstValidationError]。Endive は失敗のたびにスタックトレースつきの例外を積むので、正しくない命令を並べるだけでヒープを使い切らせられる）
  *
- * ほかの命令の中身や型の正しさは確かめない（ランタイムの検証に任せる）。
+ * Endive がその場で投げて止まる検証の失敗（知らないローカル・関数の番号など）と、定数式・要素・データの検証は、ランタイムの検証に任せる
+ * （積まずにすぐ止まるので重くならない）。
  */
 internal object ModulePrescan {
     private val HEADER = byteArrayOf(0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00)
@@ -95,9 +94,60 @@ internal object ModulePrescan {
             }
         }
         deadline?.check("構造の確認")
+        // 命令の中身は、Endive の検証なしの parse で読む（後の検証が見るものと同じ並び。自前のデコーダーは作らない）。parse は 1 回にし、
+        // GC の手間の確かめと検証のなぞりで共有する。parse が失敗するモジュールは、ここでは断らずに通す（後のランタイムの parse が同じところで
+        // 失敗して、いつもの理由で断る。重い検証は parse の後なので、そこには届かない）
+        val module = parseUnvalidated(bytes) ?: return
+        deadline?.check("構造の確認")
         if (hasGcTypes) {
-            checkGcWork(bytes, limits, deadline)
+            checkGcWork(module, limits, deadline)
             deadline?.check("構造の確認")
+        }
+        // 検証のなぞりは、手間の上限（checkGcWork）の後。なぞりにも、Endive の検証と同じだけの手間がかかるため
+        checkFirstValidationError(module, deadline)
+        deadline?.check("構造の確認")
+    }
+
+    /** [bytes] を Endive の検証なしの parse で読む。読めなければ `null`（[check] は断らずに通す） */
+    private fun parseUnvalidated(bytes: ByteArray): WasmModule? = try {
+        // 後の Endive の読み込み（`Parser.parse(bytes)`）と、検証のありなしだけが違う設定にする（読む section・custom section の読み手は既定のまま）
+        Parser.builder().withValidation(false).build().parse { ByteArrayInputStream(bytes) }
+    } catch (e: RuntimeException) {
+        null
+    } catch (e: StackOverflowError) {
+        null
+    }
+
+    /**
+     * Endive 1.2.0 の検証（型と関数の本体）を、同じ手順の写し（[FirstErrorValidator]）でなぞり、Endive が検証の失敗を積む最初のところで断る（#1037）。
+     *
+     * Endive の `Validator` は、オペランドの足りない pop・型の食い違い・初期化していないローカルの読み出し・ブロックの終わりの高さの食い違い
+     * （`popVal`・`popRef`・`getLocal`・`popCtrl`）のたびに、スタックトレースつきの `InvalidException` を作ってリストに積み、関数の終わりに
+     * まとめて投げる。届く場所に正しくない命令を並べるだけで、関数 1 つ（本体は最大 [ModuleLimits.maxFunctionBodyBytes]）で数 GB の
+     * ヒープを使わせられる（1 MB の `i32.add` で約 900 MB）。写しは同じ手順をたどり、最初に積むところで止まる（[FirstErrorValidator.DeferredError]）。
+     * そこまでは Endive と同じ道なので、ここで断るモジュールは Endive も必ず断る（正しいモジュールを断ることはない）。ここで通したモジュールは、
+     * Endive の検証でエラーを 1 件も積まない（積む前に、その場で投げて止まるか、通る）。
+     *
+     * 写しがその場で投げる例外（`unknown local` など。Endive も同じところでその場で投げる）と、写しの組み立ての失敗は、断らずに通す
+     * （Endive が同じところで、いつもの理由で断る。それまでにエラーを積んでいないので、重くならない）。
+     *
+     * 断るときのメッセージは、最初の 1 件だけ（Endive のように全部はつながない）。原因（`cause`）は、同じ文面の `InvalidException`
+     */
+    private fun checkFirstValidationError(module: WasmModule, deadline: LoadDeadline?) {
+        try {
+            val validator = FirstErrorValidator(module) { deadline?.check("構造の確認（検証のなぞり）") }
+            // Endive の `WasmModule.Builder.build()` と同じ順。型の検証で投げれば、Endive は関数の本体を検証しない
+            validator.validateTypes()
+            validator.validateFunctions()
+        } catch (e: FirstErrorValidator.DeferredError) {
+            val message = "関数 ${e.function} の命令 ${e.instruction}: ${e.message}"
+            throw WasmLoadException("WASM の検証に通らない: $message", InvalidException(message))
+        } catch (e: WasmLoadException) {
+            throw e // 時間の上限
+        } catch (e: RuntimeException) {
+            return
+        } catch (e: StackOverflowError) {
+            return
         }
     }
 
@@ -206,9 +256,8 @@ internal object ModulePrescan {
      * 届かない場所（`unreachable` の後）も数える（検証はそこも確かめる）。テーブルの初期値は、式を書かないテーブルにも Endive が
      * `ref.null <要素の型>` を補うので、その分も数える。
      *
-     * 型の表と命令は Endive の検証なしの parse（型・テーブル・グローバル・要素・コード・データのセクションだけ）で読む（後の検証が見るものと
-     * 同じ並び。自前の読み手の表は使わない）。parse が失敗するモジュールは、ここでは断らずに通す（後のランタイムの parse が同じところで
-     * 失敗して、いつもの理由で断る。重い検証は parse の後なので、そこには届かない）。
+     * 型の表と命令は Endive の検証なしの parse（[parseUnvalidated]。[checkFirstValidationError] と共有する）で読む（後の検証が見るものと
+     * 同じ並び。自前の読み手の表は使わない）。parse が失敗するモジュールは、ここに来ない（[check] が断らずに通す）。
      *
      * この parse 自体にも、型の大きさ × 具体的な型への参照の数の手間が残る（`ValType.resolve`。#1042）。
      *
@@ -217,42 +266,9 @@ internal object ModulePrescan {
      * `table.fill`）で、同じ「struct の型の大きさ × 命令の数」の手間が残る。そちらは、パースと検証の後、コンパイルに入る前に
      * [CompileWork] が見積もって断る（#1079。[ModuleLimits.maxCompileWork]）
      */
-    private fun checkGcWork(bytes: ByteArray, limits: ModuleLimits, deadline: LoadDeadline?) {
-        var types: TypeSection? = null
-        val code = ArrayList<CodeSection>(1)
-        val globals = ArrayList<GlobalSection>(1)
-        val elements = ArrayList<ElementSection>(1)
-        val tables = ArrayList<TableSection>(1)
-        val data = ArrayList<DataSection>(1)
-        try {
-            Parser.builder()
-                .withValidation(false)
-                .includeSectionId(SectionId.TYPE)
-                .includeSectionId(SectionId.TABLE)
-                .includeSectionId(SectionId.GLOBAL)
-                .includeSectionId(SectionId.ELEMENT)
-                .includeSectionId(SectionId.CODE)
-                .includeSectionId(SectionId.DATA)
-                .build()
-                .parse(ByteArrayInputStream(bytes)) { section ->
-                    when (section) {
-                        is TypeSection -> types = section
-                        is CodeSection -> code += section
-                        is GlobalSection -> globals += section
-                        is ElementSection -> elements += section
-                        is TableSection -> tables += section
-                        is DataSection -> data += section
-                        else -> Unit
-                    }
-                }
-        } catch (e: RuntimeException) {
-            return
-        } catch (e: StackOverflowError) {
-            return
-        }
-        deadline?.check("構造の確認")
+    private fun checkGcWork(module: WasmModule, limits: ModuleLimits, deadline: LoadDeadline?) {
         // フィールドの数は、Endive が読んだ型の表（後の検証が見るもの）から取る。自前の読み手の表には頼らない
-        val structFields = structFieldCounts(types ?: return, limits)
+        val structFields = structFieldCounts(module.typeSection(), limits)
         val maxFields = structFields.maxOrNull()?.toLong() ?: 0L
 
         /** 型の番号（ヒープの型。抽象の型は負）[heapType] が struct の型なら、そのフィールドの数。ほかは 0 */
@@ -303,22 +319,17 @@ internal object ModulePrescan {
             }
         }
         // 定数式（Endive の validateTables・validateGlobals・validateElements・validateData が確かめるもの）
-        for (section in tables) for (i in 0 until section.tableCount()) section.getTable(i).initialize()?.forEach(::add)
-        for (section in globals) for (g in section.globals()) g.initInstructions().forEach(::add)
-        for (section in elements) {
-            for (el in section.elements()) {
-                if (el is ActiveElement) el.offset().forEach(::add)
-                for (init in el.initializers()) init.forEach(::add)
-            }
+        val tables = module.tableSection()
+        for (i in 0 until tables.tableCount()) tables.getTable(i).initialize()?.forEach(::add)
+        for (g in module.globalSection().globals()) g.initInstructions().forEach(::add)
+        for (el in module.elementSection().elements()) {
+            if (el is ActiveElement) el.offset().forEach(::add)
+            for (init in el.initializers()) init.forEach(::add)
         }
-        for (section in data) {
-            for (segment in section.dataSegments()) if (segment is ActiveDataSegment) segment.offsetInstructions().forEach(::add)
-        }
-        for (section in code) {
-            for ((i, body) in section.functionBodies().withIndex()) {
-                body.instructions().forEach(::add)
-                if (deadline != null && i and 0xff == 0xff) deadline.check("構造の確認")
-            }
+        for (segment in module.dataSection().dataSegments()) if (segment is ActiveDataSegment) segment.offsetInstructions().forEach(::add)
+        for ((i, body) in module.codeSection().functionBodies().withIndex()) {
+            body.instructions().forEach(::add)
+            if (deadline != null && i and 0xff == 0xff) deadline.check("構造の確認")
         }
     }
 

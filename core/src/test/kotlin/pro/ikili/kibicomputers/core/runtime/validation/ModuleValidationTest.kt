@@ -137,13 +137,14 @@ class ModuleValidationTest {
     }
 
     @Test
-    fun `型の合わない関数の本体はランタイムの検証で断る`() {
-        // () -> () の関数が i32 を残して終わる
+    fun `型の合わない関数の本体は検証のなぞりで断る`() {
+        // () -> () の関数が i32 を残して終わる。Endive は errors に積むので、構造の確認が Endive の検証をなぞって先に断る（#1037）
         val wasm = WasmBinary().run {
             func(emptyList(), emptyList(), code(0x41, 1))
             build()
         }
-        assertDoesNotThrow { ModulePrescan.check(wasm, ModuleLimits.DEFAULT, null) }
+        val e = assertThrows<WasmLoadException> { ModulePrescan.check(wasm, ModuleLimits.DEFAULT, null) }
+        assertTrue(e.message!!.startsWith("WASM の検証に通らない: 関数 0 の命令 1: "), e.message)
         assertThrows<WasmLoadException> { Program.load(runtime, wasm, ModuleLimits.DEFAULT) }
         assertThrows<WasmLoadException> { Program.loadMetered(runtime, wasm, ModuleLimits.DEFAULT) }
     }

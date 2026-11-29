@@ -3193,8 +3193,12 @@ class ComponentLoaderTest {
         assertDoesNotThrow { ComponentValidator.validate(image) }
         // core モジュールの中身（関数の本体、カスタム セクションの壊れ）は、ここでは見ない（Endive が読み込むときに確かめる。#263）
         val badBody = wat("(component (core module (func (result i32) i64.const 0)))")
-        assertDoesNotThrow { ComponentLoader.load(badBody) }
+        val badImage = ValidationImage.of(badBody, ComponentParser.parse(badBody, ComponentLimits.DEFAULT, null)).bytes
+        assertDoesNotThrow { ComponentValidator.validate(badImage) }
         assertThrows<WasmLoadException> { ComponentValidator.validate(badBody) }
+        // 読み込みでは、core モジュールごとの構造の確認が Endive の検証をなぞって断る（#1037。wasm-tools の理由ではない）
+        val e = assertThrows<WasmLoadException> { ComponentLoader.load(badBody) }
+        assertTrue(e.message!!.contains("WASM の検証に通らない: 関数 0 の命令 1"), e.message)
     }
 
     @Test

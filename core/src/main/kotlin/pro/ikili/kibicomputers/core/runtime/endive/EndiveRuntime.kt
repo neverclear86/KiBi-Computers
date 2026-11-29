@@ -35,6 +35,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmValueType
 import pro.ikili.kibicomputers.core.runtime.fuel.GcCosts
 import pro.ikili.kibicomputers.core.runtime.validation.CompileWork
 import pro.ikili.kibicomputers.core.runtime.validation.LoadDeadline
+import pro.ikili.kibicomputers.core.runtime.validation.LoadFailureMessages
 import run.endive.compiler.InterpreterFallback
 import run.endive.compiler.MachineFactoryCompiler
 import run.endive.compiler.MethodPrefixer
@@ -169,14 +170,14 @@ public class EndiveRuntime internal constructor(
         val module = try {
             Parser.parse(bytes)
         } catch (e: MalformedException) {
-            throw WasmLoadException("WASM として読めない: ${e.message}", e)
+            throw WasmLoadException("WASM として読めない: ${LoadFailureMessages.message(e)}", LoadFailureMessages.cause(e))
         } catch (e: InvalidException) {
-            throw WasmLoadException("WASM の検証に通らない: ${e.message}", e)
+            throw WasmLoadException("WASM の検証に通らない: ${LoadFailureMessages.message(e)}", LoadFailureMessages.cause(e))
         } catch (e: WasmEngineException) {
-            throw WasmLoadException("WASM を読み込めない: ${e.message}", e)
+            throw WasmLoadException("WASM を読み込めない: ${LoadFailureMessages.message(e)}", LoadFailureMessages.cause(e))
         } catch (e: RuntimeException) {
             // パーサーが壊れた入力で想定外の例外を出すことがある
-            throw WasmLoadException("WASM を読み込めない: $e", e)
+            throw WasmLoadException("WASM を読み込めない: ${LoadFailureMessages.shorten(e.toString())}", LoadFailureMessages.cause(e))
         } catch (e: StackOverflowError) {
             throw WasmLoadException("WASM を読み込めない: 入れ子が深すぎる", e)
         }
@@ -1745,7 +1746,7 @@ private class EndiveWasmModule(
                 if (cause != null && (cause is TrapException || cause is WasmInterruptedException || cause is EndiveWasmException || cause is StackOverflowError)) rethrow(cause)
                 throw WasmLinkException("インスタンスを作れない: ${e.message}", e)
             }
-            is InvalidException -> throw WasmLoadException("WASM の検証に通らない: ${e.message}", e)
+            is InvalidException -> throw WasmLoadException("WASM の検証に通らない: ${LoadFailureMessages.message(e)}", LoadFailureMessages.cause(e))
             else -> rethrow(e)
         }
     }
