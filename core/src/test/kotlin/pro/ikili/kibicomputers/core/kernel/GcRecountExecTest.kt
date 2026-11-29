@@ -241,10 +241,16 @@ class GcRecountExecTest {
     private class Instantiated(val recounts: Long, val machineRecounts: Long, val instances: Int)
 
     /**
-     * [KernelDrivers.DEFAULT] の `sched_yield` を包み、最初の 1 回だけ、元の関数を呼んだ後に `ctx.instantiate` で [second] のインスタンスを作る。
+     * [KernelDrivers.DEFAULT] の `sched_yield` を包み、最初の 1 回だけ、元の関数を呼んだ後に `ctx.instantiate` で [second] のインスタンスを作る
+     * （[instantiate] が偽なら作らず、そのときの記録だけ取る。対照の実行用）。
      * 止まらない import を使うので、巻き直しでもう一度入ることはない
      */
-    private fun instantiatingDrivers(h: () -> Harness, m: () -> Machine, record: AtomicReference<Instantiated>): ProcessDriverFactory =
+    private fun instantiatingDrivers(
+        h: () -> Harness,
+        m: () -> Machine,
+        record: AtomicReference<Instantiated>,
+        instantiate: Boolean = true,
+    ): ProcessDriverFactory =
         object : ProcessDriverFactory {
             override val waitImports: Set<String> get() = KernelDrivers.DEFAULT.waitImports
 
@@ -264,7 +270,7 @@ class GcRecountExecTest {
                                 // 元の関数（呼び元のインスタンスの照合を含む）を先に呼ぶ
                                 val result = original.function.call(instance, args)
                                 if (record.get() == null) {
-                                    ctx.instantiate(second.module) { }
+                                    if (instantiate) ctx.instantiate(second.module) { }
                                     // 数え直しは同じプロセスのスレッドの待ち点でしか起きないので、ここで読んだ値はずれない
                                     val mm = m()
                                     val instances = mm.lock.withLockValue { mm.runtimes.getValue(ctx.pid).instances.size }
@@ -278,11 +284,11 @@ class GcRecountExecTest {
             }
         }
 
-    @Test
-    fun `インスタンスが2つになった後は、待ち点で数え直さない`() = timeout(limit) {
-        // 入出力の待ち（poll_oneoff）で、1 回まわるごとに待ち点が 1 回ちょうど来る。20 回目の頭で 2 つ目を作り、その後に 8 回まわる。
-        // 1 回で約 65,600 バイトを数える（数え直しの閾値の 64 KiB を超える）ので、数え直すなら 8 回とも数え直す。
-        // 数え直さないので確保は積み上がるが、8 回（約 525 KB）なら RAM（2 MiB）に収まる
+    /**
+     * 入出力の待ち（poll_oneoff）で、1 回まわるごとに待ち点が 1 回ちょうど来る。20 回目の頭で（[instantiate] なら）2 つ目を作り、その後に 8 回まわる。
+     * 1 回で約 65,600 バイトを数える。[check] には、作った直後の記録と、終わった後の状態を渡す
+     */
+    private fun runAfterInstantiating(instantiate: Boolean, check: (Instantiated, Harness, Machine) -> Unit) {
         assertTrue(second.module.isFuelMetered, "2 つ目のモジュールが燃料を計測しない")
         val record = AtomicReference<Instantiated>()
         val harness = AtomicReference<Harness>()
@@ -290,7 +296,7 @@ class GcRecountExecTest {
         run(
             command(keep = false, poll = true, instantiateAt = 20, count = 28),
             fuelPerTick = 500_000_000,
-            drivers = instantiatingDrivers({ harness.get() }, { machine.get() }, record),
+            drivers = instantiatingDrivers({ harness.get() }, { machine.get() }, record, instantiate),
             setup = { h, m ->
                 harness.set(h)
                 machine.set(m)
@@ -298,7 +304,15 @@ class GcRecountExecTest {
         ) { h, m, pid ->
             assertEquals(ProcessState.EXITED, m.stateOf(pid))
             assertEquals(0, m.lock.withLockValue { m.kernel.processes[pid]?.exitCode })
-            val at = checkNotNull(record.get()) { "2 つ目のインスタンスを作っていない" }
+            val at = checkNotNull(record.get()) { "記録を取っていない" }
+            check(at, h, m)
+        }
+    }
+
+    @Test
+    fun `インスタンスが2つになった後は、待ち点で数え直さない`() = timeout(limit) {
+        // 数え直さないので確保は積み上がるが、8 回（約 525 KB）なら RAM（2 MiB）に収まる
+        runAfterInstantiating(instantiate = true) { at, h, m ->
             assertEquals(2, at.instances)
             // 陽性の対照: インスタンスが 1 つの間は数え直していた
             assertTrue(at.recounts > 0, "1 つの間に数え直していない")
@@ -306,6 +320,19 @@ class GcRecountExecTest {
             // 2 つ目を作った後は、待ち点を 8 回通っても数え直さない
             assertEquals(at.recounts, h.scheduler.gcRecounts.get())
             assertEquals(at.machineRecounts, m.gcRecountCount)
+            assertEquals(0L, h.scheduler.gcRecountFailures.get())
+        }
+    }
+
+    @Test
+    fun `対照 - 2つ目を作らなければ、同じ待ち点の8回で数え直す`() = timeout(limit) {
+        // 上のテストの 8 回が「数え直す頃」になっていることの確かめ。同じ形で 2 つ目だけを作らないと、8 回の間に数え直す。
+        // 数え直しのきっかけの閾値（GcAllocations.RECOUNT_MIN_BYTES など）が上がって 8 回では届かなくなったら、ここが落ちる
+        // （上のテストが、インスタンスの数の条件を消しても通ったまま、検出力を失うのを防ぐ）
+        runAfterInstantiating(instantiate = false) { at, h, m ->
+            assertEquals(1, at.instances)
+            assertTrue(h.scheduler.gcRecounts.get() > at.recounts, "後の 8 回で数え直していない（上のテストが何も確かめなくなる）")
+            assertTrue(m.gcRecountCount > at.machineRecounts, "マシンの数え直しの回数が増えていない")
             assertEquals(0L, h.scheduler.gcRecountFailures.get())
         }
     }
