@@ -157,6 +157,7 @@ class SignatureValidationWorkTest {
           (type %g (func (param i32 i32) (result i32)))
           (table 1 funcref)
           (tag %e (param i32 i32))
+          (tag %t (param i32))
           (elem declare func %g)
           (func %g (type %g) (i32.const 0))
           (func %f (export "f") (result i32)
@@ -171,11 +172,12 @@ class SignatureValidationWorkTest {
             // 引数 2 の pop と戻り値 1 の push
             "(call %g) " to 3,
             "(call_indirect (type %g)) " to 3,
-            "(call_ref %g) " to 3,
+            // call_ref は関数の参照を pop するので、ref.func（関数の型の resolve で 3）で用意する（#1037 の検証のなぞりが、i32 を pop する並びを断るため）
+            "(call_ref %g (ref.func %g)) " to 3 + 3,
             // さらに、末尾呼び出しの照合（自分の戻り値 1）と return の pop（自分の戻り値 1）
             "(return_call %g) " to 5,
             "(return_call_indirect (type %g)) " to 5,
-            "(return_call_ref %g) " to 5,
+            "(return_call_ref %g (ref.func %g)) " to 5 + 3,
             // 自分の戻り値 1 の pop
             "(return) " to 1,
             // 入口で引数 2 の pop・push、end で戻り値 1 の pop・push
@@ -189,7 +191,8 @@ class SignatureValidationWorkTest {
             "(drop (if (type %g) (i32.const 1) (then unreachable) (else unreachable))) " to 9,
             // throw はタグの引数の pop、try_table の catch はタグの引数の push とラベルの型（戻り値 1）の pop
             "(throw %e) " to 2,
-            "(drop (block (result i32) (try_table (type %g) (catch %e 0) unreachable))) " to 11,
+            // （#1037 の検証のなぞりが通る形にする: try_table の引数はブロックの中の unreachable で用意し、catch のラベルの型（i32）にタグ %t の引数（i32）を合わせる）
+            "(drop (block (result i32) unreachable (try_table (type %g) (catch %t 0) unreachable))) " to 10,
             // ref.func は関数の型の resolve（引数と戻り値の数）
             "(drop (ref.func %g)) " to 3,
             // 値の型が i32 のものは比べの重みが 0
