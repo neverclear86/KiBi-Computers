@@ -67,26 +67,61 @@ test('record は引数が足りなければ投げる', () => {
   assert.throws(() => main(['bogus']), /知らないモード/)
 })
 
+const rec = (run, shard, classes, staleSuites = 0, attempt = '1') => ({
+  run, attempt, shard,
+  classes,
+  totals: { test: { seconds: Object.values(classes).reduce((a, b) => a + b, 0), tests: 1, suites: 1 } },
+  stale: { test: { suites: staleSuites, tests: staleSuites } },
+})
+
+test('aggregate は組が欠けた run（落ちた組・attempt ごとに欠けた run）の差を出さず、そろった run と区別する', () => {
+  const md = main(['aggregate', ...writeRecords([
+    // run 1: 4 組そろう
+    rec('1', '1/4', { 'a.A': 10 }), rec('1', '2/4', { 'a.B': 30 }), rec('1', '3/4', { 'a.C': 20 }), rec('1', '4/4', { 'a.D': 25 }),
+    // run 2: 組 3 が落ちて 3 組しかない
+    rec('2', '1/4', { 'a.A': 11 }), rec('2', '2/4', { 'a.B': 31 }), rec('2', '4/4', { 'a.D': 26 }),
+    // run 3: attempt 1 は組 1・2 だけ、failed だけを回し直した attempt 2 は組 3・4 だけ
+    rec('3', '1/4', { 'a.A': 12 }, 0, '1'), rec('3', '2/4', { 'a.B': 32 }, 0, '1'),
+    rec('3', '3/4', { 'a.C': 22 }, 0, '2'), rec('3', '4/4', { 'a.D': 27 }, 0, '2'),
+  ])])
+  assert.match(md, /\| 1#1 \| 10\.0 \| 30\.0 \| 20\.0 \| 25\.0 \| 20\.0 \|/)
+  assert.match(md, /\| 2#1（組が欠けた: 3\/4） \| 11\.0 \| 31\.0 \| - \| 26\.0 \| - \|/)
+  assert.match(md, /\| 3#1（組が欠けた: 2\/4） \| 12\.0 \| 32\.0 \| - \| - \| - \|/)
+  assert.match(md, /\| 3#2（組が欠けた: 2\/4） \| - \| - \| 22\.0 \| 27\.0 \| - \|/)
+})
+
+test('aggregate は全部がキャッシュから戻った組（測ったクラスのない組）を差から外し、組の数にはそのまま数える', () => {
+  const allCached = { run: '1', attempt: '1', shard: '1/4', classes: {}, totals: { test: { seconds: 0, tests: 0, suites: 0 } }, stale: { test: { suites: 5, tests: 9 } } }
+  const records = [allCached, rec('1', '2/4', { 'a.B': 30 }), rec('1', '3/4', { 'a.C': 20 }), rec('1', '4/4', { 'a.D': 25 })]
+  const agg = aggregate(records)
+  assert.equal(agg.runs['1#1'].complete, true)
+  assert.deepEqual(agg.classes.map(c => c.cls).sort(), ['a.B', 'a.C', 'a.D'])
+  const md = main(['aggregate', ...writeRecords(records)])
+  assert.match(md, /\| 1#1 \| 0\.0（キャッシュ 5） \| 30\.0 \| 20\.0 \| 25\.0 \| 10\.0 \|/)
+})
+
+test('aggregate は組の名前から総数が読めない記録だけの run を、そろった run として扱わない', () => {
+  const agg = aggregate([rec('1', 'x', { 'a.A': 1 }), rec('1', 'y', { 'a.B': 2 })])
+  assert.equal(agg.runs['1#1'].complete, false)
+})
+
 test('aggregate はクラスごとの中央値と、キャッシュの組を除いた組の差を出し、同じ run の 2 組に出たクラスを書く', () => {
-  const rec = (run, shard, classes, staleSuites = 0) => ({
-    run, attempt: '1', shard,
-    classes,
-    totals: { test: { seconds: Object.values(classes).reduce((a, b) => a + b, 0), tests: 1, suites: 1 } },
-    stale: { test: { suites: staleSuites, tests: staleSuites } },
-  })
   const agg = aggregate([
     rec('1', '1/4', { 'a.X': 10 }, 3),
     rec('1', '2/4', { 'a.Y': 30 }),
     rec('1', '3/4', { 'a.Z': 20 }),
+    rec('1', '4/4', { 'a.W': 25 }),
     rec('2', '1/4', { 'a.X': 14 }),
     rec('2', '2/4', { 'a.Y': 20, 'a.X': 1 }),
     rec('3', '1/4', { 'a.X': 40 }),
   ])
   assert.deepEqual(agg.classes.find(c => c.cls === 'a.X'), { cls: 'a.X', n: 4, median: 12, mean: 16.25 })
   assert.deepEqual(agg.duplicates, ['a.X（run 2#1 の組 1/4 と 2/4）'])
-  const md = main(['aggregate', ...writeRecords([rec('1', '1/4', { 'a.X': 10 }, 3), rec('1', '2/4', { 'a.Y': 30 }), rec('1', '3/4', { 'a.Z': 20 })])])
-  // 組 1 はキャッシュから戻ったので、差は組 2 と 3 だけ（30 − 20）
-  assert.match(md, /\| 1#1 \| 10\.0（キャッシュ 3） \| 30\.0 \| 20\.0 \| 10\.0 \|/)
+  assert.equal(agg.runs['1#1'].complete, true)
+  assert.equal(agg.runs['2#1'].complete, false)
+  const md = main(['aggregate', ...writeRecords([rec('1', '1/4', { 'a.X': 10 }, 3), rec('1', '2/4', { 'a.Y': 30 }), rec('1', '3/4', { 'a.Z': 20 }), rec('1', '4/4', { 'a.W': 25 })])])
+  // 組 1 はキャッシュから戻ったので、差は組 2・3・4 だけ（30 − 20）
+  assert.match(md, /\| 1#1 \| 10\.0（キャッシュ 3） \| 30\.0 \| 20\.0 \| 25\.0 \| 10\.0 \|/)
 })
 
 function writeRecords(records) {

@@ -116,7 +116,10 @@ export function aggregate(records) {
   const duplicates = []
   for (const r of records) {
     const runKey = `${r.run ?? '?'}#${r.attempt ?? '?'}`
-    const run = (runs[runKey] ??= { shards: {}, seen: {} })
+    const run = (runs[runKey] ??= { shards: {}, seen: {}, expected: null })
+    // 組の名前は `k/N`。N（組の総数）を覚えて、その run（attempt）に組がそろっているかを後で見る
+    const total = Number(/\/(\d+)$/.exec(String(r.shard))?.[1])
+    if (Number.isFinite(total) && total > 0) run.expected = Math.max(run.expected ?? 0, total)
     const measured = Object.values(r.totals).reduce((s, t) => s + t.seconds, 0)
     const staleSuites = Object.values(r.stale).reduce((s, t) => s + t.suites, 0)
     run.shards[r.shard] = { seconds: round3(measured), staleSuites }
@@ -126,6 +129,8 @@ export function aggregate(records) {
       ;(perClass[cls] ??= []).push(sec)
     }
   }
+  // 組が欠けた run（落ちた組・記録の段の失敗・failed だけの回し直しで attempt ごとに組が欠けたもの）は、差を出さない
+  for (const run of Object.values(runs)) run.complete = run.expected !== null && Object.keys(run.shards).length === run.expected
   const classes = Object.entries(perClass)
     .map(([cls, xs]) => ({ cls, n: xs.length, median: round3(median(xs)), mean: round3(xs.reduce((a, b) => a + b, 0) / xs.length) }))
     .sort((a, b) => b.median - a.median || a.cls.localeCompare(b.cls))
@@ -133,7 +138,7 @@ export function aggregate(records) {
 }
 
 export function aggregateMarkdown(agg, top = 40) {
-  const lines = ['## run ごとの組の秒数（XML の time の合計。キャッシュから戻ったクラスは除く）', '']
+  const lines = ['## run ごとの組の秒数（XML の time の合計。キャッシュから戻ったクラスは除く。組がそろわない run は差を出さない）', '']
   const shardNames = [...new Set(Object.values(agg.runs).flatMap(r => Object.keys(r.shards)))].sort()
   lines.push(`| run | ${shardNames.join(' | ')} | 最大 − 最小 |`, `| --- | ${shardNames.map(() => '---:').join(' | ')} | ---: |`)
   for (const [key, r] of Object.entries(agg.runs).sort()) {
@@ -144,8 +149,10 @@ export function aggregateMarkdown(agg, top = 40) {
     })
     // キャッシュから戻ったクラスのある組は、差の計算から外す
     const full = shardNames.map(s => r.shards[s]).filter(v => v && v.staleSuites === 0).map(v => v.seconds)
-    const spread = full.length >= 2 ? fmt(Math.max(...full) - Math.min(...full)) : '-'
-    lines.push(`| ${key} | ${cells.join(' | ')} | ${spread} |`)
+    // 組の数がそろわない run は、残った組だけの差が 4 組そろった run の差と区別できないので、差を出さない
+    const spread = r.complete && full.length >= 2 ? fmt(Math.max(...full) - Math.min(...full)) : '-'
+    const label = r.complete ? key : `${key}（組が欠けた: ${Object.keys(r.shards).length}/${r.expected ?? '?'}）`
+    lines.push(`| ${label} | ${cells.join(' | ')} | ${spread} |`)
   }
   lines.push('', `## クラスごとの秒数（上位 ${Math.min(top, agg.classes.length)}。中央値の降順）`, '', '| クラス | 回数 | 中央値 | 平均 |', '| --- | ---: | ---: | ---: |')
   for (const c of agg.classes.slice(0, top)) lines.push(`| \`${short(c.cls)}\` | ${c.n} | ${fmt(c.median)} | ${fmt(c.mean)} |`)
