@@ -37,6 +37,10 @@ internal class ModuleLimits(
      * Endive の検証が足りないオペランドのたびに例外を積むので 800 MB 近く使いえたが、構造の確認が Endive の検証を最初の失敗まで
      * なぞって先に断る（#1037）ので、今は積ませない。
      *
+     * #1071 で測り直すと、温まった JVM の正しいモジュールで、`struct.new` 系の 1 単位が約 66 ns、`ValType.resolve` の分（`struct.get`・`ref.cast` など）が
+     * 約 16 ns だった。実際の GC 言語のモジュール（Kotlin/Wasm の development・production・optimized の出力）は、どれもこの上限の 0.08 以下
+     * （ADR 0048 の「実物での計測（#1071）」）。
+     *
      * 抑えるのは検証の手間だけで、検証の後のコンパイルに残る同じ形の手間（`drop`・`local.tee` など、ここで数えない命令）は
      * [maxCompileWork] で抑える（#1079）
      */

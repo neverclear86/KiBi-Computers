@@ -488,4 +488,32 @@ class GcValidationWorkTest {
             assertEquals(before + 2, clock.calls, "bodies=$bodies")
         }
     }
+
+    @Test
+    fun `手間の見積もりは命令の分類ごとの内訳を返し、合計が予算と比べる値になる`() {
+        // 10 フィールドの struct を、struct.new_default・struct.get・ref.as_non_null・値の型のブロックで 1 回ずつ使い、array.new_fixed で 2 要素作る（#1071）
+        val wasm = wat(
+            """
+            (module
+              (type %s (struct ${"(field i32) ".repeat(10)}))
+              (type %a (array i32))
+              (func (export "f") (param (ref null %s))
+                (drop (struct.new_default %s))
+                (drop (struct.get %s 0 (local.get 0)))
+                (drop (ref.as_non_null (local.get 0)))
+                (drop (block (result (ref null %s)) (local.get 0)))
+                (drop (array.new_fixed %a 2 (i32.const 1) (i32.const 2)))))
+            """.trimIndent(),
+        )
+        val estimate = ModulePrescan.estimateWork(wasm, ModuleLimits.DEFAULT)!!
+        val gc = estimate.gc
+        assertEquals(listOf(10L, 10L, 10L, 10L, 2L), listOf(gc.structNew, gc.named, gc.valueTypes, gc.widest, gc.arrayNewFixed))
+        assertEquals(42L, gc.total)
+        assertEquals(1, estimate.structTypes)
+        assertEquals(10L, estimate.maxStructFields)
+        // 合計が予算と比べる値（check と同じところで断る）
+        assertDoesNotThrow { ModulePrescan.check(wasm, ModuleLimits(maxGcValidationWork = 42), null) }
+        assertMessage(rejects(wasm, ModuleLimits(maxGcValidationWork = 41)), "検証の手間", "上限 41")
+        assertMessage(assertThrows<WasmLoadException> { ModulePrescan.estimateWork(wasm, ModuleLimits(maxGcValidationWork = 41)) }, "上限 41")
+    }
 }
