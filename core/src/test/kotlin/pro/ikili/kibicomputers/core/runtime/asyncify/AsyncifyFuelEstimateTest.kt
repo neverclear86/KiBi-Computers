@@ -3,6 +3,7 @@ package pro.ikili.kibicomputers.core.runtime.asyncify
 import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
@@ -20,6 +21,7 @@ import pro.ikili.kibicomputers.core.runtime.fuel.AsyncifyFuelWeight
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelCosts
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelInjector
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelSites
+import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 import run.endive.wasm.Parser
 import run.endive.wasm.types.OpCode
 
@@ -68,13 +70,16 @@ class AsyncifyFuelEstimateTest {
 
     private val metered = FuelInjector.inject(loopModule())
 
-    /** 挿入した [m]（既定は [metered]）を、[weight] で見込んで変換する（[yield] なら燃料切れも待ち点にする段1） */
-    private fun transform(weight: AsyncifyFuelWeight?, yield: Boolean = true, m: FuelInjector.Result = metered): ByteArray = Asyncify.transform(
+    /**
+     * 挿入した [m]（既定は [metered]）を、[weight] で見込んで変換する（[yield] なら燃料切れも待ち点にする段1）。
+     * [fold] が偽なら、燃料の確かめの位置を渡さない（確かめを畳まない、#338 のこの項目の前の形）
+     */
+    private fun transform(weight: AsyncifyFuelWeight?, yield: Boolean = true, m: FuelInjector.Result = metered, fold: Boolean = true): ByteArray = Asyncify.transform(
         m.bytes,
         setOf("w.wait"),
         if (yield) Instrumentation.YIELD_IMPORT else null,
         m::originalFunc,
-        fuelSites = weight?.let { m.sites.withWeight(it) },
+        fuelSites = weight?.let { m.sites.withWeight(it) }?.let { if (fold) it else it.withoutChecks() },
     ).bytes
 
     private val noExhaustion = object : WasmFuelHandler {
@@ -101,7 +106,10 @@ class AsyncifyFuelEstimateTest {
 
     @Test
     fun `見込まない重みは、位置を渡さないときと同じバイト列になる`() {
-        assertArrayEquals(transform(null), transform(AsyncifyFuelWeight.NONE))
+        // 確かめの位置も渡すと、段1では燃料の確かめを畳む（#338）ので、比べるのは確かめの位置を渡さないもの
+        assertArrayEquals(transform(null), transform(AsyncifyFuelWeight.NONE, fold = false))
+        assertFalse(transform(null).contentEquals(transform(AsyncifyFuelWeight.NONE)))
+        // 段2は燃料切れが待ち点でないので、確かめの位置があっても畳まない
         assertArrayEquals(transform(null, yield = false), transform(AsyncifyFuelWeight.NONE, yield = false))
         // 本番の重みでは変わる
         assertFalse(transform(null).contentEquals(transform(AsyncifyFuelWeight.DEFAULT)))
@@ -183,9 +191,19 @@ class AsyncifyFuelEstimateTest {
     }
 
     @Test
-    fun `燃料切れで巻き戻して巻き直しても、使った燃料は燃料が切れないときと同じ`() {
+    fun `燃料切れで巻き戻して巻き直しても、使った燃料は燃料が切れないときと同じ`() = assertUnwindingUsesSameFuel(tryTable = false)
+
+    @Test
+    fun `燃料をグローバルで数える関数（try_table を含む）でも、燃料切れで巻き戻して巻き直して、使った燃料は同じ`() = assertUnwindingUsesSameFuel(tryTable = true)
+
+    /**
+     * [Instrumentation] で読んだ [loopModule] を、燃料切れのたびに巻き戻しながら動かし、使った燃料が切れないときと同じことを確かめる。
+     * 燃料の確かめは 1 つの呼び出しの場所に畳んである（#338）ので、その巻き戻しと巻き直しも通る
+     */
+    private fun assertUnwindingUsesSameFuel(tryTable: Boolean) {
         // 見込みは課金の定数を大きくするだけで、課金は if (state == NORMAL) の中にあるので、巻き直しの間は引かない
-        val bytes = Instrumentation.apply(loopModule(), setOf("w.wait"))
+        val bytes = Instrumentation.apply(loopModule(tryTable = tryTable), setOf("w.wait"))
+        assertNull(WitTool.validate(bytes))
         val n = 300
         val expected = used(bytes, n)
         val module = EndiveRuntime().load(bytes)
@@ -239,13 +257,17 @@ class AsyncifyFuelEstimateTest {
     @Test
     fun `燃料を共有するcoreモジュール（コンポーネント）にも見込む`() {
         val shared = FuelInjector.inject(loopModule(), sharedGlobal = true)
-        fun transform(weight: AsyncifyFuelWeight?) = Asyncify.prepare(shared.bytes, {}, shared::originalFunc, weight?.let { shared.sites.withWeight(it) })
-            .transform(setOf("w.wait"), yieldImport = Instrumentation.YIELD_IMPORT).bytes
-        assertArrayEquals(transform(null), transform(AsyncifyFuelWeight.NONE))
+        fun transform(weight: AsyncifyFuelWeight?, fold: Boolean = true) =
+            Asyncify.prepare(shared.bytes, {}, shared::originalFunc, weight?.let { shared.sites.withWeight(it) }?.let { if (fold) it else it.withoutChecks() })
+                .transform(setOf("w.wait"), yieldImport = Instrumentation.YIELD_IMPORT).bytes
+        // 確かめの位置を渡すと畳む（#338）ので、見込まない重みと比べるのは確かめの位置を渡さないもの
+        assertArrayEquals(transform(null), transform(AsyncifyFuelWeight.NONE, fold = false))
         val def = transform(AsyncifyFuelWeight.DEFAULT)
         assertFalse(transform(null).contentEquals(def))
+        assertFalse(transform(AsyncifyFuelWeight.DEFAULT, fold = false).contentEquals(def))
         // 正しい WASM として読める
         Parser.parse(def)
+        assertNull(WitTool.validate(def))
     }
 
     /** [Instrumentation.applyDetailed] が、段 [yield] の変換に、挿入の結果の課金の位置を渡す（渡し忘れると、見込まない出力になる） */
@@ -287,6 +309,20 @@ class AsyncifyFuelEstimateTest {
         val prepared = Asyncify.prepare(metered.bytes, {}, metered::originalFunc, fewer)
         val count = assertThrows<AsyncifyUnsupported> { prepared.transform(setOf("w.wait"), yieldImport = Instrumentation.YIELD_IMPORT) }
         assertTrue(count.message!!.contains("関数の数と合わない"), count.message)
+        // 燃料の確かめの位置（#338）も同じ: 命令の先頭でない、関数の数と合わない
+        val checks = metered.sites.checks!!
+        assertTrue(checks[1].isNotEmpty())
+        val shiftedChecks = FuelSites(metered.sites.charges, checks = Array(checks.size) { f -> IntArray(checks[f].size) { checks[f][it] + 1 } })
+        val movedCheck = assertThrows<AsyncifyUnsupported> { transform(shiftedChecks) }
+        assertTrue(movedCheck.message!!.contains("燃料の確かめの位置"), movedCheck.message)
+        // 課金の位置を確かめの位置として渡す（命令の先頭だが if でない）
+        val wrongKind = FuelSites(metered.sites.charges, checks = metered.sites.charges)
+        assertTrue(assertThrows<AsyncifyUnsupported> { transform(wrongKind) }.message!!.contains("if でない"))
+        val fewerChecks = FuelSites(metered.sites.charges, checks = checks.copyOfRange(0, checks.size - 1))
+        val countChecks = assertThrows<AsyncifyUnsupported> {
+            Asyncify.prepare(metered.bytes, {}, metered::originalFunc, fewerChecks).transform(setOf("w.wait"), yieldImport = Instrumentation.YIELD_IMPORT)
+        }
+        assertTrue(countChecks.message!!.contains("関数の数と合わない"), countChecks.message)
         // 正しい位置なら変換できる
         transform(metered.sites)
     }

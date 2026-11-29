@@ -123,7 +123,9 @@ class AsyncifyLivenessTest {
         val metered = FuelInjector.inject(resource("lua.wasm"))
         val results = HashMap<AsyncifyDebug, Triple<String, Int, Int>>()
         for (debug in AsyncifyDebug.entries) {
-            val r = Asyncify.transform(metered.bytes, WasiP1.WAIT_IMPORTS, Instrumentation.YIELD_IMPORT, metered::originalFunc, debug = debug)
+            // 本番と同じく課金と確かめの位置を渡す（燃料の確かめを 1 つの呼び出しの場所に畳む形。#338）
+            val r = Asyncify.transform(metered.bytes, WasiP1.WAIT_IMPORTS, Instrumentation.YIELD_IMPORT, metered::originalFunc, debug = debug, fuelSites = metered.sites)
+            assertEquals(r.yieldSites, r.foldedChecks, "$debug")
             if (debug == AsyncifyDebug.SAVE_ALL) assertEquals(r.allLocals, r.savedLocals) else assertTrue(r.savedLocals < r.allLocals)
             val out = runUnwinding(EndiveRuntime(compile = false).load(r.bytes), grant = 20_000)
             assertEquals(expected, out.first, "$debug")
@@ -145,6 +147,28 @@ class AsyncifyLivenessTest {
         assertArrayEquals(Instrumentation.apply(resource("lua.wasm"), WasiP1.WAIT_IMPORTS), r.bytes)
         assertTrue(r.codeAfter < all.codeAfter, "${r.codeAfter} / ${all.codeAfter}")
         println("lua.wasm: 退避するローカル ${r.savedLocals} / ${r.allLocals}、関数あたりの最大 ${r.maxLocals} / ${all.maxLocals}、コード ${r.codeAfter} / ${all.codeAfter}（変換前 ${r.codeBefore}）")
+    }
+
+    @Test
+    fun `燃料の確かめを畳む形でも、畳まない形でも、燃料切れのたびに巻き戻した出力は巻き戻さないときと同じ`() {
+        // 本番は畳む形（上のテスト）。畳まない形（確かめの位置を渡さない）は、測って比べるために残している（#338）
+        val expected = reference()
+        val metered = FuelInjector.inject(resource("lua.wasm"))
+        val unfolded = Asyncify.transform(
+            metered.bytes, WasiP1.WAIT_IMPORTS, Instrumentation.YIELD_IMPORT, metered::originalFunc,
+            debug = AsyncifyDebug.POISON_UNSAVED, fuelSites = metered.sites.withoutChecks(),
+        )
+        assertEquals(0, unfolded.foldedChecks)
+        val folded = Asyncify.transform(metered.bytes, WasiP1.WAIT_IMPORTS, Instrumentation.YIELD_IMPORT, metered::originalFunc, fuelSites = metered.sites)
+        assertTrue(folded.yieldSites > 1000, "${folded.yieldSites}")
+        assertEquals(folded.yieldSites, folded.foldedChecks)
+        // 畳むと、包みのラン・コード・退避するローカルが減る
+        assertTrue(folded.normalRuns < unfolded.normalRuns, "${folded.normalRuns} / ${unfolded.normalRuns}")
+        assertTrue(folded.codeAfter < unfolded.codeAfter, "${folded.codeAfter} / ${unfolded.codeAfter}")
+        assertTrue(folded.savedLocals <= unfolded.savedLocals, "${folded.savedLocals} / ${unfolded.savedLocals}")
+        val out = runUnwinding(EndiveRuntime(compile = false).load(unfolded.bytes), grant = 20_000)
+        assertEquals(expected, out.first)
+        println("畳まない形: 巻き戻し ${out.second} 回、退避した値の数の最大 ${out.third}")
     }
 
     // ---- 手で組み立てるモジュール ----
