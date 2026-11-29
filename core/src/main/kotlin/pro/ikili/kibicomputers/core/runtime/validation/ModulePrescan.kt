@@ -265,7 +265,7 @@ internal object ModulePrescan {
      * 同じ並び。自前の読み手の表は使わない）。parse が失敗するモジュールは、ここに来ない（[check] が断らずに通す）。
      *
      * この parse 自体の中の型の解決（`ValType.resolve`。型の大きさ × 具体的な型への参照の数）は、parse の前に [TypeResolveWork] が数えて
- * 上限（[ModuleLimits.maxTypeResolveWork]）で抑える（#1042）。
+     * 上限（[ModuleLimits.maxTypeResolveWork]）で抑える（#1042）。
      *
      * 数えるのは検証の手間だけ。検証の後のコンパイル（`MachineFactoryCompiler`。`Emitters.valType` が `resolve` する）と `WasmAnalyzer` には、
      * ここで 0 と数えるふつうの命令（`drop`・`local.tee`・`select`・`ref.is_null`・値を運ぶ分岐・`table.get`・`table.set`・`table.grow`・

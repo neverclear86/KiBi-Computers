@@ -247,8 +247,10 @@ internal class Program private constructor(
                 throw WasmLoadException("待機点に変換できない: ${e.message ?: "理由不明"}", e)
             }
             val injected = applied.bytes
-            // 待機点への変換はローカルの宣言の組と関数の型を足す（具体的な型への参照が増えうる）ので、ランタイムが parse する前のバイト列でも数える（#1042）
-            if (limits != null) TypeResolveWork.check(injected, limits.maxTypeResolveWork, "燃料の計測コードの挿入と待機点への変換の後")
+            // 待機点への変換はローカルの宣言の組と関数の型を足す（具体的な型への参照が増えうる）ので、ランタイムが parse する前のバイト列でも数える（#1042）。
+            // [waitImports] が空なら変換はかけない（燃料の挿入だけ）ので、断る理由の段の名前も変換に触れない
+            val stage = if (waitImports.isEmpty()) "燃料の計測コードの挿入の後" else "燃料の計測コードの挿入と待機点への変換の後"
+            if (limits != null) TypeResolveWork.check(injected, limits.maxTypeResolveWork, stage)
             val module = runtime.load(injected, deadline?.remainingNanos ?: Long.MAX_VALUE, limits?.maxCompileWork ?: Long.MAX_VALUE)
             deadline?.check("パース・検証・コンパイル")
             val hash = ModuleHash.of(injected)
