@@ -1037,10 +1037,11 @@ class ComponentLoaderTest {
 
     /**
      * 鎖の `$U(d-1)` のインスタンスを export するコンポーネント `$c` を [n] 個の名前で並べた `$bag` を、空のコンポーネント型を [n] 個
-     * export するインスタンス型 `$IT` を付けて export する（#1077 のレビュー。渡す側が重く、付けた型の側が軽い形）。[wrap] なら、
-     * 並びを `(instance $outer (export "x" (instance $bag)))` で 1 段包み、`$IT` のインスタンスを export するインスタンス型を付ける
+     * export するインスタンス型 `$IT` を付けて export する（#1077 のレビュー。渡す側が重く、付けた型の側が軽い形）。[wraps] 段なら、
+     * 並びを `(instance $o1 (export "x" (instance $bag)))` で [wraps] 段包み、`$IT` のインスタンスを export するインスタンス型を
+     * 同じ段数重ねて付ける（型の入れ子は `alias outer` の参照でつなぐので、入れ子の深さの上限にかからない）
      */
-    private fun heavyBagTypedExports(r: Int, d: Int, n: Int, wrap: Boolean): String {
+    private fun heavyBagTypedExports(r: Int, d: Int, n: Int, wraps: Int): String {
         val names = (0 until n).map { "c$it" }
         val bag = "(type \$CX (component (alias outer 1 \$U${d - 1} (type \$u)) (export \"u\" (instance (type \$u))))) " +
             "(type \$E (component)) " +
@@ -1048,13 +1049,16 @@ class ComponentLoaderTest {
             names.joinToString(" ") { "(export \"$it\" (component (type \$e)))" } + ")) " +
             "(import \"c\" (component \$c (type \$CX))) " +
             "(instance \$bag " + names.joinToString(" ") { "(export \"$it\" (component \$c))" } + ") "
-        val export = if (wrap) {
-            "(type \$IT2 (instance (alias outer 1 \$IT (type \$it)) (export \"x\" (instance (type \$it))))) " +
-                "(instance \$outer (export \"x\" (instance \$bag))) " +
-                "(export \"e\" (instance \$outer) (instance (type \$IT2)))"
-        } else {
-            "(export \"e\" (instance \$bag) (instance (type \$IT)))"
+        val export = StringBuilder()
+        var type = "\$IT"
+        var instance = "\$bag"
+        for (k in 1..wraps) {
+            export.append("(type \$IT$k (instance (alias outer 1 $type (type \$it)) (export \"x\" (instance (type \$it))))) ")
+            export.append("(instance \$o$k (export \"x\" (instance $instance))) ")
+            type = "\$IT$k"
+            instance = "\$o$k"
         }
+        export.append("(export \"e\" (instance $instance) (instance (type $type)))")
         return withInstanceChain(r, d, bag + export)
     }
 
@@ -1067,19 +1071,38 @@ class ComponentLoaderTest {
         val r = 1_000
         val d = 64
         for (wrap in listOf(false, true)) {
-            val one = estimateOf(wat(heavyBagTypedExports(r, d, n = 1, wrap)))
-            val many = estimateOf(wat(heavyBagTypedExports(r, d, n = 10, wrap)))
+            val wraps = if (wrap) 1 else 0
+            val one = estimateOf(wat(heavyBagTypedExports(r, d, n = 1, wraps)))
+            val many = estimateOf(wat(heavyBagTypedExports(r, d, n = 10, wraps)))
             // N = 10 なら、N = 1 に比べて 9 回分（d × r 件ずつ）以上増える
             assertTrue(many.remapCost - one.remapCost >= 9L * d * r) { "wrap=$wrap: ${many.remapCost - one.remapCost}" }
-            rejectedBeforeValidation(wat(heavyBagTypedExports(r, d, n = 60, wrap)))
+            rejectedBeforeValidation(wat(heavyBagTypedExports(r, d, n = 60, wraps)))
             // 小さな形は通る（text が正しいことの確認）
-            val small = wat(heavyBagTypedExports(r = 20, d = 4, n = 3, wrap))
+            val small = wat(heavyBagTypedExports(r = 20, d = 4, n = 3, wraps))
             try {
                 ComponentLoader.load(small, policy = ComponentImportPolicy { null })
             } catch (e: WasmLoadException) {
                 throw AssertionError("wrap=$wrap: ${e.message}", e)
             }
         }
+    }
+
+    @Test
+    fun `並びを何段包んでも、名前ごとの分は数え漏れない（深さの上限の前後）`() {
+        // #1077 のレビュー: 入れ子の深さが 64 を超えると、前は何も数えなかった（flatOf の深さの上限は大きい側だが、こちらは小さい側に
+        // ずれていた）。型の入れ子は alias outer の参照でつなぐので、入れ子の深さの上限（maxTypeDepth など）にかからない
+        val r = 1_000
+        val d = 64
+        val base = estimateOf(wat(heavyBagTypedExports(r, d, n = 1, wraps = 1)))
+        for (wraps in listOf(63, 64, 65, 66, 130)) {
+            val one = estimateOf(wat(heavyBagTypedExports(r, d, n = 1, wraps)))
+            val many = estimateOf(wat(heavyBagTypedExports(r, d, n = 10, wraps)))
+            // N = 10 なら、N = 1 に比べて 9 回分（d × r 件ずつ）以上増える（段数によらない）
+            assertTrue(many.remapCost - one.remapCost >= 9L * d * r) { "wraps=$wraps: ${many.remapCost - one.remapCost}" }
+            // 名前が 1 つの段は、段数 × 渡す側の大きさの手数にならない
+            assertTrue(one.work <= base.work + 16L * wraps) { "wraps=$wraps: work=${one.work} base=${base.work}" }
+        }
+        rejectedBeforeValidation(wat(heavyBagTypedExports(r, d, n = 60, wraps = 66)))
     }
 
     @Test
