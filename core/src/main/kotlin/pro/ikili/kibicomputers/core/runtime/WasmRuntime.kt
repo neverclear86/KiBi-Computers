@@ -34,6 +34,14 @@ public interface WasmRuntime {
     public fun load(bytes: ByteArray, timeLeftNanos: Long): WasmModule = load(bytes)
 
     /**
+     * [load] と同じだが、コンパイルの手間の上限 [maxCompileWork]（`ModuleLimits.maxCompileWork`。#1079）も渡す。コンパイルする実装は、
+     * パースと検証の後、コンパイルに入る前に手間を見積もり、超えれば [WasmLoadException] で断る。既定は上限を見ずに
+     * `load(bytes, timeLeftNanos)` する（コンパイルしない実装は、それでよい）
+     */
+    @Throws(WasmLoadException::class)
+    public fun load(bytes: ByteArray, timeLeftNanos: Long, maxCompileWork: Long): WasmModule = load(bytes, timeLeftNanos)
+
+    /**
      * WASM のバイト列の import と export だけを読む（#757。コンパイルしない）。[load] したときの [WasmModule.imports]・
      * [WasmModule.exports] と同じものを返す（燃料・待機点のためにランタイムがつなぐものは除く）。
      * コンポーネントのリンクの計画を、待機点への変換の前に作るのに使う。既定は [load] する
