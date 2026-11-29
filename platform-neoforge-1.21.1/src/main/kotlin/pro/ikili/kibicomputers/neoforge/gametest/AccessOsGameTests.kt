@@ -143,8 +143,11 @@ object AccessOsGameTests {
             helper.assertTrue(machine != null && !machine.isRestoring, "the case should finish restoring: ${be.computer}")
             helper.assertTrue(be.wiring.connectedMachine === machine, "the restored machine should be wired")
             helper.assertTrue(be.wiring.connectedScreen != null, "the screen should be connected after restoring")
+        }.thenExecute {
+            val be = copy!!
             // 保存元がない・戻せずに冷えた起動に落ちた場合も restoreStarts は 1 になるので、保存元と結果まで見る（#1049。
-            // MachineRestoreGameTests と同じ。冷えた起動で起こし直した sh が答えても通らないようにする）
+            // MachineRestoreGameTests と同じ。冷えた起動で起こし直した sh が答えても通らないようにする）。復元の知らせは
+            // isRestoring が外れる前に届き、待っても変わらないので、待ちの外で 1 回だけ確かめる（タイムアウトまで繰り返さない）
             helper.assertTrue(
                 be.restoreStarts == 1 && be.lastRestoreSource != null && be.lastRestoreOutcome == RestoreOutcome.RESTORED,
                 "the machine should be restored, not booted again: starts=${be.restoreStarts}, source=${be.lastRestoreSource}, " +
