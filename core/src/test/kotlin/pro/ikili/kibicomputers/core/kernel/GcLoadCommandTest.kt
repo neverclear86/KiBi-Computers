@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test
 import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
 import pro.ikili.kibicomputers.core.kernel.process.KillSignal
 import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
+import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
@@ -33,6 +34,27 @@ class GcLoadCommandTest {
     /** 動かしている間に数え口を見るもの（[until] が真になったら止める） */
     private class Run(val h: Harness, val m: Machine, val pid: Int) {
         val scheduler: MachineScheduler get() = h.scheduler
+
+        /**
+         * プロセスを動かしているワーカーがいない（カーネルロックの中で `RUNNING` でない）ときに、ロックを持ったまま [block] で数え口を読む。
+         * ワーカーは数え直しの数え口（回数・手間）をロックの外で足し、燃料の数え口を後でロックを取ってから足す（`ProcessRunner.recountGcIfDue`）。
+         * その間はずっと `RUNNING` のままで、`RUNNING` から出るのは燃料を足すのと同じロックの中なので、ここで読んだ数え口どうしは合っている。
+         * tick は進めない（待ちに入ったプロセスは、次の tick まで起きない）
+         */
+        fun <T> settled(block: () -> T): T {
+            var out: Result<T>? = null
+            eventually(10_000, "プロセスを動かしているワーカーがいなくならない") {
+                m.lock.withLockValue {
+                    if (m.kernel.processes[pid]!!.state == ProcessState.RUNNING) {
+                        false
+                    } else {
+                        out = runCatching(block)
+                        true
+                    }
+                }
+            }
+            return out!!.getOrThrow()
+        }
     }
 
     /**
@@ -60,7 +82,9 @@ class GcLoadCommandTest {
             }
             check(r)
             assertEquals(0L, h.scheduler.gcRecountFailures.get())
-            assertEquals(h.scheduler.gcRecounts.get(), m.gcRecountCount, "台ごとの数え口とサーバー全体の数え口が合わない")
+            // 2 つの数え口は、ワーカーが続けて足す別々の原子変数なので、ワーカーが足している最中でないときに読む
+            val (all, own) = r.settled { h.scheduler.gcRecounts.get() to m.gcRecountCount }
+            assertEquals(all, own, "台ごとの数え口とサーバー全体の数え口が合わない")
             m.lock.withLockValue { m.killLocked(pid, KillSignal.KILL) }
             eventually(10_000, "止まらない") {
                 h.scheduler.tick()
@@ -82,8 +106,19 @@ class GcLoadCommandTest {
 
     @Test
     fun `大きさ0の対照は、同じように待つが作らないので数え直さない`() = timeout(limit) {
-        val start = System.nanoTime()
-        run(listOf("c", "0", "1"), fuelPerTick = 500_000_000, until = { System.nanoTime() - start > 300_000_000 }) { r ->
+        // 時間は最初の tick から数え（Harness の作成・exec のコンパイルを含めない）、入出力の待ちに入ったのを何度も見るまで続ける。
+        // そうしないと、準備が遅いと最初の 1 tick で終わり、待ちに入る前の 0 回を見るだけで通る（引数の誤りで終わっても気付かない）
+        var start = 0L
+        var waits = 0
+        run(
+            listOf("c", "0", "1"),
+            fuelPerTick = 500_000_000,
+            until = { r ->
+                if (start == 0L) start = System.nanoTime()
+                if (r.m.stateOf(r.pid) == ProcessState.WAITING_EVENT) waits++
+                waits >= 20 && System.nanoTime() - start > 300_000_000
+            },
+        ) { r ->
             assertEquals(0L, r.scheduler.gcRecounts.get())
         }
     }
@@ -142,7 +177,9 @@ class GcLoadCommandTest {
                 bigRecounts >= 5
             },
         ) { r ->
-            assertEquals(r.scheduler.gcRecountWork.get() * FuelCosts.GC_RECOUNT_WORK, r.scheduler.gcRecountFuelTotal, "数え直しの燃料が手間 × GC_RECOUNT_WORK と合わない")
+            // 手間はロックの外、燃料はその後でロックの中で足すので、ワーカーが足している最中でないときに読む
+            val (work, fuel) = r.settled { r.scheduler.gcRecountWork.get() to r.scheduler.gcRecountFuelTotal }
+            assertEquals(work * FuelCosts.GC_RECOUNT_WORK, fuel, "数え直しの燃料が手間 × GC_RECOUNT_WORK と合わない")
             // 補充は 1 tick に 50 万までなので、借りがなければ残高は −50 万より下がらない
             assertTrue(lowestBalance < -500_000, "燃料が借りとして負になっていない: 残高の最小 $lowestBalance")
         }
