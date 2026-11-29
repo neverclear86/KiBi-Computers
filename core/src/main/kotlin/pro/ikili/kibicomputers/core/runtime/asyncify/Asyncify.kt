@@ -179,6 +179,8 @@ internal object Asyncify {
      *
      * [typeOnlyIndirect] はテスト用（#338）: `call_indirect`・`call_ref` を型だけで絞る前の解析で変換する（測って比べるため）。本番は `false`
      *
+     * [perSite] はテスト用（#338）: 渡すと、待ち点ごとに巻き直しで要るローカルを数えて入れる（[PerSiteLiveness]）。出力は変えない。本番は `null`
+     *
      * @throws AsyncifyUnsupported 止まりうる関数を変換できない作り（その関数の中の SIMD（v128）のローカル変数や命令、
      *   結果が null を許さない参照型で参照が取られうる関数（#1059）、止まりうる関数への末尾呼び出し、止まりうる `call_ref`（#923）など）。メッセージに、どの関数の、どの機能かを書く。`Program.loadMetered` は、これで読み込みを断る（#367）。
      *   止まりうる関数がないモジュールは、止まりうる関数の中の作りでは断らない（#384）。定数式の `v128.const`（グローバル・要素セグメント）は断らない（#851）
@@ -194,8 +196,9 @@ internal object Asyncify {
         debug: AsyncifyDebug = AsyncifyDebug.NONE,
         fuelSites: FuelSites? = null,
         typeOnlyIndirect: Boolean = false,
+        perSite: PerSiteLiveness? = null,
         checkpoint: () -> Unit = {},
-    ): Result = prepare(wasm, checkpoint, fuelSites = fuelSites).transform(waitImports, emptySet(), yieldImport, originalFunc, debug, typeOnlyIndirect, checkpoint)
+    ): Result = prepare(wasm, checkpoint, fuelSites = fuelSites).transform(waitImports, emptySet(), yieldImport, originalFunc, debug, typeOnlyIndirect, perSite, checkpoint)
 
     /**
      * 関数の型（引数と結果の値の型の並び。値の型は WASM のバイナリの型の番号）。コンポーネントの core モジュールをまたいで、
@@ -249,13 +252,15 @@ internal object Asyncify {
             debug: AsyncifyDebug = AsyncifyDebug.NONE,
             /** テスト用（#338。[Asyncify.transform]） */
             typeOnlyIndirect: Boolean = false,
+            /** テスト用（#338。[Asyncify.transform]） */
+            perSite: PerSiteLiveness? = null,
             checkpoint: () -> Unit = {},
         ): Result = guard {
             // 位置は挿入の結果から渡されたもの。合わなければ内部の誤り。ほかの変換の誤りと同じく、変換できない（[AsyncifyUnsupported]）として断る
             // （燃料の数を壊さないように、黙って続けない。p1 は段1 → 段2 と試して読み込みを断り、コンポーネントは待機点に変換せずに動く）
             fuelSites?.let { check(it.charges.size == module.codeSection().functionBodyCount()) { "燃料の計測コードの位置が、関数の数と合わない" } }
             fuelSites?.checks?.let { check(it.size == module.codeSection().functionBodyCount()) { "燃料の確かめの位置が、関数の数と合わない" } }
-            Transformer(wasm, module, waitImports, yieldImport, originalFunc, checkpoint, externalSuspendTypes, debug, fuelSites, typeOnlyIndirect).run()
+            Transformer(wasm, module, waitImports, yieldImport, originalFunc, checkpoint, externalSuspendTypes, debug, fuelSites, typeOnlyIndirect, perSite).run()
         }
 
         private inline fun <T> guard(block: () -> T): T = try {
@@ -328,6 +333,38 @@ internal enum class IndirectNarrowing {
 
     /** 関数の番号の範囲を超えた参照があるので、すべての関数を取られうるとみなす */
     OUT_OF_RANGE,
+}
+
+/**
+ * 待ち点ごとに、巻き直しで要るローカルを数えたもの（テスト用。#338 の「待ち点ごとに退避する集合を分けるか」を測るため。ADR 0329）。
+ * [Asyncify.transform] の `perSite` に渡すと、変換した関数ごとに [functions] へ足す。変換の出力は変えない。
+ *
+ * 待ち点 k で要るものは、元のローカルのうち k の直後で生きているもの（生存解析の値）と、一時ローカルのうち k で巻き直しに要るもの
+ * （k の直前でスタックを移したもの（`keep`）、巻き直しでやり直す呼び出しの引数、k を囲む待ち点の構造すべての引数と、その構造の直前の `keep`）の和。
+ * 今の変換は、関数ごとにこの和（の上位集合）を 1 つの並びで退避する
+ */
+internal class PerSiteLiveness {
+    /**
+     * 変換した関数 1 つ分。
+     *
+     * @property instructions 元の命令の数
+     * @property saved 今の変換で退避するローカルの数（関数ごとの和）
+     * @property sites 待ち点（書き出した止まりうる呼び出しと、畳んだ燃料の確かめ）ごとの、要るローカルの数。書き出した順。
+     *   解析が大きすぎて、すべてを退避する関数は `null`
+     * @property yieldSite 同じく、その待ち点が燃料切れか
+     * @property distinctSets 要るローカルの集合の異なるものの数（同じ集合の待ち点は、1 つの並びにまとめられる）
+     * @property distinctValues 異なる集合ごとの大きさの和（分けたときに、積むコードと取り出すコードがそれぞれ出す値の数）
+     */
+    class Function(
+        val instructions: Int,
+        val saved: Int,
+        val sites: IntArray?,
+        val yieldSite: BooleanArray,
+        val distinctSets: Int,
+        val distinctValues: Int,
+    )
+
+    val functions: MutableList<Function> = ArrayList()
 }
 
 private const val UNWINDING = 1
@@ -529,6 +566,8 @@ private class Transformer(
     private val fuelSites: FuelSites? = null,
     /** テスト用（#338）: `call_indirect`・`call_ref` を、参照が取られうるかを見ずに型だけで絞る（前の解析。測って比べるため）。本番は `false` */
     private val typeOnlyIndirect: Boolean = false,
+    /** テスト用（#338）: 待ち点ごとに巻き直しで要るローカルを数える。出力は変えない */
+    private val perSite: PerSiteLiveness? = null,
 ) {
     private val importedFuncs: Int
     private val funcSigs = ArrayList<Sig>()
@@ -1425,6 +1464,17 @@ private class Transformer(
          */
         private val savedTemps = HashSet<Int>()
 
+        /** テスト用（#338。[PerSiteLiveness]）: 書き出した待ち点ごとの（待ち点の呼び出しの命令, 巻き直しで要る一時ローカル, 燃料切れか） */
+        private val siteTemps = if (perSite == null) null else ArrayList<Triple<AnnotatedInstruction, List<Int>, Boolean>>()
+
+        /** テスト用（#338）: 開いている待ち点の構造ごとの、巻き直しで要る一時ローカル（構造の直前の `keep` と構造の引数） */
+        private val enclosingTemps = ArrayList<List<Int>>()
+
+        private fun recordSite(ins: AnnotatedInstruction, own: List<Int>) {
+            val sites = siteTemps ?: return
+            sites += Triple(ins, enclosingTemps.flatten() + own, isYieldCall(ins))
+        }
+
         /** (呼び出しの数, 退避するローカルの数) */
         fun rewrite(out: Sink): Pair<Int, Int> {
             rejectSuspendingCallRef()
@@ -1442,7 +1492,8 @@ private class Transformer(
             labelStack += sig.results
             emitSuspendBody(body, nodes, sig.results, 0)
             labelStack.removeAt(labelStack.size - 1)
-            val live = if (debug == AsyncifyDebug.SAVE_ALL) null else liveAcrossWaitPoints()
+            val liveAt = if (perSite == null) null else java.util.IdentityHashMap<AnnotatedInstruction, LongArray>()
+            val live = if (debug == AsyncifyDebug.SAVE_ALL) null else liveAcrossWaitPoints(liveAt)
             // 退避するローカル（番号の小さい順に積み、逆の順に取り出す。積むものと取り出すものは、いつもこの1つの並びから作る）。
             // 構造の引数・結果の専用ローカル（[dedicated]）は、解析が大きすぎてすべてを退避する道（`live == null`。SAVE_ALL も）でも退避しない。
             // 巻き直しで書き直してから読む（#447）ので要らず、[clearTemp] が上書きしないので、退避すると使い終わった参照が後の待ち点で積まれる（#1059）
@@ -1464,6 +1515,7 @@ private class Transformer(
             }
             val isSaved = BooleanArray(localTypes.size).also { a -> saved.forEach { a[it] = true } }
             savedTotal += saved.size
+            if (perSite != null) countPerSite(perSite, saved.size, if (live == null) null else liveAt)
             localsTotal += localTypes.size - 1
 
             // ローカル変数の宣言
@@ -1587,6 +1639,27 @@ private class Transformer(
             return siteCount to saved.size
         }
 
+        /** テスト用（#338）: 待ち点ごとに巻き直しで要るローカルを数えて [into] に足す（[PerSiteLiveness]）。[liveAt] が `null` ならすべてを退避した関数 */
+        private fun countPerSite(into: PerSiteLiveness, saved: Int, liveAt: Map<AnnotatedInstruction, LongArray>?) {
+            val sites = siteTemps!!
+            val yields = BooleanArray(sites.size) { sites[it].third }
+            if (liveAt == null) {
+                into.functions += PerSiteLiveness.Function(list.size, saved, null, yields, 1, saved)
+                return
+            }
+            val distinct = HashSet<List<Int>>()
+            val sizes = IntArray(sites.size) { j ->
+                val (ins, temps, _) = sites[j]
+                val bits = liveAt[ins] ?: LongArray(0)
+                val set = java.util.TreeSet<Int>()
+                for (x in 0 until origLocals) if ((x ushr 6) < bits.size && bits[x ushr 6] and (1L shl (x and 63)) != 0L) set += x
+                for (t in temps) if (t != kLocal && t !in dedicated) set += t
+                distinct += set.toList()
+                set.size
+            }
+            into.functions += PerSiteLiveness.Function(list.size, saved, sizes, yields, distinct.size, distinct.sumOf { it.size })
+        }
+
         /**
          * 元のローカル（引数と宣言したもの）のうち、どれかの待ち点（止まりうる呼び出し）の後で読まれうるもの（#338）。
          * 巻き直しの道（ランと呼び出しを飛ばして止まった呼び出しまで進む）は元のローカルを読まない（一時ローカルだけを読む）ので、
@@ -1604,8 +1677,10 @@ private class Transformer(
          *
          * 解析が大きすぎる（頂点の数 × ローカルの数が [LIVENESS_LIMIT_WORDS] の 64 倍を超える）と `null`（すべてを退避する）。
          * どちらに切り替えるかは入力だけで決まる（決定的。`Instrumentation.VERSION`）
+         *
+         * [liveAt] はテスト用（#338。[PerSiteLiveness]）: 渡すと、待ち点の命令ごとの直後の生存を入れる
          */
-        private fun liveAcrossWaitPoints(): BooleanArray? {
+        private fun liveAcrossWaitPoints(liveAt: MutableMap<AnnotatedInstruction, LongArray>? = null): BooleanArray? {
             val n = list.size
             val nl = origLocals
             if (n == 0 || list[n - 1].opcode() != OpCode.END) return null
@@ -1781,7 +1856,10 @@ private class Transformer(
                 tmp.fill(0)
                 for (s in succ[b]) for (w in 0 until words) tmp[w] = tmp[w] or liveIn[s * words + w]
                 for (i in blockEnd(b) - 1 downTo starts[b]) {
-                    if (isWaitInstruction(ops[i], i)) for (w in 0 until words) result[w] = result[w] or tmp[w]
+                    if (isWaitInstruction(ops[i], i)) {
+                        for (w in 0 until words) result[w] = result[w] or tmp[w]
+                        liveAt?.put(list[i], tmp.copyOf())
+                    }
                     val x = localOperand(i, ops[i]) ?: continue
                     val bit = 1L shl (x and 63)
                     val w = x ushr 6
@@ -2231,6 +2309,7 @@ private class Transformer(
                     if (cond >= 0) release(cond)
                     run.clear()
                     savedTemps += keep
+                    recordSite((node.body[1] as Leaf).ins, keep)
                     emitFoldedCheck(out, get, set, m + 1)
                     pending = keep
                     st = TypeStack(pending.map { localTypes[it] })
@@ -2280,6 +2359,7 @@ private class Transformer(
                 val resultTemps: List<Int>
                 when (node) {
                     is Leaf -> {
+                        recordSite(node.ins, keep + args.filterIndexed { j, _ -> keepArgs[j] })
                         resultTemps = emitCallSite(out, node.ins, args, argNonNull, keepArgs, callSig!!.results, m)
                     }
                     is Struct -> {
@@ -2302,11 +2382,13 @@ private class Transformer(
                             out.bytes(wasm, btEnd, headerEnd - btEnd)
                         }
                         labelStack += if (node.open.opcode() == OpCode.LOOP) params else res
+                        if (siteTemps != null) enclosingTemps += keep + args
                         emitSuspendBody(out, node.body, res, m + 1, params)
                         if (node.els != null) {
                             out.u8(0x05)
                             emitSuspendBody(out, node.els, res, m + 1, params)
                         }
+                        if (siteTemps != null) enclosingTemps.removeAt(enclosingTemps.size - 1)
                         labelStack.removeAt(labelStack.size - 1)
                         out.u8(0x0B)
                         args.forEach(::release)
