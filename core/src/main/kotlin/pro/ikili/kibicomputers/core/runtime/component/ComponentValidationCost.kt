@@ -25,7 +25,10 @@ import java.util.IdentityHashMap
  *   付けた型の大きさにも比例する（コンポーネント型がインスタンス型の export や `(type (eq ..))` の中にあっても同じなので、種類で
  *   分けない。#963）。インスタンス化の引数の受ける側の import は、インスタンス化ごとの写し直し（受ける側のコンポーネントの import の
  *   型を宣言ごとに数える）が覆うので、確認には足さない（足すと wac で合成した形の見積もりがほぼ倍になる）。
- *   wasmparser は型の確認を覚えない（同じ型の対でも、引数ごと・インスタンス化ごとに確かめ直す）ので、回数で掛ける
+ *   wasmparser は型の確認を覚えない（同じ型の対でも、引数ごと・インスタンス化ごとに確かめ直す）ので、回数で掛ける。
+ *   確かめる型がコンポーネント（型）を入れ子に持つと、wasmparser は入れ子の段ごとに、その下の部分木を新しい `Remapping` で
+ *   写し直してたどり直す（`component_type`・`open_instance_type`）ので、段ごとの部分木の大きさの和（[Info.nested]）も足す（#1023。
+ *   型を付けた export は両方の側、インスタンス化の引数は渡す側と、受ける側のコンポーネントの import の型の分。[Estimate.nestedCost]）
  * - 型の大きさ: wasmparser の `TypeInfo`（展開した大きさ）にならって、参照している型の大きさを足して数える。
  *   確かめる型の大きさには、100 万で止めない展開した大きさ（[Info.remapBound]）を使う。`MAX_WASM_TYPE_SIZE` = 100 万を超える型は
  *   wasmparser が型を定義したときに断るが、enum・flags の名前の数は wasmparser の型の大きさに入らず、型の確認は名前を1つずつ比べる
@@ -99,8 +102,8 @@ import java.util.IdentityHashMap
  * ただし canon は、型を共有して膨らむ型をたどる（lift・lower・`task.return`・stream・future の read・write）ので、上の 3 つ目として数える。
  * 型の確認（型を付けた export とインスタンス化の引数）も、コンポーネント型を入れ子にした形では、wasmparser が段ごとに下の
  * 部分木を写し直してたどり直す（`component_type`・`open_instance_type`）ので、手間が「段数 × 葉の大きさ」になる。
- * 付けた型の大きさは 1 回しか数えないので、見積もりが上限未満のまま検証が時間の上限に届く（export 2,000 個の型を 16 段
- * 包んで 240 回 export する形・約 33 KB。#963 のレビュー。#1023 で扱う）。
+ * 付けた型の大きさを 1 回しか数えていなかったときは、見積もりが上限未満のまま検証が時間の上限に届いた（export 2,000 個の型を
+ * 16 段包んで 240 回 export する形・約 33 KB。#963 のレビュー）ので、型の確認の 2 つ目の項（[Info.nested]）として数える（#1023）。
  * 見積もりにない形は、見張りが時間の上限で止める。
  *
  * 見積もりそのものの手間も抑える。写し直しの大きさをたどる手数（積んだ参照の数）を数え、見積もりの上限の [WORK_FACTOR] 倍を
@@ -135,6 +138,8 @@ internal object ComponentValidationCost {
      * 見積もり。[checkCount] は型の確認の回数、[maxTypeWeight] は型の大きさの最大、[cost] は見積もりの値（確かめる型の大きさと、
      * 写し直しの大きさと、型のたどりと、resource のパスの写しの合計）、[remapCost] はそのうちの写し直しの分、[scanCost] は
      * 型のたどりの分（#955）、[explicitCost] は resource のパスの写しの件数（#964。パスの要素の写しは [scanCost] に入る）。
+     * [nestedCost] は、型の確認のうち、入れ子のコンポーネント（型）の段ごとの写し直しの分（#1023。[remapCost] には入れない。
+     * 型の確認の分（[cost] から [remapCost]・[scanCost]・[explicitCost] を引いた残り）に入る）。
      * [work] は、写し直しの大きさをたどった手数（積んだ参照の数。見積もりそのものの手間）。[check] は、これが見積もりの上限の
      * [WORK_FACTOR] 倍を超えたら、[cost] によらず手数で断る（そのときの [cost] は途中までの値）
      */
@@ -146,6 +151,7 @@ internal object ComponentValidationCost {
         val work: Long,
         val scanCost: Long,
         val explicitCost: Long,
+        val nestedCost: Long,
     )
 
     private fun maxWorkOf(budget: Long): Long = if (budget > SATURATED / WORK_FACTOR) SATURATED else budget * WORK_FACTOR
@@ -157,7 +163,10 @@ internal object ComponentValidationCost {
     private fun estimate(root: ParsedComponent, budget: Long): Estimate {
         val walker = Walker(budget, maxWorkOf(budget))
         walker.component(root, null)
-        return Estimate(walker.checks, walker.maxSize, walker.cost, walker.remapCost, walker.work, walker.scanCost, walker.explicitCost)
+        return Estimate(
+            walker.checks, walker.maxSize, walker.cost, walker.remapCost, walker.work, walker.scanCost, walker.explicitCost,
+            walker.nestedCost,
+        )
     }
 
     /** 見積もりが [limits] の上限を超えていたら [WasmLoadException] */
@@ -176,7 +185,7 @@ internal object ComponentValidationCost {
             throw WasmLoadException(
                 "コンポーネントの検証が重すぎる見込み（型の確認 ${e.checkCount} 回、確かめる型の大きさと写し直しと型のたどりの合計 " +
                     "${e.cost}（型の大きさの最大 ${e.maxTypeWeight}、写し直し ${e.remapCost}、型のたどり ${e.scanCost}、" +
-                    "resource のパスの写し ${e.explicitCost}）。" +
+                    "resource のパスの写し ${e.explicitCost}、入れ子のコンポーネントの段ごとの写し直し ${e.nestedCost}）。" +
                     "上限 ${limits.maxValidationCost}）",
             )
         }
@@ -240,6 +249,19 @@ internal object ComponentValidationCost {
         val explicitSelf: Long = 0,
         /** [explicitSelf] を、参照している型の分まで、重なりを除かずに足した上限（写し直しの [remapBound] にあたる。#964） */
         val explicitBound: Long = sumBound(explicitSelf, refs),
+        /**
+         * コンポーネント・コンポーネント型か（それを写したもの、`(type (eq ..))` で引いたものも。#1023）。wasmparser の型の確認は、
+         * この種類の段でだけ、下の部分木を新しい `Remapping` で写し直す（[nested]）。インスタンス化でできるインスタンスは入らない
+         */
+        val component: Boolean = false,
+        /**
+         * 型の確認で、この型の下の段のコンポーネント（型）を確かめ直すたびの写し直しの大きさの上限（#1023）。参照している型のうち、
+         * [component] のものは、その展開した大きさ（[remapBound]）と explicit な resource の表（[explicitBound]）とその [nested]、
+         * そうでないものはその [nested] の合計（[nestedOf]）。この型そのものの段の分は入らない（呼ぶ側が [remapBound] で数える）
+         */
+        val nested: Long = nestedOf(refs),
+        /** コンポーネント・コンポーネント型だけ: import の型の [nested] の合計（インスタンス化の引数の受ける側。#1023） */
+        val importNested: Long = 0,
     ) {
         /** [explicit] の重なりを除く鍵 */
         val explicitKey: Any get() = resourceKey ?: content ?: this
@@ -250,6 +272,17 @@ internal object ComponentValidationCost {
         /** [flat] と同時に決まる、explicit な resource の表を写す件数（#964） */
         var flatExplicit = 0L
     }
+
+    /** [Info.nested] の既定の値（[refs] の分の合計。飽和させる） */
+    private fun nestedOf(refs: List<Info>): Long {
+        var n = 0L
+        for (r in refs) n = minOf(n + nestedStep(r), SATURATED)
+        return n
+    }
+
+    /** 参照している型 [r] が、確かめる型の [Info.nested] に足す分 */
+    private fun nestedStep(r: Info): Long =
+        if (r.component) minOf(minOf(r.remapBound + r.explicitBound, SATURATED) + r.nested, SATURATED) else r.nested
 
     private fun sumBound(self: Long, refs: List<Info>): Long {
         var n = self
@@ -457,6 +490,44 @@ internal object ComponentValidationCost {
             // 確かめる手間は、型を展開した大きさ。enum・flags の名前は wasmparser の型の大きさに入らない（確かめるときは
             // 1 つずつ比べる）ので、100 万で止めた [Info.size] ではなく、止めていない [Info.remapBound] で数える（#935 のレビュー）
             cost = add(cost, info?.remapBound ?: maxFull)
+            // 入れ子のコンポーネント（型）の段ごとの写し直し（#1023）
+            nestedChecked(info?.nested ?: maxNested)
+        }
+
+        /**
+         * 型の確認で、入れ子のコンポーネント（型）の段ごとに下の部分木を写し直す分 [n] を数える（#1023。[Info.nested]）。
+         * wasmparser の `component_type`（`component_types.rs` 3213 行）は、呼ばれるたびに新しい `Remapping` で、渡す側の import
+         * （最初の `open_instance_type` の中で写す。受ける側の import は 3272 行で浅く集めるだけで、写し直さない）と渡す側の export
+         * （3286 行付近）と受ける側の export（2 つ目の `open_instance_type`）を写し直し、`open_instance_type`（3527 行）は
+         * entity を 1 つごとに写し直して対応表を消す（3644 行）。見積もりは両方の側の [Info.nested] を全部足すので、大きい側になる。
+         * 写し直し（`remap_component_type_id`、2870 行）は対応表が空でも型を全部たどるので、入れ子の段ごとに、
+         * その下の部分木を全部たどり直す。比べる中に入れ子のコンポーネント（型）があれば `component_type` が再帰する
+         */
+        private fun nestedChecked(n: Long) {
+            cost = add(cost, n)
+            nestedCost = add(nestedCost, n)
+        }
+
+        /** そのうちの、入れ子のコンポーネント（型）の段ごとの写し直しの分（#1023。[Info.nested]） */
+        var nestedCost = 0L
+
+        /**
+         * それまでに見た型の [Info.nested] の最大（コンポーネント型は、その段も含めた [nestedStep]。引けない型の代わり。#1023）。
+         * 実物の入れ子のコンポーネントは、その段の分（[nestedStep]）を入れない（[noteNested] の [step]）。引けない参照の代わりに使うのは、
+         * core module の引数・export のような、コンポーネントを入れ子に持てない参照で、実物のコンポーネントの大きさは
+         * それらの確認の手間ではない。そのため、コンポーネント型を型の中に持たず、インスタンスにコンポーネントを入れてもいない形は、
+         * 入れ子の実物のコンポーネントがあっても 0 のまま。コンポーネント型がある形では、core module を引数・export に使う
+         * 合成は、引けない確認ごとに最大の入れ子のコンポーネント型の分が足される（大きい側。その形の見積もりは測っていない）
+         */
+        private var maxNested = 0L
+
+        /**
+         * [info] の [Info.nested] を [maxNested] に反映する。コンポーネント（型）は、その段の分を含めた [nestedStep] で数えるが、
+         * 実物の入れ子のコンポーネントは [step] を false にして、段の分を入れない
+         */
+        private fun noteNested(info: Info, step: Boolean = true): Info = info.also {
+            val n = if (it.component && step) nestedStep(it) else it.nested
+            if (n > maxNested) maxNested = n
         }
 
         /**
@@ -468,6 +539,8 @@ internal object ComponentValidationCost {
         private fun checkAscribed(found: Info?, ascribed: Info?) {
             checks++
             cost = add(cost, add(found?.remapBound ?: maxFull, ascribed?.remapBound ?: maxFull))
+            // 入れ子のコンポーネント（型）の段ごとの写し直しも、両方の側で起きる（#1023）
+            nestedChecked(add(found?.nested ?: maxNested, ascribed?.nested ?: maxNested))
         }
 
         /** それまでに見た型の大きさの最大 */
@@ -499,6 +572,8 @@ internal object ComponentValidationCost {
             Info(
                 maxSize, remapBound = maxFull, scan = maxScan, explicit = maxExplicit, explicitDepth = maxExplicitDepth,
                 isResource = true, explicitSelf = maxExplicit,
+                // コンポーネント（型）だったかもしれないので、その段も含めた最大（#1023）
+                nested = maxNested,
             )
 
         /** それまでに見た [Info.explicit] の最大（引けないインスタンスの代わり。#964） */
@@ -540,6 +615,8 @@ internal object ComponentValidationCost {
                 resourceKey = if (fresh) Any() else it.explicitKey,
                 // resource の型を写しても、resource を新しく定義したことにはならない
                 defines = it.defines && !it.isResource, explicitSelf = it.explicitSelf, explicitBound = it.explicitBound,
+                // 写した型は refs を持たないので、元の値を引き継ぐ（#1023）
+                component = it.component, nested = it.nested, importNested = it.importNested,
             )
         }
 
@@ -628,6 +705,8 @@ internal object ComponentValidationCost {
             var exportScan = 1L
             // export の explicit な resource（#964）
             val explicitAcc = ExplicitAcc()
+            // import の型の、段ごとの写し直し（#1023）
+            var importNested = 0L
             for (section in c.sections) {
                 when (section) {
                     is ComponentSection.Nested -> s.components += component(section.component, s)
@@ -640,6 +719,7 @@ internal object ComponentValidationCost {
                         size = sum(size, 1 + info.size)
                         full = add(full, 1 + info.remapBound)
                         scan = add(scan, info.scan)
+                        importNested = add(importNested, info.nested)
                         externScan(s, info)
                     }
                     is ComponentSection.Aliases -> for (item in section.items) alias(s, item)
@@ -648,6 +728,10 @@ internal object ComponentValidationCost {
                             is InstanceExpr.Instantiate -> {
                                 for ((_, arg) in item.args) check(s.lookup(arg))
                                 val target = s.components.getOrNull(item.component)
+                                // 受ける側の import の型の、入れ子のコンポーネント（型）の段ごとの写し直し（#1023）。一番上の段は
+                                // 写し直し（remap）が覆うが、その下の段は確かめるたびにたどり直す。引数ごとには引けないので、
+                                // import はインスタンス化ごとに 1 回ずつ確かめられるものとして、import 全部の分を足す
+                                nestedChecked(target?.importNested ?: maxNested)
                                 // 引数がなくても、インスタンス化のたびに export の型を写し直す（resource の置き換え）
                                 remap(target)
                                 // できるインスタンスの型は、そのコンポーネントの export だけ（写して新しく作る）。
@@ -659,6 +743,8 @@ internal object ComponentValidationCost {
                                         it.size, it.exports, content = it.content ?: it, remapBound = it.remapBound, res = it.res,
                                         scan = it.scan, explicit = it.explicit, explicitDepth = it.explicitDepth, resourceKey = Any(),
                                         explicitSelf = it.explicitSelf, explicitBound = it.explicitBound,
+                                        // インスタンスはコンポーネントではないが、下の段の分は export の型のもの（#1023）
+                                        nested = it.nested,
                                     )
                                 }
                             }
@@ -722,10 +808,15 @@ internal object ComponentValidationCost {
                 res = exportRefs.any { it.res }, scan = exportScan, explicit = explicitAcc.count, explicitDepth = explicitAcc.depth,
                 defines = exportRefs.any { it.defines }, explicitSelf = explicitAcc.count,
             )
-            return Info(
-                size, exports, local = 1L + refs.size, refs = refs, remapBound = full, instanceView = view, res = res,
-                defines = refs.any { it.defines },
-                scan = noteScan(scan), explicit = explicitAcc.count, explicitDepth = explicitAcc.depth,
+            return noteNested(
+                Info(
+                    size, exports, local = 1L + refs.size, refs = refs, remapBound = full, instanceView = view, res = res,
+                    defines = refs.any { it.defines },
+                    scan = noteScan(scan), explicit = explicitAcc.count, explicitDepth = explicitAcc.depth,
+                    component = true, importNested = importNested,
+                ),
+                // 実物のコンポーネントの段の分は、引けない参照の代わり（[maxNested]）には入れない
+                step = false,
             )
         }
 
@@ -750,10 +841,12 @@ internal object ComponentValidationCost {
                 explicitAcc.add(ref, idx.sort)
             }
             noteExplicit(explicitAcc)
-            return Info(
-                size, exports, local = 1L + refs.size, refs = refs, remapBound = full, res = refs.any { it.res }, scan = noteScan(scan),
-                explicit = explicitAcc.count, explicitDepth = explicitAcc.depth,
-                defines = refs.any { it.defines }, explicitSelf = explicitAcc.count,
+            return noteNested(
+                Info(
+                    size, exports, local = 1L + refs.size, refs = refs, remapBound = full, res = refs.any { it.res }, scan = noteScan(scan),
+                    explicit = explicitAcc.count, explicitDepth = explicitAcc.depth,
+                    defines = refs.any { it.defines }, explicitSelf = explicitAcc.count,
+                ),
             )
         }
 
@@ -813,6 +906,7 @@ internal object ComponentValidationCost {
             var scan = 1L
             var exportScan = 1L
             val explicitAcc = ExplicitAcc()
+            var importNested = 0L
             for (d in decls) {
                 when (d) {
                     is TypeDecl.CoreType -> s.coreTypes += Info(coreType(d.type))
@@ -824,6 +918,7 @@ internal object ComponentValidationCost {
                         size = sum(size, 1 + info.size)
                         full = add(full, 1 + info.remapBound)
                         scan = add(scan, info.scan)
+                        importNested = add(importNested, info.nested)
                         externScan(s, info)
                     }
                     is TypeDecl.Export -> {
@@ -855,12 +950,15 @@ internal object ComponentValidationCost {
             } else {
                 null
             }
-            return Info(
-                note(size), exports, local = 1L + refs.size, refs = refs, remapBound = noteFull(full), instanceView = view,
-                res = refs.any { it.res },
-                // インスタンス型は export だけ（import はない）、コンポーネント型は import と export
-                scan = noteScan(scan), explicit = explicitAcc.count, explicitDepth = explicitAcc.depth,
-                defines = refs.any { it.defines }, explicitSelf = if (component) 0 else explicitAcc.count,
+            return noteNested(
+                Info(
+                    note(size), exports, local = 1L + refs.size, refs = refs, remapBound = noteFull(full), instanceView = view,
+                    res = refs.any { it.res },
+                    // インスタンス型は export だけ（import はない）、コンポーネント型は import と export
+                    scan = noteScan(scan), explicit = explicitAcc.count, explicitDepth = explicitAcc.depth,
+                    defines = refs.any { it.defines }, explicitSelf = if (component) 0 else explicitAcc.count,
+                    component = component, importNested = importNested,
+                ),
             )
         }
 
@@ -936,9 +1034,11 @@ internal object ComponentValidationCost {
                 else -> local += refs.size
             }
             val size = note(n)
-            return Info(
-                size, local = minOf(local, full).coerceAtLeast(1), refs = refs, remapBound = noteFull(full), scan = noteScan(scan),
-                isResource = def is ResourceType,
+            return noteNested(
+                Info(
+                    size, local = minOf(local, full).coerceAtLeast(1), refs = refs, remapBound = noteFull(full), scan = noteScan(scan),
+                    isResource = def is ResourceType,
+                ),
             )
         }
 
