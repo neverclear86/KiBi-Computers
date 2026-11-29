@@ -964,8 +964,18 @@ test('runId・attempt を文字列で返した CI 待ちの結果も、失敗の
 
 // ---- Stacked PRs（#936） ----
 // 下の段 PR #900（Issue #338。この実行にない）、上の段 PR #906（この実行の Issue #904）の 2 段のスタック
-const LOWER = { pr: 900, branch: 'issue-338-lower', baseRef: 'main', position: 1, state: 'OPEN', draft: false, needsHuman: false, reviewed: true, headSha: 'l1' }
-const TOP = { pr: PR, branch: IMPL.branch, baseRef: LOWER.branch, position: 2, state: 'OPEN', draft: false, needsHuman: false, reviewed: true, headSha: 't1' }
+// 下の段のレビューの記録の材料（#1010）。レビューした先頭 R の後に、main を取り込んだ衝突のないマージ M が 1 つだけある形
+const sha = c => c.repeat(40)
+const LOWER_HEAD = sha('a')
+const REVIEWED_AT = sha('b')
+const MAIN_TIP = sha('c')
+const CLEAN_MERGE = { sha: LOWER_HEAD, parentCount: 2, secondParent: MAIN_TIP, secondParentInBase: true, mergeTreeClean: true, mergeTreeMatches: true }
+const REVIEW_OK = {
+  commentFound: true, commentUrl: 'https://example.invalid/c/1', conclusionOk: true, reviewedSha: REVIEWED_AT,
+  headRefOid: LOWER_HEAD, baseRefOid: MAIN_TIP, objectsPresent: true, reviewedIsAncestor: true, laterCount: 1, laterCommits: [CLEAN_MERGE],
+}
+const LOWER = { pr: 900, branch: 'issue-338-lower', baseRef: 'main', position: 1, state: 'OPEN', draft: false, needsHuman: false, reviewed: true, headSha: LOWER_HEAD, review: REVIEW_OK }
+const TOP = { pr: PR, branch: IMPL.branch, baseRef: LOWER.branch, position: 2, state: 'OPEN', draft: false, needsHuman: false, reviewed: false, headSha: sha('d'), review: null }
 const stackOf = (...members) => ({ baseRef: members.find(m => m.pr === PR)?.baseRef ?? 'main', stackNumber: 925, members })
 const STACK2 = stackOf(LOWER, TOP)
 const STACK_CMD = `gh stack merge ${PR} --yes --squash`
@@ -1658,6 +1668,131 @@ test('スタック: レビューの記録（reviewed）はスキーマの必須�
   assert.equal(same.result.results.find(x => x.issue === 905).status, 'merged')
 })
 
+// ---- 下の段のレビューの記録を、コミットの親と木で確かめる（#1010） ----
+const withReview = (review, extra = {}) => stackOf({ ...LOWER, ...extra, review: review === null ? null : { ...REVIEW_OK, ...review } }, TOP)
+for (const [name, st, why] of [
+  ['件名が「Merge …」でも親が 1 つのコミット', withReview({ laterCommits: [{ ...CLEAN_MERGE, parentCount: 1, secondParent: null, secondParentInBase: false, mergeTreeClean: false, mergeTreeMatches: false }] }), /取り込みのマージ（親が 2 つ）でない/],
+  ['衝突を解いたマージ（merge-tree が衝突）', withReview({ laterCommits: [{ ...CLEAN_MERGE, mergeTreeClean: false, mergeTreeMatches: false }] }), /衝突の解消か余分な変更を含む/],
+  ['木が自動マージと違うマージ（片側を丸ごと採った解消・-s ours・余分な変更）', withReview({ laterCommits: [{ ...CLEAN_MERGE, mergeTreeMatches: false }] }), /衝突の解消か余分な変更を含む/],
+  ['3 つ以上の親のマージ', withReview({ laterCommits: [{ ...CLEAN_MERGE, parentCount: 3 }] }), /親が 2 つ）でない（親 3 個）/],
+  ['2 つ目の親が base から辿れないマージ', withReview({ laterCommits: [{ ...CLEAN_MERGE, secondParent: sha('9'), secondParentInBase: false }] }), /2 つ目の親が、base から辿れない/],
+  ['先頭のコミットを書いていない古いコメント', withReview({ reviewedSha: null, objectsPresent: false, reviewedIsAncestor: false, laterCount: null, laterCommits: [] }), /先頭のコミットが書かれていない/],
+  ['先頭のコミットが「不明」', withReview({ reviewedSha: '不明' }), /先頭のコミットが書かれていない/],
+  ['書かれた先頭のコミットが今の head の祖先でない（force push など）', withReview({ reviewedIsAncestor: false }), /今の head の祖先でない/],
+  ['数えたコミットの数と、載せたコミットの数が合わない', withReview({ laterCount: 2 }), /コミットの数（2）と、材料に載ったコミットの数（1）が合わない/],
+  ['材料の head が段の先頭のコミットと違う', withReview({ headRefOid: sha('9') }), /段の先頭のコミット/],
+  ['コミットが手元になく確かめられない', withReview({ objectsPresent: false }), /確かめられなかった/],
+  ['結論が「人の確認が必要」', withReview({ conclusionOk: false }), /結論が「マージ可能」でない/],
+  ['コメントがない', withReview({ commentFound: false }), /コメントがない/],
+  ['材料がない（エージェントの reviewed=true だけ）', withReview(null), /判定の材料（review）がない/],
+  ['材料は揃っているが、エージェントが reviewed=false を返した', withReview({}, { reviewed: false }), /reviewed=false を返した/],
+]) {
+  test(`#1010 スタック: この実行にない下の段は、${name}なら、レビュー済みにせず取り込みも確かめもせずに止まる`, async () => {
+    const r = await run({ 'stack-detect': [st], 'stack-check': [st] })
+    assert.equal(r.issue.status, 'needs_human')
+    assert.equal(r.count('stack-sync'), 0)
+    assert.equal(r.count('stack-merge'), 0)
+    assert.match(r.issue.mergeReason, /レビューなしで main に入る/)
+    assert.match(r.issue.mergeReason, why)
+  })
+}
+
+test('#1010 スタック: レビューの後が衝突のない取り込みのマージだけなら（合わせ直しのマージが続いても、後のコミットがなくても）、今までどおりマージする', async () => {
+  const m2 = sha('f')
+  // 2 つ目の親が同じ集合の中（push が断られて origin/<branch> を合わせ直したマージ）も通す
+  const chained = withReview({ laterCount: 2, laterCommits: [{ ...CLEAN_MERGE, secondParent: m2, secondParentInBase: false }, { ...CLEAN_MERGE, sha: m2 }] })
+  const none = withReview({ headRefOid: REVIEWED_AT, laterCount: 0, laterCommits: [] }, { headSha: REVIEWED_AT })
+  for (const st of [STACK2, chained, none]) {
+    const r = await run({ 'stack-detect': [st], 'stack-check': [st] })
+    assert.equal(r.issue.status, 'merged')
+    assert.equal(r.count('stack-merge'), 1)
+  }
+})
+
+test('#1010 判定の指示: 件名・作った時刻でなく、書かれた先頭のコミットからの親と、衝突のない自動マージの木で確かめ、base の分を除いて数える', async () => {
+  const r = await run({ 'stack-detect': [STACK2], 'stack-check': [STACK2] })
+  const p = r.promptOf('stack-detect')
+  assert.match(p, /git merge-tree --write-tree <c>\^1 <c>\^2/)
+  assert.match(p, /git merge-base --is-ancestor <reviewedSha> <headRefOid>/)
+  assert.match(p, /git rev-list <headRefOid> \^<reviewedSha> \^<baseRefOid>/)
+  assert.match(p, /git rev-list --count <headRefOid> \^<reviewedSha> \^<baseRefOid>/)
+  assert.match(p, /git cat-file -e/)
+  assert.match(p, /`git diff-tree --cc` で代えない/)
+  assert.match(p, /件名・`committedDate`・コメントの `createdAt` は判定に使わない/)
+  assert.doesNotMatch(p, /headline が `Merge ` で始まる/)
+  assert.doesNotMatch(p, /--json [^`]*commits/)
+  // 読むだけの段階のまま（fetch で参照を更新するだけ）
+  assert.match(p, /checkout・merge・reset・commit・push はしない/)
+  const schema = r.schemaOf('stack-detect').properties.members.items
+  assert.ok(schema.properties.review)
+  assert.ok(!schema.required.includes('review'))
+  assert.ok(schema.properties.review.properties.laterCommits.items.required.includes('mergeTreeMatches'))
+})
+
+test('#1010 報告: 「## 自動レビューの結果」に、CI 待ちが前後で同じと確かめた先頭のコミットを書く（なければ「不明」）', async () => {
+  const head = sha('1')
+  const r = await run({ ci: [{ ...OK_CI, headSha: head.toUpperCase() }] })
+  assert.ok(r.promptOf('report').includes(`- 先頭のコミット: \`${head}\``))
+  assert.match(r.promptOf('report'), /投稿するときの `headRefOid` を読んで書き直さない/)
+  for (const bad of [undefined, null, 'abc', '不明']) {
+    const x = await run({ ci: [{ ...OK_CI, headSha: bad }] })
+    assert.ok(x.promptOf('report').includes('- 先頭のコミット: `不明`'), String(bad))
+  }
+  // CI 待ちには、チェックの前後で headRefOid を取り、同じときだけ入れるよう指示する。スキーマの必須は増やさない
+  assert.match(r.promptOf('ci'), /直前と直後に 1 回ずつ `gh pr view \d+ --json headRefOid`/)
+  assert.deepEqual(r.schemaOf('ci').required, ['passed', 'mergeable'])
+})
+
+test('#1010 報告: CI が通っていなければ、先頭のコミットは「不明」と書く（結論も「人の確認が必要」）', async () => {
+  const failed = { ...OK_CI, passed: false, failingChecks: ['build'], headSha: sha('2') }
+  const r = await run({ ci: [failed, failed, failed], 'ci-fix': () => ({ pushed: false, rerun: false, summary: 'x', gradleStillRunning: false, runningLogs: [] }) })
+  assert.ok(r.promptOf('report').includes('- 先頭のコミット: `不明`'))
+  assert.match(r.promptOf('report'), /結論: 人の確認が必要/)
+})
+
+test('#1010 報告: 最後のラウンドの指摘を直して push したが、レビューし直していない先頭は「不明」と書く（途中のラウンドの直しは、次のラウンドでレビューするので書く）', async () => {
+  const PUSHED = { pushed: true, summary: 'ok', gradleStillRunning: false, runningLogs: [] }
+  // 2 ラウンドとも指摘があり、2 回目の直しはレビューし直さない
+  const last = await run({
+    ci: [{ ...OK_CI, headSha: sha('1') }, { ...OK_CI, headSha: sha('2') }, { ...OK_CI, headSha: sha('3') }],
+    review: [{ findings: [FINDING] }, { findings: [FINDING] }],
+    verify: [{ confirmed: [0], notes: '' }, { confirmed: [0], notes: '' }],
+    fix: [PUSHED, PUSHED],
+  })
+  const p = last.promptOf('report')
+  assert.ok(p.includes('- 先頭のコミット: `不明`'))
+  assert.ok(!p.includes(sha('3')))
+  // 1 回目の直しのあとのラウンドでレビューして指摘がなければ、そのときの先頭を書く
+  const mid = await run({
+    ci: [{ ...OK_CI, headSha: sha('1') }, { ...OK_CI, headSha: sha('2') }],
+    review: [{ findings: [FINDING] }, { findings: [] }],
+    verify: [{ confirmed: [0], notes: '' }],
+    fix: [PUSHED],
+  })
+  assert.ok(mid.promptOf('report').includes(`- 先頭のコミット: \`${sha('2')}\``))
+})
+
+test('#1010 スタック: 遅らせた報告（下の段が waitStackTop を待った後）にも、CI 待ちの時点の先頭を書き、その間に進んだ先頭（stack-detect の headRefOid）は書かない', async () => {
+  const later = sha('9')
+  const low = { ...LOWER, pr: 906, branch: 'issue-904-x', headSha: later }
+  const up = { ...TOP, pr: 907, branch: 'issue-905-y', baseRef: 'issue-904-x', headSha: later }
+  const members = [low, up]
+  const r = await run({
+    select: [{ issues: TWO_ISSUES }],
+    implement: prompt => prompt.includes('Issue #904') ? IMPL : UPPER_IMPL,
+    ci: prompt => ({ ...OK_CI, headSha: prompt.includes('906') ? sha('1') : sha('2') }),
+    'stack-detect': prompt => ({ stackNumber: 925, members, baseRef: prompt.includes('PR #907') ? 'issue-904-x' : 'main' }),
+    'stack-check': () => ({ stackNumber: 925, members, baseRef: 'issue-904-x' }),
+  }, { issues: [904, 905] })
+  const reports = Object.fromEntries(r.promptsOf('report').map(x => [x.opts.label, x.prompt]))
+  const lower = reports['report:906']
+  const upper = reports['report:907']
+  assert.ok(lower && upper)
+  assert.ok(lower.includes(`- 先頭のコミット: \`${sha('1')}\``))
+  assert.ok(upper.includes(`- 先頭のコミット: \`${sha('2')}\``))
+  assert.ok(!lower.includes(later) && !upper.includes(later))
+})
+
 // ---- 作業場所と片付け（#936） ----
 const SAME_ISSUE_UPPER = { ...IMPL, pr: 907, branch: 'issue-904-up', worktree: 'D:/KiBi/.worktrees/issue-904', baseRef: 'issue-904-low' }
 const SAME_ISSUE_STACK = stackOf({ ...LOWER, pr: 900, branch: 'issue-904-low' }, { ...TOP, pr: 907, branch: 'issue-904-up', baseRef: 'issue-904-low' })
@@ -1986,7 +2121,11 @@ test('スタック: merge: false なら、スタックの判定も知らせ待�
 })
 
 test('スタック: 3 段のスタックは、下の段から順に一つ下の段のブランチを取り込み、一番上の木は一つ下の段を取り込む', async () => {
-  const mid = { ...LOWER, pr: 901, branch: 'issue-339-mid', baseRef: LOWER.branch, position: 2, headSha: 'm1' }
+  const midHead = sha('e')
+  const mid = {
+    ...LOWER, pr: 901, branch: 'issue-339-mid', baseRef: LOWER.branch, position: 2, headSha: midHead,
+    review: { ...REVIEW_OK, headRefOid: midHead, baseRefOid: LOWER_HEAD, laterCommits: [{ ...CLEAN_MERGE, sha: midHead, secondParent: LOWER_HEAD }] },
+  }
   const top = { ...TOP, baseRef: mid.branch, position: 3 }
   const st = stackOf(LOWER, mid, top)
   const r = await run({ 'stack-detect': [st], 'stack-check': [st] })

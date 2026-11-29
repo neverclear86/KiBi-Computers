@@ -29,6 +29,11 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v6
 
+      # Maven Central の 429 (Too Many Requests) への備え（#1051）。中身と値の理由は .github/scripts/configure-gradle-network-retry.sh。
+      # キャッシュの復元（setup-gradle）の後に書く。後ろの ./gradlew の段すべてに効く
+      - name: Lengthen Gradle network retries
+        run: bash .github/scripts/configure-gradle-network-retry.sh
+
       # WASM のビルドに使う Zig（gradle/zig.properties で固定。#9）。Gradle が初回に取得して ~/.gradle/kibicomputers/zig に置く
       - uses: actions/cache@v6
         with:
@@ -121,6 +126,10 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
         with:
           cache-read-only: ${{ matrix.shard != 1 }}
+
+      # assemble と同じ（#1051）。assemble と 4 組が同時に Maven Central から取得するので、こちらにも入れる
+      - name: Lengthen Gradle network retries
+        run: bash .github/scripts/configure-gradle-network-retry.sh
 
       - uses: actions/cache@v6
         with:
