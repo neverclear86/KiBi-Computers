@@ -25,6 +25,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.runtime.validation.ModuleLimits
+import pro.ikili.kibicomputers.core.testing.STACK_CHECK_SLACK_FRAMES
 import java.time.Duration
 import java.util.concurrent.atomic.AtomicInteger
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
@@ -237,11 +238,31 @@ class InstantiateStackExhaustionKernelTest {
         var refused: Throwable? = null
         var returned: WasmInstance? = null
         var failure: Throwable? = null
+
+        /** 余裕を引かない本番と同じ段数の確かめが初めて通らなくなった深さ（#1043 の前の分け方。呼んだ結果を数えるためだけに測る。まだなら -1） */
+        var strictDepth = -1
+
+        /** [strictDepth] で呼んだ `ctx.instantiate` が、スタック不足で断られたか（`false` なら、#1043 の前の分け方では落ちていた深さ） */
+        var strictRefused = false
     }
 
-    /** 確かめが通らなくなる最初の深さまで 1 段ずつ深くし、そこで `ctx.instantiate` を 1 回呼ぶ（断られたら [GateOutcome.refused] に残して戻る） */
+    /**
+     * 確かめが通らなくなる最初の深さまで 1 段ずつ深くし、そこで `ctx.instantiate` を 1 回呼ぶ（断られたら [GateOutcome.refused] に残して戻る）。
+     * 「通らない深さ」は、本番の段数から [STACK_CHECK_SLACK_FRAMES] を引いた確かめで分ける（#1043）。本番の確かめは `ctx.instantiate` の奥で動き、
+     * JIT の inline でフレームが試験の `lacks` より小さくなると、試験の確かめが通らない最初の深さで本番の確かめが通ることがあるため。
+     * 余裕を引かない段数で初めて通らなくなった深さでも 1 回呼んで、断られたかを [GateOutcome.strictRefused] に残す（落ちる形が通った回で出た頻度を見るため）
+     */
     private fun descendToGate(ctx: ProcessContext, child: WasmModule, out: GateOutcome, n: Int): Int {
-        if (lacks(StackHeadroom.INSTANTIATE_FRAMES)) {
+        if (out.strictDepth < 0 && lacks(StackHeadroom.INSTANTIATE_FRAMES)) {
+            out.strictDepth = n
+            try {
+                // 作れたときの子は、プロセスの終わりで閉じて数えた分を返す
+                ctx.instantiate(child) { }
+            } catch (t: Throwable) {
+                if (isStackExhaustion(t)) out.strictRefused = true else throw t
+            }
+        }
+        if (lacks(LACKING_FRAMES)) {
             out.depth = n
             try {
                 out.returned = ctx.instantiate(child) { }
@@ -254,7 +275,7 @@ class InstantiateStackExhaustionKernelTest {
     }
 
     /**
-     * 入口の確かめが通らない深さ（`lacks(INSTANTIATE_FRAMES)` が初めて真になる深さ）で `ctx.instantiate` を呼ぶと、**何も変えずに**
+     * 入口の確かめが通らない深さ（`lacks(LACKING_FRAMES)`、つまり本番の段数から余裕を引いた確かめが初めて真になる深さ）で `ctx.instantiate` を呼ぶと、**何も変えずに**
      * `StackOverflowError` で断る。何も変えていないので、浅いところへ戻れば、同じプロセスで作り直せる（`rt.loading` が残っていれば
      * 「入れ子で呼べない」で失敗し、勘定を動かした後に断っていれば、マシン・サーバー全体の勘定が戻らない）。
      * 入口の確かめを外す・`rt.loading` の設定より後ろへ動かすと、この試験が落ちる（上の掃引は、窓が確かめの外に落ちないので見分けられない）
@@ -300,6 +321,10 @@ class InstantiateStackExhaustionKernelTest {
                 assertTrue(m.state != MachineState.CRASHED, "マシンが壊れた: ${rt.lastError}")
                 assertEquals(ProcessState.EXITED, rt.process.state, "プロセスが正常に終わらなかった: ${rt.lastError}")
                 assertTrue(out.depth > 0, "確かめが通らなくなる深さまで届かなかった")
+                println(
+                    "#1043 余裕 $kind ctx.instantiate の入口: 余裕を引かない段数で初めて通らない深さ ${out.strictDepth}、" +
+                        "そこで断られた ${out.strictRefused}（false なら #1043 の前の分け方では落ちていた）、余裕を引いた段数で初めて通らない深さ ${out.depth}",
+                )
                 assertTrue(out.refused?.let(::isStackExhaustion) == true, "深さ ${out.depth}: スタック不足で断られなかった: ${out.refused}")
                 assertTrue(out.returned != null, "断られた後に、浅いところで作り直せなかった")
                 // プロセスの終わりで、作れた子も閉じて数えた分を返したので、勘定は元に戻る
@@ -331,5 +356,8 @@ class InstantiateStackExhaustionKernelTest {
 
         /** 底に近い深さを選ぶための確かめの段数（Endive の `build` とホストの関数の包みの分を含めて、窓に底を含める） */
         const val WINDOW_FRAMES = 640
+
+        /** 「確かめが通らない深さ」を分ける段数（本番の [StackHeadroom.INSTANTIATE_FRAMES] から [STACK_CHECK_SLACK_FRAMES] を引く。#1043） */
+        const val LACKING_FRAMES = StackHeadroom.INSTANTIATE_FRAMES - STACK_CHECK_SLACK_FRAMES
     }
 }
