@@ -2,6 +2,7 @@ package pro.ikili.kibicomputers.core.runtime.fuel
 
 import pro.ikili.kibicomputers.core.runtime.WasmFuel
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
+import pro.ikili.kibicomputers.core.runtime.validation.LoadFailureMessages
 import run.endive.wasm.Parser
 import run.endive.wasm.types.AnnotatedInstruction
 import run.endive.wasm.types.ExternalType
@@ -211,7 +212,7 @@ internal object FuelInjector {
     } catch (e: WasmLoadException) {
         throw e
     } catch (e: Exception) {
-        throw WasmLoadException("燃料の計測コードを挿入できない: ${e.message}", e)
+        throw WasmLoadException("燃料の計測コードを挿入できない: ${LoadFailureMessages.message(e)}", LoadFailureMessages.cause(e))
     } catch (e: StackOverflowError) {
         throw WasmLoadException("燃料の計測コードを挿入できない: 入れ子が深すぎる", e)
     }

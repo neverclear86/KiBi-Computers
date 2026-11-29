@@ -3,6 +3,7 @@ package pro.ikili.kibicomputers.core.runtime.asyncify
 import pro.ikili.kibicomputers.core.runtime.WasmAsync
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelSites
+import pro.ikili.kibicomputers.core.runtime.validation.LoadFailureMessages
 import run.endive.wasm.Parser
 import run.endive.wasm.WasmModule
 import run.endive.wasm.types.AnnotatedInstruction
@@ -157,7 +158,7 @@ internal object Asyncify {
     private fun parse(wasm: ByteArray): WasmModule = try {
         Parser.parse(wasm)
     } catch (e: RuntimeException) {
-        throw WasmLoadException("WASM として読めない: ${e.message}", e)
+        throw WasmLoadException("WASM として読めない: ${LoadFailureMessages.message(e)}", LoadFailureMessages.cause(e))
     } catch (e: StackOverflowError) {
         throw WasmLoadException("WASM を読み込めない: 入れ子が深すぎる", e)
     }

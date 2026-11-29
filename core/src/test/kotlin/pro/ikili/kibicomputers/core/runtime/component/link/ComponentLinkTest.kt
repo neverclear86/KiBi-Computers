@@ -1,7 +1,6 @@
 package pro.ikili.kibicomputers.core.runtime.component.link
 
 import org.junit.jupiter.api.Assertions.assertEquals
-import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
@@ -426,9 +425,11 @@ class ComponentLinkTest {
     }
 
     @Test
-    fun `coreモジュールの関数の本体はEndiveが検証する`() {
+    fun `coreモジュールの関数の本体は読み込みの前の検証のなぞりで断る`() {
+        // 戻り値のない本体。Endive は errors に積む形なので、core モジュールごとの構造の確認が Endive の検証をなぞって断る（#1037）
         val bytes = wat("""(component (core module (func (result i32))))""")
-        assertNotNull(ComponentLoader.load(bytes, policy = ANY_IMPORT))
+        val e = assertThrows<WasmLoadException> { ComponentLoader.load(bytes, policy = ANY_IMPORT) }
+        assertTrue(e.message!!.contains("WASM の検証に通らない: 関数 0"), e.message)
         assertThrows<WasmLoadException> { ComponentProgram.load(LinkTesting.runtime, bytes, ComponentHost.NONE, metered = false, policy = ANY_IMPORT) }
         assertThrows<WasmLoadException> { ComponentProgram.load(LinkTesting.runtime, bytes, ComponentHost.NONE, metered = true, policy = ANY_IMPORT) }
     }
