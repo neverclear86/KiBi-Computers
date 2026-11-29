@@ -9,6 +9,7 @@ import pro.ikili.kibicomputers.core.kernel.MachineHost
 import pro.ikili.kibicomputers.core.kernel.MachineScheduler
 import pro.ikili.kibicomputers.core.kernel.MachineState
 import pro.ikili.kibicomputers.core.kernel.SchedulerConfig
+import pro.ikili.kibicomputers.core.persist.CaptureAttempt
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import pro.ikili.kibicomputers.core.persist.DeltaBase
 import pro.ikili.kibicomputers.core.persist.FullSaveRule
@@ -222,12 +223,24 @@ public class MachineManager<K : Any> internal constructor(
         policy: CapturePolicy,
         deltaBase: DeltaBase? = null,
         fullSaveRule: FullSaveRule = FullSaveRule.DEFAULT,
-    ): MachineSnapshotSource? {
-        val entry = entries[key] ?: return null
-        if (entry.captured) return null
-        val source = entry.machine.captureSnapshot(policy, deltaBase, fullSaveRule) ?: return null
-        if (entry.quiesce != null) entry.captured = true
-        return source
+    ): MachineSnapshotSource? = captureAttempt(key, policy, deltaBase, fullSaveRule).valueOrNull
+
+    /**
+     * [capture] と同じ取り出しで、断った理由を分けて返す（#1098。[Machine.captureSnapshotAttempt]）。マシンがない・止めている間に
+     * もう取り出した台は [CaptureAttempt.Declined]
+     */
+    @JvmOverloads
+    public fun captureAttempt(
+        key: K,
+        policy: CapturePolicy,
+        deltaBase: DeltaBase? = null,
+        fullSaveRule: FullSaveRule = FullSaveRule.DEFAULT,
+    ): CaptureAttempt<MachineSnapshotSource> {
+        val entry = entries[key] ?: return CaptureAttempt.Declined
+        if (entry.captured) return CaptureAttempt.Declined
+        val attempt = entry.machine.captureSnapshotAttempt(policy, deltaBase, fullSaveRule)
+        if (attempt is CaptureAttempt.Captured && entry.quiesce != null) entry.captured = true
+        return attempt
     }
 
     /**
@@ -235,11 +248,14 @@ public class MachineManager<K : Any> internal constructor(
      * マシンがない・[CapturePolicy.SKIP_IF_TRANSIENT] で TRANSIENT なら `null`。復元の途中（[Machine.isRestoring]）と
      * 冷えた起動待ちは、方針によらず `null`（#589）。CRASHED の台も `null`（#698）
      */
-    public fun recapture(key: K, policy: CapturePolicy): MachineSnapshotSource? {
-        val entry = entries[key] ?: return null
-        val source = entry.machine.captureSnapshot(policy) ?: return null
-        if (entry.quiesce != null) entry.captured = true
-        return source
+    public fun recapture(key: K, policy: CapturePolicy): MachineSnapshotSource? = recaptureAttempt(key, policy).valueOrNull
+
+    /** [recapture] と同じ取り直しで、断った理由を分けて返す（#1098）。マシンがない台は [CaptureAttempt.Declined] */
+    public fun recaptureAttempt(key: K, policy: CapturePolicy): CaptureAttempt<MachineSnapshotSource> {
+        val entry = entries[key] ?: return CaptureAttempt.Declined
+        val attempt = entry.machine.captureSnapshotAttempt(policy)
+        if (attempt is CaptureAttempt.Captured && entry.quiesce != null) entry.captured = true
+        return attempt
     }
 
     /**

@@ -447,10 +447,10 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
 
     /**
      * 置き場への書き込みの取り出し口（#83。[pro.ikili.kibicomputers.core.persist.MachineSaveStore.captureAndSubmit] に渡す）。
-     * 最初は [policy] と基準で取り、取り直しは [recapture]
+     * 最初は [policy] と基準で取り、取り直しは [recapture]。断った理由は分けて返す（#1098。[MachineSlot.captureAttempt]）
      */
     public fun capturer(policy: CapturePolicy, fullSaveRule: FullSaveRule): SnapshotCapturer = SnapshotCapturer { deltaBase, retry ->
-        if (retry) recapture(policy) else capture(policy, deltaBase, fullSaveRule)
+        if (retry) slot.recaptureAttempt(policy) else slot.captureAttempt(policy, deltaBase, fullSaveRule)
     }
 
     /**

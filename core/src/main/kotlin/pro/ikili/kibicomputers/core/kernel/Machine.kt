@@ -91,6 +91,7 @@ import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
 import pro.ikili.kibicomputers.core.machine.isFatal
 import pro.ikili.kibicomputers.core.kernel.process.BaseRef
 import pro.ikili.kibicomputers.core.kernel.process.MemoryBase
+import pro.ikili.kibicomputers.core.persist.CaptureAttempt
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import pro.ikili.kibicomputers.core.persist.DeltaBase
 import pro.ikili.kibicomputers.core.persist.FullSaveRule
@@ -100,6 +101,7 @@ import pro.ikili.kibicomputers.core.persist.ColdBootReason
 import pro.ikili.kibicomputers.core.persist.KernelStateCopy
 import pro.ikili.kibicomputers.core.kernel.process.SnapshotCapableDriver
 import pro.ikili.kibicomputers.core.persist.MachineSnapshotSource
+import pro.ikili.kibicomputers.core.persist.map
 import pro.ikili.kibicomputers.core.persist.QuiesceHandle
 import pro.ikili.kibicomputers.core.persist.SaveReadiness
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
@@ -1083,6 +1085,18 @@ public class Machine private constructor(
         fullSaveRule: FullSaveRule = FullSaveRule.DEFAULT,
     ): MachineSnapshotSource? = captureCopy(policy, deltaBase, fullSaveRule)?.toSource()
 
+    /**
+     * [captureSnapshot] と同じ取り出しで、断った理由を分けて返す（#1098）。[CapturePolicy.SKIP_IF_TRANSIENT] でカーネルロックの中の判定が
+     * TRANSIENT だったときだけ [CaptureAttempt.Transient]（待てば写せる）。復元の途中・冷えた起動待ち・CRASHED は
+     * [CaptureAttempt.Declined]（待っても写せない）。断った取り出しは何も変えない
+     */
+    @JvmOverloads
+    public fun captureSnapshotAttempt(
+        policy: CapturePolicy,
+        deltaBase: DeltaBase? = null,
+        fullSaveRule: FullSaveRule = FullSaveRule.DEFAULT,
+    ): CaptureAttempt<MachineSnapshotSource> = captureCopyAttempt(policy, deltaBase, fullSaveRule).map { it.toSource() }
+
     /** 取り出しの番号（#83。カーネルロックの中で増やす） */
     private var captureToken = 0L
 
@@ -1091,12 +1105,25 @@ public class Machine private constructor(
         policy: CapturePolicy,
         deltaBase: DeltaBase? = null,
         fullSaveRule: FullSaveRule = FullSaveRule.DEFAULT,
-    ): KernelStateCopy? = lock.withLockValue {
+    ): KernelStateCopy? = captureCopyAttempt(policy, deltaBase, fullSaveRule).valueOrNull
+
+    /**
+     * [captureCopy] の中身（#1098）。断った理由を分ける: [CapturePolicy.SKIP_IF_TRANSIENT] でこのロックの中の判定が TRANSIENT のときだけ
+     * [CaptureAttempt.Transient]。ほかの断りは [CaptureAttempt.Declined]（理由を足すときも、待てば写せると分かるもの以外はこちら）
+     */
+    internal fun captureCopyAttempt(
+        policy: CapturePolicy,
+        deltaBase: DeltaBase? = null,
+        fullSaveRule: FullSaveRule = FullSaveRule.DEFAULT,
+    ): CaptureAttempt<KernelStateCopy> = lock.withLockValue {
         // 復元の途中（知らせが返るまで）・冷えた起動待ちは写さない（表が空か、入れたばかりで、前の世代を残す。#85、#589）
         // CRASHED の台は写さない（#698）。ケースが知らせを受けて外すまでの間に呼ばれうる。CRASHED は抜けないので、ここで見れば足りる
-        if (restoreTransient || stateValue == MachineState.CRASHED) return@withLockValue null
+        if (restoreTransient || stateValue == MachineState.CRASHED) return@withLockValue CaptureAttempt.Declined
         val wholeTransient = bootingValue || rebootRequested || rebootNotified
-        if (policy == CapturePolicy.SKIP_IF_TRANSIENT && saveReadinessLocked() == SaveReadiness.TRANSIENT) return@withLockValue null
+        // 待てば写せる断りは、この判定の1か所だけ（#1098。ロックの外で判定を読み直して決めない）
+        if (policy == CapturePolicy.SKIP_IF_TRANSIENT && saveReadinessLocked() == SaveReadiness.TRANSIENT) {
+            return@withLockValue CaptureAttempt.Transient
+        }
         val hostWaits = HashMap<Int, IntArray>()
         for ((pid, rt) in runtimes) if (rt.hostWaits.isNotEmpty()) hostWaits[pid] = rt.hostWaits.keys.toIntArray()
         val copy = KernelStateCopy.of(kernel, kernel.clocks.snapshot(environment.clock, scheduler.now), hostWaits)
@@ -1135,7 +1162,7 @@ public class Machine private constructor(
                 if (base is MemoryBase.Pending && base.token == token) rt.memoryBase = MemoryBase.None
             }
         }
-        copy
+        CaptureAttempt.Captured(copy)
     }
 
     /**
