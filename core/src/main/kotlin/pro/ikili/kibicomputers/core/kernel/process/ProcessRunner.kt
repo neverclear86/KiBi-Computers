@@ -857,6 +857,7 @@ internal class ProcessRunner(private val machine: Machine) {
             rt.fuelQueuedYieldCounted = false
             rt.process.state = previous
         }
+        hooks.afterFuelExhaustedGrant?.invoke(machine, rt.pid)
         return grant
     }
 
