@@ -344,7 +344,8 @@ internal class ClaimPasteRun(private val helper: GameTestHelper, private val cou
 
         /**
          * この測定の GameTest のタイムアウト（tick）。tick をそろえないと、待ちの間の tick は 1 秒に約 8,600 本（待ちの claim が 1,000 件あるときで約 4,900 本）で、
-         * 前の 200,000 tick は 23〜40 秒ほどで来てしまい、壁時計の見張り（待ちの claim の 60 秒、先読みの 30 秒、claim の待ちの上限、[TOTAL_LIMIT_NANOS]）に届かなかった。
+         * 前の 200,000 tick は 23〜40 秒ほどで来てしまう。見積もりでは、壁時計の見張り（待ちの claim の 60 秒、先読みの 30 秒、[TOTAL_LIMIT_NANOS]）には届かず、
+         * claim の待ちの上限（既定 30 秒）も場面までに使った tick によっては届かない（測って確かめたものではない）。
          * 使う tick は台数にもほぼ比例する（1,000 台で約 54,000）。そこで tick の数ではなく壁時計で見張り、tick のタイムアウトは届かない大きさにする。
          * [EveryTick] は予定の表に 1 項目しか積まないので、長くしても毎 tick の費用は増えない（#1067）
          */
