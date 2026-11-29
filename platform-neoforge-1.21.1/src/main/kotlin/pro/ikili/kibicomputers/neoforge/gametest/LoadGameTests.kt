@@ -29,7 +29,7 @@ import pro.ikili.kibicomputers.neoforge.registry.KiBiBlocks
  *   tick が重くなりすぎない、カーネルのスレッドが台数に比例して増えない、を確かめる。Lua の REPL と標準 OS のシェルの両方で1回ずつ動かす（#476）。
  *   標準 OS の試験では最後にまとめてアンロードし、ケースのあるチャンクが全部アンロードされることも確かめる（#540）
  * - 測定用: `runLoadTestServer -PloadTestCounts=100,500,1000` で動く。台数ごとに MSPT・スレッド数・ヒープ使用量をログに書く。
- *   OS は `-PloadTestOs=lua|standard|standard-p2`（[LoadOs]。既定は Lua の REPL。`standard-p2` は測定用だけ。#821）。
+ *   OS は `-PloadTestOs=lua|standard|standard-p2|standard-gc`（[LoadOs]。既定は Lua の REPL。`standard-p2`（#821）と `standard-gc`（#1063）は測定用だけ）。
  *   テンプレートを名前空間 [MEASURE_NAMESPACE] のもの（`src/dev/resources`。jar には入らない）にして、
  *   測定用の起動（その名前空間だけを有効にする）でほかの GameTest が混ざらないようにする
  */
@@ -285,6 +285,7 @@ object LoadGameTests {
             hostCallMicros = LoadSettings.intProperty(LoadSettings.HOST_CALL_MICROS_PROPERTY).toLong().takeIf { it > 0 }
                 ?: LoadSettings.DEFAULT_HOST_CALL_MICROS,
             hostCallParallel = LoadSettings.intProperty(LoadSettings.HOST_CALL_PARALLEL_PROPERTY).coerceAtLeast(1),
+            gc = if (os == LoadOs.STANDARD_GC) GcLoadSettings.fromProperties(count) else null,
         )
         LoadRun(helper, settings) { report -> LOGGER.info("Load test ({} computers, {})\n{}", count, os.id, report.toMarkdown()) }.start()
     }
