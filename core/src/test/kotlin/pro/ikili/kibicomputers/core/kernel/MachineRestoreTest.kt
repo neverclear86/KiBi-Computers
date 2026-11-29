@@ -215,6 +215,8 @@ class MachineRestoreTest {
         // 残りを渡す読み込みも、下の load を通す（`by inner` のままだと inner に直接行く）
         override fun load(bytes: ByteArray, timeLeftNanos: Long): WasmModule = load(bytes)
 
+        override fun load(bytes: ByteArray, timeLeftNanos: Long, maxCompileWork: Long): WasmModule = load(bytes)
+
         override fun load(bytes: ByteArray): WasmModule {
             val module = inner.load(bytes)
             return object : WasmModule by module {
@@ -232,6 +234,8 @@ class MachineRestoreTest {
     private class TableRefusingRestoreRuntime(private val inner: WasmRuntime) : WasmRuntime by inner {
         // 残りを渡す読み込みも、下の load を通す（`by inner` のままだと inner に直接行く）
         override fun load(bytes: ByteArray, timeLeftNanos: Long): WasmModule = load(bytes)
+
+        override fun load(bytes: ByteArray, timeLeftNanos: Long, maxCompileWork: Long): WasmModule = load(bytes)
 
         @Volatile
         var refused = false
@@ -278,6 +282,8 @@ class MachineRestoreTest {
     private class InterpretedRuntime(private val inner: WasmRuntime) : WasmRuntime by inner {
         // 残りを渡す読み込みも、下の load を通す（`by inner` のままだと inner に直接行く）
         override fun load(bytes: ByteArray, timeLeftNanos: Long): WasmModule = load(bytes)
+
+        override fun load(bytes: ByteArray, timeLeftNanos: Long, maxCompileWork: Long): WasmModule = load(bytes)
 
         override fun load(bytes: ByteArray): WasmModule {
             val module = inner.load(bytes)

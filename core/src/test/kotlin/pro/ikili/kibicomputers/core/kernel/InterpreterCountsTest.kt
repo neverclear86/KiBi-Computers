@@ -41,6 +41,8 @@ class InterpreterCountsTest {
             }
 
             override fun load(bytes: ByteArray, timeLeftNanos: Long): WasmModule = load(bytes)
+
+            override fun load(bytes: ByteArray, timeLeftNanos: Long, maxCompileWork: Long): WasmModule = load(bytes)
         }
         return Program.load(runtime, bytes)
     }

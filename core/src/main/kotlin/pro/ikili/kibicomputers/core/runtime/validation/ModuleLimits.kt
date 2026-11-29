@@ -36,9 +36,19 @@ internal class ModuleLimits(
      * 100 個（ちょうど 10^6）並べたモジュールの燃料ありの読み込みが、全体で約 0.4 秒だった。ヒープは、正しくないモジュールで
      * 1 回の読み込みに 800 MB 近く使いうる（Endive の検証が、足りないオペランドのたびに例外を積むため。GC の命令に限らない）。
      *
-     * 抑えるのは検証の手間だけで、検証の後のコンパイルに残る同じ形の手間（`drop`・`local.tee` など、ここで数えない命令。#1079）は含まない
+     * 抑えるのは検証の手間だけで、検証の後のコンパイルに残る同じ形の手間（`drop`・`local.tee` など、ここで数えない命令）は
+     * [maxCompileWork] で抑える（#1079）
      */
     val maxGcValidationWork: Long = 1_000_000,
+    /**
+     * Endive のコンパイルの手間の上限（仮の値。確定は #251。#1079）。パースと検証の後、コンパイルに入る前に [CompileWork] で見積もる
+     * （型の大きさ × 型を作り直す命令の数と、スタックの高さ × ブロック・分岐の数）。単位は、温まった JVM でだいたい 1 ナノ秒。
+     *
+     * コンパイルは途中で止められず、1 回の読み込みで最大 4 回走る（大きすぎる関数のやり直し）ので、温まっていない JVM（2〜3 倍遅い）でも
+     * 4 回が読み込みの時間の上限（[timeLimitNanos] の既定の 8 秒）の半分ほどに収まるようにした（1 回 0.4 秒ほど）。
+     * lua.wasm（燃料の計測コードと待機点への変換の後）の見積もりは、これの 1 % にも届かない
+     */
+    val maxCompileWork: Long = 400_000_000,
     /** import の数 */
     val maxImports: Int = 10_000,
     /** 定義する関数の数 */
@@ -75,6 +85,7 @@ internal class ModuleLimits(
     init {
         require(maxBytes > 0) { "maxBytes は正: $maxBytes" }
         require(maxGcValidationWork >= 0) { "maxGcValidationWork は 0 以上: $maxGcValidationWork" }
+        require(maxCompileWork >= 0) { "maxCompileWork は 0 以上: $maxCompileWork" }
         require(timeLimitNanos > 0) { "timeLimitNanos は正: $timeLimitNanos" }
     }
 
