@@ -5,7 +5,9 @@
 // 実行: node --test .claude/workflow-tests/
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync, mkdtempSync, rmSync, existsSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 
@@ -2344,4 +2346,181 @@ test('#1007 確認事項の反映: コミットしたが push できなかった
   assert.equal(r.count('merge'), 0)
   assert.match(r.issue.reason, /push できなかったコミット/)
   assert.match(r.promptOf('resolve'), new RegExp(`git rev-list origin/${IMPL.branch}\\.\\.HEAD`))
+})
+
+// ---- push していないマージコミットの中身（#1072） ----
+
+test('#1072 プロンプト: 確かめは merge-tree の木で比べ、0 以外の終了コードを外れにし、取り込みのマージを作る前に置く', async () => {
+  const stack = await run({ 'stack-detect': [STACK2], 'stack-check': [STACK2] })
+  const plain = await run()
+  const syncs = stack.promptsOf('stack-sync').map(p => p.prompt)
+  const merge = plain.promptOf('merge')
+  const stackMerge = stack.promptOf('stack-merge')
+  for (const p of [...syncs, merge, stackMerge]) {
+    assert.match(p, /git merge-tree --write-tree <c>\^1 <c>\^2/)
+    assert.match(p, /"<c>\^\{tree\}"/)
+    assert.match(p, /0 以外はすべて外れ/)
+    assert.match(p, /`git diff-tree --cc` で代えない/)
+    // そのまま流すループ（外れ方の 4 種類を出し分ける）
+    assert.match(p, /```bash\nfor c in \$\(git rev-list HEAD \^origin\//)
+    for (const kind of ['parents=', 'second-parent', 'conflict-or-error', 'tree-differs']) assert.ok(p.includes(kind), kind)
+    assert.match(p, /push すると ?(レビューなしで )?main に入る/)
+  }
+  // マージの段階の確かめは、この回の取り込み（git merge origin/<取り込み元>）より前（#1072）
+  assert.ok(merge.indexOf('git rev-list HEAD ^origin/') < merge.indexOf('`git merge origin/main`'))
+  assert.ok(stackMerge.indexOf('git rev-list HEAD ^origin/') < stackMerge.indexOf(`\`git merge origin/${LOWER.branch}\``))
+  for (const p of syncs) assert.ok(p.indexOf('git rev-list HEAD ^origin/') < p.indexOf('git merge --ff-only'))
+  // 止まったときの案内: 人が確かめて push してから resume する
+  assert.match(merge, /PR のブランチに push してから resume/)
+  assert.match(merge, /failedStep=merge/)
+  // レビューの直し・確認事項の反映の申告は、例外なしの厳しい形のまま
+  const fix = await run({ review: [{ findings: [FINDING] }], verify: [{ confirmed: [0], notes: '' }] })
+  assert.match(fix.promptOf('fix'), new RegExp(`git rev-list origin/${IMPL.branch}\\.\\.HEAD`))
+  assert.doesNotMatch(fix.promptOf('fix'), /merge-tree/)
+})
+
+test('#1072 ふつうの PR: 衝突の解消を含む push していないマージで止まったら、不安定なテストの確かめに回さずに人に上がる', async () => {
+  const r = await run({ merge: [fail('merge', 'レビューを通っていない、push していないローカルのコミットがある（push すると main に入る）: NG abc1234 conflict-or-error rc=1 Merge origin/main')] })
+  assert.notEqual(r.issue.status, 'merged')
+  assert.equal(r.count('ask'), 1)
+  assert.equal(r.count('merge'), 1)
+  assert.equal(r.count('merge-flaky'), 0)
+  assert.equal(r.count('merge-rerun'), 0)
+  assert.match(r.issue.mergeReason, /abc1234/)
+  assert.match(r.issue.mergeReason, /conflict-or-error/)
+})
+
+test('#1072 スタック: 同じ 2 つの親で木だけが違う push していないマージで止まったら、マージせず、push してから resume する案内を付ける', async () => {
+  const r = await run({
+    'stack-detect': [STACK2],
+    'stack-check': [STACK2],
+    'stack-sync': [{ outcome: 'failed', pushed: false, unpushedCommits: true, headSha: 'abc', worktree: 'D:/KiBi/.worktrees/stack-pr-900', summary: 'NG abc1234 tree-differs Merge origin/main' }],
+  })
+  assert.equal(r.issue.status, 'needs_human')
+  assert.equal(r.count('stack-merge'), 0)
+  assert.match(r.issue.mergeReason, /tree-differs/)
+  assert.match(r.issue.mergeReason, /衝突のない自動マージと木が違う/)
+  assert.match(r.issue.mergeReason, /PR のブランチに push してから resume/)
+  // この実行にない下の段は、先にその段を resume してレビューを通す
+  assert.match(r.issue.mergeReason, /その段を先に resume/)
+})
+
+// プロンプトのループそのものを、本物の git の使い捨てのリポジトリで流す（#1072）。bash がないか git が 2.38 より古ければ飛ばす。
+// git の起動の数を抑えるため（Windows では 1 回が重い）、履歴は git fast-import で 1 回で作り、HEAD を差し替えてループを 2 回だけ流す
+function findBash() {
+  if (process.platform !== 'win32') return 'bash'
+  // Windows の PATH の bash は WSL のことがあるので、Git for Windows の bash を使う
+  const exec = spawnSync('git', ['--exec-path'], { encoding: 'utf8' })
+  if (exec.status !== 0) return null
+  for (const rel of [['..', '..', '..', 'bin', 'bash.exe'], ['..', '..', '..', 'usr', 'bin', 'bash.exe']]) {
+    const p = join(exec.stdout.trim(), ...rel)
+    if (existsSync(p)) return p
+  }
+  return null
+}
+
+function gitTooOld() {
+  const v = spawnSync('git', ['--version'], { encoding: 'utf8' })
+  const m = v.status === 0 && v.stdout.match(/(\d+)\.(\d+)/)
+  return !m || Number(m[1]) < 2 || (Number(m[1]) === 2 && Number(m[2]) < 38)
+}
+
+// fast-import の流れ。files は木の中身を丸ごと（deleteall のあとに全部書く）。merge は 2 つ目の親
+function fastImport(commits) {
+  let n = 0
+  const out = []
+  for (const c of commits) {
+    n++
+    out.push(`commit refs/heads/${c.ref}`, `mark :${c.mark}`, `committer t <t@example.invalid> ${1700000000 + n} +0000`)
+    const msg = Buffer.from(c.msg, 'utf8')
+    out.push(`data ${msg.length}`, c.msg)
+    if (c.from) out.push(`from :${c.from}`)
+    if (c.merge) out.push(`merge :${c.merge}`)
+    out.push('deleteall')
+    for (const [name, text] of Object.entries(c.files)) {
+      out.push(`M 100644 inline ${name}`, `data ${Buffer.byteLength(text)}`, text)
+    }
+    out.push('')
+  }
+  return out.join('\n') + '\n'
+}
+
+const BASH = findBash()
+test('#1072 本物の git: 衝突のない取り込みと合わせ直しは通り、親 1 つ・取り込み元でない親・-s ours・衝突の解消・余分な編集は外れる', { skip: !BASH || gitTooOld() ? 'bash か git 2.38 以上がない' : false }, async () => {
+  const loop = (await run()).promptOf('merge').match(/```bash\n([\s\S]*?)\n```/)[1]
+  const branch = IMPL.branch
+  const dir = mkdtempSync(join(tmpdir(), 'kibi-1072-'))
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(dir, 'none'), GIT_TERMINAL_PROMPT: '0' }
+  const repo = join(dir, 'r.git')
+  const git = (args, input) => {
+    const r = spawnSync('git', args, { cwd: repo, env, encoding: 'utf8', input })
+    assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`)
+    return r.stdout
+  }
+  const check = () => {
+    const r = spawnSync(BASH, ['-c', loop], { cwd: repo, env, encoding: 'utf8' })
+    assert.equal(r.status, 0, r.stderr)
+    return r.stdout.trim().split('\n').filter(Boolean).sort()
+  }
+  const A = '1\n2\n3\n'
+  const base = { a: A, b: 'b\n' }
+  // main: base → m1（b を変える）→ m2（f を足す）→ m3（a の 1 行目を変える。ブランチと衝突する）→ m4（g を足す）
+  const m1 = { ...base, b: 'B\n' }
+  const m2 = { ...m1, f: 'f\n' }
+  const m3 = { ...m2, a: 'uno\n2\n3\n' }
+  const m4 = { ...m3, g: 'g\n' }
+  const pushed = { ...base, a: 'one\n2\n3\n' }
+  const l1 = { ...pushed, b: 'B\n' }
+  const l2 = { ...l1, d: 'd\n' }
+  const l4 = { ...l2, a: 'one uno\n2\n3\n' }
+  const l5 = { ...l4, g: 'g\n', c: 'extra\n' }
+  const l6 = { ...l5, h: 'h\n' }
+  const commits = [
+    { mark: 1, ref: 'main', msg: 'base', files: base },
+    { mark: 2, ref: 'main', msg: 'm1', from: 1, files: m1 },
+    { mark: 3, ref: 'main', msg: 'm2', from: 2, files: m2 },
+    { mark: 4, ref: 'main', msg: 'm3', from: 3, files: m3 },
+    { mark: 5, ref: 'main', msg: 'm4', from: 4, files: m4 },
+    { mark: 10, ref: 'pushed', msg: 'branch work', from: 1, files: pushed },
+    { mark: 20, ref: 'unrelated', msg: 'x', from: 1, files: { ...base, h: 'h\n' } },
+    // 1 本目の HEAD: 前の回の push していないコミットの並び
+    { mark: 11, ref: 'case1', msg: 'Merge m1（衝突なし）', from: 10, merge: 2, files: l1 },
+    { mark: 12, ref: 'case1', msg: "Merge remote-tracking branch 'origin/main'（件名だけ。親は 1 つ）", from: 11, files: l2 },
+    { mark: 13, ref: 'case1', msg: 'Merge m2（-s ours）', from: 12, merge: 3, files: l2 },
+    { mark: 14, ref: 'case1', msg: 'Merge m3（衝突を字面で解いた）', from: 13, merge: 4, files: l4 },
+    { mark: 15, ref: 'case1', msg: 'Merge m4（余分な編集を足した）', from: 14, merge: 5, files: l5 },
+    { mark: 16, ref: 'case1', msg: 'Merge x（取り込み元でない）', from: 15, merge: 20, files: l6 },
+    // 2 本目の HEAD: 衝突のない取り込みと、push が断られて origin/<branch> を合わせ直したマージ
+    { mark: 30, ref: 'remote', msg: 'pushed elsewhere', from: 10, files: { ...pushed, e: 'e\n' } },
+    { mark: 31, ref: 'case2', msg: 'Merge m1', from: 10, merge: 2, files: l1 },
+    { mark: 32, ref: 'case2', msg: 'Merge origin/branch', from: 31, merge: 30, files: { ...l1, e: 'e\n' } },
+  ]
+  try {
+    assert.equal(spawnSync('git', ['init', '-q', '--bare', repo], { env }).status, 0)
+    const marksFile = join(dir, 'marks')
+    git(['fast-import', '--quiet', `--export-marks=${marksFile}`], fastImport(commits))
+    const marks = Object.fromEntries(readFileSync(marksFile, 'utf8').trim().split('\n').map(l => l.split(' ')).map(([m, s]) => [m.slice(1), s]))
+    const refs = (head, branchTip) => git(['update-ref', '--stdin'], [
+      `update refs/remotes/origin/main ${marks[5]}`,
+      `update refs/remotes/origin/${branch} ${marks[branchTip]}`,
+      `update refs/heads/work ${marks[head]}`,
+    ].join('\n') + '\n')
+    git(['symbolic-ref', 'HEAD', 'refs/heads/work'])
+
+    refs(16, 10)
+    assert.deepEqual(check(), [
+      `NG ${marks[12]} parents=1`,
+      `NG ${marks[13]} tree-differs`,
+      `NG ${marks[14]} conflict-or-error rc=1`,
+      `NG ${marks[15]} tree-differs`,
+      `NG ${marks[16]} second-parent`,
+      // 取り込み元でない親そのもの（push していない、ふつうのコミット）も数える
+      `NG ${marks[20]} parents=1`,
+    ].sort())
+
+    refs(32, 30)
+    assert.deepEqual(check(), [])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
