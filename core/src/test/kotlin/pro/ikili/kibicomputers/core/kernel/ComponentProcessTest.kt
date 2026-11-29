@@ -260,6 +260,8 @@ class ComponentProcessTest {
         val instancesEmpty: Boolean,
         val componentNull: Boolean,
         val calls: Int,
+        /** フックが呼ばれた時点で、呼んだスレッドがマシンのカーネルロックを持っていたか（ロックの外へ動かされたら false） */
+        val lockHeld: Boolean,
     )
 
     /**
@@ -268,11 +270,14 @@ class ComponentProcessTest {
      * `finishLocked` が 1 回で全部返していることを、ロックを取り直した時機に頼らずに確かめる。
      * フックはロックの中で呼ぶので、ロックを取り直さず、待たず、assert も投げない（投げると呼び出し元の片付けが飛ぶ）
      */
+    /** [recordFinishes] のフックの中で出た例外（pid ごと） */
+    private val recordErrors = ConcurrentHashMap<Int, Throwable>()
+
     private fun recordFinishes(h: Harness, m: Machine): Map<Int, FinishSnapshot> {
         val snapshots = ConcurrentHashMap<Int, FinishSnapshot>()
         h.scheduler.hooks.afterFinishLocked = { mm, rt ->
             if (mm === m) {
-                runCatching {
+                try {
                     snapshots.compute(rt.pid) { _, prev ->
                         FinishSnapshot(
                             rt.process.state,
@@ -282,8 +287,12 @@ class ComponentProcessTest {
                             rt.instances.isEmpty(),
                             rt.component == null,
                             (prev?.calls ?: 0) + 1,
+                            mm.lock.isHeldByCurrentThread,
                         )
                     }
+                } catch (e: Throwable) {
+                    // 投げると呼び出し元の片付けが飛ぶので、握りつぶさずに残して assertReleasedAtFinish で出す
+                    recordErrors.putIfAbsent(rt.pid, e)
                 }
             }
         }
@@ -295,8 +304,10 @@ class ComponentProcessTest {
      * [machineBefore] が `null` なら、マシンの勘定は見ない（ほかのプロセスが RAM を使い続けるとき）
      */
     private fun assertReleasedAtFinish(snapshots: Map<Int, FinishSnapshot>, rt: ProcessRuntime, machineBefore: Long?) {
-        eventually(10_000, "終わりの片付けの中のフックが呼ばれない") { snapshots.containsKey(rt.pid) }
+        eventually(10_000, "終わりの片付けの中のフックが呼ばれない") { snapshots.containsKey(rt.pid) || recordErrors.containsKey(rt.pid) }
+        recordErrors[rt.pid]?.let { throw AssertionError("フックの中の記録で例外が出た: $it", it) }
         val s = snapshots.getValue(rt.pid)
+        assertTrue(s.lockHeld, "勘定の記録は finishLocked と同じカーネルロックの区間の中で取る（ロックの外へ動かさない）")
         assertEquals(1, s.calls, "finishLocked がプロセスを終わりにするのは 1 回だけ")
         assertEquals(ProcessState.KILLED, s.state)
         if (machineBefore != null) assertEquals(machineBefore, s.machineUsed, "finishLocked の後にマシンの RAM が残る")
