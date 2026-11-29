@@ -633,4 +633,59 @@ class AsyncifyGcTest {
             assertEquals(1, runUnwindingEveryWait(rt, funcArgModule, entry = "e", unwindAt = { it == 1 }).third, name)
         }
     }
+
+    /**
+     * 参照の一時ローカルの上書き（#1059）が、巻き直しの道・呼び出しの引数の退避を壊さないことを確かめるモジュール。
+     * どれも、巻き戻さなければ 5 を返す:
+     * - `r1`: 結果が待ち点を含む呼び出しだけのブロックの後で、参照をスタックに持ったまま待つ（中身が空の最後のランの上書き）
+     * - `r2`: 待ち点を含む構造が引数の参照を取った後で、同じ一時ローカルを使い回して別の参照を持ったまま待つ（構造の引数の上書き）
+     * - `r3`: 参照が取られうる止まりうる関数 `%use`（null を許さない引数）に struct を渡す（巻き戻しで引数を null にしない）
+     */
+    private val tempReuseModule by lazy {
+        wat(
+            """
+            (module
+              (type %s (struct (field i32)))
+              (import "w" "wait" (func %wait (result i32)))
+              (func %mk (result (ref null %s)) (drop (call %wait)) (struct.new %s (i32.const 5)))
+              (func %mk1 (param i32) (result (ref null %s)) (struct.new %s (local.get 0)))
+              (func %use (export "use") (param %p (ref %s)) (result i32)
+                (drop (call %wait))
+                (struct.get %s 0 (local.get %p)))
+              (func (export "r1") (result i32)
+                (block (result (ref null %s)) (call %mk))
+                (drop (call %wait))
+                (struct.get %s 0))
+              (func (export "r2") (result i32)
+                (call %mk1 (i32.const 1))
+                (block (param (ref null %s)) (result i32)
+                  (struct.get %s 0)
+                  (drop (call %wait)))
+                drop
+                (call %mk1 (i32.const 5))
+                (drop (call %wait))
+                (struct.get %s 0))
+              (func (export "r3") (result i32)
+                (call %use (struct.new %s (i32.const 5)))))
+            """,
+        )
+    }
+
+    @Test
+    fun `使い回した参照の一時ローカルと、参照が取られうる関数への参照の引数は、どの待ち点で巻き戻しても元の値に戻る`() {
+        for ((name, rt) in runtimes) {
+            for (debug in listOf(AsyncifyDebug.NONE, AsyncifyDebug.POISON_UNSAVED)) {
+                for (entry in listOf("r1", "r2", "r3")) {
+                    assertEquals(5L, runUnwindingEveryWait(rt, tempReuseModule, debug, entry, unwindAt = { false }).first, "$name $debug $entry")
+                    for (at in 1..2) {
+                        if (entry == "r3" && at == 2) continue
+                        val (result, unwinds, _) = runUnwindingEveryWait(rt, tempReuseModule, debug, entry, unwindAt = { it == at })
+                        assertEquals(5L, result, "$name $debug $entry at=$at")
+                        assertEquals(1, unwinds, "$name $debug $entry at=$at")
+                    }
+                    assertEquals(5L, runUnwindingEveryWait(rt, tempReuseModule, debug, entry).first, "$name $debug $entry all")
+                }
+            }
+        }
+    }
 }

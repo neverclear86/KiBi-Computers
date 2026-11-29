@@ -1105,6 +1105,8 @@ private class Transformer(
         sites = 0
         maxLocals = 0
         yieldSites = 0
+        normalRuns = 0
+        foldedChecks = 0
         blockTypes.clear()
         blockTypeIndex.clear()
         retypedFuncs.clear()
@@ -1414,7 +1416,10 @@ private class Transformer(
          * ただし、呼ばれる側の引数の型が null を許さない参照（引数の型を替えられない、参照が取られうる関数。[retypedParamFuncs]）なら、
          * 巻き直しでも null でない値を渡す（`ref.as_non_null`）ので、その引数だけは退避する（#1059）。
          * 一時ローカルは使い回すので、どこかの待ち点でこれに当たったものの和を取る。退避する集合は関数ごとに決まっているので、
-         * 参照の一時ローカルは、読んだ直後に null で上書きする（[clearTemp]。使い終わった参照を、後の待ち点で退避しないため）
+         * 参照の一時ローカルは、読んだ直後に null で上書きする（[clearTemp]。使い終わった参照を、後の待ち点で退避しないため）。
+         * ただし、巻き直しで使う呼び出しの引数は、呼び出しの前には上書きせず、止まらずに戻ってから上書きする（止まったときに元の参照で退避するため）。
+         * 巻き直しの間にも読まれる場所（待ち点の構造の引数・中身が空の最後のラン）の上書きは、NORMAL のときだけにする
+         * （使い回した一時ローカルを、巻き直しで通る前の構造が null にしないため）
          */
         private val savedTemps = HashSet<Int>()
 
@@ -2260,16 +2265,23 @@ private class Transformer(
                 } else {
                     emptyList()
                 }
-                if (node is Struct || needsArgsOnRewind((node as Leaf).ins)) savedTemps += args else savedTemps += args.filterIndexed { j, _ -> argNonNull[j] }
+                // 呼び出しの後まで残す引数: 止まったとき（巻き戻し）に、呼び出しの前に読んだ値のまま退避される（上書きは呼び出しが戻ってから）
+                val keepArgs = if (node is Leaf) {
+                    val all = needsArgsOnRewind(node.ins)
+                    args.indices.map { all || argNonNull[it] }
+                } else {
+                    emptyList()
+                }
+                if (node is Struct) savedTemps += args else args.forEachIndexed { j, a -> if (keepArgs[j]) savedTemps += a }
                 val resultTemps: List<Int>
                 when (node) {
                     is Leaf -> {
-                        resultTemps = emitCallSite(out, node.ins, args, argNonNull, callSig!!.results, m)
+                        resultTemps = emitCallSite(out, node.ins, args, argNonNull, keepArgs, callSig!!.results, m)
                     }
                     is Struct -> {
                         for (a in args) {
                             out.u8(0x20); out.leb(a)
-                            clearTemp(out, a)
+                            clearTemp(out, a, normalOnly = true)
                         }
                         val (params, res, btEnd) = blockSig(node.open)
                         // 見出し（try_table の catch のラベルは外側から数えるので、そのままでよい）
@@ -2309,7 +2321,7 @@ private class Transformer(
             if (!hasCode) {
                 for (p in pending) {
                     out.u8(0x20); out.leb(p)
-                    clearTemp(out, p)
+                    clearTemp(out, p, normalOnly = true)
                 }
             } else {
                 normalRuns++
@@ -2328,10 +2340,10 @@ private class Transformer(
          * 一時ローカル [t] を、元のコード（ラン・呼び出し）が使う値として積む。[nonNull] なら `ref.as_non_null` を足す
          * （一時ローカルは null を許す型で宣言している。#1059）。中身が空の最後のラン（巻き直しの間にも読まれる）には使わない
          */
-        private fun getForCode(out: Sink, t: Int, nonNull: Boolean = isNonNull(localTypes[t])) {
+        private fun getForCode(out: Sink, t: Int, nonNull: Boolean = isNonNull(localTypes[t]), clear: Boolean = true) {
             out.u8(0x20); out.leb(t)
             if (nonNull) out.u8(0xD4)
-            clearTemp(out, t)
+            if (clear) clearTemp(out, t)
         }
 
         /**
@@ -2339,11 +2351,20 @@ private class Transformer(
          * 使い終わった参照が残ると、後の待ち点で退避される（保存の写しで殺される・GC の数え直しの根になる・関数の参照なら trap する）。
          * 一時ローカルは、書いてから一度だけ読む。構造の結果の専用ローカル（退避しない）と、数値は変えない
          */
-        private fun clearTemp(out: Sink, t: Int) {
+        private fun clearTemp(out: Sink, t: Int, normalOnly: Boolean = false) {
             val type = localTypes[t]
             if (t in dedicated || !isRef(type)) return
+            if (normalOnly) {
+                // 巻き直しの間にも読まれる場所（待ち点の構造の引数・中身が空の最後のラン）では、NORMAL のときだけ上書きする。
+                // 一時ローカルは使い回すので、止まった呼び出しより前の構造を巻き直しで通るときに上書きすると、入口で戻したばかりの
+                // 後ろの待ち点の keep（同じ一時ローカル）が null になってしまう。値が読まれたあとに残る分は、巻き戻しの時点で
+                // すでに null にしてあった値の写しなので、そのままでよい
+                out.u8(0x23); out.leb(stateGlobal); out.u8(0x45)
+                out.u8(0x04); out.u8(0x40)
+            }
             out.u8(0xD0); out.heapType(type)
             out.u8(0x21); out.leb(t)
+            if (normalOnly) out.u8(0x0B)
         }
 
         /** 待ち点の呼び出しの、呼ばれる側の引数の型（引数の型を替えた関数は null を許す型）。`call_indirect` は最後に表の番号（i32） */
@@ -2442,15 +2463,16 @@ private class Transformer(
             return b[0] as Leaf to b[2] as Leaf
         }
 
-        private fun emitCallSite(out: Sink, ins: AnnotatedInstruction, args: List<Int>, argNonNull: List<Boolean>, results: List<Int>, m: Int): List<Int> {
+        private fun emitCallSite(out: Sink, ins: AnnotatedInstruction, args: List<Int>, argNonNull: List<Boolean>, keepArgs: List<Boolean>, results: List<Int>, m: Int): List<Int> {
             val k = siteCount++
             // if (state == NORMAL || k == K)
             out.u8(0x23); out.leb(stateGlobal); out.u8(0x45)
             out.u8(0x20); out.leb(kLocal); out.u8(0x41); out.sleb(k.toLong()); out.u8(0x46)
             out.u8(0x72)
             out.u8(0x04); out.u8(0x40)
-            // 呼ばれる側の引数が null を許す型なら `ref.as_non_null` を足さない（巻き直しでは、退避していない null を渡す）
-            args.forEachIndexed { j, a -> getForCode(out, a, argNonNull[j]) }
+            // 呼ばれる側の引数が null を許す型なら `ref.as_non_null` を足さない（巻き直しでは、退避していない null を渡す）。
+            // 巻き直しで使う引数（[keepArgs]）は、呼び出しの前には上書きしない（止まったときに、元の参照のまま退避するため）
+            args.forEachIndexed { j, a -> getForCode(out, a, argNonNull[j], clear = !keepArgs[j]) }
             if (isYieldCall(ins)) {
                 // 止まりうる関数の中の燃料切れ: 巻き戻せる燃料切れの import を呼ぶ（#339）
                 out.u8(0x10); out.leb(asyncFuelFunc)
@@ -2467,6 +2489,8 @@ private class Transformer(
             out.u8(0x41); out.sleb(k.toLong()); out.u8(0x21); out.leb(kLocal)
             out.u8(0x0C); out.leb(m + 3)
             out.u8(0x0B)
+            // 止まらずに戻ってきたら、使い終わった引数の参照を上書きする
+            args.forEachIndexed { j, a -> if (keepArgs[j]) clearTemp(out, a) }
             val temps = results.map(::alloc)
             for (t in temps.reversed()) {
                 out.u8(0x21); out.leb(t)
