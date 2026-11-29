@@ -5,6 +5,7 @@ import pro.ikili.kibicomputers.core.kernel.Machine
 import pro.ikili.kibicomputers.core.kernel.MachineConfig
 import pro.ikili.kibicomputers.core.kernel.MachineEnvironment
 import pro.ikili.kibicomputers.core.kernel.MachineHost
+import pro.ikili.kibicomputers.core.persist.CaptureAttempt
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import pro.ikili.kibicomputers.core.persist.DeltaBase
 import pro.ikili.kibicomputers.core.persist.FullSaveRule
@@ -106,11 +107,30 @@ public class MachineSlot<K : Any> {
         return manager.capture(key, policy, deltaBase, fullSaveRule)
     }
 
+    /** [capture] と同じ取り出しで、断った理由を分けて返す（[MachineManager.captureAttempt]。#1098）。マシンがなければ [CaptureAttempt.Declined] */
+    @JvmOverloads
+    public fun captureAttempt(
+        policy: CapturePolicy,
+        deltaBase: DeltaBase? = null,
+        fullSaveRule: FullSaveRule = FullSaveRule.DEFAULT,
+    ): CaptureAttempt<MachineSnapshotSource> {
+        val manager = manager ?: return CaptureAttempt.Declined
+        val key = key ?: return CaptureAttempt.Declined
+        return manager.captureAttempt(key, policy, deltaBase, fullSaveRule)
+    }
+
     /** 全体の写しを取り直す（[MachineManager.recapture]。#83）。マシンがなければ `null` */
     public fun recapture(policy: CapturePolicy): MachineSnapshotSource? {
         val manager = manager ?: return null
         val key = key ?: return null
         return manager.recapture(key, policy)
+    }
+
+    /** [recapture] と同じ取り直しで、断った理由を分けて返す（[MachineManager.recaptureAttempt]。#1098）。マシンがなければ [CaptureAttempt.Declined] */
+    public fun recaptureAttempt(policy: CapturePolicy): CaptureAttempt<MachineSnapshotSource> {
+        val manager = manager ?: return CaptureAttempt.Declined
+        val key = key ?: return CaptureAttempt.Declined
+        return manager.recaptureAttempt(key, policy)
     }
 
     /**

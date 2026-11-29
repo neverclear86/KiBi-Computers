@@ -57,7 +57,7 @@ class RestoreQueueTest {
 
             override fun committed(id: UUID, generation: Long) {}
         }
-        store.captureAndSubmit(identity, self, { _, _ -> source }, null)
+        store.captureAndSubmit(identity, self, { _, _ -> CaptureAttempt.Captured(source) }, null)
         val queue = RestoreQueue<String>()
         queue.offer("busy", identity.id, 0)
         queue.offer("free", UUID.randomUUID(), 0)
@@ -354,7 +354,7 @@ class RestoreQueueTest {
         }
         assertTrue("waiting" in queue)
         // 戻した後に書き込みを溜める: 期限は元の積んだ時刻（0）から数える
-        store.captureAndSubmit(identity, self, { _, _ -> source }, null)
+        store.captureAndSubmit(identity, self, { _, _ -> CaptureAttempt.Captured(source) }, null)
         val started = ArrayList<Pair<String, Boolean>>()
         assertEquals(1, queue.tick(TimeUnit.MILLISECONDS.toNanos(100), store, config) { t, timedOut -> started += t to timedOut })
         assertEquals(listOf("waiting" to true), started)

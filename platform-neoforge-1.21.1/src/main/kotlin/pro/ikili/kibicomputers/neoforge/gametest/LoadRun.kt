@@ -2833,7 +2833,7 @@ internal class LoadRun(
      *    待ちを打ち切りに戻したときだけ
      * 3. 予約した数と、段階が書き込みに回した台の数（[handedToWriter]。予約の数え口とは別のところで数える）の関係。
      *    アンロードは、取り出しに成功した台だけを数える（`unloadCaptures`）ので、予約した数と一致する（[exact]）。
-     *    自動保存の `written` は、`captureAndSubmit` が null を返した台（CRASHED・復元中など）も「回した」に数える（AutosaveRotation）ので、
+     *    自動保存の `written` は、取り出しが待っても写せない（`CaptureAttempt.Declined`）で断った台（CRASHED・復元中など。#1098）も「回した」に数える（AutosaveRotation）ので、
      *    予約した数は `written` 以下であればよい。予約が回した台より多ければ、数え口か回し方のどちらかが壊れている。
      *    「回した台に対して表が足りない」差は、報告の「書き込みに回した台」と「予約した書き込み」を並べて読む
      */

@@ -27,12 +27,14 @@ import pro.ikili.kibicomputers.core.computer.PartKind
 import pro.ikili.kibicomputers.core.kernel.MachineState
 import pro.ikili.kibicomputers.core.persist.AutosaveRotation
 import pro.ikili.kibicomputers.core.persist.AutosaveTarget
+import pro.ikili.kibicomputers.core.persist.CaptureAttempt
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import pro.ikili.kibicomputers.core.persist.ClaimResult
 import pro.ikili.kibicomputers.core.persist.MachineSaveStore
 import pro.ikili.kibicomputers.core.persist.PendingSave
 import pro.ikili.kibicomputers.core.persist.QuiesceHandle
 import pro.ikili.kibicomputers.core.persist.SaveReadiness
+import pro.ikili.kibicomputers.core.persist.map
 import pro.ikili.kibicomputers.neoforge.computer.CaseBlockEntity
 import pro.ikili.kibicomputers.neoforge.machine.ServerMachines
 import pro.ikili.kibicomputers.neoforge.machine.WorldMachineSaves
@@ -1129,11 +1131,12 @@ object MachineSaveGameTests {
     /**
      * 自動保存の取り出しが、READY を見た後の一瞬の TRANSIENT（止めた後に起こされた待機点型が step を1回始める窓。#1020）に
      * 当たった台は、「書いた（0 回）」と数えて列から外さず、同じ周期の後の tick に取り直して書く（#1035）。
+     * 別々の一瞬の窓に2回続けて当たり、どちらの後も handle が READY のままでも、書いたものとして数えない（#1098）。
      *
      * 本物の窓を決まった順で作るのは core の `MachineQuiesceTest`（スケジューラのフックを使う）が受け持つ。ここでは接続層の
-     * 配線（[ServerMachines.writeIfReady] が取り出しの `null` を `AutosaveCapture` に通し、handle を読み直す）と、
-     * [AutosaveRotation] の周期とのつながり、書き込みの完了で世代が進むことを確かめる。1回目の取り出しを `null` にし、
-     * その直後の handle の読み直しの1回だけ TRANSIENT を返させて、窓に当たった形を作る。
+     * 配線（[ServerMachines.writeIfReady] が取り出しの結果を `AutosaveCapture` に通す）と、
+     * [AutosaveRotation] の周期とのつながり、書き込みの完了で世代が進むことを確かめる。最初の2回の取り出しを
+     * [CaptureAttempt.Transient] に差し替えて、窓に当たった形を作る（handle は包まず、本物の READY のまま）。
      * GameTest のサーバーでは本番の自動保存が切れている（`autosaveEnabled`）ので、自前の [AutosaveRotation] を回す
      * （全体の自動保存を立てると、並んで走るほかのテストの台も止める）
      */
@@ -1156,37 +1159,22 @@ object MachineSaveGameTests {
             },
         )
         var fakedCaptures = 0
-        var transientReads = 0
         var realCaptures = 0
         var realWrites = 0
+        var writtenAfterFaked = -1
         val results = ArrayList<Int>()
         val inner = ServerMachines.autosaveTarget
         val target = object : AutosaveTarget<CaseBlockEntity> by inner {
-            override fun quiesce(machine: CaseBlockEntity): QuiesceHandle? {
-                val handle = inner.quiesce(machine) ?: return null
-                return object : QuiesceHandle {
-                    override val readiness: SaveReadiness
-                        get() = if (transientReads > 0) {
-                            transientReads--
-                            SaveReadiness.TRANSIENT
-                        } else {
-                            handle.readiness
-                        }
-
-                    override fun close() = handle.close()
-                }
-            }
-
             override fun writeIfReady(machine: CaseBlockEntity, handle: QuiesceHandle): Int {
                 val writes = ServerMachines.writeIfReady(machine, handle) {
-                    if (fakedCaptures == 0) {
-                        // 窓に当たった取り出し: 写さず、直後の読み直しの1回だけ TRANSIENT
+                    if (fakedCaptures < 2) {
+                        // 窓に当たった取り出し（2回。別々の窓）: 写さず TRANSIENT で断る。handle は READY のまま
                         fakedCaptures++
-                        transientReads = 1
-                        null
+                        CaptureAttempt.Transient
                     } else {
+                        if (realCaptures == 0) writtenAfterFaked = rotation.writtenInCycle
                         realCaptures++
-                        machine.captureAndSubmit(CapturePolicy.SKIP_IF_TRANSIENT)?.writes?.also { realWrites += it }
+                        machine.captureAndSubmitAttempt(CapturePolicy.SKIP_IF_TRANSIENT).map { it.writes.also { w -> realWrites += w } }
                     }
                 }
                 results += writes
@@ -1206,8 +1194,12 @@ object MachineSaveGameTests {
             if (!rotation.isCycleDone) rotation.tick(target)
             helper.assertTrue(rotation.isCycleDone, "the autosave cycle should finish (results $results)")
         }.thenExecute {
-            helper.assertTrue(fakedCaptures == 1, "the first capture should hit the window")
-            helper.assertTrue(results.first() == AutosaveTarget.NOT_READY, "a capture in the window should not count as written: $results")
+            helper.assertTrue(fakedCaptures == 2, "the first two captures should hit the window")
+            helper.assertTrue(
+                results.take(2) == listOf(AutosaveTarget.NOT_READY, AutosaveTarget.NOT_READY),
+                "captures in the window should not count as written: $results",
+            )
+            helper.assertTrue(writtenAfterFaked == 0, "the case should not count as written before it is captured: $writtenAfterFaked")
             helper.assertTrue(realCaptures >= 1 && realWrites > 0, "the case should be captured later in the same cycle: $results")
             helper.assertTrue(rotation.writtenInCycle == 1, "the case should be written once but was ${rotation.writtenInCycle}")
             helper.assertTrue(rotation.skippedInCycle == 0, "the case should not be skipped but was ${rotation.skippedInCycle}")
