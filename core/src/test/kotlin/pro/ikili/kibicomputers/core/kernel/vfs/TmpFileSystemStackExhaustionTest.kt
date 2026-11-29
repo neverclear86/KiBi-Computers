@@ -7,6 +7,7 @@ import pro.ikili.kibicomputers.core.kernel.MachineClock
 import pro.ikili.kibicomputers.core.kernel.MemoryAccount
 import pro.ikili.kibicomputers.core.kernel.process.StackHeadroom
 import pro.ikili.kibicomputers.core.persist.snapshot.TmpfsSectionCodec
+import pro.ikili.kibicomputers.core.testing.STACK_CHECK_SLACK_FRAMES
 import java.time.Duration
 import java.util.concurrent.atomic.AtomicReference
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
@@ -25,7 +26,8 @@ import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
  *   `TMPFS` 節に書いて読み直せること（[TmpfsSectionCodec.read] が断らない）
  * - 外す（[TmpFileSystem.onUnmounted]）と、3 つとも 0 に戻る
  * - 断られた（`StackOverflowError`）深さでは、木も勘定も始める前のまま
- * - 入口の確かめがあること: 操作の前後とも [StackHeadroom.TMPFS_FRAMES] 段の確かめが通らない深さでは、必ず断られる
+ * - 入口の確かめがあること: 操作の前後とも [StackHeadroom.TMPFS_FRAMES] 段から [STACK_CHECK_SLACK_FRAMES] 段を引いた確かめが通らない深さでは、
+ *   必ず断られる（余裕を引くのは、JIT の inline で本番の確かめの位置が試験の確かめより浅くなりうるため。#1043）
  *
  * 組は 2 通り。上限が広い組（確保はいつも通る）と、**サーバー全体の残りを絞った組**（[Fixture.headroom]。マシンの CAS の後、サーバー全体の段で
  * 断られて戻す枝と、`NOSPC`・書けた分だけの短い書き込みの枝を、底に近い深さで通す）。後者は、断られた操作（`NOSPC`）も何も変えていないこと、
@@ -175,6 +177,10 @@ class TmpFileSystemStackExhaustionTest {
         var lackedBefore = false
         var lackedAfter = false
 
+        /** 余裕を引かない本番と同じ段数の確かめが、操作の前後で通らなかったか（#1043 の前の分け方。除いた深さの数を出すためだけに測る） */
+        var strictLackedBefore = false
+        var strictLackedAfter = false
+
         /** 断られたときの `StackOverflowError`（尽きた位置は浅いところに戻ってから見る。底でスタックトレースを読むと、そのクラスの初期化で尽きる） */
         var soe: StackOverflowError? = null
 
@@ -218,7 +224,8 @@ class TmpFileSystemStackExhaustionTest {
     }
 
     private fun operate(run: Run, f: Fixture) {
-        f.lackedBefore = lacks(StackHeadroom.TMPFS_FRAMES)
+        f.strictLackedBefore = lacks(StackHeadroom.TMPFS_FRAMES)
+        f.lackedBefore = lacks(LACKING_FRAMES)
         try {
             val fs = f.fs
             var shortWrite = false
@@ -260,7 +267,8 @@ class TmpFileSystemStackExhaustionTest {
             f.status = REFUSED
             f.soe = e
         }
-        f.lackedAfter = lacks(StackHeadroom.TMPFS_FRAMES)
+        f.lackedAfter = lacks(LACKING_FRAMES)
+        f.strictLackedAfter = lacks(StackHeadroom.TMPFS_FRAMES)
     }
 
     private class Result(val used: List<Fixture>, val drifts: List<String>) {
@@ -272,9 +280,13 @@ class TmpFileSystemStackExhaustionTest {
         val unexpectedSuccess = used.count { it.status == UNEXPECTED_SUCCESS }
         val refusedInProbe = used.count { it.status == REFUSED && it.inProbe }
 
-        /** 操作の前後で確かめが通らなかった（フレームが変わっていない）深さと、そのうち断られなかった深さの数 */
+        /** 操作の前後で余裕を引いた確かめが通らなかった（フレームが変わっていない）深さと、そのうち断られなかった深さの数 */
         val lacking = used.filter { it.lackedBefore && it.lackedAfter }
         val lackingButCompleted = lacking.count { it.status != REFUSED }
+
+        /** 本番と同じ段数では通らなかったが、余裕を引いた確かめでは通った（#1043 で除いた）深さと、そのうち断られなかった深さ */
+        val excluded = used.filter { it.strictLackedBefore && it.strictLackedAfter && !(it.lackedBefore && it.lackedAfter) }
+        val excludedButCompleted = excluded.count { it.status != REFUSED }
     }
 
     /** 深さ [i] の組の後の状態を確かめ、ずれの説明を [drifts] に足す。最後に外して 0 に戻ることも見る */
@@ -339,6 +351,10 @@ class TmpFileSystemStackExhaustionTest {
                 "深さ ${used.size}、通った ${result.completed}、期待したエラー ${result.failedAsExpected}、NOSPC ${result.noSpace}、短い書き込み ${result.short}、断られた ${result.refused}" +
                 "（うち確かめの中 ${result.refusedInProbe}）、確かめが通らない深さ ${result.lacking.size}、うち断られなかった ${result.lackingButCompleted}、" +
                 "ずれ ${drifts.size}",
+        )
+        println(
+            "#1043 余裕 $op${if (hostBody) "（ホストの関数の本体）" else ""}${if (headroom != null) "（サーバー全体の残り $headroom）" else ""}: " +
+                "余裕を引いた分け方で除いた深さ ${result.excluded.size}、うち断られなかった ${result.excludedButCompleted}",
         )
         drifts.take(10).forEach { println("#883 $op: $it") }
         result
@@ -514,6 +530,9 @@ class TmpFileSystemStackExhaustionTest {
 
         /** 底に近い深さを選ぶための確かめの段数（操作の確かめ [StackHeadroom.TMPFS_FRAMES] の何倍も大きくして、窓に底を含める） */
         const val WINDOW_FRAMES = 256
+
+        /** 「確かめが通らない深さ」を分ける段数（本番の [StackHeadroom.TMPFS_FRAMES] から [STACK_CHECK_SLACK_FRAMES] を引く。#1043） */
+        const val LACKING_FRAMES = StackHeadroom.TMPFS_FRAMES - STACK_CHECK_SLACK_FRAMES
 
         /** ホストの関数の本体が、包みの後に深くなる段数 */
         const val BODY_FRAMES = 150
