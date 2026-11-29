@@ -475,6 +475,25 @@ public class Machine private constructor(
         fuelUnwindsDone.incrementAndGet()
     }
 
+    /** このマシンのプロセスが、待ち点で GC のオブジェクトの勘定を数え直した回数（数え口。#1063） */
+    private val gcRecountsDone = AtomicLong()
+
+    /**
+     * このマシンのプロセスが、待ち点で GC のオブジェクトの勘定を数え直した回数（#1063。#1002 の数え直し）。接続層の負荷試験が、
+     * GC のコマンドを動かす台の全部で数え直しが走ったか（待機点型で読み込まれたか）を見るために読む
+     */
+    public val gcRecountCount: Long get() = gcRecountsDone.get()
+
+    internal fun countGcRecount() {
+        gcRecountsDone.incrementAndGet()
+    }
+
+    /**
+     * マシンの燃料（最後に補充・受け渡ししたときの値で、その後の補充は当てはめない）。負なら借り（#1063。数え直しの費用・
+     * 巻き戻しの費用・前借り）。カーネルロックを取るので、毎 tick は呼ばない（接続層の負荷試験が 10 tick ごとに読む）
+     */
+    public val fuelBalance: Long get() = lock.withLockValue { kernel.fuel }
+
     /**
      * インタプリタで動くコードを持つプログラム（[Program.interpreterUse]）でプロセスを作った回数（#931。exec と復元。実行時だけで、保存しない）。
      * 書くのはカーネルロックの中（[noteProcessProgramLocked]）、読むのはどのスレッドからでもよい

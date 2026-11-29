@@ -49,9 +49,13 @@ internal object FuelCosts {
     /**
      * 待ち点で GC のオブジェクトの勘定を生きている量で数え直すとき（#1002）の、辿った手間 1（参照のスロット 1 つ。オブジェクト 1 つは 4）あたりの燃料。
      * 巻き戻しの費用（[ASYNC_VALUE]）と同じく、マシンの燃料から借りとして引く。数え直しは確保した量が前回の生きている量に届くたびなので、
-     * 確保 1 バイトあたりの課金は一定に収まる（16 バイトの確保につき、最大でおおよそ 1）
+     * 確保 1 バイトあたりの課金は一定に収まる（16 バイトの確保につき、最大でおおよそ この値）。
+     *
+     * 値は負荷試験（#1063。`docs/load-test.md` の「#1063 の結果」）で測った重さの比から決めた仮の値（確定は #251）: 辿る手間 1 は
+     * 約 45 ns、ふつうの命令の燃料 1 は約 1.5〜2.0 ns で、比は約 22〜30 倍。32 はその上端の 30 前後を 2 の冪に丸めた値。
+     * 1 では約 30 倍安く課金され、RAM いっぱいの鎖を辿り続ける台が許可を占めた
      */
-    const val GC_RECOUNT_WORK: Long = 1
+    const val GC_RECOUNT_WORK: Long = 32
 
     /**
      * `array.new`・`array.new_default`・`array.new_data`・`array.fill`・`array.copy`・`array.init_data`: 要素の数を右にこれだけずらした分（1 要素で 1。#939）。
@@ -83,13 +87,19 @@ internal object FuelCosts {
  * @property charges 定義済みの関数ごと（コードセクションの並び）の、セグメントの課金（`fuel -= n`）の `i64.const n` の位置。
  *   関数の本体（ローカル変数の宣言を含む）の先頭からのバイトの位置で、小さい順
  * @property weight 止まりうる関数の課金の倍率（既定は [AsyncifyFuelWeight.DEFAULT]）
+ * @property checks 定義済みの関数ごとの、残りの確かめ（`if (fuel < 0) fuel = kibi.fuel(fuel)`）の `if` の位置（#338）。
+ *   位置の取り方は [charges] と同じ。待機点への変換が、燃料切れの待ち点を 1 つの呼び出しの場所に畳むのに使う。`null` なら畳まない（#338 のこの項目の前の形）
  */
 internal class FuelSites(
     val charges: Array<IntArray>,
     val weight: AsyncifyFuelWeight = AsyncifyFuelWeight.DEFAULT,
+    val checks: Array<IntArray>? = null,
 ) {
     /** 倍率だけを変えたもの（測るため） */
-    fun withWeight(weight: AsyncifyFuelWeight): FuelSites = FuelSites(charges, weight)
+    fun withWeight(weight: AsyncifyFuelWeight): FuelSites = FuelSites(charges, weight, checks)
+
+    /** 確かめの位置を渡さないもの（燃料切れの待ち点を畳まない、前の形。測って比べるため） */
+    fun withoutChecks(): FuelSites = FuelSites(charges, weight, null)
 }
 
 /**
@@ -160,7 +170,7 @@ internal object FuelInjector {
      * @property sizesAfter 同じく挿入の後
      * @property fuelFunc 足した [WasmFuel.IMPORT_NAME] の import の関数の番号（元の関数の import の数）。
      *   これ以上の番号の定義済みの関数は、元のモジュールより [addedFuncs] だけ大きい
-     * @property sites 挿入した課金の位置（#389。待機点への変換に渡す）
+     * @property sites 挿入した課金と残りの確かめの位置（#389・#338。待機点への変換に渡す）
      * @property gcFunc 足した [WasmFuel.GC_ALLOC_NAME] の import の関数の番号（[fuelFunc] + 1。#939）。GC のオブジェクトを作る命令がなく、足さなかったら -1
      */
     class Result(
@@ -235,7 +245,7 @@ internal object FuelInjector {
         val newTypeIdx = module.typeSection().subTypeCount()
         val fuelFunc = importedFuncs
         // GC のオブジェクトを作る命令（と、オブジェクトを作る式の要素セグメントを使う命令）があれば、作る前に RAM に数える import を足す（#939）
-        val gc = GcPlan(module)
+        val gc = GcPlan(module, checkpoint)
         val gcFunc = if (gc.needed) fuelFunc + 1 else -1
         val addedFuncs = if (gc.needed) 2L else 1L
         // 共有するなら、グローバルの import の最後に足す（定義済みのグローバルが1つずれる）。しないなら、定義済みの最後に足す
@@ -249,6 +259,7 @@ internal object FuelInjector {
         var sizesBefore = IntArray(0)
         var sizesAfter = IntArray(0)
         var chargeSites = emptyArray<IntArray>()
+        var checkSites = emptyArray<IntArray>()
         val out = Sink()
         out.bytes(wasm, 0, 8)
 
@@ -360,6 +371,7 @@ internal object FuelInjector {
                     sizesBefore = IntArray(n)
                     sizesAfter = IntArray(n)
                     chargeSites = Array(n) { IntArray(0) }
+                    checkSites = Array(n) { IntArray(0) }
                     val body = Sink()
                     body.leb(n.toLong())
                     for (i in 0 until n) {
@@ -375,6 +387,7 @@ internal object FuelInjector {
                         charges += stats.charges
                         maxUnchecked = maxOf(maxUnchecked, stats.maxUnchecked)
                         chargeSites[i] = stats.chargeSites
+                        checkSites[i] = stats.checkSites
                         sizesBefore[i] = size
                         sizesAfter[i] = fn.size()
                         body.leb(fn.size().toLong())
@@ -388,10 +401,10 @@ internal object FuelInjector {
             }
         }
         insertMissingBefore(Int.MAX_VALUE)
-        return Result(out.toByteArray(), checks, charges, maxUnchecked, sizesBefore, sizesAfter, fuelFunc, FuelSites(chargeSites), gcFunc)
+        return Result(out.toByteArray(), checks, charges, maxUnchecked, sizesBefore, sizesAfter, fuelFunc, FuelSites(chargeSites, checks = checkSites), gcFunc)
     }
 
-    private class BodyStats(val checks: Int, val charges: Int, val maxUnchecked: Long, val chargeSites: IntArray)
+    private class BodyStats(val checks: Int, val charges: Int, val maxUnchecked: Long, val chargeSites: IntArray, val checkSites: IntArray)
 
     /** 分岐の出入りがあり、次の命令から新しいセグメントにする命令 */
     private val SEGMENT_END = setOf(
@@ -506,6 +519,7 @@ internal object FuelInjector {
         var maxUnchecked = 0L
         var sinceCheck = 0L
         val chargeSites = IntArray(segStart.count { it })
+        val checkSites = ArrayList<Int>()
         var depth = 0 // 開いているブロックの数（関数そのものは数えない）
         for (i in 0 until n) {
             val ins = instructions[i]
@@ -522,7 +536,7 @@ internal object FuelInjector {
                 chargeSites[charges] = out.charge(ctx, cost)
                 charges++
                 if (i == 0 || instructions[i - 1].opcode() == OpCode.LOOP) {
-                    out.check(ctx)
+                    checkSites += out.check(ctx)
                     checks++
                     sinceCheck = 0
                 }
@@ -583,7 +597,7 @@ internal object FuelInjector {
                 else -> Unit
             }
         }
-        return BodyStats(checks, charges, maxUnchecked, chargeSites)
+        return BodyStats(checks, charges, maxUnchecked, chargeSites, checkSites.toIntArray())
     }
 
     /** データセグメントの初期値の式（オフセット）の番号を付け替える（#263。燃料を共有するとき） */
@@ -888,12 +902,13 @@ internal object FuelInjector {
         set(ctx)
     }
 
-    /** `if (fuel < 0) fuel = kibi.fuel(fuel)` */
-    private fun Sink.check(ctx: BodyContext) {
+    /** `if (fuel < 0) fuel = kibi.fuel(fuel)`。`if` の位置を返す（[FuelSites.checks]。#338） */
+    private fun Sink.check(ctx: BodyContext): Int {
         get(ctx)
         u8(0x42)
         sleb(0)
         u8(0x53) // i64.lt_s
+        val at = size()
         u8(0x04) // if (空のブロック型)
         u8(0x40)
         get(ctx)
@@ -901,6 +916,7 @@ internal object FuelInjector {
         leb(ctx.fuelFunc.toLong())
         set(ctx)
         u8(0x0B) // end
+        return at
     }
 
     // --- バイト列の読み書き ---

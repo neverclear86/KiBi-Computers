@@ -1308,6 +1308,8 @@ class ComponentLoaderTest {
         assertEquals(0, made.exitCode) { made.stderr }
         val c = made.outputs.getValue("c.wasm")
         val e = estimateOf(c)
+        // コンポーネント型を入れ子に持たないので、段ごとの写し直し（#1023）は数えない
+        assertEquals(0L, e.nestedCost)
         assertTrue(e.cost * 10 < ComponentLimits.DEFAULT.maxValidationCost) { "${e.checkCount} × ${e.maxTypeWeight} = ${e.cost}" }
         val root = ComponentParser.parse(c, ComponentLimits.DEFAULT, null)
         assertDoesNotThrow { ComponentValidator.validate(ValidationImage.of(c, root)) }
@@ -1984,6 +1986,270 @@ class ComponentLoaderTest {
         val small = instantiateWithComponentArgs(funcs = 3, imports = 4, instances = 2)
         assertEquals(8L, estimateOf(small).checkCount)
         assertDoesNotThrow { ComponentLoader.load(small) }
+    }
+
+    /**
+     * `(func)` の export を [leaves] 個持つコンポーネント型 `$c0` を、`$c(k)` = `(component (export "x" (component (type $c(k-1)))))` で
+     * [depth] 段包んだコンポーネント型 `$cd` の宣言（#1023）
+     */
+    private fun nestedComponentTypes(leaves: Int, depth: Int): String {
+        val funcs = (0 until leaves).joinToString(" ") { """(export "f$it" (func))""" }
+        val types = StringBuilder("""(type ${'$'}c0 (component $funcs))""")
+        for (k in 1..depth) {
+            types.append("\n")
+            types.append(
+                """(type ${'$'}c$k (component (alias outer 1 ${'$'}c${k - 1} (type ${'$'}p)) (export "x" (component (type ${'$'}p)))))""",
+            )
+        }
+        types.append("\n(type ${'$'}cd (component (alias outer 1 ${'$'}c$depth (type ${'$'}p)) (export \"x\" (component (type ${'$'}p)))))")
+        return types.toString()
+    }
+
+    /**
+     * #1023 の形: [nestedComponentTypes] の `$cd` のコンポーネントを import し、`$cd` を付けて [exports] 回 export する
+     * （`$cd` は `$c(depth)` をもう 1 段包むので、入れ子の段は [depth] + 1）
+     */
+    private fun nestedAscribedExports(leaves: Int, depth: Int, exports: Int): ByteArray {
+        val decls = (0 until exports).joinToString(" ") { """(export "e$it" (component ${'$'}real) (component (type ${'$'}cd)))""" }
+        return wat(
+            """
+            (component
+              ${nestedComponentTypes(leaves, depth)}
+              (import "real" (component ${'$'}real (type ${'$'}cd)))
+              $decls
+            )
+            """,
+        )
+    }
+
+    /**
+     * #1023 の形のインスタンス化の版: `$cd` を [imports] 個 import するコンポーネント `$r` に、import した `$cd` の
+     * コンポーネントを渡して [instances] 回インスタンス化する。[importedTarget] なら `$r` は実物ではなく、
+     * `$cd` を [imports] 個 import するコンポーネント型 `$rt` を付けて import したもの
+     */
+    private fun nestedComponentArgs(
+        leaves: Int,
+        depth: Int,
+        imports: Int,
+        instances: Int,
+        importedTarget: Boolean = false,
+    ): ByteArray {
+        val importDecls = (0 until imports).joinToString(" ") { """(import "c$it" (component (type ${'$'}t)))""" }
+        val args = (0 until imports).joinToString(" ") { """(with "c$it" (component ${'$'}a))""" }
+        val instanceDecls = (0 until instances).joinToString(" ") { "(instance (instantiate ${'$'}r $args))" }
+        val target = if (importedTarget) {
+            """
+            (type ${'$'}rt (component (alias outer 1 ${'$'}cd (type ${'$'}t)) $importDecls))
+            (import "r" (component ${'$'}r (type ${'$'}rt)))
+            """
+        } else {
+            """(component ${'$'}r (alias outer 1 ${'$'}cd (type ${'$'}t)) $importDecls)"""
+        }
+        return wat(
+            """
+            (component
+              ${nestedComponentTypes(leaves, depth)}
+              (import "a" (component ${'$'}a (type ${'$'}cd)))
+              $target
+              $instanceDecls
+            )
+            """,
+        )
+    }
+
+    @Test
+    fun `入れ子のコンポーネント型を付けたexportの確認は、段ごとのたどり直しを数える`() {
+        // #1023: wasmparser は入れ子のコンポーネント型の段ごとに、その下の部分木を写し直してたどり直す（component_type・open_instance_type）。
+        // export 2,000 個の型を 16 段包んで 240 回 export する約 33 KB は、前は見積もり約 194 万のまま検証が時間の上限（8 秒）に届いた
+        val bomb = nestedAscribedExports(leaves = 2000, depth = 15, exports = 240)
+        assertTrue(bomb.size < 40_000) { "${bomb.size}" }
+        val b = estimateOf(bomb)
+        assertEquals(240L, b.checkCount)
+        // 確認ごとに、渡す側と付けた型の両方で、下の 16 段それぞれの部分木を数える。葉 2,000 個の `$c0` の展開した大きさは
+        // 4,001（export 1 つにつき 1 + `(func)` の 1）なので、片側だけなら約 1,540 万で、この下限（3,072 万）に届かない
+        assertTrue(b.nestedCost >= 240L * 2 * 16 * 4_000) { "${b.nestedCost}" }
+        rejectedBeforeValidation(bomb)
+
+        // 段の数に比例して増える（葉の大きさを 1 回しか数えないのではない）
+        val shallow = estimateOf(nestedAscribedExports(leaves = 2000, depth = 0, exports = 240))
+        val deep = estimateOf(nestedAscribedExports(leaves = 2000, depth = 7, exports = 240))
+        // 7 段分の差が、両方の側で増える（片側だけなら半分）
+        assertTrue(deep.cost - shallow.cost >= 240L * 2 * 7 * 4_000) { "${deep.cost} - ${shallow.cost}" }
+        assertTrue(deep.nestedCost - shallow.nestedCost >= 240L * 2 * 7 * 4_000) { "${deep.nestedCost} - ${shallow.nestedCost}" }
+
+        // 小さい版は、正しいコンポーネントとして実際の検証を通る
+        val small = nestedAscribedExports(leaves = 3, depth = 2, exports = 5)
+        val s = estimateOf(small)
+        assertEquals(5L, s.checkCount)
+        assertTrue(s.nestedCost > 0) { "${s.nestedCost}" }
+        // コンポーネントの import を許す（見積もりと検証の後の、import の許可の確かめで断らないように）
+        assertDoesNotThrow { ComponentLoader.load(small, policy = ComponentImportPolicy { null }) }
+    }
+
+    @Test
+    fun `入れ子のコンポーネント型をインスタンス化の引数で受ける確認も、段ごとのたどり直しを数える`() {
+        // #1023: import 100 個 × インスタンス化 2 回・16 段の形は、前は見積もり約 161 万のまま検証が時間の上限に届いた
+        val bomb = nestedComponentArgs(leaves = 2000, depth = 15, imports = 100, instances = 2)
+        val b = estimateOf(bomb)
+        assertEquals(200L, b.checkCount)
+        // 引数（渡す側）ごとと、受ける側の import ごとの両方で、下の 16 段を数える（片側だけなら約 1,285 万で、この下限（2,560 万）に届かない）
+        assertTrue(b.nestedCost >= 200L * 2 * 16 * 4_000) { "${b.nestedCost}" }
+        rejectedBeforeValidation(bomb)
+
+        val small = nestedComponentArgs(leaves = 3, depth = 2, imports = 4, instances = 2)
+        val s = estimateOf(small)
+        assertEquals(8L, s.checkCount)
+        assertTrue(s.nestedCost > 0) { "${s.nestedCost}" }
+        // コンポーネントの import を許す（見積もりと検証の後の、import の許可の確かめで断らないように）
+        assertDoesNotThrow { ComponentLoader.load(small, policy = ComponentImportPolicy { null }) }
+    }
+
+    @Test
+    fun `import したコンポーネントをインスタンス化するときも、受ける側の入れ子のたどり直しを数える`() {
+        // #1023 のレビュー: 受ける側がコンポーネント型（`$rt`）から来たときは、型の import の入れ子の分（importNested）が
+        // 受ける側になる。それを落とすと受ける側が 0 になり、見積もりが約半分になる
+        val bomb = nestedComponentArgs(leaves = 2000, depth = 15, imports = 100, instances = 2, importedTarget = true)
+        val b = estimateOf(bomb)
+        assertEquals(200L, b.checkCount)
+        // 渡す側だけなら約 1,285 万で、この下限（2,560 万）に届かない
+        assertTrue(b.nestedCost >= 200L * 2 * 16 * 4_000) { "${b.nestedCost}" }
+        rejectedBeforeValidation(bomb)
+
+        val small = nestedComponentArgs(leaves = 3, depth = 2, imports = 4, instances = 2, importedTarget = true)
+        val s = estimateOf(small)
+        assertEquals(8L, s.checkCount)
+        assertTrue(s.nestedCost > 0) { "${s.nestedCost}" }
+        // コンポーネントの import を許す（見積もりと検証の後の、import の許可の確かめで断らないように）
+        assertDoesNotThrow { ComponentLoader.load(small, policy = ComponentImportPolicy { null }) }
+    }
+
+    @Test
+    fun `入れ子のコンポーネント型がなければ、段ごとのたどり直しは数えない`() {
+        // #963 の形（コンポーネント型は import の (func) だけで、入れ子がない）は、段ごとの分が 0 のまま
+        val component = ascribedExports(imports = 3, nested = 2, perNested = 5) {
+            """(export "e$it" (component ${'$'}empty) (component (type ${'$'}ct)))"""
+        }
+        assertEquals(0L, estimateOf(component).nestedCost)
+        assertEquals(0L, estimateOf(instantiateWithComponentArgs(funcs = 3, imports = 4, instances = 2)).nestedCost)
+        // インスタンス型の export に入れたコンポーネント型は、その段で写し直す（component_instance_type → component_type）ので数える
+        val wrapped = ascribedExports(imports = 3, nested = 2, perNested = 5) {
+            """(export "x$it" (instance ${'$'}i) (instance (type ${'$'}it)))"""
+        }
+        assertTrue(estimateOf(wrapped).nestedCost > 0)
+        // wac で合成した形（部品はコンポーネント型を型の中に持たない）も 0
+        assertEquals(0L, estimateOf(composedComponent(k = 4, n = 4)).nestedCost)
+    }
+
+    /** [nestedComponentTypes] の `$cd` の、片側の入れ子の分の下限（段 [depth] + 1 個それぞれの葉 [leaves] 個の export と `(func)`） */
+    private fun nestedSide(leaves: Int, depth: Int): Long = (depth + 1L) * 2 * leaves
+
+    @Test
+    fun `インスタンス化でできたインスタンスの型を付けたexportも、入れ子のたどり直しを両方の側で数える`() {
+        // #1023: 入れ子のコンポーネントを export するコンポーネント `$m` をインスタンス化したインスタンス `$i` に、
+        // インスタンス型 `$it` を付けて export する。渡す側（インスタンス）の入れ子の分を落とすと、付けた型の側だけの半分になる
+        val leaves = 100
+        val depth = 3
+        val exports = 20
+        val decls = (0 until exports).joinToString(" ") { """(export "e$it" (instance ${'$'}i) (instance (type ${'$'}it)))""" }
+        val bytes = wat(
+            """
+            (component
+              ${nestedComponentTypes(leaves, depth)}
+              (type ${'$'}it (instance (alias outer 1 ${'$'}cd (type ${'$'}t)) (export "x" (component (type ${'$'}t)))))
+              (import "a" (component ${'$'}a (type ${'$'}cd)))
+              (component ${'$'}m
+                (alias outer 1 ${'$'}cd (type ${'$'}t))
+                (import "a" (component ${'$'}ai (type ${'$'}t)))
+                (export "x" (component ${'$'}ai))
+              )
+              (instance ${'$'}i (instantiate ${'$'}m (with "a" (component ${'$'}a))))
+              $decls
+            )
+            """,
+        )
+        val e = estimateOf(bytes)
+        // 確認は、インスタンス化の引数 1 回と、型を付けた export の [exports] 回
+        assertEquals(exports + 1L, e.checkCount)
+        assertTrue(e.nestedCost >= exports * 2L * nestedSide(leaves, depth)) { "${e.nestedCost}" }
+        assertDoesNotThrow { ComponentLoader.load(bytes, policy = ComponentImportPolicy { null }) }
+    }
+
+    @Test
+    fun `コンポーネントを入れたインスタンスの型を付けたexportは、実物のコンポーネントの大きさも数える`() {
+        // #1023: 渡す側が import した型ではなく、実物のコンポーネント `$real`（インスタンスの export にしたもの）のとき。
+        // 実物のコンポーネントの展開した大きさを落とすと、付けた型の側だけの半分になる
+        val leaves = 100
+        val exports = 20
+        val imports = (0 until leaves).joinToString(" ") { """(import "f$it" (func))""" }
+        val decls = (0 until exports).joinToString(" ") { """(export "e$it" (instance ${'$'}i) (instance (type ${'$'}it)))""" }
+        val bytes = wat(
+            """
+            (component
+              (type ${'$'}ct (component $imports))
+              (type ${'$'}it (instance (alias outer 1 ${'$'}ct (type ${'$'}c)) (export "x" (component (type ${'$'}c)))))
+              (component ${'$'}real $imports)
+              (instance ${'$'}i (export "x" (component ${'$'}real)))
+              $decls
+            )
+            """,
+        )
+        val e = estimateOf(bytes)
+        assertEquals(exports.toLong(), e.checkCount)
+        // 片側（付けた型）は 1 回の確認で 2 × 葉 + 1 ほど。両方なら 4 × 葉 に近いので、片側だけでは届かない下限にする
+        assertTrue(e.nestedCost >= exports * 3L * leaves) { "${e.nestedCost}" }
+        assertDoesNotThrow { ComponentLoader.load(bytes, policy = ComponentImportPolicy { null }) }
+    }
+
+    /**
+     * core module を引数にする（引けない）インスタンス化を [moduleArgs] 回、core module を export したインスタンス（その export は
+     * 引けない）を引数にするインスタンス化を [instanceArgs] 回行うコンポーネント。[prelude] は先頭に置く宣言
+     */
+    private fun unresolvableArgs(prelude: String, moduleArgs: Int, instanceArgs: Int): ByteArray {
+        val byModule = (0 until moduleArgs).joinToString(" ") { """(instance (instantiate ${'$'}r (with "m" (core module ${'$'}cm))))""" }
+        val byInstance = (0 until instanceArgs).joinToString(" ") { """(instance (instantiate ${'$'}q (with "i" (instance ${'$'}i))))""" }
+        return wat(
+            """
+            (component
+              $prelude
+              (core module ${'$'}cm)
+              (component ${'$'}r (import "m" (core module)))
+              (component ${'$'}q (import "i" (instance (export "m" (core module)))))
+              (instance ${'$'}i (export "m" (core module ${'$'}cm)))
+              $byModule
+              $byInstance
+            )
+            """,
+        )
+    }
+
+    @Test
+    fun `引けない引数の確認は、それまでの最大の入れ子のコンポーネント型の分を数える`() {
+        // #1023: core module の引数と、core module を export したインスタンス（unknown()）は引けないので、それまでに見た最大で数える
+        val leaves = 100
+        val depth = 3
+        val side = nestedSide(leaves, depth)
+        val prelude = nestedComponentTypes(leaves, depth)
+        val byModule = estimateOf(unresolvableArgs(prelude, moduleArgs = 10, instanceArgs = 0))
+        assertEquals(10L, byModule.checkCount)
+        assertTrue(byModule.nestedCost >= 10 * side) { "${byModule.nestedCost}" }
+        val byInstance = estimateOf(unresolvableArgs(prelude, moduleArgs = 0, instanceArgs = 10))
+        assertEquals(10L, byInstance.checkCount)
+        assertTrue(byInstance.nestedCost >= 10 * side) { "${byInstance.nestedCost}" }
+        assertDoesNotThrow {
+            ComponentLoader.load(unresolvableArgs(prelude, moduleArgs = 2, instanceArgs = 2), policy = ComponentImportPolicy { null })
+        }
+    }
+
+    @Test
+    fun `入れ子の実物のコンポーネントだけでは、引けない引数の確認に入れ子の分を足さない`() {
+        // #1023 のレビュー: 実物の入れ子のコンポーネント（`$inner`）の段の分は、core module の引数・export の確認の代わりには入れない。
+        // コンポーネント型がなければ 0 のまま
+        val inner = (0 until 100).joinToString(" ") { """(import "f$it" (func))""" }
+        val bytes = unresolvableArgs("(component ${'$'}inner $inner)", moduleArgs = 10, instanceArgs = 10)
+        val e = estimateOf(bytes)
+        assertEquals(20L, e.checkCount)
+        assertEquals(0L, e.nestedCost)
+        assertDoesNotThrow { ComponentLoader.load(bytes, policy = ComponentImportPolicy { null }) }
     }
 
     /**

@@ -10,6 +10,8 @@ import org.junit.jupiter.api.Timeout
 import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.kernel.process.StepResult
+import pro.ikili.kibicomputers.core.persist.AutosaveCapture
+import pro.ikili.kibicomputers.core.persist.AutosaveTarget
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import pro.ikili.kibicomputers.core.persist.SaveReadiness
 import java.time.Duration
@@ -130,6 +132,59 @@ class MachineQuiesceTest {
             assertEquals(ProcessState.RUNNABLE, m.stateOf(pid))
             assertEquals(SaveReadiness.READY, handle.readiness)
             assertTrue(m.isAtWaitPoint)
+            handle.close()
+            h.tickUntilTrue("続かない") { m.stateOf(pid) == ProcessState.EXITED }
+        }
+    }
+
+    /**
+     * 自動保存の取り出しが前のテストの窓に当たると、`AutosaveCapture.writeOrNotReady` は「書いた（0 回）」ではなく
+     * NOT_READY を返し（#1035）、窓が閉じて READY に戻った後の取り出しで写しが取れる。取り出しは接続層と同じく
+     * `SKIP_IF_TRANSIENT` で、判定は止めたときの handle で読む
+     */
+    @Test
+    fun `自動保存の取り出しがstepの始めの一瞬に当たるとNOT_READYで、READYに戻れば写す`() = timeout(limit) {
+        Harness().use { h ->
+            val m = h.machine()
+            val gate = Gate(m)
+            val pid = m.spawnTest(h.program(emptyModule()), gated(gate, code = 3, kind = ProcessKind.WAIT_POINT))
+            h.tickUntilTrue { m.stateOf(pid) == ProcessState.WAITING_EVENT }
+            val handle = m.quiesce()
+            val captures = AtomicInteger()
+            val capture = AutosaveCapture.Capture {
+                captures.incrementAndGet()
+                m.captureSnapshot(CapturePolicy.SKIP_IF_TRANSIENT)?.let { 1 }
+            }
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            h.releaseOnClose { release.countDown() }
+            h.scheduler.hooks.beforeStepStart = { machine, p ->
+                if (machine === m && p == pid) {
+                    entered.countDown()
+                    release.await()
+                }
+            }
+            try {
+                gate.open()
+                h.tickUntilTrue("起こされた step が始まらない") { entered.count == 0L }
+                assertEquals(
+                    AutosaveTarget.NOT_READY,
+                    AutosaveCapture.writeOrNotReady(handle, capture),
+                    "step を始めた一瞬の取り出しは、書いたものとして数えない",
+                )
+                assertEquals(1, captures.get(), "TRANSIENT なら取り直さない")
+            } finally {
+                h.scheduler.hooks.beforeStepStart = null
+                release.countDown()
+            }
+            // 窓が閉じて READY（スレッドを持たない RUNNABLE）に戻れば、同じ handle のまま写せる
+            h.tickUntilTrue("READY に戻らない") { handle.readiness == SaveReadiness.READY }
+            var writes = AutosaveTarget.NOT_READY
+            h.tickUntilTrue("写しが取れない") {
+                writes = AutosaveCapture.writeOrNotReady(handle, capture)
+                writes != AutosaveTarget.NOT_READY
+            }
+            assertEquals(1, writes, "READY に戻った後の取り出しで写す")
             handle.close()
             h.tickUntilTrue("続かない") { m.stateOf(pid) == ProcessState.EXITED }
         }

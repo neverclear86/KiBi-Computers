@@ -257,7 +257,9 @@ class InstantiateStackExhaustionKernelTest {
      * 入口の確かめが通らない深さ（`lacks(INSTANTIATE_FRAMES)` が初めて真になる深さ）で `ctx.instantiate` を呼ぶと、**何も変えずに**
      * `StackOverflowError` で断る。何も変えていないので、浅いところへ戻れば、同じプロセスで作り直せる（`rt.loading` が残っていれば
      * 「入れ子で呼べない」で失敗し、勘定を動かした後に断っていれば、マシン・サーバー全体の勘定が戻らない）。
-     * 入口の確かめを外す・`rt.loading` の設定より後ろへ動かすと、この試験が落ちる（上の掃引は、窓が確かめの外に落ちないので見分けられない）
+     * 入口の確かめを外す・`rt.loading` の設定より後ろへ動かすと、この試験が落ちる（上の掃引は、窓が確かめの外に落ちないので見分けられない）。
+     * ほかのスタックの底を掃く試験と違い、「通らない深さ」は本番と同じ段数で分け、`STACK_CHECK_SLACK_FRAMES` の余裕を引かない（#1043）。
+     * 余裕を引いた深さでは、何かを変える前に Endive の中で尽きるので、入口の確かめを外しても通ってしまい、確かめの有無を見分けられないため
      */
     private fun refusal(kind: ProcessKind) = timeout(limit) {
         val config = SchedulerConfig.builder().maxConcurrentMachines(1).maxBlockingProcesses(8).threadStackBytes(256L * 1024).build()

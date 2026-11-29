@@ -68,6 +68,26 @@ class FairPermitPoolTest {
     private fun timeout(block: () -> Unit) = bodyTimeout(Duration.ofSeconds(30), block)
 
     @Test
+    fun `列に並んで受け取った待ち手だけを、待った時間と一緒に数える`() = timeout {
+        Fixture(1).use { f ->
+            // 並ばずに取れた許可は数えない
+            f.pool.acquire(a)
+            assertEquals(0L, f.pool.queuedGrants)
+            f.pool.submit("b1", b, f.task("b1"))
+            Thread.sleep(20)
+            f.pool.release(a)
+            f.awaitRuns(1)
+            assertEquals(1L, f.pool.queuedGrants)
+            assertTrue(f.pool.queuedWaitNanos >= 20_000_000L, "待った時間 ${f.pool.queuedWaitNanos}")
+            assertEquals(f.pool.queuedWaitNanos, f.pool.takeMaxQueuedWaitNanos())
+            // 読んだら最大は 0 に戻る（合計と回数は戻さない）
+            assertEquals(0L, f.pool.takeMaxQueuedWaitNanos())
+            assertEquals(1L, f.pool.queuedGrants)
+            f.pool.release(b)
+        }
+    }
+
+    @Test
     fun `待ち手の多い組がいても、ほかの組は1件ごとに順番が回ってくる`() = timeout {
         Fixture(1).use { f ->
             f.pool.acquire(a)

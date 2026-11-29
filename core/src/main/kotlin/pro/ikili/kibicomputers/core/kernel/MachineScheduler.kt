@@ -273,6 +273,57 @@ public class MachineScheduler private constructor(
     /** 数え直しで、閉じていないインスタンスを辿って思いがけない例外が出た回数（数え口。#1002。0 でなければ数え直しの不具合） */
     internal val gcRecountFailures = AtomicLong()
 
+    /** 数え直しで辿るのにかかった時間の合計（ナノ秒。数え口。#1063。数え直しが実際に走ったときだけ測る） */
+    internal val gcRecountNanos = AtomicLong()
+
+    /** 数え直し 1 回の時間の最大（ナノ秒。#1063。負荷試験が [takeGcRecountMaxNanos] で読んで 0 に戻す） */
+    internal val gcRecountMaxNanos = AtomicLong()
+
+    /** 数え直し 1 回の時間 [nanos] を数え口に足す（#1063） */
+    internal fun noteGcRecountNanos(nanos: Long) {
+        gcRecountNanos.addAndGet(nanos)
+        if (nanos > gcRecountMaxNanos.get()) gcRecountMaxNanos.accumulateAndGet(nanos, ::maxOf)
+    }
+
+    /** [gcRecounts] の今の値（接続層の負荷試験が読む。#1063） */
+    public val gcRecountCount: Long get() = gcRecounts.get()
+
+    /** [gcRecountWork] の今の値（接続層の負荷試験が読む。#1063） */
+    public val gcRecountWorkTotal: Long get() = gcRecountWork.get()
+
+    /** [gcRecountReleased] の今の値（接続層の負荷試験が読む。#1063） */
+    public val gcRecountReleasedTotal: Long get() = gcRecountReleased.get()
+
+    /** [gcRecountFuel] の今の値（接続層の負荷試験が読む。#1063） */
+    public val gcRecountFuelTotal: Long get() = gcRecountFuel.get()
+
+    /** [gcRecountFailures] の今の値（接続層の負荷試験が読む。#1063） */
+    public val gcRecountFailureCount: Long get() = gcRecountFailures.get()
+
+    /** [gcRecountNanos] の今の値（接続層の負荷試験が読む。#1063） */
+    public val gcRecountNanosTotal: Long get() = gcRecountNanos.get()
+
+    /** 前に読んでからの、数え直し 1 回の時間の最大（ナノ秒）を読み、0 に戻す（接続層の負荷試験が測る区間の始めと終わりに読む。#1063） */
+    public fun takeGcRecountMaxNanos(): Long = gcRecountMaxNanos.getAndSet(0)
+
+    /** 許可の列に並んでから受け取った回数の累計（並ばずに取れた分は数えない。接続層の負荷試験が読む。#1063） */
+    public val permitQueuedGrantCount: Long get() = permits.queuedGrants
+
+    /** 許可の列に並んで待った時間の合計（ナノ秒。接続層の負荷試験が読む。#1063） */
+    public val permitWaitNanosTotal: Long get() = permits.queuedWaitNanos
+
+    /** 前に読んでからの、許可の列で 1 回に待った時間の最大（ナノ秒）を読み、0 に戻す（接続層の負荷試験が読む。#1063） */
+    public fun takePermitWaitMaxNanos(): Long = permits.takeMaxQueuedWaitNanos()
+
+    /** 今、許可の列に並んでいる待ち手の数（中のロックを取るので、毎 tick は呼ばない。接続層の負荷試験が 10 tick ごとに読む。#1063） */
+    public val permitWaitingNow: Int get() = permits.waiting
+
+    /** サーバー全体の RAM の勘定の上限（バイト。接続層の負荷試験が、RAM を使い切る台の数を決めるのに読む。#1063） */
+    public val memoryLimitBytes: Long get() = memoryAccount.limitBytes
+
+    /** サーバー全体の RAM の勘定の、今数えている量（バイト。接続層の負荷試験が読む。#1063） */
+    public val memoryUsedBytes: Long get() = memoryAccount.usedBytes
+
     /**
      * 負荷試験の段階の区切りで読む、燃料と許可の数え口の今の値（#740）。どれもサーバー全体の累計で、reset しない。
      * 値は1つずつ読むので、動いている間に読むと、互いに少しずれる（段階の区切りで差を取るぶんには問題にならない）

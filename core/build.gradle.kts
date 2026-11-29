@@ -114,13 +114,14 @@ val heavyTestClassSeconds = mapOf(
     "kernel.StackExhaustionLockTest" to 114,
     "kernel.vfs.DiskFileSystemStackExhaustionTest" to 76,
     "kernel.vfs.TmpFileSystemTreeStackExhaustionTest" to 43,
+    // #338 で、燃料の確かめを畳む形の巻き戻し（lua.wasm を燃料 20,000 ごとに巻き戻す。約 3,800 回）を足したので、手元で 36 秒（上の 063685e6 の測定は 14 秒）
+    "runtime.asyncify.AsyncifyLivenessTest" to 36,
     "kernel.LuaKibiApiTest" to 25,
     "kernel.AsyncFuelP2Test" to 22,
     "runtime.component.ComponentLoaderTest" to 21,
     "kernel.ShellTest" to 17,
     "kernel.AsyncFuelTest" to 16,
     "kernel.ComponentStackExhaustionLockTest" to 14,
-    "runtime.asyncify.AsyncifyLivenessTest" to 14,
     "kernel.BasicCommandsTest" to 12,
     "kernel.InstantiateStackExhaustionKernelTest" to 11,
     "device.ScreenDeviceBudgetTest" to 10,
@@ -203,8 +204,10 @@ fun Test.coreTestDefaults(classFilter: (FileTreeElement) -> Boolean = { true }) 
     // 止まったテストのスレッドダンプの要約（ThreadDumpOnTimeout が「#927 ダンプ」で始まる行を出す）も写す（#927）
     // ComponentStackExhaustionLockTest の rewindSweep が毎回出す、巻き戻さずに終わった回・回し直し・探し直しの数の行（「#983 回し直し」。
     // 通った回でも CI のログで頻度が見える）も写す（#983）
+    // スタックの底を掃くテスト（MemoryAccountStackExhaustionTest・TmpFileSystemStackExhaustionTest）が毎回出す、余裕を引いた分け方で
+    // 除いた深さの数の行（「#1043 余裕」。本番と同じ段数の確かめでは落ちていた形が、通った回でどれだけ出たかが見える）も写す（#1043）
     val testLogger = logger
-    val copiedPrefixes = listOf("#868 遅れ", "#916 遅れ", "#927 ダンプ", "#983 回し直し")
+    val copiedPrefixes = listOf("#868 遅れ", "#916 遅れ", "#927 ダンプ", "#983 回し直し", "#1043 余裕")
     addTestOutputListener { descriptor, event ->
         if (copiedPrefixes.any { event.message.startsWith(it) }) testLogger.lifecycle("${descriptor.className} > ${descriptor.name}: ${event.message.trimEnd()}")
     }
