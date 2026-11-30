@@ -24,8 +24,8 @@ import run.endive.wasm.types.WasmEncoding
  * - 定数式（global の初期値、要素セグメントの offset と式、データセグメントの offset）の命令 1 つ [CONST_INSTRUCTION]
  * - 要素セグメントの初期値 1 つ [ELEMENT_INIT]（関数の番号の形は命令 2 つ）と、先に確保する初期値の並び 1 つ [SLOT]
  * - データセグメントの大きさ、import・export・カスタムセクションの名前の大きさ（宣言された値。読む前に確保する）
- * - カスタムセクションの中身（写し 1 バイトに 1。名前のセクション（`name`）は、名前 1 つごとに文字列と項目を作るので 1 バイトに [NAME_SECTION_BYTE]。
- *   さらに名前のセクションの中の名前は、import・export の名前と同じく、宣言された大きさを足す）
+ * - カスタムセクションの中身（写し 1 バイトに 1）。名前のセクション（`name`）の中の名前は、import・export の名前と同じく宣言された大きさを足し、
+ *   さらに名前 1 つに [NAME_ENTRY] と中身 1 バイトに [NAME_BYTE]（文字列と項目と並びの枠）、局所変数・ラベルの名前の組 1 つに [NAME_GROUP]
  *
  * 命令の読み方は Endive の `parseInstruction` と同じ（命令の即値の形は Endive の `OpCode.signature` から取り、自前の表は書かない）。
  * 関数の本体の境目も Endive と同じく、本体の大きさから決めた終わりの位置に届くまで命令を読み、次の本体の大きさを今の位置から読む
@@ -80,8 +80,20 @@ internal object ParseHeapWork {
     /** 先に確保する並びの枠 1 つ（要素セグメントの `new ArrayList<>(数)`） */
     const val SLOT: Long = 8
 
-    /** 名前のセクション（`name`）の 1 バイト（名前 1 つは 2 バイト以上で、文字列・配列・項目・並びの枠で 70 バイトほど） */
-    const val NAME_SECTION_BYTE: Long = 48
+    /**
+     * 名前のセクション（`name`）の名前 1 つ（`String`・その中身の配列の頭・`NameEntry`・並びの枠と `List.copyOf` の写し）。手元で、
+     * 長さ 0 の名前 100 万個（4 MB）の parse がヒープ 80 MB で、長さ 2 の名前 100 万個（6 MB）が 110 MB で通った（名前 1 つに 70〜100 バイト）
+     */
+    const val NAME_ENTRY: Long = 128
+
+    /**
+     * 名前のセクションの名前の中身 1 バイト（宣言された大きさの配列（別に 1 で数える）に加えて、`String` の中身と、検査の `chars()` の一時的な分）。
+     * 手元で、長さ 32 の名前 30 万個（11 MB）の parse がヒープ 80 MB で、長さ 200 の名前 10 万個（20 MB）が 100 MB で通った
+     */
+    const val NAME_BYTE: Long = 4
+
+    /** 名前のセクションの局所変数・ラベルの名前の組 1 つ（`ListEntry`（`ArrayList`）と並びの枠） */
+    const val NAME_GROUP: Long = 64
 
     /** 見積もりの内訳（テストと計測のため。#1110） */
     internal class Breakdown {
@@ -94,7 +106,10 @@ internal object ParseHeapWork {
         var constInstructions = 0L
         var elementInits = 0L
 
-        /** データ・名前・カスタムセクションの中身など、大きさのまま数えるバイト数（名前のセクションは重みを掛けた後） */
+        /** 名前のセクションの名前の数 */
+        var names = 0L
+
+        /** データ・名前・カスタムセクションの中身など、大きさのまま数えるバイト数（名前のセクションの名前ごとの分は含まない） */
         var rawBytes = 0L
 
         /** いちばん多い関数の本体 1 つの命令の数 */
@@ -102,7 +117,7 @@ internal object ParseHeapWork {
 
         override fun toString(): String =
             "functions=$functions instructions=$instructions (max/function=$maxFunctionInstructions) vectorItems=$vectorItems " +
-                "valueTypes=$valueTypes catches=$catches locals=$locals constInstructions=$constInstructions elementInits=$elementInits rawBytes=$rawBytes"
+                "valueTypes=$valueTypes catches=$catches locals=$locals constInstructions=$constInstructions elementInits=$elementInits names=$names rawBytes=$rawBytes"
     }
 
     /**
@@ -136,8 +151,38 @@ internal object ParseHeapWork {
         val at = if (stage.isEmpty()) "" else "（$stage）"
         throw WasmLoadException(
             "WASM の構造が上限を超える、または壊れている: parse が使うヒープの見積もり（命令・ローカル変数・要素・データなどの数から）が" +
-                "上限 $max バイトを超える$at",
+                "上限 $max バイトを超える$at。${cause(bytes, max)}",
         )
+    }
+
+    /**
+     * 断ったときの、プレイヤー向けの原因（いちばん多く数えた種類）。断るときだけ、もう一度上限まで数える（上限で止まるので、手間は
+     * 通るときの見積もりと同じ桁）
+     */
+    private fun cause(bytes: ByteArray, max: Long): String {
+        val byKind = LongArray(KIND_COUNT)
+        val b = Breakdown()
+        val c = Counter(max, b, byKind)
+        try {
+            scan(bytes, c)
+        } catch (e: Exceeded) {
+            // 超えた 1 回の分も byKind に足してある
+        }
+        val code = byKind[KIND_FUNCTION] + byKind[KIND_INSTRUCTION] + byKind[KIND_VECTOR] + byKind[KIND_VALUE_TYPE] + byKind[KIND_CATCH]
+        val locals = byKind[KIND_LOCAL]
+        val elements = byKind[KIND_CONST] + byKind[KIND_ELEMENT] + byKind[KIND_OTHER]
+        val data = byKind[KIND_RAW] + byKind[KIND_NAME] + byKind[KIND_NAME_GROUP]
+        val top = maxOf(maxOf(code, locals), maxOf(elements, data))
+        return when (top) {
+            code ->
+                "プログラムのコード（関数の命令）が多すぎる（命令 ${b.instructions} 個まで数えたところで超えた。命令 1 つを $INSTRUCTION バイトと見積もる。" +
+                    "燃料の計測コードの挿入と待機点への変換で命令はおよそ 3 倍に増えるので、変換の前の命令がおよそ ${max / INSTRUCTION / 3} 個" +
+                    "（コードにして 1 MB 前後）を超えるプログラムは読み込めない。プログラムを小さくするか、いくつかに分ける）"
+            locals -> "関数のローカル変数が多すぎる（ローカル変数 ${b.locals} 個まで数えたところで超えた）"
+            elements ->
+                "要素セグメントの初期値か定数式が多すぎる（要素の初期値 ${b.elementInits} 個、定数式の命令 ${b.constInstructions} 個まで数えたところで超えた）"
+            else -> "データセグメント・名前・カスタムセクションが大きすぎる（デバッグ情報を除いてビルドすると小さくなることがある）"
+        }
     }
 
     private fun scan(bytes: ByteArray, c: Counter) {
@@ -199,9 +244,8 @@ internal object ParseHeapWork {
         val isName = n == 4 && s.bytes[s.pos] == 'n'.code.toByte() && s.bytes[s.pos + 1] == 'a'.code.toByte() &&
             s.bytes[s.pos + 2] == 'm'.code.toByte() && s.bytes[s.pos + 3] == 'e'.code.toByte()
         s.pos += n
-        val rest = (s.end - s.pos).toLong()
-        // 中身は写す（1 バイトに 1）。名前のセクションは、名前ごとに文字列と項目を作る
-        c.raw(if (isName) rest * NAME_SECTION_BYTE else rest)
+        // 中身は写す（1 バイトに 1）。名前のセクションは、さらに名前ごとに文字列と項目を作る（nameSection）
+        c.raw((s.end - s.pos).toLong())
         if (isName) nameSection(Reader(s.bytes, s.pos, s.end), c)
         s.pos = s.end
     }
@@ -219,12 +263,12 @@ internal object ParseHeapWork {
             val sub = Reader(s.bytes, s.pos, s.pos + size)
             s.pos += size
             when (id) {
-                0 -> name(sub, c) // モジュールの名前
+                0 -> sectionName(sub, c) // モジュールの名前
                 1, 5, 6, 7, 8, 9, 11 -> { // 番号と名前の並び
                     val count = sub.u32().toInt()
                     for (i in 0 until count) {
                         sub.u32()
-                        name(sub, c)
+                        sectionName(sub, c)
                     }
                 }
                 2, 3 -> { // 番号の並びごとの、番号と名前の並び
@@ -232,15 +276,29 @@ internal object ParseHeapWork {
                     for (i in 0 until groups) {
                         sub.u32()
                         val count = sub.u32().toInt()
+                        // 組（ListEntry）は最初の名前を入れるときに作る（多めに、名前を読む前に数える）
+                        if (count > 0) c.add(1, NAME_GROUP, KIND_NAME_GROUP)
                         for (j in 0 until count) {
                             sub.u32()
-                            name(sub, c)
+                            sectionName(sub, c)
                         }
                     }
                 }
                 else -> Unit // 知らない部分セクションは読み飛ばす
             }
         }
+    }
+
+    /**
+     * 名前のセクションの中の名前 1 つ。[name] と同じく宣言された大きさの配列を先に数え、読めたら（Endive が文字列と項目を作るので）
+     * [NAME_ENTRY] と中身 1 バイトに [NAME_BYTE] を足す
+     */
+    private fun sectionName(s: Reader, c: Counter) {
+        val n = s.u32().toInt()
+        if (n < 0) throw Malformed()
+        c.raw(n.toLong())
+        s.skip(n.toLong())
+        c.add(1, NAME_ENTRY + NAME_BYTE * n, KIND_NAME)
     }
 
     private fun import(s: Reader, c: Counter) {
@@ -442,18 +500,29 @@ internal object ParseHeapWork {
     private const val KIND_INSTRUCTION = 7
     private const val KIND_CONST = 8
     private const val KIND_ELEMENT = 9
+    private const val KIND_NAME = 10
+    private const val KIND_NAME_GROUP = 11
+    private const val KIND_COUNT = 12
 
-    /** 数えた見積もり。[max] を超えたら [Exceeded] で止める（桁あふれさせない）。[breakdown] があれば、種類ごとの数も数える */
-    private class Counter(val max: Long, val breakdown: Breakdown?) {
+    /**
+     * 数えた見積もり。[max] を超えたら [Exceeded] で止める（桁あふれさせない）。[breakdown] があれば、種類ごとの数も数える。
+     * [byKind] があれば、種類ごとのバイト数を足す（超えた 1 回の分も、[Long.MAX_VALUE] で頭打ちにして足す）
+     */
+    private class Counter(val max: Long, val breakdown: Breakdown?, val byKind: LongArray? = null) {
         var total = 0L
 
         fun add(times: Long, each: Long, kind: Int) {
             if (times <= 0) return
             if (times > (max - total) / each) {
                 total = if (max == Long.MAX_VALUE) Long.MAX_VALUE else max + 1
+                byKind?.let {
+                    val bytes = if (times > Long.MAX_VALUE / each) Long.MAX_VALUE else times * each
+                    it[kind] = if (it[kind] > Long.MAX_VALUE - bytes) Long.MAX_VALUE else it[kind] + bytes
+                }
                 throw Exceeded()
             }
             total += times * each
+            byKind?.let { it[kind] += times * each }
             val b = breakdown ?: return
             when (kind) {
                 KIND_VECTOR -> b.vectorItems += times
@@ -465,6 +534,7 @@ internal object ParseHeapWork {
                 KIND_INSTRUCTION -> b.instructions += times
                 KIND_CONST -> b.constInstructions += times
                 KIND_ELEMENT -> b.elementInits += times
+                KIND_NAME -> b.names += times
                 else -> Unit
             }
         }

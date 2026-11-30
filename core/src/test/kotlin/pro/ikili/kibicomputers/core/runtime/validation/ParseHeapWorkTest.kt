@@ -217,12 +217,12 @@ class ParseHeapWorkTest {
      * [wasm] を既定の上限の構造の確認にかけ、parse の前（セクションを読み終えた後の 1 回の確かめの後、parse の後の確かめの前）に断ることを確かめる。
      * [functions] は関数の本体の数（構造の確認は、本体を 256 個読むごとにも時計を見る）
      */
-    private fun assertRejectedBeforeParse(name: String, wasm: ByteArray, functions: Int = 0) {
+    private fun assertRejectedBeforeParse(name: String, wasm: ByteArray, functions: Int = 0, cause: String = "") {
         assertTrue(wasm.size <= ModuleLimits.DEFAULT_MAX_BYTES, "$name: ${wasm.size} バイト")
         val atCreation = CountingClock().also { it.deadline() }.calls
         val clock = CountingClock()
         val e = assertThrows<WasmLoadException>(name) { ModulePrescan.check(wasm, ModuleLimits.DEFAULT, clock.deadline()) }
-        assertParseHeap(e)
+        assertParseHeap(e, cause)
         assertEquals(atCreation + 1 + functions / 256, clock.calls, name)
     }
 
@@ -238,7 +238,8 @@ class ParseHeapWorkTest {
             "local.get; table.get; drop" to intArrayOf(0x20, 0x00, 0x25, 0x00, 0x1A),
             "table.size; drop" to intArrayOf(0xFC, 0x10, 0x00, 0x1A),
         )
-        for ((name, unit) in shapes) assertRejectedBeforeParse(name, near16MiB(unit))
+        // 断ったメッセージは、プレイヤーにコードの量の制約だと分かるように、原因と変換の前の命令の数の目安を書く
+        for ((name, unit) in shapes) assertRejectedBeforeParse(name, near16MiB(unit), cause = "プログラムのコード（関数の命令）が多すぎる")
         // 上限で止めずに最後まで数える時間（参考。判定には使わない）
         val nop = near16MiB(intArrayOf(0x01))
         repeat(3) { ParseHeapWork.estimate(nop) }
@@ -256,17 +257,22 @@ class ParseHeapWorkTest {
         val brTable = WasmBin().u(0).b(0x02, 0x40, 0x20, 0x00, 0x0E).u(n.toLong())
         repeat(n) { brTable.b(0x00) }
         brTable.b(0x00, 0x0B, 0x0B)
-        assertRejectedBeforeParse("br_table", module(listOf(brTable)))
+        assertRejectedBeforeParse("br_table", module(listOf(brTable)), cause = "プログラムのコード")
 
         // ローカル変数の展開: 関数 100,000 個（上限）のそれぞれに i32 を 50,000 個（関数ごとの上限）。約 800 KB で 50 億個
         val locals = WasmBin().u(1).u(50_000).b(0x7F).b(0x0B)
-        assertRejectedBeforeParse("locals", module(List(ModuleLimits.DEFAULT.maxFunctions) { locals }), ModuleLimits.DEFAULT.maxFunctions)
+        assertRejectedBeforeParse(
+            "locals",
+            module(List(ModuleLimits.DEFAULT.maxFunctions) { locals }),
+            ModuleLimits.DEFAULT.maxFunctions,
+            cause = "ローカル変数が多すぎる",
+        )
 
         // 要素セグメントの関数の番号: 1,500 万個（約 15 MB）
         val count = 15_000_000
         val elem = WasmBin().u(1).b(0x01, 0x00).u(count.toLong())
         repeat(count) { elem.b(0x00) }
-        assertRejectedBeforeParse("elem", module(listOf(WasmBin().u(0).b(0x0B)), extra = listOf(9 to elem)))
+        assertRejectedBeforeParse("elem", module(listOf(WasmBin().u(0).b(0x0B)), extra = listOf(9 to elem)), cause = "要素セグメントの初期値")
     }
 
     @Test
@@ -274,7 +280,7 @@ class ParseHeapWorkTest {
         val big = Int.MAX_VALUE.toLong()
         // データセグメントの大きさ（new byte[大きさ]）
         val data = module(listOf(WasmBin().u(0).b(0x0B)), extra = listOf(5 to WasmBin().u(1).b(0x00, 0x01), 11 to WasmBin().u(1).u(1).u(big)))
-        assertRejectedBeforeParse("data", data)
+        assertRejectedBeforeParse("data", data, cause = "データセグメント・名前・カスタムセクションが大きすぎる")
         // 要素セグメントの初期値の数（new ArrayList<>(数)）
         val elem = module(listOf(WasmBin().u(0).b(0x0B)), extra = listOf(9 to WasmBin().u(1).b(0x01, 0x00).u(big)))
         assertRejectedBeforeParse("elem", elem)
@@ -293,10 +299,48 @@ class ParseHeapWorkTest {
         for (id in intArrayOf(2, 3)) {
             assertRejectedBeforeParse("name $id", nameSection(id, WasmBin().u(1).u(0).u(1).u(0).u(0x7FFF_FFF0L)))
         }
-        // 名前のセクションの中の名前の大きさが負なら、Endive は確保せずに止まるので、名前の分は数えない（部分セクションの 7 バイトの分と、セクションの名前の 4 バイトだけ）
-        assertEquals(7L * ParseHeapWork.NAME_SECTION_BYTE + 4, ParseHeapWork.estimate(nameSection(0, WasmBin().u(0xFFFF_FFFFL))))
+        // 名前のセクションの中の名前の大きさが負なら、Endive は確保せずに止まるので、名前の分は数えない（中身の写しの 7 バイトと、セクションの名前の 4 バイトだけ）
+        assertEquals(7L + 4, ParseHeapWork.estimate(nameSection(0, WasmBin().u(0xFFFF_FFFFL))))
         // 大きさが int の外（負になる）なら、Endive は確保せずに止まるので数えない
         assertEquals(0L, ParseHeapWork.estimate(WasmBin.module(0 to WasmBin().u(0xFFFF_FFFFL))))
+    }
+
+    @Test
+    fun `名前のセクションは、名前の数と長さから数え、長い名前を中身のバイト数の何十倍にも見積もらない`() {
+        // 関数の名前（部分セクション 1）を count 個。名前はどれも長さ len
+        fun functionNames(count: Int, len: Int): ByteArray {
+            val body = WasmBin().u(count.toLong())
+            val name = ByteArray(len) { 'a'.code.toByte() }
+            for (i in 0 until count) body.u(i.toLong()).u(len.toLong()).bytes(name)
+            return WasmBin.module(0 to WasmBin().u(4).bytes("name".toByteArray()).section(1, body))
+        }
+        val one = functionNames(1, 10)
+        val (estimate, b) = ParseHeapWork.breakdown(one)
+        assertEquals(1L, b.names)
+        // セクションの名前 4 + 中身の写し（id・大きさ・数・番号・名前の大きさ・名前 10 で 15） + 名前の配列 10 + 名前 1 つの分
+        assertEquals(4L + 15 + 10 + ParseHeapWork.NAME_ENTRY + ParseHeapWork.NAME_BYTE * 10, estimate)
+
+        // デバッグ情報付きのビルドのような、長い名前の大きな名前のセクション（名前 30 万個 × 30 バイト、約 9.6 MB）は、既定の上限に収まる
+        // （名前 1 バイトを 48 と数えていた前は、約 5.3 MB で上限を超えた）。手元のヒープの測定では、この形の parse は 80 MB ほどで通る
+        val long = functionNames(300_000, 30)
+        val longEstimate = ParseHeapWork.estimate(long)
+        println("#1110 名前 30 万個 × 30 バイト（${long.size} バイト）の見積もり: $longEstimate")
+        assertTrue(longEstimate < ModuleLimits.DEFAULT.maxParseHeapBytes / 2, "長い名前: $longEstimate")
+        assertTrue(longEstimate < long.size.toLong() * 12, "長い名前は中身の 1 バイトを 12 未満に数える: $longEstimate（${long.size} バイト）")
+        assertDoesNotThrow { ModulePrescan.check(long, ModuleLimits.DEFAULT, null) }
+
+        // 短い名前（長さ 0）は、名前 1 つ（2 バイト）ごとの項目の分が効く（手元で、100 万個の parse に 70〜80 MB）
+        val (shortEstimate, sb) = ParseHeapWork.breakdown(functionNames(1_000_000, 0))
+        assertEquals(1_000_000L, sb.names)
+        assertTrue(shortEstimate >= 1_000_000L * ParseHeapWork.NAME_ENTRY, "短い名前: $shortEstimate")
+
+        // 局所変数の名前（部分セクション 2）は、組ごとの分も数える
+        val locals = WasmBin().u(2).u(0).u(1).u(0).u(1).b('x'.code).u(1).u(0)
+        val withGroups = WasmBin.module(0 to WasmBin().u(4).bytes("name".toByteArray()).section(2, locals))
+        val (groupEstimate, gb) = ParseHeapWork.breakdown(withGroups)
+        assertEquals(1L, gb.names)
+        // 名前のない組（数 0）は ListEntry を作らないので数えない
+        assertEquals(4L + (2 + locals.out.size()) + 1 + ParseHeapWork.NAME_GROUP + ParseHeapWork.NAME_ENTRY + ParseHeapWork.NAME_BYTE, groupEstimate)
     }
 
     @Test
