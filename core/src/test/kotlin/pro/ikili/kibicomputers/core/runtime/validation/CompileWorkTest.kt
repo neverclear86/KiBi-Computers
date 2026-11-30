@@ -461,6 +461,44 @@ class CompileWorkTest {
         assertCompileWork(assertThrows { load(work - 1) })
     }
 
+    /** 同じ形で別のグループの struct %a・%b（フィールド [n] 個。正しいモジュールでは同じ型と見なされ、比べは全部の要素をたどる。段の数は 1 + n） */
+    private fun twins(n: Int, extra: String, body: String) = wat(
+        """
+        (module
+          (type %a (struct ${"(field i32) ".repeat(n)}))
+          (type %b (struct ${"(field i32) ".repeat(n)}))
+          $extra
+          (func %use (param %x (ref null %b)) (result (ref null %a)) (local %y (ref null %a)) $body (local.get %y)))
+        """.trimIndent(),
+    )
+
+    @Test
+    fun `宣言された具体的な型を期待する値の確かめは、スタックの型と番号が違えば比べの手間を足す`() {
+        val n = 300
+        val step = CompileWork.COMPARE_STEP * (n + 1)
+        val g = "(func %g (param (ref null %a)))"
+        fun diff(extra: String, one: String, same: String = one.replace("%x", "%y")): Long {
+            // 2 回並べたものと 1 回のものの差から、番号が同じもの（%y は %a）の差を引くと、比べの分だけが残る
+            val d = estimate(twins(n, extra, one.repeat(2))) - estimate(twins(n, extra, one))
+            val s = estimate(twins(n, extra, same.repeat(2))) - estimate(twins(n, extra, same))
+            return d - s
+        }
+        // 呼び出しの引数
+        assertEquals(step, diff(g, "(call %g (local.get %x)) "))
+        // struct の命令の参照のオペランド（struct.get は %a を期待する）
+        assertEquals(step, diff("", "(drop (struct.get %a 0 (local.get %x))) "))
+        // struct.new のフィールドは、値ごとでなく全部を足す（フィールド 3 つが %a を期待する）
+        val holder = "(type %h (struct (field (ref null %a)) (field (ref null %a)) (field (ref null %a))))"
+        assertEquals(3 * step, diff(holder, "(drop (struct.new %h (local.get %x) (local.get %x) (local.get %x))) "))
+        // array.new_fixed の要素も、全部を足す
+        assertEquals(4 * step, diff("(type %r (array (ref null %a)))", "(drop (array.new_fixed %r 4 (local.get %x) (local.get %x) (local.get %x) (local.get %x))) "))
+        // 関数の戻り値（return）
+        assertEquals(step, diff("", "(if (i32.const 0) (then (return (local.get %x)))) "))
+        // drop・local.tee・select は、スタックにある型そのものを期待するので数えない
+        assertEquals(0L, diff("", "(drop (local.get %x)) "))
+        assertEquals(0L, diff("", "(drop (local.tee %x (local.get %x))) "))
+    }
+
     @Test
     fun `luaの見積もりは既定の上限の5パーセントに届かない`() {
         val lua = requireNotNull(javaClass.getResourceAsStream("/kibicomputers/wasm/lua.wasm")) { "lua.wasm がない" }.use { it.readBytes() }

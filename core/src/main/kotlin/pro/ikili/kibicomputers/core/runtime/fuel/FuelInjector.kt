@@ -71,6 +71,25 @@ internal object FuelCosts {
     const val ARRAY_ELEM_ITEMS_SHIFT: Int = -2
 
     /**
+     * 具体的な型と比べる命令（`ref.test`・`ref.cast`・`br_on_cast*`・`call_indirect`・`return_call_indirect`。[TypeComparePlan]。#1114）の、
+     * 比べ 1 段（`heapTypeSubtype` の 1 回、`canonicallyEquivalent` の要素 1 つ）あたりの燃料。手元（温まった JVM、コンパイルしたコード）で
+     * 失敗する `ref.test` の 1 段が約 2.3〜3.1 ns、燃料 1 が約 1.5〜2.0 ns（#1063）で、比は約 1.2〜2。2 はその上端を 2 の冪に丸めた値（確定は #251）
+     */
+    const val TYPE_COMPARE_STEP: Long = 2
+
+    /**
+     * 比べの段の数のうち、数えない分（#1114）。親の鎖をたどるだけの比べ（鎖の深さの上限は 63。相手のいない型の比べは鎖の深さで決まる）は
+     * 数えない。lua.wasm・標準 OS のコマンドと、型を 1 つの大きな rec グループにまとめた GC の言語の出力は、どの型もこれ以下
+     */
+    const val TYPE_COMPARE_SLACK: Long = 64
+
+    /**
+     * 比べ 1 回の段の数を数える上限（#1114）。構造の確認の上限（`ModuleLimits.maxTypeComparisonWork` の既定）と同じ値だが、挿入の出力が
+     * バイト列だけで決まるよう、`ModuleLimits` からは読まない。命令 1 つに足す燃料は最大 (この値 − [TYPE_COMPARE_SLACK]) × [TYPE_COMPARE_STEP]（約 2 × 10^5）
+     */
+    const val TYPE_COMPARE_MAX_STEPS: Long = 100_000
+
+    /**
      * 待機点への変換（#329）が足したコードの見込み（#389。ADR 0329 の「#389: 変換が足すコードの見込み」）。
      * 変換は、止まりうる関数（変換した関数）のセグメントの課金を、[ASYNCIFY_NUMERATOR] / [ASYNCIFY_DENOMINATOR] 倍（切り上げ）にする。
      * 変換したモジュールは、同じ燃料でも CPU 時間が長い（足したコードと、JVM のコンパイルの効きの差）ので、燃料で tick あたりの CPU を抑える前提をそろえる。
@@ -164,8 +183,9 @@ internal object FuelInjector {
      * @property bytes 挿入した後の WASM
      * @property checks 残りを確かめるところの数
      * @property charges 燃料を引くところの数
-     * @property maxUnchecked 残りを確かめる間に実行されうる命令数の最大（燃料の行き過ぎの上限の目安。長さに比例する分は含まない）。
-     *   命令の数で、燃料ではない: 待機点に変換した止まりうる関数の中では課金を [FuelCosts.ASYNCIFY_NUMERATOR] / [FuelCosts.ASYNCIFY_DENOMINATOR] 倍にする（#389）ので、
+     * @property maxUnchecked 残りを確かめる間に引かれうるセグメントの課金の合計の最大（燃料の行き過ぎの上限の目安）。命令の数に、命令だけで決まる
+     *   GC の分（#939）と型の比べの分（#1114）を足したもの。長さに比例する分は含まない。
+     *   待機点への変換の倍率は含まない: 待機点に変換した止まりうる関数の中では課金を [FuelCosts.ASYNCIFY_NUMERATOR] / [FuelCosts.ASYNCIFY_DENOMINATOR] 倍にする（#389）ので、
      *   燃料で見た行き過ぎは、この値の最大でその倍率倍（今は 2 倍）になる
      * @property sizesBefore 定義済みの関数ごとの、挿入の前の本体の大きさ（バイト）
      * @property sizesAfter 同じく挿入の後
@@ -247,6 +267,8 @@ internal object FuelInjector {
         val fuelFunc = importedFuncs
         // GC のオブジェクトを作る命令（と、オブジェクトを作る式の要素セグメントを使う命令）があれば、作る前に RAM に数える import を足す（#939）
         val gc = GcPlan(module, checkpoint)
+        // 具体的な型と比べる命令の燃料（#1114）
+        val compare = TypeComparePlan(module)
         val gcFunc = if (gc.needed) fuelFunc + 1 else -1
         val addedFuncs = if (gc.needed) 2L else 1L
         // 共有するなら、グローバルの import の最後に足す（定義済みのグローバルが1つずれる）。しないなら、定義済みの最後に足す
@@ -381,7 +403,7 @@ internal object FuelInjector {
                         val bodyEnd = bodyStart + size
                         val fb = module.codeSection().getFunctionBody(i)
                         val params = module.functionSection().getFunctionType(i, module.typeSection()).params().size
-                        val ctx = BodyContext(fuelFunc, fuelGlobal, remap, params + fb.localTypes().size, if (shared) globalRemap else null, gcFunc, gc)
+                        val ctx = BodyContext(fuelFunc, fuelGlobal, remap, params + fb.localTypes().size, if (shared) globalRemap else null, gcFunc, gc, compare)
                         val fn = Sink()
                         val stats = rewriteBody(wasm, bodyStart, bodyEnd, fb.instructions(), ctx, fn)
                         checks += stats.checks
@@ -468,6 +490,8 @@ internal object FuelInjector {
         val gcFunc: Int,
         /** GC のオブジェクトの見積もり（#939） */
         val gc: GcPlan,
+        /** 具体的な型と比べる命令の燃料（#1114） */
+        val compare: TypeComparePlan,
     ) {
         /** 残りをローカルに写すか（`try_table` を含まない関数） */
         var cached: Boolean = false
@@ -530,7 +554,7 @@ internal object FuelInjector {
                 var j = i
                 var cost = 0L
                 while (true) {
-                    cost += FuelCosts.INSTRUCTION + ctx.gc.staticFuel(instructions[j])
+                    cost += FuelCosts.INSTRUCTION + ctx.gc.staticFuel(instructions[j]) + ctx.compare.staticFuel(instructions[j])
                     if (j == n - 1 || segStart[j + 1]) break
                     j++
                 }

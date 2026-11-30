@@ -5,6 +5,8 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertDoesNotThrow
 import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
+import pro.ikili.kibicomputers.core.runtime.fuel.TypeComparePlan
+import run.endive.wasm.Parser
 import java.security.MessageDigest
 
 /**
@@ -39,6 +41,23 @@ class RealGcModuleTest {
                 2 * estimate.gc.total <= ModuleLimits.DEFAULT.maxGcValidationWork,
                 "${f.name}: GC の検証の手間 ${estimate.gc} が上限 ${ModuleLimits.DEFAULT.maxGcValidationWork} の半分を超える",
             )
+        }
+    }
+
+    @Test
+    fun `Kotlin_Wasmの実物の、具体的な型との比べのコンパイルの見積もりと燃料（#1114）`() {
+        for (f in listOf(development, production, optimized)) {
+            val module = Parser.parse(bytes(f))
+            val work = CompileWork.estimate(module, emptySet(), Long.MAX_VALUE)
+            // 命令ごとに足す燃料の分布（静的な数。実行の回数は掛けていない）
+            val plan = TypeComparePlan(module)
+            val extras = module.codeSection().functionBodies().flatMap { it.instructions() }.map { plan.staticFuel(it) }.filter { it > 0 }
+            println(
+                "#1114 ${f.name}: コンパイルの見積もり $work（上限の ${"%.4f".format(work.toDouble() / ModuleLimits.DEFAULT.maxCompileWork)}）、" +
+                    "比べの燃料を足す命令 ${extras.size} 個（最大 ${extras.maxOrNull() ?: 0}、合計 ${extras.sum()}）",
+            )
+            // production と optimized は既定の上限で読める（下のテスト）。見積もりは上限の半分以下に収まる
+            if (f != development) assertTrue(2 * work <= ModuleLimits.DEFAULT.maxCompileWork, "${f.name}: $work")
         }
     }
 

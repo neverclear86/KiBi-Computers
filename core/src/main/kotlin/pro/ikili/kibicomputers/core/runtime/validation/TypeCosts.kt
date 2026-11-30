@@ -85,15 +85,18 @@ internal class TypeShape {
         /** 値の型 [v] が具体的な型を指す参照なら、その番号。ほかは -1 */
         fun heapOf(v: ValType?): Int = if (v != null && v.isReference() && v.typeIdx() >= 0) v.typeIdx() else -1
 
-        /** Endive が読んだ型の表 [types] から作る */
-        fun of(types: TypeSection): TypeShape {
+        /**
+         * Endive が読んだ型の表 [types] から作る。[strict] でなければ（燃料の挿入。#1114）、親が 2 つ以上の型は先頭の親だけを数え、
+         * 形の分からない型は要素のない struct と数える（断らない）
+         */
+        fun of(types: TypeSection, strict: Boolean = true): TypeShape {
             val shape = TypeShape()
             for (g in 0 until types.typeCount()) {
                 shape.beginGroup()
                 for (st in types.getRecType(g).subTypes()) {
                     val supers = st.typeIdx()
                     // 親が 2 つ以上は自前の読み手が断る。Endive の表でも同じに断る
-                    if (supers.size > 1) fail("型 ${shape.count} の親の型の数 ${supers.size} が上限 1 を超える（仕様では親は 1 つまで）")
+                    if (supers.size > 1 && strict) fail("型 ${shape.count} の親の型の数 ${supers.size} が上限 1 を超える（仕様では親は 1 つまで）")
                     val superIdx = if (supers.isEmpty()) -1L else supers[0].toLong() and 0xFFFF_FFFFL
                     val comp = st.compType()
                     val func = comp.funcType()
@@ -114,7 +117,8 @@ internal class TypeShape {
                             shape.beginType(ARRAY, superIdx)
                             shape.addElem(heapOf(array.fieldType().storageType().valType()))
                         }
-                        else -> fail("型 ${shape.count} の形が分からない")
+                        strict -> fail("型 ${shape.count} の形が分からない")
+                        else -> shape.beginType(STRUCT, superIdx)
                     }
                 }
             }
@@ -158,10 +162,18 @@ internal class TypeCosts private constructor(
 
     /** 具体的な型 [heapType] との比べ 1 回の重み（値 1 つの確かめを単位にしたもの。[COMPARE_STEPS_PER_UNIT] 段で 1） */
     fun compareUnits(heapType: Int): Long {
+        val steps = compareSteps(heapType)
+        return (steps + COMPARE_STEPS_PER_UNIT - 1) / COMPARE_STEPS_PER_UNIT
+    }
+
+    /**
+     * 期待する型が具体的な型 [heapType]（ほかは -1 か範囲の外で、0）のときの、比べ 1 回の手間の上界（段の数。`heapTypeSubtype` の 1 回、
+     * `canonicallyEquivalent` の要素 1 つが 1 段）。燃料の挿入（#1114。`TypeComparePlan`）とコンパイルの見積もり（`CompileWork`）が使う
+     */
+    fun compareSteps(heapType: Int): Long {
         val c = cmp ?: return 0
         if (heapType < 0 || heapType >= c.size) return 0
-        val steps = c[heapType]
-        return (steps + COMPARE_STEPS_PER_UNIT - 1) / COMPARE_STEPS_PER_UNIT
+        return c[heapType]
     }
 
     /** 型 [t] の要素 [i] の比べの重み */
@@ -235,7 +247,17 @@ internal class TypeCosts private constructor(
 
         /** [shape] から作り、上限（[limits]）を当てる。だめなら [WasmLoadException] */
         @Throws(WasmLoadException::class)
-        fun compute(shape: TypeShape, limits: ModuleLimits): TypeCosts {
+        fun compute(shape: TypeShape, limits: ModuleLimits): TypeCosts =
+            build(shape, limits.maxSubtypeDepth, limits.maxTypeComparisonWork, limits.maxTypeComparisonDepth, strict = true)
+
+        /**
+         * [shape] から、上限で断らずに作る（燃料の挿入。#1114）。挿入の出力がバイト列だけで決まるよう、[ModuleLimits] によらない
+         * 決まった値 [maxSteps] で比べ 1 回の手間を止める（超えた型は [maxSteps]）。自分より前にない親は、ないものと数える
+         * （構造の確認が断る形。上限なしの読み込みでも、ここは止まる）
+         */
+        fun bounded(shape: TypeShape, maxSteps: Long): TypeCosts = build(shape, Int.MAX_VALUE, maxSteps, Int.MAX_VALUE, strict = false)
+
+        private fun build(shape: TypeShape, maxSubtypeDepth: Int, maxWork: Long, maxNest: Int, strict: Boolean): TypeCosts {
             val n = shape.count
             // 親の番号と鎖の深さ。親が自分より前にあることを確かめてから深さを足すので、ループ 1 回で出る
             var depth: IntArray? = null
@@ -243,10 +265,13 @@ internal class TypeCosts private constructor(
             for (t in 0 until n) {
                 val s = shape.superOf(t)
                 if (s == NONE) continue
-                if (s >= t) fail("型 $t の親の型 $s が自分より前にない（仕様では親は前の型）")
+                if (s >= t) {
+                    if (strict) fail("型 $t の親の型 $s が自分より前にない（仕様では親は前の型）")
+                    continue
+                }
                 val d = (depth ?: IntArray(n).also { depth = it })
                 d[t] = d[s] + 1
-                if (d[t] > limits.maxSubtypeDepth) fail("型 $t のサブタイプの鎖の深さ ${d[t]} が上限 ${limits.maxSubtypeDepth} を超える")
+                if (d[t] > maxSubtypeDepth) fail("型 $t のサブタイプの鎖の深さ ${d[t]} が上限 $maxSubtypeDepth を超える")
                 if (d[t] > maxDepth) maxDepth = d[t]
             }
             val groups = shape.groupCount()
@@ -289,7 +314,7 @@ internal class TypeCosts private constructor(
             }
             fun partner(g: Int) = partnerOf[g]
             if (maxDepth == 0 && !anyPartner) return TypeCosts(shape, null, 0)
-            val cap = limits.maxTypeComparisonWork + 1
+            val cap = if (strict) maxWork + 1 else maxWork
             val eff = LongArray(groups)
             val nest = IntArray(groups)
             for (g in 0 until groups) {
@@ -324,12 +349,13 @@ internal class TypeCosts private constructor(
                 val g = shape.groupOf(t)
                 var c = maxDepth.toLong()
                 if (partner(g)) {
-                    if (nest[g] > limits.maxTypeComparisonDepth) {
-                        fail("型 $t との比べの再帰の深さ ${nest[g]} が上限 ${limits.maxTypeComparisonDepth} を超える")
-                    }
+                    if (nest[g] > maxNest) fail("型 $t との比べの再帰の深さ ${nest[g]} が上限 $maxNest を超える")
                     c += (maxDepth + 1L) * eff[g]
                 }
-                if (c > limits.maxTypeComparisonWork) fail("型 $t との比べ 1 回の手間 $c が上限 ${limits.maxTypeComparisonWork} を超える")
+                if (c > maxWork) {
+                    if (strict) fail("型 $t との比べ 1 回の手間 $c が上限 $maxWork を超える")
+                    c = maxWork
+                }
                 cmp[t] = c
             }
             return TypeCosts(shape, cmp, maxDepth)
