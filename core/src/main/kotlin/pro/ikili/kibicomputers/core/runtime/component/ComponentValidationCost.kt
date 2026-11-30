@@ -24,7 +24,8 @@ import java.util.IdentityHashMap
  *   wasmparser の `component_type` は、渡す側の import が空でも受ける側（付けた型）の import を全部写して集めるので、確認の手間は
  *   付けた型の大きさにも比例する（コンポーネント型がインスタンス型の export や `(type (eq ..))` の中にあっても同じなので、種類で
  *   分けない。#963）。インスタンス化の引数の受ける側の import は、インスタンス化ごとの写し直し（受ける側のコンポーネントの import の
- *   型を宣言ごとに数える）が覆うので、確認には足さない（足すと wac で合成した形の見積もりがほぼ倍になる）。
+ *   型を宣言ごとに数える）が覆うので、確認には足さない（足すと wac で合成した形の見積もりがほぼ倍になる）。渡す側がコンポーネント
+ *   （型）なら、その import・export のインスタンス型の explicit な resource の表の写しは数える（下の「写し直しでの resource のパスの写し」。#1075）。
  *   wasmparser は型の確認を覚えない（同じ型の対でも、引数ごと・インスタンス化ごとに確かめ直す）ので、回数で掛ける。
  *   確かめる型がコンポーネント（型）を入れ子に持つと、wasmparser は入れ子の段ごとに、その下の部分木を新しい `Remapping` で
  *   写し直してたどり直す（`component_type`・`open_instance_type`）ので、段ごとの部分木の大きさの和（[Info.nested]）も足す（#1023。
@@ -101,7 +102,9 @@ import java.util.IdentityHashMap
  *   （中にコンポーネント型を持たない型も数える。大きい側。#1032）。付けた型が export を複数持つインスタンス型のときは、export ごとに
  *   渡す側の export を写し直すので、名前ごとの分も足す（[Walker.remapPerExport]。渡す側が同じコンポーネントを複数の名前で export した並びも数える。
  *   入れ子のインスタンスの中も、段ごとに同じく数える（深さでは打ち切らない）。名前を見る手数も [Walker.spend] で数え、見積もりが上限を
- *   超えたら見ない。名前が 2 つ以上合う段は、渡す側の写し直しの大きさをたどり直すので、手数が見積もりの値より多くなりうる。#1077 のレビュー）
+ *   超えたら見ない。名前が 2 つ以上合う段は、渡す側の写し直しの大きさをたどり直すので、手数が見積もりの値より多くなりうる。#1077 のレビュー）。
+ *   インスタンス化の引数の確認も、引数がコンポーネント・コンポーネント型なら同じく渡す側の表を写し直すので、引数ごとに渡す側の表の件数を
+ *   足す（[Walker.remapArgExplicit]。#1075）。インスタンスの引数は、中のコンポーネント（型）の段の表を [Info.nested] がもう数えているので足さない
  *
  * 引けない型を最大とするので、実際より大きい側にずれる。
  * #666 で探した形（core のインスタンス化の引数、resource と canon）は、入力の大きさに比例するだけだった（ADR 0262）。
@@ -468,7 +471,8 @@ internal object ComponentValidationCost {
         }
 
         /**
-         * 型を付けた export の確認での、[target] のたどれるインスタンス型の explicit な resource の表の写しを数える（#964 のレビュー、#1032）。
+         * 型を付けた export の確認（とインスタンス化の引数の確認。[remapArgExplicit]、#1075）での、[target] のたどれるインスタンス型の
+         * explicit な resource の表の写しを数える（#964 のレビュー、#1032）。
          * wasmparser のコンポーネントの部分型の確認（`SubtypeCx::component_type`）は、確かめるたびに import・export の
          * インスタンス型を `remap_component_instance_type_id` で写し直す（表を丸ごと写す）。付けた型がコンポーネント型のほか、
          * インスタンス型（export の中のコンポーネント型）や `(type (eq ..))` でも同じ確認に入るので、種類で分けずに数える
@@ -484,6 +488,30 @@ internal object ComponentValidationCost {
             }
             cost = add(cost, n)
             remapCost = add(remapCost, n)
+        }
+
+        /**
+         * インスタンス化の引数（種類 [sort]、情報 [info]）の型の確認での、渡す側の explicit な resource の表の写しを数える（#1075）。
+         * wasmparser の `open_instance_type(args, target, Import)` は、引数ごとに `component_entity_type` を呼び、引数がコンポーネントか
+         * コンポーネント型（型の引数を `(type (eq ..))` で受ける形）なら `component_type` → `open_instance_type` で、渡す側の import・export の
+         * インスタンス型を `remap_component_instance_type_id` で表ごと写し直す。部分型では、渡す側は受ける側より多く export してよいので、
+         * 渡す側にだけ explicit の多いインスタンス型の鎖を持たせられる（r = 1,000・d = 64 の鎖のインスタンスを export するコンポーネントを、
+         * 空のコンポーネントの import 50 個に渡して 2 回インスタンス化する 27 KB で、前は見積もり 54 万のまま検証が CPU 2.7 秒。1 件あたり約 0.4 µs）。
+         * 受ける側の import は、インスタンス化ごとの写し直し（[remap]）が覆うので数えない（ADR 0262）。
+         *
+         * 数えるのは、種類がコンポーネントの引数（引けなければ、それまでの最大）と、型の引数のうちコンポーネント型（[Info.component]）か
+         * 引けない型（[unknown] の代わり。[Info.isResource] で見分ける。本物の resource の型は表を持たないので 0）のもの。
+         * インスタンスの引数は数えない。wasmparser の `component_instance_type` はインスタンス型の段では写し直さず、中のコンポーネント（型）の
+         * 段の表は、確かめる型の [Info.nested]（[nestedStep] の [Info.explicitBound]）がもう数えている（足すと 2 重に数え、wac で合成した形の
+         * 引数がどれもインスタンスなので、その余裕も削る）。core module などほかの種類は、コンポーネント型に入らないので数えない
+         */
+        private fun remapArgExplicit(sort: Sort, info: Info?) {
+            val counted = when (sort) {
+                Sort.COMPONENT -> true
+                Sort.TYPE -> info == null || info.component || info.isResource
+                else -> false
+            }
+            if (counted) remapExplicit(info)
         }
 
         /**
@@ -801,7 +829,12 @@ internal object ComponentValidationCost {
                     is ComponentSection.Instances -> for (item in section.items) {
                         s.instances += when (item) {
                             is InstanceExpr.Instantiate -> {
-                                for ((_, arg) in item.args) check(s.lookup(arg))
+                                for ((_, arg) in item.args) {
+                                    val info = s.lookup(arg)
+                                    check(info)
+                                    // 渡す側のコンポーネント（型）の import・export のインスタンス型の表の写し（#1075。[remapArgExplicit]）
+                                    remapArgExplicit(arg.sort, info)
+                                }
                                 val target = s.components.getOrNull(item.component)
                                 // 受ける側の import の型の、入れ子のコンポーネント（型）の段ごとの写し直し（#1023）。一番上の段は
                                 // 写し直し（remap）が覆うが、その下の段は確かめるたびにたどり直す。引数ごとには引けないので、
