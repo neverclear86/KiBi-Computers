@@ -1694,11 +1694,6 @@ private class Transformer(
         }
 
         /**
-         * テスト用（#338）: 待ち点ごとに巻き直しで要るローカルを数えて [into] に足す（[PerSiteLiveness]）。[liveAt] が `null` ならすべてを退避した関数。
-         * 書き出した待ち点の命令と、生存解析が値を入れた待ち点の命令は、同じ集合でなければならない。食い違うと、待ち点ごとの値を少なく数えて
-         * 黙って狂うので、ここで断る
-         */
-        /**
          * 待ち点ごとに、その直後で死んでいる、退避する参照の元のローカル（#1092）。[RefLiveness.at] がない（解析が大きすぎる・上限を超えた）か、
          * どの待ち点でも死んでいるものがないなら `null`（何も出さない）。生存の値のない待ち点は、null にしない（保守的）。
          * 同じ集合の待ち点は、初めに出た順にまとめる（決定的）。集合の大きさの和が [DEAD_REFS_LIMIT] を超えたら `null`
@@ -1758,6 +1753,11 @@ private class Transformer(
             out.u8(0x0B)
         }
 
+        /**
+         * テスト用（#338）: 待ち点ごとに巻き直しで要るローカルを数えて [into] に足す（[PerSiteLiveness]）。[liveAt] が `null` ならすべてを退避した関数。
+         * 書き出した待ち点の命令と、生存解析が値を入れた待ち点の命令は、同じ集合でなければならない。食い違うと、待ち点ごとの値を少なく数えて
+         * 黙って狂うので、ここで断る
+         */
         private fun countPerSite(into: PerSiteLiveness, saved: Int, liveAt: Map<AnnotatedInstruction, LongArray>?) {
             val sites = siteTemps!!
             val yields = BooleanArray(sites.size) { sites[it].third }
