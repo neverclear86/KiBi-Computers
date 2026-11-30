@@ -16,7 +16,8 @@ import run.endive.wasm.types.ValType
  * Endive 1.2.0 のコンパイル（`WasmAnalyzer` と `Emitters`、ASM のフレームの計算）の手間の見積もり（#1079）。
  *
  * Endive のコンパイラは、関数ごとに命令を前から読んで（`WasmAnalyzer.analyze`）、オペランドのスタックの型を追う。そのとき、次の手間が
- * 命令の数に掛け算でかかる。どれも途中で止められず（ADR 0750）、1 回の読み込みで最大 4 回（`EndiveRuntime.MAX_COMPILE_RETRIES` + 1）走る。
+ * 命令の数に掛け算でかかる。どれも途中で止められず（ADR 0750）、1 回の読み込みでふつう最大 4 回（`EndiveRuntime.MAX_COMPILE_RETRIES` + 1）走る
+ * （それを超えるやり直しは、時間と命令の数の合計の上限に収まるときだけ。#446・#1109）。
  *
  * - **型の大きさ（A）**: 具体的な型への参照の型を作り直すたび（`ValType.resolve`）に、参照先の `SubType.hashCode()` を取り直す（覚えない）。
  *   struct ならフィールドの数、関数の型なら引数と戻り値の数に比例する。`drop`・`select`・`local.tee`・`ref.is_null`・`ref.as_non_null`・
