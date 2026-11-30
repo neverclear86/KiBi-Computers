@@ -519,23 +519,63 @@ class EndiveCompilerTest {
     }
 
     @Test
-    fun `1回のコンパイルが大きいモジュールほど、やり直しの回数が減るが、3回までは手間を見ない`() {
-        // 上限を 1 回で使い切る大きさでも、#446 の前と同じ 4 回のコンパイルまでは行う
-        assertEquals(EndiveRuntime.MAX_COMPILE_RETRIES + 1, compilesWithManyTooLarge(1_000, EndiveRuntime.MAX_RETRY_WORK).first)
-        // 大きすぎる関数が 3 つなら、4 回目で全部コンパイルできる
-        assertEquals(EndiveRuntime.MAX_COMPILE_RETRIES + 1 to true, compilesWithManyTooLarge(3, EndiveRuntime.MAX_RETRY_WORK))
+    fun `1回のコンパイルが大きいモジュールほど、やり直しの回数が減り、3回までのやり直しにも手間の上限を掛ける`() {
+        // #1109 のレビュー: 1 回で上限を使い切る大きさなら、最初の失敗の後にやり直さない（4 回のフルのコンパイルを走らせない）
+        assertEquals(1 to false, compilesWithManyTooLarge(1_000, EndiveRuntime.MAX_RETRY_WORK))
+        // 1 回が上限の 3 分の 1 なら、3 回のコンパイルまで（4 回目は上限を超える）。大きすぎる関数が 3 つでも、4 回目には行かない
+        assertEquals(3 to false, compilesWithManyTooLarge(3, EndiveRuntime.MAX_RETRY_WORK / 3))
+        // 1 回が上限の 4 分の 1 なら、大きすぎる関数が 3 つのモジュールは 4 回目で全部コンパイルできる
+        assertEquals(EndiveRuntime.MAX_COMPILE_RETRIES + 1 to true, compilesWithManyTooLarge(3, EndiveRuntime.MAX_RETRY_WORK / 4))
         // 小さなモジュールは、特定できた分の上限（MAX_IDENTIFIED_RETRIES）まで
         assertEquals(EndiveRuntime.MAX_IDENTIFIED_RETRIES + 1, compilesWithManyTooLarge(1_000, 1_000).first)
         assertEquals(10 to true, compilesWithManyTooLarge(9, 1_000))
     }
 
     @Test
-    fun `1回のコンパイルの手間は、3回までのやり直しでは見積もらず、必要になったら1回だけ見積もる`() {
+    fun `1回のコンパイルの手間は、最初のコンパイルが通れば見積もらず、失敗したら1回だけ見積もる`() {
         val costCalls = IntArray(1)
-        compilesWithManyTooLarge(3, EndiveRuntime.MAX_RETRY_WORK, costCalls)
+        compilesWithManyTooLarge(0, EndiveRuntime.MAX_RETRY_WORK, costCalls)
         assertEquals(0, costCalls[0])
-        compilesWithManyTooLarge(1_000, 1_000, costCalls)
+        compilesWithManyTooLarge(3, 1_000, costCalls)
         assertEquals(1, costCalls[0])
+        compilesWithManyTooLarge(1_000, 1_000, costCalls)
+        assertEquals(2, costCalls[0])
+    }
+
+    @Test
+    fun `手間の上限が Long_MAX_VALUE でも、手間の掛け算と足し算は溢れない`() {
+        // #1109 のレビュー: 上限 + 1 や 回数 × 手間 が溢れて負になると、手間の上限に決して当たらない
+        val stops = EndiveRuntime.compileWithFallback(
+            emptySet(), true, 0..1_000, { emptyList() }, clock = { 0L }, compileCost = { Long.MAX_VALUE }, maxRetryWork = Long.MAX_VALUE,
+        ) { set -> throw tooLarge("func_${set.size}") }
+        assertEquals(null, stops)
+        val bytes = WasmBinary().run {
+            exportFunc("a", func(emptyList(), listOf(WasmBinary.I32), sumBody(10, 1), locals = listOf(WasmBinary.I32)))
+            build()
+        }
+        val parsed = Parser.parse(bytes)
+        assertEquals(EndiveRuntime.compileCost(parsed, emptySet(), BIG), EndiveRuntime.compileCost(parsed, emptySet(), Long.MAX_VALUE))
+        assertTrue(EndiveRuntime.compileCost(parsed, emptySet(), Long.MAX_VALUE) > 0)
+    }
+
+    @Test
+    fun `呼んだ側の時間の上限の残りを超えると見込めば、3回までのやり直しでもやめる`() {
+        // #1109 のレビュー: 1 回 2 秒、残り 5 秒なら、1 回目の失敗の後は 2 + 2 = 4 秒で収まるのでやり直し、2 回目の失敗の後は 4 + 2 = 6 秒で超えるのでやめる。
+        // SIMD のないモジュール（CPU 時間の予算は見ない）でも同じ
+        var now = 0L
+        var calls = 0
+        val result = EndiveRuntime.compileWithFallback(
+            emptySet(), true, 0..100, { emptyList() }, clock = { now }, budgetNanos = Long.MAX_VALUE, deadlineNanos = 5_000_000_000L,
+        ) { set ->
+            calls++
+            now += 2_000_000_000L
+            throw tooLarge("func_${10 + set.size}")
+        }
+        assertEquals(null, result)
+        assertEquals(2, calls)
+        assertEquals(5_000_000_000L, EndiveRuntime.deadlineBudget(6_000_000_000L, 1_000_000_000L))
+        assertEquals(0L, EndiveRuntime.deadlineBudget(1_000_000_000L, 2_000_000_000L))
+        assertEquals(Long.MAX_VALUE, EndiveRuntime.deadlineBudget(Long.MAX_VALUE, -1))
     }
 
     @Test
@@ -596,7 +636,7 @@ class EndiveCompilerTest {
     @Test
     fun `読み込みは、モジュールの手間をやり直しの上限に渡し、上限に当たればモジュール全体をインタプリタで動かす`() {
         // compileModule が compileWithFallback に 1 回のコンパイルの手間を渡していることを、実際のモジュールで確かめる（渡し忘れると既定の 0 で、いつまでもやり直す）。
-        // 大きすぎる関数は 5 つ。やり直しが 3 回までは見積もらないので、上限が小さくても 4 回目の失敗で止まる
+        // 大きすぎる関数は 5 つ。上限が小さければ、最初の失敗の後にやり直さずに止まる
         val (bytes, tooLarge) = manyTooLargeModule(5, simd = false)
         val limited = EndiveRuntime(true, maxRetryWork = 1L) { 0L }.load(bytes)
         assertFalse(isCompiled(limited))
@@ -622,6 +662,11 @@ class EndiveCompilerTest {
         val simdModule = EndiveRuntime(true, clock = slowClock()).load(withSimd)
         assertFalse(isCompiled(simdModule))
         assertUse(simdModule, setOf(InterpreterReason.WHOLE_MODULE), wholeModules = 1, functions = 0)
+        // ただし呼んだ側の時間の上限の残りは、SIMD のないモジュールも見る（#1109 のレビュー）。パースに 10 秒、1 回のコンパイルに 10 秒の時計で、
+        // 残りが 35 秒なら、2 回目の失敗の後（20 秒 + 10 秒が残りの 25 秒を超える）にやめ、モジュール全体をインタプリタで動かす
+        val bounded = EndiveRuntime(true, clock = slowClock()).load(plain, 35_000_000_000L)
+        assertFalse(isCompiled(bounded))
+        assertUse(bounded, setOf(InterpreterReason.WHOLE_MODULE), wholeModules = 1, functions = 0)
     }
 
     @Test
