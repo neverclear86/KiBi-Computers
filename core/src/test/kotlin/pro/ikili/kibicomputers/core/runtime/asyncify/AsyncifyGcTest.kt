@@ -200,6 +200,8 @@ class AsyncifyGcTest {
                 val names = (0 until parsed.importSection().importCount()).map { parsed.importSection().getImport(it).name() }
                 assertTrue(WasmAsync.PUSH_REF !in names && WasmAsync.POP_REF !in names, "$name fuel=$fuel: $names")
                 assertNull(WitTool.validate(out), "$name fuel=$fuel: 変換の出力が検証に通らない")
+                // 参照のローカルがないので、待ち点ごとに死んでいる参照を null にする形（#1092）は何も足さない
+                if (!fuel) assertTrue(out.contentEquals(Asyncify.transform(bytes, WasiP1.WAIT_IMPORTS, debug = AsyncifyDebug.KEEP_DEAD_REFS).bytes), "$name: #1092 の前と出力が違う")
             }
         }
     }
@@ -846,6 +848,175 @@ class AsyncifyGcTest {
                     assertEquals(0, maxRefs, "$name $debug $entry: 使い終わった参照を退避した")
                 }
             }
+        }
+    }
+
+    /**
+     * 待ち点ごとに死んでいる参照の元のローカル（#1092）を確かめるモジュール。どれも、巻き戻さなければ（`w.wait` が 41 を返す）次を返す:
+     * - `issue`: Issue の例。struct を持ち、待ち点 A の後で読み、待ち点 B の後では読まない（41）
+     * - `fn`: null を許す関数の参照と、null を許さない関数の参照（`(ref %f)`）のローカルを A の後で使い、B の後では使わない（41）
+     * - `retyped`: 参照の取られない関数 `%use2` の、null を許さない参照の引数（型を null を許す型に替える）を A の後で読み、B の後では読まない（41）
+     * - `param`: 参照が取られうる関数 `%use` の、null を許さない参照の引数（型を替えられないので null にしない）。中身は `retyped` と同じ（41）
+     * - `catch`: `try_table` の catch 先でだけ読む参照（5）
+     * - `loop`: loop の次の周でだけ読む参照（15）
+     * - `table`: `br_table` の既定の先でだけ読む参照（6）
+     */
+    private val deadRefModule by lazy {
+        wat(
+            """
+            (module
+              (type %s (struct (field i32)))
+              (type %f (func (param i32) (result i32)))
+              (tag %t)
+              (import "w" "wait" (func %wait (result i32)))
+              (elem declare func %one %use)
+              (func %one (param i32) (result i32) (local.get 0))
+              (func (export "issue") (result i32)
+                (local %x (ref null %s))
+                (local.set %x (struct.new %s (i32.const 1)))
+                (drop (call %wait))
+                (drop (struct.get %s 0 (local.get %x)))
+                (call %wait))
+              (func (export "fn") (result i32)
+                (local %r (ref null %f))
+                (local %n (ref %f))
+                (local.set %r (ref.func %one))
+                (local.set %n (ref.func %one))
+                (drop (call %wait))
+                (drop (call_ref %f (i32.const 1) (local.get %r)))
+                (drop (call_ref %f (i32.const 2) (local.get %n)))
+                (call %wait))
+              (func %use (param %p (ref %s)) (result i32)
+                (drop (call %wait))
+                (drop (struct.get %s 0 (local.get %p)))
+                (call %wait))
+              (func %use2 (param %p (ref %s)) (result i32)
+                (drop (call %wait))
+                (drop (struct.get %s 0 (local.get %p)))
+                (call %wait))
+              (func (export "param") (result i32) (call %use (struct.new %s (i32.const 1))))
+              (func (export "retyped") (result i32) (call %use2 (struct.new %s (i32.const 1))))
+              (func %waitThrow (drop (call %wait)) (throw %t))
+              (func (export "catch") (result i32)
+                (local %x (ref null %s))
+                (local.set %x (struct.new %s (i32.const 5)))
+                (block %h
+                  (try_table (catch %t %h)
+                    (call %waitThrow))
+                  (return (i32.const 0)))
+                (struct.get %s 0 (local.get %x)))
+              (func (export "loop") (result i32)
+                (local %x (ref null %s))
+                (local %i i32)
+                (local %sum i32)
+                (local.set %x (struct.new %s (i32.const 5)))
+                (loop %l
+                  (local.set %sum (i32.add (local.get %sum) (struct.get %s 0 (local.get %x))))
+                  (drop (call %wait))
+                  (local.set %i (i32.add (local.get %i) (i32.const 1)))
+                  (br_if %l (i32.lt_u (local.get %i) (i32.const 3))))
+                (local.get %sum))
+              (func (export "table") (result i32)
+                (local %x (ref null %s))
+                (local %y (ref null %s))
+                (local.set %x (struct.new %s (i32.const 5)))
+                (local.set %y (struct.new %s (i32.const 6)))
+                (block %b
+                  (block %a
+                    (br_table %a %b (i32.and (call %wait) (i32.const 1))))
+                  (return (struct.get %s 0 (local.get %x))))
+                (struct.get %s 0 (local.get %y))))
+            """,
+        )
+    }
+
+    @Test
+    fun `待ち点の後で死んでいる参照のローカルは、その待ち点で巻き戻しても参照の並びに積まない`() {
+        for ((name, rt) in runtimes) {
+            // B だけで巻き戻すと、死んでいる struct を積まない（#1092 の前の形は積む）
+            val (result, unwinds, maxRefs) = runUnwindingEveryWait(rt, deadRefModule, entry = "issue", unwindAt = { it == 2 })
+            assertEquals(41L, result, name)
+            assertEquals(1, unwinds, name)
+            assertEquals(0, maxRefs, "$name: 待ち点 B の後で死んでいる struct を退避した")
+            assertEquals(1, runUnwindingEveryWait(rt, deadRefModule, AsyncifyDebug.KEEP_DEAD_REFS, "issue", unwindAt = { it == 2 }).third, name)
+            // A では生きているので積む
+            assertEquals(1, runUnwindingEveryWait(rt, deadRefModule, entry = "issue", unwindAt = { it == 1 }).third, name)
+            // 参照の取られない関数の、null を許さない参照の引数（型を替えたもの）も、B では積まない
+            assertEquals(0, runUnwindingEveryWait(rt, deadRefModule, entry = "retyped", unwindAt = { it == 2 }).third, name)
+            assertEquals(1, runUnwindingEveryWait(rt, deadRefModule, AsyncifyDebug.KEEP_DEAD_REFS, "retyped", unwindAt = { it == 2 }).third, name)
+            // 参照が取られうる関数の、null を許さない参照の引数は null にできないので、今までどおり積む（検証に通り、結果も同じ）
+            val param = runUnwindingEveryWait(rt, deadRefModule, entry = "param", unwindAt = { it == 2 })
+            assertEquals(41L, param.first, name)
+            assertEquals(runUnwindingEveryWait(rt, deadRefModule, AsyncifyDebug.KEEP_DEAD_REFS, "param", unwindAt = { it == 2 }).third, param.third, name)
+            assertTrue(param.third > 0, name)
+        }
+    }
+
+    @Test
+    fun `待ち点の後で死んでいる関数の参照のローカルは、その待ち点で巻き戻してもtrapしない`() {
+        for ((name, rt) in runtimes) {
+            assertEquals(41L, runUnwindingEveryWait(rt, deadRefModule, entry = "fn", unwindAt = { false }).first, name)
+            // B の後では使わないので、null にして印 0 だけを積む
+            val (result, unwinds, _) = runUnwindingEveryWait(rt, deadRefModule, entry = "fn", unwindAt = { it == 2 })
+            assertEquals(41L, result, name)
+            assertEquals(1, unwinds, name)
+            // A の後では使うので、今までどおり trap する（関数の参照は退避できない）
+            assertThrows<WasmTrapException>(name) { runUnwindingEveryWait(rt, deadRefModule, entry = "fn", unwindAt = { it == 1 }) }
+            assertThrows<WasmTrapException>(name) { runUnwindingEveryWait(rt, deadRefModule, AsyncifyDebug.KEEP_DEAD_REFS, "fn", unwindAt = { it == 2 }) }
+        }
+    }
+
+    @Test
+    fun `catch先・loopの次の周・br_tableの先で読む参照は、nullにせずに巻き直しの後も元の値を読む`() {
+        for ((name, rt) in runtimes) {
+            for (debug in listOf(AsyncifyDebug.NONE, AsyncifyDebug.POISON_UNSAVED)) {
+                for ((entry, expected) in listOf("catch" to 5L, "loop" to 15L, "table" to 6L)) {
+                    assertEquals(expected, runUnwindingEveryWait(rt, deadRefModule, debug, entry, unwindAt = { false }).first, "$name $debug $entry")
+                    val (result, unwinds, maxRefs) = runUnwindingEveryWait(rt, deadRefModule, debug, entry)
+                    assertEquals(expected, result, "$name $debug $entry")
+                    assertTrue(unwinds > 0 && maxRefs > 0, "$name $debug $entry")
+                }
+            }
+        }
+    }
+
+    /**
+     * [locals] 個の struct のローカルを作り、[sites] 個の待ち点を並べ、待ち点 k の後で `readAfter(k)` のローカルを読む `run`（7 を返す）
+     */
+    private fun manyDeadRefs(locals: Int, sites: Int, readAfter: (Int) -> IntRange): ByteArray {
+        val sb = StringBuilder()
+        sb.append("(module (type %s (struct (field i32))) (import \"w\" \"wait\" (func %wait (result i32)))\n")
+        sb.append("(func (export \"run\") (result i32)\n")
+        repeat(locals) { sb.append("(local (ref null %s))") }
+        sb.append('\n')
+        repeat(locals) { sb.append("(local.set $it (struct.new %s (i32.const 1)))") }
+        sb.append('\n')
+        for (k in 0 until sites) {
+            sb.append("(drop (call %wait))")
+            for (i in readAfter(k)) sb.append("(drop (struct.get %s 0 (local.get $i)))")
+            sb.append('\n')
+        }
+        sb.append("(i32.const 7)))")
+        return wat(sb.toString())
+    }
+
+    @Test
+    fun `待ち点ごとの生存と、nullにする集合の大きさの上限を超えた関数は、今までの形に戻り、出力は決定的`() {
+        val rt = EndiveRuntime(compile = false)
+        // 待ち点 k の後で k 番目のローカルだけを読む: 待ち点 k で死んでいるのは 0 .. k-1。集合の大きさの和は約 sites² / 2（300 は上限の内、400 は外）
+        val small = manyDeadRefs(300, 300) { it..it }
+        val large = manyDeadRefs(400, 400) { it..it }
+        // 待ち点 0 の後ですべてを読み、ほかの待ち点ではすべてが死んでいる（集合は 1 つ）。待ち点の数 × 組の数（65）が上限の内か外か
+        val fewSites = manyDeadRefs(4160, 900) { if (it == 0) 0 until 4160 else IntRange.EMPTY }
+        val manySites = manyDeadRefs(4160, 1100) { if (it == 0) 0 until 4160 else IntRange.EMPTY }
+        for ((wasm, sites, expectedRefs) in listOf(Triple(small, 300, 1), Triple(large, 400, 400), Triple(fewSites, 900, 0), Triple(manySites, 1100, 4160))) {
+            val a = Asyncify.transform(wasm, setOf("w.wait")).bytes
+            assertTrue(a.contentEquals(Asyncify.transform(wasm, setOf("w.wait")).bytes), "同じ入力の出力が違う（$sites）")
+            // 最後の待ち点だけで巻き戻す
+            val (result, unwinds, maxRefs) = runUnwindingEveryWait(rt, wasm, unwindAt = { it == sites })
+            assertEquals(7L, result, "$sites")
+            assertEquals(1, unwinds, "$sites")
+            assertEquals(expectedRefs, maxRefs, "$sites")
         }
     }
 }

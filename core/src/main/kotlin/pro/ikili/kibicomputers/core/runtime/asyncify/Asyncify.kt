@@ -43,6 +43,12 @@ internal enum class AsyncifyDebug {
 
     /** 生きているローカルだけを退避し、巻き直しの入口で、戻さないローカル（参照型を除く）にごみを入れる（解析の漏れを見つけるため） */
     POISON_UNSAVED,
+
+    /**
+     * 生きているローカルだけを退避するが、待ち点ごとに死んでいる参照の元のローカルを、巻き戻しの出口で null にしない（#1092 の前の形。
+     * 出力を比べるため）
+     */
+    KEEP_DEAD_REFS,
 }
 
 /**
@@ -99,7 +105,9 @@ internal enum class AsyncifyDebug {
  * 退避するローカルは関数ごとに決まった集合（#338）: 元のローカルのうち、どれかの待ち点の後で読まれうるもの（生存解析）と、
  * 巻き直しで読む一時ローカル（待ち点の前に移したオペランドスタック、待ち点の構造の引数、やり直す呼び出しに要る引数）。
  * 参照の一時ローカルは読んだ直後に null で上書きするので、その待ち点で使っていない一時ローカルの参照は退避しない（#1059）。
- * 元のローカルは待ち点ごとに分けないので、ある待ち点で生きている参照のローカルは、ほかの待ち点でも退避する（古い参照が残りうる）。
+ * 元のローカルは待ち点ごとに分けない（並びの形は関数ごと）が、参照の元のローカルは、巻き戻しの出口で、止まった待ち点の後で死んでいるものを
+ * null にしてから積む（#1092。印 0 だけになる）。生存解析が大きすぎる関数、型を替えていない関数の null を許さない引数、大きさの上限を超えた関数では、
+ * ある待ち点で生きている参照のローカルを、ほかの待ち点でも退避する（古い参照が残りうる）。
  * 退避しないローカルは、巻き直しの後は呼ばれたときの値（引数）か 0 のまま。巻き直しの道（止まった呼び出しより前の待ち点の構造を通る）で
  * それを読んでも、ランと呼び出しを飛ばすので害はない（`if` の条件は退避した一時ローカルから読む）。
  *
@@ -382,6 +390,19 @@ private const val REWINDING = 2
  */
 private const val LIVENESS_LIMIT_WORDS = 1L shl 20
 
+/**
+ * 待ち点ごとの参照のローカルの生存（#1092）の大きさの上限: 待ち点の数 × 候補（参照型の元のローカル）の 64 個の組の数。
+ * 超えた関数は、待ち点ごとに死んでいる参照を null にしない（#1092 の前の形）。ビット集合で 512 KiB、詰める手間は 2^22 ビット。
+ * 1 つの基本ブロックに待ち点がいくつあってもよいので、[LIVENESS_LIMIT_WORDS] の頂点の上限ではこの量は抑えられない
+ */
+private const val REF_LIVENESS_LIMIT_WORDS = 1L shl 16
+
+/**
+ * 巻き戻しの出口で null にするローカルの、集合ごとの大きさの和（同じ集合の待ち点はまとめる）の上限（#1092）。
+ * 出力は 1 つにつき数バイトなので、超えなければ 1 関数で 1 MiB 未満。超えた関数は null にしない（#1092 の前の形）
+ */
+private const val DEAD_REFS_LIMIT = 1L shl 16
+
 /** [AsyncifyDebug.POISON_UNSAVED] で、戻さないローカルに入れる値 */
 private const val POISON = 0x5EADBEEF5EADBEEFL
 
@@ -486,6 +507,18 @@ private fun Sink.heapType(t: Int) {
 }
 
 private class Sig(val params: List<Int>, val results: List<Int>)
+
+/**
+ * 待ち点ごとの、参照のローカルの直後の生存（#1092）。[cand] は候補（参照型の元のローカルの番号の小さい順）、[at] は待ち点の命令ごとの、
+ * 候補の中の番号のビット集合（大きさの上限を超えたら `null`）
+ */
+private class RefLiveness(val cand: IntArray) {
+    val words = (cand.size + 63) ushr 6
+    var at: java.util.IdentityHashMap<AnnotatedInstruction, LongArray>? = java.util.IdentityHashMap()
+}
+
+/** 巻き戻しの出口で null にするローカル（#1092）。[groupOf] は待ち点 k ごとの [sets] の番号（なければ -1） */
+private class DeadRefs(val groupOf: IntArray, val sets: List<IntArray>)
 
 /** [hierarchy] で、どの参照の位置にも合うことを表す印（追えない参照型 [BOT] と、知らない参照型） */
 private const val WILD_REF = -2
@@ -1473,7 +1506,14 @@ private class Transformer(
         /** テスト用（#338）: 開いている待ち点の構造ごとの、巻き直しで要る一時ローカル（構造の直前の `keep` と構造の引数） */
         private val enclosingTemps = ArrayList<List<Int>>()
 
+        /**
+         * 書き出した待ち点の命令（k の順。#1092）。生存解析の待ち点の命令（[RefLiveness.at] の鍵）と同じもの。
+         * 畳んだ燃料の確かめでは、中の燃料切れの呼び出し
+         */
+        private val siteIns = ArrayList<AnnotatedInstruction>()
+
         private fun recordSite(ins: AnnotatedInstruction, own: List<Int>) {
+            siteIns += ins
             val sites = siteTemps ?: return
             sites += Triple(ins, enclosingTemps.flatten() + own, isYieldCall(ins))
         }
@@ -1495,8 +1535,17 @@ private class Transformer(
             labelStack += sig.results
             emitSuspendBody(body, nodes, sig.results, 0)
             labelStack.removeAt(labelStack.size - 1)
+            check(siteIns.size == siteCount) { "記録した待ち点（${siteIns.size}）と、振った番号（$siteCount）が合わない" }
             val liveAt = if (perSite == null) null else java.util.IdentityHashMap<AnnotatedInstruction, LongArray>()
-            val live = if (debug == AsyncifyDebug.SAVE_ALL) null else liveAcrossWaitPoints(liveAt)
+            // 待ち点ごとに死んでいる参照を null にする候補（#1092）: 参照型の元のローカル。ただし、型を替えていない関数の null を許さない引数は
+            // null を入れられない（ローカルの型が null を許さず、巻き直しの入口でも `ref.as_non_null` で戻す）ので除く
+            val refLive = if (debug == AsyncifyDebug.SAVE_ALL || debug == AsyncifyDebug.KEEP_DEAD_REFS) {
+                null
+            } else {
+                val cand = (0 until origLocals).filter { isRef(localTypes[it]) && !(it < sig.params.size && isNonNull(localTypes[it]) && !paramsRetyped) }
+                if (cand.isEmpty()) null else RefLiveness(cand.toIntArray())
+            }
+            val live = if (debug == AsyncifyDebug.SAVE_ALL) null else liveAcrossWaitPoints(liveAt, refLive)
             // 退避するローカル（番号の小さい順に積み、逆の順に取り出す。積むものと取り出すものは、いつもこの1つの並びから作る）。
             // 構造の引数・結果の専用ローカル（[dedicated]）は、解析が大きすぎてすべてを退避する道（`live == null`。SAVE_ALL も）でも退避しない。
             // 巻き直しで書き直してから読む（#447）ので要らず、[clearTemp] が上書きしないので、退避すると使い終わった参照が後の待ち点で積まれる（#1059）
@@ -1517,6 +1566,7 @@ private class Transformer(
                 }
             }
             val isSaved = BooleanArray(localTypes.size).also { a -> saved.forEach { a[it] = true } }
+            val deadRefs = if (live == null) null else deadRefsAtSites(refLive, isSaved)
             savedTotal += saved.size
             if (perSite != null) countPerSite(perSite, saved.size, if (live == null) null else liveAt)
             localsTotal += localTypes.size - 1
@@ -1604,7 +1654,8 @@ private class Transformer(
             out.u8(0x0F) // return
             out.u8(0x0B)
 
-            // 巻き戻し: ローカルと k を積んで、ダミーの値で戻る
+            // 巻き戻し: 止まった待ち点の後で死んでいる参照の元のローカルを null にしてから（#1092）、ローカルと k を積んで、ダミーの値で戻る
+            if (deadRefs != null) emitClearDeadRefs(out, deadRefs)
             for (i in saved) {
                 val t = localTypes[i]
                 out.u8(0x20); out.leb(i)
@@ -1647,6 +1698,66 @@ private class Transformer(
          * 書き出した待ち点の命令と、生存解析が値を入れた待ち点の命令は、同じ集合でなければならない。食い違うと、待ち点ごとの値を少なく数えて
          * 黙って狂うので、ここで断る
          */
+        /**
+         * 待ち点ごとに、その直後で死んでいる、退避する参照の元のローカル（#1092）。[RefLiveness.at] がない（解析が大きすぎる・上限を超えた）か、
+         * どの待ち点でも死んでいるものがないなら `null`（何も出さない）。生存の値のない待ち点は、null にしない（保守的）。
+         * 同じ集合の待ち点は、初めに出た順にまとめる（決定的）。集合の大きさの和が [DEAD_REFS_LIMIT] を超えたら `null`
+         */
+        private fun deadRefsAtSites(refLive: RefLiveness?, isSaved: BooleanArray): DeadRefs? {
+            val at = refLive?.at ?: return null
+            val cand = refLive.cand
+            val js = cand.indices.filter { isSaved[cand[it]] }
+            if (js.isEmpty()) return null
+            val groups = LinkedHashMap<List<Int>, Int>()
+            var total = 0L
+            val groupOf = IntArray(siteIns.size) { -1 }
+            for (k in siteIns.indices) {
+                if ((k and 0x3FF) == 0x3FF) checkpoint()
+                val bits = at[siteIns[k]] ?: continue
+                val dead = js.filter { j -> bits[j ushr 6] and (1L shl (j and 63)) == 0L }.map { cand[it] }
+                if (dead.isEmpty()) continue
+                val g = groups[dead]
+                if (g != null) {
+                    groupOf[k] = g
+                    continue
+                }
+                total += dead.size
+                if (total > DEAD_REFS_LIMIT) return null
+                groupOf[k] = groups.size
+                groups[dead] = groups.size
+            }
+            if (groups.isEmpty()) return null
+            return DeadRefs(groupOf, groups.keys.map { it.toIntArray() })
+        }
+
+        /**
+         * 巻き戻しの出口（`$unwind` の後。巻き戻しのときにしか通らない）で、止まった待ち点 k の [DeadRefs.sets] のローカルを null にする（#1092）。
+         * `local.get k; br_table` で集合ごとのブロックへ飛ぶ（死んでいるものがない待ち点は、何もしない外のブロックの後へ）。
+         * 退避するローカルはどれかの待ち点の後で生きているので、すべての待ち点で同じ集合が死んでいることはなく、分けない形は要らない。
+         * 退避の並びの形は変えない（null にしたローカルは、積む側が印 0 だけを積む）
+         */
+        private fun emitClearDeadRefs(out: Sink, d: DeadRefs) {
+            fun clear(set: IntArray) {
+                for (x in set) {
+                    out.u8(0xD0); out.heapType(localTypes[x])
+                    out.u8(0x21); out.leb(x)
+                }
+            }
+            val g = d.sets.size
+            out.u8(0x02); out.u8(0x40) // $done
+            repeat(g) { out.u8(0x02); out.u8(0x40) } // 集合ごと（内側が 0 番）
+            out.u8(0x20); out.leb(kLocal)
+            out.u8(0x0E); out.leb(d.groupOf.size)
+            for (x in d.groupOf) out.leb(if (x < 0) g else x)
+            out.leb(g)
+            for (j in 0 until g) {
+                out.u8(0x0B)
+                clear(d.sets[j])
+                out.u8(0x0C); out.leb(g - 1 - j)
+            }
+            out.u8(0x0B)
+        }
+
         private fun countPerSite(into: PerSiteLiveness, saved: Int, liveAt: Map<AnnotatedInstruction, LongArray>?) {
             val sites = siteTemps!!
             val yields = BooleanArray(sites.size) { sites[it].third }
@@ -1691,9 +1802,12 @@ private class Transformer(
          * 解析が大きすぎる（頂点の数 × ローカルの数が [LIVENESS_LIMIT_WORDS] の 64 倍を超える）と `null`（すべてを退避する）。
          * どちらに切り替えるかは入力だけで決まる（決定的。`Instrumentation.VERSION`）
          *
-         * [liveAt] はテスト用（#338。[PerSiteLiveness]）: 渡すと、待ち点の命令ごとの直後の生存を入れる
+         * [liveAt] はテスト用（#338。[PerSiteLiveness]）: 渡すと、待ち点の命令ごとの直後の生存を入れる。
+         * [refLive] を渡すと、待ち点の命令ごとの直後の、候補の参照のローカルの生存を入れる（#1092。本番でも使う）。
+         * 待ち点の数 × 候補の組の数が [REF_LIVENESS_LIMIT_WORDS] を超えたら [RefLiveness.at] を `null` にする。
+         * 戻り値が `null` のときは [RefLiveness.at] を使わない
          */
-        private fun liveAcrossWaitPoints(liveAt: MutableMap<AnnotatedInstruction, LongArray>? = null): BooleanArray? {
+        private fun liveAcrossWaitPoints(liveAt: MutableMap<AnnotatedInstruction, LongArray>? = null, refLive: RefLiveness? = null): BooleanArray? {
             val n = list.size
             val nl = origLocals
             if (n == 0 || list[n - 1].opcode() != OpCode.END) return null
@@ -1872,6 +1986,7 @@ private class Transformer(
                     if (isWaitInstruction(ops[i], i)) {
                         for (w in 0 until words) result[w] = result[w] or tmp[w]
                         liveAt?.put(list[i], tmp.copyOf())
+                        if (refLive != null) packRefLiveness(refLive, list[i], tmp)
                     }
                     val x = localOperand(i, ops[i]) ?: continue
                     val bit = 1L shl (x and 63)
@@ -1880,6 +1995,23 @@ private class Transformer(
                 }
             }
             return BooleanArray(nl) { result[it ushr 6] and (1L shl (it and 63)) != 0L }
+        }
+
+        /** 待ち点の命令 [ins] の直後の生存 [live]（元のローカルの番号のビット集合）を、候補の中の番号に詰めて [refLive] に入れる（#1092） */
+        private fun packRefLiveness(refLive: RefLiveness, ins: AnnotatedInstruction, live: LongArray) {
+            val at = refLive.at ?: return
+            if ((at.size + 1).toLong() * refLive.words > REF_LIVENESS_LIMIT_WORDS) {
+                refLive.at = null
+                return
+            }
+            if ((at.size and 0x3FF) == 0x3FF) checkpoint()
+            val cand = refLive.cand
+            val packed = LongArray(refLive.words)
+            for (j in cand.indices) {
+                val x = cand[j]
+                if (live[x ushr 6] and (1L shl (x and 63)) != 0L) packed[j ushr 6] = packed[j ushr 6] or (1L shl (j and 63))
+            }
+            at[ins] = packed
         }
 
         /** [a] の重複を除く（順番は問わない。箱に入れずに、小さな配列のまま） */
