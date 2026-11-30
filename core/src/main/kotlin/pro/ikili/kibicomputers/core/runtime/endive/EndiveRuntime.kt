@@ -110,6 +110,8 @@ import run.endive.wasm.WasmModule as EndiveModule
 public class EndiveRuntime internal constructor(
     /** `false` ならコンパイルせずインタプリタで動かす（テストで、インタプリタとの結果を比べるため） */
     private val compile: Boolean,
+    /** [MAX_COMPILE_RETRIES] 回を超えるやり直しの手間の上限（[MAX_RETRY_WORK]）。テストで小さくして、読み込みの経路で上限に当てる */
+    private val maxRetryWork: Long = MAX_RETRY_WORK,
     /** コンパイルのやり直しの時間を測る時計（ナノ秒）。テストで差し替える。既定は、呼んだスレッドの CPU 時間（[defaultCompileClock]） */
     private val clock: () -> Long = defaultCompileClock(),
 ) : WasmRuntime {
@@ -132,7 +134,8 @@ public class EndiveRuntime internal constructor(
 
     /**
      * [timeLeftNanos] は、呼んだ側の読み込みの時間の上限の残り。[MAX_COMPILE_RETRIES] 回を超えるコンパイルのやり直しを、
-     * その半分（から、このモジュールのパースと検証に使った時間を引いたもの）と [COMPILE_RETRY_BUDGET_NANOS] の小さい方に収める（[retryBudget]。#446）
+     * その半分（から、このモジュールのパースと検証に使った時間を引いたもの）と [COMPILE_RETRY_BUDGET_NANOS] の小さい方に収める（[retryBudget]。#446。
+     * SIMD を使う関数があるモジュールだけ。ないモジュールは時計に左右されず、手間の上限 [MAX_RETRY_WORK] だけで止める。#1109）
      */
     @Throws(WasmLoadException::class)
     override fun load(bytes: ByteArray, timeLeftNanos: Long): WasmModule = load(bytes, timeLeftNanos, Long.MAX_VALUE)
@@ -222,9 +225,16 @@ public class EndiveRuntime internal constructor(
      * JVM のメソッドの上限を超える関数は、いつも [InterpreterFallback.FAIL] でコンパイルし、失敗の例外から大きすぎる関数を読み取って足し、
      * やり直す（[compileWithFallback]。#446）。Endive の自動の切り替え（`SILENT`）は、大きすぎる関数を 1 つ見つけるたびにモジュール全体を
      * 作り直し、その回数を数えられず止められもしない（ADR 0750）ので使わない（#1109）。
-     * [budgetNanos] は、[MAX_COMPILE_RETRIES] 回を超えるやり直しに掛ける時間の上限（[retryBudget]）。回数の上限は、コンパイルする命令の数の
-     * 合計（[MAX_RETRY_INSTRUCTIONS]。[compileInstructions]）でも決める。[maxCompileWork] はコンパイルの手間の上限
+     * [MAX_COMPILE_RETRIES] 回を超えるやり直しは、コンパイルの手間の合計（[MAX_RETRY_WORK]。[compileCost]）に収まるときだけ行う。
+     * この上限は時計に頼らず、同じバイト列ならいつも同じ回数で止まる。[budgetNanos]（[retryBudget]）の CPU 時間の予算は、SIMD を使う関数が
+     * あるモジュールにだけ掛ける（#446。#1109 の前に自動の切り替え（`SILENT`）で読んでいた SIMD のないモジュールは、時計に左右されなかったので、
+     * 今も掛けない。時間は手間の上限で抑える）。[maxCompileWork] はコンパイルの手間の上限
      * （#1079。SIMD を使う関数を決めた後、コンパイルの前に [CompileWork] で見積もる）。
+     *
+     * #1109 の前は、SIMD のないモジュールは `SILENT` の 1 回の `compileModule` の中で、大きすぎる関数がいくつあっても全部その関数だけを
+     * インタプリタに回し、ほかをコンパイルしていた。今は、やり直しが [MAX_COMPILE_RETRIES] 回を超えて手間の上限に当たると、モジュール全体を
+     * インタプリタで動かす（1 回のコンパイルの手間が約 8 億（命令の数なら約 160 万）を超え、大きすぎる関数が 4 つ以上あるモジュールなど。
+     * 速度は落ちるが、読み込みの時間とコンパイル用のスレッドの占有は抑える。ADR 0029）。
      *
      * ただし、例外処理（タグ）を使うモジュールでは、関数ごとにインタプリタとコンパイルしたコードを混ぜない
      * （混ぜると、Lua のコルーチンの戻り値が欠けるなど、結果が変わった。#341）。1つでもコンパイルできない関数があれば、
@@ -252,9 +262,11 @@ public class EndiveRuntime internal constructor(
         if (maxCompileWork != Long.MAX_VALUE) CompileWork.check(module, simd, maxCompileWork)
         val imported = module.importSection().count(ExternalType.FUNCTION)
         val defined = imported until imported + module.codeSection().functionBodies().size
-        val instructions = compileInstructions(module, simd)
+        // SIMD のないモジュールは、#1109 の前に時計に左右されなかった経路なので、CPU 時間の予算を掛けず、手間の上限だけで止める
+        val timeBudget = if (simd.isEmpty()) Long.MAX_VALUE else budgetNanos
+        val cost = lazy { compileCost(module, simd, maxRetryWork) }
         val result = compileWithFallback(
-            simd, mixable, defined, { largeFunctions(module) }, clock, budgetNanos, label, describe, instructions,
+            simd, mixable, defined, { largeFunctions(module) }, clock, timeBudget, label, describe, cost::value, maxRetryWork,
         ) { interpreted ->
             // メソッドの名前から関数の番号を読むので、名前の付け方を固定する（既定。func_<番号>）
             val builder = MachineFactoryCompiler.builder(module).withMethodPrefixer(MethodPrefixer.defaultPrefixer())
@@ -337,18 +349,26 @@ public class EndiveRuntime internal constructor(
         internal const val COMPILE_RETRY_BUDGET_NANOS: Long = 4_000_000_000L
 
         /**
-         * [MAX_COMPILE_RETRIES] 回を超えるやり直しの前に見る、1 回の読み込みでコンパイルする命令の数の合計の上限（#1109）。
-         * 1 回のコンパイルは、インタプリタに回した関数を除くモジュール全体を作り直すので、命令の数（[compileInstructions]）×
+         * [MAX_COMPILE_RETRIES] 回を超えるやり直しの前に見る、1 回の読み込みのコンパイルの手間の合計の上限（#1109）。
+         * 1 回のコンパイルは、インタプリタに回した関数を除くモジュール全体を作り直すので、1 回の手間（[compileCost]）×
          * コンパイルの回数で数える。次のやり直しで超えるなら、やり直さずにモジュール全体をインタプリタで動かす。
          * [COMPILE_RETRY_BUDGET_NANOS] と違って、サーバーの混み具合で結果が変わらない（結果は `ProgramCache` で共有されて残る。ADR 0750 の (C)）。
-         * 手元（温まった JVM）で、約 90 万命令（大きすぎる関数 5 つを含む。`EndiveCompilerTest`）のコンパイル 1 回が約 0.4 秒（1 命令 約 0.5 マイクロ秒）
-         * だったので、この上限でおよそ 4 秒（[COMPILE_RETRY_BUDGET_NANOS] と同じ）になる。仮の値（#251）
+         * 単位は [CompileWork] と同じ（温まった JVM でだいたい 1 ナノ秒）。この上限でおよそ 4 秒（[COMPILE_RETRY_BUDGET_NANOS] と同じ）になる。
+         * 温まっていない JVM（2〜3 倍遅い）では 8〜12 秒になりうるので、時計を見ない経路（SIMD のないモジュール）では、読み込みの時間の上限
+         * （`LoadDeadline`）に先に当たって読み込みが断られることがある（#1109 の前の `SILENT` は上限がなく、もっと長くかかった）。仮の値（#251）
          */
-        internal const val MAX_RETRY_INSTRUCTIONS: Long = 8_000_000L
+        internal const val MAX_RETRY_WORK: Long = 4_000_000_000L
 
         /**
-         * 1 回のコンパイルで Endive が作る関数の命令の数の合計（[compileWithFallback] の回数の上限に使う。#1109）。
-         * 初めからインタプリタに回す関数（[interpreted]。SIMD を使う関数）は数えない。やり直しで足す関数の分は減らさない（多めに数える）
+         * [compileCost] で、命令 1 つのコンパイル（解析と emit。型の追跡は [CompileWork] で別に数える）の手間を数える単位。
+         * 手元（温まった JVM）で、約 90 万命令（大きすぎる関数 5 つを含む。`EndiveCompilerTest`）のコンパイル 1 回が約 0.4 秒だったので、
+         * 1 命令あたり約 0.5 マイクロ秒。仮の値（#251）
+         */
+        internal const val RETRY_WORK_PER_INSTRUCTION: Long = 500L
+
+        /**
+         * 1 回のコンパイルで Endive が作る関数の命令の数の合計。初めからインタプリタに回す関数（[interpreted]。SIMD を使う関数）は数えない。
+         * やり直しで足す関数の分は減らさない（多めに数える）
          */
         internal fun compileInstructions(module: EndiveModule, interpreted: Set<Int>): Long {
             val imported = module.importSection().count(ExternalType.FUNCTION)
@@ -356,6 +376,18 @@ public class EndiveRuntime internal constructor(
             var total = 0L
             for (i in bodies.indices) if (i + imported !in interpreted) total += bodies[i].instructions().size
             return total
+        }
+
+        /**
+         * 1 回のコンパイルの手間（[compileWithFallback] の回数の上限に使う。#1109）。命令の数（[compileInstructions]）× [RETRY_WORK_PER_INSTRUCTION] に、
+         * 型の大きさ・スタックの高さ・ローカル変数の数の軸の見積もり（[CompileWork.estimate]。#1079）を足す。命令は少ないが
+         * [CompileWork] の手間が大きいモジュール（読み込みの上限 `maxCompileWork` に近い、1 回 0.4 秒ほどのもの）でも、回数が時間の上限に収まるようにする。
+         * [limit] を超えたら、そこでやめて [limit] を超える値を返す
+         */
+        internal fun compileCost(module: EndiveModule, interpreted: Set<Int>, limit: Long = MAX_RETRY_WORK): Long {
+            val base = compileInstructions(module, interpreted) * RETRY_WORK_PER_INSTRUCTION
+            if (base > limit) return base
+            return base + CompileWork.estimate(module, interpreted, limit).coerceAtMost(limit + 1)
         }
 
         /**
@@ -386,9 +418,9 @@ public class EndiveRuntime internal constructor(
          *
          * 特定できた分と特定できない分を合わせたやり直しが [MAX_COMPILE_RETRIES] 回に達するまでは、時間を見ずにやり直す
          * （#446 の前と同じ。コンパイルは最大 4 回）。それを超えるやり直しは、それまでのコンパイルの時間の合計（特定できない失敗の分も含む）に
-         * 1回の最大を足して [budgetNanos]（既定は [COMPILE_RETRY_BUDGET_NANOS]。[retryBudget]）を超えず、しかもコンパイルの回数 × [instructions]
-         * （1 回のコンパイルの命令の数。[compileInstructions]）が [MAX_RETRY_INSTRUCTIONS] を超えないときだけ行う（#1109。後者は時計に頼らず、
-         * 同じモジュールならいつも同じ回数で止まる）。特定できた分と特定できない分は別々に数える
+         * 1回の最大を足して [budgetNanos]（既定は [COMPILE_RETRY_BUDGET_NANOS]。[retryBudget]。`Long.MAX_VALUE` なら時間は見ない）を超えず、
+         * しかもコンパイルの回数 × [compileCost]（1 回のコンパイルの手間。#1109。最初に必要になったときに 1 回だけ呼ぶ）が [maxRetryWork]
+         * を超えないときだけ行う（後者は時計に頼らず、同じモジュールならいつも同じ回数で止まる）。特定できた分と特定できない分は別々に数える
          * （特定できない分の枠は、特定できた分で減らない）。
          *
          * [defined] は定義した関数の番号の範囲（import を含めた番号）。[clock] はナノ秒の時刻（このスレッドで呼ぶ。既定は [defaultCompileClock]。
@@ -406,7 +438,8 @@ public class EndiveRuntime internal constructor(
             budgetNanos: Long = COMPILE_RETRY_BUDGET_NANOS,
             label: () -> String = { "WASM" },
             describe: (Set<Int>) -> String = { describeFunctions(it) },
-            instructions: Long = 0L,
+            compileCost: () -> Long = { 0L },
+            maxRetryWork: Long = MAX_RETRY_WORK,
             compile: (Set<Int>) -> T,
         ): Fallback<T>? {
             val interpreted = LinkedHashSet(simd)
@@ -415,6 +448,7 @@ public class EndiveRuntime internal constructor(
             var unidentified = 0
             var spent = 0L
             var longest = 0L
+            var cost = -1L
             while (true) {
                 val start = clock()
                 val failure = try {
@@ -451,19 +485,19 @@ public class EndiveRuntime internal constructor(
                 // #446 の前から許していた回数までは、時間も命令の数も見ない
                 val retries = identified + unidentified
                 // 次のやり直しで、コンパイルは retries + 2 回になる（#1109）
-                val tooMuch = retries >= MAX_COMPILE_RETRIES && (retries + 2) * instructions > MAX_RETRY_INSTRUCTIONS
+                val tooMuch = retries >= MAX_COMPILE_RETRIES && (retries + 2) * (if (cost >= 0) cost else compileCost().also { cost = it }) > maxRetryWork
                 val tooSlow = retries >= MAX_COMPILE_RETRIES && spent + longest > budgetNanos
                 val id = tooLargeFunction(failure, defined)?.takeIf { it !in interpreted }
                 if (id != null) {
                     if (identified >= MAX_IDENTIFIED_RETRIES) return giveUp(failure, "（大きすぎる関数が多すぎる）")
-                    if (tooMuch) return giveUp(failure, "（やり直すとコンパイルする命令が多すぎる）")
+                    if (tooMuch) return giveUp(failure, "（やり直すとコンパイルの手間が大きすぎる）")
                     if (tooSlow) return giveUp(failure, "（やり直すと時間がかかりすぎる）")
                     identified++
                     interpreted += id
                 } else {
                     val next = (candidates ?: largeFunctions().also { candidates = it }).firstOrNull { it !in interpreted }
                     if (unidentified >= MAX_COMPILE_RETRIES || next == null) return giveUp(failure, "")
-                    if (tooMuch) return giveUp(failure, "（やり直すとコンパイルする命令が多すぎる）")
+                    if (tooMuch) return giveUp(failure, "（やり直すとコンパイルの手間が大きすぎる）")
                     if (tooSlow) return giveUp(failure, "（やり直すと時間がかかりすぎる）")
                     unidentified++
                     interpreted += next
