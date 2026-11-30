@@ -74,10 +74,11 @@ class GcLoadCommandTest {
                 assertTrue(m.runtimes.getValue(pid).program.fuelYield, "燃料切れを待ち点にできない形で読み込まれた")
             }
             val r = Run(h, m, pid)
+            var ticks = 0
             eventually(60_000, "条件がそろわない: $args") {
                 h.scheduler.tick()
-                val state = m.stateOf(pid)
-                if (state.isTerminal) throw AssertionError("gc ${args.joinToString(" ")} が終わった: $state")
+                ticks++
+                if (m.stateOf(pid).isTerminal) throw endedEarly(h, m, pid, args, ticks)
                 until(r)
             }
             check(r)
@@ -91,6 +92,51 @@ class GcLoadCommandTest {
                 m.stateOf(pid).isTerminal
             }
         }
+    }
+
+    /**
+     * 途中で終わったプロセスの、終わり方の手がかりを集めた失敗（#1107）。CI で 1 回だけ `CRASHED` で落ち、理由が出なかったので、
+     * カーネルが書いた理由（`crashReason`）・終了コード・メモリの断り・数え直しの数え口をメッセージに入れ、最後の例外（`lastError`）を cause に付ける。
+     * `crashReason` は `internal error (…)` のように例外のメッセージを捨てるので、cause がないとカーネルの `check` の失敗やホストの
+     * `OutOfMemoryError`・`StackOverflowError` を見分けられない。
+     * プロセスの表と runtime（素の HashMap）はカーネルロックで守られているので、ロックの中で読む。`crashReason` も終わる前にロックの中で書かれるので、
+     * 終わりを見た後にロックを取れば見える。`exec` で起こした親のないプロセスは自動では刈り取られないが、runtime がなくても失敗を作れるようにする
+     */
+    private fun endedEarly(h: Harness, m: Machine, pid: Int, args: List<String>, ticks: Int): AssertionError {
+        val s = h.scheduler
+        var cause: Throwable? = null
+        val detail = m.lock.withLockValue {
+            val p = m.kernel.processes[pid]
+            val rt = m.runtimes[pid]
+            cause = rt?.lastError
+            buildString {
+                append(p?.state ?: "プロセスなし（刈り取られた）")
+                append("（終了コード: ").append(p?.exitCode)
+                if (rt == null) {
+                    append("、runtime なし（刈り取られた）")
+                } else {
+                    append("、理由: ").append(rt.crashReason)
+                    append("、最後の例外: ").append(rt.lastError?.let { "${it.javaClass.name}: ${it.message}" })
+                    append("、grow を断った段: ").append(rt.memoryGrowRefusal)
+                    append("、commit を断った段: ").append(rt.memoryCommitRefusal)
+                    append("、確保を最後に断った段: ").append(rt.memory.lastRefusal)
+                    append("、プロセスの使用: ").append(rt.memory.usedBytes)
+                    append("、プロセスの残り: ").append(rt.memory.remainingBytes)
+                }
+                append("、マシンの RAM の使用: ").append(m.memoryAccount.usedBytes).append(" / ").append(m.memoryAccount.limitBytes)
+                append("、tick: ").append(ticks)
+                append("、数え直し: ").append(s.gcRecounts.get()).append("（台: ").append(m.gcRecountCount).append("）")
+                append("、手間: ").append(s.gcRecountWork.get())
+                append("、放した量: ").append(s.gcRecountReleased.get())
+                append("、失敗: ").append(s.gcRecountFailures.get())
+                append("、見送り: ").append(s.gcRecountDeferrals.get())
+                append("、返した: ").append(s.gcRecountParks.get())
+                append("、区切り: ").append(s.gcRecountSlices.get())
+                append("、燃料切れの巻き戻し: ").append(m.fuelUnwindCount)
+                append("）")
+            }
+        }
+        return AssertionError("gc ${args.joinToString(" ")} が終わった: $detail", cause)
     }
 
     @Test

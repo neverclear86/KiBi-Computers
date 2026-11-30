@@ -104,34 +104,35 @@ val serialTestClasses: Set<String> = (
     ).toSet()
 
 // 組の釣り合いのために、時間のかかるクラスの時間（秒。目安なので、ずれても組の漏れは起きない）。
-// 2026-11-29 に main の 063685e6（#1012・#1016・#1019 の後）で測った値（#1000）。Windows の手元で、CI と同じ
-// `:core:test -Pkibi.test.shard=k/4 -Pkibi.test.forks=1 --rerun :core:testSerial --rerun` を k = 1..4 の順に 1 本ずつ回し、
-// XML（build/test-results/test と testSerial）の testsuite の time をトップレベルのクラスごとに足した値を、2 回の通し（古い一覧の組と
-// 新しい一覧の組）で平均した。直列の組のクラスも CI の組の時間に入るので、一覧に入れる。1 つの JVM の中では最初に WASM（lua.wasm など）を
-// 読んだクラスがコンパイルの費用を払うので、組の中身が変わると数秒ずれる（BasicCommandsTest は 16 秒と 9 秒、StackExhaustionLockTest は
-// 102 秒と 126 秒だった）。上位 20 クラスを入れる（LuaShrinkReallocTest・LuaCoroutineRestoreTest・ComponentExecTest は 3〜7 秒になったので外した）
+// 2026-11-30 に、Linux の CI（main の push の run の core-test。組ごとに `:core:test -Pkibi.test.shard=k/4 -Pkibi.test.forks=1`）で
+// 測った値（#1000）。PR #1105 の後の main の 13 回（run 46273782267〜46325561996。a336809a〜1952443f）の artifact
+// `test-timings-core-<k>-attempt-<n>` を `node .github/scripts/core-test-timings.mjs aggregate <dir>` でまとめ、クラスごとの秒数の
+// 中央値を整数秒に丸めた。平均にしないのは、StackExhaustionLockTest が run によって 61〜201 秒と揺れる（約 75〜100 秒と約 200 秒の
+// 2 つの山）ため。直列の組のクラスも CI の組の時間に入るので、一覧に入れる。1 つの JVM の中では最初に WASM（lua.wasm など）を読んだ
+// クラスがコンパイルの費用を払うので、組の中身が変わると数秒ずれる。上位 20 クラスを入れる（21 位から下は 5.3 秒以下で差がほとんどない。
+// 全クラスを LPT で配る形は、run を半分に分けて確かめたときに、上位 20 より組の差が開いた）。測り直すときも、Windows の手元ではなく
+// CI の artifact を 5 回以上集めて中央値を取る（Windows の手元では DiskFileSystemStackExhaustionTest が 76 秒と、Linux の 3 倍以上になる）
 val heavyTestClassSeconds = mapOf(
-    "kernel.StackExhaustionLockTest" to 114,
-    "kernel.vfs.DiskFileSystemStackExhaustionTest" to 76,
-    "kernel.vfs.TmpFileSystemTreeStackExhaustionTest" to 43,
-    // #338 で、燃料の確かめを畳む形の巻き戻し（lua.wasm を燃料 20,000 ごとに巻き戻す。約 3,800 回）を足したので、手元で 36 秒（上の 063685e6 の測定は 14 秒）
-    "runtime.asyncify.AsyncifyLivenessTest" to 36,
-    "kernel.LuaKibiApiTest" to 25,
-    "kernel.AsyncFuelP2Test" to 22,
-    "runtime.component.ComponentLoaderTest" to 21,
-    "kernel.ShellTest" to 17,
-    "kernel.AsyncFuelTest" to 16,
-    "kernel.ComponentStackExhaustionLockTest" to 14,
-    "kernel.BasicCommandsTest" to 12,
-    "kernel.InstantiateStackExhaustionKernelTest" to 11,
-    "device.ScreenDeviceBudgetTest" to 10,
-    "kernel.LuaTermFsKeysTest" to 9,
+    "kernel.StackExhaustionLockTest" to 91,
+    "kernel.vfs.TmpFileSystemTreeStackExhaustionTest" to 26,
+    "runtime.component.ComponentLoaderTest" to 23,
+    "kernel.vfs.DiskFileSystemStackExhaustionTest" to 21,
+    "runtime.asyncify.AsyncifyLivenessTest" to 16,
+    "kernel.ShellTest" to 16,
+    "kernel.AsyncFuelTest" to 14,
+    "kernel.AsyncFuelP2Test" to 14,
+    "kernel.LuaKibiApiTest" to 12,
+    "device.ScreenDeviceBudgetTest" to 12,
+    "kernel.ComponentStackExhaustionLockTest" to 11,
+    "kernel.LuaTermFsKeysTest" to 10,
+    "kernel.BasicCommandsTest" to 9,
     "runtime.endive.EndiveCompilerTest" to 9,
+    "kernel.LuaParallelScaleTest" to 9,
     "kernel.LuaKibiApiRestoreTest" to 8,
-    "kernel.LuaParallelScaleTest" to 8,
-    "kernel.ViEditorTest" to 8,
-    "kernel.ComponentProcessTest" to 7,
-    "wasi.p1.WasiP1PowerTest" to 7,
+    "runtime.asyncify.AsyncifyGcTest" to 8,
+    "kernel.InstantiateStackExhaustionKernelTest" to 7,
+    "kernel.ComponentProcessTest" to 6,
+    "kernel.LuaCoroutineRestoreTest" to 5,
 ).mapKeys { "pro.ikili.kibicomputers.core.${it.key}" }
 
 // -Pkibi.test.shard=k/N（1 ≤ k ≤ N）。書式の誤りは構成の段階で落とす（黙って全部や 0 件を回さない）
