@@ -1099,8 +1099,18 @@ internal class GcAllocations(private val budget: WasmTableBudget?) {
     fun recountEpoch(): Long = epoch
 
     /**
+     * [allocate] と同じだが、断ったときは、そのときの勘定の手がかり（[describe]）を返す（#1107）。数えたら `null`。
+     * 断ったかどうかの判定と手がかりを同じロックの中で読むので、このプロセスの欄（数えている量・前借り・きっかけの量など）は
+     * 断った時点のものと一致する（別々に呼ぶと、間に別のスレッドの確保・数え直しが入りうる）。ただし「残り」は
+     * マシン全体の空きから計算するので、同じマシンのほかのプロセスが同時に確保・返却していれば、断った時点とずれる
+     */
+    @Synchronized
+    fun allocateOrDescribe(bytes: Long): String? = if (allocate(bytes)) null else describe()
+
+    /**
      * 今の勘定の手がかり（#1107。確保を断ったときのトラップのメッセージに入れる）。断った理由が、数え直しが当たらなかったのか、
-     * 当たったが下がらなかったのか、断ったときの残りがいくらだったのかを、後から見分けられるようにする
+     * 当たったが下がらなかったのか、断ったときの残りがいくらだったのかを、後から見分けられるようにする。
+     * 「残り」はマシン全体の空きから計算するので、ほかのプロセスの確保・返却で、読んだ直後に変わりうる（概算の手がかり）
      */
     @Synchronized
     fun describe(): String =
@@ -1409,7 +1419,7 @@ private fun arrayBoundsTrap(e: Throwable): WasmTrapException =
 private fun outOfMemory(e: RamExhausted): WasmTrapException = WasmTrapException(WasmTrapKind.OUT_OF_MEMORY, e.message ?: "out of memory", e)
 
 /**
- * GC のオブジェクト（[bytes] バイト）を RAM に数えられなかったトラップ（#939）。[state] は断った直後の勘定（[GcAllocations.describe]。#1107）。
+ * GC のオブジェクト（[bytes] バイト）を RAM に数えられなかったトラップ（#939）。[state] は断ったときの勘定（[GcAllocations.allocateOrDescribe]。#1107。「残り」だけは同じマシンのほかのプロセスでずれうる）。
  * メッセージはテスト・ログ用（`ProcessRuntime.lastError`）で、コンソールの理由（`crashReason`）はトラップの種類から作る
  */
 private fun gcOutOfMemory(bytes: Long, state: String): WasmTrapException =
@@ -2014,7 +2024,7 @@ private class EndiveWasmInstance(override val module: EndiveWasmModule, private 
     /** GC のオブジェクトを作る前に、[bytes] バイトを RAM に数える（`kibi.gc_alloc`。#939）。数えられなければ [WasmTrapKind.OUT_OF_MEMORY] のトラップ */
     fun gcAllocate(bytes: Long) {
         val gc = checkNotNull(gcAllocations) { "GC のオブジェクトの勘定がない" }
-        if (!gc.allocate(bytes)) throw gcOutOfMemory(bytes, gc.describe())
+        gc.allocateOrDescribe(bytes)?.let { throw gcOutOfMemory(bytes, it) }
     }
 
     /** export の関数（名前ごとに1回だけ引く） */
