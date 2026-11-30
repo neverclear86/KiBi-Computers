@@ -19,7 +19,6 @@ import pro.ikili.kibicomputers.core.runtime.WasmInstance
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.WasmModule
-import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmValueType
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelInjector
@@ -343,23 +342,22 @@ class AsyncifyLivenessTest {
     )
 
     @Test
-    fun `待ち点の後で読まない参照型のローカルは、nullでなくても積まないので巻き戻せる`() {
-        // 参照は退避できない（巻き戻しで null でなければ trap。ADR 0329）。生きていなければ確かめもしない
+    fun `待ち点の後で読まない参照型のローカルは、積まない`() {
+        // 生きていなければ退避しない。すべて退避する今までの形では、関数の参照も番号で退避して戻す（#1090。前は null でない参照で trap した）
         val dead = refModule("(ref.func ${'$'}run)", "(i32.const 1)")
         assertEquals(0, Asyncify.transform(dead, setOf("w.wait")).maxLocals)
-        for (debug in listOf(AsyncifyDebug.NONE, AsyncifyDebug.POISON_UNSAVED)) assertEquals(42L, runWithWait(dead, debug), "$debug")
-        // すべて退避する今までの形では、生きていなくても null でない参照で trap する
-        assertThrows<WasmTrapException> { runWithWait(dead, AsyncifyDebug.SAVE_ALL) }
+        for (debug in AsyncifyDebug.entries) assertEquals(42L, runWithWait(dead, debug), "$debug")
     }
 
     @Test
-    fun `待ち点の後で読む参照型のローカルは、nullなら戻し、nullでなければ巻き戻しでtrapする`() {
+    fun `待ち点の後で読む関数の参照のローカルは、nullでもnullでなくても戻す`() {
         val liveNull = refModule("(ref.null func)", "(ref.is_null (local.get ${'$'}r))")
         assertEquals(1, Asyncify.transform(liveNull, setOf("w.wait")).maxLocals)
         for (debug in AsyncifyDebug.entries) assertEquals(42L, runWithWait(liveNull, debug), "$debug")
 
+        // #1090 の前は、null でない関数の参照は巻き戻しで trap した
         val liveFunc = refModule("(ref.func ${'$'}run)", "(ref.is_null (local.get ${'$'}r))")
-        for (debug in AsyncifyDebug.entries) assertThrows<WasmTrapException>("$debug") { runWithWait(liveFunc, debug) }
+        for (debug in AsyncifyDebug.entries) assertEquals(41L, runWithWait(liveFunc, debug), "$debug")
     }
 
     // --- call_ref（#923） ---
@@ -378,44 +376,24 @@ class AsyncifyLivenessTest {
         """.trimIndent(),
     )
 
-    private fun assertRejected(wasm: ByteArray, vararg parts: String) {
-        for (debug in AsyncifyDebug.entries) {
-            val e = assertThrows<AsyncifyUnsupported>("$debug") { Asyncify.transform(wasm, setOf("w.wait"), debug = debug) }
-            for (part in parts) assertTrue(e.message!!.contains(part), "$debug: ${e.message}")
-        }
-    }
 
     @Test
-    fun `止まりうるcall_refは、変換で断る`() {
-        // Issue の例。参照を一時ローカルに移すと funcref になって検証に通らず、参照の型にしても巻き戻しで必ず trap する（null でない参照は退避できない）
+    fun `止まりうるcall_refは、待ち点にして巻き戻して巻き直す`() {
+        // #923 の Issue の例。#923 では断っていた（参照を退避できなかった）。#1090 から、関数の参照を番号で退避して、同じ関数を呼び直す
+        // （外の型の call_ref と、動かす確かめのほかの形は AsyncifyCallRefTest）
         val wasm = callRefModule("(func (export \"run\") (result i32) (call_ref ${'$'}v_i (ref.func ${'$'}wait)))")
         EndiveRuntime().load(wasm)
-        assertRejected(wasm, "止まりうる関数 #2（export run） の中", "止まりうる call_ref")
-        // 燃料の計測コードの挿入と燃料切れの待ち点化を通す読み込み（exec の経路）も、変換できない理由を持って断る
-        val e = assertThrows<WasmLoadException> { Program.loadMetered(EndiveRuntime(), wasm, null, setOf("w.wait")) }
-        val reason = Program.unsuspendableReason(e)
-        assertTrue(reason?.contains("call_ref") == true, e.message)
-        // 止まりうる import がなければ、止まりうる関数がないので断らない（#384）
+        for (debug in AsyncifyDebug.entries) assertEquals(41L, runWithWait(wasm, debug), "$debug")
+        // exec の経路（燃料の計測コードの挿入と燃料切れの待ち点化）も、段1で読み込める
+        val program = Program.loadMetered(EndiveRuntime(), wasm, null, setOf("w.wait"))
+        assertTrue(program.fuelYield, program.fuelYieldRejection)
+        // 止まりうる import がなければ、止まりうる関数がない（#384）
         assertEquals(0, Asyncify.transform(wasm, emptySet()).instrumented)
-    }
-
-    @Test
-    fun `外の型のcall_refも、変換で断る`() {
-        // 型 $v_l は、このモジュールの中では止まりうる関数の型でない。外の型（#757）に入れると、止まりうる call_ref になる
-        val wasm = callRefModule("(func (export \"run\") (result i64) (call_ref ${'$'}v_l (ref.func ${'$'}seven)))")
-        val external = setOf(Asyncify.Signature(emptyList(), listOf(0x7E)))
-        val prepared = Asyncify.prepare(wasm)
-        // 解析は断らない（コンポーネントは解析を不動点まで回す）
-        assertEquals(setOf("run"), prepared.analyze(emptySet(), external).suspendableExports)
-        val e = assertThrows<AsyncifyUnsupported> { prepared.transform(emptySet(), external) }
-        assertTrue(e.message!!.contains("止まりうる関数 #2（export run） の中") && e.message!!.contains("止まりうる call_ref"), e.message)
-        // 外の型がなければ、止まりうる関数がない
-        assertEquals(0, prepared.transform(emptySet()).instrumented)
     }
 
     /**
      * [wasm] をすべてのデバッグの切り替えで変換でき、出力が検証に通る（待ち点をまたぐ関数の参照は、正確な型の一時ローカルに移す。#1059。
-     * 退避はできないので、null でない参照を持ったまま巻き戻すと trap する。動かす確かめは AsyncifyGcTest）
+     * 巻き戻しでは関数の番号で退避する。#1090。動かす確かめは AsyncifyGcTest・AsyncifyCallRefTest）
      */
     private fun assertConverts(wasm: ByteArray) {
         for (debug in AsyncifyDebug.entries) {
@@ -496,8 +474,9 @@ class AsyncifyLivenessTest {
     }
 
     @Test
-    fun `到達できないところの止まりうるcall_refも、デバッグの切り替えやローカルの数によらず断る`() {
+    fun `到達できないところの止まりうるcall_refも、デバッグの切り替えやローカルの数によらず変換する`() {
         // return の後ろの call_ref。引数のある形・ない形（保存するローカルの数が 0 だと解析を飛ばす）と、すべての切り替えで同じ結果にする
+        // （#923 では断っていた。#1090 から、ほかの待ち点と同じく変換する）
         for (params in listOf("", "(param i32)")) {
             val wasm = callRefModule(
                 """
@@ -508,7 +487,7 @@ class AsyncifyLivenessTest {
                 """.trimIndent(),
             )
             EndiveRuntime().load(wasm)
-            assertRejected(wasm, "止まりうる関数 #2（export run） の中", "止まりうる call_ref")
+            assertConverts(wasm)
         }
         // 構造の中の unreachable の後ろも同じ
         val inBlock = callRefModule(
@@ -521,7 +500,7 @@ class AsyncifyLivenessTest {
             """.trimIndent(),
         )
         EndiveRuntime().load(inBlock)
-        assertRejected(inBlock, "止まりうる call_ref")
+        assertConverts(inBlock)
     }
 
     @Test
@@ -554,7 +533,7 @@ class AsyncifyLivenessTest {
             """.trimIndent(),
         )
         for (debug in AsyncifyDebug.entries) assertEquals(1, Asyncify.transform(direct, setOf("w.wait"), debug = debug).instrumented, "$debug")
-        // 結果が funcref の select も、今までどおり変換する（巻き戻せば、null でない参照で trap する）
+        // 結果が funcref の select も、今までどおり変換する（巻き戻せば、関数の参照を番号で退避する。#1090）
         val funcrefSelect = callRefModule(
             """
             (func (export "run") (result i32)
@@ -592,8 +571,9 @@ class AsyncifyLivenessTest {
     }
 
     @Test
-    fun `燃料の確かめを入れたloopをまたいでcall_refで呼ぶ形は、段1だけ断られて段2で読み込める`() {
-        // ref.func → 止まらない loop → call_ref $v_l。燃料の挿入は loop の先頭に燃料の確かめを入れるので、段1では loop が待ち点の構造になり、参照がまたぐ
+    fun `燃料の確かめを入れたloopをまたいでcall_refで呼ぶ形も、段1で読み込み、燃料切れで巻き戻せる`() {
+        // ref.func → 止まらない loop → call_ref $v_l。燃料の挿入は loop の先頭に燃料の確かめを入れるので、段1では loop が待ち点の構造になり、参照がまたぐ。
+        // #1059 では段1だけ断られて段2に落ちていた（null を許さない関数の参照を退避できなかった）。#1090 から、関数の参照を番号で退避する
         val wasm = callRefModule(
             """
             (func (export "run") (result i32)
@@ -609,20 +589,19 @@ class AsyncifyLivenessTest {
         // 燃料の確かめがなければ、待ち点をまたがないので変換できる
         assertEquals(48L, runWithWait(wasm, AsyncifyDebug.NONE))
         val metered = FuelInjector.inject(wasm)
-        val e = assertThrows<AsyncifyUnsupported> {
-            Asyncify.transform(metered.bytes, setOf("w.wait"), Instrumentation.YIELD_IMPORT, metered::originalFunc, fuelSites = metered.sites)
-        }
-        assertTrue(e.message!!.contains("null を許さない関数の参照を、燃料切れで止まりうる待ち点をまたいで持つ"), e.message)
-        // 読み込みは段2（燃料切れを待ち点にしない）に落ちて、理由を持つ。巻き戻しは入力待ちでだけ起きる
+        val out = Asyncify.transform(metered.bytes, setOf("w.wait"), Instrumentation.YIELD_IMPORT, metered::originalFunc, fuelSites = metered.sites)
+        assertNull(WitTool.validate(out.bytes))
         val program = Program.loadMetered(EndiveRuntime(), wasm, null, setOf("w.wait"))
-        assertEquals(false, program.fuelYield)
-        assertTrue(program.fuelYieldRejection?.contains("null を許さない関数の参照を、燃料切れで止まりうる待ち点をまたいで持つ") == true, program.fuelYieldRejection)
-        assertEquals(48L, runMetered(program.module).first)
+        assertTrue(program.fuelYield, program.fuelYieldRejection)
+        assertNull(program.fuelYieldRejection)
+        val (result, unwinds) = runMetered(program.module)
+        assertEquals(48L, result)
+        assertTrue(unwinds > 0, "燃料切れで巻き戻していない")
     }
 
     @Test
     fun `関数の参照を持ったまま待ってからcall_ref以外に渡す形は、今までどおり変換する`() {
-        // i32.const 0; ref.func; 待ち点; table.set。(ref $t) の一時ローカルのままで検証に通る（巻き戻せば、null でない参照で trap する）
+        // i32.const 0; ref.func; 待ち点; table.set。(ref $t) の一時ローカルのままで検証に通る（巻き戻せば、関数の参照を番号で退避する。#1090）
         val wasm = callRefModule(
             """
             (func (export "run") (result i32)
@@ -643,8 +622,7 @@ class AsyncifyLivenessTest {
      * - 引数のある止まりうる import（`w.waitv`。巻き直しで引数を渡してやり直す）
      * - 引数のある定義済みの関数への直接の call（引数は呼ばれた側が戻す）・call_indirect
      * - 外から止まりうるとみなす型（`externalSuspendTypes`。#757）の、export したテーブルへの call_indirect（`w.ext`。この型の止まりうる関数はモジュールの中にない）
-     *
-     * 止まりうる `call_ref` は、変換で断る（参照は待ち点をまたいで退避できない。#923）ので、ここには入れない（上の call_ref のテスト）
+     * - 引数のある止まりうる `call_ref`（#1090。関数の参照も巻き直しで要る引数として退避する）
      */
     private val shapes by lazy {
         WitTool.wat(
@@ -723,6 +701,13 @@ class AsyncifyLivenessTest {
                 i32.add
                 i32.const 1
                 call_indirect (type ${'$'}v_i)
+                i32.add
+                ;; 引数のある call_ref（#1090。関数の参照を引数と一緒に退避して、巻き直しで同じ関数を呼び直す）
+                i32.const 7
+                i32.const 8
+                i32.const 9
+                ref.func ${'$'}mix
+                call_ref ${'$'}iii_i
                 i32.add
                 ;; 外の型の call_indirect
                 i64.const 21

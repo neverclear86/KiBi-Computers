@@ -150,7 +150,8 @@ class AsyncifyIndirectTest {
 
     /**
      * `call_ref`・`return_call_indirect`・`return_call_ref` も、参照が取られない止まりうる関数だけが同じ型なら、止まりうるとみなさない。
-     * 前の解析（型だけ）では、止まりうる `call_ref`（#923）と止まりうる関数への末尾呼び出しとして読み込みを断っていた形
+     * 前の解析（型だけ）では、止まりうる関数への末尾呼び出しとして読み込みを断っていた形（`call_ref` は、#923 では止まりうる `call_ref` として断り、
+     * #1090 からは待ち点として変換する）
      */
     @Test
     fun `参照の取られない止まりうる関数だけが同じ型なら、call_refと末尾の間接呼び出しは断らず変換できる`() {
@@ -165,18 +166,29 @@ class AsyncifyIndirectTest {
             val result = Asyncify.transform(wasm, setOf("w.wait"))
             assertEquals(1, result.instrumented, name)
             assertNull(WitTool.validate(result.bytes), name)
-            // 前の解析（型だけ）は、$f を呼びうるとみなして断る
-            assertThrows<AsyncifyUnsupported>(name) { Asyncify.transform(wasm, setOf("w.wait"), typeOnlyIndirect = true) }
+            // 前の解析（型だけ）は、$f を呼びうるとみなす（末尾呼び出しは断り、call_ref は run も待ち点にして変換する。#1090）
+            if (name == "call_ref") {
+                assertEquals(2, Asyncify.transform(wasm, setOf("w.wait"), typeOnlyIndirect = true).instrumented, name)
+            } else {
+                assertThrows<AsyncifyUnsupported>(name) { Asyncify.transform(wasm, setOf("w.wait"), typeOnlyIndirect = true) }
+            }
             // 変換したものを動かすと、$g を呼ぶ
             assertEquals(7L, run(result.bytes), name)
         }
     }
 
-    /** 止まりうる関数の参照が取られていれば、同じ形を今までどおり断る（絞り込みが断る側を緩めすぎない） */
+    /**
+     * 止まりうる関数の参照が取られていれば、同じ形を今までどおり止まりうるとみなす（絞り込みが緩めすぎない）。末尾の間接呼び出しは断り、
+     * `call_ref` は待ち点にして変換する（#1090。#923 では断っていた）
+     */
     @Test
-    fun `参照の取られる止まりうる関数があれば、call_refと末尾の間接呼び出しは断る`() {
+    fun `参照の取られる止まりうる関数があれば、call_refは待ち点にし、末尾の間接呼び出しは断る`() {
+        val callRef = refModule("(call_ref \$v_i (ref.func \$g))", "(elem declare func \$f)")
+        val result = Asyncify.transform(callRef, setOf("w.wait"))
+        assertEquals(2, result.instrumented)
+        assertEquals(setOf("run"), exports(callRef))
+        assertEquals(7L, run(result.bytes))
         val calls = linkedMapOf(
-            "call_ref" to refModule("(call_ref \$v_i (ref.func \$g))", "(elem declare func \$f)"),
             "return_call_ref" to refModule("(return_call_ref \$v_i (ref.func \$g))", "(elem declare func \$f)"),
             "return_call_indirect" to module("(elem func \$f)", call = "(return_call_indirect (type \$v_i) (i32.const 0))"),
         )
