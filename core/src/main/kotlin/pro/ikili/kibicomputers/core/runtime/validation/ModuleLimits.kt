@@ -7,6 +7,8 @@ package pro.ikili.kibicomputers.core.runtime.validation
  * ランタイムに渡す前（[ModulePrescan]）に断る。数の上限は、V8 や wasmtime が使う上限より小さめにしてある
  * （1,000 台のコンピューターが同時に読み込んでも困らない大きさ）。
  *
+ * Endive の parse そのものが使うヒープ（命令の数などに比例する）は、[maxParseHeapBytes] の見積もりで parse の前に抑える（#1110）。
+ *
  * 線形メモリのページ数は、ここではなくインスタンスを作るときに #39 の上限で守る。テーブルの要素の分も、
  * インスタンスを作るときに RAM に数える（#361）。
  */
@@ -105,6 +107,25 @@ internal class ModuleLimits(
      * 負荷試験の GC のコマンド（`gc-load.wat`）は 4
      */
     val maxTypeResolveWork: Long = 100_000_000,
+    /**
+     * Endive の parse 1 回が使うヒープの見積もりの上限（バイト。仮の値、確定は #251。#1110）。関数の本体の命令・`br_table` の行き先・catch・
+     * ローカル変数・定数式の命令・要素の初期値・データと名前の大きさに重みを付けて数える（[ParseHeapWork]）。parse は途中で止められず、
+     * 命令 1 つに 200 バイトほどのヒープを使う（1〜2 バイトの命令を並べた 16 MiB のモジュールでは、parse 1 回で 3〜4 GB）ので、
+     * Endive の parse の前（構造の確認と、燃料の計測コードの挿入・待機点への変換の後のバイト列）で数えて断る。
+     *
+     * 256 MiB は、命令にしておよそ 100 万個（1 バイトの命令なら約 1 MB のコード）。parse 1 回のピークがこれに収まり、コンパイル用のスレッドの数だけ
+     * 同時に走りうる（既定 1 本）。lua.wasm は燃料の計測コードの挿入と待機点への変換で命令が 14 万個から 46 万個に増え、その見積もりは
+     * 約 1.2 × 10^8（これの 45 % ほど）なので、それより小さくはしなかった。時間は、手元（温まった JVM）で parse 1 回が命令 1 つあたり
+     * 検証なしで 0.1〜0.4 µs、検証ありで 0.5〜1 µs で、上限ちょうどのモジュールの 5 回ほどの parse が合わせて 2〜3 秒。温まっていない JVM では
+     * その 2〜3 倍になり、読み込みの時間の上限 [timeLimitNanos]（parse の後に見る）で断られうる。時間はこの上限では抑えず、
+     * 抑えるのはヒープ（ADR 0048 の「parse のヒープの上限（#1110）」）。
+     *
+     * この上限は燃料の計測コードの挿入と待機点への変換の後のバイト列にも当たり、そこでは命令がおよそ 3 倍になるので、実際の制約は
+     * 「変換の前の命令がおよそ 35 万個（コードにして 1 MB 前後）まで」で、[maxBytes] の 16 MiB よりずっと厳しい（lua.wasm の 2 倍ほどで断られる）。
+     * 断るときのメッセージには、原因の種類（コードの命令・ローカル変数・要素・データと名前）と、この目安を書く。確定の値は #251 で、
+     * 時間の上限（温まっていない JVM では上限ちょうどのモジュールで 8 秒に近い）と合わせて決める
+     */
+    val maxParseHeapBytes: Long = DEFAULT_MAX_PARSE_HEAP_BYTES,
     /** import の数 */
     val maxImports: Int = 10_000,
     /** 定義する関数の数 */
@@ -143,6 +164,7 @@ internal class ModuleLimits(
         require(maxGcValidationWork >= 0) { "maxGcValidationWork は 0 以上: $maxGcValidationWork" }
         require(maxCompileWork >= 0) { "maxCompileWork は 0 以上: $maxCompileWork" }
         require(maxTypeResolveWork >= 0) { "maxTypeResolveWork は 0 以上: $maxTypeResolveWork" }
+        require(maxParseHeapBytes >= 0) { "maxParseHeapBytes は 0 以上: $maxParseHeapBytes" }
         require(maxSubtypeDepth >= 0) { "maxSubtypeDepth は 0 以上: $maxSubtypeDepth" }
         require(maxTypeComparisonWork in 0..Int.MAX_VALUE) { "maxTypeComparisonWork は 0〜Int.MAX_VALUE: $maxTypeComparisonWork" }
         require(maxSignatureValidationWork >= 0) { "maxSignatureValidationWork は 0 以上: $maxSignatureValidationWork" }
@@ -159,6 +181,9 @@ internal class ModuleLimits(
          * パースと検証。#329）は、温まった JVM で約 0.6 秒、温まっていない JVM で 4 台を同時に読み込むと 1 台あたり約 3 秒かかる
          */
         const val DEFAULT_TIME_LIMIT_NANOS: Long = 8_000_000_000L
+
+        /** [maxParseHeapBytes] の既定（256 MiB。仮の値、確定は #251。#1110） */
+        const val DEFAULT_MAX_PARSE_HEAP_BYTES: Long = 256L * 1024 * 1024
 
         /** 既定の上限 */
         val DEFAULT: ModuleLimits = ModuleLimits()
