@@ -1106,6 +1106,74 @@ class ComponentLoaderTest {
     }
 
     /**
+     * 鎖の `$U(d-1)` のインスタンスを export するコンポーネント型 `$CX` を、受ける側の [k] 個の import に渡して [m] 回インスタンス化する
+     * （#1075。渡す側にだけ鎖がある形）。`component` は `$CX` のコンポーネント `$a` を空のコンポーネントの import に、`type` は `$CX` そのものを
+     * `(type (eq $E))`（`$E` は空のコンポーネント型）の import に、`instance` は `$a` を export する並び `$bag` を、空のコンポーネントを
+     * export するインスタンスの import に渡す
+     */
+    private fun componentArgInstantiations(form: String, r: Int, d: Int, k: Int, m: Int): String {
+        val names = (0 until k).map { "c$it" }
+        val (prelude, import, arg) = when (form) {
+            "component" -> Triple("", "(component)", "(component \$a)")
+            "type" -> Triple("(type \$E (component)) ", "(type (eq \$e))", "(type \$CX)")
+            "instance" -> Triple(
+                "(instance \$bag (export \"c\" (component \$a))) ",
+                "(instance (export \"c\" (component)))",
+                "(instance \$bag)",
+            )
+            else -> error(form)
+        }
+        val outer = if (form == "type") "(alias outer 1 \$E (type \$e)) " else ""
+        val body = "(type \$CX (component (alias outer 1 \$U${d - 1} (type \$u)) (export \"u\" (instance (type \$u))))) " +
+            "(import \"a\" (component \$a (type \$CX))) " + prelude +
+            "(component \$r $outer" + names.joinToString(" ") { "(import \"$it\" $import)" } + ") " +
+            (0 until m).joinToString(" ") { "(instance (instantiate \$r " + names.joinToString(" ") { "(with \"$it\" $arg)" } + "))" }
+        return withInstanceChain(r, d, body)
+    }
+
+    @Test
+    fun `インスタンス化の引数がコンポーネント（型）なら、渡す側のresourceの表の写しを数える`() {
+        // #1075: wasmparser の `open_instance_type(args, target, Import)` は、引数ごとに `component_entity_type` → `component_type` で、
+        // 渡す側のコンポーネント型の export のインスタンス型も表ごと写し直す。渡す側は受ける側より多く export してよいので、渡す側にだけ
+        // 鎖を持たせられる。前は渡す側の大きさ（`remapBound`）しか数えず、r = 1,000・d = 64・k = 50・m = 2 の 27 KB で、見積もり 54 万の
+        // まま検証が CPU 2.7 秒かかった（引数 1 つあたり約 26 ms。d × r = 6.4 万件で、1 件あたり約 0.4 µs）
+        val r = 1_000
+        val d = 64
+        // 型の引数は、wasm-tools v1.256.0 が受ける側の `(type (eq ..))` の import を 2 つ以上持つ形で異常終了する（unreachable）ので、k = 1 で回数を増やす
+        for ((form, k) in listOf("component" to 10, "type" to 1)) {
+            val none = estimateOf(wat(componentArgInstantiations(form, r, d, k, m = 0)))
+            val one = estimateOf(wat(componentArgInstantiations(form, r, d, k, m = 1)))
+            // 引数ごとに、渡す側の鎖の d × r 件ずつ
+            assertTrue(one.remapCost - none.remapCost >= k.toLong() * d * r) { "$form: ${one.remapCost - none.remapCost}" }
+            rejectedBeforeValidation(wat(componentArgInstantiations(form, r, d, k, m = 40 / k)))
+            // 小さな形は通る（text が正しいことの確認）
+            val small = wat(componentArgInstantiations(form, r = 20, d = 4, k = minOf(k, 3), m = 2))
+            try {
+                ComponentLoader.load(small, policy = ComponentImportPolicy { null })
+            } catch (e: WasmLoadException) {
+                throw AssertionError("$form: ${e.message}", e)
+            }
+        }
+    }
+
+    @Test
+    fun `インスタンスの引数は、中のコンポーネントのresourceの表の写しを2重に数えない`() {
+        // #1075: インスタンスの引数（中にコンポーネントを export する）は、wasmparser の `component_instance_type` がインスタンス型の段では
+        // 写し直さず、中のコンポーネントの段の表は、確かめる型の `nested`（#1023）がもう数えている。実測でも、引数 1 つあたりの検証の CPU は
+        // コンポーネントを直に渡す形と同じ約 26 ms（d × r 件）だった。表の件数をもう 1 回足すと、増分が 2 × d × r を超える
+        val r = 1_000
+        val d = 64
+        val none = estimateOf(wat(componentArgInstantiations("instance", r, d, k = 1, m = 0)))
+        val one = estimateOf(wat(componentArgInstantiations("instance", r, d, k = 1, m = 1)))
+        val delta = one.cost - none.cost
+        assertTrue(delta >= 1L * d * r) { "$delta" }
+        assertTrue(delta < 2L * d * r) { "$delta" }
+        // 小さな形は通る（text が正しいことの確認）
+        val small = wat(componentArgInstantiations("instance", r = 20, d = 4, k = 3, m = 2))
+        assertDoesNotThrow { ComponentLoader.load(small, policy = ComponentImportPolicy { null }) }
+    }
+
+    /**
      * [typedComponentExports] のコンポーネント型 `$CT` を [n] 個の名前で export するインスタンス型 `$IT` を、[wraps] 段のインスタンス型
      * （`(export "x" (instance (type ..)))`）で包んだ型を import した `$i` を、同じ型を付けて [k] 回 export する（#1077 のレビュー。
      * 渡す側の export は名前ごとに別の型で、共有がない形）
