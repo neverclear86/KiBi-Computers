@@ -1174,6 +1174,61 @@ class ComponentLoaderTest {
     }
 
     /**
+     * 鎖（[withInstanceChain]）の前置きの後ろで、型の引数 `(with "t<i>" (type ..))` を [k] 個、`(import "t<i>" (type (sub resource)))` の
+     * 空のコンポーネントに渡して [m] 回インスタンス化する（#1075 のレビュー。引数は [prelude] で作った `$x`）
+     */
+    private fun typeArgInstantiations(prelude: String, r: Int, d: Int, k: Int, m: Int): String {
+        val names = (0 until k).map { "t$it" }
+        val body = "$prelude (component \$r " + names.joinToString(" ") { "(import \"$it\" (type (sub resource)))" } + ") " +
+            (0 until m).joinToString(" ") { "(instance (instantiate \$r " + names.joinToString(" ") { "(with \"$it\" (type \$x))" } + "))" }
+        return withInstanceChain(r, d, body)
+    }
+
+    @Test
+    fun `インスタンス化の型の引数が本物のresourceの型なら、resourceの表の写しを数えない`() {
+        // #1075 のレビュー: resource の型は表を持たないので、型の引数が [Info.isResource] でも 0。引けない型（unknown）と同じに数えると、
+        // 鎖があるだけで見積もりが引数の数 × d × r 増える
+        val r = 1_000
+        val d = 64
+        val k = 10
+        val prelude = "(type \$x (resource (rep i32)))"
+        val none = estimateOf(wat(typeArgInstantiations(prelude, r, d, k, m = 0)))
+        val many = estimateOf(wat(typeArgInstantiations(prelude, r, d, k, m = 4)))
+        // 引けない型（下のテスト）は、引数ごとに r 件以上。本物の resource の型は、それより桁違いに少ない
+        assertTrue(many.remapCost - none.remapCost < r.toLong()) { "${many.remapCost - none.remapCost}" }
+        // 小さな形は通る（text が正しいことの確認）
+        assertDoesNotThrow {
+            ComponentLoader.load(wat(typeArgInstantiations(prelude, r = 20, d = 4, k = 3, m = 2)), policy = ComponentImportPolicy { null })
+        }
+    }
+
+    @Test
+    fun `インスタンス化の型の引数が引けない型なら、それまでの最大のresourceの表の写しを数える`() {
+        // #1075 のレビュー: 引けない型の引数は、コンポーネント型かもしれないので、引数ごとにそれまでの最大の表の写し
+        // （[Walker.maxExplicit]。鎖の export 1 つあたり r 件）を数える（大きい側）。本物の resource の型（上のテスト）は数えない。
+        // 引けない型は、alias が引けないとき（unknown）と、型の添字が範囲外のとき（null）の 2 つ
+        val r = 1_000
+        val d = 64
+        val k = 4
+        val unknownPrelude = "(instance \$e (export \"e\" (type \$U${d - 1}))) (alias export \$e \"missing\" (type \$x))"
+        val none = estimateOf(wat(typeArgInstantiations(unknownPrelude, r, d, k, m = 0)))
+        val one = estimateOf(wat(typeArgInstantiations(unknownPrelude, r, d, k, m = 1)))
+        assertTrue(one.remapCost - none.remapCost >= k.toLong() * r) { "unknown: ${one.remapCost - none.remapCost}" }
+        // インスタンス化の数に比例して増える
+        val three = estimateOf(wat(typeArgInstantiations(unknownPrelude, r, d, k, m = 3)))
+        assertTrue(three.remapCost - none.remapCost >= 3L * k * r) { "unknown x3: ${three.remapCost - none.remapCost}" }
+        // 型の添字が範囲外（引けない）
+        val outOfRange = withInstanceChain(
+            r, d,
+            "(component \$r " + (0 until k).joinToString(" ") { "(import \"t$it\" (type (sub resource)))" } + ") " +
+                "(instance (instantiate \$r " + (0 until k).joinToString(" ") { "(with \"t$it\" (type 9999))" } + "))",
+        )
+        val e = estimateOf(wat(outOfRange))
+        val base = estimateOf(wat(typeArgInstantiations("(type \$x (resource (rep i32)))", r, d, k, m = 0)))
+        assertTrue(e.remapCost - base.remapCost >= k.toLong() * r) { "out of range: ${e.remapCost - base.remapCost}" }
+    }
+
+    /**
      * [typedComponentExports] のコンポーネント型 `$CT` を [n] 個の名前で export するインスタンス型 `$IT` を、[wraps] 段のインスタンス型
      * （`(export "x" (instance (type ..)))`）で包んだ型を import した `$i` を、同じ型を付けて [k] 回 export する（#1077 のレビュー。
      * 渡す側の export は名前ごとに別の型で、共有がない形）
