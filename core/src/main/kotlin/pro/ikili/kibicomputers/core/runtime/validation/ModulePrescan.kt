@@ -33,6 +33,8 @@ import java.io.ByteArrayInputStream
  * - 型の数（rec グループの中の型も 1 つずつ数える）と、型 1 つの親の型の数（1 つまで）と、struct の型のフィールドの数（型 1 つと、全部の合計。#1009）
  * - Endive の parse の中の型の解決（`ValType.resolve`）の手間（具体的な型への参照の数 × 参照先の型の大きさ。#1042。[TypeResolveWork]）。
  *   Endive の parse（ここの検証なしの parse を含む）に入る前に、自前の読みで数える
+ * - Endive の parse が使うヒープ（命令・`br_table` の行き先・ローカル変数・要素・データと名前の大きさに比例する。読む前に確保する大きさも。#1110。
+ *   [ParseHeapWork]）。型の解決の手間と同じく、Endive の parse に入る前に数える
  * - GC の型（struct・array）があれば、ランタイムの検証の手間が struct の型の大きさ・即値に比例する命令（具体的な型を名指しする命令・値の型が具体的な型のブロックと
  *   `array.new_fixed` など）の手間の合計（#1009。[checkWork]）
  * - 型と関数の本体の検証を、Endive 1.2.0 の検証の写し（[FirstErrorValidator]）でなぞり、Endive が検証の失敗をリストに積む最初のところで断る
@@ -110,6 +112,8 @@ internal object ModulePrescan {
         deadline?.check("構造の確認")
         // parse の中の型の解決（ValType.resolve）の手間は、Endive の parse に入る前に、自前の読みで数えて断る（#1042。parse は途中で止められない）
         TypeResolveWork.check(bytes, limits.maxTypeResolveWork)
+        // parse が使うヒープ（命令・ローカル変数・要素・データの数に比例する）も、Endive の parse に入る前に数えて断る（#1110）
+        ParseHeapWork.check(bytes, limits.maxParseHeapBytes)
         deadline?.check("構造の確認")
         // 命令の中身は、Endive の検証なしの parse で読む（後の検証が見るものと同じ並び。自前のデコーダーは作らない）。parse は 1 回にし、
         // GC の手間・関数の型の手間の確かめと検証のなぞりで共有する。parse が失敗するモジュールは、ここでは断らずに通す（後のランタイムの parse が同じところで
