@@ -1521,7 +1521,8 @@ internal class ProcessRunner(private val machine: Machine) {
      * `InterruptedException` が印を消してから [ProcessKilledException] の経路でここに入るので、印は立っていないこともある。
      * また kill を出した側のスレッドや [register]・[unregister] からも呼ばれ、そのときの印は呼んだスレッドのもの。
      * どの道筋でも通れるよう、ここと呼び先に、割り込みで投げる・すぐ戻る操作（`Thread.sleep`・`Condition.await`・`lockInterruptibly`、
-     * 割り込みで閉じる `FileChannel` の I/O など）を入れない（#1044。調べるために足した `Thread.sleep` が投げ、返したはずの RAM が残って見えた）
+     * 割り込みで閉じる `FileChannel` の I/O など）を入れない（#1044。調べるために足した `Thread.sleep` が投げ、返したはずの RAM が残って見えた）。
+     * 末尾で呼ぶテスト用のフック（[pro.ikili.kibicomputers.core.kernel.KernelTestHooks.afterFinishLocked]。#1099）も、この決まりに従う
      */
     fun finishLocked(rt: ProcessRuntime, state: ProcessState, exitCode: Int?) {
         // コンソールの出力の予約を戻す（#890）。予約してから pumpConsole で消すまでの間にスタックが尽きても、ここ（浅いところ）で戻る。
@@ -1585,6 +1586,8 @@ internal class ProcessRunner(private val machine: Machine) {
         val exitNote = if (state == ProcessState.EXITED && exitCode != 0) refusedMemoryNote(rt) else null
         machine.onProcessFinishedLocked(process, rt.crashReason, exitNote)
         machine.checkAllDoneLocked()
+        // テスト用（#1099。ふだんは null）。同じロックの区間のうちに、片付けを終えた勘定を記録させる
+        hooks.afterFinishLocked?.invoke(machine, rt)
     }
 
     // ---- ProcessContext ----

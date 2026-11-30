@@ -31,6 +31,8 @@ import java.io.ByteArrayInputStream
  * - 関数の本体の大きさと、宣言するローカル変数の数
  * - テーブルの最初の要素数
  * - 型の数（rec グループの中の型も 1 つずつ数える）と、型 1 つの親の型の数（1 つまで）と、struct の型のフィールドの数（型 1 つと、全部の合計。#1009）
+ * - Endive の parse の中の型の解決（`ValType.resolve`）の手間（具体的な型への参照の数 × 参照先の型の大きさ。#1042。[TypeResolveWork]）。
+ *   Endive の parse（ここの検証なしの parse を含む）に入る前に、自前の読みで数える
  * - GC の型（struct・array）があれば、ランタイムの検証の手間が struct の型の大きさ・即値に比例する命令（具体的な型を名指しする命令・値の型が具体的な型のブロックと
  *   `array.new_fixed` など）の手間の合計（#1009。[checkWork]）
  * - 型と関数の本体の検証を、Endive 1.2.0 の検証の写し（[FirstErrorValidator]）でなぞり、Endive が検証の失敗をリストに積む最初のところで断る
@@ -106,9 +108,12 @@ internal object ModulePrescan {
         // 親の番号・鎖の深さ・比べの手間の上限（#1038）。どのモジュールにも当てる
         val costs = TypeCosts.compute(shape ?: TypeShape(), limits)
         deadline?.check("構造の確認")
+        // parse の中の型の解決（ValType.resolve）の手間は、Endive の parse に入る前に、自前の読みで数えて断る（#1042。parse は途中で止められない）
+        TypeResolveWork.check(bytes, limits.maxTypeResolveWork)
+        deadline?.check("構造の確認")
         // 命令の中身は、Endive の検証なしの parse で読む（後の検証が見るものと同じ並び。自前のデコーダーは作らない）。parse は 1 回にし、
         // GC の手間・関数の型の手間の確かめと検証のなぞりで共有する。parse が失敗するモジュールは、ここでは断らずに通す（後のランタイムの parse が同じところで
-        // 失敗して、いつもの理由で断る。重い検証は parse の後なので、そこには届かない）
+        // 失敗して、いつもの理由で断る。重い検証は parse の後なので、そこには届かない。parse の中の型の解決の手間は、上の上限の中に収まる）
         val module = parseUnvalidated(bytes) ?: return
         deadline?.check("構造の確認")
         // 関数の型の確かめも比べも slack 以下なら、関数の型・比べの手間は 0 なので、命令を読まない（GC の型のないふつうのモジュールの早道）。
@@ -124,6 +129,51 @@ internal object ModulePrescan {
         // 検証のなぞりは、手間の上限（checkWork）の後。なぞりにも、Endive の検証と同じだけの手間がかかるため
         checkFirstValidationError(module, deadline)
         deadline?.check("構造の確認")
+    }
+
+    /**
+     * [bytes] の検証の手間の見積もり（[checkWork] が数える値と内訳）を返す。測る・テストで確かめるための口（#1071）。
+     *
+     * [check] と同じ parse と同じ数え方で、上限（[limits] の [ModuleLimits.maxGcValidationWork]・[ModuleLimits.maxSignatureValidationWork] など）を
+     * 超えれば [check] と同じく [WasmLoadException] で断る（本番の [check] の振る舞いは変えない。上限の外の値を見たいときは、上限を上げた [limits] を渡す）。
+     * [check] と違い、GC の型も関数の型の手間もないモジュールでも命令を数える。parse できなければ `null`
+     */
+    @Throws(WasmLoadException::class)
+    fun estimateWork(bytes: ByteArray, limits: ModuleLimits): WorkEstimate? {
+        val module = parseUnvalidated(bytes) ?: return null
+        return checkWork(module, limits, null)
+    }
+
+    /**
+     * [checkWork] が数える GC の検証の手間（[ModuleLimits.maxGcValidationWork] の単位）の内訳（#1071）。単位はどれも struct のフィールド 1 つ
+     * （`array.new_fixed` は要素 1 つ）
+     */
+    internal class GcWork {
+        /** `struct.new`・`struct.new_default` が名指しした型のフィールドの数 */
+        var structNew: Long = 0L
+
+        /** そのほかの型を名指しする命令（`struct.get`・`struct.set`・`ref.null`・`ref.test`・`ref.cast`・`br_on_cast*`）の分 */
+        var named: Long = 0L
+
+        /** 値の型を即値に持つ命令（型つきの `select`、ブロックの型が値の型のブロック）の分 */
+        var valueTypes: Long = 0L
+
+        /** いちばん大きな struct の型で数える命令（`ref.as_non_null`・`br_on_null`・`br_on_non_null`）の分 */
+        var widest: Long = 0L
+
+        /** `array.new_fixed` の要素の数 */
+        var arrayNewFixed: Long = 0L
+
+        /** 合計（予算と比べる値） */
+        val total: Long get() = structNew + named + valueTypes + widest + arrayNewFixed
+
+        override fun toString(): String =
+            "total=$total (struct.new=$structNew, named=$named, valueTypes=$valueTypes, widest=$widest, array.new_fixed=$arrayNewFixed)"
+    }
+
+    /** [estimateWork] の結果。[gc] は GC の手間、[signature] は関数の型とサブタイプの比べの手間（[SignatureWork]。#1038） */
+    internal class WorkEstimate(val gc: GcWork, val signature: Long, val structTypes: Int, val maxStructFields: Long) {
+        override fun toString(): String = "gc=[$gc] signature=$signature structTypes=$structTypes maxStructFields=$maxStructFields"
     }
 
     /** [bytes] を Endive の検証なしの parse で読む。読めなければ `null`（[check] は断らずに通す） */
@@ -286,18 +336,23 @@ internal object ModulePrescan {
      * 型の表と命令は Endive の検証なしの parse（[parseUnvalidated]。[checkFirstValidationError] と共有する）で読む（後の検証が見るものと
      * 同じ並び。自前の読み手の表は使わない）。parse が失敗するモジュールは、ここに来ない（[check] が断らずに通す）。
      *
-     * この parse 自体にも、型の大きさ × 具体的な型への参照の数の手間が残る（`ValType.resolve`。#1042）。
+     * この parse 自体の中の型の解決（`ValType.resolve`。型の大きさ × 具体的な型への参照の数）は、parse の前に [TypeResolveWork] が数えて
+     * 上限（[ModuleLimits.maxTypeResolveWork]）で抑える（#1042）。
      *
      * 数えるのは検証の手間だけ。検証の後のコンパイル（`MachineFactoryCompiler`。`Emitters.valType` が `resolve` する）と `WasmAnalyzer` には、
      * ここで 0 と数えるふつうの命令（`drop`・`local.tee`・`select`・`ref.is_null`・値を運ぶ分岐・`table.get`・`table.set`・`table.grow`・
      * `table.fill`）で、同じ「struct の型の大きさ × 命令の数」の手間が残る。そちらは、パースと検証の後、コンパイルに入る前に
      * [CompileWork] が見積もって断る（#1079。[ModuleLimits.maxCompileWork]）
+     *
+     * 数えた値は、内訳（[GcWork]）と [SignatureWork] の値を [WorkEstimate] で返す（#1071。測る口は [estimateWork]）
      */
-    private fun checkWork(module: WasmModule, limits: ModuleLimits, deadline: LoadDeadline?) {
+    private fun checkWork(module: WasmModule, limits: ModuleLimits, deadline: LoadDeadline?): WorkEstimate {
         val typeSection = module.typeSection()
         // フィールドの数は、Endive が読んだ型の表（後の検証が見るもの）から取る。自前の読み手の表には頼らない
         val structFields = structFieldCounts(typeSection, limits)
         val maxFields = structFields.maxOrNull()?.toLong() ?: 0L
+        // struct の型の数（フィールドが 0 の struct も数える。structFields は struct でない型も 0 になるので、そこからは数えられない）
+        val structTypeCount = (0 until typeSection.subTypeCount()).count { typeSection.getSubType(it).compType().structType() != null }
         // 関数の型とサブタイプの比べの手間（#1038）も、Endive が読んだ型の表から作り、自前の読み手と同じ上限を当てる
         val sig = signatureWork(TypeCosts.compute(TypeShape.of(typeSection), limits), limits, module)
         sig.subtypeChecks()
@@ -319,34 +374,35 @@ internal object ModulePrescan {
             }
             return if (resolved >= 0) fields(resolved.toLong()) else 0L
         }
-        var work = 0L
+        val work = GcWork()
         var seen = 0
         fun add(ins: Instruction) {
             if (deadline != null && ++seen and 0xffff == 0) deadline.check("構造の確認")
             sig.instruction(ins)
             when (ins.opcode()) {
-                OpCode.STRUCT_NEW, OpCode.STRUCT_NEW_DEFAULT, OpCode.STRUCT_GET, OpCode.STRUCT_GET_S, OpCode.STRUCT_GET_U,
+                OpCode.STRUCT_NEW, OpCode.STRUCT_NEW_DEFAULT -> work.structNew += fields(ins.operand(0))
+                OpCode.STRUCT_GET, OpCode.STRUCT_GET_S, OpCode.STRUCT_GET_U,
                 OpCode.STRUCT_SET, OpCode.REF_NULL, OpCode.REF_TEST, OpCode.REF_TEST_NULL, OpCode.CAST_TEST, OpCode.CAST_TEST_NULL,
-                -> work += fields(ins.operand(0))
-                OpCode.BR_ON_CAST, OpCode.BR_ON_CAST_FAIL -> work += 2 * fields(ins.operand(2)) + fields(ins.operand(3))
+                -> work.named += fields(ins.operand(0))
+                OpCode.BR_ON_CAST, OpCode.BR_ON_CAST_FAIL -> work.named += 2 * fields(ins.operand(2)) + fields(ins.operand(3))
                 // 即値は値の型の id（参照の型なら、上位 32 ビットが型の番号）。Endive は 2 つ以上なら resolve の前に断るが、全部数える
-                OpCode.SELECT_T -> for (id in ins.operands()) work += valTypeWork(id)
+                OpCode.SELECT_T -> for (id in ins.operands()) work.valueTypes += valTypeWork(id)
                 // ブロックの型が値の型のとき、Endive の `getReturns` が `ValType.resolve` する（parse は id を作るだけで resolve しない）。
                 // 関数の型の番号・空のブロックの型は、ここでは resolve しない
                 OpCode.BLOCK, OpCode.LOOP, OpCode.IF, OpCode.TRY_TABLE -> {
                     val blockType = ins.operand(0)
-                    if (BlockType.isValueType(blockType)) work += valTypeWork(BlockType.valueTypeId(blockType))
+                    if (BlockType.isValueType(blockType)) work.valueTypes += valTypeWork(BlockType.valueTypeId(blockType))
                 }
-                OpCode.REF_AS_NON_NULL, OpCode.BR_ON_NULL, OpCode.BR_ON_NON_NULL -> work += maxFields
+                OpCode.REF_AS_NON_NULL, OpCode.BR_ON_NULL, OpCode.BR_ON_NON_NULL -> work.widest += maxFields
                 OpCode.ARRAY_NEW_FIXED -> {
                     val n = ins.operand(1) and 0xFFFF_FFFFL
                     if (n > limits.maxArrayNewFixed) fail("array.new_fixed の要素の数 $n が上限 ${limits.maxArrayNewFixed} を超える")
-                    work += n
+                    work.arrayNewFixed += n
                 }
                 else -> return
             }
             // 1 つ足す分は 2^32 未満なので、上限（Long）を超えたところで止めれば桁あふれしない
-            if (work > limits.maxGcValidationWork) {
+            if (work.total > limits.maxGcValidationWork) {
                 fail("GC の型を使う命令の検証の手間（struct のフィールド・array.new_fixed の要素の数の合計）が上限 ${limits.maxGcValidationWork} を超える")
             }
         }
@@ -375,6 +431,7 @@ internal object ModulePrescan {
             body.instructions().forEach(::add)
             if (deadline != null && i and 0xff == 0xff) deadline.check("構造の確認")
         }
+        return WorkEstimate(work, sig.work, structTypeCount, maxFields)
     }
 
     /** Endive の parse の結果から、関数・タグ・グローバル・テーブルの型を import を先に並べて [SignatureWork] を作る */

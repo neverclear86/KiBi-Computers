@@ -44,16 +44,13 @@ import java.util.zip.ZipInputStream
 /**
  * 待機点保存の世代のファイルの中身（#82、#552）の GameTest: 入力待ちまで起動した標準 OS の台は冷えていない写しになり、
  * `KERNEL`・`PROCESS_ABI` 節が読め、各プロセスのモジュールの元のバイト列がワールドのモジュールの置き場にある。
- * 起動中の台は冷えた起動の写し（`KILLED` 節だけ）になる
+ * 起動中の台は冷えた起動の写し（`KILLED` 節だけ）になる（起動はテスト用の口で止めて捕まえる。#1101）
  */
 @GameTestHolder(KiBiComputers.MOD_ID)
 @PrefixGameTestTemplate(false)
 object MachineSnapshotContentGameTests {
     /** 起動を待つ tick 数の上限（[StandardOsGameTests] と同じ理由で長くとる） */
     private const val BOOT_TIMEOUT_TICKS = 12_000
-
-    /** [bootingSnapshotIsCold] で、起動中に取り出せるまでやり直す回数の上限 */
-    private const val BOOTING_ATTEMPTS = 20
 
     private val CASE = BlockPos(1, 1, 1)
     private val SCREEN = BlockPos(1, 2, 1)
@@ -202,8 +199,9 @@ object MachineSnapshotContentGameTests {
     }
 
     /**
-     * 電源を入れたのと同じ tick（init がまだない）に取り出すと、冷えた起動（BOOTING）の写しになり、`KILLED` 節だけを書く
-     * （`KERNEL`・`PROCESS_ABI` 節はない）
+     * 起動中（init がまだない）の台を取り出すと、冷えた起動（BOOTING）の写しになり、`KILLED` 節だけを書く
+     * （`KERNEL`・`PROCESS_ABI` 節はない）。起動は別のスレッドで進むので、起動の手順をテスト用の口
+     * （`Machine.holdBootForTest`）で頭に止めておき、起動中を確実に捕まえる（#1101）
      */
     @JvmStatic
     @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = 400)
@@ -211,31 +209,28 @@ object MachineSnapshotContentGameTests {
         helper.setBlock(CASE, KiBiBlocks.CASES.getValue(CaseTier.BASIC).get())
         val be = helper.getBlockEntity<CaseBlockEntity>(CASE)
         installRequired(be)
-        // 起動は別のスレッドで進むので、電源を入れてから取り出すまでの間に（CI の負荷で tick が遅れると）終わってしまうことがある。
-        // 取り出した後もまだ起動中なら、取り出したときも起動中だった（起動中は一度終わると戻らない）ので、その写しだけを確かめ、
-        // 終わっていたら電源を入れ直してやり直す
-        var snapshot: MachineSnapshot? = null
-        var attempts = 0
-        while (snapshot == null && attempts < BOOTING_ATTEMPTS) {
-            attempts++
+        // 口は起動を受け付ける前に立てる（電源ボタンの中で、マシンを作ってすぐ起動を受け付ける）
+        var hold: AutoCloseable? = null
+        be.wiring.beforeBootForTest = { hold = it.holdBootForTest() }
+        val snapshot = try {
             helper.assertTrue(be.pressPowerButton() == ComputerStatus.RUNNING, "case should run but was ${be.computer}")
             val machine = be.computer.machine
             helper.assertTrue(machine != null, "the case should have a machine")
+            helper.assertTrue(hold != null, "the boot should have been held")
+            helper.assertTrue(machine!!.isBooting, "the held machine should still be booting")
             // 同じ tick なので、ケースの onLoad（持ち主と ID）はまだない。写しは直接作る
             be.computer.prepareUnload()
-            val taken = try {
+            try {
                 be.computer.capture(CapturePolicy.KILL_TRANSIENT)?.build(UUID.randomUUID(), 1, "test")
             } finally {
                 be.computer.endQuiesce()
             }
-            helper.assertTrue(taken != null, "the booting machine should be captured")
-            if (machine!!.isBooting) {
-                snapshot = taken
-            } else {
-                be.pressPowerButton()
-            }
+        } finally {
+            // 確かめ（例外を投げる）より前に、必ず口を外して起動を放す
+            be.wiring.beforeBootForTest = null
+            hold?.close()
         }
-        helper.assertTrue(snapshot != null, "the machine finished booting before it could be captured in all $BOOTING_ATTEMPTS attempts")
+        helper.assertTrue(snapshot != null, "the booting machine should be captured")
         helper.assertTrue(
             snapshot!!.coldBootReason == ColdBootReason.BOOTING,
             "a booting machine should need a cold boot (BOOTING) but was ${snapshot.coldBootReason}",
