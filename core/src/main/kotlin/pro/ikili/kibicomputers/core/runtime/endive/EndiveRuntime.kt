@@ -1098,6 +1098,15 @@ internal class GcAllocations(private val budget: WasmTableBudget?) {
     @Synchronized
     fun recountEpoch(): Long = epoch
 
+    /**
+     * 今の勘定の手がかり（#1107。確保を断ったときのトラップのメッセージに入れる）。断った理由が、数え直しが当たらなかったのか、
+     * 当たったが下がらなかったのか、断ったときの残りがいくらだったのかを、後から見分けられるようにする
+     */
+    @Synchronized
+    fun describe(): String =
+        "数えている量 ${if (reserved < 0) -1 else reserved - credit}、前借りの残り $credit、前回の数え直しから頼まれた量 $sinceRecount、" +
+            "前回の生きている量 $lastLive、前回の手間 $lastWork、確保の回数 $epoch、残り ${budget?.remainingBytes}"
+
     /** 数えている量（前借りの残りを除く。#1002 のテストが読む）。閉じたら -1 */
     @Synchronized
     fun countedBytes(): Long = if (reserved < 0) -1 else reserved - credit
@@ -1399,9 +1408,12 @@ private fun arrayBoundsTrap(e: Throwable): WasmTrapException =
 /** RAM の上限を超えた書き込み（[RamExhausted]）のトラップ（#407） */
 private fun outOfMemory(e: RamExhausted): WasmTrapException = WasmTrapException(WasmTrapKind.OUT_OF_MEMORY, e.message ?: "out of memory", e)
 
-/** GC のオブジェクト（[bytes] バイト）を RAM に数えられなかったトラップ（#939） */
-private fun gcOutOfMemory(bytes: Long): WasmTrapException =
-    WasmTrapException(WasmTrapKind.OUT_OF_MEMORY, "out of memory: RAM の上限を超えて GC のオブジェクト（${bytes.toULong()} バイト）を作ろうとした")
+/**
+ * GC のオブジェクト（[bytes] バイト）を RAM に数えられなかったトラップ（#939）。[state] は断った直後の勘定（[GcAllocations.describe]。#1107）。
+ * メッセージはテスト・ログ用（`ProcessRuntime.lastError`）で、コンソールの理由（`crashReason`）はトラップの種類から作る
+ */
+private fun gcOutOfMemory(bytes: Long, state: String): WasmTrapException =
+    WasmTrapException(WasmTrapKind.OUT_OF_MEMORY, "out of memory: RAM の上限を超えて GC のオブジェクト（${bytes.toULong()} バイト）を作ろうとした（$state）")
 
 /** `kibi.gc_alloc` の戻り値（使わない。#939） */
 private val GC_ALLOC_RESULT = longArrayOf(0)
@@ -2002,7 +2014,7 @@ private class EndiveWasmInstance(override val module: EndiveWasmModule, private 
     /** GC のオブジェクトを作る前に、[bytes] バイトを RAM に数える（`kibi.gc_alloc`。#939）。数えられなければ [WasmTrapKind.OUT_OF_MEMORY] のトラップ */
     fun gcAllocate(bytes: Long) {
         val gc = checkNotNull(gcAllocations) { "GC のオブジェクトの勘定がない" }
-        if (!gc.allocate(bytes)) throw gcOutOfMemory(bytes)
+        if (!gc.allocate(bytes)) throw gcOutOfMemory(bytes, gc.describe())
     }
 
     /** export の関数（名前ごとに1回だけ引く） */
