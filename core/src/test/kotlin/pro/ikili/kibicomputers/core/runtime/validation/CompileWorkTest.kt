@@ -1,6 +1,7 @@
 package pro.ikili.kibicomputers.core.runtime.validation
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertDoesNotThrow
@@ -497,6 +498,130 @@ class CompileWorkTest {
         // drop・local.tee・select は、スタックにある型そのものを期待するので数えない
         assertEquals(0L, diff("", "(drop (local.get %x)) "))
         assertEquals(0L, diff("", "(drop (local.tee %x (local.get %x))) "))
+    }
+
+    /** `%a`（番号 0）・`%b`（番号 1）と、[defs]（型・関数など）を持つモジュール（[twins] と同じ [n] 個の i32 のフィールドの struct の組） */
+    private fun twinModule(n: Int, defs: String) = wat(
+        """
+        (module
+          (type %a (struct ${"(field i32) ".repeat(n)}))
+          (type %b (struct ${"(field i32) ".repeat(n)}))
+          $defs)
+        """.trimIndent(),
+    )
+
+    /** 型の番号 [typeIdx] を期待したときの、比べの段の数（[TypeCosts.compareSteps]。見積もりと同じ表から数える） */
+    private fun stepsOf(wasm: ByteArray, typeIdx: Int): Long =
+        TypeCosts.bounded(TypeShape.of(Parser.parse(wasm).typeSection(), strict = false), 100_000).compareSteps(typeIdx)
+
+    /**
+     * [defs] に型の名前 [bad]（期待する型と番号が違うが、同じ形で別のグループの型）を渡して作ったモジュールと、[good]（期待する型と同じ番号）を
+     * 渡して作ったモジュールの見積もりの差が、[charged]（比べを足す期待する型の番号。1 回ごとに 1 つ）の比べの手間の合計に一致することを確かめる。
+     * 番号を追う経路のどこかで番号を取り違えたり落としたりすると、足す回数か足す型が変わって食い違う。番号が違うモジュールが検証を通ることも確かめる。
+     * 比べるモジュール（[bad] のもの）を返す
+     */
+    private fun assertCharged(bad: String, good: String, charged: List<Int>, n: Int = 300, defs: (String) -> String): ByteArray {
+        val mismatch = twinModule(n, defs(bad))
+        val match = twinModule(n, defs(good))
+        assertDoesNotThrow { Program.load(runtime, mismatch, ModuleLimits(maxCompileWork = Long.MAX_VALUE)) }
+        val expected = CompileWork.COMPARE_STEP * charged.sumOf { stepsOf(mismatch, it) }
+        assertTrue(expected > 0, "$expected")
+        assertEquals(expected, estimate(mismatch) - estimate(match))
+        return mismatch
+    }
+
+    private val callG = "(func %g (param (ref null %a))) "
+
+    @Test
+    fun `elseで戻すifの引数は、スタックにあった型の番号のまま、thenでもelseでも数える`() {
+        assertCharged("%b", "%a", listOf(0, 0)) { t ->
+            callG + "(func (param %x (ref null ${t})) (local.get %x) (i32.const 0) (if (param (ref null %a)) (then (call %g)) (else (call %g))))"
+        }
+    }
+
+    @Test
+    fun `届かない場所の後のブロックの終わりは、ブロックの戻り値の型の番号に戻す`() {
+        assertCharged("%b", "%a", listOf(0, 0)) { t ->
+            callG +
+                "(func (block (result (ref null ${t})) unreachable) (call %g)) " +
+                "(func (block (result (ref null ${t})) (br 0 (ref.null ${t}))) (call %g))"
+        }
+    }
+
+    @Test
+    fun `関数の終わりの暗黙の戻り値も、関数の型で確かめる`() {
+        assertCharged("%b", "%a", listOf(0)) { t -> "(func (param %x (ref null ${t})) (result (ref null %a)) (local.get %x))" }
+    }
+
+    @Test
+    fun `return_call・return_call_indirect・return_call_ref・call_indirect・call_refの引数も、呼ぶ先の型で確かめる`() {
+        assertCharged("%b", "%a", listOf(0, 0, 0, 0, 0)) { t ->
+            "(type %ft (func (param (ref null %a)) (result (ref null %a)))) (table 1 funcref) (func %g2 (type %ft) (local.get 0)) " +
+                "(func (param %x (ref null ${t})) (result (ref null %a)) (return_call %g2 (local.get %x))) " +
+                "(func (param %x (ref null ${t})) (result (ref null %a)) (return_call_indirect (type %ft) (local.get %x) (i32.const 0))) " +
+                "(func (param %x (ref null ${t})) (param %f (ref null %ft)) (result (ref null %a)) (return_call_ref %ft (local.get %x) (local.get %f))) " +
+                "(func (param %x (ref null ${t})) (param %f (ref null %ft)) (drop (call_ref %ft (local.get %x) (local.get %f)))) " +
+                "(func (param %x (ref null ${t})) (drop (call_indirect (type %ft) (local.get %x) (i32.const 0))))"
+        }
+    }
+
+    @Test
+    fun `array_set・array_fill・array_copyは、オペランドごとに期待する型の番号で数える`() {
+        // %r（番号 2）は変更できる配列、%r2（番号 3）は同じ形の別のグループ。要素は %a（番号 0）を期待する
+        val r = "(type %r (array (mut (ref null %a)))) (type %r2 (array (mut (ref null %a)))) "
+        // 値の位置は要素の型（%a）、配列の位置は配列の型（%r）。取り違えると足す型が変わる
+        val set = assertCharged("%b", "%a", listOf(0)) { t ->
+            callG + r + "(func (param %x (ref null ${t})) (param %arr (ref null %r)) (array.set %r (local.get %arr) (i32.const 0) (local.get %x)))"
+        }
+        assertNotEquals(stepsOf(set, 0), stepsOf(set, 2))
+        assertCharged("%r2", "%r", listOf(2)) { t ->
+            callG + r + "(func (param %arr (ref null ${t})) (param %x (ref null %a)) (array.set %r (local.get %arr) (i32.const 0) (local.get %x)))"
+        }
+        assertCharged("%b", "%a", listOf(0)) { t ->
+            callG + r + "(func (param %x (ref null ${t})) (param %arr (ref null %r)) (array.fill %r (local.get %arr) (i32.const 0) (local.get %x) (i32.const 1)))"
+        }
+        assertCharged("%r2", "%r", listOf(2)) { t ->
+            callG + r + "(func (param %arr (ref null ${t})) (param %x (ref null %a)) (array.fill %r (local.get %arr) (i32.const 0) (local.get %x) (i32.const 1)))"
+        }
+        // array.copy の即値は dst・src の順。%p・%q・%q2（番号 4・5・6）は、親 %p を持つ、%r とは比べの手間の違う配列
+        val copyTypes = r + "(type %p (sub (array (ref null %a)))) (type %q (sub %p (array (ref null %a)))) (type %q2 (sub %p (array (ref null %a)))) "
+        val copy = assertCharged("%r2", "%r", listOf(2)) { t ->
+            callG + copyTypes +
+                "(func (param %d (ref null ${t})) (param %s (ref null %q)) " +
+                "(array.copy %r %q (local.get %d) (i32.const 0) (local.get %s) (i32.const 0) (i32.const 1)))"
+        }
+        assertNotEquals(stepsOf(copy, 2), stepsOf(copy, 5))
+        assertCharged("%q2", "%q", listOf(5)) { t ->
+            callG + copyTypes +
+                "(func (param %d (ref null %r)) (param %s (ref null ${t})) " +
+                "(array.copy %r %q (local.get %d) (i32.const 0) (local.get %s) (i32.const 0) (i32.const 1)))"
+        }
+    }
+
+    @Test
+    fun `ローカル変数・グローバル・テーブル・ref_null・フィールド・要素から積んだ値も、型の番号を追う`() {
+        // ボディのローカル（パラメーターは、ほかのテストが確かめている）
+        assertCharged("%b", "%a", listOf(0)) { t -> callG + "(func (local %z (ref null ${t})) (call %g (local.get %z)))" }
+        assertCharged("%b", "%a", listOf(0)) { t ->
+            callG + "(global %gl (ref null ${t}) (ref.null ${t})) (func (call %g (global.get %gl)))"
+        }
+        assertCharged("%b", "%a", listOf(0)) { t ->
+            callG + "(table %tb 1 (ref null ${t})) (func (call %g (table.get %tb (i32.const 0))))"
+        }
+        assertCharged("%b", "%a", listOf(0)) { t -> callG + "(func (call %g (ref.null ${t})))" }
+        assertCharged("%b", "%a", listOf(0)) { t ->
+            callG + "(type %h (struct (field (ref null ${t})))) (func (param %hh (ref null %h)) (call %g (struct.get %h 0 (local.get %hh))))"
+        }
+        assertCharged("%b", "%a", listOf(0)) { t ->
+            callG + "(type %ar (array (ref null ${t}))) (func (param %aa (ref null %ar)) (call %g (array.get %ar (local.get %aa) (i32.const 0))))"
+        }
+        // 値の型をそのまま引き継ぐ命令（select・local.tee・ref.as_non_null）
+        assertCharged("%b", "%a", listOf(0, 0, 0)) { t ->
+            callG +
+                "(func (param %x (ref null ${t})) (call %g (select (result (ref null ${t})) (local.get %x) (local.get %x) (i32.const 0)))) " +
+                "(func (param %x (ref null ${t})) (call %g (local.tee %x (local.get %x)))) " +
+                "(func (param %x (ref null ${t})) (call %g (ref.as_non_null (local.get %x))))"
+        }
     }
 
     @Test
