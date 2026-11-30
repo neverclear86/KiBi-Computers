@@ -24,7 +24,8 @@ import run.endive.wasm.types.WasmEncoding
  * - 定数式（global の初期値、要素セグメントの offset と式、データセグメントの offset）の命令 1 つ [CONST_INSTRUCTION]
  * - 要素セグメントの初期値 1 つ [ELEMENT_INIT]（関数の番号の形は命令 2 つ）と、先に確保する初期値の並び 1 つ [SLOT]
  * - データセグメントの大きさ、import・export・カスタムセクションの名前の大きさ（宣言された値。読む前に確保する）
- * - カスタムセクションの中身（写し 1 バイトに 1。名前のセクション（`name`）は、名前 1 つごとに文字列と項目を作るので 1 バイトに [NAME_SECTION_BYTE]）
+ * - カスタムセクションの中身（写し 1 バイトに 1。名前のセクション（`name`）は、名前 1 つごとに文字列と項目を作るので 1 バイトに [NAME_SECTION_BYTE]。
+ *   さらに名前のセクションの中の名前は、import・export の名前と同じく、宣言された大きさを足す）
  *
  * 命令の読み方は Endive の `parseInstruction` と同じ（命令の即値の形は Endive の `OpCode.signature` から取り、自前の表は書かない）。
  * 関数の本体の境目も Endive と同じく、本体の大きさから決めた終わりの位置に届くまで命令を読み、次の本体の大きさを今の位置から読む
@@ -201,7 +202,45 @@ internal object ParseHeapWork {
         val rest = (s.end - s.pos).toLong()
         // 中身は写す（1 バイトに 1）。名前のセクションは、名前ごとに文字列と項目を作る
         c.raw(if (isName) rest * NAME_SECTION_BYTE else rest)
+        if (isName) nameSection(Reader(s.bytes, s.pos, s.end), c)
         s.pos = s.end
+    }
+
+    /**
+     * 名前のセクション（`name`）の中身。Endive の `NameCustomSection.parse` と同じに、部分セクション（id・大きさ・中身）を読み、
+     * 中の名前（`readName`）ごとに、宣言された大きさを数える（読む前に `new byte[大きさ]` を確保するので、数バイトで GB になる）。
+     * 読めないところ（大きさが残りより大きい・負の名前の大きさなど）は [Malformed]（Endive もそこで例外を投げて止まる）
+     */
+    private fun nameSection(s: Reader, c: Counter) {
+        while (s.pos < s.end) {
+            val id = s.u8()
+            val size = s.u32().toInt()
+            if (size < 0 || size > s.end - s.pos) throw Malformed()
+            val sub = Reader(s.bytes, s.pos, s.pos + size)
+            s.pos += size
+            when (id) {
+                0 -> name(sub, c) // モジュールの名前
+                1, 5, 6, 7, 8, 9, 11 -> { // 番号と名前の並び
+                    val count = sub.u32().toInt()
+                    for (i in 0 until count) {
+                        sub.u32()
+                        name(sub, c)
+                    }
+                }
+                2, 3 -> { // 番号の並びごとの、番号と名前の並び
+                    val groups = sub.u32().toInt()
+                    for (i in 0 until groups) {
+                        sub.u32()
+                        val count = sub.u32().toInt()
+                        for (j in 0 until count) {
+                            sub.u32()
+                            name(sub, c)
+                        }
+                    }
+                }
+                else -> Unit // 知らない部分セクションは読み飛ばす
+            }
+        }
     }
 
     private fun import(s: Reader, c: Counter) {

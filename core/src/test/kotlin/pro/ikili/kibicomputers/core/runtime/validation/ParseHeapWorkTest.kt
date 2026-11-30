@@ -283,6 +283,18 @@ class ParseHeapWorkTest {
         assertRejectedBeforeParse("import", imp)
         // カスタムセクションの名前の大きさ
         assertRejectedBeforeParse("custom", WasmBin.module(0 to WasmBin().u(big)))
+        // 名前のセクション（name）の中の名前の大きさ（NameCustomSection.parse の readName）。部分セクションごとの形
+        fun nameSection(subsection: Int, body: WasmBin) =
+            WasmBin.module(0 to WasmBin().u(4).bytes("name".toByteArray()).section(subsection, body))
+        assertRejectedBeforeParse("name 0（モジュール名）", nameSection(0, WasmBin().u(big)))
+        for (id in intArrayOf(1, 5, 6, 7, 8, 9, 11)) {
+            assertRejectedBeforeParse("name $id", nameSection(id, WasmBin().u(1).u(0).u(0x7FFF_FFF0L)))
+        }
+        for (id in intArrayOf(2, 3)) {
+            assertRejectedBeforeParse("name $id", nameSection(id, WasmBin().u(1).u(0).u(1).u(0).u(0x7FFF_FFF0L)))
+        }
+        // 名前のセクションの中の名前の大きさが負なら、Endive は確保せずに止まるので、名前の分は数えない（部分セクションの 7 バイトの分と、セクションの名前の 4 バイトだけ）
+        assertEquals(7L * ParseHeapWork.NAME_SECTION_BYTE + 4, ParseHeapWork.estimate(nameSection(0, WasmBin().u(0xFFFF_FFFFL))))
         // 大きさが int の外（負になる）なら、Endive は確保せずに止まるので数えない
         assertEquals(0L, ParseHeapWork.estimate(WasmBin.module(0 to WasmBin().u(0xFFFF_FFFFL))))
     }
