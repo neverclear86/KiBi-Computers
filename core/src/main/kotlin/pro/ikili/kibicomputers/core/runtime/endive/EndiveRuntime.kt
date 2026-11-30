@@ -1102,20 +1102,33 @@ internal class GcAllocations(private val budget: WasmTableBudget?) {
      * [allocate] と同じだが、断ったときは、そのときの勘定の手がかり（[describe]）を返す（#1107）。数えたら `null`。
      * 断ったかどうかの判定と手がかりを同じロックの中で読むので、このプロセスの欄（数えている量・前借り・きっかけの量など）は
      * 断った時点のものと一致する（別々に呼ぶと、間に別のスレッドの確保・数え直しが入りうる）。ただし「残り」は
-     * マシン全体の空きから計算するので、同じマシンのほかのプロセスが同時に確保・返却していれば、断った時点とずれる
+     * マシン全体の空きから計算するので、同じマシンのほかのプロセスが同時に確保・返却していれば、断った時点とずれる。
+     *
+     * [allocate] は断る前に「前回の数え直しから頼まれた量」と「確保の回数」へ今回の分を足すので、この 2 つは断られた今回の
+     * 確保（[bytes] バイト、1 回）を含む。直前の待ち点で数え直しの頃（[recountDue]）だったかは、そこから今回の分を引いた値
+     * （メッセージの「今回を除くと」の値）で読む
      */
     @Synchronized
-    fun allocateOrDescribe(bytes: Long): String? = if (allocate(bytes)) null else describe()
+    fun allocateOrDescribe(bytes: Long): String? = if (allocate(bytes)) null else describe(bytes)
 
     /**
      * 今の勘定の手がかり（#1107。確保を断ったときのトラップのメッセージに入れる）。断った理由が、数え直しが当たらなかったのか、
      * 当たったが下がらなかったのか、断ったときの残りがいくらだったのかを、後から見分けられるようにする。
+     * [refused] は断られた今回の確保のバイト数（[allocateOrDescribe] が渡す）で、「前回の数え直しから頼まれた量」と
+     * 「確保の回数」がそれを含むこと、含まない値（今回を除くと）を併記する。
      * 「残り」はマシン全体の空きから計算するので、ほかのプロセスの確保・返却で、読んだ直後に変わりうる（概算の手がかり）
      */
     @Synchronized
-    fun describe(): String =
-        "数えている量 ${if (reserved < 0) -1 else reserved - credit}、前借りの残り $credit、前回の数え直しから頼まれた量 $sinceRecount、" +
-            "前回の生きている量 $lastLive、前回の手間 $lastWork、確保の回数 $epoch、残り ${budget?.remainingBytes}"
+    fun describe(refused: Long): String {
+        // allocate は負の bytes と閉じた後には何も足さずに断る
+        val added = refused >= 0 && reserved >= 0
+        val before = if (added) sinceRecount - minOf(refused, sinceRecount) else sinceRecount
+        val epochBefore = if (added) epoch - 1 else epoch
+        val note = if (added) "断られた今回の $refused バイト・1 回を含む" else "断られた今回の分は含まない"
+        return "数えている量 ${if (reserved < 0) -1 else reserved - credit}、前借りの残り $credit、" +
+            "前回の数え直しから頼まれた量 $sinceRecount（$note。今回を除くと $before）、前回の生きている量 $lastLive、前回の手間 $lastWork、" +
+            "確保の回数 $epoch（今回を除くと $epochBefore）、残り ${budget?.remainingBytes}"
+    }
 
     /** 数えている量（前借りの残りを除く。#1002 のテストが読む）。閉じたら -1 */
     @Synchronized

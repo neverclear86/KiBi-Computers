@@ -75,6 +75,8 @@ class GcAllocationTest {
                     assertEquals(WasmTrapKind.OUT_OF_MEMORY, e.kind, "$name $export: ${e.message}")
                     // 断った直後の勘定がメッセージに出る（#1107。後から、数え直しが当たらなかったのか、下がらなかったのかを見分ける）
                     assertTrue(e.message!!.contains("数えている量 0、前借りの残り 0、") && e.message!!.contains("残り ${1L shl 20}"), "$name $export: ${e.message}")
+                    // 頼まれた量は断られた今回の分を含み、それを除いた値も併記する（#1107。初めての確保なので、除くと 0）
+                    assertTrue(e.message!!.contains("バイト・1 回を含む。今回を除くと 0）"), "$name $export: ${e.message}")
                     assertEquals(0L, memory.usedBytes, "$name $export")
                     assertEquals(MemoryRefusal.PROCESS, memory.lastRefusal, "$name $export")
                 }
