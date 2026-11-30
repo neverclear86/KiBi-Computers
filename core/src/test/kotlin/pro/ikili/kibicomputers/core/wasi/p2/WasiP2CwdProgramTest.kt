@@ -107,7 +107,8 @@ class WasiP2CwdProgramTest {
                 stdio = StdioSpec(StdioSource.Closed, StdioSource.Object(output, HandleRights.WRITE), StdioSource.Closed),
                 fds = SpawnOptions.ROOT_PREOPEN,
             )
-            // 起動して、最初の tick の前に cwd のディレクトリを消す（PWD は /home/user のまま見え、chdir が失敗する）
+            // 起動して、最初の tick の前に cwd のディレクトリを消す（PWD は /home/user のまま見え、chdir が失敗する）。
+            // 燃料を計測するので、最初の tick でマシンの燃料が補充されるまでゲストは動かない（#1115）
             val pid = m.spawn(cwdProgram, driver(), options, 0)
             m.vfs.removeDirectory(VfsPath.parse("/home/user"))
             val out = StringBuilder()
