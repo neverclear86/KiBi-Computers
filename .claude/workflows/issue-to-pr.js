@@ -715,7 +715,7 @@ const STACK_SYNC_SCHEMA = {
     outcome: { type: 'string', enum: ['merged', 'up_to_date', 'conflict', 'failed'], description: 'merged: 取り込みのコミット（と、前の回の取り込みの続きのマージのコミット）を push した。up_to_date: 取り込むものも push するものもなかった。conflict: 字面で解けない衝突（取り込みは戻した）。failed: 作業ツリーが汚れている、push していないローカルのコミットの確かめで外れたもの（`NG` の行）がある、push が断られ続けた、など' },
     pushed: { type: 'boolean' },
     // #1007・#1072。省略可能。push していないローカルのコミットの確かめで外れたものがあって止めた
-    unpushedCommits: { type: 'boolean', description: 'push していないローカルのコミットの確かめで `NG` の行が 1 つでも出たので、取り込みも push もせずに止めた（outcome=failed）なら true。外れ方は、ふつうのコミット、取り込み元でないものとのマージ、3 つ以上の親のマージ、親は取り込みの続きの形でも衝突の解消や余分な編集を含むマージ（conflict-or-error rc=1・tree-differs）、エラーのどれでも同じく true' },
+    unpushedCommits: { type: 'boolean', description: 'push していないローカルのコミットの確かめで `NG` の行が 1 つでも出たので、取り込みも push もせずに止めた（outcome=failed）なら true。外れ方は、ふつうのコミット、取り込み元でないものとのマージ、3 つ以上の親のマージ、親は取り込みの続きの形でも衝突の解消や余分な編集を含むマージ（conflict-or-error rc=1・tree-differs）、エラーのどれでも同じく true。ただし `NG - list-failed rc=<n>`（コミットの列挙そのものの失敗。外れたコミットではない）だけのときは false（outcome=failed にして summary に書く）' },
     headSha: { type: ['string', 'null'] },
     worktree: { type: ['string', 'null'], description: '作業した worktree の絶対パス' },
     summary: { type: 'string' },
@@ -1406,9 +1406,13 @@ const MERGE_TREE_NOTE = '`git diff-tree --cc` で代えない（片側を丸ご�
 // push していないローカルのコミットを 1 つずつ見るループ（#1007・#1072）。Git Bash で流す。外れたコミットごとに `NG <hash> <種類>` を 1 行出す。
 // 種類: parents=<n>（親がちょうど 2 つでない）、second-parent（2 つ目の親が取り込み元からも push 済みの先頭からも辿れない）、
 // conflict-or-error rc=<n>（merge-tree が 0 以外。1 は衝突の解消を含む、128 などはエラー。どちらも外れ）、tree-differs（衝突はないが木が違う＝余分な編集）。
+// 列挙そのもの（`git rev-list`）の失敗（origin/<branch> の remote-tracking ref がない、など）は、先に変数に取って終了コードを見て、
+// `NG - list-failed rc=<n>` を 1 行出す（コマンド置換を `for` に直に書くと、失敗が「対象 0 件」に見えて通ってしまう。#1121）。
 // テスト（issue-to-pr.test.mjs）が、プロンプトからこのループを取り出して、本物の git の使い捨てのリポジトリで流す
 function unpushedCheckLoop(branch, srcRef) {
-  return `for c in $(git rev-list HEAD ^origin/${branch} ^origin/${srcRef}); do
+  return `list=$(git rev-list HEAD ^origin/${branch} ^origin/${srcRef}); rc=$?
+if [ $rc -ne 0 ]; then echo "NG - list-failed rc=$rc"; list=; fi
+for c in $list; do
   set -- $(git rev-list --parents -n 1 $c)
   if [ $# -ne 3 ]; then echo "NG $c parents=$(($#-1))"; continue; fi
   if ! git merge-base --is-ancestor $3 origin/${srcRef} && ! git merge-base --is-ancestor $3 origin/${branch}; then echo "NG $c second-parent"; continue; fi
@@ -1430,7 +1434,8 @@ function unpushedCheckStep(branch, srcRef) {
 \`\`\`bash
 ${unpushedCheckLoop(branch, srcRef)}
 \`\`\`
-\`NG\` の行が 1 つでも出たら（ふつうのコミット、取り込み元でないものとのマージ、衝突の解消を含むマージ（\`conflict-or-error rc=1\`）、衝突はないが木が違うマージ（\`tree-differs\`）、エラー）、**push しない**。外れたコミットの説明には、\`NG\` の行（hash と種類）と件名（\`git log -1 --format=%s <c>\`）を書く。`
+\`NG\` の行が 1 つでも出たら（ふつうのコミット、取り込み元でないものとのマージ、衝突の解消を含むマージ（\`conflict-or-error rc=1\`）、衝突はないが木が違うマージ（\`tree-differs\`）、エラー）、**push しない**。外れたコミットの説明には、\`NG\` の行（hash と種類）と件名（\`git log -1 --format=%s <c>\`）を書く。
+ただし \`NG - list-failed rc=<n>\` は別（コミットの列挙そのものの失敗。origin/${branch} や origin/${srcRef} の remote-tracking ref がない、\`git fetch origin\` の失敗、など）。これは外れたコミットではない（hash がなく、push していないコミットがあるとは限らない）ので、「push していないローカルのコミットがある」とは書かず、件名も調べず、列挙が失敗したこと（rc と、remote-tracking ref の有無）を書く。ref の有無は、\`git rev-parse --verify --quiet origin/${branch}\` と \`git rev-parse --verify --quiet origin/${srcRef}\` を 1 本ずつ流し、それぞれの終了コード（0 ならある）で決める（\`--verify\` は引数を 1 つしか取らず、2 つ渡すと ref があっても \`fatal: Needed a single revision\` で落ちるので、まとめて渡さない）。この行が出たときは、ほかの \`NG\` の行は出ない。**push しない**のは同じ。`
 }
 
 // push していないコミットで止まったときに、理由に書く案内（#1007・#1072）。Fable の確かめが「push して進めればよい」と勧めないように事実を書く
@@ -1439,7 +1444,7 @@ const UNPUSHED_GUIDANCE = 'push するとレビューなしで main に入る。
 
 // マージの段階（ふつうの PR とスタック）の、push していないコミットの確かめと止まり方（#1007・#1072）。failedStep=ci にしない（不安定なテストの回し直しに入る）
 function unpushedMergeStop(branch, srcRef) {
-  return `${unpushedCheckStep(branch, srcRef)}外れたコミットがあれば、取り込みも push もマージもせず status=needs_human・failedStep=merge で、理由に「レビューを通っていない、push していないローカルのコミットがある（push すると main に入る）」と、外れたコミットの \`NG\` の行（hash と種類）と件名、「${UNPUSHED_GUIDANCE}」を書く（reset・stash・revert で消さない。人が判断する）。`
+  return `${unpushedCheckStep(branch, srcRef)}外れたコミットがあれば、取り込みも push もマージもせず status=needs_human・failedStep=merge で、理由に「レビューを通っていない、push していないローカルのコミットがある（push すると main に入る）」と、外れたコミットの \`NG\` の行（hash と種類）と件名、「${UNPUSHED_GUIDANCE}」を書く（reset・stash・revert で消さない。人が判断する）。\`NG - list-failed rc=<n>\` だけが出たときは、これに当たらない（外れたコミットではなく、列挙の失敗）。取り込みも push もマージもせず status=needs_human・failedStep=merge で、理由に「push していないコミットの確かめで、コミットの列挙に失敗した（rc=<n>。remote-tracking ref がないか fetch の失敗が原因のことが多い）」と書く（UNPUSHED_GUIDANCE は書かない）。`
 }
 
 // PR に needs-human が付いていないかを確かめる手順（#1008）。実行の途中（CI 待ち・レビューのあいだ）に人が付けたラベルで止まる。
@@ -1793,7 +1798,7 @@ function stackSyncPrompt(plan, i) {
     : `作業場所: このブランチをもうチェックアウトしている worktree があれば（\`git worktree list --porcelain\` の \`branch refs/heads/${m.branch}\`）、そこで作業する（同じブランチは 2 つの worktree で開けない）。なければリポジトリのルートで \`git worktree add ${dir} ${m.branch}\`（ローカルにブランチがなければ \`git worktree add -b ${m.branch} ${dir} origin/${m.branch}\`）で作る。${dir !== prDir ? `\`${dir}\` がもうあって、ほかのブランチを開いた worktree なら、それは別の流れのものなので触らず、ブランチも切り替えず、\`${prDir}\` に同じ手順で作る。` : ''}${m.issue != null && !shared ? worktreeCheck(m.issue) : ''}`
   return `${REPO} の${stackLabel(plan)}の ${i + 1}/${plan.members.length} 段目、PR #${m.pr}（ブランチ ${m.branch}）に、\`origin/${src}\` を取り込んで push する（#936。取り込みは下の段から順に行い、この段階はスクリプトが段ごとに呼ぶ）。**Gradle は動かさない**（確かめは、全段の取り込みのあとの各段の先頭のコミットの CI が行う。#985）。${where}
 1. \`git status --porcelain\` で作業ツリーが汚れていたら（コミットしていない変更がある）、何もせず outcome=failed・pushed=false で、summary に残っているファイルを書く。reset・stash・checkout で消さない。
-2. \`git fetch origin\` する。手順 3 の取り込みより前に（ここで合わせるマージを作る前に）、${unpushedCheckStep(m.branch, src)}外れたコミットがあれば、取り込みもせず outcome=failed・pushed=false・unpushedCommits=true で、summary に「レビューを通っていない、push していないローカルのコミット（push すると main に入る）」と、外れたコミットの \`NG\` の行（hash と種類）と件名を書く（reset・stash・revert で消さない。人が判断する）。外れたコミットがなければ、ローカルのブランチが \`origin/${m.branch}\` より遅れていれば \`git merge --ff-only origin/${m.branch}\`、分かれていれば \`git merge origin/${m.branch}\` で合わせる（push していない取り込みの続きは捨てない。reset しない）。
+2. \`git fetch origin\` する。手順 3 の取り込みより前に（ここで合わせるマージを作る前に）、${unpushedCheckStep(m.branch, src)}外れたコミットがあれば、取り込みもせず outcome=failed・pushed=false・unpushedCommits=true で、summary に「レビューを通っていない、push していないローカルのコミット（push すると main に入る）」と、外れたコミットの \`NG\` の行（hash と種類）と件名を書く（reset・stash・revert で消さない。人が判断する）。\`NG - list-failed rc=<n>\` だけが出たときは、外れたコミットではなく列挙の失敗なので、取り込みもせず outcome=failed・pushed=false・**unpushedCommits=false**（省略でもよい）で、summary に「push していないコミットの確かめで、コミットの列挙に失敗した（rc=<n>）」を書く。外れたコミットがなければ、ローカルのブランチが \`origin/${m.branch}\` より遅れていれば \`git merge --ff-only origin/${m.branch}\`、分かれていれば \`git merge origin/${m.branch}\` で合わせる（push していない取り込みの続きは捨てない。reset しない）。
 3. \`git merge origin/${src}\` する。rebase はしない。衝突が字面の解消で済む（両方の変更を残せば済む、など）なら解いてコミットする。ロジックの判断が要るなら \`git merge --abort\` で戻し、push せず outcome=conflict・pushed=false で、summary に衝突したファイルと判断が要る理由を書く。
 4. push するもの（取り込みのコミットや、手順 2 の確かめで残った、前の回の取り込みの続きのマージのコミット）があれば、通常の \`git push origin ${m.branch}\` で push し、outcome=merged・pushed=true。なければ何もせず outcome=up_to_date・pushed=false。push が non-fast-forward で断られたら、\`git fetch origin\` して \`git merge origin/${m.branch}\` してから 1 回だけ push し直す。それでも断られたら outcome=failed。
 5. headSha に \`git rev-parse HEAD\`、worktree に作業した worktree の絶対パスを入れる。
