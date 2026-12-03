@@ -2381,10 +2381,19 @@ test('#1072 プロンプト: 確かめは merge-tree の木で比べ、0 以外�
     assert.match(p, /0 以外はすべて外れ/)
     assert.match(p, /`git diff-tree --cc` で代えない/)
     // そのまま流すループ（外れ方の 4 種類を出し分ける）
-    assert.match(p, /```bash\nfor c in \$\(git rev-list HEAD \^origin\//)
-    for (const kind of ['parents=', 'second-parent', 'conflict-or-error', 'tree-differs']) assert.ok(p.includes(kind), kind)
+    assert.match(p, /```bash\nlist=\$\(git rev-list HEAD \^origin\//)
+    for (const kind of ['parents=', 'second-parent', 'conflict-or-error', 'tree-differs', 'list-failed']) assert.ok(p.includes(kind), kind)
     assert.match(p, /push すると ?(レビューなしで )?main に入る/)
+    // list-failed は外れたコミットではない（#1121）: 「push していないコミットがある」とも件名の調べ方も当てはめない
+    assert.match(p, /`NG - list-failed rc=<n>` は別/)
+    assert.match(p, /外れたコミットではない/)
+    // ref の有無は 1 本ずつ確かめる（--verify は引数を 1 つしか取らない）
+    assert.match(p, /`git rev-parse --verify --quiet origin\/[^`\s]+`(?= と `git rev-parse --verify --quiet origin\/[^`\s]+` を 1 本ずつ)/)
+    assert.doesNotMatch(p, /git rev-parse --verify(?: --quiet)? origin\/\S+ origin\//)
   }
+  // マージ・取り込みの段階は、list-failed だけのときの止め方を別にする（unpushedCommits=false。UNPUSHED_GUIDANCE は書かない）
+  assert.match(merge, /`NG - list-failed rc=<n>` だけが出たときは、これに当たらない/)
+  for (const p of syncs) assert.match(p, /`NG - list-failed rc=<n>` だけが出たときは[^]*unpushedCommits=false/)
   // マージの段階の確かめは、この回の取り込み（git merge origin/<取り込み元>）より前（#1072）
   assert.ok(merge.indexOf('git rev-list HEAD ^origin/') < merge.indexOf('`git merge origin/main`'))
   assert.ok(stackMerge.indexOf('git rev-list HEAD ^origin/') < stackMerge.indexOf(`\`git merge origin/${LOWER.branch}\``))
@@ -2543,6 +2552,13 @@ test('#1072 本物の git: 衝突のない取り込みと合わせ直しは通�
 
     refs(32, 30)
     assert.deepEqual(check(), [])
+
+    // 列挙そのものの失敗（#1121）: remote-tracking ref がないと rev-list がエラーになる。「対象 0 件」として通さず、NG の行を出す
+    git(['update-ref', '-d', `refs/remotes/origin/${branch}`])
+    assert.deepEqual(check(), ['NG - list-failed rc=128'])
+    refs(32, 30)
+    git(['update-ref', '-d', 'refs/remotes/origin/main'])
+    assert.deepEqual(check(), ['NG - list-failed rc=128'])
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
