@@ -19,6 +19,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmValueType
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
+import pro.ikili.kibicomputers.core.runtime.endive.interpretedFunctions
 import pro.ikili.kibicomputers.core.runtime.endive.recountGcObjectsIfDue
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelInjector
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
@@ -1003,13 +1004,13 @@ class AsyncifyGcTest {
     @Test
     fun `待ち点ごとの生存と、nullにする集合の大きさの上限を超えた関数は、今までの形に戻り、出力は決定的`() {
         val rt = EndiveRuntime(compile = false)
-        // 待ち点 k の後で k 番目のローカルだけを読む: 待ち点 k で死んでいるのは 0 .. k-1。集合の大きさの和は約 sites² / 2（300 は上限の内、400 は外）
-        val small = manyDeadRefs(300, 300) { it..it }
-        val large = manyDeadRefs(400, 400) { it..it }
-        // 待ち点 0 の後ですべてを読み、ほかの待ち点ではすべてが死んでいる（集合は 1 つ）。待ち点の数 × 組の数（65）が上限の内か外か
-        val fewSites = manyDeadRefs(4160, 900) { if (it == 0) 0 until 4160 else IntRange.EMPTY }
-        val manySites = manyDeadRefs(4160, 1100) { if (it == 0) 0 until 4160 else IntRange.EMPTY }
-        for ((wasm, sites, expectedRefs) in listOf(Triple(small, 300, 1), Triple(large, 400, 400), Triple(fewSites, 900, 0), Triple(manySites, 1100, 4160))) {
+        // 待ち点 k の後で k 番目のローカルだけを読む: 待ち点 k で死んでいるのは 0 .. k-1。集合の大きさの和は n(n-1)/2（64 は 2016 で上限 2048 の内、66 は 2145 で外）
+        val small = manyDeadRefs(64, 64) { it..it }
+        val large = manyDeadRefs(66, 66) { it..it }
+        // 待ち点 0 の後ですべてを読み、ほかの待ち点ではすべてが死んでいる（集合は 1 つで、大きさは 2000 で上限の内）。待ち点の数 × 組の数（32）が上限の内か外か
+        val fewSites = manyDeadRefs(2000, 2000) { if (it == 0) 0 until 2000 else IntRange.EMPTY }
+        val manySites = manyDeadRefs(2000, 2100) { if (it == 0) 0 until 2000 else IntRange.EMPTY }
+        for ((wasm, sites, expectedRefs) in listOf(Triple(small, 64, 1), Triple(large, 66, 66), Triple(fewSites, 2000, 0), Triple(manySites, 2100, 2000))) {
             val a = Asyncify.transform(wasm, setOf("w.wait")).bytes
             assertTrue(a.contentEquals(Asyncify.transform(wasm, setOf("w.wait")).bytes), "同じ入力の出力が違う（$sites）")
             // 最後の待ち点だけで巻き戻す
@@ -1017,6 +1018,17 @@ class AsyncifyGcTest {
             assertEquals(7L, result, "$sites")
             assertEquals(1, unwinds, "$sites")
             assertEquals(expectedRefs, maxRefs, "$sites")
+        }
+    }
+
+    @Test
+    fun `nullにする集合の大きさの上限の内の関数は、コンパイルありでもインタプリタに回らない`() {
+        // 上限（2048）の内で最大の形。#1092 の前の形（KEEP_DEAD_REFS）と同じく、JVM のメソッドの上限に当たらない。
+        // 上限を決めた測定では、200 個・和 約 2 万の形が、足した後にインタプリタに回った（ADR 0329 の「追記（#1092）」）
+        val wasm = manyDeadRefs(64, 64) { it..it }
+        for (debug in listOf(AsyncifyDebug.KEEP_DEAD_REFS, AsyncifyDebug.NONE)) {
+            val module = EndiveRuntime().load(Asyncify.transform(wasm, setOf("w.wait"), debug = debug).bytes)
+            assertEquals(emptySet<Int>(), interpretedFunctions(module), "$debug")
         }
     }
 }

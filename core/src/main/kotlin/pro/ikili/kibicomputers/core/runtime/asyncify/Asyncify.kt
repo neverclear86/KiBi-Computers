@@ -398,10 +398,15 @@ private const val LIVENESS_LIMIT_WORDS = 1L shl 20
 private const val REF_LIVENESS_LIMIT_WORDS = 1L shl 16
 
 /**
- * 巻き戻しの出口で null にするローカルの、集合ごとの大きさの和（同じ集合の待ち点はまとめる）の上限（#1092）。
- * 出力は 1 つにつき数バイトなので、超えなければ 1 関数で 1 MiB 未満。超えた関数は null にしない（#1092 の前の形）
+ * 巻き戻しの出口で null にするローカルの、集合ごとの大きさの和（同じ集合の待ち点はまとめる）の上限（#1092）。超えた関数は null にしない（#1092 の前の形）。
+ *
+ * この上限は wasm の大きさでなく、ランタイムコンパイラが出す JVM のメソッドの大きさ（上限 64 KB。超えた関数は Endive がインタプリタに回す。#446）から決める。
+ * 1 つの値（`ref.null; local.set`）は wasm で約 4 バイト、JVM でも数バイトで、待ち点ごとに死んでいる集合が違う関数（参照が順に死んでいく直線的な形。集合の和は
+ * およそ 待ち点の数² / 2）は、この和がそのまま足す量になる。手元の測定（`AsyncifyGcTest`）では、待ち点 200 個・参照のローカル 200 個（和 約 2 万）の関数が
+ * #1092 の前はコンパイルできたのに、足した後は JVM のメソッドの上限を超えてインタプリタに回った（100 個・和 約 5 千は超えない）。
+ * 元の関数の本体の分の余裕を見て、超えた形の 1/10 ほどの 2^11 にした。仮の値（#251）
  */
-private const val DEAD_REFS_LIMIT = 1L shl 16
+private const val DEAD_REFS_LIMIT = 1L shl 11
 
 /** [AsyncifyDebug.POISON_UNSAVED] で、戻さないローカルに入れる値 */
 private const val POISON = 0x5EADBEEF5EADBEEFL
