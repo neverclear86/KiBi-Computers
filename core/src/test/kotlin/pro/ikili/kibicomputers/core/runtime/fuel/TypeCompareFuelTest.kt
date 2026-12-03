@@ -15,7 +15,12 @@ import pro.ikili.kibicomputers.core.runtime.validation.TypeCosts
 import pro.ikili.kibicomputers.core.runtime.validation.TypeShape
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 import run.endive.wasm.Parser
+import run.endive.wasm.types.CompType
 import run.endive.wasm.types.OpCode
+import run.endive.wasm.types.RecType
+import run.endive.wasm.types.StructType
+import run.endive.wasm.types.SubType
+import run.endive.wasm.types.TypeSection
 import java.io.ByteArrayInputStream
 import java.util.zip.ZipInputStream
 
@@ -129,6 +134,71 @@ class TypeCompareFuelTest {
         assertEquals(FuelCosts.TYPE_COMPARE_MAX_STEPS, TypeCosts.bounded(shape, FuelCosts.TYPE_COMPARE_MAX_STEPS).compareSteps(40))
         assertEquals(expected(FuelCosts.TYPE_COMPARE_MAX_STEPS), extraOf(wasm, OpCode.REF_TEST))
         assertArrayEquals(FuelInjector.inject(wasm).bytes, FuelInjector.inject(wasm).bytes)
+    }
+
+    @Test
+    fun `相手のいない関数の型でも、引数と戻り値の数がslackを超えれば、その数で足す`() {
+        // 関数の型 %f は、同じ形の相手がいない（cmp は鎖の深さだけ）。足す分は、cmp ではなく引数 + 戻り値の数で決まる（別のインスタンスの関数との FunctionType.matches）
+        val call = wat(
+            """
+            (module
+              (type %f (func (param ${"i32 ".repeat(200)})))
+              (table 1 funcref)
+              (func (export "f") (call_indirect (type %f) ${"(i32.const 0) ".repeat(200)}(i32.const 0))))
+            """.trimIndent(),
+        )
+        val costs = TypeCosts.bounded(TypeShape.of(parse(call).typeSection(), strict = false), FuelCosts.TYPE_COMPARE_MAX_STEPS)
+        assertTrue(costs.compareSteps(0) <= FuelCosts.TYPE_COMPARE_SLACK, "相手がいないので cmp は slack 以下: ${costs.compareSteps(0)}")
+        assertTrue(expected(200) > 0)
+        assertEquals(expected(200), extraOf(call, OpCode.CALL_INDIRECT))
+        // 引数 100 個 + 戻り値 50 個 = 150
+        val args = (0 until 100).joinToString(" ") { "(local.get $it)" }
+        val tail = wat(
+            """
+            (module
+              (type %f (func (param ${"i32 ".repeat(100)}) (result ${"i32 ".repeat(50)})))
+              (table 1 funcref)
+              (func (export "f") (type %f) (return_call_indirect (type %f) $args (i32.const 0))))
+            """.trimIndent(),
+        )
+        assertTrue(expected(150) > 0)
+        assertEquals(expected(150), extraOf(tail, OpCode.RETURN_CALL_INDIRECT))
+    }
+
+    @Test
+    fun `鎖が深すぎる型でも、挿入は断らずに数える`() {
+        // 鎖の深さ 99（構造の確認の上限は 63）。上限なしの挿入は、鎖をそのまま数える（maxSubtypeDepth に Int.MAX_VALUE を渡す経路）
+        val types = (0..99).joinToString(" ") { i -> if (i == 0) "(type %t0 (sub (struct)))" else "(type %t$i (sub %t${i - 1} (struct)))" }
+        val wasm = wat("(module $types (func (export \"f\") (param anyref) (result i32) (ref.test (ref %t99) (local.get 0))))")
+        val shape = TypeShape.of(parse(wasm).typeSection())
+        assertThrows<WasmLoadException> { TypeCosts.compute(shape, ModuleLimits.DEFAULT) }
+        val steps = TypeCosts.bounded(shape, FuelCosts.TYPE_COMPARE_MAX_STEPS).compareSteps(99)
+        assertTrue(steps >= 99, "$steps")
+        assertTrue(expected(steps) > 0)
+        assertEquals(expected(steps), extraOf(wasm, OpCode.REF_TEST))
+    }
+
+    @Test
+    fun `親が2つの型と前にない親は、構造の確認は断るが、挿入の計算は断らない`() {
+        fun struct(vararg supers: Int) = SubType.builder()
+            .withTypeIdx(supers)
+            .withCompType(CompType.builder().withStructType(StructType.builder().build()).build())
+            .withFinal(false)
+            .build()
+        fun rec(vararg subs: SubType) = RecType.builder().withSubTypes(arrayOf(*subs)).build()
+        val section = TypeSection.builder()
+            .addRecType(rec(struct())) // 0: 親なし
+            .addRecType(rec(struct(0, 0))) // 1: 親が 2 つ
+            .addRecType(rec(struct(2))) // 2: 自分自身が親（前にない）
+            .addRecType(rec(struct(9))) // 3: 後ろの型が親（前にない）
+            .addRecType(rec(struct(1), struct(5))) // 4・5: 親が 2 つの型の子と、同じグループの前向きの親
+            .build()
+        assertThrows<WasmLoadException> { TypeShape.of(section) }
+        val shape = TypeShape.of(section, strict = false)
+        assertThrows<WasmLoadException> { TypeCosts.compute(shape, ModuleLimits.DEFAULT) }
+        val costs = TypeCosts.bounded(shape, FuelCosts.TYPE_COMPARE_MAX_STEPS)
+        assertEquals(6, costs.count)
+        for (t in 0 until costs.count) assertTrue(costs.compareSteps(t) in 0..FuelCosts.TYPE_COMPARE_MAX_STEPS, "type $t: ${costs.compareSteps(t)}")
     }
 
     @Test
