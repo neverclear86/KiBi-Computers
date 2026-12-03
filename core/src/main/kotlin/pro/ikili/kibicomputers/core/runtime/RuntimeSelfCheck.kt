@@ -82,7 +82,7 @@ public object RuntimeSelfCheck {
     /**
      * JVM のメソッドの上限を超える関数を1つだけ持つモジュール（[TOO_LARGE_GROUPS] 回 1 を足して返す `big`）を読み込み、
      * その関数だけがインタプリタに回り（モジュールはコンパイルしたまま）、正しく動いたなら `true`（#680）。
-     * Endive の自動の切り替え（`InterpreterFallback.SILENT`）の経路で、GameTest はこの間に標準エラーに
+     * SIMD のないモジュールの経路（#1109 の前は Endive の自動の切り替え `InterpreterFallback.SILENT`。今は `FAIL` の失敗から読み取ってやり直す）で、GameTest はこの間に標準エラーに
      * 何も出ないことを見る。重い（0.5 秒ほど）ので、起動時には呼ばない。
      *
      * @throws WasmLoadException 読み込めない
