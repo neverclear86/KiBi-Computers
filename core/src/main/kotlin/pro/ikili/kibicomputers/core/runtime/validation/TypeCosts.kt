@@ -1,6 +1,7 @@
 package pro.ikili.kibicomputers.core.runtime.validation
 
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
+import run.endive.wasm.types.CompType
 import run.endive.wasm.types.TypeSection
 import run.endive.wasm.types.ValType
 
@@ -98,10 +99,11 @@ internal class TypeShape {
                     // 親が 2 つ以上は自前の読み手が断る。Endive の表でも同じに断る
                     if (supers.size > 1 && strict) fail("型 ${shape.count} の親の型の数 ${supers.size} が上限 1 を超える（仕様では親は 1 つまで）")
                     val superIdx = if (supers.isEmpty()) -1L else supers[0].toLong() and 0xFFFF_FFFFL
-                    val comp = st.compType()
-                    val func = comp.funcType()
-                    val struct = comp.structType()
-                    val array = comp.arrayType()
+                    // 合成の型を持たない SubType（Endive の builder で作れる）も「形の分からない型」に入れる
+                    val comp: CompType? = st.compType()
+                    val func = comp?.funcType()
+                    val struct = comp?.structType()
+                    val array = comp?.arrayType()
                     when {
                         func != null -> {
                             shape.beginType(FUNC, superIdx)

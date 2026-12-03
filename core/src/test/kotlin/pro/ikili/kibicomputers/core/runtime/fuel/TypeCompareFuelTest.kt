@@ -202,6 +202,30 @@ class TypeCompareFuelTest {
     }
 
     @Test
+    fun `形の分からない型は、構造の確認は断るが、挿入の計算は要素のないstructと数える`() {
+        // 合成の型（func・struct・array）を持たない SubType。Endive の builder では作れる
+        val unknown = SubType.builder().withTypeIdx(intArrayOf()).withFinal(false).build()
+        val child = SubType.builder()
+            .withTypeIdx(intArrayOf(0))
+            .withCompType(CompType.builder().withStructType(StructType.builder().build()).build())
+            .withFinal(false)
+            .build()
+        val section = TypeSection.builder()
+            .addRecType(RecType.builder().withSubTypes(arrayOf(unknown)).build()) // 0: 形の分からない型
+            .addRecType(RecType.builder().withSubTypes(arrayOf(child)).build()) // 1: 0 の子
+            .build()
+        assertThrows<WasmLoadException> { TypeShape.of(section) }
+        val shape = TypeShape.of(section, strict = false)
+        assertEquals(2, shape.count)
+        assertEquals(0, shape.elemsOf(0))
+        val costs = TypeCosts.bounded(shape, FuelCosts.TYPE_COMPARE_MAX_STEPS)
+        assertTrue(costs.isStruct(0), "形の分からない型は struct と数える")
+        assertFalse(costs.isFunc(0))
+        assertEquals(0, costs.paramCount(0) + costs.resultCount(0))
+        for (t in 0 until costs.count) assertTrue(costs.compareSteps(t) in 0..FuelCosts.TYPE_COMPARE_SLACK, "type $t: ${costs.compareSteps(t)}")
+    }
+
+    @Test
     fun `同梱のlua_wasmと標準OSのコマンドは、比べの燃料を足さず、挿入の出力が変わらない`() {
         val modules = LinkedHashMap<String, ByteArray>()
         modules["lua.wasm"] = requireNotNull(javaClass.getResourceAsStream("/kibicomputers/wasm/lua.wasm")).use { it.readBytes() }

@@ -16,8 +16,8 @@ import run.endive.wasm.types.OpCode
  * - `ref.test`・`ref.cast`（`REF_TEST*`・`CAST_TEST*`）: 即値の型（期待する型）との比べ（`Instance.heapTypeMatch*`）
  * - `br_on_cast`・`br_on_cast_fail`: 2 つ目の型（ht2）との比べ
  * - `call_indirect`・`return_call_indirect`: テーブルの関数の型と、即値の関数の型との比べ（`Shaded.callIndirect` など）。
- *   テーブルの関数が別のインスタンスのもの（コンポーネントの shim・fixup）のときは `FunctionType.matches` で引数と戻り値を 1 つずつ比べるので、
- *   段の数は `cmp` と、引数と戻り値の数の大きいほうで数える
+ *   テーブルの関数が別のインスタンスのもの（コンポーネントの shim・fixup のほか、core モジュールどうしがテーブルを通して渡したものも）のときは
+ *   `FunctionType.matches` で引数と戻り値を 1 つずつ比べるので、段の数は `cmp` と、引数と戻り値の数の大きいほうで数える（引数・戻り値が数値だけのときの値）
  *
  * 数えていないもの（#1154・#1155。ADR 0048）: 別のインスタンスの関数の型が数値だけという前提（具体的な型の引数・戻り値なら、引数 + 戻り値の数 × `cmp` になりうる）と、
  * 待機点への変換（燃料の挿入のあとに入る）が巻き直しで足す `ref.cast`
