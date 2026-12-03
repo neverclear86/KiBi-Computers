@@ -31,6 +31,11 @@ import run.endive.wasm.types.ValType
  * - **ローカル変数の数（C）**: JVM のフレームはスタックとローカルの両方を持つ。Endive は `ClassWriter.COMPUTE_FRAMES` で、関数の入口で
  *   全部のローカルを初期化するので、ブロック・分岐・if のたびに ASM の `Frame.merge` がローカルの数ぶん回る（`maxLocalsPerFunction` は
  *   50,000）。スタックの高さ 0 の i32 だけでも起きる
+ * - **具体的な型との比べ（D。#1114）**: 宣言された型を期待する値の確かめ（`TypeStack.pop(type)` → `ValType.matches`。関数の戻り値・
+ *   `return`・呼び出しと末尾呼び出しの引数・struct と array の命令の参照のオペランドとフィールド・要素）で、スタックの値の型と番号が違えば
+ *   `heapTypeSubtype` が比べる。1 回の手間は構造の確認（#1038）の上界 `cmp` で抑えてあるが、命令の数と掛け算になる。値の型の番号を
+ *   スタックの段ごとに追い、番号が違うとき（値が抽象の型なら比べは O(1) なので数えない）に `cmp` × [COMPARE_STEP] を足す。
+ *   `drop`・`local.tee`・`select`・`table.*`・`br_on_*` は、スタックにある型そのものを期待するので数えない
  *
  * ここでは、パースと検証を通った Endive のモジュールを、`WasmAnalyzer` と同じ順で読み（届かない場所の飛ばし方も同じ）、スタックの各段の
  * 「型を作り直す手間」を累積和で持つ。分岐・try_table の手間は累積和の差で O(1) に引くので、見積もり自体はふつう命令の数に比例し、
@@ -78,6 +83,22 @@ internal object CompileWork {
     const val RESOLVE_PARAM: Long = 3
 
     /**
+     * 宣言された具体的な型を期待する値の確かめ（`TypeStack.pop(type)` → `ValType.matches`）で、スタックの型と番号が違うときの、
+     * 比べ 1 段（[TypeCosts.compareSteps]）あたりの手間（#1114）。手元で、別のグループの同じ形の struct（フィールド 100〜1,000）を
+     * 期待する `call` の引数を 2 万回並べたコンパイルが、1 段あたり約 4.2〜4.5 ns 重くなった
+     */
+    const val COMPARE_STEP: Long = 5
+
+    /** 比べ 1 回の段の数を数える上限（[TypeCosts.bounded]。構造の確認の `maxTypeComparisonWork` の既定と同じ） */
+    private const val COMPARE_MAX_STEPS: Long = 100_000
+
+    /** スタックの値の型の番号: 具体的な型を指さない（数値・抽象の型の参照）。比べは O(1) */
+    private const val ABSTRACT = -1
+
+    /** スタックの値の型の番号: 具体的な型への参照だが、番号を追っていない（期待する型と違うものとして数える） */
+    private const val UNKNOWN = Int.MIN_VALUE
+
+    /**
      * [module] の関数（[interpreted] は Endive に渡す前にインタプリタに回す関数の番号で、import を含めた番号。数えない）を
      * Endive がコンパイルする手間を見積もり、[limit] を超えれば [WasmLoadException] で断る
      */
@@ -118,6 +139,8 @@ internal object CompileWork {
         val typeWork: Long,
         /** else のある if の、入ったときの引数の手間（else で戻す） */
         val savedParams: LongArray?,
+        /** [savedParams] の値の型の番号（#1114） */
+        val savedHeaps: IntArray?,
     )
 
     private class Estimator(private val module: WasmModule, private val limit: Long) {
@@ -137,6 +160,9 @@ internal object CompileWork {
                 else -> RESOLVE_BASE
             }
         }
+
+        /** 具体的な型との比べの手間（#1114）。上限で断らない計算（構造の確認を通らない読み込みでも止まる） */
+        private val compareCosts = TypeCosts.bounded(TypeShape.of(types, strict = false), COMPARE_MAX_STEPS)
 
         private val funcTypes: IntArray
         private val globalTypes: List<ValType>
@@ -187,18 +213,28 @@ internal object CompileWork {
             null
         }
 
-        // --- スタック（値ごとの、型を作り直す手間と、その累積和） ---
+        // --- スタック（値ごとの、型を作り直す手間と、その累積和、値の型の番号） ---
         private var weights = LongArray(64)
         private var prefix = LongArray(65)
+        private var heaps = IntArray(64)
         private var height = 0
 
-        private fun push(w: Long) {
+        /** 値の型 [t] の、具体的な型の番号（ほかは [ABSTRACT]） */
+        private fun heapOf(t: ValType?): Int = TypeShape.heapOf(t).let { if (it >= 0) it else ABSTRACT }
+
+        /** ヒープの型の即値 [heapType] の、具体的な型の番号（ほかは [ABSTRACT]） */
+        private fun heapOf(heapType: Long): Int = if (heapType >= 0 && heapType < typeCost.size) heapType.toInt() else ABSTRACT
+
+        /** 手間 [w] の値を積む。[heap] はその型の番号（既定: 型を作り直す手間があれば具体的な型への参照なので [UNKNOWN]、なければ [ABSTRACT]） */
+        private fun push(w: Long, heap: Int = if (w > 0) UNKNOWN else ABSTRACT) {
             if (height == weights.size) {
                 weights = weights.copyOf(height * 2)
                 prefix = prefix.copyOf(height * 2 + 1)
+                heaps = heaps.copyOf(height * 2)
             }
             weights[height] = w
             prefix[height + 1] = prefix[height] + w
+            heaps[height] = heap
             height++
         }
 
@@ -207,6 +243,25 @@ internal object CompileWork {
             if (height == 0) return 0L
             height--
             return weights[height]
+        }
+
+        /** 一番上の値の型の番号 */
+        private fun topHeap(): Int = if (height == 0) ABSTRACT else heaps[height - 1]
+
+        /**
+         * 宣言された型 [expected]（具体的な型の番号。ほかは [ABSTRACT]）を期待して、一番上の値を取る（`TypeStack.pop(type)`。#1114）。
+         * 値の型と番号が違えば `ValType.heapTypeSubtype` が比べるので、その上界を足す（番号が同じ・値が抽象の型なら O(1)）
+         */
+        private fun popExpect(expected: Int) {
+            val actual = topHeap()
+            pop()
+            if (expected < 0 || actual == expected || actual == ABSTRACT) return
+            add(COMPARE_STEP * compareCosts.compareSteps(expected))
+        }
+
+        /** 値の型の並び [list] を期待して、上から順に取る（`reversed(list)` の順の `TypeStack.pop`） */
+        private fun popExpectAll(list: List<ValType>) {
+            for (i in list.indices.reversed()) popExpect(heapOf(list[i]))
         }
 
         private fun pop(n: Int) {
@@ -219,7 +274,7 @@ internal object CompileWork {
         private fun topCost(k: Int): Long = prefix[height] - prefix[height - minOf(k, height)]
 
         private fun pushAll(list: List<ValType>) {
-            for (t in list) push(cost(t))
+            for (t in list) push(cost(t), heapOf(t))
         }
 
         private fun add(w: Long) {
@@ -230,6 +285,7 @@ internal object CompileWork {
         // --- 関数 ---
         private val frames = ArrayList<Frame>()
         private var locals = LongArray(0)
+        private var localHeaps = IntArray(0)
 
         fun function(funcIdx: Int, bodyLocals: List<ValType>, instructions: List<AnnotatedInstruction>) {
             val type = funcType(funcTypes.getOrElse(funcIdx) { -1 }) ?: FunctionType.empty()
@@ -237,10 +293,17 @@ internal object CompileWork {
             frames.clear()
             val params = type.params()
             locals = LongArray(params.size + bodyLocals.size)
-            for (i in params.indices) locals[i] = cost(params[i])
-            for (i in bodyLocals.indices) locals[params.size + i] = cost(bodyLocals[i])
+            localHeaps = IntArray(locals.size)
+            for (i in params.indices) {
+                locals[i] = cost(params[i])
+                localHeaps[i] = heapOf(params[i])
+            }
+            for (i in bodyLocals.indices) {
+                locals[params.size + i] = cost(bodyLocals[i])
+                localHeaps[params.size + i] = heapOf(bodyLocals[i])
+            }
             // 関数の暗黙のブロック（`FUNCTION_SCOPE`。入口の高さは 0、型を作り直さない）
-            frames += Frame(0, false, emptyList(), type.returns(), 0L, null)
+            frames += Frame(0, false, emptyList(), type.returns(), 0L, null, null)
             var exitDepth = -1
             var idx = 0
             try {
@@ -289,13 +352,11 @@ internal object CompileWork {
         private fun enter(ins: AnnotatedInstruction, loop: Boolean, saveParams: Boolean) {
             val (params, results, typeWork) = blockType(ins.operand(0))
             add(COPY * height + typeWork + LOCAL_ENTER * locals.size)
-            val saved = if (saveParams && params.isNotEmpty()) {
-                add(COPY * params.size)
-                LongArray(params.size) { weights[height - params.size + it] }
-            } else {
-                null
-            }
-            frames += Frame(height, loop, params, results, typeWork, saved)
+            val save = saveParams && params.isNotEmpty()
+            if (save) add(COPY * params.size)
+            val saved = if (save) LongArray(params.size) { weights[height - params.size + it] } else null
+            val savedHeaps = if (save) IntArray(params.size) { heaps[height - params.size + it] } else null
+            frames += Frame(height, loop, params, results, typeWork, saved, savedHeaps)
         }
 
         /** 外から数えて [depth] 番目のブロックへの分岐（`WasmAnalyzer.unwindStack`）。スタックは分岐が運ぶ値を積んだ形で呼ぶ */
@@ -332,9 +393,10 @@ internal object CompileWork {
                     val frame = frames.last()
                     height = frame.entry
                     val saved = frame.savedParams
-                    if (saved != null) {
+                    val savedHeaps = frame.savedHeaps
+                    if (saved != null && savedHeaps != null) {
                         height -= saved.size
-                        for (w in saved) push(w)
+                        for (k in saved.indices) push(saved[k], savedHeaps[k])
                     }
                 }
                 OpCode.TRY_TABLE -> {
@@ -345,8 +407,11 @@ internal object CompileWork {
                     enter(ins, loop = false, saveParams = false)
                 }
                 OpCode.END -> {
-                    // 関数の終わり
-                    if (frames.size <= 1) return list.size
+                    // 関数の終わり（戻り値を関数の型で確かめる）
+                    if (frames.size <= 1) {
+                        popExpectAll(frames[0].results)
+                        return list.size
+                    }
                     frames.removeAt(frames.size - 1)
                 }
                 OpCode.BR -> {
@@ -365,6 +430,7 @@ internal object CompileWork {
                 }
                 OpCode.RETURN -> {
                     add(topCost(frames[0].results.size))
+                    popExpectAll(frames[0].results)
                     exit()
                 }
                 OpCode.CALL -> call(funcType(funcTypes.getOrElse(ins.operand(0).toInt()) { -1 }))
@@ -376,30 +442,49 @@ internal object CompileWork {
                     pop()
                     call(funcType(ins.operand(0).toInt()))
                 }
-                OpCode.RETURN_CALL, OpCode.RETURN_CALL_INDIRECT, OpCode.RETURN_CALL_REF -> exit()
+                OpCode.RETURN_CALL, OpCode.RETURN_CALL_INDIRECT, OpCode.RETURN_CALL_REF -> {
+                    // 呼ぶ先の引数を、その関数の型で確かめる（#1114）
+                    val callee = if (op == OpCode.RETURN_CALL) {
+                        funcType(funcTypes.getOrElse(ins.operand(0).toInt()) { -1 })
+                    } else {
+                        pop()
+                        funcType(ins.operand(0).toInt())
+                    }
+                    if (callee != null) popExpectAll(callee.params())
+                    exit()
+                }
                 OpCode.DROP -> add(pop())
                 OpCode.SELECT, OpCode.SELECT_T -> {
                     pop()
                     val w = top()
+                    val h = topHeap()
                     if (op == OpCode.SELECT_T) for (id in ins.operands()) add(idCost(id))
                     add(w)
                     pop(2)
-                    push(w)
+                    push(w, h)
                 }
-                OpCode.LOCAL_GET -> push(locals.getOrElse(ins.operand(0).toInt()) { 0L })
+                OpCode.LOCAL_GET -> {
+                    val i = ins.operand(0).toInt()
+                    push(locals.getOrElse(i) { 0L }, localHeaps.getOrElse(i) { ABSTRACT })
+                }
                 OpCode.LOCAL_SET -> pop()
                 OpCode.LOCAL_TEE -> {
+                    val h = topHeap()
                     val w = maxOf(pop(), locals.getOrElse(ins.operand(0).toInt()) { 0L })
                     add(w)
-                    push(w)
+                    push(w, h)
                 }
-                OpCode.GLOBAL_GET -> push(cost(globalTypes.getOrNull(ins.operand(0).toInt())))
+                OpCode.GLOBAL_GET -> {
+                    val g = globalTypes.getOrNull(ins.operand(0).toInt())
+                    push(cost(g), heapOf(g))
+                }
                 OpCode.GLOBAL_SET -> pop()
                 OpCode.TABLE_GET -> {
                     pop()
-                    val w = cost(tableTypes.getOrNull(ins.operand(0).toInt()))
+                    val t = tableTypes.getOrNull(ins.operand(0).toInt())
+                    val w = cost(t)
                     add(w)
-                    push(w)
+                    push(w, heapOf(t))
                 }
                 OpCode.TABLE_SET -> {
                     add(pop())
@@ -422,12 +507,13 @@ internal object CompileWork {
                 OpCode.REF_NULL -> {
                     val w = heapCost(ins.operand(0))
                     add(w)
-                    push(w)
+                    push(w, heapOf(ins.operand(0)))
                 }
                 OpCode.REF_FUNC -> {
-                    val w = heapCost(funcTypes.getOrElse(ins.operand(0).toInt()) { -1 }.toLong())
+                    val t = funcTypes.getOrElse(ins.operand(0).toInt()) { -1 }.toLong()
+                    val w = heapCost(t)
                     add(w)
-                    push(w)
+                    push(w, heapOf(t))
                 }
                 OpCode.REF_IS_NULL -> {
                     add(pop())
@@ -438,15 +524,17 @@ internal object CompileWork {
                     push(0L)
                 }
                 OpCode.REF_AS_NON_NULL -> {
+                    val h = topHeap()
                     val w = pop()
                     add(2 * w)
-                    push(w)
+                    push(w, h)
                 }
                 OpCode.BR_ON_NULL -> {
+                    val h = topHeap()
                     val w = pop()
                     add(3 * w)
                     branch(ins.operand(0))
-                    push(w)
+                    push(w, h)
                 }
                 OpCode.BR_ON_NON_NULL -> {
                     // 分岐は参照を運ぶ（積んだまま数える）。落ちる側では参照が消える
@@ -461,17 +549,19 @@ internal object CompileWork {
                     val w2 = heapCost(ins.operand(3))
                     add(w1 + w2)
                     val cast = op == OpCode.BR_ON_CAST
-                    push(if (cast) w2 else w1)
+                    val h1 = heapOf(ins.operand(2))
+                    val h2 = heapOf(ins.operand(3))
+                    push(if (cast) w2 else w1, if (cast) h2 else h1)
                     branch(ins.operand(1))
                     pop()
-                    push(if (cast) w1 else w2)
+                    push(if (cast) w1 else w2, if (cast) h1 else h2)
                 }
                 OpCode.CAST_TEST, OpCode.CAST_TEST_NULL -> {
                     // Endive は、即値の型に加えて、スタックにある元の型も作り直す（`Emitters.isSourceGcRef`）。即値が抽象の型（none）でも 0 ではない
                     val source = pop()
                     val w = heapCost(ins.operand(0))
                     add(source + w)
-                    push(w)
+                    push(w, heapOf(ins.operand(0)))
                 }
                 OpCode.REF_TEST, OpCode.REF_TEST_NULL -> {
                     val source = pop()
@@ -480,51 +570,83 @@ internal object CompileWork {
                 }
                 OpCode.STRUCT_NEW -> {
                     val t = ins.operand(0)
-                    pop(types.getSubType(t.toInt()).compType().structType()?.fieldTypes()?.size ?: throw Untracked())
+                    val fields = types.getSubType(t.toInt()).compType().structType()?.fieldTypes() ?: throw Untracked()
+                    // フィールドを後ろから、宣言された型で確かめる（#1114。比べの手間は値ごとでなく、フィールドの全部を足す）
+                    for (k in fields.indices.reversed()) popExpect(heapOf(fields[k].storageType()?.valType()))
                     val w = heapCost(t)
                     add(w)
-                    push(w)
+                    push(w, heapOf(t))
                 }
                 OpCode.STRUCT_NEW_DEFAULT -> {
                     val w = heapCost(ins.operand(0))
                     add(w)
-                    push(w)
+                    push(w, heapOf(ins.operand(0)))
                 }
                 OpCode.STRUCT_GET, OpCode.STRUCT_GET_S, OpCode.STRUCT_GET_U -> {
-                    pop()
                     val t = ins.operand(0)
+                    popExpect(heapOf(t))
                     add(heapCost(t))
-                    val field = types.getSubType(t.toInt()).compType().structType()?.fieldTypes()?.getOrNull(ins.operand(1).toInt())
-                    push(if (op == OpCode.STRUCT_GET) cost(field?.storageType()?.valType()) else 0L)
+                    val field = types.getSubType(t.toInt()).compType().structType()?.fieldTypes()?.getOrNull(ins.operand(1).toInt())?.storageType()?.valType()
+                    if (op == OpCode.STRUCT_GET) push(cost(field), heapOf(field)) else push(0L)
                 }
                 OpCode.STRUCT_SET -> {
-                    pop(2)
-                    add(heapCost(ins.operand(0)))
-                }
-                OpCode.ARRAY_NEW, OpCode.ARRAY_NEW_DATA, OpCode.ARRAY_NEW_ELEM -> newArray(ins, 2)
-                OpCode.ARRAY_NEW_DEFAULT -> newArray(ins, 1)
-                OpCode.ARRAY_NEW_FIXED -> newArray(ins, (ins.operand(1) and 0xFFFF_FFFFL).toInt())
-                OpCode.ARRAY_GET, OpCode.ARRAY_GET_S, OpCode.ARRAY_GET_U -> {
-                    pop(2)
                     val t = ins.operand(0)
+                    val field = types.getSubType(t.toInt()).compType().structType()?.fieldTypes()?.getOrNull(ins.operand(1).toInt())?.storageType()?.valType()
+                    popExpect(heapOf(field))
+                    popExpect(heapOf(t))
+                    add(heapCost(t))
+                }
+                OpCode.ARRAY_NEW -> {
+                    pop()
+                    popExpect(arrayElemHeap(ins.operand(0)))
+                    newArray(ins, 0)
+                }
+                OpCode.ARRAY_NEW_DATA, OpCode.ARRAY_NEW_ELEM -> newArray(ins, 2)
+                OpCode.ARRAY_NEW_DEFAULT -> newArray(ins, 1)
+                OpCode.ARRAY_NEW_FIXED -> {
+                    val elem = arrayElemHeap(ins.operand(0))
+                    repeat((ins.operand(1) and 0xFFFF_FFFFL).toInt()) { popExpect(elem) }
+                    newArray(ins, 0)
+                }
+                OpCode.ARRAY_GET, OpCode.ARRAY_GET_S, OpCode.ARRAY_GET_U -> {
+                    pop()
+                    val t = ins.operand(0)
+                    popExpect(heapOf(t))
                     add(heapCost(t))
                     val elem = types.getSubType(t.toInt()).compType().arrayType()?.fieldType()?.storageType()?.valType()
-                    push(if (op == OpCode.ARRAY_GET) cost(elem) else 0L)
+                    if (op == OpCode.ARRAY_GET) push(cost(elem), heapOf(elem)) else push(0L)
                 }
                 OpCode.ARRAY_SET -> {
-                    pop(3)
-                    add(heapCost(ins.operand(0)))
+                    val t = ins.operand(0)
+                    popExpect(arrayElemHeap(t))
+                    pop()
+                    popExpect(heapOf(t))
+                    add(heapCost(t))
                 }
                 OpCode.ARRAY_LEN -> {
                     pop()
                     push(0L)
                 }
-                OpCode.ARRAY_FILL, OpCode.ARRAY_INIT_DATA, OpCode.ARRAY_INIT_ELEM -> {
-                    pop(4)
+                OpCode.ARRAY_FILL -> {
+                    val t = ins.operand(0)
+                    pop()
+                    popExpect(arrayElemHeap(t))
+                    pop()
+                    popExpect(heapOf(t))
+                    add(heapCost(t))
+                }
+                OpCode.ARRAY_INIT_DATA, OpCode.ARRAY_INIT_ELEM -> {
+                    pop(3)
+                    popExpect(heapOf(ins.operand(0)))
                     add(heapCost(ins.operand(0)))
                 }
                 OpCode.ARRAY_COPY -> {
-                    pop(5)
+                    // [dst dstOff src srcOff len]。即値は dst・src の順
+                    pop()
+                    pop()
+                    popExpect(heapOf(ins.operand(1)))
+                    pop()
+                    popExpect(heapOf(ins.operand(0)))
                     add(heapCost(ins.operand(0)) + heapCost(ins.operand(1)))
                 }
                 OpCode.ANY_CONVERT_EXTERN, OpCode.EXTERN_CONVERT_ANY, OpCode.REF_I31, OpCode.I31_GET_S, OpCode.I31_GET_U -> {
@@ -539,16 +661,20 @@ internal object CompileWork {
 
         private fun call(type: FunctionType?) {
             if (type == null) throw Untracked()
-            pop(type.params().size)
+            // 引数を関数の型で確かめる（`updateStack`。#1114）
+            popExpectAll(type.params())
             add(COPY * type.returns().size)
             pushAll(type.returns())
         }
+
+        /** array の型 [t] の要素の、具体的な型の番号（ほかは [ABSTRACT]） */
+        private fun arrayElemHeap(t: Long): Int = heapOf(types.getSubType(t.toInt()).compType().arrayType()?.fieldType()?.storageType()?.valType())
 
         private fun newArray(ins: AnnotatedInstruction, operands: Int) {
             pop(operands)
             val w = heapCost(ins.operand(0))
             add(w)
-            push(w)
+            push(w, heapOf(ins.operand(0)))
         }
 
         /** 数値・メモリ・アトミックの命令（どれも具体的な型の参照を扱わない）。スタックの値の数だけ進める */
