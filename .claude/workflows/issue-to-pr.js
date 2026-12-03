@@ -1406,9 +1406,13 @@ const MERGE_TREE_NOTE = '`git diff-tree --cc` で代えない（片側を丸ご�
 // push していないローカルのコミットを 1 つずつ見るループ（#1007・#1072）。Git Bash で流す。外れたコミットごとに `NG <hash> <種類>` を 1 行出す。
 // 種類: parents=<n>（親がちょうど 2 つでない）、second-parent（2 つ目の親が取り込み元からも push 済みの先頭からも辿れない）、
 // conflict-or-error rc=<n>（merge-tree が 0 以外。1 は衝突の解消を含む、128 などはエラー。どちらも外れ）、tree-differs（衝突はないが木が違う＝余分な編集）。
+// 列挙そのもの（`git rev-list`）の失敗（origin/<branch> の remote-tracking ref がない、など）は、先に変数に取って終了コードを見て、
+// `NG - list-failed rc=<n>` を 1 行出す（コマンド置換を `for` に直に書くと、失敗が「対象 0 件」に見えて通ってしまう。#1121）。
 // テスト（issue-to-pr.test.mjs）が、プロンプトからこのループを取り出して、本物の git の使い捨てのリポジトリで流す
 function unpushedCheckLoop(branch, srcRef) {
-  return `for c in $(git rev-list HEAD ^origin/${branch} ^origin/${srcRef}); do
+  return `list=$(git rev-list HEAD ^origin/${branch} ^origin/${srcRef}); rc=$?
+if [ $rc -ne 0 ]; then echo "NG - list-failed rc=$rc"; list=; fi
+for c in $list; do
   set -- $(git rev-list --parents -n 1 $c)
   if [ $# -ne 3 ]; then echo "NG $c parents=$(($#-1))"; continue; fi
   if ! git merge-base --is-ancestor $3 origin/${srcRef} && ! git merge-base --is-ancestor $3 origin/${branch}; then echo "NG $c second-parent"; continue; fi
@@ -1430,7 +1434,7 @@ function unpushedCheckStep(branch, srcRef) {
 \`\`\`bash
 ${unpushedCheckLoop(branch, srcRef)}
 \`\`\`
-\`NG\` の行が 1 つでも出たら（ふつうのコミット、取り込み元でないものとのマージ、衝突の解消を含むマージ（\`conflict-or-error rc=1\`）、衝突はないが木が違うマージ（\`tree-differs\`）、エラー）、**push しない**。外れたコミットの説明には、\`NG\` の行（hash と種類）と件名（\`git log -1 --format=%s <c>\`）を書く。`
+\`NG\` の行が 1 つでも出たら（ふつうのコミット、取り込み元でないものとのマージ、衝突の解消を含むマージ（\`conflict-or-error rc=1\`）、衝突はないが木が違うマージ（\`tree-differs\`）、エラー、コミットの列挙そのものの失敗（\`NG - list-failed rc=<n>\`。origin/${branch} や origin/${srcRef} の remote-tracking ref がない、など。\`git fetch origin\` が済んでいるかを確かめる））、**push しない**。外れたコミットの説明には、\`NG\` の行（hash と種類）と件名（\`git log -1 --format=%s <c>\`）を書く。`
 }
 
 // push していないコミットで止まったときに、理由に書く案内（#1007・#1072）。Fable の確かめが「push して進めればよい」と勧めないように事実を書く
