@@ -2387,6 +2387,9 @@ test('#1072 プロンプト: 確かめは merge-tree の木で比べ、0 以外�
     // list-failed は外れたコミットではない（#1121）: 「push していないコミットがある」とも件名の調べ方も当てはめない
     assert.match(p, /`NG - list-failed rc=<n>` は別/)
     assert.match(p, /外れたコミットではない/)
+    // ref の有無は 1 本ずつ確かめる（--verify は引数を 1 つしか取らない）
+    assert.match(p, /`git rev-parse --verify --quiet origin\/[^`\s]+`(?= と `git rev-parse --verify --quiet origin\/[^`\s]+` を 1 本ずつ)/)
+    assert.doesNotMatch(p, /git rev-parse --verify(?: --quiet)? origin\/\S+ origin\//)
   }
   // マージ・取り込みの段階は、list-failed だけのときの止め方を別にする（unpushedCommits=false。UNPUSHED_GUIDANCE は書かない）
   assert.match(merge, /`NG - list-failed rc=<n>` だけが出たときは、これに当たらない/)

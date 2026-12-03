@@ -1435,7 +1435,7 @@ function unpushedCheckStep(branch, srcRef) {
 ${unpushedCheckLoop(branch, srcRef)}
 \`\`\`
 \`NG\` の行が 1 つでも出たら（ふつうのコミット、取り込み元でないものとのマージ、衝突の解消を含むマージ（\`conflict-or-error rc=1\`）、衝突はないが木が違うマージ（\`tree-differs\`）、エラー）、**push しない**。外れたコミットの説明には、\`NG\` の行（hash と種類）と件名（\`git log -1 --format=%s <c>\`）を書く。
-ただし \`NG - list-failed rc=<n>\` は別（コミットの列挙そのものの失敗。origin/${branch} や origin/${srcRef} の remote-tracking ref がない、\`git fetch origin\` の失敗、など）。これは外れたコミットではない（hash がなく、push していないコミットがあるとは限らない）ので、「push していないローカルのコミットがある」とは書かず、件名も調べず、列挙が失敗したこと（rc と、\`git rev-parse --verify origin/${branch} origin/${srcRef}\` で分かる remote-tracking ref の有無）を書く。この行が出たときは、ほかの \`NG\` の行は出ない。**push しない**のは同じ。`
+ただし \`NG - list-failed rc=<n>\` は別（コミットの列挙そのものの失敗。origin/${branch} や origin/${srcRef} の remote-tracking ref がない、\`git fetch origin\` の失敗、など）。これは外れたコミットではない（hash がなく、push していないコミットがあるとは限らない）ので、「push していないローカルのコミットがある」とは書かず、件名も調べず、列挙が失敗したこと（rc と、remote-tracking ref の有無）を書く。ref の有無は、\`git rev-parse --verify --quiet origin/${branch}\` と \`git rev-parse --verify --quiet origin/${srcRef}\` を 1 本ずつ流し、それぞれの終了コード（0 ならある）で決める（\`--verify\` は引数を 1 つしか取らず、2 つ渡すと ref があっても \`fatal: Needed a single revision\` で落ちるので、まとめて渡さない）。この行が出たときは、ほかの \`NG\` の行は出ない。**push しない**のは同じ。`
 }
 
 // push していないコミットで止まったときに、理由に書く案内（#1007・#1072）。Fable の確かめが「push して進めればよい」と勧めないように事実を書く
