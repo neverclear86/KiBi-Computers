@@ -2384,7 +2384,13 @@ test('#1072 プロンプト: 確かめは merge-tree の木で比べ、0 以外�
     assert.match(p, /```bash\nlist=\$\(git rev-list HEAD \^origin\//)
     for (const kind of ['parents=', 'second-parent', 'conflict-or-error', 'tree-differs', 'list-failed']) assert.ok(p.includes(kind), kind)
     assert.match(p, /push すると ?(レビューなしで )?main に入る/)
+    // list-failed は外れたコミットではない（#1121）: 「push していないコミットがある」とも件名の調べ方も当てはめない
+    assert.match(p, /`NG - list-failed rc=<n>` は別/)
+    assert.match(p, /外れたコミットではない/)
   }
+  // マージ・取り込みの段階は、list-failed だけのときの止め方を別にする（unpushedCommits=false。UNPUSHED_GUIDANCE は書かない）
+  assert.match(merge, /`NG - list-failed rc=<n>` だけが出たときは、これに当たらない/)
+  for (const p of syncs) assert.match(p, /`NG - list-failed rc=<n>` だけが出たときは[^]*unpushedCommits=false/)
   // マージの段階の確かめは、この回の取り込み（git merge origin/<取り込み元>）より前（#1072）
   assert.ok(merge.indexOf('git rev-list HEAD ^origin/') < merge.indexOf('`git merge origin/main`'))
   assert.ok(stackMerge.indexOf('git rev-list HEAD ^origin/') < stackMerge.indexOf(`\`git merge origin/${LOWER.branch}\``))
