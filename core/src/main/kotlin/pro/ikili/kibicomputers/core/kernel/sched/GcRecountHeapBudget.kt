@@ -38,8 +38,12 @@ internal class GcRecountHeapBudget(private val limit: () -> Long, private val na
     private var walks = 0
     private var maxWalks = 0
 
-    /** 並んだもの（バイト数、並んだ時刻、最後に試し直した時刻） */
-    private class Entry(var bytes: Long, val enqueuedAt: Long, var lastTry: Long)
+    /**
+     * 並んだもの（バイト数、最後に試し直した時刻、先頭になった時刻）。先頭になった時刻は、新しい並んだものの先頭として
+     * 初めて見た（先頭自身が試し直した、または後ろから見た）時刻。長く試し直していないものは見るときに [UNSET] に戻す
+     * （試し直して先頭に戻ったら、幅を数え直す）
+     */
+    private class Entry(var bytes: Long, var lastTry: Long, var headSince: Long = UNSET)
 
     /** 並んだ順（先頭が一番先） */
     private val waiting = ArrayDeque<Entry>()
@@ -62,7 +66,7 @@ internal class GcRecountHeapBudget(private val limit: () -> Long, private val na
         val max = limit()
         if (!admits(bytes, self, t, max)) {
             if (self == null) {
-                val e = Entry(bytes, t, t)
+                val e = Entry(bytes, t)
                 waiting.addLast(e)
                 entries[ticket] = e
             }
@@ -87,15 +91,23 @@ internal class GcRecountHeapBudget(private val limit: () -> Long, private val na
         var ahead = 0L
         for (e in waiting) {
             if (e === self) break
-            if (t - e.lastTry > STALE_NANOS) continue
+            if (t - e.lastTry > STALE_NANOS) {
+                e.headSince = UNSET
+                continue
+            }
             if (head == null) head = e
             ahead += e.bytes
             if (ahead > room) break
         }
-        if (head == null) return walks == 0 || fits
+        if (head == null) {
+            // 自分が先頭（前に新しい並んだものがいない）
+            if (self != null && self.headSince == UNSET) self.headSince = t
+            return walks == 0 || fits
+        }
+        if (head.headSince == UNSET) head.headSince = t
         if (ahead <= room) return true
         // 小さいものの追い越し
-        return fits && bytes <= max / SMALL_DIVISOR && head.bytes <= max && t - head.enqueuedAt < OVERTAKE_NANOS
+        return fits && bytes <= max / SMALL_DIVISOR && head.bytes <= max && t - head.headSince < OVERTAKE_NANOS
     }
 
     private fun remove(ticket: Any) {
@@ -150,7 +162,10 @@ internal class GcRecountHeapBudget(private val limit: () -> Long, private val na
         /** 並んだものがこれより長く試し直していなければ、先頭として後ろを止めない（1 秒。20 tick。仮の値。確定は #251） */
         const val STALE_NANOS: Long = 1_000_000_000L
 
-        /** 先頭が並んでからこれだけたったら、小さいものも追い越さない（1 秒。20 tick。仮の値。確定は #251。#1122） */
+        /** 先頭が先頭になってからこれだけたったら、小さいものも追い越さない（1 秒。20 tick。仮の値。確定は #251。#1122） */
         const val OVERTAKE_NANOS: Long = 1_000_000_000L
+
+        /** 先頭になった時刻が決まっていない */
+        private const val UNSET: Long = Long.MIN_VALUE
     }
 }

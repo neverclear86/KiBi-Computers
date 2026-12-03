@@ -228,6 +228,81 @@ class GcRecountHeapBudgetTest {
     }
 
     @Test
+    fun `列の待ちが追い越しの幅を超えて続いても、新しい先頭になってから幅の間は小さいものが追い越す`() {
+        var t = 0L
+        val budget = GcRecountHeapBudget({ 6400 }, { t })
+        // 上限 6400 に 3000 が 2 つ辿っている（6000）。同じ重いもの 8 つが並び、どれも 2 秒前から並んでいる
+        assertTrue(budget.tryReserve(3000, Any()))
+        assertTrue(budget.tryReserve(3000, Any()))
+        val heavy = List(8) { Any() }
+        for (h in heavy) assertFalse(budget.tryReserve(3000, h))
+        t += GcRecountHeapBudget.OVERTAKE_NANOS * 2
+        // 持っているものが 1 つ返り、先頭が取る。次の先頭は、並んでからは 2 秒たっているが、先頭になったのは今
+        budget.release(3000)
+        assertTrue(budget.tryReserve(3000, heavy[0]))
+        assertFalse(budget.tryReserve(3000, heavy[1]))
+        for (h in heavy.drop(2)) assertFalse(budget.tryReserve(3000, h))
+        // 6000 + 100 は収まるので、小さいものは、前の重いもの 7 つ（21000）を待たずに追い越す
+        assertTrue(budget.tryReserve(100, Any()))
+        t += GcRecountHeapBudget.OVERTAKE_NANOS - 1
+        for (h in heavy.drop(1)) assertFalse(budget.tryReserve(3000, h))
+        assertTrue(budget.tryReserve(100, Any()))
+        // 先頭が先頭になってから幅を過ぎたら、追い越さない
+        t += 1
+        for (h in heavy.drop(1)) assertFalse(budget.tryReserve(3000, h))
+        assertFalse(budget.tryReserve(100, Any()))
+        assertEquals(8, budget.waitingNow)
+    }
+
+    @Test
+    fun `先頭が替わると、追い越しの幅は新しい先頭から数え直す`() {
+        var t = 0L
+        val budget = GcRecountHeapBudget({ 6400 }, { t })
+        assertTrue(budget.tryReserve(3000, Any()))
+        assertTrue(budget.tryReserve(3000, Any()))
+        val first = Any()
+        val second = Any()
+        assertFalse(budget.tryReserve(3000, first))
+        assertFalse(budget.tryReserve(3000, second))
+        t += GcRecountHeapBudget.OVERTAKE_NANOS
+        assertFalse(budget.tryReserve(3000, first))
+        assertFalse(budget.tryReserve(3000, second))
+        // first の幅は過ぎた
+        assertFalse(budget.tryReserve(100, Any()))
+        // first が並びをやめると、second が新しい先頭になり、幅を数え直す
+        budget.cancel(first)
+        assertFalse(budget.tryReserve(3000, second))
+        assertTrue(budget.tryReserve(100, Any()))
+        t += GcRecountHeapBudget.OVERTAKE_NANOS
+        assertFalse(budget.tryReserve(3000, second))
+        assertFalse(budget.tryReserve(100, Any()))
+    }
+
+    @Test
+    fun `長く試し直していない並んだものは、前の合計に入れない`() {
+        var t = 0L
+        val budget = GcRecountHeapBudget({ 100 }, { t })
+        assertTrue(budget.tryReserve(40, Any()))
+        // paused が最初に並び、次に fresh が並ぶ
+        val paused = Any()
+        val fresh = Any()
+        assertFalse(budget.tryReserve(70, paused))
+        assertFalse(budget.tryReserve(30, fresh))
+        t += 600_000_000L
+        assertFalse(budget.tryReserve(30, fresh))
+        t += 600_000_000L
+        // paused は 1.2 秒試し直していない（古い）。fresh は 0.6 秒前に試し直した（新しい）
+        // 前にいる新しい並んだものは fresh の 30 だけ（paused の 70 は入れない）
+        val tooBig = Any()
+        // 40 + 30 + 50 > 100: fresh の分を残せないので取らない
+        assertFalse(budget.tryReserve(50, tooBig))
+        budget.cancel(tooBig)
+        // 40 + 30 + 20 <= 100: paused の分（70）は入れず、fresh の分だけ残せば取れる
+        assertTrue(budget.tryReserve(20, Any()))
+        assertEquals(2, budget.waitingNow)
+    }
+
+    @Test
     fun `上限より大きい先頭は、小さいものに追い越されない`() {
         val budget = GcRecountHeapBudget(limit = { 6400 })
         assertTrue(budget.tryReserve(100, Any()))
