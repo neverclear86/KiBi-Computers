@@ -398,7 +398,8 @@ private const val LIVENESS_LIMIT_WORDS = 1L shl 20
 private const val REF_LIVENESS_LIMIT_WORDS = 1L shl 16
 
 /**
- * 巻き戻しの出口で null にするローカルの、集合ごとの大きさの和（同じ集合の待ち点はまとめる）の上限（#1092）。超えた関数は null にしない（#1092 の前の形）。
+ * 巻き戻しの出口で null にするものの量の上限（#1092）: 集合ごとの大きさの和（同じ集合の待ち点はまとめる）と、待ち点 k の範囲の確かめの数 × [DEAD_REFS_RANGE_COST]。
+ * 超えた関数は null にしない（#1092 の前の形）。
  *
  * この上限は wasm の大きさでなく、ランタイムコンパイラが出す JVM のメソッドの大きさ（上限 64 KB。超えた関数は Endive がインタプリタに回す。#446）から決める。
  * 1 つの値（`ref.null; local.set`）は wasm で約 4 バイト、JVM でも数バイトで、待ち点ごとに死んでいる集合が違う関数（参照が順に死んでいく直線的な形。集合の和は
@@ -407,6 +408,12 @@ private const val REF_LIVENESS_LIMIT_WORDS = 1L shl 16
  * 元の関数の本体の分の余裕を見て、超えた形の 1/10 ほどの 2^11 にした。仮の値（#251）
  */
 private const val DEAD_REFS_LIMIT = 1L shl 11
+
+/**
+ * 待ち点 k の範囲の確かめ 1 つ（`local.get k; i32.const; i32.sub; i32.const; i32.le_u` と分岐。wasm で約 10 バイト）を、
+ * null にする値 1 つ（`ref.null; local.set`。約 4 バイト）の何個分と数えるか（#1092。[DEAD_REFS_LIMIT]）
+ */
+private const val DEAD_REFS_RANGE_COST = 2L
 
 /** [AsyncifyDebug.POISON_UNSAVED] で、戻さないローカルに入れる値 */
 private const val POISON = 0x5EADBEEF5EADBEEFL
@@ -522,8 +529,10 @@ private class RefLiveness(val cand: IntArray) {
     var at: java.util.IdentityHashMap<AnnotatedInstruction, LongArray>? = java.util.IdentityHashMap()
 }
 
-/** 巻き戻しの出口で null にするローカル（#1092）。[groupOf] は待ち点 k ごとの [sets] の番号（なければ -1） */
-private class DeadRefs(val groupOf: IntArray, val sets: List<IntArray>)
+/**
+ * 巻き戻しの出口で null にするローカル（#1092）。[sets] の j 番の集合は、[ranges] の j 番の待ち点 k の範囲（`[lo0, hi0, lo1, hi1, …]`。両端を含む）で null にする
+ */
+private class DeadRefs(val sets: List<IntArray>, val ranges: List<IntArray>)
 
 /** [hierarchy] で、どの参照の位置にも合うことを表す印（追えない参照型 [BOT] と、知らない参照型） */
 private const val WILD_REF = -2
@@ -1701,7 +1710,8 @@ private class Transformer(
         /**
          * 待ち点ごとに、その直後で死んでいる、退避する参照の元のローカル（#1092）。[RefLiveness.at] がない（解析が大きすぎる・上限を超えた）か、
          * どの待ち点でも死んでいるものがないなら `null`（何も出さない）。生存の値のない待ち点は、null にしない（保守的）。
-         * 同じ集合の待ち点は、初めに出た順にまとめる（決定的）。集合の大きさの和が [DEAD_REFS_LIMIT] を超えたら `null`
+         * 同じ集合の待ち点は、初めに出た順にまとめる（決定的）。同じ集合が続く待ち点 k は 1 つの範囲にまとめる。
+         * 集合の大きさの和と、範囲の数 × [DEAD_REFS_RANGE_COST] の和が [DEAD_REFS_LIMIT] を超えたら `null`
          */
         private fun deadRefsAtSites(refLive: RefLiveness?, isSaved: BooleanArray): DeadRefs? {
             val at = refLive?.at ?: return null
@@ -1709,51 +1719,64 @@ private class Transformer(
             val js = cand.indices.filter { isSaved[cand[it]] }
             if (js.isEmpty()) return null
             val groups = LinkedHashMap<List<Int>, Int>()
+            val ranges = ArrayList<ArrayList<Int>>()
             var total = 0L
-            val groupOf = IntArray(siteIns.size) { -1 }
+            var prev = -1 // 1 つ前の待ち点の集合の番号（なければ -1）
             for (k in siteIns.indices) {
                 if ((k and 0x3FF) == 0x3FF) checkpoint()
-                val bits = at[siteIns[k]] ?: continue
-                val dead = js.filter { j -> bits[j ushr 6] and (1L shl (j and 63)) == 0L }.map { cand[it] }
-                if (dead.isEmpty()) continue
-                val g = groups[dead]
-                if (g != null) {
-                    groupOf[k] = g
+                val bits = at[siteIns[k]]
+                val dead = if (bits == null) emptyList() else js.filter { j -> bits[j ushr 6] and (1L shl (j and 63)) == 0L }.map { cand[it] }
+                if (dead.isEmpty()) {
+                    prev = -1
                     continue
                 }
-                total += dead.size
+                val g = groups[dead] ?: groups.size.also {
+                    total += dead.size
+                    groups[dead] = it
+                    ranges += ArrayList<Int>()
+                }
+                val r = ranges[g]
+                if (g == prev) {
+                    r[r.size - 1] = k
+                } else {
+                    total += DEAD_REFS_RANGE_COST
+                    r += k
+                    r += k
+                }
                 if (total > DEAD_REFS_LIMIT) return null
-                groupOf[k] = groups.size
-                groups[dead] = groups.size
+                prev = g
             }
             if (groups.isEmpty()) return null
-            return DeadRefs(groupOf, groups.keys.map { it.toIntArray() })
+            return DeadRefs(groups.keys.map { it.toIntArray() }, ranges.map { it.toIntArray() })
         }
 
         /**
          * 巻き戻しの出口（`$unwind` の後。巻き戻しのときにしか通らない）で、止まった待ち点 k の [DeadRefs.sets] のローカルを null にする（#1092）。
-         * `local.get k; br_table` で集合ごとのブロックへ飛ぶ（死んでいるものがない待ち点は、何もしない外のブロックの後へ）。
+         * 集合ごとに、k がその集合の範囲のどれかに入るかを確かめ（`(k - lo) <= (hi - lo)` を符号なしで）、入れば null にして `$done` へ抜ける。
+         * 待ち点の数だけ行き先を持つ `br_table` にしないのは、JVM の `tableswitch`（行き先 1 つに 4 バイト）が待ち点の数に比例して足され、
+         * #1092 の前はコンパイルできた待ち点の多い関数が JVM のメソッドの上限を超えてインタプリタに回るため（ADR 0329 の「追記（#1092）」）。
+         * 足す量は範囲の数と集合の大きさの和だけで、[DEAD_REFS_LIMIT] で抑える。
          * 退避するローカルはどれかの待ち点の後で生きているので、すべての待ち点で同じ集合が死んでいることはなく、分けない形は要らない。
          * 退避の並びの形は変えない（null にしたローカルは、積む側が印 0 だけを積む）
          */
         private fun emitClearDeadRefs(out: Sink, d: DeadRefs) {
-            fun clear(set: IntArray) {
+            out.u8(0x02); out.u8(0x40) // $done
+            for ((set, ranges) in d.sets.zip(d.ranges)) {
+                for (i in ranges.indices step 2) {
+                    val lo = ranges[i]
+                    val hi = ranges[i + 1]
+                    out.u8(0x20); out.leb(kLocal)
+                    if (lo != 0) { out.u8(0x41); out.sleb(lo.toLong()); out.u8(0x6B) } // i32.sub
+                    if (hi == lo) out.u8(0x45) else { out.u8(0x41); out.sleb((hi - lo).toLong()); out.u8(0x4D) } // i32.eqz・i32.le_u
+                    if (i > 0) out.u8(0x72) // i32.or
+                }
+                out.u8(0x04); out.u8(0x40)
                 for (x in set) {
                     out.u8(0xD0); out.heapType(localTypes[x])
                     out.u8(0x21); out.leb(x)
                 }
-            }
-            val g = d.sets.size
-            out.u8(0x02); out.u8(0x40) // $done
-            repeat(g) { out.u8(0x02); out.u8(0x40) } // 集合ごと（内側が 0 番）
-            out.u8(0x20); out.leb(kLocal)
-            out.u8(0x0E); out.leb(d.groupOf.size)
-            for (x in d.groupOf) out.leb(if (x < 0) g else x)
-            out.leb(g)
-            for (j in 0 until g) {
+                out.u8(0x0C); out.leb(1)
                 out.u8(0x0B)
-                clear(d.sets[j])
-                out.u8(0x0C); out.leb(g - 1 - j)
             }
             out.u8(0x0B)
         }

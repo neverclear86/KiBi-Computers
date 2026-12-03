@@ -1004,13 +1004,14 @@ class AsyncifyGcTest {
     @Test
     fun `待ち点ごとの生存と、nullにする集合の大きさの上限を超えた関数は、今までの形に戻り、出力は決定的`() {
         val rt = EndiveRuntime(compile = false)
-        // 待ち点 k の後で k 番目のローカルだけを読む: 待ち点 k で死んでいるのは 0 .. k-1。集合の大きさの和は n(n-1)/2（64 は 2016 で上限 2048 の内、66 は 2145 で外）
-        val small = manyDeadRefs(64, 64) { it..it }
-        val large = manyDeadRefs(66, 66) { it..it }
+        // 待ち点 k の後で k 番目のローカルだけを読む: 待ち点 k で死んでいるのは 0 .. k-1。集合の大きさの和は n(n-1)/2、範囲は n-1 個（1 個を 2 と数える）で、
+        // 62 は 1891 + 122 = 2013 で上限 2048 の内、63 は 1953 + 124 = 2077 で外
+        val small = manyDeadRefs(62, 62) { it..it }
+        val large = manyDeadRefs(63, 63) { it..it }
         // 待ち点 0 の後ですべてを読み、ほかの待ち点ではすべてが死んでいる（集合は 1 つで、大きさは 2000 で上限の内）。待ち点の数 × 組の数（32）が上限の内か外か
         val fewSites = manyDeadRefs(2000, 2000) { if (it == 0) 0 until 2000 else IntRange.EMPTY }
         val manySites = manyDeadRefs(2000, 2100) { if (it == 0) 0 until 2000 else IntRange.EMPTY }
-        for ((wasm, sites, expectedRefs) in listOf(Triple(small, 64, 1), Triple(large, 66, 66), Triple(fewSites, 2000, 0), Triple(manySites, 2100, 2000))) {
+        for ((wasm, sites, expectedRefs) in listOf(Triple(small, 62, 1), Triple(large, 63, 63), Triple(fewSites, 2000, 0), Triple(manySites, 2100, 2000))) {
             val a = Asyncify.transform(wasm, setOf("w.wait")).bytes
             assertTrue(a.contentEquals(Asyncify.transform(wasm, setOf("w.wait")).bytes), "同じ入力の出力が違う（$sites）")
             // 最後の待ち点だけで巻き戻す
@@ -1023,12 +1024,50 @@ class AsyncifyGcTest {
 
     @Test
     fun `nullにする集合の大きさの上限の内の関数は、コンパイルありでもインタプリタに回らない`() {
-        // 上限（2048）の内で最大の形。#1092 の前の形（KEEP_DEAD_REFS）と同じく、JVM のメソッドの上限に当たらない。
+        // 集合の和で上限（2048）の内で最大の形。#1092 の前の形（KEEP_DEAD_REFS）と同じく、JVM のメソッドの上限に当たらない。
         // 上限を決めた測定では、200 個・和 約 2 万の形が、足した後にインタプリタに回った（ADR 0329 の「追記（#1092）」）
-        val wasm = manyDeadRefs(64, 64) { it..it }
+        val wasm = manyDeadRefs(62, 62) { it..it }
         for (debug in listOf(AsyncifyDebug.KEEP_DEAD_REFS, AsyncifyDebug.NONE)) {
-            val module = EndiveRuntime().load(Asyncify.transform(wasm, setOf("w.wait"), debug = debug).bytes)
-            assertEquals(emptySet<Int>(), interpretedFunctions(module), "$debug")
+            assertTrue(interpretedFunctions(EndiveRuntime().load(transformed(wasm, debug))).isEmpty(), "$debug")
         }
+    }
+
+    private fun transformed(wasm: ByteArray, debug: AsyncifyDebug): ByteArray = Asyncify.transform(wasm, setOf("w.wait"), debug = debug).bytes
+
+    /** 参照のローカル 1 つを待ち点 0 の後でだけ読み、ほかの [sites] - 1 個の待ち点ではすべてで死んでいる形（集合 1 つ・範囲 1 つ） */
+    private fun oneDeadRefAtManySites(sites: Int): ByteArray = manyDeadRefs(1, sites) { if (it == 0) 0..0 else IntRange.EMPTY }
+
+    @Test
+    fun `nullにする出口の大きさは待ち点の数に比例しない`() {
+        // 待ち点の数だけ行き先を持つ br_table にすると、JVM の tableswitch が待ち点 1 つに 4 バイト足され、#1092 の前はコンパイルできた
+        // 待ち点の多い関数がインタプリタに回った（待ち点 926 から 980 個のこの形。ADR 0329 の「追記（#1092）」）。範囲の確かめにして、足す量を一定にする
+        val added = listOf(100, 900).map { n ->
+            val wasm = oneDeadRefAtManySites(n)
+            transformed(wasm, AsyncifyDebug.NONE).size - transformed(wasm, AsyncifyDebug.KEEP_DEAD_REFS).size
+        }
+        assertTrue(added[0] > 0, "$added")
+        assertEquals(added[0], added[1], "待ち点の数で足す量が変わった: $added")
+    }
+
+    @Test
+    fun `待ち点の多い関数で、nullにする形がコンパイルできる待ち点の数は、#1092の前の形からほとんど減らない`() {
+        // #1092 の前の形（KEEP_DEAD_REFS）と null にする形のそれぞれで、コンパイルできる最大の待ち点の数を探して比べる
+        // （Endive の版でこの数は変わるので、数を決め打ちしない）。足すもの（範囲の確かめ 1 つと null にする値 1 つ）は待ち点の数に比例しないので、
+        // 差は待ち点 1 つ分（巻き直しのコードがおよそ 70 バイト）ほどに収まる。待ち点の数だけ行き先を持つ br_table の形では、980 個と 925 個で 55 個減った
+        // （上限のぎりぎりの関数は、足すものがある限り押し出されうる。ADR 0329 の「追記（#1092）」）
+        fun maxCompiling(debug: AsyncifyDebug): Int {
+            fun compiles(n: Int) = interpretedFunctions(EndiveRuntime().load(transformed(oneDeadRefAtManySites(n), debug))).isEmpty()
+            var lo = 2
+            var hi = 1 shl 13
+            assertTrue(compiles(lo) && !compiles(hi), "$debug: 探す範囲 $lo..$hi の外")
+            while (hi - lo > 1) {
+                val mid = (lo + hi) / 2
+                if (compiles(mid)) lo = mid else hi = mid
+            }
+            return lo
+        }
+        val before = maxCompiling(AsyncifyDebug.KEEP_DEAD_REFS)
+        val after = maxCompiling(AsyncifyDebug.NONE)
+        assertTrue(after in before - 2..before, "#1092 の前は待ち点 $before 個までコンパイルできたのに、null にする形は $after 個まで")
     }
 }
