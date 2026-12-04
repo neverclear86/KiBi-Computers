@@ -972,9 +972,12 @@ class AsyncifyGcTest {
             val (result, unwinds, _) = runUnwindingEveryWait(rt, deadRefModule, entry = "fn", unwindAt = { it == 2 })
             assertEquals(41L, result, name)
             assertEquals(1, unwinds, name)
-            // A の後では使うので、今までどおり trap する（関数の参照は退避できない）
-            assertThrows<WasmTrapException>(name) { runUnwindingEveryWait(rt, deadRefModule, entry = "fn", unwindAt = { it == 1 }) }
-            assertThrows<WasmTrapException>(name) { runUnwindingEveryWait(rt, deadRefModule, AsyncifyDebug.KEEP_DEAD_REFS, "fn", unwindAt = { it == 2 }) }
+            // A の後では使うので、関数の番号を値の並びに積んで戻す（#1090 の前は、退避できずに trap した）
+            val (atA, unwindsA, _) = runUnwindingEveryWait(rt, deadRefModule, entry = "fn", unwindAt = { it == 1 })
+            assertEquals(41L, atA, name)
+            assertEquals(1, unwindsA, name)
+            // 死んだ参照を null にしない形（KEEP_DEAD_REFS）でも、関数の参照は番号で積むので trap しない
+            assertEquals(41L, runUnwindingEveryWait(rt, deadRefModule, AsyncifyDebug.KEEP_DEAD_REFS, "fn", unwindAt = { it == 2 }).first, name)
         }
     }
 
