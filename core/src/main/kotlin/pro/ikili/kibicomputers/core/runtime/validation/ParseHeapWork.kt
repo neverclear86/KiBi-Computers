@@ -39,7 +39,7 @@ import run.endive.wasm.types.WasmEncoding
  *
  * Endive を上げたら、`Parser.java` の `parseInstruction`・`parseCodeSection`・`parseCodeSectionLocalTypes`・`parseSingleElement`・
  * `parseDataSection`・`parseCustomSection`、`Encoding.readName`、`WasmEncoding` の値と、`new ArrayList<>(`・`new byte[` を grep し直し、
- * この一覧・重みと ADR 0048 の表を直す。
+ * この一覧・重みと ADR 0048 の表を直す。名前のセクションの名前を並びに入れる時間（写しの数）は、ここでなく [NameSectionWork] で数える（#1128）。
  */
 internal object ParseHeapWork {
     private const val SEC_CUSTOM = 0
@@ -556,10 +556,10 @@ internal object ParseHeapWork {
 
     private class Exceeded : RuntimeException(null, null, false, false)
 
-    private class Malformed : RuntimeException(null, null, false, false)
+    internal class Malformed : RuntimeException(null, null, false, false)
 
-    /** [bytes] の [pos]〜[end] を読む。読めなければ [Malformed]。整数の読み方は Endive の `Encoding` と同じ */
-    private class Reader(val bytes: ByteArray, var pos: Int, val end: Int) {
+    /** [bytes] の [pos]〜[end] を読む。読めなければ [Malformed]。整数の読み方は Endive の `Encoding` と同じ（[NameSectionWork] も使う） */
+    internal class Reader(val bytes: ByteArray, var pos: Int, val end: Int) {
         fun u8(): Int {
             if (pos >= end) throw Malformed()
             return bytes[pos++].toInt() and 0xff

@@ -8,6 +8,7 @@ package pro.ikili.kibicomputers.core.runtime.validation
  * （1,000 台のコンピューターが同時に読み込んでも困らない大きさ）。
  *
  * Endive の parse そのものが使うヒープ（命令の数などに比例する）は、[maxParseHeapBytes] の見積もりで parse の前に抑える（#1110）。
+ * 名前のセクションの名前を並びに入れる時間（番号が降順なら名前の数の 2 乗）は、[maxNameSectionWork] で抑える（#1128）。
  *
  * 線形メモリのページ数は、ここではなくインスタンスを作るときに #39 の上限で守る。テーブルの要素の分も、
  * インスタンスを作るときに RAM に数える（#361）。
@@ -129,6 +130,17 @@ internal class ModuleLimits(
      * 時間の上限（温まっていない JVM では上限ちょうどのモジュールで 8 秒に近い）と合わせて決める
      */
     val maxParseHeapBytes: Long = DEFAULT_MAX_PARSE_HEAP_BYTES,
+    /**
+     * Endive の parse が名前のセクション（`name`）の名前を番号の順の並びに入れるときに写す参照の数の上限（仮の値。確定は #251。#1128）。
+     * 番号が最大より小さい名前 1 つごとに、その並びに入れた数を足す（[NameSectionWork]）。番号が降順の名前を n 個並べると n^2 / 2 になり、
+     * parse は途中で止められないので、Endive の parse の前（構造の確認と、燃料の計測コードの挿入・待機点への変換の後のバイト列）で数えて断る。
+     *
+     * 手元（温まった JVM）で Endive 1.2.0 の `NameCustomSection.parse` に降順の名前を入れると、写す参照 1 つあたり 0.08〜0.16 ns
+     * （名前 1 万個〜20 万個。20 万個で 2 × 10^10 個・約 1.6 秒）。上限がないと、名前 100 万個（約 3 MB。parse のヒープの上限 [maxParseHeapBytes] は通る）で
+     * parse 1 回が 40 秒ほどになり、読み込み 1 回で 5 回ほど走る。[maxTypeResolveWork] と同じく、遅い機械や温まっていない JVM でも parse 1 回が
+     * 0.1 秒ほどに収まるようにした（降順の名前にしておよそ 2.4 万個）。lua.wasm・標準 OS のコマンドは 0（名前が番号の順に並んでいる）
+     */
+    val maxNameSectionWork: Long = 300_000_000,
     /** import の数 */
     val maxImports: Int = 10_000,
     /** 定義する関数の数 */
@@ -168,6 +180,7 @@ internal class ModuleLimits(
         require(maxCompileWork >= 0) { "maxCompileWork は 0 以上: $maxCompileWork" }
         require(maxTypeResolveWork >= 0) { "maxTypeResolveWork は 0 以上: $maxTypeResolveWork" }
         require(maxParseHeapBytes >= 0) { "maxParseHeapBytes は 0 以上: $maxParseHeapBytes" }
+        require(maxNameSectionWork >= 0) { "maxNameSectionWork は 0 以上: $maxNameSectionWork" }
         require(maxSubtypeDepth >= 0) { "maxSubtypeDepth は 0 以上: $maxSubtypeDepth" }
         require(maxTypeComparisonWork in 0..Int.MAX_VALUE) { "maxTypeComparisonWork は 0〜Int.MAX_VALUE: $maxTypeComparisonWork" }
         require(maxSignatureValidationWork >= 0) { "maxSignatureValidationWork は 0 以上: $maxSignatureValidationWork" }

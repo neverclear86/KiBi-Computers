@@ -18,6 +18,7 @@ import pro.ikili.kibicomputers.core.runtime.component.link.ComponentProgram
 import pro.ikili.kibicomputers.core.runtime.validation.LoadDeadline
 import pro.ikili.kibicomputers.core.runtime.validation.ModuleLimits
 import pro.ikili.kibicomputers.core.runtime.validation.ModulePrescan
+import pro.ikili.kibicomputers.core.runtime.validation.NameSectionWork
 import pro.ikili.kibicomputers.core.runtime.validation.ParseHeapWork
 import pro.ikili.kibicomputers.core.runtime.validation.TypeResolveWork
 import java.security.MessageDigest
@@ -248,6 +249,7 @@ internal class Program private constructor(
                 if (limits != null) {
                     TypeResolveWork.check(metered, limits.maxTypeResolveWork, "燃料の計測コードの挿入の後")
                     ParseHeapWork.check(metered, limits.maxParseHeapBytes, "燃料の計測コードの挿入の後")
+                    NameSectionWork.check(metered, limits.maxNameSectionWork, "燃料の計測コードの挿入の後")
                 }
             }
             val applied = try {
@@ -264,6 +266,8 @@ internal class Program private constructor(
                 TypeResolveWork.check(injected, limits.maxTypeResolveWork, stage)
                 // 挿入と変換は命令を足すので、parse が使うヒープも数え直す（#1110）
                 ParseHeapWork.check(injected, limits.maxParseHeapBytes, stage)
+                // 今の挿入と変換は名前のセクションを捨てるので 0 だが、残すように変えても漏れないよう、同じ段で数える（#1128）
+                NameSectionWork.check(injected, limits.maxNameSectionWork, stage)
             }
             val module = runtime.load(injected, deadline?.remainingNanos ?: Long.MAX_VALUE, limits?.maxCompileWork ?: Long.MAX_VALUE)
             deadline?.check("パース・検証・コンパイル")
