@@ -2049,7 +2049,8 @@ async function cleanupStackLower(m, worktree) {
 }
 
 // 最後のラウンドの指摘を、直せなかったもの（remaining）と、直して push したがレビューし直していないもの（fixedUnreviewed）に分ける。
-// 最後のラウンドの後にはレビューを回さないので、直したかどうかは修正のエージェントの申告（pushed）で分ける
+// 最後の直しのあとは、CI が通れば確認のレビューを回す（#1204）ので、その結果の指摘は remaining になる。fixedUnreviewed が残るのは、
+// 最後の直しのあとに確認のレビューが回らなかったとき（CI が通らなかったなど）だけ。直したかどうかは修正のエージェントの申告（pushed）で分ける
 function lastFindings(rounds) {
   const last = rounds.length ? rounds[rounds.length - 1] : null
   if (!last) return { all: [], remaining: [], fixedUnreviewed: [] }
@@ -2252,7 +2253,9 @@ ${e.guidance}`,
     // レビューのモデルと 2 回目の範囲を決める材料（#1142）。行数は最初に分かった値を使い、前回の指摘と、そのレビューの時点の先頭のコミットを渡す
     let diffLines = ci?.diffLines ?? null
     let prevReview = null
-    for (let round = 1; ci && ci.passed && round <= MAX_REVIEW_ROUNDS; round++) {
+    // 直しの上限は MAX_REVIEW_ROUNDS 回。最後の直しのあとにも、その差分だけを見る確認のレビューを 1 回回す（#1204。round が MAX_REVIEW_ROUNDS + 1 の回。
+    // 直しは付けない）。ここで新しい指摘が出たら直さずに残し（must ならマージせず人に聞く）、出なければ最後の直しもレビュー済みとしてマージの段階に進む
+    for (let round = 1; ci && ci.passed && round <= MAX_REVIEW_ROUNDS + 1; round++) {
       diffLines = diffLines ?? ci.diffLines ?? null
       const reviewedHead = ci.headSha ?? null
       const confirmed = await review(info, impl, round, { diffLines, prev: prevReview })
@@ -2264,6 +2267,8 @@ ${e.guidance}`,
       // レビューできなかったときは、直すものがない。must として残し、マージを止める
       if (confirmed.some(f => f.reviewFailed)) break
       if (!toFix.length) break
+      // 確認のレビューの指摘は直さない（直しの上限は今のまま。直しても、またレビューし直さない直しが残るだけ）
+      if (round > MAX_REVIEW_ROUNDS) break
       log(`PR #${impl.pr}: 指摘 ${toFix.length} 件を修正（${round}/${MAX_REVIEW_ROUNDS}）`)
       const { result: fixed, stillPending: fixPending } = await withGradleWait(
         `PR #${impl.pr} のレビュー指摘の修正（${round}）`, info.number, impl.worktree,
@@ -2294,7 +2299,8 @@ ${toFix.map((f, i) => `${i + 1}. [${f.severity}] ${f.file}:${f.line ?? '-'} ${f.
       ci = await untilGreen(info, impl, `${tag}-r${round}`)
     }
 
-    // マージの条件は変えない: 最後のラウンドの must は、直して push していてもレビューし直していないので止める
+    // マージの条件は変えない: 最後のレビューの must は止める（確認のレビューで新しい must が出たとき。確認のレビューが回らなかった
+    // =最後の直しの後に CI が通らなかった・直しを確かめられなかったときは、直して push した must も、レビューし直していないので止める）
     const { all: lastConfirmed, remaining, fixedUnreviewed } = lastFindings(rounds)
     const ready = ci && ci.passed && !unverified && !unpushed && !lastConfirmed.some(f => f.severity === 'must')
     // スタックの上の段が待つ「マージしてよいところまで進んだか」は、マージの段階に入る前（mergeLock を取る前）に知らせる（#936）
