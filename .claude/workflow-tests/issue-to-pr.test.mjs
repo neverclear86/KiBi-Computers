@@ -2763,3 +2763,22 @@ test('#1146 エージェントの定義: workflow-worker は段階に要る道�
   assert.match(def, /^name: workflow-worker$/m)
   assert.match(def, /^tools: Bash, PowerShell, Read, Edit, Write, Grep, Glob, Skill$/m)
 })
+
+test('resume と issues を一緒に渡すと、止まった PR の続きと新しい Issue を 1 回の実行で流す（resume の Issue は選択に渡さない）', async () => {
+  const resume = () => ({ ok: true, title: 't', areas: ['tooling'], branch: 'issue-904-x', worktree: 'D:/w/issue-904', publicApiChanged: false, touchesConcurrency: false, summary: 's', baseRef: 'main' })
+  const r = await run({
+    resume,
+    select: [{ issues: [{ number: 905, title: 'u', areas: ['infra'], openDeps: [], blockedReason: null, needsPlan: false }] }],
+    implement: [{ ...IMPL, pr: 908, branch: 'issue-905-y', worktree: 'D:/w/issue-905' }],
+  }, { resume: [{ issue: 904, pr: 907 }], issues: [904, 905] })
+  assert.equal(r.count('resume'), 1)
+  assert.equal(r.count('select'), 1)
+  assert.match(r.promptOf('select'), /対象は #905。/)
+  assert.equal(r.count('implement'), 1)
+  assert.deepEqual(r.result.results.map(x => x.issue).sort(), [904, 905])
+  assert.ok(r.result.results.every(x => x.status === 'merged'))
+  // resume の Issue だけを issues に渡したら、選択は呼ばない
+  const only = await run({ resume }, { resume: [{ issue: 904, pr: 907 }], issues: [904] })
+  assert.equal(only.count('select'), 0)
+  assert.deepEqual(only.result.results.map(x => x.issue), [904])
+})

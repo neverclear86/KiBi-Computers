@@ -1,7 +1,7 @@
 export const meta = {
   name: 'issue-to-pr',
   description: 'Issue を worktree で実装して PR を作り、CI とレビューエージェントで確認・修正してマージする。人の確認が要るものは質問して止まる',
-  whenToUse: 'KiBi Computers の Issue を自動で進めたいとき。args は Issue 番号・番号の配列・{ issues, window, merge }。省略するとエージェントが選ぶ。merge: false でマージしない。resume: [{ issue, pr }] で止まった PR を CI から続ける。lightImplement: "opus"・advise: "all"・agentType: "default" で、軽い Issue の Sonnet 実装・助言の省略・段階のエージェントの種類（#1145・#1146）を戻せる。',
+  whenToUse: 'KiBi Computers の Issue を自動で進めたいとき。args は Issue 番号・番号の配列・{ issues, window, merge }。省略するとエージェントが選ぶ。merge: false でマージしない。resume: [{ issue, pr }] で止まった PR を CI から続ける（issues と一緒に渡すと、新しい Issue も同じ実行で流す）。lightImplement: "opus"・advise: "all"・agentType: "default" で、軽い Issue の Sonnet 実装・助言の省略・段階のエージェントの種類（#1145・#1146）を戻せる。',
   phases: [
     { title: 'Select', detail: '対象の Issue と依存・area・プランの要否を調べる' },
     { title: 'Plan', detail: 'ABI・保存形式・公開 API に関わる Issue だけ、プランを書いてレビューする' },
@@ -787,9 +787,9 @@ const CROSS_CHECK_SCHEMA = {
 
 // ---- 各段階 ----
 
-async function select() {
-  const target = OPTS.issues && OPTS.issues.length
-    ? `対象は ${OPTS.issues.map(n => `#${n}`).join(', ')}。`
+async function select(issues = OPTS.issues) {
+  const target = issues && issues.length
+    ? `対象は ${issues.map(n => `#${n}`).join(', ')}。`
     : `\`.claude/skills/work-issue/SKILL.md\` の手順 0 に従って、着手できる Issue を最大 ${WINDOW} 件選ぶ。同じ area の Issue は ${AREA_WINDOW} 件までにする。`
   return step(
     `${REPO} の Issue を調べる。${target}
@@ -2397,9 +2397,14 @@ const resumeDup = [...resumeCount].filter(([, n]) => n > 1).map(([issue]) => {
     blockedReason: `resume に Issue #${issue} の PR が複数ある（${prs.map(p => `PR #${p}`).join('・')}）。1 回の resume では、1 つの Issue につき PR を 1 つだけ渡す（流れの状態を Issue の番号で引くため、2 つを同時に流すと、上の段が下の段の CI・レビューを待たずにマージしうる）。どれも流していない。1 つの Issue を分けたスタックなら、下の段の PR を 1 つずつ別の起動で resume してレビューを通し（「## 自動レビューの結果」が付く。上の段がその実行にないので、その段だけではマージしない）、最後に一番上の段の PR を resume すると、スタックごとマージする`,
   }
 })
-const selected = RESUME.length
-  ? { issues: [...resumeDup, ...(await parallel(RESUME.filter(x => resumeCount.get(x.issue) === 1).map(x => () => prepareResume(x)))).filter(Boolean)] }
-  : await select()
+// resume と issues を一緒に渡したら、止まった PR の続きと新しい Issue を 1 回の実行で流す。
+// resume だけなら選択の段階は呼ばない（今までどおり）。resume に入っている Issue は、issues から外す
+const freshIssues = (OPTS.issues ?? []).filter(n => !RESUME.some(x => x.issue === n))
+const resumed = RESUME.length
+  ? [...resumeDup, ...(await parallel(RESUME.filter(x => resumeCount.get(x.issue) === 1).map(x => () => prepareResume(x)))).filter(Boolean)]
+  : []
+const picked = !RESUME.length || freshIssues.length ? await select(freshIssues) : null
+const selected = RESUME.length ? { issues: [...resumed, ...(picked?.issues ?? [])] } : picked
 const infos = (selected?.issues ?? []).filter(i => {
   if (i.blockedReason) log(`#${i.number} は着手しない: ${i.blockedReason}`)
   return !i.blockedReason
