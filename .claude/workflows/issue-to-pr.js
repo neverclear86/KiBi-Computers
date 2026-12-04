@@ -1447,7 +1447,8 @@ function unpushedMergeStop(branch, srcRef) {
   return `${unpushedCheckStep(branch, srcRef)}外れたコミットがあれば、取り込みも push もマージもせず status=needs_human・failedStep=merge で、理由に「レビューを通っていない、push していないローカルのコミットがある（push すると main に入る）」と、外れたコミットの \`NG\` の行（hash と種類）と件名、「${UNPUSHED_GUIDANCE}」を書く（reset・stash・revert で消さない。人が判断する）。\`NG - list-failed rc=<n>\` だけが出たときは、これに当たらない（外れたコミットではなく、列挙の失敗）。取り込みも push もマージもせず status=needs_human・failedStep=merge で、理由に「push していないコミットの確かめで、コミットの列挙に失敗した（rc=<n>。remote-tracking ref がないか fetch の失敗が原因のことが多い）」と書く（UNPUSHED_GUIDANCE は書かない）。`
 }
 
-// PR のタイトルの決まり（#1168）。squash マージの件名は PR のタイトルになる（`gh pr merge --squash` は件名を指定しない）ので、
+// PR のタイトルの決まり（#1168）。squash マージの件名には PR のタイトルが入る（ふつうのマージの段階は、確かめたタイトルを
+// `gh pr merge --squash --subject "<タイトル> (#<pr>)"` で件名に固定する）ので、
 // コミットメッセージと同じに英語の命令形にする（AGENTS.md の「Git」）。本文は日本語のまま
 const PR_TITLE_RULE = 'PR のタイトルは英語の命令形にする（例: `Add VFS path normalization`。日本語にしない。squash マージの件名がそのまま main の履歴に入るため。本文は日本語）'
 
