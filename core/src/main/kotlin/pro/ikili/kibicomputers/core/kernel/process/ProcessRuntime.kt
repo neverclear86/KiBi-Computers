@@ -8,6 +8,7 @@ import pro.ikili.kibicomputers.core.kernel.wait.WaitSet
 import pro.ikili.kibicomputers.core.runtime.WasmFuelHandler
 import pro.ikili.kibicomputers.core.runtime.WasmInstance
 import pro.ikili.kibicomputers.core.runtime.component.link.LinkedComponent
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.Condition
 
 /**
@@ -253,6 +254,21 @@ internal class ProcessRuntime(
      */
     @Volatile
     var instantiateRefusedMemory: Boolean = false
+
+    /**
+     * [program] の命令の列（[Program.retainedCodeBytes]）を、サーバー全体の勘定（`MachineScheduler.retainedCode`）に数えている（#1164）。
+     * 最初のインスタンスを作る前に立て、プロセスがゾンビを含めてマシンの表（`Machine.runtimes`）から外れるとき（刈り取り・次の起動・
+     * マシンの close）か、表に入らずに捨てる復元のとき（`PreparedRestore.discard`）に、`compareAndSet` で 1 回だけ下ろして返す
+     * （ゾンビも [program] を持ち続けるので、終わったときには返さない）
+     */
+    val retainedCodeCharged: AtomicBoolean = AtomicBoolean()
+
+    /**
+     * 最初のインスタンスを作る前に、命令の列のサーバー全体の上限（#1164）で断られた。この後の [pro.ikili.kibicomputers.core.runtime.WasmLinkException] の
+     * 異常終了は、どの上限に当たったかを書いたメモリ不足にする
+     */
+    @Volatile
+    var retainedCodeRefused: Boolean = false
 
     /** このプロセスの燃料切れの処理（カーネルが作る） */
     lateinit var fuelHandler: WasmFuelHandler

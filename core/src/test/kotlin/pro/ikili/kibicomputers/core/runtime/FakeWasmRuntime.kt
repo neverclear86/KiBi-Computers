@@ -80,6 +80,7 @@ class FakeModule private constructor(
     override val isFuelMetered: Boolean,
     internal val start: FakeFunction?,
     internal val tableBytes: Long,
+    override val retainedCodeBytes: Long,
 ) : WasmModule {
     override val isAsyncified: Boolean get() = false
 
@@ -118,6 +119,7 @@ class FakeModule private constructor(
         private var fuelMetered = false
         private var start: FakeFunction? = null
         private var tableBytes = 0L
+        private var retainedCodeBytes = 0L
 
         fun import(module: String, name: String, type: WasmFunctionType) = apply { imports += WasmImportDescriptor(module, name, WasmExternKind.FUNCTION, type) }
 
@@ -134,7 +136,10 @@ class FakeModule private constructor(
         /** テーブルの最初の要素が使う [bytes] バイトを、インスタンスを作るときに数える（#361・#48） */
         fun tableBytes(bytes: Long) = apply { tableBytes = bytes }
 
-        fun build(): FakeModule = FakeModule(imports.toList(), functions.toMap(), memoryPages, data.toList(), fuelMetered, start, tableBytes)
+        /** 使っている間に持ち続ける命令の列の見積もり（[WasmModule.retainedCodeBytes]。#1164） */
+        fun retainedCodeBytes(bytes: Long) = apply { retainedCodeBytes = bytes }
+
+        fun build(): FakeModule = FakeModule(imports.toList(), functions.toMap(), memoryPages, data.toList(), fuelMetered, start, tableBytes, retainedCodeBytes)
     }
 
     companion object {

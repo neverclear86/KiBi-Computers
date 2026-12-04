@@ -1291,6 +1291,7 @@ internal class ProcessRunner(private val machine: Machine) {
     private fun load(rt: ProcessRuntime, grant: Long) {
         rt.program.component?.let { return loadComponent(rt, it, grant) }
         lock.withLockValue {
+            reserveRetainedCodeLocked(rt)
             rt.process.state = ProcessState.LOADING
             rt.loading = LoadingFrame(null, null)
             rt.stackActive = true
@@ -1338,6 +1339,7 @@ internal class ProcessRunner(private val machine: Machine) {
      */
     private fun loadComponent(rt: ProcessRuntime, program: ComponentProgram, grant: Long) {
         lock.withLockValue {
+            reserveRetainedCodeLocked(rt)
             rt.process.state = ProcessState.LOADING
             rt.loading = LoadingFrame(null, null)
             rt.stackActive = true
@@ -1416,6 +1418,36 @@ internal class ProcessRunner(private val machine: Machine) {
     }
 
     /**
+     * 最初のインスタンスを作る前に、プログラムが使っている間に持ち続ける命令の列（[Program.retainedCodeBytes]）を、サーバー全体の勘定
+     * （[MachineScheduler.retainedCode]）に数える（#1164）。0 なら何もしない（lua.wasm・標準 OS のコマンドは勘定に触らない）。
+     * カーネルロックの中で、kill・終わりを見てから数える（数えた後に刈り取り・close の返しを素通りしないように）。
+     * 断られたら [WasmLinkException]（異常終了の文は、命令の列の上限に当たったメモリ不足になる）
+     */
+    private fun reserveRetainedCodeLocked(rt: ProcessRuntime) {
+        val bytes = rt.program.retainedCodeBytes
+        if (bytes == 0L || rt.retainedCodeCharged.get()) return
+        if (rt.killed || rt.process.state.isTerminal) throw ProcessKilledException()
+        reserveRetainedCode(rt, bytes)
+    }
+
+    /** [reserveRetainedCodeLocked] の数える部分（復元はマシンの表に入れる前のプロセスなので、カーネルロックを持たずに呼ぶ） */
+    private fun reserveRetainedCode(rt: ProcessRuntime, bytes: Long) {
+        if (!scheduler.retainedCode.tryAcquire(rt.program, bytes)) {
+            rt.retainedCodeRefused = true
+            throw WasmLinkException("インタプリタで動く命令の列（$bytes バイト）を、サーバー全体の上限に数えられない")
+        }
+        rt.retainedCodeCharged.set(true)
+    }
+
+    /**
+     * [reserveRetainedCodeLocked] で数えた分を返す（#1164）。プロセスがマシンの表から外れるとき（ゾンビの刈り取り・次の起動・マシンの close）と、
+     * 表に入れずに捨てる復元で呼ぶ。何度呼んでも 1 回だけ返す
+     */
+    fun releaseRetainedCode(rt: ProcessRuntime) {
+        if (rt.retainedCodeCharged.compareAndSet(true, false)) scheduler.retainedCode.release(rt.program)
+    }
+
+    /**
      * 待機点に変換したモジュールの退避先（#329）。退避した値は [stack]（カーネルの状態の [Process.asyncStack]）に置き、巻き直しの型の比べの燃料（#1155）は
      * [ProcessRuntime.rewindCost] に溜める。どちらも WASM の実行の中から、このプロセスのスレッドだけが触る
      */
@@ -1456,7 +1488,15 @@ internal class ProcessRunner(private val machine: Machine) {
         } else {
             require(asyncStack.isEmpty()) { "待機点に変換していないモジュールに退避した値がある" }
         }
-        return rt.program.module.instantiateForRestore(builder.build(), state)
+        val bytes = rt.program.retainedCodeBytes
+        if (bytes > 0) reserveRetainedCode(rt, bytes)
+        try {
+            return rt.program.module.instantiateForRestore(builder.build(), state)
+        } catch (t: Throwable) {
+            // 作れなかったプロセスは表に入らない（捨てる復元の discard にも渡らない）ので、ここで返す
+            releaseRetainedCode(rt)
+            throw t
+        }
     }
 
     /** [instantiateForRestore] で作った [instance] を [rt] につなぐ（後段。カーネルロックの中）。燃料のグローバルは 0 にする（ADR 0082） */
@@ -1511,6 +1551,7 @@ internal class ProcessRunner(private val machine: Machine) {
     private fun processCrashReason(rt: ProcessRuntime, t: Throwable): String {
         val limit = memoryLimitText(rt)
         if (t is WasmTrapException && t.kind == WasmTrapKind.OUT_OF_MEMORY) return outOfMemoryReason(limit)
+        if (t is WasmLinkException && rt.retainedCodeRefused) return instantiateOutOfMemoryReason(RETAINED_CODE_LIMIT_TEXT)
         if (t is WasmLinkException && instantiateRefusedMemory(rt)) return instantiateOutOfMemoryReason(limit)
         val reason = crashReason(t)
         val note = refusedMemoryNote(rt)

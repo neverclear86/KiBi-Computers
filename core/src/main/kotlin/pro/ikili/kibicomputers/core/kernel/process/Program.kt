@@ -118,6 +118,13 @@ internal class Program private constructor(
      * [ComponentProgram.cacheWeight]（中の core モジュールの数と計画の大きさ、残る関数の本体を足した見積もり）
      */
     val cacheWeight: Long,
+    /**
+     * 使っている間に持ち続ける命令の列の見積もり（バイト。#1164）。core モジュールは [WasmModule.retainedCodeBytes]、コンポーネントは
+     * [ComponentProgram.retainedCodeBytes]（中の core モジュールの合計）。読み込みのスレッドで決めた値で、プロセスを作るたびに読む（O(1)。
+     * カーネルロックの中で lazy の数えを初めて動かさないように）。0 でなければ、使っている間はサーバー全体の勘定
+     * （`MachineScheduler.retainedCode`）に数える
+     */
+    val retainedCodeBytes: Long = 0,
 ) {
     /**
      * core モジュール（p1 のプログラム）。
@@ -161,6 +168,7 @@ internal class Program private constructor(
                 component.fuelYieldRejection,
                 component = component,
                 cacheWeight = component.cacheWeight,
+                retainedCodeBytes = component.retainedCodeBytes,
             )
         }
 
@@ -221,7 +229,8 @@ internal class Program private constructor(
             val module = runtime.load(copy, deadline?.remainingNanos ?: Long.MAX_VALUE, limits?.maxCompileWork ?: Long.MAX_VALUE)
             deadline?.check("パース・検証・コンパイル")
             val hash = ModuleHash.of(copy)
-            return Program(hash, module, ModuleSource(hash.bytes(), false, emptyList(), 0, false), cacheWeight = copy.size + module.retainedCodeBytes)
+            val retained = module.retainedCodeBytes
+            return Program(hash, module, ModuleSource(hash.bytes(), false, emptyList(), 0, false), cacheWeight = copy.size + retained, retainedCodeBytes = retained)
         }
 
         /**
@@ -275,7 +284,16 @@ internal class Program private constructor(
             val hash = ModuleHash.of(injected)
             applied.fuelYieldRejection?.let { FuelYieldRejectionLog.report(hash, it) }
             val source = ModuleSource(ModuleSource.sha256(bytes), true, waitImports, Instrumentation.VERSION, applied.fuelYield)
-            return Program(hash, module, source, applied.fuelYield, applied.fuelYieldRejection, cacheWeight = bytes.size + module.retainedCodeBytes)
+            val retained = module.retainedCodeBytes
+            return Program(
+                hash,
+                module,
+                source,
+                applied.fuelYield,
+                applied.fuelYieldRejection,
+                cacheWeight = bytes.size + retained,
+                retainedCodeBytes = retained,
+            )
         }
 
         /**

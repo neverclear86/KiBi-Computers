@@ -56,7 +56,7 @@ import java.util.concurrent.atomic.AtomicLong
  *   `WasmTrapException` など）は覚えない
  * - [close] の後は読み込まない。読み込み中・待ち行列にあったものの future も、その場で失敗させる（#344。待つ側を止めないため）
  * - 保持: 最近使った [maxEntries] 個（かつ重さの合計が [maxWeight] まで）を強い参照で持つ。あふれたら、最も長く使っていないものから
- *   強い参照を外す。外したものも、どこかのプロセスがまだ使っていれば（弱い参照が生きていれば）同じものを返す。
+ *   強い参照を外す（1 つで [maxWeight] を超える最新のものは、インタプリタで動く命令の列を持たなければ残す。#1164）。外したものも、どこかのプロセスがまだ使っていれば（弱い参照が生きていれば）同じものを返す。
  *   使っているマシンがなくなれば GC で回収され、Metaspace も戻る。動いている WASM の数そのものは制限しない
  *
  * スレッド: どのスレッドから呼んでもよい。
@@ -66,7 +66,7 @@ internal class ProgramCache(
     private val maxEntries: Int,
     /**
      * 強い参照で持つものの重さ（[Program.cacheWeight]。core モジュールは読み込む前のバイト数と残る関数の本体の見積もり（#1129）、
-     * コンポーネントは中の core モジュールの大きさと数、計画の大きさを足した見積もり）の合計の上限（1 以上）。1 つでこれを超えるものも、最新の 1 つなら持つ
+     * コンポーネントは中の core モジュールの大きさと数、計画の大きさを足した見積もり）の合計の上限（1 以上）。1 つでこれを超えるものも、最新の 1 つなら持つ（インタプリタで動く命令の列を持つものは除く。#1164）
      */
     private val maxWeight: Long,
     /** 読み込みを行う Executor */
@@ -633,7 +633,12 @@ internal class ProgramCache(
 
     private fun closedException(cause: Throwable?) = IllegalStateException("WASM を読み込むスレッドが止まっている", cause)
 
-    /** 強い参照で持つ。重さは [Program.cacheWeight]（#687）。あふれたら古いものから外す（最新の 1 つは残す） */
+    /**
+     * 強い参照で持つ。重さは [Program.cacheWeight]（#687）。あふれたら古いものから外す（最新の 1 つは残す）。ただし、1 つで [maxWeight] を
+     * 超える最新のものが、インタプリタで動く命令の列（[Program.retainedCodeBytes]）を持つなら、それも外す（#1164。使っている間は
+     * サーバー全体の勘定 `MachineScheduler.retainedCode` に数えるが、強い参照で残すとどこにも数えずに持ち続けるため。弱い参照の表には残るので、
+     * 使っている台があれば同じものを返す）。バイト数だけで超えるもの（大きな WASM）は今までどおり残す
+     */
     private fun retainLocked(key: Key, program: Program) {
         val weight = program.cacheWeight
         retained.remove(key)?.let { retainedWeight -= it.weight }
@@ -644,6 +649,10 @@ internal class ProgramCache(
             val eldest = it.next()
             retainedWeight -= eldest.value.weight
             it.remove()
+        }
+        if (retainedWeight > maxWeight && program.retainedCodeBytes > 0) {
+            retained.remove(key)
+            retainedWeight -= weight
         }
     }
 
