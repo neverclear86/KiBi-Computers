@@ -66,7 +66,8 @@ internal class ComponentProgram private constructor(
         const val WEIGHT_PER_PLAN_ITEM: Long = 256
 
         /**
-         * `ProgramCache` で持つときの重さの見積もり（#687）: 中の core モジュール（同じ中身は 1 つ）のランタイムに渡したバイト数の合計
+         * `ProgramCache` で持つときの重さの見積もり（#687）: 中の core モジュール（同じ中身は 1 つ）のランタイムに渡したバイト数と、
+         * 残る関数の本体の見積もり（[WasmModule.retainedCodeBytes]。#1129）の合計（[moduleBytes]）
          * ＋ core モジュールの数 × [WEIGHT_PER_MODULE] ＋ 計画の項目の数 × [WEIGHT_PER_PLAN_ITEM]。
          * コンポーネントは core モジュールを最大 1,000 個持てるので、元のバイト数だけで数えると、小さな入力で Metaspace を大量に使える
          */
@@ -199,7 +200,7 @@ internal class ComponentProgram private constructor(
                 // 計画は変換の前の形で作った。ランタイムは変換・挿入が足したものを見せないので、同じ形になる
                 check(module.imports == shapes[i].imports && module.exports == shapes[i].exports) { "読み込んだ core モジュール $i の形が計画と違う" }
                 modules += module
-                moduleBytes += b.size
+                moduleBytes += b.size + module.retainedCodeBytes
             }
             val plan = planned.link(modules)
             val waitPoints = asyncify && rejection == null

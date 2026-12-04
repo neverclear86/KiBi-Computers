@@ -95,7 +95,8 @@ import run.endive.wasm.WasmModule as EndiveModule
  * Endive のコンパイラは SIMD（v128）に対応していないので、SIMD を使う関数（[simdFunctions]）もその関数だけインタプリタで動かし、
  * ほかの関数はコンパイルする（#424）。
  * コンパイルの後は、関数の本体を除いたモジュール（[CompiledModule.wasmModule]）だけを持ち、パースした命令の列は捨てる
- * （挿入後の lua.wasm で、ヒープが約 18 MB → 約 0.08 MB）。同じ WASM の読み込みの共有は、呼び出し側（カーネルの `ProgramCache`）が受け持つ。
+ * （挿入後の lua.wasm で、ヒープが約 18 MB → 約 0.08 MB）。インタプリタで動く関数の本体は残り、その見積もりを
+ * [WasmModule.retainedCodeBytes] で出す（[RetainedCode]。`ProgramCache` の重さに入る。#1129）。同じ WASM の読み込みの共有は、呼び出し側（カーネルの `ProgramCache`）が受け持つ。
  *
  * メモリの上限（#39）は、Endive のメモリを作るときに上限を縮め（[WasmInstanceConfig.maxMemoryPages]）、
  * [WasmInstanceConfig.memoryBudget] があれば `grow` を数える包み（[BudgetedMemory]）をかぶせて守る。
@@ -1593,6 +1594,12 @@ private class EndiveWasmModule(
      * `ProgramCache` の完了が、ほかのスレッドへの公開になる）。コンパイルしない設定のランタイムでは `null`
      */
     override var interpreterUse: InterpreterUse? = null
+
+    /**
+     * [module] に残っている関数の本体の見積もり（#1129。[RetainedCode]）。初めて読むときに命令をなめる（`Program` の読み込みのスレッドで
+     * 読むので、`ProgramCache` の lock の中では数えない。[EndiveRuntime.describe] のようにすぐ捨てるものでは数えない）
+     */
+    override val retainedCodeBytes: Long by lazy { RetainedCode.bytesOf(module) }
 
     /** import の関数の型（関数の番号の順） */
     private val importFunctionTypes: List<FunctionType>
