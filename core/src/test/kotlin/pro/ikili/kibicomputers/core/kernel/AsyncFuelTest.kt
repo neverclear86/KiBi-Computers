@@ -45,6 +45,9 @@ import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 class AsyncFuelTest {
     private val limit = Duration.ofSeconds(120)
 
+    /** `pauseAll` が止まるまで待つ上限（保険。CI の負荷で落ちないよう長く取る）。tick のループの待ちはこれより長くする */
+    private val pauseAllLimitMs = 60_000L
+
     private fun resource(name: String): ByteArray =
         requireNotNull(javaClass.getResourceAsStream("/kibicomputers/wasm/$name")) { "$name がリソースにない" }.use { it.readBytes() }
 
@@ -313,8 +316,13 @@ class AsyncFuelTest {
         // #1085: 起こす側が燃料がなくて起こせなかったとき（Machine.wakeFuelWaitersLocked）に数えて WAITING_FUEL にした待ちは、次の tick に
         // 起こされて CPU を取り直したときに燃料がなくても（onFuelExhausted の onNoFuelLocked）、もう一度は数えない
         // （ProcessRuntime.fuelQueuedYieldCounted）。取り直したときに燃料がない形は、起こされた直後（afterFuelWait）に一時停止して作る
+        //
+        // #1126: 形ができるのは、待機点型（tick の 2 番目に巻き戻した側）のスレッドが、その tick の燃料が尽きた後に外れるときだけ
+        // （外れるときの続きの起こしが、燃料がないと見て数える）。以前は外れるのを「尽きてから 3 ms（上限 50 ms）」と壁時計で遅らせ、
+        // 次の tick を「燃料待ちが 3 本・燃料 0 以下」だけで進めていたので、外れる前に次の tick が来ると、燃料が補充された後に外れて
+        // 数えられなかった（速い CI では 400 tick 負け続けて落ちた）。今は、遅らせるのを状態で終え（全員が燃料待ちの列に入るまで）、
+        // 次の tick は待機点型のスレッドが全員外れてから進める。そのうえで、形ができたか・できなかったかを tick ごとに数えた値で決める
         Harness(execRuntime = EndiveRuntime()).use { h ->
-            delayUnregisterAfterLateYield(h)
             val slice = 20_000L
             val m = h.machine(fuelPerTick = slice * 4, fuelSlice = slice)
             val spins = List(2) { Spin(h, m, listOf("main", "1000000", "100"), install = it == 0) }
@@ -325,6 +333,20 @@ class AsyncFuelTest {
             assertFalse(rt.program.fuelYield, "燃料切れを待ち点にできるモジュールになっている")
             val processes = 3
             eventually(30_000, "$processes 本とも燃料待ちにならない") { m.fuelWaiterCount == processes }
+
+            // tick の残りが 2 スライス以下で巻き戻した待機点型のスレッドが外れるのを、全員が燃料待ちの列に入るまで遅らせる
+            // （燃料が尽きた後か、止まった待ち手のほかに進める者がいなくなったとき。後者は時間で抜けると、外れるまで誰も進めない）。
+            // 一時停止・止める割り込み・テストの終わりでも抜ける（止めるときの割り込みで投げないよう、sleep でなく回して待つ）
+            val released = AtomicBoolean(false)
+            h.scheduler.hooks.beforeUnregister = { mm, _ ->
+                if (mm.lock.withLockValue { mm.kernel.fuel } in 1..2 * slice) {
+                    while (!released.get() && !Thread.currentThread().isInterrupted && !h.scheduler.isPaused &&
+                        mm.lock.withLockValue { mm.fuelWaiterCount < processes }
+                    ) {
+                        Thread.onSpinWait()
+                    }
+                }
+            }
 
             val armed = AtomicBoolean(true)
             val paused = AtomicBoolean(false)
@@ -346,7 +368,8 @@ class AsyncFuelTest {
                     val countedByWaker = blocks > lastQueuedBlocks.getAndSet(blocks)
                     if (counted && countedByWaker && armed.compareAndSet(true, false)) {
                         stateAtWake.set(state)
-                        pause.set(h.scheduler.pauseAll(5_000))
+                        // 止まるまでの上限は保険（実行中の側が手持ちのスライスを使い切れば止まる）。CI の負荷で落ちないよう長く取る
+                        pause.set(h.scheduler.pauseAll(pauseAllLimitMs))
                         blockingWaitsAtPause.set(h.scheduler.fuelBlockingWaits.get())
                         queuedBlocksAtPause.set(mm.queuedYieldFuelBlockCount)
                         paused.set(true)
@@ -364,15 +387,62 @@ class AsyncFuelTest {
                 m.fuelWaiterCount == processes && m.fuelAccount.lastRefillTick == h.scheduler.now && m.kernel.fuel <= 0
             }
 
-            // 起こす側が起こせないまま数えた待ちが、次の tick に起こされるまで tick を重ねる（tick の中の順で決まる）
+            // tick の燃料を使い切り、待機点型のスレッドが全員外れた（外れるときの続きの起こしまで済んだ）。1 回のカーネルロックの中で読む
+            fun settled() = m.lock.withLockValue { usedUp() && spins.all { it.rt.thread == null } }
+
+            // tick ごとの記録（落ちたときに追えるように）: (tick, 並んだ回数の差, 数えた回数の差, tick の終わりに並んだままか)
+            val log = ArrayList<String>()
+            fun describe() = "tick ごとの記録 $log"
+
+            // 起こす側が起こせないまま数えた待ちが、次の tick に起こされて一時停止するまで tick を重ねる。並ぶかどうかは tick の中の
+            // 順（3 本の回転）で決まる。上限は tick の数でなく、形ができなかった回数で持つ
+            var countedAt = 0 // 起こす側が数えたまま tick を終えた tick（次の tick に起こされて一時停止するはず）
+            var queuedButWoken = 0 // 並んだが、同じ tick のうちに起こされた回数（止まった待ち手のほかに進める者がいなくなったとき）
+            var notQueued = 0 // 続けて並ばなかった tick の数
             var k = 0
-            while (!paused.get() && failure.get() == null) {
+            while (true) {
                 k++
-                assertTrue(k <= 400, "起こす側が起こせないまま数えた待ちが、$k tick のうちに起こされなかった")
+                val queues0 = m.yieldQueueCount
+                val blocks0 = m.queuedYieldFuelBlockCount
                 h.scheduler.tick()
-                eventually(30_000, "tick $k: 燃料を使い切らず、一時停止もしない") { paused.get() || failure.get() != null || usedUp() }
+                // 待ちの上限は pauseAll の上限より長く取る。一時停止が遅いときは、pauseAll の失敗（failure）が先に出て原因が分かる
+                eventuallyDescribe(pauseAllLimitMs + 30_000, { "tick $k: 燃料を使い切らず、一時停止もしない。${describe()}" }) {
+                    // 一時停止に入った（armed が下りた）後は、一時停止が終わるのを待つ
+                    paused.get() || failure.get() != null || (armed.get() && settled())
+                }
+                if (paused.get() || failure.get() != null) break
+                assertEquals(
+                    0,
+                    countedAt,
+                    "tick $countedAt に起こす側が数えた待ちが、tick $k に起こされても一時停止しなかった。${describe()}",
+                )
+                val queued = m.yieldQueueCount - queues0
+                val (stillQueued, counted, state) = m.lock.withLockValue {
+                    Triple(rt.fuelQueuedYield, rt.fuelQueuedYieldCounted, rt.process.state)
+                }
+                val blocks = m.queuedYieldFuelBlockCount - blocks0
+                log += "($k, $queued, $blocks, $stillQueued)"
+                if (stillQueued) {
+                    // tick の終わりまで列に並んだまま = 燃料が尽きた後の起こしで起こせなかった。そこで必ず数える（#1085）
+                    assertTrue(
+                        counted && state == ProcessState.WAITING_FUEL && blocks == 1L,
+                        "tick $k: 並んだまま燃料が尽きたのに、起こす側が数えていない（数え済み $counted、状態 $state）。${describe()}",
+                    )
+                    countedAt = k
+                    notQueued = 0
+                } else if (queued > 0) {
+                    assertEquals(0L, blocks, "tick $k: 同じ tick のうちに起こされた待ちを、起こす側が数えた。${describe()}")
+                    queuedButWoken++
+                    assertTrue(queuedButWoken <= 10, "並んだ待ち手が、$queuedButWoken 回とも同じ tick のうちに起こされた。${describe()}")
+                    notQueued = 0
+                } else {
+                    notQueued++
+                    // 3 本・4 スライスの回転では、スレッドを持つ側が 3 番目のスライスで譲る tick は 3 tick に 1 回来る
+                    assertTrue(notQueued <= 6, "$notQueued tick 続けて、譲るときに燃料待ちの列へ並ばなかった。${describe()}")
+                }
             }
             failure.get()?.let { throw it }
+            println("#1126 ${describe()}")
             // 一時停止で CPU を取り直しても手持ちを取れず（onNoFuelLocked）、燃料待ちの列に戻るまで待つ
             eventually(30_000, "一時停止の間に燃料待ちの列へ戻らない") { m.lock.withLockValue { !rt.fuelReady && !rt.holdsCpu } }
             assertEquals(ProcessState.WAITING_FUEL, stateAtWake.get(), "起こす側が数えたのに WAITING_FUEL になっていない")
@@ -385,11 +455,13 @@ class AsyncFuelTest {
 
             // 再開すると手持ちを受け取り、待つ前の状態に戻って印も消える
             resumed.set(true)
+            fun othersGrants() = m.fuelGrantsByProcess().filterKeys { it != blocking }.values.sum()
+            val othersAtResume = othersGrants()
             pause.get()!!.close()
-            var more = 0
+            // 燃料待ちの列にいるので、ほかの側が 2 tick 分（8 スライス）より多く受け取る前に受け取る。回数で見る（tick の数に頼らない）
             while (afterGrant.get() == null) {
-                more++
-                assertTrue(more <= 20, "再開した後、$more tick のうちに手持ちを受け取らなかった")
+                val others = othersGrants() - othersAtResume
+                assertTrue(others <= 8, "再開した後、ほかの側が $others スライス受け取る間に手持ちを受け取らなかった")
                 eventually(30_000, "再開した後、手持ちを受け取らず燃料も使い切らない") { afterGrant.get() != null || usedUp() }
                 if (afterGrant.get() == null) h.scheduler.tick()
             }
@@ -401,6 +473,7 @@ class AsyncFuelTest {
             h.scheduler.hooks.afterFuelWait = null
             h.scheduler.hooks.afterFuelExhaustedGrant = null
             h.scheduler.hooks.beforeUnregister = null
+            released.set(true)
             for (pid in spins.map { it.pid } + blocking) m.lock.withLockValue { m.killLocked(pid, KillSignal.KILL) }
         }
     }

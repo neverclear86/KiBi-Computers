@@ -1800,15 +1800,77 @@ test('#1010 報告: CI が通っていなければ、先頭のコミットは「
   assert.match(r.promptOf('report'), /結論: 人の確認が必要/)
 })
 
-test('#1010 報告: 最後のラウンドの指摘を直して push したが、レビューし直していない先頭は「不明」と書く（途中のラウンドの直しは、次のラウンドでレビューするので書く）', async () => {
-  const PUSHED = { pushed: true, summary: 'ok', gradleStillRunning: false, runningLogs: [] }
-  // 2 ラウンドとも指摘があり、2 回目の直しはレビューし直さない
-  const last = await run({
+// PUSHED は下（#1204 以外のテストでも使う）で宣言している
+const MUST_FINDING = { ...FINDING, severity: 'must', problem: 'new must' }
+
+test('#1204 最後のラウンドの直しのあとも、直しの差分だけを見る確認のレビューを 1 回回し、新しい指摘がなければマージの段階へ進む', async () => {
+  const r = await run({
     ci: [{ ...OK_CI, headSha: sha('1') }, { ...OK_CI, headSha: sha('2') }, { ...OK_CI, headSha: sha('3') }],
     review: [{ findings: [FINDING] }, { findings: [FINDING] }],
     verify: [{ confirmed: [0], notes: '' }, { confirmed: [0], notes: '' }],
     fix: [PUSHED, PUSHED],
   })
+  assert.equal(r.issue.status, 'merged')
+  assert.equal(r.count('review'), 3)
+  assert.equal(r.count('fix'), 2)
+  assert.equal(r.issue.reviewRounds, 3)
+  assert.deepEqual(r.issue.fixedUnreviewedFindings, [])
+  // 3 回目も 2 回目と同じ範囲（前回の指摘と、前回のレビューの先頭からの直しの差分）で、同じ Opus
+  const third = r.promptsOf('review')[2]
+  assert.match(third.prompt, /これは 3 回目のレビュー/)
+  assert.ok(third.prompt.includes(sha('2')))
+  assert.deepEqual(third.opts.model, r.promptsOf('review')[1].opts.model)
+  // 最後の直しをレビューしたので、そのときの先頭を書く
+  assert.ok(r.promptOf('report').includes(`- 先頭のコミット: \`${sha('3')}\``))
+})
+
+test('#1204 確認のレビューが新しい must を挙げたら、直さずにマージせず人に聞く（直しの上限は今のまま）', async () => {
+  const r = await run({
+    review: [{ findings: [FINDING] }, { findings: [FINDING] }, { findings: [MUST_FINDING] }],
+    verify: [{ confirmed: [0], notes: '' }, { confirmed: [0], notes: '' }, { confirmed: [0], notes: '' }],
+    fix: [PUSHED, PUSHED],
+  })
+  assert.equal(r.issue.status, 'needs_human')
+  assert.equal(r.count('review'), 3)
+  assert.equal(r.count('fix'), 2)
+  assert.equal(r.count('merge'), 0)
+  assert.equal(r.count('ask'), 1)
+  assert.deepEqual(r.issue.remainingFindings.map(f => f.problem), ['new must'])
+  assert.deepEqual(r.issue.fixedUnreviewedFindings, [])
+})
+
+test('#1204 確認のレビューの指摘が should だけなら、今までの should と同じに、マージを止めない', async () => {
+  const r = await run({
+    review: [{ findings: [FINDING] }, { findings: [FINDING] }, { findings: [FINDING] }],
+    verify: [{ confirmed: [0], notes: '' }, { confirmed: [0], notes: '' }, { confirmed: [0], notes: '' }],
+    fix: [PUSHED, PUSHED],
+  })
+  assert.equal(r.issue.status, 'merged')
+  assert.equal(r.count('fix'), 2)
+})
+
+test('#1204 確認のレビューが返らなければ（やり直しも）、レビューなしでマージせず止める', async () => {
+  const r = await run({
+    // 3 回目の review だけ返さない
+    review: (() => { let n = 0; return () => (++n <= 2 ? { findings: [FINDING] } : null) })(),
+    'review-retry': [null],
+    verify: [{ confirmed: [0], notes: '' }, { confirmed: [0], notes: '' }],
+    fix: [PUSHED, PUSHED],
+  })
+  assert.equal(r.issue.status, 'needs_human')
+  assert.equal(r.count('merge'), 0)
+})
+
+test('#1010 報告: 最後のラウンドの指摘を直して push したが、レビューし直していない先頭は「不明」と書く（最後の直しの後に CI が通らず確認のレビューが回らないとき。途中のラウンドの直しは、次のラウンドでレビューするので書く。#1204）', async () => {
+  const failed = { ...OK_CI, passed: false, failingChecks: ['build'], headSha: sha('3') }
+  const last = await run({
+    ci: [{ ...OK_CI, headSha: sha('1') }, { ...OK_CI, headSha: sha('2') }, failed, failed, failed],
+    review: [{ findings: [FINDING] }, { findings: [FINDING] }],
+    verify: [{ confirmed: [0], notes: '' }, { confirmed: [0], notes: '' }],
+    fix: [PUSHED, PUSHED],
+    'ci-fix': () => ({ pushed: false, rerun: false, summary: 'x', gradleStillRunning: false, runningLogs: [] }),
+  })
+  assert.equal(last.count('review'), 2)
   const p = last.promptOf('report')
   assert.ok(p.includes('- 先頭のコミット: `不明`'))
   assert.ok(!p.includes(sha('3')))
