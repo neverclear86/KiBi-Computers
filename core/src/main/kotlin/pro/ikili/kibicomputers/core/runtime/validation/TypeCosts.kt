@@ -160,6 +160,8 @@ internal class TypeCosts private constructor(
     val maxDepth: Int,
     /** 検証の比べの手間の上界（#1118。[compute] に同値類を渡したときだけ。ほかは [cmp] と同じ） */
     private val validationSteps: LongArray? = cmp,
+    /** 型ごとの、`canonicallyEquivalent` 1 回の手間の上界（相手のグループがなければ 0。#1140） */
+    private val equivalence: LongArray? = null,
 ) {
     /** 期待する型が具体的な型 [heapType]（ほかは -1 か範囲の外）の値 1 つを確かめる重み（単位の 1 は、値 1 つの確かめ） */
     fun weight(heapType: Int): Long = 1 + compareUnits(heapType)
@@ -184,11 +186,46 @@ internal class TypeCosts private constructor(
         return c[heapType]
     }
 
+    /**
+     * 期待する型が具体的な型 [heapType] のときの、`canonicallyEquivalent` 1 回（実際の型の親の鎖の 1 段ごとに呼ぶ）の手間の上界
+     * （段の数。e のグループに相手のグループがなければ 0。ほかは 0）。[compareSteps] は、鎖の段の数を深さの最大で数えたもの。
+     * 実際の型ごとの鎖の深さが分かるところ（`CompileWork` の関数の型の照合。#1140）で使う
+     */
+    fun equivalenceSteps(heapType: Int): Long {
+        val c = equivalence ?: return 0
+        if (heapType < 0 || heapType >= c.size) return 0
+        return c[heapType]
+    }
+
     /** 型 [t] の要素 [i] の比べの重み */
     fun elemCompareUnits(t: Int, i: Int): Long = compareUnits(shape.elem(t, i))
 
     /** 型の数 */
     val count: Int get() = shape.count
+
+    /**
+     * 型 [t] と `canonicallyEquivalent` で比べて O(1) で終わらない（親の参照や要素を比べる）かもしれない型どうしで同じになる値（#1140）。
+     * Endive は、グループの大きさ・グループの中の位置が違えば、また位置 0 の親の数・種類・引数と戻り値（要素）の数が違えば、要素を比べずに
+     * false を返す。位置 0 に親があれば、親の参照を種類より先に比べるので、種類と要素の数は入れない。値が違う型どうしの比べは O(1)
+     * （ハッシュがぶつかれば、比べうるものとして数えるだけ）
+     */
+    fun equivalenceKey(t: Int): Long {
+        if (t !in 0 until shape.count) return -1
+        val g = shape.groupOf(t)
+        val base = shape.groupBase(g)
+        var h = mix(mix(1L, shape.groupSize(g).toLong()), (t - base).toLong())
+        if (shape.superOf(base) != -1) return mix(h, 1L)
+        h = mix(mix(h, 2L + shape.kindOf(base)), shape.elemsOf(base).toLong())
+        return mix(h, shape.params(base).toLong())
+    }
+
+    private fun mix(h: Long, v: Long): Long = TypeClasses.mix(h, v)
+
+    /** 型 [t] の rec グループの番号（範囲の外なら -1） */
+    fun groupOf(t: Int): Int = if (t in 0 until shape.count) shape.groupOf(t) else -1
+
+    /** 型 [t] の親の型の番号（ないか範囲の外なら -1。親が 2 つ以上の不正な形は先頭の親） */
+    fun superOf(t: Int): Int = if (t in 0 until shape.count) shape.superOf(t) else -1
 
     fun isFunc(t: Int): Boolean = t in 0 until shape.count && shape.kindOf(t) == TypeShape.FUNC
     fun isStruct(t: Int): Boolean = t in 0 until shape.count && shape.kindOf(t) == TypeShape.STRUCT
@@ -387,12 +424,14 @@ internal class TypeCosts private constructor(
                 nest[g] = depthHere
             }
             val cmp = LongArray(n)
+            val equivalence = LongArray(n)
             for (t in 0 until n) {
                 val g = shape.groupOf(t)
                 var c = maxDepth.toLong()
                 if (partner(g)) {
                     if (nest[g] > maxNest) fail("型 $t との比べの再帰の深さ ${nest[g]} が上限 $maxNest を超える")
                     c += (maxDepth + 1L) * eff[g]
+                    equivalence[t] = minOf(eff[g], maxWork)
                 }
                 if (c > maxWork) {
                     if (strict) fail("型 $t との比べ 1 回の手間 $c が上限 $maxWork を超える")
@@ -400,7 +439,7 @@ internal class TypeCosts private constructor(
                 }
                 cmp[t] = c
             }
-            if (unique == null || unique.size != n) return TypeCosts(shape, cmp, maxDepth)
+            if (unique == null || unique.size != n) return TypeCosts(shape, cmp, maxDepth, cmp, equivalence)
             // 型ごとの、下にある鎖の長さ（子は親より後ろなので、後ろから 1 回で出る）
             val below = LongArray(n)
             for (t in n - 1 downTo 0) {
@@ -409,7 +448,7 @@ internal class TypeCosts private constructor(
             }
             // 等しい別の型がある型は今までどおり cmp（鎖の長さは鎖の深さの最大以下なので、cmp を超えない）
             for (t in 0 until n) if (!unique[t]) below[t] = cmp[t]
-            return TypeCosts(shape, cmp, maxDepth, below)
+            return TypeCosts(shape, cmp, maxDepth, below, equivalence)
         }
     }
 }
