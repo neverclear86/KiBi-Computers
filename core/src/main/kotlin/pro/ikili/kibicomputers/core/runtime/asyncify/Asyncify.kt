@@ -31,8 +31,8 @@ import java.io.ByteArrayOutputStream
  * 止まりうる関数の中の、止まりうる `call_ref`（外の型に当たるものも）は、`call_indirect` と同じく待ち点にして変換する（#1090。#923 では断っていた）。
  * 待ち点をまたぐ関数の参照（`ref.func` の値も）は、正確な型の一時ローカルに移して変換し（#1059）、巻き戻しでは関数の番号をホストの i64 の並びに退避する（#1090）。
  * 止まりうる関数への末尾呼び出し（`return_call_ref` も）は、今までどおり断る。
- * 燃料切れも待ち点にする変換（段1）では、null を許さない exnref を退避するローカルがあれば断る（燃料切れのたびに trap しうる。段2 に落とす）。
- * ただし、燃料切れで巻き戻りうる待ち点のすべてで死んでいて、巻き戻しの出口で null にされる元のローカルなら断らない（#1152）。
+ * exnref を待ち点をまたいで持つ形は、段1（燃料切れも待ち点にする変換）でも断らない（#1174 で exnref を退避できるようにした。
+ * #1059・#1152 では、null を許さない exnref を燃料切れで巻き戻りうる待ち点をまたいで持つ形を断っていた）。
  */
 internal class AsyncifyUnsupported(message: String) : RuntimeException(message)
 
@@ -101,9 +101,10 @@ internal enum class AsyncifyDebug {
  *   線形メモリには書かない（モジュールのメモリの配置を変えない）。import の関数の最後に足すので、定義済みの関数の番号が2つずれる
  * - 可変の i32 のグローバル（状態。0 = NORMAL、1 = UNWINDING、2 = REWINDING）。`kibi_async_state` という名前で export する
  *
- * 1つの関数が巻き戻しで積む値の並び: 退避するローカル（番号の小さい順。i32・f32・f64 は 64 ビットに広げる。exnref の階層の
- * 参照は null だけで、null でなければ trap。any・extern の階層の参照は、null なら 0、null でなければ 1 を積み、参照そのものは
- * `kibi.async_push_ref` でホストの参照の並びに積む。#1059。func の階層の参照は `kibi.async_push_func` に渡し、ホストが関数の番号
+ * 1つの関数が巻き戻しで積む値の並び: 退避するローカル（番号の小さい順。i32・f32・f64 は 64 ビットに広げる。
+ * any・extern の階層の参照は、null なら 0、null でなければ 1 を積み、参照そのものは
+ * `kibi.async_push_ref` でホストの参照の並びに積む。#1059。exnref も同じ印を積み、参照そのものは `kibi.async_push_exn` で同じ参照の並びに積む（#1174）。
+ * noexn（いつも null）は何も積まない。func の階層の参照は `kibi.async_push_func` に渡し、ホストが関数の番号
  * （null なら 0、そうでなければ番号 + 1）を 1 つ積む。#1090）、最後に「どの呼び出しで止まったか」の番号。内側の関数から順に積み、巻き直しは外側から順に取り出す。
  * `kibi.async_push_ref`・`kibi.async_pop_ref` の import は、参照を積むローカルがあるモジュールにだけ、`async_pop`（と `async_fuel`）の後に足す（定義済みの関数の番号がさらに 2 つずれる）。
  * `kibi.async_push_func`・`kibi.async_pop_func` の import も、関数の参照を積むローカルがあるモジュールにだけ、その後に足す（さらに 2 つずれる）。
@@ -111,6 +112,7 @@ internal enum class AsyncifyDebug {
  * 退避する具体的な型の参照のローカルの比べの燃料（段の数のうち slack を超えた分。`typeCompareFuel`）の和を定数にし、それが 0 でない関数は、
  * 巻き戻しの出口で `i64.const <和>; call kibi.async_rewind_cost` を出す（カーネルがマシンの燃料の借りにする）。その import は、そういう関数がある
  * モジュールにだけ、その後に足す（さらに 1 つずれる。型は `async_push` と同じ）。
+ * `kibi.async_push_exn`・`kibi.async_pop_exn` の import は、exnref を積むローカルがあるモジュールにだけ、その後に足す（さらに 2 つずれる。#1174）。
  * 退避するローカルは関数ごとに決まった集合（#338）: 元のローカルのうち、どれかの待ち点の後で読まれうるもの（生存解析）と、
  * 巻き直しで読む一時ローカル（待ち点の前に移したオペランドスタック、待ち点の構造の引数、やり直す呼び出しに要る引数）。
  * 参照の一時ローカルは読んだ直後に null で上書きするので、その待ち点で使っていない一時ローカルの参照は退避しない（#1059）。
@@ -449,6 +451,9 @@ private const val FUNCREF = 0x70
 /** 関数の参照の退避（[WasmAsync.PUSH_FUNC]）で i64 の並びに積む抽象ヒープ型（func・nofunc。#1090） */
 private val FUNC_HEAP_TYPES = setOf(0x70, 0x73)
 
+/** exnref（例外の参照の退避の import の型。#1174） */
+private const val EXNREF = 0x69
+
 private fun isRef(t: Int) = t != I32 && t != I64 && t != F32 && t != F64 && t != V128 && t != BOT
 
 /*
@@ -683,7 +688,7 @@ private class Transformer(
     /**
      * 参照の退避先（[WasmAsync.PUSH_REF]）に積める参照の型か（#1059）。any の階層（struct・array・eq・i31・any・none と、struct・array の型の番号）と
      * extern の階層（`any.convert_extern` で anyref にして積む。Endive では同じ Object のまま）。関数の参照（long で運ぶので、この口では運べない）は
-     * [storesFunc] の口で、exnref は今までどおり null だけを退避する（null でなければ巻き戻しで trap）
+     * [storesFunc] の口で、exnref は [storesExn] の口で退避する
      */
     private fun storesRef(t: Int): Boolean = if (isTyped(t)) {
         typeIndexOf(t) in exactTypeSigs.indices && exactTypeSigs[typeIndexOf(t)] == null
@@ -700,6 +705,19 @@ private class Transformer(
     } else {
         isRef(t) && (t and 0xFF) in FUNC_HEAP_TYPES
     }
+
+    /**
+     * 例外の参照の退避（[WasmAsync.PUSH_EXN]・[WasmAsync.POP_EXN]。#1174）で退避する参照の型か。exnref（`(ref null exn)`・`(ref exn)`）。
+     * exn の階層は any の階層に変えられない（`any.convert_extern` に当たる命令がない）ので、[storesRef] の口には通せず、別の import にする。
+     * 参照そのものは [storesRef] と同じホストの参照の並びに積む。noexn（いつも null）は今までどおり null だけを退避する
+     */
+    private fun storesExn(t: Int): Boolean = !isTyped(t) && isRef(t) && (t and 0xFF) == EXNREF
+
+    /** i64 の並びに印（0 = null、1 = 参照の並びに積んだ）を積んで退避する参照の型か（[storesRef] と [storesExn]） */
+    private fun storesMarked(t: Int): Boolean = storesRef(t) || storesExn(t)
+
+    /** [t] を印で積む import を足すと決めたか（[refStack]・[exnStack]。1 回目の書き換えでは `false`） */
+    private fun markedStack(t: Int): Boolean = if (storesExn(t)) exnStack else refStack && storesRef(t)
 
     /** extern の階層の参照か（積むときに `any.convert_extern`、戻すときに `extern.convert_any` を挟む） */
     private fun isExternRef(t: Int): Boolean = !isTyped(t) && isRef(t) && ((t and 0xFF) == 0x6F || (t and 0xFF) == 0x72)
@@ -756,6 +774,15 @@ private class Transformer(
 
     /** [WasmAsync.REWIND_COST] の import の番号（[rewindCostImport] のときだけ使う） */
     private val rewindCostFunc: Int get() = pushFuncFunc + if (funcStack) 2 else 0
+
+    /**
+     * 例外の参照の退避の import（[WasmAsync.PUSH_EXN]・[WasmAsync.POP_EXN]。#1174）を足すか。[refStack] と同じく、止まりうる関数が exnref の
+     * ローカルを退避するときだけ足す。巻き直しの型の比べの燃料の import の後に並ぶ（足さないモジュールの import の番号を変えない）
+     */
+    private var exnStack = false
+
+    /** [WasmAsync.PUSH_EXN] の import の番号（[exnStack] のときだけ使う）。[WasmAsync.POP_EXN] は次の番号 */
+    private val pushExnFunc: Int get() = rewindCostFunc + if (rewindCostImport) 1 else 0
 
     /**
      * 型の比べの段の数（#1155。巻き直しの入口の `ref.cast` の見込み）。燃料の挿入と同じ [TypeComparePlan.compareSteps]（#1160。`cmp` を字句で
@@ -1108,15 +1135,18 @@ private class Transformer(
         // any・extern の階層の参照（#1059）か func の階層の参照（#1090）を退避する関数があれば、その退避の import を足して書き換え直す
         // （番号がずれるので、全部をやり直す。1 回目の集計と足した型も捨てる）。2 回目でも要るものは変わらない（足すかどうかで出力の形は変わるが、
         // どのローカルを退避するかは変わらない）
-        // 巻き直しの型の比べの燃料の import（#1155）も、同じ 2 回目の書き換えで足す
-        if (needsRefStack || needsFuncStack || needsRewindCost) {
+        // 巻き直しの型の比べの燃料の import（#1155）と、例外の参照の退避の import（#1174）も、同じ 2 回目の書き換えで足す
+        if (needsRefStack || needsFuncStack || needsRewindCost || needsExnStack) {
             refStack = needsRefStack
             funcStack = needsFuncStack
             rewindCostImport = needsRewindCost
-            shift = baseShift + (if (refStack) 2 else 0) + (if (funcStack) 2 else 0) + (if (rewindCostImport) 1 else 0)
+            exnStack = needsExnStack
+            shift = baseShift + (if (refStack) 2 else 0) + (if (funcStack) 2 else 0) + (if (rewindCostImport) 1 else 0) + (if (exnStack) 2 else 0)
             resetRewriteStats()
             code = rewriteCode(codeSection!!, bodies)
-            check(needsRefStack == refStack && needsFuncStack == funcStack && needsRewindCost == rewindCostImport) { "2 回目の書き換えで、退避の import の要否が変わった" }
+            check(needsRefStack == refStack && needsFuncStack == funcStack && needsRewindCost == rewindCostImport && needsExnStack == exnStack) {
+                "2 回目の書き換えで、退避の import の要否が変わった"
+            }
         }
         val out = Sink()
         out.bytes(wasm, 0, 8)
@@ -1171,6 +1201,10 @@ private class Transformer(
                     if (rewindCostImport) {
                         // 型は async_push と同じ (i64) -> ()
                         body.name(WasmAsync.IMPORT_MODULE); body.name(WasmAsync.REWIND_COST); body.u8(0); body.leb(newTypePush)
+                    }
+                    if (exnStack) {
+                        body.name(WasmAsync.IMPORT_MODULE); body.name(WasmAsync.PUSH_EXN); body.u8(0); body.leb(pushExnType)
+                        body.name(WasmAsync.IMPORT_MODULE); body.name(WasmAsync.POP_EXN); body.u8(0); body.leb(popExnType)
                     }
                     emit(2, body)
                 }
@@ -1248,6 +1282,13 @@ private class Transformer(
     /** 書き換えた止まりうる関数のどれかが、巻き直しの型の比べの燃料を持つ（#1155。[rewindCostImport] が `false` の書き換えで数える） */
     private var needsRewindCost = false
 
+    /** 書き換えた止まりうる関数のどれかが、exnref のローカルを退避する（#1174。[exnStack] が `false` の書き換えで数える） */
+    private var needsExnStack = false
+
+    /** [WasmAsync.PUSH_EXN]・[WasmAsync.POP_EXN] の型の番号（[exnStack] のときだけ） */
+    private var pushExnType = -1
+    private var popExnType = -1
+
     /** [WasmAsync.PUSH_REF]・[WasmAsync.POP_REF] の型の番号（[refStack] のときだけ） */
     private var pushRefType = -1
     private var popRefType = -1
@@ -1288,6 +1329,7 @@ private class Transformer(
         needsRefStack = false
         needsFuncStack = false
         needsRewindCost = false
+        needsExnStack = false
         if (refStack) {
             pushRefType = blockTypeIdx(listOf(ANYREF), emptyList())
             popRefType = blockTypeIdx(emptyList(), listOf(ANYREF))
@@ -1295,6 +1337,10 @@ private class Transformer(
         if (funcStack) {
             pushFuncType = blockTypeIdx(listOf(FUNCREF), emptyList())
             popFuncType = blockTypeIdx(emptyList(), listOf(FUNCREF))
+        }
+        if (exnStack) {
+            pushExnType = blockTypeIdx(listOf(EXNREF), emptyList())
+            popExnType = blockTypeIdx(emptyList(), listOf(EXNREF))
         }
     }
 
@@ -1645,11 +1691,11 @@ private class Transformer(
             val liveAt = if (perSite == null) null else java.util.IdentityHashMap<AnnotatedInstruction, LongArray>()
             // 待ち点ごとに死んでいる参照を null にする候補（#1092）: 参照型の元のローカル。型を替えていない関数の null を許さない引数は
             // null を入れられないので、死んでいる待ち点では null にする代わりに印 0 だけを積む（#1151。[isNonNullParam]）。
-            // そのうち any・extern の階層でないもの（関数の参照は番号で積むので GC の根にならず、exnref は退避できない）は候補にしない
+            // そのうち印で積まないもの（関数の参照は番号で積むので GC の根にならない）は候補にしない。exnref は印で積む（#1174）
             val refLive = if (debug == AsyncifyDebug.SAVE_ALL || debug == AsyncifyDebug.KEEP_DEAD_REFS) {
                 null
             } else {
-                val cand = (0 until origLocals).filter { isRef(localTypes[it]) && (!isNonNullParam(it) || storesRef(localTypes[it])) }
+                val cand = (0 until origLocals).filter { isRef(localTypes[it]) && (!isNonNullParam(it) || storesMarked(localTypes[it])) }
                 if (cand.isEmpty()) null else RefLiveness(cand.toIntArray())
             }
             val live = if (debug == AsyncifyDebug.SAVE_ALL) null else liveAcrossWaitPoints(liveAt, refLive)
@@ -1666,17 +1712,8 @@ private class Transformer(
             }
             val isSaved = BooleanArray(localTypes.size).also { a -> saved.forEach { a[it] = true } }
             val deadRefs = if (live == null) null else deadRefsAtSites(refLive, isSaved)
-            // 燃料切れも待ち点にする変換（段1）では、null を許さない exnref（退避できない）を退避するローカルがあると、燃料切れで
-            // 巻き戻すたびに trap しうるので断り、燃料切れを待ち点にしない読み込み（段2）に落とす（#1059。入力待ちだけなら、
-            // 実際にその待ち点で巻き戻したときだけ trap する）。関数の参照は退避できるようになった（#1090）ので、ここでは断らない。
-            // 燃料切れで巻き戻りうる待ち点のすべてで死んでいて、巻き戻しの出口で null にされる（#1092）なら断らない（#1152。[clearedAtFuelSites]）
-            if (yieldFunc >= 0) {
-                saved.firstOrNull {
-                    isNonNull(localTypes[it]) && !storesRef(localTypes[it]) && !storesFunc(localTypes[it]) && !clearedAtFuelSites(it, refLive, deadRefs)
-                }?.let {
-                    throw AsyncifyUnsupported("null を許さない exnref を、燃料切れで止まりうる待ち点をまたいで持つことには対応していない（exnref は退避できず、巻き戻しで trap する）")
-                }
-            }
+            // exnref も退避できる（#1174）ので、段1 でも退避するローカルの型では断らない（#1059・#1152 の null を許さない exnref の断りは外した）。
+            // 印でも番号でも積まない参照は null だけの型（noexn）で、値を持てないので巻き戻しで trap しない
             // 巻き直しの入口で、退避した具体的な型の参照のローカルを ref.cast で元の型に戻す比べの燃料（#1155）。値の実際の型がローカルの型と
             // 同じ形の別の rec グループの型だと、比べが cmp 段まで走る。null の値（印 0）や同じ型の値は軽いが、フレームごとの定数（上界）にして、
             // 巻き戻しの出口でカーネルに渡す（マシンの燃料の借りになる。変換が足すコードは燃料を引かないので、巻き直しの入口では数えない）
@@ -1725,8 +1762,9 @@ private class Transformer(
             for (i in saved.reversed()) {
                 val t = localTypes[i]
                 if (isRef(t)) {
-                    if (refStack && storesRef(t)) {
-                        // 印（0 = null、1 = 参照の退避先に積んだ）で分け、積んだものは取り出して元の型に戻す（#1059。順番が食い違っても、型の混ざりを trap で止める）
+                    if (markedStack(t)) {
+                        // 印（0 = null、1 = 参照の退避先に積んだ）で分け、積んだものは取り出して元の型に戻す（#1059。順番が食い違っても、型の混ざりを trap で止める。
+                        // exnref は例外の参照の退避の import で取り出す。#1174）
                         out.u8(0x10); out.leb(popFunc); out.u8(0xA7)
                         if (i in deadFlag) {
                             // 死んでいる待ち点のある null を許さない引数（#1151）: 印 0（死んでいる待ち点で積まなかった）なら戻さず、呼ぶ側が渡し直した値の
@@ -1797,11 +1835,11 @@ private class Transformer(
                 val t = localTypes[i]
                 out.u8(0x20); out.leb(i)
                 if (isRef(t)) {
-                    if (storesRef(t)) {
-                        needsRefStack = true
-                        if (refStack) {
+                    if (storesMarked(t)) {
+                        if (storesExn(t)) needsExnStack = true else needsRefStack = true
+                        if (markedStack(t)) {
                             // null なら印 0、null でなければ参照の退避先に積んで印 1（#1059。null だけのプロセスは、今までどおり保存できる）。
-                            // null を許さない引数は、止まった待ち点の後で死んでいれば（印のローカルが 1）印 0（#1151）
+                            // null を許さない引数は、止まった待ち点の後で死んでいれば（印のローカルが 1）印 0（#1151）。exnref は例外の参照の退避の import に渡す（#1174）
                             out.u8(0xD1)
                             deadFlag[i]?.let { out.u8(0x20); out.leb(it); out.u8(0x72) } // i32.or
                             out.u8(0x04); out.u8(I64)
@@ -1809,7 +1847,7 @@ private class Transformer(
                             out.u8(0x05)
                             out.u8(0x20); out.leb(i)
                             if (isExternRef(t)) { out.u8(0xFB); out.u8(0x1A) }
-                            out.u8(0x10); out.leb(pushRefFunc)
+                            out.u8(0x10); out.leb(if (storesExn(t)) pushExnFunc else pushRefFunc)
                             out.u8(0x42); out.u8(1)
                             out.u8(0x0B)
                             out.u8(0x10); out.leb(pushFunc)
@@ -1839,39 +1877,20 @@ private class Transformer(
             return siteCount to saved.size
         }
 
-        /**
-         * 退避するローカル [x] が、燃料切れで巻き戻りうる待ち点のすべてで、巻き戻しの出口で null にされるか（#1152。段1 の exnref の断りを緩める）。
-         * 燃料切れで巻き戻りうる待ち点は、止まりうる import への直接の `call` 以外のすべて: 燃料切れの呼び出し（畳んだ確かめの中のものも）と、
-         * 定義済みの関数への `call`・`call_indirect`・`call_ref`（呼ばれた側の中の燃料切れで巻き戻りうる）。止まりうる import は、ホストが
-         * 入力待ちでだけ巻き戻す（燃料切れの巻き戻しは `kibi.async_fuel` からしか始まらない）ので、段2 と同じく、実際にそこで巻き戻したときだけ trap する。
-         * null にされるのは、元のローカル（一時ローカルは待ち点ごとの生存を持たない）で、null を入れられる（型を替えていない関数の
-         * null を許さない引数でない）もので、[deadRefs] がある（上限を超えていない）ときに、その待ち点の生存の値があって死んでいるもの
-         * （[deadRefsAtSites] は、生存の値のある待ち点で死んでいる、退避する候補をすべて入れる）
-         */
-        private fun clearedAtFuelSites(x: Int, refLive: RefLiveness?, deadRefs: DeadRefs?): Boolean {
-            if (x >= origLocals || isNonNullParam(x) || deadRefs == null) return false
-            val at = refLive?.at ?: return false
-            val j = refLive.cand.binarySearch(x)
-            if (j < 0) return false
-            for (k in siteIns.indices) {
-                if ((k and 0x3FF) == 0x3FF) checkpoint()
-                val ins = siteIns[k]
-                if (ins.opcode() == OpCode.CALL && ins.operand(0).toInt() < importedFuncs && !isYieldCall(ins)) continue
-                val bits = at[ins] ?: return false
-                if (bits[j ushr 6] and (1L shl (j and 63)) != 0L) return false
-            }
-            return true
-        }
-
         /** [i] が、型を替えていない関数の null を許さない参照の引数か（ローカルの型が関数の型で決まり、null を入れられない。#1059・#1151） */
         private fun isNonNullParam(i: Int): Boolean = i < sig.params.size && !paramsRetyped && isNonNull(localTypes[i])
 
         /**
          * 参照の退避先から 1 つ取り出し、[t] の null を許す型にする（#1059）。externref は extern.convert_any の結果がそのまま元の型なので cast しない。
          * Endive 1.2.0 のインタプリタでは、取り出した参照に extern.convert_any → ref.cast null extern をかけると null になった（#1059 で確かめた）。
-         * noextern は null だけで積まれないが、型を合わせるために cast する
+         * noextern は null だけで積まれないが、型を合わせるために cast する。
+         * exnref は例外の参照の退避の import で取り出す（結果がそのまま exnref。型の食い違いはホストが止める。#1174）
          */
         private fun emitPopRef(out: Sink, t: Int) {
+            if (storesExn(t)) {
+                out.u8(0x10); out.leb(pushExnFunc + 1)
+                return
+            }
             out.u8(0x10); out.leb(pushRefFunc + 1)
             if (isExternRef(t)) { out.u8(0xFB); out.u8(0x1B) }
             if (!isExternRef(t) || (t and 0xFF) == 0x72) { out.u8(0xFB); out.u8(0x17); out.heapType(t) }
@@ -2770,7 +2789,7 @@ private class Transformer(
 
         /**
          * 読み終えた参照の一時ローカル [t] を null で上書きする（#1059）。退避するローカルは関数ごとに決まった集合（[savedTemps]）なので、
-         * 使い終わった参照が残ると、後の待ち点で退避される（保存の写しで殺される・GC の数え直しの根になる・exnref なら trap する）。
+         * 使い終わった参照が残ると、後の待ち点で退避される（保存の写しで殺される・GC の数え直しの根になる。exnref なら GC の数え直しをやめさせる）。
          * 一時ローカルは、書いてから一度だけ読む。構造の結果の専用ローカル（退避しない）と、数値は変えない
          */
         private fun clearTemp(out: Sink, t: Int, normalOnly: Boolean = false) {

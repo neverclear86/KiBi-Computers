@@ -208,6 +208,9 @@ class AsyncifyGcTest {
                 assertTrue(WasmAsync.PUSH_REF !in names && WasmAsync.POP_REF !in names, "$name fuel=$fuel: $names")
                 // 関数の参照の退避の import も足さない（#1090）
                 assertTrue(WasmAsync.PUSH_FUNC !in names && WasmAsync.POP_FUNC !in names, "$name fuel=$fuel: $names")
+                // 例外の参照の退避の import も足さない（#1174。lua.wasm は exnref を使うが、待ち点をまたいで exnref のローカルを持たない。
+                // 段1・段2 のどちらでも、退避する exnref のローカル・一時ローカルが 1 つもない）
+                assertTrue(WasmAsync.PUSH_EXN !in names && WasmAsync.POP_EXN !in names, "$name fuel=$fuel: $names")
                 assertNull(WitTool.validate(out), "$name fuel=$fuel: 変換の出力が検証に通らない")
                 // 参照のローカルがないので、待ち点ごとに死んでいる参照を null にする形（#1092）は何も足さない
                 if (!fuel) assertTrue(out.contentEquals(Asyncify.transform(bytes, WasiP1.WAIT_IMPORTS, debug = AsyncifyDebug.KEEP_DEAD_REFS).bytes), "$name: #1092 の前と出力が違う")
