@@ -21,6 +21,11 @@ internal abstract class Waiter {
         onWake()
     }
 
+    /** 起こす処理を呼ばずに、印だけを立てる（登録したまま、すでに起こされた扱いにしたいとき。[rearm] で下ろす） */
+    fun markWoken() {
+        woken = true
+    }
+
     /** 待ち直し: 印を下ろす（登録はそのまま） */
     fun rearm() {
         woken = false

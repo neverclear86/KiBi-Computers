@@ -28,7 +28,8 @@ import run.endive.wasm.types.ValType
  * （[foreignFuncs]）では、関数の型の段の数を、要素ごとの重み（[crossWeight]）の和と `cmp` の大きいほうで数える。
  * ほかのモジュールは、`cmp` と、引数と戻り値の数の大きいほう（コンポーネントの shim・fixup もテーブルを共有するので、前者に入る）。
  *
- * 数えていないもの（#1155。ADR 0048）: 待機点への変換（燃料の挿入のあとに入る）が巻き直しで足す `ref.cast`
+ * 待機点への変換（燃料の挿入のあとに入る）が巻き直しの入口で足す `ref.cast` は、ここでは数えない。変換が同じ式（[typeCompareFuel]）で
+ * 関数ごとの定数にし、巻き戻しの出口でカーネルに渡して、マシンの燃料の借りにする（#1155。`Asyncify`、ADR 0329 の「巻き戻し・巻き直しの費用」）
  *
  * 足す燃料は、段の数のうち [FuelCosts.TYPE_COMPARE_SLACK] を超えた分 × [FuelCosts.TYPE_COMPARE_STEP]。slack 以下（親の鎖をたどるだけの比べ。
  * 鎖の深さの上限は 63）は数えない。実際の比べは上界よりずっと軽いことが多い（番号が同じなら比べない、親の鎖で当たればそこで止まる）ので、
@@ -57,7 +58,7 @@ internal class TypeComparePlan(module: WasmModule) {
      * 断る形（[TypeShape.irregular]）や、字句が [FuelCosts.TYPE_COMPARE_MAX_TOKENS] を超える・同値類を作れない表は `cmp` のまま
      */
     private val steps: LongArray = LongArray(costs.count) { costs.compareSteps(it) }.also { s ->
-        if (shape.irregular || s.none { extra(it) > 0 }) return@also
+        if (shape.irregular || s.none { typeCompareFuel(it) > 0 }) return@also
         val work = EquivalenceWork(types, costs, FuelCosts.TYPE_COMPARE_MAX_TOKENS, FuelCosts.TYPE_COMPARE_MAX_STEPS)
         if (!work.usable) return@also
         val d = costs.maxDepth.toLong()
@@ -83,7 +84,7 @@ internal class TypeComparePlan(module: WasmModule) {
     private val callSteps = LongArray(costs.count) { t -> if (costs.isFunc(t)) funcSteps(t) else steps[t] }
 
     /** 足す燃料が 0 でない型があるか（なければ命令を見ない。lua.wasm・標準 OS のコマンドは false） */
-    val active: Boolean = callSteps.any { extra(it) > 0 }
+    val active: Boolean = callSteps.any { typeCompareFuel(it) > 0 }
 
     /** 関数の型 [t] との比べ（`call_indirect`）の段の数。`cmp` と、別のインスタンスの関数との `FunctionType.matches` の手間の大きいほう */
     private fun funcSteps(t: Int): Long {
@@ -109,8 +110,6 @@ internal class TypeComparePlan(module: WasmModule) {
         else -> 1L
     }
 
-    private fun extra(steps: Long): Long = if (steps > FuelCosts.TYPE_COMPARE_SLACK) (steps - FuelCosts.TYPE_COMPARE_SLACK) * FuelCosts.TYPE_COMPARE_STEP else 0L
-
     /** 命令 [ins] の、命令そのものの 1 に足す燃料（比べのない命令と、抽象の型との比べは 0） */
     fun staticFuel(ins: Instruction): Long {
         if (!active) return 0L
@@ -119,11 +118,18 @@ internal class TypeComparePlan(module: WasmModule) {
             OpCode.BR_ON_CAST, OpCode.BR_ON_CAST_FAIL -> ins.operand(3)
             OpCode.CALL_INDIRECT, OpCode.RETURN_CALL_INDIRECT -> {
                 val t = ins.operand(0)
-                return if (t in 0 until costs.count) extra(callSteps[t.toInt()]) else 0L
+                return if (t in 0 until costs.count) typeCompareFuel(callSteps[t.toInt()]) else 0L
             }
             else -> return 0L
         }
         if (heapType < 0 || heapType >= costs.count) return 0L
-        return extra(steps[heapType.toInt()])
+        return typeCompareFuel(steps[heapType.toInt()])
     }
 }
+
+/**
+ * 段の数 [steps] の比べ 1 回に足す燃料（#1114）: [FuelCosts.TYPE_COMPARE_SLACK] を超えた分 × [FuelCosts.TYPE_COMPARE_STEP]。
+ * 燃料の挿入（[TypeComparePlan]）と、待機点への変換が巻き直しで足す `ref.cast` の見込み（#1155。`Asyncify`）が使う
+ */
+internal fun typeCompareFuel(steps: Long): Long =
+    if (steps > FuelCosts.TYPE_COMPARE_SLACK) (steps - FuelCosts.TYPE_COMPARE_SLACK) * FuelCosts.TYPE_COMPARE_STEP else 0L

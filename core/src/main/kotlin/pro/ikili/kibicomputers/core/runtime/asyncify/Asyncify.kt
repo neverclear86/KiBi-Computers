@@ -2,8 +2,12 @@ package pro.ikili.kibicomputers.core.runtime.asyncify
 
 import pro.ikili.kibicomputers.core.runtime.WasmAsync
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
+import pro.ikili.kibicomputers.core.runtime.fuel.FuelCosts
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelSites
+import pro.ikili.kibicomputers.core.runtime.fuel.typeCompareFuel
 import pro.ikili.kibicomputers.core.runtime.validation.LoadFailureMessages
+import pro.ikili.kibicomputers.core.runtime.validation.TypeCosts
+import pro.ikili.kibicomputers.core.runtime.validation.TypeShape
 import run.endive.wasm.Parser
 import run.endive.wasm.WasmModule
 import run.endive.wasm.types.AnnotatedInstruction
@@ -104,6 +108,10 @@ internal enum class AsyncifyDebug {
  * （null なら 0、そうでなければ番号 + 1）を 1 つ積む。#1090）、最後に「どの呼び出しで止まったか」の番号。内側の関数から順に積み、巻き直しは外側から順に取り出す。
  * `kibi.async_push_ref`・`kibi.async_pop_ref` の import は、参照を積むローカルがあるモジュールにだけ、`async_pop`（と `async_fuel`）の後に足す（定義済みの関数の番号がさらに 2 つずれる）。
  * `kibi.async_push_func`・`kibi.async_pop_func` の import も、関数の参照を積むローカルがあるモジュールにだけ、その後に足す（さらに 2 つずれる）。
+ * 巻き直しの入口で具体的な型の参照のローカルを `ref.cast` で戻す比べは、燃料の挿入の後に入るので挿入では数えない（#1155）。関数ごとに、
+ * 退避する具体的な型の参照のローカルの比べの燃料（段の数のうち slack を超えた分。`typeCompareFuel`）の和を定数にし、それが 0 でない関数は、
+ * 巻き戻しの出口で `i64.const <和>; call kibi.async_rewind_cost` を出す（カーネルがマシンの燃料の借りにする）。その import は、そういう関数がある
+ * モジュールにだけ、その後に足す（さらに 1 つずれる。型は `async_push` と同じ）。
  * 退避するローカルは関数ごとに決まった集合（#338）: 元のローカルのうち、どれかの待ち点の後で読まれうるもの（生存解析）と、
  * 巻き直しで読む一時ローカル（待ち点の前に移したオペランドスタック、待ち点の構造の引数、やり直す呼び出しに要る引数）。
  * 参照の一時ローカルは読んだ直後に null で上書きするので、その待ち点で使っていない一時ローカルの参照は退避しない（#1059）。
@@ -150,6 +158,7 @@ internal object Asyncify {
      * @property allLocals 同じく、変換した関数のローカル変数（足した一時ローカルを含み、呼び出しの番号を除く）の数の和（すべてを退避したときの [savedLocals] に、構造の引数・結果の専用ローカルの数を足したもの。#1059）
      * @property normalRuns 変換した関数に出した `if (state == NORMAL)` の包み（ラン）の数の和（#338。測るため）
      * @property foldedChecks 1 つの呼び出しの場所に畳んだ燃料切れの待ち点の数（#338。[yieldSites] に含む）
+     * @property maxRewindCost 変換した関数の、巻き直しの型の比べの燃料（フレーム 1 つが巻き戻しの出口で [WasmAsync.REWIND_COST] に渡す値。#1155）の最大
      */
     class Result(
         val bytes: ByteArray,
@@ -164,6 +173,7 @@ internal object Asyncify {
         val allLocals: Int,
         val normalRuns: Int = 0,
         val foldedChecks: Int = 0,
+        val maxRewindCost: Long = 0,
     )
 
     private fun parse(wasm: ByteArray): WasmModule = try {
@@ -738,6 +748,25 @@ private class Transformer(
     /** [WasmAsync.PUSH_FUNC] の import の番号（[funcStack] のときだけ使う）。[WasmAsync.POP_FUNC] は次の番号。import の番号の付け方は、ここと [shift] だけで決める */
     private val pushFuncFunc: Int get() = pushRefFunc + if (refStack) 2 else 0
 
+    /**
+     * 巻き直しの型の比べの燃料の import（[WasmAsync.REWIND_COST]。#1155）を足すか。巻き直しの入口の `ref.cast` の比べの燃料
+     * （[FunctionRewriter.rewrite] の `rewindCost`）が 0 でない関数があるときだけ足す。そういう関数は具体的な型の参照のローカルを退避するので、
+     * 参照・関数の参照の退避の import と同じ 2 回目の書き換えで決まる。関数の参照の退避の import の後に並ぶ
+     */
+    private var rewindCostImport = false
+
+    /** [WasmAsync.REWIND_COST] の import の番号（[rewindCostImport] のときだけ使う） */
+    private val rewindCostFunc: Int get() = pushFuncFunc + if (funcStack) 2 else 0
+
+    /**
+     * 型の比べの段の数（#1155。巻き直しの入口の `ref.cast` の見込み）。燃料の挿入（`TypeComparePlan`）と同じく、`ModuleLimits` によらない上限で
+     * バイト列だけから作る。変換の入力（挿入の後）の型の表で作る（変換が足す型は後ろに並ぶので、元の型の番号は変わらない）。
+     * 具体的な型の参照のローカルを退避する関数があるときだけ作る（lua.wasm・標準 OS の読み込みを重くしない）
+     */
+    private val typeCosts: TypeCosts by lazy {
+        TypeCosts.bounded(TypeShape.of(module.typeSection(), strict = false), FuelCosts.TYPE_COMPARE_MAX_STEPS)
+    }
+
     /** テーブルの番号 → import か export したテーブルか（#757。中身をほかのモジュールが入れられる） */
     private val sharedTables = ArrayList<Boolean>()
 
@@ -1081,13 +1110,15 @@ private class Transformer(
         // any・extern の階層の参照（#1059）か func の階層の参照（#1090）を退避する関数があれば、その退避の import を足して書き換え直す
         // （番号がずれるので、全部をやり直す。1 回目の集計と足した型も捨てる）。2 回目でも要るものは変わらない（足すかどうかで出力の形は変わるが、
         // どのローカルを退避するかは変わらない）
-        if (needsRefStack || needsFuncStack) {
+        // 巻き直しの型の比べの燃料の import（#1155）も、同じ 2 回目の書き換えで足す
+        if (needsRefStack || needsFuncStack || needsRewindCost) {
             refStack = needsRefStack
             funcStack = needsFuncStack
-            shift = baseShift + (if (refStack) 2 else 0) + (if (funcStack) 2 else 0)
+            rewindCostImport = needsRewindCost
+            shift = baseShift + (if (refStack) 2 else 0) + (if (funcStack) 2 else 0) + (if (rewindCostImport) 1 else 0)
             resetRewriteStats()
             code = rewriteCode(codeSection!!, bodies)
-            check(needsRefStack == refStack && needsFuncStack == funcStack) { "2 回目の書き換えで、退避の import の要否が変わった" }
+            check(needsRefStack == refStack && needsFuncStack == funcStack && needsRewindCost == rewindCostImport) { "2 回目の書き換えで、退避の import の要否が変わった" }
         }
         val out = Sink()
         out.bytes(wasm, 0, 8)
@@ -1139,6 +1170,10 @@ private class Transformer(
                         body.name(WasmAsync.IMPORT_MODULE); body.name(WasmAsync.PUSH_FUNC); body.u8(0); body.leb(pushFuncType)
                         body.name(WasmAsync.IMPORT_MODULE); body.name(WasmAsync.POP_FUNC); body.u8(0); body.leb(popFuncType)
                     }
+                    if (rewindCostImport) {
+                        // 型は async_push と同じ (i64) -> ()
+                        body.name(WasmAsync.IMPORT_MODULE); body.name(WasmAsync.REWIND_COST); body.u8(0); body.leb(newTypePush)
+                    }
                     emit(2, body)
                 }
                 6 -> {
@@ -1178,7 +1213,7 @@ private class Transformer(
         }
         return Asyncify.Result(
             out.toByteArray(), bodies.size, instrumented, sites, codeBefore, codeAfter, maxLocals, yieldSites, savedTotal, localsTotal,
-            normalRuns, foldedChecks,
+            normalRuns, foldedChecks, maxRewindCost,
         )
     }
 
@@ -1212,6 +1247,9 @@ private class Transformer(
     /** 書き換えた止まりうる関数のどれかが、func の階層の参照のローカルを退避する（#1090。[funcStack] が `false` の書き換えで数える） */
     private var needsFuncStack = false
 
+    /** 書き換えた止まりうる関数のどれかが、巻き直しの型の比べの燃料を持つ（#1155。[rewindCostImport] が `false` の書き換えで数える） */
+    private var needsRewindCost = false
+
     /** [WasmAsync.PUSH_REF]・[WasmAsync.POP_REF] の型の番号（[refStack] のときだけ） */
     private var pushRefType = -1
     private var popRefType = -1
@@ -1244,12 +1282,14 @@ private class Transformer(
         yieldSites = 0
         normalRuns = 0
         foldedChecks = 0
+        maxRewindCost = 0
         perSite?.functions?.clear()
         blockTypes.clear()
         blockTypeIndex.clear()
         retypedFuncs.clear()
         needsRefStack = false
         needsFuncStack = false
+        needsRewindCost = false
         if (refStack) {
             pushRefType = blockTypeIdx(listOf(ANYREF), emptyList())
             popRefType = blockTypeIdx(emptyList(), listOf(ANYREF))
@@ -1270,6 +1310,7 @@ private class Transformer(
     private var maxLocals = 0
     private var yieldSites = 0
     private var normalRuns = 0
+    private var maxRewindCost = 0L
     private var foldedChecks = 0
 
     /** 型セクションの、変換の前からある型の数。足す型の番号はこの後に続く */
@@ -1633,6 +1674,14 @@ private class Transformer(
                     throw AsyncifyUnsupported("null を許さない exnref を、燃料切れで止まりうる待ち点をまたいで持つことには対応していない（exnref は退避できず、巻き戻しで trap する）")
                 }
             }
+            // 巻き直しの入口で、退避した具体的な型の参照のローカルを ref.cast で元の型に戻す比べの燃料（#1155）。値の実際の型がローカルの型と
+            // 同じ形の別の rec グループの型だと、比べが cmp 段まで走る。null の値（印 0）や同じ型の値は軽いが、フレームごとの定数（上界）にして、
+            // 巻き戻しの出口でカーネルに渡す（マシンの燃料の借りになる。変換が足すコードは燃料を引かないので、巻き直しの入口では数えない）
+            val rewindCost = saved.sumOf { i -> localTypes[i].let { t -> if (isTyped(t)) typeCompareFuel(typeCosts.compareSteps(typeIndexOf(t))) else 0L } }
+            if (rewindCost > 0) {
+                needsRewindCost = true
+                maxRewindCost = maxOf(maxRewindCost, rewindCost)
+            }
             val isSaved = BooleanArray(localTypes.size).also { a -> saved.forEach { a[it] = true } }
             val deadRefs = if (live == null) null else deadRefsAtSites(refLive, isSaved)
             // 死んでいる待ち点のある、null を許さない引数ごとの印のローカル（#1151。i32）。巻き戻しの出口で 1 にし、積む側がそれを見て印 0 を積む。
@@ -1739,6 +1788,10 @@ private class Transformer(
 
             // 巻き戻し: 止まった待ち点の後で死んでいる参照の元のローカルを null にしてから（#1092）、ローカルと k を積んで、ダミーの値で戻る
             if (deadRefs != null) emitClearDeadRefs(out, deadRefs, deadFlag)
+            if (rewindCost > 0 && rewindCostImport) {
+                out.u8(0x42); out.sleb(rewindCost)
+                out.u8(0x10); out.leb(rewindCostFunc)
+            }
             for (i in saved) {
                 val t = localTypes[i]
                 out.u8(0x20); out.leb(i)

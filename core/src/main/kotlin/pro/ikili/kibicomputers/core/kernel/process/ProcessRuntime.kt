@@ -194,6 +194,13 @@ internal class ProcessRuntime(
     var fuelUnwindRemaining: Long = 0
 
     /**
+     * 巻き戻しで退避したフレームが知らせた、次の巻き直しの型の比べの燃料の和（#1155。`WasmAsyncStack.rewindCost`）。WASM を動かしている
+     * スレッドだけが読み書きする（フレームごとにカーネルロックを取らない）。待ち点に着いたとき（`ProcessRunner.drive`）に取り出して 0 に戻し、
+     * マシンの燃料から借りとして引く。保存の対象ではない（巻き戻すたびに、巻き直しの前に引き終える）
+     */
+    var rewindCost: Long = 0
+
+    /**
      * [fuelUnwound] を立てたとき、マシンの燃料がまだ残っていた（燃料切れでなく、譲るための巻き戻し）。数え口を分けるだけ（#47）。
      * 巻き戻しの費用を引いた後に 0 以下になったら、燃料切れとして数える（[fuelUnwound] の後始末のところで決める）
      */
