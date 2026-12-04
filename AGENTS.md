@@ -6,7 +6,7 @@ AIエージェント（Claude Code など）と人間の開発者向けの作業
 
 KiBi Computers（MOD ID `kibicomputers`）は、WebAssembly（[Endive](https://github.com/bytecodealliance/endive)。Chicory の後継）で動く、OpenComputers 寄りのコンピューター MOD。本体は Kotlin で書き、[Kotlin for Forge](https://github.com/thedarkcolour/KotlinForForge)（KFF）に依存する。
 
-- **仕様と作業の一次情報は GitHub Issues。** 企画書はリポジトリに入っていない。仕様で迷ったら、該当 Issue → 親 Epic → `decision` ラベルの Issue の順に読む。
+- **仕様と作業の一次情報は GitHub Issues。** 企画書はリポジトリに入っていない。仕様で迷ったら、該当 Issue → 設計書（`docs/design/`）の節 → 親 Epic → `decision` ラベルの Issue の順に読む。設計書は今の仕様の索引で、仕様を変えたら設計書の節を直す（一次情報は Issue のまま。設計書の数と名前は `DesignDocTest` がコードと突き合わせる。#1181）。
 - 対応バージョン: Minecraft 1.21.1 / NeoForge（メイン）と 1.20.1 / Forge（#222 配下。今は雛形のみ）。
 - **WASI は p1・p2・p3 に対応し、Component Model も扱う**（#257、Epic #259）。カーネルの土台（fd・イベント待ち・stream）は1つにし、p1・p2・p3 はその上の薄い層にする。独自拡張は WIT（`kibi:*` パッケージ）で定義し、p1 向けには同じ機能を import としても出す。
 - **用語**: コンピューターにつながる周辺機器（画面、ディスクドライブ、レッドストーンI/O など）は「デバイス」（コードは `Device`）と呼ぶ（#271）。「コンポーネント」は WASM の Component Model のものだけを指す。
@@ -21,6 +21,7 @@ KiBi Computers（MOD ID `kibicomputers`）は、WebAssembly（[Endive](https://g
 | `platform-neoforge-1.21.1/` | 1.21.1 / NeoForge の接続層（ブロック、GUI、ネットワークなど）。Java 21 |
 | `platform-forge-1.20.1/` | 1.20.1 / Forge の接続層。Java 17。ModDevGradle の Legacy Forge プラグイン、KFF 4.x |
 | `os/` | 標準 OS のソース（Zig。#98、ADR 0098）。`lib/kibi/` が共通ライブラリ、`bin/`・`sbin/` の `.zig` が1つずつコマンドになる（大きなものは同じ名前のディレクトリにソースを分ける。例: `bin/sh/`）。`core` のビルドが同梱イメージ `os.zip`（`image:os`）にまとめる |
+| `docs/design/` | 設計書（今の仕様の索引。#1181）。数と名前は `DesignDocTest` がコードと突き合わせる |
 | `dev-driver/` | 開発クライアントを外から操作する HTTP の口（MC 非依存の部分）。各接続層の `src/dev/` が MC 側の操作を実装する。開発環境でだけ読み込み、jar には入れない |
 | `build-logic/` | ビルド用の Gradle プラグイン（included build）。`kibicomputers.wasm` は C を `zig cc` で WASM にビルドし、ソースセットのリソースに入れる |
 | `gradle/libs.versions.toml` | 共通ライブラリのバージョン |
@@ -62,7 +63,7 @@ Windows では Git Bash から `./gradlew`、PowerShell から `.\gradlew.bat` �
 1. `./gradlew build` が通る。
 2. `platform-*` を触ったら、そのバージョンの `runGameTestServer` も通る。`core` を触ったら両バージョンで通す。
 
-   1・2 の例外（#985）: `issue-to-pr` の直しの段階（レビューの直し・確認事項の反映・CI の直し）と、ビルドに入らないファイルだけの差分は、push の後の CI の `build`（build・両 GameTest・両 jar GameTest を含む）で満たしてよい。直しの段階の手元では、触ったものだけ（コンパイル、触ったクラスのテスト、接続層を触ったらそのバージョンの GameTest など）を確かめる。ビルドに入らないファイルは、`.claude/**`、`docs/**`（`docs/syscalls/**` は `SyscallDocTest` が読むので除く）、どの `src/` の下でもない `*.md` で、そのときは Gradle を回さず `node --test .claude/workflow-tests/` だけを回す（`.github/**` を含むときは PR の CI で確かめる）。ワークフロー（`.claude/workflows/`・`.claude/workflow-tests/`）を変えた差分は、ビルドに入るファイルと一緒でも `node --test` を回す。直しの段階の手元の確認の決まりは `issue-to-pr` の `FIX_LOCAL_CHECKS` にある（`dev-driver/` は `:dev-driver:compileKotlin` と、公開の宣言を変えたら接続層の main と `src/dev/` のコンパイル、`core/api/*.api` などのダンプは `checkKotlinAbi`）。ルートの `gradlew`・`.editorconfig`・`gradle.properties` や `poc/` のような、どの決まりにも当たらないビルド入力には通しの `build` を回し、素通りさせない。実装の段階の通しの確認は、この例外に入らない。
+   1・2 の例外（#985）: `issue-to-pr` の直しの段階（レビューの直し・確認事項の反映・CI の直し）と、ビルドに入らないファイルだけの差分は、push の後の CI の `build`（build・両 GameTest・両 jar GameTest を含む）で満たしてよい。直しの段階の手元では、触ったものだけ（コンパイル、触ったクラスのテスト、接続層を触ったらそのバージョンの GameTest など）を確かめる。ビルドに入らないファイルは、`.claude/**`、`docs/**`（`docs/syscalls/**` は `SyscallDocTest` が、`docs/design/**` は `DesignDocTest` が読むので除く）、どの `src/` の下でもない `*.md` で、そのときは Gradle を回さず `node --test .claude/workflow-tests/` だけを回す（`.github/**` を含むときは PR の CI で確かめる）。ワークフロー（`.claude/workflows/`・`.claude/workflow-tests/`）を変えた差分は、ビルドに入るファイルと一緒でも `node --test` を回す。直しの段階の手元の確認の決まりは `issue-to-pr` の `FIX_LOCAL_CHECKS` にある（`dev-driver/` は `:dev-driver:compileKotlin` と、公開の宣言を変えたら接続層の main と `src/dev/` のコンパイル、`core/api/*.api` などのダンプは `checkKotlinAbi`）。ルートの `gradlew`・`.editorconfig`・`gradle.properties` や `poc/` のような、どの決まりにも当たらないビルド入力には通しの `build` を回し、素通りさせない。実装の段階の通しの確認は、この例外に入らない。
 3. 新しい振る舞いにはテストを付ける。Minecraft に依存しないものは `core` の単体テスト（JUnit 5）、依存するものは GameTest。
 4. 見た目や操作に関わる変更（GUI、描画）は、開発クライアントで確認する。確認できなかったときは、PR にそう書く。
 

@@ -477,7 +477,7 @@ public interface WasmAsyncStack {
 
     /**
      * null でない参照 [value]（GC のオブジェクトなど。#1059）を1つ積む。値（[push]）とは別の後入れ先出しの並び。上限を超えたら例外を投げる。
-     * 既定は対応しない（例外）。参照の退避の import（[WasmAsync.PUSH_REF]）を持つモジュールだけが呼ぶ
+     * 既定は対応しない（例外）。参照の退避の import（[WasmAsync.PUSH_REF]・[WasmAsync.PUSH_EXN]。#1174）を持つモジュールだけが呼ぶ
      */
     public fun pushRef(value: Any) {
         throw UnsupportedOperationException("この退避先は参照を積めない")
@@ -566,7 +566,20 @@ public object WasmAsync {
      */
     public const val REWIND_COST: String = "async_rewind_cost"
 
+    /**
+     * null でない例外の参照（exn の階層。`try_table` の `catch_ref`・`catch_all_ref` で取り出したもの）を1つ積む import の名前（#1174）。
+     * 型は `(exnref) -> ()`。exn の階層の参照を待ち点をまたいで持つ止まりうる関数があるモジュールだけが持つ（[POP_EXN] と組で。
+     * [REWIND_COST] の後に並ぶ）。ランタイムは [WasmAsyncStack.pushRef] につなぐ（[PUSH_REF] と同じ参照の並び）
+     */
+    public const val PUSH_EXN: String = "async_push_exn"
+
+    /**
+     * [PUSH_EXN] で積んだ例外の参照を1つ取り出す import の名前（#1174）。型は `() -> (exnref)`。ランタイムは [WasmAsyncStack.popRef] につなぎ、
+     * 取り出したものが例外の値でなければ実行を止める（順番の食い違い）
+     */
+    public const val POP_EXN: String = "async_pop_exn"
+
     /** 予約した import の名前（プログラムが同じ名前を使っていたら、変換が断る） */
     @JvmField
-    public val RESERVED_IMPORTS: Set<String> = setOf(PUSH, POP, FUEL, PUSH_REF, POP_REF, PUSH_FUNC, POP_FUNC, REWIND_COST)
+    public val RESERVED_IMPORTS: Set<String> = setOf(PUSH, POP, FUEL, PUSH_REF, POP_REF, PUSH_FUNC, POP_FUNC, REWIND_COST, PUSH_EXN, POP_EXN)
 }
