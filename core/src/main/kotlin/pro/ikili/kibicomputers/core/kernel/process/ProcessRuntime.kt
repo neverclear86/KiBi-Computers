@@ -19,9 +19,32 @@ import java.util.concurrent.locks.Condition
 internal class ProcessRuntime(
     val machine: Machine,
     val process: Process,
-    val program: Program,
-    val driver: ProcessDriver,
+    program: Program,
+    driver: ProcessDriver,
 ) {
+    @Volatile
+    private var programRef: Program? = program
+
+    @Volatile
+    private var driverRef: ProcessDriver? = driver
+
+    /** 動かす実行ファイル。[dropCode] の後（終わったプロセス）は読めない */
+    val program: Program get() = checkNotNull(programRef) { "命令の列を手放した後のプロセスの program を読んだ（pid ${process.pid}）" }
+
+    /** プロセスのドライバー。[dropCode] の後（終わったプロセス）は読めない */
+    val driver: ProcessDriver get() = checkNotNull(driverRef) { "命令の列を手放した後のプロセスの driver を読んだ（pid ${process.pid}）" }
+
+    /**
+     * 勘定に数えていない（[retainedCodeCharged] が立っていない）重い [Program]（[Program.retainedCodeBytes] が正）を持ったまま、
+     * 終わったプロセス（断られた子、最初のインスタンスを作る前に kill された子）が、ゾンビとして表に残る間、命令の列を生かし続けないよう、
+     * [program] とドライバー（これも同じモジュールを持つ）への参照を切る（#1164）。終わった後のプロセスは、どちらも読まない。
+     * 勘定に数えているものは、返すまで持ち続けるのでこれを呼ばない。カーネルロックの中、終わりの片付けの最後で呼ぶ
+     */
+    fun dropCode() {
+        programRef = null
+        driverRef = null
+    }
+
     val pid: Int get() = process.pid
 
     /** 今このプロセスを動かしているスレッド（専用スレッド、または step を動かしているワーカー）。カーネルロックの中で書く */
@@ -259,7 +282,7 @@ internal class ProcessRuntime(
      * [program] の命令の列（[Program.retainedCodeBytes]）を、サーバー全体の勘定（`MachineScheduler.retainedCode`）に数えている（#1164）。
      * 最初のインスタンスを作る前に立て、プロセスがゾンビを含めてマシンの表（`Machine.runtimes`）から外れるとき（刈り取り・次の起動・
      * マシンの close）か、表に入らずに捨てる復元のとき（`PreparedRestore.discard`）に、`compareAndSet` で 1 回だけ下ろして返す
-     * （ゾンビも [program] を持ち続けるので、終わったときには返さない）
+     * （勘定に数えたゾンビは [program] を持ち続けるので、終わったときには返さない。数えていない重いものは終わりで [dropCode] が参照を切る）
      */
     val retainedCodeCharged: AtomicBoolean = AtomicBoolean()
 

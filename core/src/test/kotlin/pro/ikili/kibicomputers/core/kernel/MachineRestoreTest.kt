@@ -977,6 +977,58 @@ class MachineRestoreTest {
     }
 
     @Test
+    fun `作り直した後にインスタンスの作り直しが失敗したら、数えた命令の列の分は返り、断った扱いにもならない`() = timeout(limit) {
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        Harness(execRuntime = RetainedCodeRuntime(LinkFailingRestoreRuntime(EndiveRuntime()), 1_000), moduleStore = MemoryModuleStore()).use { h ->
+            val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem())
+            val m = h.machine(fuelPerTick = 10_000_000)
+            val finished = Finished()
+            assertTrue(m.restore(request(saved, store, finished)))
+            eventually(60_000, "知らせが来ない") {
+                h.scheduler.tick()
+                finished.outcomes.isNotEmpty()
+            }
+            finished.assertNoErrors()
+            assertEquals(RestoreOutcome.COLD_BOOT, finished.outcomes.single().second)
+            assertEquals(ColdBootCause.RESTORE_FAILED, finished.outcomes.single().third)
+            assertEquals(0L, h.scheduler.retainedCodeRefusalCount)
+            assertEquals(0L, h.scheduler.retainedCodeBytesNow, "数えた後に作り直せなかった分は残らない")
+            m.close()
+        }
+    }
+
+    @Test
+    fun `表に入れる前にstopして取り消すと、前段で数えた命令の列の分は返る`() = timeout(limit) {
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        Harness(execRuntime = RetainedCodeRuntime(EndiveRuntime(), 1_000), moduleStore = MemoryModuleStore()).use { h ->
+            val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem())
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            h.scheduler.hooks.beforeRestoreInstall = {
+                entered.countDown()
+                release.await()
+            }
+            h.releaseOnClose { release.countDown() }
+            val m = h.machine(fuelPerTick = 10_000_000)
+            val finished = Finished()
+            assertTrue(m.restore(request(saved, store, finished)))
+            entered.awaitOrFail()
+            assertEquals(1_000L, h.scheduler.retainedCodeBytesNow, "前段で数えている")
+            m.stop()
+            release.countDown()
+            eventually(10_000, "取り消しの知らせが来ない") {
+                h.scheduler.tick()
+                finished.outcomes.isNotEmpty()
+            }
+            finished.assertNoErrors()
+            assertEquals(RestoreOutcome.CANCELLED, finished.outcomes.single().second)
+            h.awaitRestoreCleanup(m)
+            assertEquals(0L, h.scheduler.retainedCodeBytesNow, "捨てた復元の分は返る")
+            m.close()
+        }
+    }
+
+    @Test
     fun `RAMの不足でなくインスタンスを作り直せなければRESTORE_FAILED`() = timeout(limit) {
         val store = MachineSaveStore(dir, MachineIdIndex(), "test")
         Harness(execRuntime = LinkFailingRestoreRuntime(EndiveRuntime()), moduleStore = MemoryModuleStore()).use { h ->

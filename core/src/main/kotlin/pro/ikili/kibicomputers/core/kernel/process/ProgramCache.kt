@@ -642,6 +642,8 @@ internal class ProgramCache(
     private fun retainLocked(key: Key, program: Program) {
         val weight = program.cacheWeight
         retained.remove(key)?.let { retainedWeight -= it.weight }
+        // どうせ持たないものは、入れてほかを追い出さない（先に入れてから外すと、表のほかの全部が古い順に落ちる）
+        if (weight > maxWeight && program.retainedCodeBytes > 0) return
         retained[key] = Retained(program, weight)
         retainedWeight += weight
         val it = retained.entries.iterator()
@@ -649,10 +651,6 @@ internal class ProgramCache(
             val eldest = it.next()
             retainedWeight -= eldest.value.weight
             it.remove()
-        }
-        if (retainedWeight > maxWeight && program.retainedCodeBytes > 0) {
-            retained.remove(key)
-            retainedWeight -= weight
         }
     }
 

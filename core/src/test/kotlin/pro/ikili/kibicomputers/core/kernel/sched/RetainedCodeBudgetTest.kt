@@ -53,6 +53,42 @@ class RetainedCodeBudgetTest {
     }
 
     @Test
+    fun `持ち主ごとの上限を超える新しいものは断るが、数えているものを使うだけなら断らない。何も使っていない持ち主は大きいものも1つ使える`() {
+        val budget = RetainedCodeBudget(limit = { 1_000 }, ownerLimit = { 100 })
+        val a = Any()
+        val b = Any()
+        val x = Any()
+        val y = Any()
+        val z = Any()
+        assertTrue(budget.tryAcquire(x, 500, a), "何も使っていない持ち主は上限より大きくても使える")
+        assertFalse(budget.tryAcquire(y, 1, a))
+        assertEquals(1L, budget.refusalCount)
+        assertEquals(1L, budget.ownerRefusalCount)
+        // ほかの持ち主は影響されない
+        assertTrue(budget.tryAcquire(y, 50, b))
+        assertEquals(550L, budget.bytesNow)
+        // すでに数えているものは、持ち主の上限を超えても使える（全体は増えない）
+        assertTrue(budget.tryAcquire(y, 50, a))
+        assertEquals(550L, budget.bytesNow)
+        assertEquals(550L, budget.bytesOf(a))
+        // 持ち主の合計に同じものを 2 回は足さない
+        assertTrue(budget.tryAcquire(y, 50, a))
+        assertEquals(550L, budget.bytesOf(a))
+        assertFalse(budget.tryAcquire(z, 1, a))
+        // 返すと持ち主の合計から外れる（最後の 1 つのときだけ）
+        budget.release(y, a)
+        assertEquals(550L, budget.bytesOf(a))
+        budget.release(y, a)
+        assertEquals(500L, budget.bytesOf(a))
+        budget.release(x, a)
+        assertEquals(0L, budget.bytesOf(a))
+        assertEquals(50L, budget.bytesNow)
+        assertEquals(50L, budget.bytesOf(b))
+        assertTrue(budget.tryAcquire(z, 500, a))
+        assertThrows<IllegalStateException> { budget.release(y, a) }
+    }
+
+    @Test
     fun `数えた最大は読むと今の値に戻る`() {
         var limit = 1_000L
         val budget = RetainedCodeBudget(limit = { limit })

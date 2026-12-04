@@ -145,6 +145,26 @@ class RetainedCodeTest {
     }
 
     @Test
+    fun `ProgramCacheは、持たない重いものが来ても、表に入っているほかのものを追い出さない`() {
+        val heavyBytes = simdModule(drops = 1000)
+        val heavy = Program.load(EndiveRuntime(), heavyBytes)
+        val light = Program.load(EndiveRuntime(), simdModule())
+        val direct = Executor { it.run() }
+        val cache = ProgramCache(100, heavyBytes.size * 10L, direct)
+        assertTrue(light.cacheWeight < heavyBytes.size * 10L && heavy.cacheWeight > heavyBytes.size * 10L, "${light.cacheWeight} ${heavy.cacheWeight}")
+        cache.load(1, "light".toByteArray(), false, emptySet()) { light }.get()
+        assertEquals(1, cache.retainedCount)
+        // 重いものは弱い参照の表にだけ入り、軽いものは強い参照のまま残る
+        cache.load(1, "heavy".toByteArray(), false, emptySet()) { heavy }.get()
+        assertEquals(1, cache.retainedCount)
+        val reloaded = cache.load(1, "light".toByteArray(), false, emptySet()) { error("読み込み直した") }.get()
+        assertTrue(reloaded === light)
+        // 重いものを使っている間に弱い参照で当たって、もう一度持とうとしても、同じ
+        cache.load(1, "heavy".toByteArray(), false, emptySet()) { error("読み込み直した") }.get()
+        assertEquals(1, cache.retainedCount)
+    }
+
+    @Test
     fun `コンポーネントの重さに、中のcoreモジュールに残る本体を足す`() {
         val text = """
             (component

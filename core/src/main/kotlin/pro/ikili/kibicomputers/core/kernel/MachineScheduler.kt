@@ -331,9 +331,13 @@ public class MachineScheduler private constructor(
     /**
      * 使われている間のプログラムが持ち続ける命令の列（`Program.retainedCodeBytes`。インタプリタで動く関数の本体）の、サーバー全体の上限（#1164）。
      * 既定は最大ヒープの 1/8（仮の値で、確定は #251）。プロセスの最初のインスタンスを作る前に数え、プロセスがマシンの表から外れるときに返す。
-     * テストは [KernelTestHooks.retainedCodeLimit] で差し替える
+     * 1 台（持ち主）あたりの上限は、その 1/4（仮の値で、確定は #251）: 1 台が別々の重いプログラムでサーバー全体の枠を埋め、ほかの全台が
+     * 重いプログラムを動かせなくなることを防ぐ。テストは [KernelTestHooks.retainedCodeLimit]・[KernelTestHooks.retainedCodeOwnerLimit] で差し替える
      */
-    internal val retainedCode = RetainedCodeBudget(limit = { hooks.retainedCodeLimit ?: (Runtime.getRuntime().maxMemory() / 8) })
+    internal val retainedCode = RetainedCodeBudget(
+        limit = { hooks.retainedCodeLimit ?: (Runtime.getRuntime().maxMemory() / 8) },
+        ownerLimit = { hooks.retainedCodeOwnerLimit ?: ((hooks.retainedCodeLimit ?: (Runtime.getRuntime().maxMemory() / 8)) / 4) },
+    )
 
     /** [retainedCode] に今数えているバイト数（接続層の負荷試験が読む。#1164） */
     public val retainedCodeBytesNow: Long get() = retainedCode.bytesNow

@@ -1432,7 +1432,7 @@ internal class ProcessRunner(private val machine: Machine) {
 
     /** [reserveRetainedCodeLocked] の数える部分（復元はマシンの表に入れる前のプロセスなので、カーネルロックを持たずに呼ぶ） */
     private fun reserveRetainedCode(rt: ProcessRuntime, bytes: Long) {
-        if (!scheduler.retainedCode.tryAcquire(rt.program, bytes)) {
+        if (!scheduler.retainedCode.tryAcquire(rt.program, bytes, rt.machine)) {
             rt.retainedCodeRefused = true
             throw WasmLinkException("インタプリタで動く命令の列（$bytes バイト）を、サーバー全体の上限に数えられない")
         }
@@ -1444,7 +1444,7 @@ internal class ProcessRunner(private val machine: Machine) {
      * 表に入れずに捨てる復元で呼ぶ。何度呼んでも 1 回だけ返す
      */
     fun releaseRetainedCode(rt: ProcessRuntime) {
-        if (rt.retainedCodeCharged.compareAndSet(true, false)) scheduler.retainedCode.release(rt.program)
+        if (rt.retainedCodeCharged.compareAndSet(true, false)) scheduler.retainedCode.release(rt.program, rt.machine)
     }
 
     /**
@@ -1661,6 +1661,8 @@ internal class ProcessRunner(private val machine: Machine) {
         val exitNote = if (state == ProcessState.EXITED && exitCode != 0) refusedMemoryNote(rt) else null
         machine.onProcessFinishedLocked(process, rt.crashReason, exitNote)
         machine.checkAllDoneLocked()
+        // 勘定に数えていない重いプログラム（断られた子、最初のインスタンスの前に kill された子）は、ゾンビが命令の列を生かし続けないよう手放す（#1164）
+        if (!rt.retainedCodeCharged.get() && rt.program.retainedCodeBytes > 0) rt.dropCode()
         // テスト用（#1099。ふだんは null）。同じロックの区間のうちに、片付けを終えた勘定を記録させる
         hooks.afterFinishLocked?.invoke(machine, rt)
     }
