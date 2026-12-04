@@ -103,6 +103,12 @@ public interface WasmModule : WasmModuleShape {
     public val interpreterUse: InterpreterUse? get() = null
 
     /**
+     * パースした関数の本体のうち、読み込みの後も持ち続けるもの（インタプリタで動く関数の命令の列）のヒープの見積もり（バイト。#1129）。
+     * 読み込みのときに決まる値で、`ProgramCache` の重さ（`Program.cacheWeight`）に足す。全部コンパイルして本体を手放したモジュールは 0（既定）
+     */
+    public val retainedCodeBytes: Long get() = 0
+
+    /**
      * インスタンスを作る。モジュールに start 関数があれば、燃料を設定した後に実行する。
      *
      * @throws WasmLinkException import が足りない、型が合わない、またはデータ・要素のセグメントが範囲に収まらない

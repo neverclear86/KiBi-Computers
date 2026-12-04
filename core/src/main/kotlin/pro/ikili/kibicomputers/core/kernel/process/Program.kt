@@ -113,8 +113,9 @@ internal class Program private constructor(
     /** コンポーネント（#263）なら、読み込んでリンクの計画まで済ませたもの。core モジュールなら `null` */
     val component: ComponentProgram? = null,
     /**
-     * [ProgramCache] で強い参照で持つときの重さ（#687）。core モジュールは読み込む前のバイト数、コンポーネントは
-     * [ComponentProgram.cacheWeight]（中の core モジュールの数と計画の大きさを足した見積もり）
+     * [ProgramCache] で強い参照で持つときの重さ（#687）。core モジュールは読み込む前のバイト数 ＋ 残る関数の本体の見積もり
+     * （[WasmModule.retainedCodeBytes]。インタプリタで動く関数の命令の列。#1129）、コンポーネントは
+     * [ComponentProgram.cacheWeight]（中の core モジュールの数と計画の大きさ、残る関数の本体を足した見積もり）
      */
     val cacheWeight: Long,
 ) {
@@ -220,7 +221,7 @@ internal class Program private constructor(
             val module = runtime.load(copy, deadline?.remainingNanos ?: Long.MAX_VALUE, limits?.maxCompileWork ?: Long.MAX_VALUE)
             deadline?.check("パース・検証・コンパイル")
             val hash = ModuleHash.of(copy)
-            return Program(hash, module, ModuleSource(hash.bytes(), false, emptyList(), 0, false), cacheWeight = copy.size.toLong())
+            return Program(hash, module, ModuleSource(hash.bytes(), false, emptyList(), 0, false), cacheWeight = copy.size + module.retainedCodeBytes)
         }
 
         /**
@@ -274,7 +275,7 @@ internal class Program private constructor(
             val hash = ModuleHash.of(injected)
             applied.fuelYieldRejection?.let { FuelYieldRejectionLog.report(hash, it) }
             val source = ModuleSource(ModuleSource.sha256(bytes), true, waitImports, Instrumentation.VERSION, applied.fuelYield)
-            return Program(hash, module, source, applied.fuelYield, applied.fuelYieldRejection, cacheWeight = bytes.size.toLong())
+            return Program(hash, module, source, applied.fuelYield, applied.fuelYieldRejection, cacheWeight = bytes.size + module.retainedCodeBytes)
         }
 
         /**

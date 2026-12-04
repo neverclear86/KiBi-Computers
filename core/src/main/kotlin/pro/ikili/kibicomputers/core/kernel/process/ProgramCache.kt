@@ -65,8 +65,8 @@ internal class ProgramCache(
     /** 強い参照で持つ数の上限（1 以上） */
     private val maxEntries: Int,
     /**
-     * 強い参照で持つものの重さ（[Program.cacheWeight]。core モジュールは読み込む前のバイト数、コンポーネントは中の core モジュールの
-     * 数と計画の大きさを足した見積もり）の合計の上限（1 以上）。1 つでこれを超えるものも、最新の 1 つなら持つ
+     * 強い参照で持つものの重さ（[Program.cacheWeight]。core モジュールは読み込む前のバイト数と残る関数の本体の見積もり（#1129）、
+     * コンポーネントは中の core モジュールの大きさと数、計画の大きさを足した見積もり）の合計の上限（1 以上）。1 つでこれを超えるものも、最新の 1 つなら持つ
      */
     private val maxWeight: Long,
     /** 読み込みを行う Executor */
