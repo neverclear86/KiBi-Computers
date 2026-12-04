@@ -649,6 +649,7 @@ class AsyncifyLivenessTest {
           (type ${'$'}v_i (func (result i32)))
           (import "w" "wait" (func ${'$'}wait (type ${'$'}v_i)))
           (table funcref (elem ${'$'}wait))
+          (elem declare func ${'$'}inner)
           (tag ${'$'}t)
           (func ${'$'}inner (type ${'$'}v_i) (call ${'$'}wait))
           (func (export "run") (result i32)
@@ -695,12 +696,15 @@ class AsyncifyLivenessTest {
     }
 
     @Test
-    fun `null を許さない exnref が定義済みの関数の呼び出し・call_indirect・オペランドスタックで燃料切れの待ち点をまたげば、段1だけ断られて段2で読み込める`() {
-        // 定義済みの止まりうる関数への call と call_indirect は、呼ばれた側の中の燃料切れで巻き戻りうる（#1152。燃料切れの呼び出しの場所だけを
+    fun `null を許さない exnref が定義済みの関数の呼び出し・call_indirect・call_ref・畳んだ燃料の確かめ・オペランドスタックで燃料切れの待ち点をまたげば、段1だけ断られて段2で読み込める`() {
+        // 定義済みの止まりうる関数への call・call_indirect・call_ref は、呼ばれた側の中の燃料切れで巻き戻りうる（#1152。燃料切れの呼び出しの場所だけを
         // 見ると、ここで生きている exnref を通して、燃料切れのたびに trap する）。一時ローカル（オペランドスタックの値）は待ち点ごとの生存を持たない
         val shapes = mapOf(
             "call" to "$makeExn (local.set ${'$'}e) (call ${'$'}inner) (drop (local.get ${'$'}e)) (i32.const 7) i32.add",
             "call_indirect" to "$makeExn (local.set ${'$'}e) (call_indirect (type ${'$'}v_i) (i32.const 0)) (drop (local.get ${'$'}e)) (i32.const 7) i32.add",
+            "call_ref" to "$makeExn (local.set ${'$'}e) (call_ref ${'$'}v_i (ref.func ${'$'}inner)) (drop (local.get ${'$'}e)) (i32.const 7) i32.add",
+            // 燃料の確かめを畳んだ loop の場所（#338）で exnref が生きている形（止まりうる import への call がなく、燃料切れの待ち点だけをまたぐ）
+            "folded_fuel_check" to "$makeExn (local.set ${'$'}e) (call ${'$'}wait) (loop) (drop (local.get ${'$'}e)) (i32.const 7) i32.add",
             "operand" to "(call ${'$'}wait) $makeExn (loop) (drop) (i32.const 7) i32.add",
         )
         for ((name, body) in shapes) {
@@ -713,6 +717,18 @@ class AsyncifyLivenessTest {
             assertTrue(program.fuelYieldRejection?.contains("null を許さない exnref を、燃料切れで止まりうる待ち点をまたいで持つ") == true, "$name: ${program.fuelYieldRejection}")
             assertEquals(48L, runMetered(program.module).first, name)
         }
+    }
+
+    @Test
+    fun `畳んだ燃料の確かめの場所で exnref が死んでいる形は段1で読み込め、生きている形は断られる`() {
+        // 畳んだ確かめ（loop の先頭）の待ち点でだけ exnref の生死が違う 2 つの形（#1152）。死んでいる形は巻き戻しの出口で null にして積む
+        val dead = exnModule("$makeExn (local.set ${'$'}e) (call ${'$'}wait) (drop (local.get ${'$'}e)) (loop) (i32.const 7) i32.add")
+        val result = transformStage1(dead)
+        assertTrue(result.foldedChecks > 0, "燃料の確かめを畳んでいない")
+        assertNull(WitTool.validate(result.bytes))
+        val live = exnModule("$makeExn (local.set ${'$'}e) (call ${'$'}wait) (loop) (drop (local.get ${'$'}e)) (i32.const 7) i32.add")
+        val e = assertThrows<AsyncifyUnsupported> { transformStage1(live) }
+        assertTrue(e.message!!.contains("null を許さない exnref を、燃料切れで止まりうる待ち点をまたいで持つ"), e.message)
     }
 
     @Test

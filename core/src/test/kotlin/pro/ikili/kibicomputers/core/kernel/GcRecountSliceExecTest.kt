@@ -282,7 +282,13 @@ class GcRecountSliceExecTest {
             h.scheduler.hooks.gcRecountSliceWork = null
             h.scheduler.hooks.gcRecountFuel = null
             val restored = h.machine(fuelPerTick = 1_000_000, memoryBytes = 2L shl 20)
-            val outcomes = Collections.synchronizedList(ArrayList<RestoreOutcome>())
+            // 数え直し 1 回の最初の区切りを辿る直前（このフックは数え直し 1 回につき 1 度）に、そのときの gcRecount がまだ 1 区切りも辿っていないかを記録する。
+            // 戻したプロセスが 0 から数え直すなら、戻した後に最初に始まる数え直しは、辿った手間 0 の新しいもの
+            val begunWith = Collections.synchronizedList(ArrayList<Boolean>())
+            h.scheduler.hooks.duringGcRecount = { m, pid ->
+                if (m === restored) begunWith += m.lock.withLockValue { m.runtimes[pid]?.gcRecount?.run?.lastSliceWork == 0L }
+            }
+            val outcomes =Collections.synchronizedList(ArrayList<RestoreOutcome>())
             val listener = RestoreListener { _, outcome, _ -> outcomes += outcome }
             val boot = BootConfig.builder().addBootDisk("none").build()
             assertTrue(restored.restore(RestoreRequest(RestoreSource(store, written.identity.id, written.identity.generation), boot, listener)))
@@ -298,6 +304,9 @@ class GcRecountSliceExecTest {
             runToEnd(Run(h, restored, r.pid))
             assertEquals(ProcessState.EXITED, restored.stateOf(r.pid))
             assertEquals(0, restored.lock.withLockValue { restored.kernel.processes[r.pid]?.exitCode })
+            // 戻した後に数え直しを始めていて（途中から続けたのではない）、始めた時点で途中の状態はなかった
+            assertTrue(begunWith.isNotEmpty(), "戻した後に 0 から数え直していない")
+            assertTrue(begunWith.first(), "戻した後の最初の数え直しが、辿った手間 0 の新しいものでない")
         }
     }
 
