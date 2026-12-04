@@ -21,9 +21,9 @@ import java.io.File
  *   [WasiP1Kibi] と [WasiP1.WAIT_IMPORTS] と一致し、全体で出している関数をちょうど覆う
  * - `check:wait-imports`: 「止まりうる import」の表が [WasiP1.WAIT_IMPORTS] とちょうど一致する。p1 の関数の表で「止まりうる」と書いたものも、
  *   `wasi_snapshot_preview1` の [WasiP1.WAIT_IMPORTS] とちょうど一致する
- * - `check:layer-differences`: p1 との差の表（ADR 1183）の ID が言語の中で重ならず、日本語と英語で同じ集合
+ * - `check:layer-differences`: p1 との差の表（ADR 1183）に行があり、ID が言語の中で重ならず、分類が ADR 1183 の 6 つのどれかで、日本語と英語で同じ ID の集合・同じ分類
  * - `check:p2-errno`: errno → `wasi:filesystem` の `error-code` の表が [WasiP2Errors.TABLE] と並びまで一致する
- * - ```wit のブロック:コメントと空行を除いて、`core/src/main/wit/` の元のファイルと一致し、p1 で使う WIT をすべて載せている
+ * - ```wit のブロック: コメントと空行を除いて、`core/src/main/wit/` の元のファイルと一致し、p1 で使う WIT をすべて載せている
  */
 class SyscallDocTest {
     private val root = File("../docs/syscalls")
@@ -148,17 +148,33 @@ class SyscallDocTest {
     }
 
     @Test
-    fun `p1との差の表はIDが重ならず、日本語と英語で同じID`() {
-        val ids = langs.associateWith { lang ->
+    fun `p1との差の表はIDが重ならず、分類は6つのどれかで、日本語と英語で同じIDと分類`() {
+        // ADR 1183 の分類（日本語 → 英語）。表の「分類」の欄は、言語ごとにこの名前のどれか
+        val kinds = mapOf(
+            "仕様" to "Spec",
+            "層の作り" to "Layer shape",
+            "実装の選択" to "Implementation choice",
+            "実装が 2 つ" to "Two implementations",
+            "未実装" to "Not implemented",
+            "直した" to "Fixed",
+        )
+        val allowed = mapOf("ja" to kinds.keys, "en" to kinds.values.toSet())
+        // ID → 分類（日本語の名前にそろえる）
+        val byId = langs.associateWith { lang ->
             val tables = checked(lang, "layer-differences")
             assertEquals(1, tables.size, "$lang: p1 との差の表は1つ")
             val rows = tables.single().second
+            assertTrue(rows.isNotEmpty(), "$lang: p1 との差の表に行がない")
             val ids = rows.map { code(it[0]) }
             assertEquals(ids.size, ids.toSet().size, "$lang: ID が重なっている")
-            for (row in rows) assertEquals(7, row.size, "$lang: ${row[0]} の欄の数")
-            ids.toSet()
+            for (row in rows) {
+                assertEquals(7, row.size, "$lang: ${row[0]} の欄の数")
+                assertTrue(row[5] in allowed.getValue(lang), "$lang: ${row[0]} の分類 `${row[5]}` は ADR 1183 の 6 つのどれでもない")
+            }
+            rows.associate { code(it[0]) to (if (lang == "ja") it[5] else kinds.entries.single { e -> e.value == it[5] }.key) }
         }
-        assertEquals(ids.getValue("ja"), ids.getValue("en"), "日本語と英語の ID")
+        assertEquals(byId.getValue("ja").keys, byId.getValue("en").keys, "日本語と英語の ID")
+        assertEquals(byId.getValue("ja"), byId.getValue("en"), "日本語と英語の分類")
     }
 
     @Test
