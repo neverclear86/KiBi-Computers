@@ -77,29 +77,12 @@ public object KiBiConfig {
         "カーネルのスレッド1本のスタックの大きさ（KiB）。予約するだけで、使った分しかメモリを取らない。",
     )
 
-    /** サーバー全体のブロッキング型プロセス（= 専用スレッド）の数の上限 */
-    @JvmField
-    public val MAX_BLOCKING_PROCESSES: IntEntry = serverInt(
-        "scheduler", "maxBlockingProcesses", 2048, 0, 65536, ConfigApply.WORLD_RESTART,
-        "Maximum number of blocking processes (each uses a dedicated thread) on the whole server.",
-        "サーバー全体のブロッキング型プロセス（1つが専用スレッドを1本使う）の数の上限。",
-    )
-
     /** 1人の持ち主（公平の組。#738）が同時に WASM を実行できるコンピューターの数の上限。0 は上限なし */
     @JvmField
     public val MAX_CONCURRENT_MACHINES_PER_OWNER: IntEntry = serverInt(
         "scheduler", "maxConcurrentMachinesPerOwner", 0, 0, 4096, ConfigApply.WORLD_RESTART,
         "Maximum number of one owner's computers running WebAssembly at the same time. 0 = no limit (owners still take turns).",
         "1人の持ち主のコンピューターが同時に WebAssembly を実行できる数の上限。0 は上限なし（持ち主の間の順番は回す）。",
-        ownerScoped = true,
-    )
-
-    /** 1人の持ち主（公平の組。#738）のブロッキング型プロセスの数の上限。0 は上限なし */
-    @JvmField
-    public val MAX_BLOCKING_PROCESSES_PER_OWNER: IntEntry = serverInt(
-        "scheduler", "maxBlockingProcessesPerOwner", 256, 0, 65536, ConfigApply.WORLD_RESTART,
-        "Maximum number of blocking processes of one owner's computers. 0 = no limit.",
-        "1人の持ち主のコンピューターのブロッキング型プロセスの数の上限。0 は上限なし。",
         ownerScoped = true,
     )
 
@@ -212,14 +195,6 @@ public object KiBiConfig {
         "machine", "maxProcesses", MachineConfig.DEFAULT.maxProcesses, 1, KernelLimits.MAX_PROCESSES_CEILING, ConfigApply.RELOAD,
         "Maximum number of processes on one computer.",
         "1台のコンピューターのプロセスの数の上限。",
-    )
-
-    /** 1台のブロッキング型プロセスの数の上限 */
-    @JvmField
-    public val MACHINE_MAX_BLOCKING_PROCESSES: IntEntry = serverInt(
-        "machine", "maxBlockingProcesses", MachineConfig.DEFAULT.maxBlockingProcesses, 0, 1024, ConfigApply.RELOAD,
-        "Maximum number of blocking processes (each uses a dedicated thread) on one computer.",
-        "1台のコンピューターのブロッキング型プロセス（1つが専用スレッドを1本使う）の数の上限。",
     )
 
     /** 1 tick に実行するホスト呼び出しの数の上限 */
@@ -610,19 +585,21 @@ public object KiBiConfig {
     /**
      * [values] からスケジューラの設定を作る。「自動」の項目は [SchedulerConfig] の既定に任せる。
      *
-     * [ownerGroups] が false なら、公平の組（#738）ごとの上限を掛けない（3つとも 0 = 上限なし。#897）。持ち主の仕組みを
+     * [ownerGroups] が false なら、公平の組（#738）ごとの上限を掛けない（許可・読み込みとも 0 = 上限なし。#897）。持ち主の仕組みを
      * 持たない接続層では全台が `FairShareGroup.NONE` の1組になり、組ごとの上限がサーバー全体の上限として効いてしまうため。
-     * そのときは [values] の組ごとの項目を読まない（コンフィグに出していないので、読むと既定の 256・64 が入る）。
-     * 全体の上限（ブロッキング型・許可・読み込みの1台ごとの上限）はそのまま効く
+     * そのときは [values] の組ごとの項目を読まない（コンフィグに出していないので、読むと既定の 64 が入る）。
+     * 全体の上限（許可・読み込みの1台ごとの上限）はそのまま効く。
+     *
+     * ブロッキング型の枠（[SchedulerConfig.maxBlockingProcesses]・`maxBlockingProcessesPerGroup`、
+     * [MachineConfig.maxBlockingProcesses]）はコンフィグに出さない（#1182、ADR 1182）。本番の `exec` はブロッキング型を作らず、
+     * 段2の燃料待ちなどのスレッドを持つ待ちも数えないので、既定のまま（テストの道具）にする
      */
     @JvmStatic
     @JvmOverloads
     public fun schedulerConfig(values: ConfigValues, moduleStore: ModuleStore, ownerGroups: Boolean = true): SchedulerConfig {
         val builder = SchedulerConfig.builder()
             .threadStackBytes(values[THREAD_STACK_KIB] * KIB)
-            .maxBlockingProcesses(values[MAX_BLOCKING_PROCESSES])
             .maxConcurrentMachinesPerGroup(if (ownerGroups) values[MAX_CONCURRENT_MACHINES_PER_OWNER] else 0)
-            .maxBlockingProcessesPerGroup(if (ownerGroups) values[MAX_BLOCKING_PROCESSES_PER_OWNER] else 0)
             .maxPendingLoadsPerGroup(if (ownerGroups) values[MAX_PENDING_LOADS_PER_OWNER] else 0)
             .compilerThreads(values[COMPILER_THREADS])
             .programCacheEntries(values[PROGRAM_CACHE_ENTRIES])
@@ -669,7 +646,6 @@ public object KiBiConfig {
         lastProfile?.let { (v, p) -> if (v === values) return p }
         val base = MachineConfig.builder()
             .maxProcesses(values[MACHINE_MAX_PROCESSES])
-            .maxBlockingProcesses(values[MACHINE_MAX_BLOCKING_PROCESSES])
             .maxHostCallsPerTick(values[MACHINE_MAX_HOST_CALLS_PER_TICK])
             .maxEventQueues(values[MACHINE_MAX_EVENT_QUEUES])
             .maxPendingEventBytes((values[MACHINE_MAX_PENDING_EVENT_KIB] * KIB).toInt())

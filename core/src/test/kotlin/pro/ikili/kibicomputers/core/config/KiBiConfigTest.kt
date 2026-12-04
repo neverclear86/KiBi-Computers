@@ -56,7 +56,6 @@ class KiBiConfigTest {
         val values = ConfigValues.resolve(
             mapSource(
                 KiBiConfig.MAX_CONCURRENT_MACHINES_PER_OWNER to 3,
-                KiBiConfig.MAX_BLOCKING_PROCESSES_PER_OWNER to 5,
                 KiBiConfig.MAX_PENDING_LOADS_PER_OWNER to 7,
                 KiBiConfig.SCREEN_OWNER_BYTES_PER_SECOND to 11_000,
             ),
@@ -64,7 +63,6 @@ class KiBiConfigTest {
         assertEquals(emptyList<ConfigEntry<*>>(), values.rejected)
         val scheduler = KiBiConfig.schedulerConfig(values, ModuleStore.NONE)
         assertEquals(3, scheduler.maxConcurrentMachinesPerGroup)
-        assertEquals(5, scheduler.maxBlockingProcessesPerGroup)
         assertEquals(7, scheduler.maxPendingLoadsPerGroup)
         assertEquals(11_000, KiBiConfig.screenSyncTraffic<Any>(values).groupBytesPerSecond)
     }
@@ -74,7 +72,6 @@ class KiBiConfigTest {
         // #897: 持ち主の仕組みを持たない接続層（1.20.1）には、持ち主ごとの上限と access の項目を出さない
         val scoped = setOf<ConfigEntry<*>>(
             KiBiConfig.MAX_CONCURRENT_MACHINES_PER_OWNER,
-            KiBiConfig.MAX_BLOCKING_PROCESSES_PER_OWNER,
             KiBiConfig.MAX_PENDING_LOADS_PER_OWNER,
             KiBiConfig.SCREEN_OWNER_BYTES_PER_SECOND,
             KiBiConfig.ACCESS_OP_PERMISSION_LEVEL,
@@ -98,9 +95,8 @@ class KiBiConfigTest {
         // #897: 組ごとの項目に何が入っていても読まず、0（上限なし）にする。全体の上限はそのまま
         val values = ConfigValues.resolve(
             mapSource(
-                KiBiConfig.MAX_BLOCKING_PROCESSES to 100,
+                KiBiConfig.HOST_FILES_TOTAL to 100,
                 KiBiConfig.MAX_CONCURRENT_MACHINES_PER_OWNER to 3,
-                KiBiConfig.MAX_BLOCKING_PROCESSES_PER_OWNER to 5,
                 KiBiConfig.MAX_PENDING_LOADS_PER_OWNER to 7,
                 KiBiConfig.SCREEN_OWNER_BYTES_PER_SECOND to 11_000,
             ),
@@ -108,12 +104,22 @@ class KiBiConfigTest {
         for (v in listOf(values, ConfigValues.DEFAULTS)) {
             val scheduler = KiBiConfig.schedulerConfig(v, ModuleStore.NONE, ownerGroups = false)
             assertEquals(0, scheduler.maxConcurrentMachinesPerGroup)
-            assertEquals(0, scheduler.maxBlockingProcessesPerGroup)
             assertEquals(0, scheduler.maxPendingLoadsPerGroup)
-            assertEquals(v[KiBiConfig.MAX_BLOCKING_PROCESSES], scheduler.maxBlockingProcesses)
+            assertEquals(v[KiBiConfig.HOST_FILES_TOTAL], scheduler.hostFilesTotal)
             val traffic = KiBiConfig.screenSyncTraffic<Any>(v, ownerGroups = false)
             assertEquals(0, traffic.groupBytesPerSecond)
             assertEquals(v[KiBiConfig.SCREEN_SERVER_BYTES_PER_SECOND], traffic.serverBytesPerSecond)
+        }
+    }
+
+    @Test
+    fun blockingLimitsAreNotConfigEntries() {
+        // #1182（ADR 1182）: ブロッキング型（テスト専用）の枠はコンフィグに出さず、組み立ては既定のまま
+        assertTrue(KiBiConfig.ENTRIES.none { "maxBlockingProcesses" in it.path }, "ブロッキング型の項目が残っている")
+        for (ownerGroups in listOf(true, false)) {
+            val scheduler = KiBiConfig.schedulerConfig(ConfigValues.DEFAULTS, ModuleStore.NONE, ownerGroups)
+            assertEquals(SchedulerConfig.DEFAULT.maxBlockingProcesses, scheduler.maxBlockingProcesses)
+            assertEquals(SchedulerConfig.DEFAULT.maxBlockingProcessesPerGroup, scheduler.maxBlockingProcessesPerGroup)
         }
     }
 
@@ -326,7 +332,6 @@ class KiBiConfigTest {
         val values = ConfigValues.resolve(
             mapSource(
                 KiBiConfig.MACHINE_MAX_PROCESSES to 9,
-                KiBiConfig.MACHINE_MAX_BLOCKING_PROCESSES to 2,
                 KiBiConfig.MACHINE_MAX_HOST_CALLS_PER_TICK to 7,
                 KiBiConfig.MACHINE_MAX_EVENT_QUEUES to 5,
                 KiBiConfig.MACHINE_MAX_PENDING_EVENT_KIB to 32,
@@ -364,7 +369,7 @@ class KiBiConfigTest {
         assertEquals(40, config.maxDevices)
         assertEquals(minOf(memorySlots * 48L * 1024 * 1024, MachineSpecs.MAX_MEMORY_BYTES), config.memoryBytes)
         assertEquals(9, config.maxProcesses)
-        assertEquals(2, config.maxBlockingProcesses)
+        assertEquals(MachineConfig.DEFAULT.maxBlockingProcesses, config.maxBlockingProcesses, "ブロッキング型の枠はコンフィグに出さない（#1182）")
         assertEquals(7, config.maxHostCallsPerTick)
         assertEquals(5, config.maxEventQueues)
         assertEquals(32 * 1024, config.maxPendingEventBytes)
