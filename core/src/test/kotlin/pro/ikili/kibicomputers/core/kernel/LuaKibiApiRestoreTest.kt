@@ -16,6 +16,8 @@ import pro.ikili.kibicomputers.core.kernel.obj.HandleRights
 import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
+import pro.ikili.kibicomputers.core.kernel.time.ManualClock
+import pro.ikili.kibicomputers.core.kernel.time.ManualTimerService
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
@@ -69,7 +71,14 @@ class LuaKibiApiRestoreTest {
         (m.kernel.objects[id] as? ByteStream)?.availableBytes()?.toString(Charsets.UTF_8) ?: ""
     }
 
-    /** [script] を動かし、[ready] が出て待機点で待つようになったら保存して、戻したマシンの出力を返す */
+    /**
+     * [script] を動かし、[ready] が出て待機点で待つようになったら保存して、戻したマシンの出力を返す。
+     *
+     * [manualTime] なら、本物のタイマーのスレッドの代わりに手で進める時計（[ManualClock]・[ManualTimerService]。#992）を使う。
+     * 保存の前の時計は進めず（待っている最中に保存する）、戻した後は、プロセスが待機点で待っている間だけ、いちばん近い期限ちょうどまで
+     * 進める。戻す側のマシンにも同じ時計を渡すので、期限（単調時計の絶対時刻）が戻した後も同じ時計の上で効く。
+     * 本物のタイマーの道は `TimerWaitTest`・`KibiTimersTest` と、[manualTime] でないテストで通る
+     */
     private fun saveAndRestore(
         script: String,
         ready: String,
@@ -79,11 +88,15 @@ class LuaKibiApiRestoreTest {
         maxHostCallsPerTick: Int = 64,
         holdQueuedHostCalls: Boolean = false,
         onSaved: (queuedHostCalls: Int) -> Unit = {},
+        manualTime: Boolean = false,
     ): String {
         val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        return Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        val timers = if (manualTime) ManualTimerService(ManualClock()) else null
+        // 時計とタイマーは組にする（片方だけだと、Lua が読む時刻とタイマーの期限が食い違って待ち直し続ける）
+        val environment = timers?.let { MachineEnvironment.builder().clock(it.clock).build() } ?: MachineEnvironment.DEFAULT
+        return Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore(), timers = timers).use { h ->
             h.scheduler.hooks.bootVolumes = BootVolumeOpener { id -> if (id == "root") BootVolume(TestMemoryFileSystem(), readOnly = false) else null }
-            val m = h.machine(fuelPerTick = 10_000_000, maxHostCallsPerTick = maxHostCallsPerTick)
+            val m = h.machine(fuelPerTick = 10_000_000, maxHostCallsPerTick = maxHostCallsPerTick, environment = environment)
             m.vfs.mount(VfsPath.ROOT, TestMemoryFileSystem(), readOnly = false, source = "disk:root")
             m.vfs.createDirectory(VfsPath.parse("/bin"))
             fun write(path: String, bytes: ByteArray) {
@@ -112,7 +125,7 @@ class LuaKibiApiRestoreTest {
             m.close()
             onSaved(queuedAtSave)
 
-            val r = h.machine(fuelPerTick = 10_000_000)
+            val r = h.machine(fuelPerTick = 10_000_000, environment = environment)
             val outcomes = Collections.synchronizedList(ArrayList<RestoreOutcome>())
             val listener = RestoreListener { machine, outcome, _ ->
                 if (outcome == RestoreOutcome.RESTORED) {
@@ -126,7 +139,13 @@ class LuaKibiApiRestoreTest {
             eventually(60_000, "戻したプロセスが続かない: ${output(r, outId)}") {
                 h.scheduler.tick()
                 Thread.sleep(1)
-                outcomes.isNotEmpty() && until.containsMatchIn(output(r, outId))
+                val restored = outcomes.isNotEmpty()
+                val done = restored && until.containsMatchIn(output(r, outId))
+                // 戻し終わった後に、プロセスが待機点でタイマーを待っていれば、期限ちょうどまで進める（戻す途中は進めない。
+                // 戻す途中のタイマーは、混んだときの読み込みのやり直しだけで、プロセスが 1 つなら入らない）。
+                // m.lock の外から進める（期限の仕事が中でロックを取る）。起きたプロセスは、次の周で tick が動かす
+                if (!done && timers != null && restored && r.isAtWaitPoint && r.stateOf(pid) == ProcessState.WAITING_EVENT) timers.advanceToNextDue()
+                done
             }
             assertEquals(listOf(RestoreOutcome.RESTORED), outcomes.toList())
             val out = output(r, outId)
@@ -241,6 +260,7 @@ class LuaKibiApiRestoreTest {
             "waiting\n",
             Regex("true\t5\n"),
             AtomicInteger(),
+            manualTime = true,
         )
         assertEquals("waiting\ntimer\ttrue\nx\t5\ntrue\t1\t2\t4\t3\ntrue\t5\n", out)
     }
@@ -263,6 +283,7 @@ class LuaKibiApiRestoreTest {
             "waiting\n",
             Regex("all\n"),
             AtomicInteger(),
+            manualTime = true,
         )
         assertEquals("waiting\na\trestored\nc\trestored\nd\nb slept\nall\n", out)
     }
@@ -274,6 +295,7 @@ class LuaKibiApiRestoreTest {
             "waiting\n",
             Regex("slept\n9\n"),
             AtomicInteger(),
+            manualTime = true,
         )
         assertEquals("waiting\nslept\n9\n", out)
     }

@@ -60,7 +60,9 @@ internal class ModuleLimits(
      * 具体的な型との比べ 1 回の手間の上界（[TypeCosts]。仮の値、確定は #251。#1038）。Endive 1.2.0 の `canonicallyEquivalent` は、同じ大きさの
      * rec グループどうしを構造で比べ、グループの外への参照は結果を覚えずに比べ直すので、型のセクションだけで指数の手間にできる。
      * 検証のほか、実行時の `ref.test`・`ref.cast`・`call_indirect` の 1 回もこれで抑える。フィールドが上限（[maxStructFields]）の struct を
-     * 1 つずつの rec グループに置いた正しい形（比べ 1 回が約 10^4）を通すよう、その 10 倍にした
+     * 1 つずつの rec グループに置いた正しい形（比べ 1 回が約 10^4）を通すよう、その 10 倍にした。
+     * 1 回の手間 × 実行の回数は燃料（`TypeComparePlan`。比べる命令の重みに足す）で、× 命令の数はコンパイルの見積もり（[CompileWork]）で数える（#1114）。
+     * どちらもこの値は読まない（燃料はバイト列だけで決まるよう、同じ値の定数 `FuelCosts.TYPE_COMPARE_MAX_STEPS` で止める）
      */
     val maxTypeComparisonWork: Long = 100_000,
     /**

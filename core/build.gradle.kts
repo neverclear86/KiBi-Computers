@@ -112,6 +112,9 @@ val serialTestClasses: Set<String> = (
 // クラスがコンパイルの費用を払うので、組の中身が変わると数秒ずれる。上位 20 クラスを入れる（21 位から下は 5.3 秒以下で差がほとんどない。
 // 全クラスを LPT で配る形は、run を半分に分けて確かめたときに、上位 20 より組の差が開いた）。測り直すときも、Windows の手元ではなく
 // CI の artifact を 5 回以上集めて中央値を取る（Windows の手元では DiskFileSystemStackExhaustionTest が 76 秒と、Linux の 3 倍以上になる）
+// 2026-12-04 に、この値の後の main の 7 回（組がそろった 5 回）で確かめた（#1000）。run を 3〜4 回とその残りに分ける 70 通りで、
+// 片方の中央値から作った一覧（上位 20〜100 クラス）を残りの回の中央値で測ると、組の差は今の一覧（平均 34.5 秒）より小さくならなかった（37〜49 秒）。
+// 組の差が 25〜96 秒に開く主な原因は StackExhaustionLockTest の秒数が 74〜176 秒と揺れること（#1130）で、値の測り直しでは縮まらない。
 val heavyTestClassSeconds = mapOf(
     "kernel.StackExhaustionLockTest" to 91,
     "kernel.vfs.TmpFileSystemTreeStackExhaustionTest" to 26,
