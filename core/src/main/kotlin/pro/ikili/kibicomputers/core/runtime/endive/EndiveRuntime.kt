@@ -249,7 +249,8 @@ public class EndiveRuntime internal constructor(
      *
      * 引数の多い関数の型で Endive 1.2.0 のコンパイラが正しく扱えない形（[manyParameterFunctions]。#1139）も、コンパイルに入る前に避ける:
      * 引数の多い `call_indirect`・`call_ref` を含む関数は、SIMD を使う関数と同じく初めからインタプリタに回し（例外処理を使うモジュールなら、
-     * モジュール全体）、コンパイルできない型があればモジュール全体をインタプリタで動かす。コンパイルして失敗を捕まえるのでなく入る前に避けるのは、
+     * モジュール全体）、コンパイルできない型や、コンパイルすると引数が null になる型（引数が多くてオブジェクトの参照を持つ型）があれば
+     * モジュール全体をインタプリタで動かす。コンパイルして失敗を捕まえるのでなく入る前に避けるのは、
      * `VerifyError` のたびに Endive が ASM の検査で全メソッドのフレームを文字列にする手間を共有のコンパイル用のスレッドに掛けず、
      * 意味のないやり直しをせず、バイトコードの検査を切った JVM で壊れたコードを走らせないため。`call_ref` はコンパイルに通るが、動かすと
      * 誤ってトラップする（結果がインタプリタと変わる）ので、失敗を捕まえる形では避けられない。
@@ -282,8 +283,8 @@ public class EndiveRuntime internal constructor(
         val wide = manyParameterFunctions(module)
         if (wide == null) {
             FALLBACK_LOG.report(InterpreterReason.MANY_PARAMETERS) {
-                "${label()} に引数のスロットが ${ENDIVE_MAX_CALL_INDIRECT_PARAM_SLOTS + 1}〜$ENDIVE_MAX_UNBOXED_PARAM_SLOTS の関数の型があってコンパイルできないので、" +
-                    "モジュール全体をインタプリタで動かす"
+                "${label()} に引数のスロットが ${ENDIVE_MAX_CALL_INDIRECT_PARAM_SLOTS + 1}〜$ENDIVE_MAX_UNBOXED_PARAM_SLOTS の関数の型か、" +
+                    "$ENDIVE_MAX_UNBOXED_PARAM_SLOTS を超えてオブジェクトの参照の引数を持つ関数の型があって、正しくコンパイルできないので、モジュール全体をインタプリタで動かす"
             }
             return Compilation.whole(InterpreterReason.MANY_PARAMETERS)
         }
@@ -484,7 +485,9 @@ public class EndiveRuntime internal constructor(
          * ログの理由は、SIMD を使う関数だけを回したなら [InterpreterReason.SIMD_FUNCTIONS]、やり直しで関数を足したなら
          * [InterpreterReason.TOO_LARGE_FUNCTIONS]（SIMD のモジュールが先に読まれても、大きすぎる関数の最初の1回は WARNING になる）。
          * [preset] は、ほかの理由で初めからインタプリタに回す関数（[manyParameterFunctions]。#1139）。その理由のログは呼んだ側が出し、
-         * ここでは理由に数えない（[preset] だけを回して通ったなら、理由は `null`）。
+         * ここでは理由に数えない（[preset] だけを回して通ったなら、理由は `null`）。ログの関数の並びにも、SIMD を使わない [preset] の関数は
+         * 入れない（SIMD の行は [simd] だけ、やり直しの行は [preset] だけの関数を除いたもの）。[preset] の関数は初めから回しているので、
+         * やり直しで特定した関数にも候補にもならない。
          */
         internal fun <T : Any> compileWithFallback(
             simd: Set<Int>,
@@ -516,14 +519,16 @@ public class EndiveRuntime internal constructor(
                     if (identified + unidentified > 0) {
                         reason = InterpreterReason.TOO_LARGE_FUNCTIONS
                         val what = if (simd.isEmpty()) "JVM のメソッドの上限を超えるなど、コンパイルできない関数" else "SIMD を使う関数と、コンパイルできない関数"
+                        // SIMD を使わない preset の関数は、この理由の関数に並べない（呼んだ側が MANY_PARAMETERS で出す）
+                        val shown = interpreted - (preset - simd)
                         FALLBACK_LOG.report(InterpreterReason.TOO_LARGE_FUNCTIONS) {
-                            "${label()} の関数 ${describe(interpreted)} をインタプリタで動かす（$what。" +
+                            "${label()} の関数 ${describe(shown)} をインタプリタで動かす（$what。" +
                                 "やり直し: 特定した関数で $identified 回、特定できずに $unidentified 回）"
                         }
                     } else if (simd.isNotEmpty()) {
                         reason = InterpreterReason.SIMD_FUNCTIONS
                         FALLBACK_LOG.report(InterpreterReason.SIMD_FUNCTIONS) {
-                            "${label()} の関数 ${describe(interpreted)} をインタプリタで動かす（SIMD を使う関数）"
+                            "${label()} の関数 ${describe(simd)} をインタプリタで動かす（SIMD を使う関数）"
                         }
                     }
                     return Fallback(value, interpreted.toSet(), reason)
@@ -571,8 +576,9 @@ public class EndiveRuntime internal constructor(
         }
 
         /**
-         * [compileWithFallback] の結果。[interpreted] は、インタプリタで動かすと決めて渡した関数の番号、[reason] はログに出した理由
-         * （[interpreted] が空なら `null`。#931）
+         * [compileWithFallback] の結果。[interpreted] は、インタプリタで動かすと決めて渡した関数の番号、[reason] は、この関数が
+         * ログに出した理由（SIMD を使う関数もやり直しで足した関数もなければ `null`。`preset` だけを回したときは、[interpreted] が
+         * 空でなくても `null` で、呼んだ側が自分の理由を足す。#931・#1139）
          */
         internal class Fallback<T : Any>(val value: T, val interpreted: Set<Int>, val reason: InterpreterReason? = null)
 
@@ -670,7 +676,10 @@ public class EndiveRuntime internal constructor(
          * 超える型の `call_indirect` では、`Emitters.CALL_INDIRECT` がオペランドスタックの一番上にある要素の番号（i32）を先に退避せずに
          * 引数を詰めるので、詰める範囲が 1 つずれ、生成したクラスの読み込みで `VerifyError` になる。`call_ref` はコンパイルに通るが、
          * 動かすと型の照合を誤ってトラップする（「indirect call type mismatch」。インタプリタは正しく動く）。直接の `call`・`return_call`・
-         * `return_call_indirect`・`return_call_ref` は正しく動く。Endive が直ったら、この判定（[manyParameterFunctions]）を外す
+         * `return_call_indirect`・`return_call_ref` は、引数が数値（i32・i64・f32・f64）だけの型なら正しく動く。オブジェクトの参照
+         * （structref などの GC の参照・externref・exnref。`ValType.isObjectRef`）の引数がある型は、`long[]` に詰めるときに Endive が
+         * 展開せず null を入れる（どの呼び出しでも、呼ばれる側が受け取る値が変わる）ので、[manyParameterFunctions] はモジュール全体を避ける。
+         * Endive が直ったら、この判定を外す
          */
         internal const val ENDIVE_MAX_UNBOXED_PARAM_SLOTS: Int = 253
 
@@ -688,8 +697,9 @@ public class EndiveRuntime internal constructor(
 
         /**
          * 引数の多い関数の型で、Endive 1.2.0 のコンパイラが正しく扱えない形を探す（#1139）。
-         * 引数のスロットの合計が [ENDIVE_MAX_CALL_INDIRECT_PARAM_SLOTS] を超え [ENDIVE_MAX_UNBOXED_PARAM_SLOTS] 以下の関数の型があれば `null`
-         * （モジュールをコンパイルできない）。なければ、スロットの合計が [ENDIVE_MAX_UNBOXED_PARAM_SLOTS] を超える型の `call_indirect`・`call_ref` を
+         * 引数のスロットの合計が [ENDIVE_MAX_CALL_INDIRECT_PARAM_SLOTS] を超え [ENDIVE_MAX_UNBOXED_PARAM_SLOTS] 以下の関数の型か、
+         * [ENDIVE_MAX_UNBOXED_PARAM_SLOTS] を超えてオブジェクトの参照の引数を持つ関数の型があれば `null`
+         * （モジュールをコンパイルできない、またはコンパイルすると引数が null になる）。なければ、スロットの合計が [ENDIVE_MAX_UNBOXED_PARAM_SLOTS] を超える型の `call_indirect`・`call_ref` を
          * 含む関数の番号（import を含めた番号）。
          * そうした型がなければ、関数の本体を見ずに空を返す（ふつうのモジュールは型を見るだけで済む）。
          * 型の番号は rec グループを平らにした番号で、struct・array の型（`funcType()` が `null`）は数えない
@@ -700,7 +710,14 @@ public class EndiveRuntime internal constructor(
             for (i in 0 until types.subTypeCount()) {
                 val func = types.getSubType(i).compType().funcType() ?: continue
                 val slots = paramSlots(func)
-                if (slots > ENDIVE_MAX_UNBOXED_PARAM_SLOTS) wideTypes += i else if (slots > ENDIVE_MAX_CALL_INDIRECT_PARAM_SLOTS) return null
+                if (slots > ENDIVE_MAX_UNBOXED_PARAM_SLOTS) {
+                    // 引数を long[] に詰める形は、オブジェクトの参照を運べず null を入れる。呼ぶ側だけをインタプリタに回しても、呼ばれる側が
+                    // 受け取る値が変わるので、直接の call・return_call も含め、モジュール全体を避ける
+                    if (func.params().any { ValType.isObjectRef(it.id(), types) }) return null
+                    wideTypes += i
+                } else if (slots > ENDIVE_MAX_CALL_INDIRECT_PARAM_SLOTS) {
+                    return null
+                }
             }
             if (wideTypes.isEmpty()) return emptySet()
             val imported = module.importSection().count(ExternalType.FUNCTION)

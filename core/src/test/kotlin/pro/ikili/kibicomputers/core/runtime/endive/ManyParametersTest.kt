@@ -18,8 +18,8 @@ import run.endive.wasm.Parser
 
 /**
  * 引数の多い関数の型（#1139）。Endive 1.2.0 のコンパイラは、引数のスロットの合計が 253 を超える型の `call_indirect`（`VerifyError`）・
- * `call_ref`（誤ってトラップする）と、252・253 の型（モジュールのクラスを作れない）を正しく扱えないので、KiBi はコンパイルの前に避ける
- * （`EndiveRuntime.manyParameterFunctions`）
+ * `call_ref`（誤ってトラップする）と、252・253 の型（モジュールのクラスを作れない）、253 を超える型のオブジェクトの参照の引数（null になる）を
+ * 正しく扱えないので、KiBi はコンパイルの前に避ける（`EndiveRuntime.manyParameterFunctions`）
  */
 class ManyParametersTest {
     /**
@@ -193,7 +193,7 @@ class ManyParametersTest {
     }
 
     @Test
-    fun `直接の call・末尾呼び出しは、引数が多くてもコンパイルしたコードで動く`() {
+    fun `直接の call・末尾呼び出しは、引数が数値だけなら、多くてもコンパイルしたコードで動く`() {
         val params = i32s(300)
         val bodies = listOf(
             "(call ${'$'}g ${args(params)})",
@@ -242,8 +242,131 @@ class ManyParametersTest {
         assertEquals(255L, run(module))
     }
 
+    /**
+     * 型 `$w`（i32 を [numbers] 個と、[last]（オブジェクトの参照）の引数、i32 の戻り値）の `$g`（0 番。`ref.is_null` を返す）を、[call] で呼ぶ
+     * `run`。最後の引数は `struct.new`（null でない値）。[call] は [CALL_INDIRECT]・[CALL_REF]・[DIRECT]・[RETURN_CALL]・[RETURN_CALL_INDIRECT]・[RETURN_CALL_REF]
+     */
+    private fun objectRefModule(numbers: Int, call: String, last: String = "structref"): ByteArray {
+        val args = (0 until numbers).joinToString(" ") { "(i32.const $it)" } + " (struct.new \$" + "S)"
+        val target = when (call) {
+            DIRECT, RETURN_CALL -> "\$" + "g"
+            CALL_REF, RETURN_CALL_REF -> "(ref.func \$" + "g)"
+            else -> "(i32.const 0)"
+        }
+        return WitTool.wat(
+            """
+            (module
+              (type ${'$'}S (struct))
+              (type ${'$'}w (func (param ${i32s(numbers).joinToString(" ")} $last) (result i32)))
+              (table 1 funcref)
+              (elem (i32.const 0) func ${'$'}g)
+              (elem declare func ${'$'}g)
+              (func ${'$'}g (type ${'$'}w) (ref.is_null (local.get $numbers)))
+              (func (export "run") (result i32)
+                ${if (call == DIRECT || call == RETURN_CALL) "($call $target $args)" else "($call $args $target)"}))
+            """.trimIndent(),
+        )
+    }
+
+    @Test
+    fun `253 スロットを超える型にオブジェクトの参照の引数があれば、どの呼び出しでもモジュール全体をインタプリタで動かす`() {
+        // コンパイルしたコードは、引数を long[] で受けるときにオブジェクトの参照を展開せず null を渡す（呼ぶ側だけを回しても、呼ばれる側が壊れる）。
+        // インタプリタは struct.new の値を受け取るので ref.is_null は 0（コンパイルした場合は 1 になる）
+        val calls = listOf(CALL_INDIRECT, CALL_REF, DIRECT, RETURN_CALL, RETURN_CALL_INDIRECT, RETURN_CALL_REF)
+        for (numbers in listOf(253, 300)) {
+            for (call in calls) {
+                val bytes = objectRefModule(numbers, call)
+                assertNull(EndiveRuntime.manyParameterFunctions(Parser.parse(bytes)), "$call $numbers")
+                val before = EndiveRuntime.FALLBACK_LOG.count(InterpreterReason.MANY_PARAMETERS)
+                val module = EndiveRuntime().load(bytes)
+                assertFalse(isCompiled(module), "$call $numbers")
+                assertUse(module, setOf(InterpreterReason.MANY_PARAMETERS), wholeModules = 1, functions = 0)
+                assertEquals(before + 1, EndiveRuntime.FALLBACK_LOG.count(InterpreterReason.MANY_PARAMETERS))
+                assertEquals(0L, run(module), "$call $numbers")
+                assertEquals(0L, run(EndiveRuntime(compile = false).load(bytes)), "$call $numbers")
+            }
+        }
+    }
+
+    @Test
+    fun `externref の引数でも、253 スロットを超える型ならモジュール全体を避ける`() {
+        val bytes = WitTool.wat("(module (type (func (param ${i32s(253).joinToString(" ")} externref))) (func (export \"run\") (result i32) (i32.const 5)))")
+        assertNull(EndiveRuntime.manyParameterFunctions(Parser.parse(bytes)))
+        val module = EndiveRuntime().load(bytes)
+        assertFalse(isCompiled(module))
+        assertUse(module, setOf(InterpreterReason.MANY_PARAMETERS), wholeModules = 1, functions = 0)
+        assertEquals(5L, run(module))
+    }
+
+    @Test
+    fun `オブジェクトの参照の引数があっても、253 スロット以下の型はコンパイルしたコードで動く`() {
+        // 250 個の i32 と structref は 251 スロット。long[] に詰めない形は、参照をそのまま渡すので正しい
+        for (call in listOf(CALL_INDIRECT, CALL_REF, DIRECT)) {
+            val bytes = objectRefModule(250, call)
+            assertEquals(emptySet<Int>(), EndiveRuntime.manyParameterFunctions(Parser.parse(bytes)), call)
+            val module = EndiveRuntime().load(bytes)
+            assertTrue(isCompiled(module), call)
+            assertNull(module.interpreterUse, call)
+            assertEquals(0L, run(module), call)
+        }
+    }
+
+    @Test
+    fun `引数の多い call_indirect を含む関数と大きすぎる関数があれば、両方の理由で数え、引数の多い関数はやり直しの候補にしない`() {
+        val params = i32s(254)
+        val big = StringBuilder()
+        repeat(30_000) { big.append("(local.set 0 (i32.add (local.get 0) (i32.const 100003)))\n") }
+        val bytes = module(
+            params,
+            """
+            (func ${'$'}fwd (type ${'$'}w) (call_indirect (type ${'$'}w) ${forward(params)} (i32.const 0)))
+            (func (export "big") (result i32) (local i32) $big (local.get 0))
+            (func (export "run") (result i32) (call ${'$'}fwd ${args(params)}))
+            """,
+        )
+        // $g が 0、$fwd が 1、big が 2。時計は止めておく（負荷しだいで時間の上限に掛からないように）
+        val module = EndiveRuntime(true) { 0L }.load(bytes)
+        assertTrue(isCompiled(module))
+        assertEquals(setOf(1, 2), interpretedFunctions(module))
+        assertUse(module, setOf(InterpreterReason.TOO_LARGE_FUNCTIONS, InterpreterReason.MANY_PARAMETERS), wholeModules = 0, functions = 2)
+        val reference = EndiveRuntime(compile = false).load(bytes)
+        fun results(m: WasmModule) = m.instantiate(WasmInstanceConfig.EMPTY).use { i -> listOf(i.call("run")[0], i.call("big")[0]) }
+        assertEquals(255L, results(module)[0])
+        assertEquals(results(reference), results(module))
+    }
+
+    /** Endive の FAIL の分岐と同じ形（ASM の例外を原因に持つ） */
+    private fun tooLarge(method: String): RuntimeException =
+        run.endive.wasm.WasmEngineException("too large", org.objectweb.asm.MethodTooLargeException("Machine", method, "()I", 70_000))
+
+    @Test
+    fun `preset の関数は、やり直しで特定した関数にも候補にもならず、preset だけなら理由を持たない`() {
+        val calls = ArrayList<Set<Int>>()
+        // preset の 1 番が大きすぎるとされても、もう回しているので特定には使わず、候補（大きい順）の次の 4 番を足す。11 番は特定できる
+        val result = EndiveRuntime.compileWithFallback(emptySet(), true, 0..20, { listOf(1, 4) }, preset = setOf(1)) { set ->
+            calls += set
+            when {
+                1 !in set -> throw IllegalStateException("preset が入っていない")
+                4 !in set -> throw tooLarge("func_1")
+                11 !in set -> throw tooLarge("func_11")
+                else -> "ok"
+            }
+        }!!
+        assertEquals(listOf(setOf(1), setOf(1, 4), setOf(1, 4, 11)), calls)
+        assertEquals(setOf(1, 4, 11), result.interpreted)
+        assertEquals(InterpreterReason.TOO_LARGE_FUNCTIONS, result.reason)
+        // preset だけなら、やり直しも SIMD もないので理由はない（呼んだ側が MANY_PARAMETERS を足す）
+        val only = EndiveRuntime.compileWithFallback(emptySet(), true, 0..20, { emptyList() }, preset = setOf(1, 2)) { "ok" }!!
+        assertEquals(setOf(1, 2), only.interpreted)
+        assertNull(only.reason)
+    }
+
     private companion object {
         const val CALL_INDIRECT = "call_indirect (type \$w)"
         const val CALL_REF = "call_ref \$w"
+        const val DIRECT = "call"
+        const val RETURN_CALL = "return_call"
+        const val RETURN_CALL_INDIRECT = "return_call_indirect (type \$w)"
+        const val RETURN_CALL_REF = "return_call_ref \$w"
     }
 }
