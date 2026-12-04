@@ -1,5 +1,6 @@
 package pro.ikili.kibicomputers.core.runtime.fuel
 
+import pro.ikili.kibicomputers.core.runtime.validation.EquivalenceWork
 import pro.ikili.kibicomputers.core.runtime.validation.TypeCosts
 import pro.ikili.kibicomputers.core.runtime.validation.TypeShape
 import run.endive.wasm.WasmModule
@@ -35,12 +36,40 @@ import run.endive.wasm.types.ValType
  * 上界を全部燃料にすると、ふつうのプログラムを遅くするため。MVP のモジュール（lua.wasm と標準 OS のコマンド）と、型を 1 つの大きな rec グループに
  * まとめた GC の言語の出力は、どの型も slack 以下になり、挿入の出力は変わらない。
  *
- * 値は [TypeCosts.bounded] で、[ModuleLimits][pro.ikili.kibicomputers.core.runtime.validation.ModuleLimits] によらず決まった上限
- * （[FuelCosts.TYPE_COMPARE_MAX_STEPS]）で作る（挿入の出力がバイト列だけで決まるように）。型の表を 1 回なめて型ごとの値を作り、命令ごとには表を引くだけ。
+ * 段の数（上の `cmp` と書いたところ）は、`cmp` を字句で細かくした [steps]（#1160）。実行時の比べは失敗しうるので、#1118 の「成功する比べの上界」は使わない。
+ *
+ * 値は [TypeCosts.bounded] と [EquivalenceWork] で、[ModuleLimits][pro.ikili.kibicomputers.core.runtime.validation.ModuleLimits] によらず決まった上限
+ * （[FuelCosts.TYPE_COMPARE_MAX_STEPS]・[FuelCosts.TYPE_COMPARE_MAX_TOKENS]）で作る（挿入の出力がバイト列だけで決まるように）。型の表を 1 回なめて
+ * 型ごとの値を作り、命令ごとには表を引くだけ。
  */
 internal class TypeComparePlan(module: WasmModule) {
     private val types = module.typeSection()
-    private val costs: TypeCosts = TypeCosts.bounded(TypeShape.of(types, strict = false), FuelCosts.TYPE_COMPARE_MAX_STEPS)
+    private val shape = TypeShape.of(types, strict = false)
+    private val costs: TypeCosts = TypeCosts.bounded(shape, FuelCosts.TYPE_COMPARE_MAX_STEPS)
+
+    /**
+     * 期待する型ごとの、比べ 1 回（失敗する比べを含む）の段の数（#1160）。`cmp`（[TypeCosts.compareSteps]）を、字句（[EquivalenceWork]）で
+     * 求めたグループごとの `canonicallyEquivalent` 1 回の手間 r で細かくし、小さいほうを取る:
+     * `鎖の深さの最大 D + (r が 0 でなければ (D + 1) × (1 + r))`（1 は、大きさ・位置と位置 0 の型の頭を比べる O(1) の分）。
+     * 字句は Endive の比べる順そのまま（手前まで一致しうる相手がいる字句だけ、外への参照は番号の違う相手がいるときだけ参照先の手間を足す）なので、
+     * 値の型の種類・可変か・packed・isFinal・参照先の同値類が違う相手は、食い違う字句で止まるものとして数える。
+     *
+     * どの型も `cmp` を超えない（MVP のモジュールなど、足す型がない表は変わらない）。`cmp` で足す型がなければ字句を作らない。構造の確認が
+     * 断る形（[TypeShape.irregular]）や、字句が [FuelCosts.TYPE_COMPARE_MAX_TOKENS] を超える・同値類を作れない表は `cmp` のまま
+     */
+    private val steps: LongArray = LongArray(costs.count) { costs.compareSteps(it) }.also { s ->
+        if (shape.irregular || s.none { typeCompareFuel(it) > 0 }) return@also
+        val work = EquivalenceWork(types, costs, FuelCosts.TYPE_COMPARE_MAX_TOKENS, FuelCosts.TYPE_COMPARE_MAX_STEPS)
+        if (!work.usable) return@also
+        val d = costs.maxDepth.toLong()
+        for (t in s.indices) {
+            val r = work.groupRecursion(costs.groupOf(t)) ?: continue
+            s[t] = minOf(s[t], if (r == 0L) d else d + (d + 1) * (1 + r))
+        }
+    }
+
+    /** 期待する型 [t] との比べ 1 回の段の数（[steps]。範囲の外は 0） */
+    fun compareSteps(t: Int): Long = steps.getOrElse(t) { 0L }
 
     /**
      * 別のインスタンスの関数がテーブルに入りうるか（#1154。バイト列だけで決まる）。funcref の値はインスタンスを持たず、テーブルが要素ごとに
@@ -52,7 +81,7 @@ internal class TypeComparePlan(module: WasmModule) {
     } || (0 until module.exportSection().exportCount()).any { module.exportSection().getExport(it).exportType() == ExternalType.TABLE }
 
     /** 即値の型ごとの比べの段の数（`call_indirect` の関数の型は [funcSteps]） */
-    private val callSteps = LongArray(costs.count) { t -> if (costs.isFunc(t)) funcSteps(t) else costs.compareSteps(t) }
+    private val callSteps = LongArray(costs.count) { t -> if (costs.isFunc(t)) funcSteps(t) else steps[t] }
 
     /** 足す燃料が 0 でない型があるか（なければ命令を見ない。lua.wasm・標準 OS のコマンドは false） */
     val active: Boolean = callSteps.any { typeCompareFuel(it) > 0 }
@@ -65,7 +94,7 @@ internal class TypeComparePlan(module: WasmModule) {
         } else {
             (costs.paramCount(t) + costs.resultCount(t)).toLong()
         }
-        return maxOf(costs.compareSteps(t), matches)
+        return maxOf(steps[t], matches)
     }
 
     /**
@@ -94,7 +123,7 @@ internal class TypeComparePlan(module: WasmModule) {
             else -> return 0L
         }
         if (heapType < 0 || heapType >= costs.count) return 0L
-        return typeCompareFuel(costs.compareSteps(heapType.toInt()))
+        return typeCompareFuel(steps[heapType.toInt()])
     }
 }
 

@@ -11,10 +11,8 @@ import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
-import pro.ikili.kibicomputers.core.runtime.fuel.FuelCosts
+import pro.ikili.kibicomputers.core.runtime.fuel.TypeComparePlan
 import pro.ikili.kibicomputers.core.runtime.fuel.typeCompareFuel
-import pro.ikili.kibicomputers.core.runtime.validation.TypeCosts
-import pro.ikili.kibicomputers.core.runtime.validation.TypeShape
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 import run.endive.wasm.Parser
 import java.io.ByteArrayInputStream
@@ -71,10 +69,10 @@ class RewindCompareFuelExecTest {
         )
     }
 
-    /** `_start` のフレーム 1 つの比べの燃料（ローカル [K] 個 × 型 %a（型 0）の比べ 1 回） */
+    /** `_start` のフレーム 1 つの比べの燃料（ローカル [K] 個 × 型 %a（型 0）の比べ 1 回。段の数は実装と同じ [TypeComparePlan.compareSteps]。#1160） */
     private fun perFrame(wasm: ByteArray): Long {
-        val types = Parser.builder().withValidation(false).build().parse { ByteArrayInputStream(wasm) }.typeSection()
-        return K * typeCompareFuel(TypeCosts.bounded(TypeShape.of(types, strict = false), FuelCosts.TYPE_COMPARE_MAX_STEPS).compareSteps(0))
+        val module = Parser.builder().withValidation(false).build().parse { ByteArrayInputStream(wasm) }
+        return K * typeCompareFuel(TypeComparePlan(module).compareSteps(0))
     }
 
     private fun run(command: ByteArray, fuelPerTick: Long, setup: (Harness) -> Unit = {}, check: (Harness, Machine, Int) -> Unit) {

@@ -10,6 +10,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.ImageFileSystem
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
+import pro.ikili.kibicomputers.core.runtime.validation.EquivalenceWork
 import pro.ikili.kibicomputers.core.runtime.validation.ModuleLimits
 import pro.ikili.kibicomputers.core.runtime.validation.TypeCosts
 import pro.ikili.kibicomputers.core.runtime.validation.TypeShape
@@ -104,6 +105,56 @@ class TypeCompareFuelTest {
         assertEquals(0L, extraOf(abstract, OpCode.REF_TEST))
     }
 
+    /** 別々のグループの struct %a（[a] のフィールド）と %b（[b] のフィールド。どちらも [n] 個）を置き、%a で `ref.test` するモジュール */
+    private fun pair(a: String, b: String, n: Int, head: String = "") = wat(
+        """
+        (module
+          $head
+          (type %a ${a.replace("F", "(field ${"i32 ".repeat(n)})")})
+          (type %b ${b.replace("F", "(field ${"i32 ".repeat(n)})")})
+          (func (export "f") (param anyref) (result i32) (ref.test (ref %a) (local.get 0))))
+        """.trimIndent(),
+    )
+
+    @Test
+    fun `構造で等しくなりえない相手との比べは、食い違う字句で止まるものとして数え、足さない`() {
+        val n = 1000
+        val cases = mapOf(
+            // 位置 0 の最初の要素で食い違う（種類と要素の数は同じなので、cmp は全部の要素を数える）
+            "最初の要素" to pair("(struct (field i64) F)", "(struct (field i32) F)", n),
+            // 可変か
+            "可変か" to pair("(struct (field (mut i32)) F)", "(struct (field i32) F)", n),
+            // packed の種類
+            "packed" to pair("(struct (field i8) F)", "(struct (field i16) F)", n),
+            // isFinal（位置 0 の頭で食い違う）
+            "isFinal" to pair("(sub (struct F))", "(struct F)", n),
+            // 参照先の同値類（%x と %y は別の形）
+            "参照先" to pair("(struct (field (ref null %x)) F)", "(struct (field (ref null %y)) F)", n, "(type %x (struct (field i32))) (type %y (struct (field i64)))"),
+        )
+        for ((name, wasm) in cases) {
+            val shape = TypeShape.of(parse(wasm).typeSection())
+            val a = shape.count - 2
+            val cmp = TypeCosts.bounded(shape, FuelCosts.TYPE_COMPARE_MAX_STEPS).compareSteps(a)
+            assertTrue(cmp > n, "$name: cmp は形（種類・要素の数）だけで相手と見るので、全部の要素を数える: $cmp")
+            val plan = TypeComparePlan(parse(wasm))
+            assertTrue(plan.compareSteps(a) <= 3, "$name: ${plan.compareSteps(a)}")
+            assertEquals(0L, extraOf(wasm, OpCode.REF_TEST), name)
+            assertFalse(plan.active, name)
+        }
+        // 最後の要素だけ違う相手（[module]）は、今までどおり全部の要素を数える
+        val last = module(n, 1, bodies.getValue(OpCode.REF_TEST))
+        assertEquals(n + 1L, TypeComparePlan(parse(last)).compareSteps(0))
+        // 参照先が構造で等しい双子なら、参照先の比べも数える（参照先 %x・%y はフィールド n 個の双子。%a・%b の比べは参照先の比べを含む）
+        val twins = pair(
+            "(struct (field (ref null %x)) (field i64))",
+            "(struct (field (ref null %y)) (field i32))",
+            0,
+            "(type %x (struct (field ${"i32 ".repeat(n)}))) (type %y (struct (field ${"i32 ".repeat(n)})))",
+        )
+        assertTrue(TypeComparePlan(parse(twins)).compareSteps(2) > n, "${TypeComparePlan(parse(twins)).compareSteps(2)}")
+        assertArrayEquals(FuelInjector.inject(twins).bytes, FuelInjector.inject(twins).bytes)
+    }
+
     @Test
     fun `実行すると、比べる命令の燃料が足した分だけ増える`() {
         val n = 1000
@@ -124,14 +175,18 @@ class TypeCompareFuelTest {
 
     @Test
     fun `段の数は構造の確認の上限で断らずに、決まった上限で止め、挿入は決定的`() {
-        // A_k = struct { (ref A_{k-1}) × 2 } を 1 つずつのグループに置く（比べは 2^k 段）。構造の確認は断るが、挿入の計算は断らずに上限で止める
+        // A_k = struct { (ref A_{k-1}) × 2 } と、構造で等しい双子 B_k を 1 つずつのグループに置く（A_40 と B_40 の比べは 2^40 段）。
+        // 構造の確認は断るが、挿入の計算は断らずに上限で止める。字句で細かくしても、双子の参照の再帰は細かくならない（#1160）
         val types = (0..40).joinToString(" ") { i ->
-            "(type %a$i (struct ${if (i == 0) "(field i32)" else "(field (ref null %a${i - 1})) ".repeat(2)}))"
+            listOf("a", "b").joinToString(" ") { x ->
+                "(type %$x$i (struct ${if (i == 0) "(field i32)" else "(field (ref null %$x${i - 1})) ".repeat(2)}))"
+            }
         }
         val wasm = wat("(module $types (func (export \"f\") (param anyref) (result i32) (ref.test (ref %a40) (local.get 0))))")
         val shape = TypeShape.of(parse(wasm).typeSection())
         assertThrows<WasmLoadException> { TypeCosts.compute(shape, ModuleLimits.DEFAULT) }
-        assertEquals(FuelCosts.TYPE_COMPARE_MAX_STEPS, TypeCosts.bounded(shape, FuelCosts.TYPE_COMPARE_MAX_STEPS).compareSteps(40))
+        assertEquals(FuelCosts.TYPE_COMPARE_MAX_STEPS, TypeCosts.bounded(shape, FuelCosts.TYPE_COMPARE_MAX_STEPS).compareSteps(80))
+        assertEquals(FuelCosts.TYPE_COMPARE_MAX_STEPS, TypeComparePlan(parse(wasm)).compareSteps(80))
         assertEquals(expected(FuelCosts.TYPE_COMPARE_MAX_STEPS), extraOf(wasm, OpCode.REF_TEST))
         assertArrayEquals(FuelInjector.inject(wasm).bytes, FuelInjector.inject(wasm).bytes)
     }
@@ -172,8 +227,10 @@ class TypeCompareFuelTest {
         val wasm = wat("(module $types (func (export \"f\") (param anyref) (result i32) (ref.test (ref %t99) (local.get 0))))")
         val shape = TypeShape.of(parse(wasm).typeSection())
         assertThrows<WasmLoadException> { TypeCosts.compute(shape, ModuleLimits.DEFAULT) }
-        val steps = TypeCosts.bounded(shape, FuelCosts.TYPE_COMPARE_MAX_STEPS).compareSteps(99)
-        assertTrue(steps >= 99, "$steps")
+        // 親の参照の再帰（t_i と t_j は、親どうしを比べ直す）は鎖ごとに数える。字句で細かくした値（#1160）も、cmp を超えない
+        val steps = TypeComparePlan(parse(wasm)).compareSteps(99)
+        assertTrue(steps >= 99 + 100 * 99, "$steps")
+        assertTrue(steps <= TypeCosts.bounded(shape, FuelCosts.TYPE_COMPARE_MAX_STEPS).compareSteps(99), "$steps")
         assertTrue(expected(steps) > 0)
         assertEquals(expected(steps), extraOf(wasm, OpCode.REF_TEST))
     }
@@ -223,6 +280,145 @@ class TypeCompareFuelTest {
         assertFalse(costs.isFunc(0))
         assertEquals(0, costs.paramCount(0) + costs.resultCount(0))
         for (t in 0 until costs.count) assertTrue(costs.compareSteps(t) in 0..FuelCosts.TYPE_COMPARE_SLACK, "type $t: ${costs.compareSteps(t)}")
+        // 成功の上界も使わず cmp のまま（TypeClasses は形の分からない型を struct と読まないので、食い違う）
+        assertTrue(shape.irregular)
+        val unique = TypeCosts.bounded(shape, FuelCosts.TYPE_COMPARE_MAX_STEPS, BooleanArray(shape.count) { true })
+        for (t in 0 until unique.count) assertEquals(costs.compareSteps(t), unique.successSteps(t), "type $t")
+    }
+
+    private fun leb(v: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        var x = v
+        do {
+            var b = x and 0x7F
+            x = x ushr 7
+            if (x != 0) b = b or 0x80
+            out.write(b)
+        } while (x != 0)
+        return out.toByteArray()
+    }
+
+    /**
+     * 型の節だけのバイト列。型 0・1 はフィールド [n] 個の別のグループの struct（0 は最初のフィールドだけ i64。比べは最初で食い違う）、
+     * 型 2 は [supers] を親に持つ要素のない struct（検証を通らない形も、読み込みは通る）
+     */
+    private fun irregularModule(n: Int, vararg supers: Int): ByteArray {
+        val body = java.io.ByteArrayOutputStream()
+        body.write(leb(3))
+        body.write(0x5F)
+        body.write(leb(n))
+        body.write(0x7E)
+        body.write(0x00)
+        repeat(n - 1) {
+            body.write(0x7F)
+            body.write(0x00)
+        }
+        body.write(0x5F)
+        body.write(leb(n))
+        repeat(n) {
+            body.write(0x7F)
+            body.write(0x00)
+        }
+        body.write(0x50)
+        body.write(leb(supers.size))
+        supers.forEach { body.write(leb(it)) }
+        body.write(0x5F)
+        body.write(0x00)
+        val out = java.io.ByteArrayOutputStream()
+        out.write(byteArrayOf(0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00))
+        out.write(0x01)
+        out.write(leb(body.size()))
+        out.write(body.toByteArray())
+        return out.toByteArray()
+    }
+
+    @Test
+    fun `親が2つの型と前にない親があるモジュールは、字句も成功の上界も使わず、cmpのまま数える`() {
+        val n = 1000
+        val cases = mapOf("親が2つ" to irregularModule(n, 0, 1), "前にない親" to irregularModule(n, 5))
+        for ((name, wasm) in cases) {
+            val shape = TypeShape.of(parse(wasm).typeSection(), strict = false)
+            assertTrue(shape.irregular, name)
+            val costs = TypeCosts.bounded(shape, FuelCosts.TYPE_COMPARE_MAX_STEPS, BooleanArray(shape.count) { true })
+            val plan = TypeComparePlan(parse(wasm))
+            // 型 0 は最初の要素で食い違う相手なので、字句を使えば数段で済む。使わないので cmp（全部の要素）のまま
+            assertTrue(costs.compareSteps(0) > n, "$name: ${costs.compareSteps(0)}")
+            for (t in 0 until shape.count) {
+                assertEquals(costs.compareSteps(t), plan.compareSteps(t), "$name: 燃料の段の数 type $t")
+                assertEquals(costs.compareSteps(t), costs.successSteps(t), "$name: 成功の上界 type $t")
+            }
+        }
+        // 親が正しい（前にある親が 1 つ）モジュールは、字句を使って数段で済む（対照）
+        val regular = irregularModule(n, 0)
+        assertFalse(TypeShape.of(parse(regular).typeSection(), strict = false).irregular)
+        assertTrue(TypeComparePlan(parse(regular)).compareSteps(0) < 10, "${TypeComparePlan(parse(regular)).compareSteps(0)}")
+    }
+
+    /**
+     * 型の節だけのバイト列。型 0 は最初のフィールドだけ i64 の、型 1 から [count] - 1 はフィールドが全部 i32 の、フィールド [n] 個の struct
+     * （どれも別のグループ。型 0 の比べは最初で食い違う）。[bad] なら、最後に、グループの外の後ろの型を指す参照 1 つの
+     * struct（型 [count]）と、その参照先の要素のない struct（型 [count] + 1）を足す（検証を通らない形も、読み込みは通る。
+     * [TypeShape.irregular] にはならない）
+     */
+    private fun twinsModule(n: Int, count: Int, bad: Boolean = false): ByteArray {
+        val body = java.io.ByteArrayOutputStream()
+        body.write(leb(count + if (bad) 2 else 0))
+        for (t in 0 until count) {
+            body.write(0x5F)
+            body.write(leb(n))
+            for (i in 0 until n) {
+                body.write(if (t == 0 && i == 0) 0x7E else 0x7F)
+                body.write(0x00)
+            }
+        }
+        if (bad) {
+            body.write(0x5F)
+            body.write(leb(1))
+            body.write(0x63) // ref null
+            body.write(count + 1) // 次の（最後の）型。後ろの型への参照は、読み込みは通る（1 バイトの s33。64 未満）
+            body.write(0x00)
+            body.write(0x5F) // 参照される、要素のない struct
+            body.write(leb(0))
+        }
+        val out = java.io.ByteArrayOutputStream()
+        out.write(byteArrayOf(0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00))
+        out.write(0x01)
+        out.write(leb(body.size()))
+        out.write(body.toByteArray())
+        return out.toByteArray()
+    }
+
+    @Test
+    fun `字句が上限を超える表は、字句を使わず、cmpのまま数える`() {
+        val n = 8000
+        val over = FuelCosts.TYPE_COMPARE_MAX_TOKENS / n + 2 // 字句の数 over × n が上限を超える
+        val big = parse(twinsModule(n, over))
+        val bigCosts = TypeCosts.bounded(TypeShape.of(big.typeSection(), strict = false), FuelCosts.TYPE_COMPARE_MAX_STEPS)
+        assertTrue(EquivalenceWork(big.typeSection(), bigCosts, FuelCosts.TYPE_COMPARE_MAX_TOKENS, FuelCosts.TYPE_COMPARE_MAX_STEPS).overflow)
+        val plan = TypeComparePlan(big)
+        // 型 0 は最初の要素で食い違う相手なので、字句を使えば数段で済む。使わないので cmp（全部の要素）のまま
+        assertTrue(bigCosts.compareSteps(0) > n, "${bigCosts.compareSteps(0)}")
+        for (t in 0 until bigCosts.count) assertEquals(bigCosts.compareSteps(t), plan.compareSteps(t), "type $t")
+        // 対照: 字句が上限に収まる同じ形の表は、字句を使って数段で済む
+        assertTrue(TypeComparePlan(parse(twinsModule(n, 3))).compareSteps(0) < 10)
+    }
+
+    @Test
+    fun `同値類を作れない表（グループの外の後ろを指す参照）は、字句を使わず、cmpのまま数える`() {
+        val n = 8000
+        val wasm = twinsModule(n, 3, bad = true)
+        val module = parse(wasm)
+        val shape = TypeShape.of(module.typeSection(), strict = false)
+        assertFalse(shape.irregular)
+        val costs = TypeCosts.bounded(shape, FuelCosts.TYPE_COMPARE_MAX_STEPS)
+        val work = EquivalenceWork(module.typeSection(), costs, FuelCosts.TYPE_COMPARE_MAX_TOKENS, FuelCosts.TYPE_COMPARE_MAX_STEPS)
+        assertFalse(work.usable)
+        assertEquals(null, work.rep)
+        val plan = TypeComparePlan(module)
+        assertTrue(costs.compareSteps(0) > n, "${costs.compareSteps(0)}")
+        for (t in 0 until costs.count) assertEquals(costs.compareSteps(t), plan.compareSteps(t), "type $t")
+        // 対照: 後ろを指す参照がなければ、字句を使って数段で済む
+        assertTrue(TypeComparePlan(parse(twinsModule(n, 3))).compareSteps(0) < 10)
     }
 
     /**
