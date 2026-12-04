@@ -17,7 +17,7 @@ import java.util.zip.ZipInputStream
  *
  * 設計書の守りたい行の末尾に `<!-- check: <名前>=<値> -->` の印を付ける。値は数か、名前の並び（`,` 区切り。`-names` で終わる印。順序は問わない）。
  * - 印の名前は [actual] の名前とちょうど一致する（コード側にある値は、設計書のどこかに印がある。設計書の印は、どれもコードに対応がある）
- * - 印の値は、コードの定数・列挙・ファイルから数えた値と一致する
+ * - 印の値は、コードの定数・列挙・ファイルから数えた値と一致する（名前の並びは、同じ名前の印を何行かに分けて書いてよい。合わせてコードの集合とちょうど一致し、重複しない）
  * - 印の値は、その行の文にも出てくる（印だけ書き換えて、文の数を放っておくことはできない）
  */
 class DesignDocTest {
@@ -82,6 +82,7 @@ class DesignDocTest {
             "vfs-path-max-bytes" to n(VfsPath.MAX_PATH_BYTES),
             // `/bin` の Zig のコマンド（`/bin/lua` を除く）
             "os-bin-commands" to n(bin.count { it != "lua" }),
+            "os-bin-command-names" to bin.filter { it != "lua" }.toSet(),
             // `/bin` のコマンドと `/bin/lua` と `/sbin` のもの
             "os-programs" to n(bin.size + sbin.size),
         )
@@ -98,8 +99,22 @@ class DesignDocTest {
     @Test
     fun `設計書の印の値は、コードから数えた値と一致する`() {
         val actual = actual()
-        for (mark in marks()) {
+        val all = marks()
+        // 数の印は、1 つずつがコードの値と一致する
+        for (mark in all.filterNot { it.key.endsWith("-names") }) {
             assertEquals(actual.getValue(mark.key), values(mark), "${doc.name}:${mark.lineNumber} の ${mark.key}")
+        }
+    }
+
+    @Test
+    fun `設計書の名前の印は、同じ名前の印を合わせるとコードの名前の集合とちょうど一致する`() {
+        val actual = actual()
+        // 名前の一覧は、何行かに分けて書いてよい（`os-bin-command-names` はコマンドの分類ごとの行）。重複も抜けも許さない
+        val byKey = marks().filter { it.key.endsWith("-names") }.groupBy { it.key }
+        for ((key, group) in byKey) {
+            val listed = group.flatMap { values(it) }
+            assertEquals(listed.size, listed.toSet().size, "$key の名前が重複している: ${listed.groupingBy { it }.eachCount().filterValues { it > 1 }.keys}")
+            assertEquals(actual.getValue(key), listed.toSet(), "${doc.name} の $key（行 ${group.map { it.lineNumber }}）")
         }
     }
 

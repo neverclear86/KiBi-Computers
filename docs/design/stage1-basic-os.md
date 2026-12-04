@@ -32,7 +32,7 @@
 5. **WASM の対応は「成果物」と「機能」の 2 軸で線を引く**（決定 2）。標準 OS と `lua.wasm` が使う機能（exnref を含む）と、C・Zig・Rust の素直な出力は必ず動かす。WasmGC などの「動かない」はステージ1から外す。型の安全と隔離に関わるものだけは、どのティアでも直す。
 
 - **95** ADR
-- **47** 標準 OS のプログラム（`/bin` のコマンド 45 本 + `/bin/lua` + `/sbin/init`） <!-- check: os-programs=47 -->
+- **47** 標準 OS のプログラム（`/bin` のコマンド 45 本 + `/bin/lua` + `/sbin/init`） <!-- check: os-programs=47 --> <!-- check: os-bin-commands=45 -->
 - **13** 決めること（うち人 3）
 - **16** 受け入れのシナリオ
 
@@ -408,12 +408,12 @@ KiBi のコンピューターは、Minecraft の中のブロック（ケース�
   - fork がないので、サブシェルは子の sh。
   - 行編集は Emacs 風で、補完がある。履歴は `~/.sh_history`。起動のときに読む設定ファイル（`.profile`）は、ない。
 - **コマンド 45 本**: <!-- check: os-bin-commands=45 -->
-  - ファイル: `cat cp ls mkdir mv rm rmdir touch du head tail wc grep sort uniq tee basename dirname which`
-  - シェルまわり: `echo true false env printenv xargs sleep seq yes date clear pwd kill`
-  - システム: `ps df mount umount reboot shutdown`
-  - エディタとヘルプ: `vi nano man`
-  - デバイス: `lsdev devcall`
-  - そのほか: `access`、`sh`
+  - ファイル: `cat cp ls mkdir mv rm rmdir touch du head tail wc grep sort uniq tee basename dirname which` <!-- check: os-bin-command-names=cat,cp,ls,mkdir,mv,rm,rmdir,touch,du,head,tail,wc,grep,sort,uniq,tee,basename,dirname,which -->
+  - シェルまわり: `echo true false env printenv xargs sleep seq yes date clear pwd kill` <!-- check: os-bin-command-names=echo,true,false,env,printenv,xargs,sleep,seq,yes,date,clear,pwd,kill -->
+  - システム: `ps df mount umount reboot shutdown` <!-- check: os-bin-command-names=ps,df,mount,umount,reboot,shutdown -->
+  - エディタとヘルプ: `vi nano man` <!-- check: os-bin-command-names=vi,nano,man -->
+  - デバイス: `lsdev devcall` <!-- check: os-bin-command-names=lsdev,devcall -->
+  - そのほか: `access`、`sh` <!-- check: os-bin-command-names=access,sh -->
 
   ほかに `/bin/lua` がある。man は日英で全部そろう（テストで検査）。
 - **Lua** は CC: Tweaked 互換の書き方（0094・0095）。新しい import は足さず、`kibi:*` と `poll_oneoff` の上に C で組む。エラー処理は exnref を使う。
@@ -557,7 +557,7 @@ KiBi のコンピューターは、Minecraft の中のブロック（ケース�
 
 ### 決定 10　保存・復元・電源を 1 枚の状態表に（G10）
 
-- **状態の軸**: マシンの `MachineState`（4 つ）、冷えた起動の理由の旗、ケースの電源、復元の段（前段・後段・quiesce）、保存の段（`SaveReadiness`・書き出し中）。
+- **状態の軸**: マシンの `MachineState`（4 つ）、冷えた起動の理由の旗、ケースの電源、復元の段（前段・後段・quiesce）、保存の段（`SaveReadiness`・書き出し中）。 <!-- check: machine-states=4 -->
 - **事象の軸**:
   - チャンクのアンロード、停止、自動保存。
   - 電源ボタン、`reboot` と起動ループの待ち、init の終了、起動の失敗。
@@ -731,5 +731,5 @@ KiBi のコンピューターは、Minecraft の中のブロック（ケース�
 | M3 ティア | ・「成果物」と「機能」の 2 軸にした。<br>・exnref・多値・p2 の shim の形は T2 に入れた。<br>・安全に、型の安全と隔離を足した。<br>・判定の順と、Issue 番号を書いた。 |
 | M4 途中の PR | 「実装済みで CI が通るものは入れて閉じる」と書き、段階 0 に人の回答を入れた。 |
 | M5 スレッドを持つ待ち | ・G1 を「入力を待つ台は 0。段2 の燃料待ちだけが例外」に直した。<br>・決定 3 を、段2 の決まりを 1 か所にするものに直した。<br>・連鎖の行（#358・#477）を外した。 |
-| M6 事実の誤り | ・`MachineState` は 4 つ。<br>・冷えた起動の理由は 15 種。<br>・`kibi:*` は 6 パッケージ。<br>・0065 はすでにドライブをデバイスとしている。<br>・#832 は future、#1126 ほかには scope がない。<br>・#78 は切り出す。<br>・#157 はステージ1の外で、内蔵スピーカーは今ある。<br>・後追いの件数の言い方を改めた。<br>・負荷の基準は #1029 の節を出典にした。 |
+| M6 事実の誤り | ・`MachineState` は 4 つ。<br>・冷えた起動の理由は 15 種。<br>・`kibi:*` は 6 パッケージ。<br>・0065 はすでにドライブをデバイスとしている。<br>・#832 は future、#1126 ほかには scope がない。<br>・#78 は切り出す。<br>・#157 はステージ1の外で、内蔵スピーカーは今ある。<br>・後追いの件数の言い方を改めた。<br>・負荷の基準は #1029 の節を出典にした。 <!-- check: machine-states=4 --> <!-- check: cold-boot-causes=15 --> <!-- check: kibi-wit-packages=6 --> |
 | S1〜S10 | ・G12 の書き直し。<br>・決定 10 の事象を追加。<br>・決定 5 を「意味は 1 つ、表し方は層ごと」に。<br>・キーの入口の統合を、後で聞くことに。<br>・決定 11 を、一次情報は Issue のままに。<br>・振り分けに抜けていた Epic を追加。<br>・3.13 と決定 13（エラー・ログ・ホストのファイル・食い違い・複数人・userland の決まり）を追加。<br>・シナリオを 16 に、数の条件に幅を入れた。<br>・段階の順と、決定どうしの依存を直した。<br>・連鎖の表を直した。 |
