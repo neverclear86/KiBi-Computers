@@ -319,26 +319,30 @@ public class EndiveRuntime internal constructor(
         }
         // 初めからインタプリタに回す関数（SIMD を使う関数、引数の多い関数、定数プールに収まらない関数）
         val first = if (pool.tooLarge.isEmpty()) initial else LinkedHashSet(initial).also { it += pool.tooLarge }
-        // コンパイルは途中で止められないので、手間が上限を超えるなら入る前に断る（#1079）
-        if (maxCompileWork != Long.MAX_VALUE) {
+        // コンパイルは途中で止められないので、手間が上限を超えるなら入る前に断る（#1079）。照合の手間（dispatch）は、
+        // 求めたらこの読み込みの中で使い回す（1 回のコンパイルの手間 [compileCost] にも足す）
+        val dispatch: Long? = if (maxCompileWork == Long.MAX_VALUE) {
+            null
+        } else {
             CompileWork.check(module, first, maxCompileWork)
             // 関数の型 × 関数の数の照合（命令の数によらない。#1140）が上限を超えるなら、コンパイルに入らずに全体をインタプリタで動かす。
             // 実物の大きな出力（Kotlin/Wasm の development など）もこの手間が大きいので、断らない（#1136 の作り直しの倍率と同じ扱い）
-            val dispatch = CompileWork.dispatchWork(module)
-            if (dispatch > maxCompileWork) {
+            val work = CompileWork.dispatchWork(module)
+            if (work > maxCompileWork) {
                 FALLBACK_LOG.report(InterpreterReason.WHOLE_MODULE) {
-                    "${label()} は関数の型 × 関数の数の照合の手間（$dispatch）がコンパイルの手間の上限 $maxCompileWork を超えるので、" +
+                    "${label()} は関数の型 × 関数の数の照合の手間（$work）がコンパイルの手間の上限 $maxCompileWork を超えるので、" +
                         "モジュール全体をインタプリタで動かす（#1140）"
                 }
                 return Compilation.whole(InterpreterReason.WHOLE_MODULE)
             }
+            work
         }
         val imported = module.importSection().count(ExternalType.FUNCTION)
         val defined = imported until imported + module.codeSection().functionBodies().size
         // SIMD のないモジュールは、#1109 の前に時計に左右されなかった経路なので、CPU 時間の予算を掛けず、手間の上限だけで止める
         val timeBudget = if (simd.isEmpty()) Long.MAX_VALUE else budgetNanos
         // 本体のクラスが溢れうるなら、Endive は 1 回のコンパイルで全体を 2 回作る（bridge への切り替え）。その倍率を 1 回の手間に掛ける
-        val cost = lazy { saturatingMultiply(compileCost(module, first, maxRetryWork), pool.rebuilds) }
+        val cost = lazy { saturatingMultiply(compileCost(module, first, maxRetryWork, dispatch), pool.rebuilds) }
         // 倍率の掛かるモジュールは、最初のコンパイルも手間の上限に収まるときだけ行う（入ったら止められない）
         if (pool.rebuilds > 1 && cost.value > maxRetryWork) {
             FALLBACK_LOG.report(InterpreterReason.WHOLE_MODULE) {
@@ -476,12 +480,13 @@ public class EndiveRuntime internal constructor(
          * 型の大きさ・スタックの高さ・ローカル変数の数の軸と、関数の型 × 関数の数の照合の見積もり（[CompileWork.estimate]。#1079・#1140。
          * 照合はインタプリタに回す関数も含めて数える）を足す。命令は少ないが
          * [CompileWork] の手間が大きいモジュール（読み込みの上限 `maxCompileWork` に近い、1 回 0.4 秒ほどのもの）でも、回数が時間の上限に収まるようにする。
+         * [dispatch] は、呼んだ側がすでに求めた [CompileWork.dispatchWork] の値（同じモジュールで、もう 1 回求めない）。
          * [limit] を超えたら、そこでやめて [limit] を超える値を返す。足し算が溢れるなら `Long.MAX_VALUE`（[limit] が `Long.MAX_VALUE` でも負にならない）
          */
-        internal fun compileCost(module: EndiveModule, interpreted: Set<Int>, limit: Long = MAX_RETRY_WORK): Long {
+        internal fun compileCost(module: EndiveModule, interpreted: Set<Int>, limit: Long = MAX_RETRY_WORK, dispatch: Long? = null): Long {
             val base = compileInstructions(module, interpreted) * RETRY_WORK_PER_INSTRUCTION
             if (base > limit) return base
-            return saturatingAdd(base, CompileWork.estimate(module, interpreted, limit))
+            return saturatingAdd(base, CompileWork.estimate(module, interpreted, limit, dispatch))
         }
 
         /** 負でない [a] と [b] の和。溢れるなら `Long.MAX_VALUE` */
