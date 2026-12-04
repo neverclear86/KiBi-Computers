@@ -782,7 +782,7 @@ public class MachineScheduler private constructor(
     private class TickWake(val tick: Long, val seq: Long, val machine: Machine)
 
     /**
-     * 公平の組 [group] のために、ブロッキング型のプロセスの枠を1つ取る（#738）。組ごとの上限（[SchedulerConfig.maxBlockingProcessesPerGroup]）、
+     * 公平の組 [group] のために、ブロッキング型（テスト専用。#1182）のプロセスの枠を1つ取る（#738）。組ごとの上限（[SchedulerConfig.maxBlockingProcessesPerGroup]）、
      * サーバー全体の上限の順に見る。どちらかが上限なら、取らずに [ResourceLimitException]（1 台の上限と同じ断り方）。
      * 返すときは、同じ [group] を [releaseBlocking] に渡す
      */
@@ -865,9 +865,15 @@ internal class SchedulerInternals(
     val workerIdleMillis: Long = 30_000,
     /** 実行ファイル（`Machine.exec`）を読み込むランタイム（テストではダミーにする） */
     val runtime: WasmRuntime = EndiveRuntime(),
-    /** `Machine.exec` で読み込むときに燃料の計測コードを挿入する（#38）。ダミーのランタイムで、本物の WASM でないバイト列を使うテストでは `false` */
+    /**
+     * `Machine.exec` で読み込むときに燃料の計測コードを挿入する（#38）。ダミーのランタイムで、本物の WASM でないバイト列を使うテストでは `false`。
+     * `false` の p1 は待機点型にならず `ProcessKind.BLOCKING` で動く（テスト専用。本番はいつも `true`。#1182）
+     */
     val meterExecutables: Boolean = true,
-    /** `Machine.exec` で読み込むときに待機点への変換をかける（#329）。テストで、同じプログラムをブロッキングで動かして比べるときは `false` */
+    /**
+     * `Machine.exec` で読み込むときに待機点への変換をかける（#329）。テストで、同じプログラムをブロッキングで動かして比べるときは `false`
+     * （`ProcessKind.BLOCKING` になる道はこれと [meterExecutables] と直接の読み込みだけ。本番はいつも `true`。#1182）
+     */
     val asyncifyExecutables: Boolean = true,
     /** `Machine.exec` で読み込む WASM の構造と時間の上限（#40）。`null` なら確かめない（本物の WASM でないバイト列を使うテスト） */
     val moduleLimits: ModuleLimits? = ModuleLimits.DEFAULT,
@@ -956,7 +962,11 @@ public class SchedulerConfig private constructor(builder: Builder) {
     /** カーネルのスレッド（専用スレッドとワーカー）のスタックの大きさ（仮: 16 MiB）。予約するだけで、使った分しかメモリを取らない */
     public val threadStackBytes: Long = builder.threadStackBytes
 
-    /** サーバー全体のブロッキング型プロセスの数（= 専用スレッドの数）の上限（仮: 2,048） */
+    /**
+     * サーバー全体のブロッキング型プロセスの数（= 専用スレッドの数）の上限（2,048）。
+     * **テストの道具**（#1182、ADR 1182）: 数えるのは `ProcessKind.BLOCKING`（変換をかけずに読み込んだもの。変換の比較用）だけで、
+     * 本番の `exec` は作らない。段2の燃料待ちなど、待機点型がスレッドを持って待つものは数えない。コンフィグには出さない
+     */
     public val maxBlockingProcesses: Int = builder.maxBlockingProcesses
 
     /**
@@ -967,8 +977,9 @@ public class SchedulerConfig private constructor(builder: Builder) {
     public val maxConcurrentMachinesPerGroup: Int = builder.maxConcurrentMachinesPerGroup
 
     /**
-     * 1つの公平の組（持ち主）のブロッキング型プロセスの数の上限（0 は上限なし。仮: 256。#738）。
-     * ブロッキング型はスレッドを長く持ち続け、巡回では公平にならないので、上限で分ける
+     * 1つの公平の組（持ち主）のブロッキング型プロセスの数の上限（0 は上限なし。256。#738）。
+     * ブロッキング型はスレッドを長く持ち続け、巡回では公平にならないので、上限で分ける。
+     * [maxBlockingProcesses] と同じくテストの道具（#1182）で、段2の燃料待ちは数えない
      */
     public val maxBlockingProcessesPerGroup: Int = builder.maxBlockingProcessesPerGroup
 
