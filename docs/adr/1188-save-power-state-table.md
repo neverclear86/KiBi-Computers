@@ -1,0 +1,495 @@
+# 1188: 保存・復元・電源の状態表
+
+- 状態: 採用（ADR 0081 の「ライフサイクル」と、0085 の「電源の状態の変わり方」「2 つの印」を、この表に置き換える。0081・0085 の各節は経緯として残す）
+- Issue: #1188（task。Epic #80）。出どころは設計書 `docs/design/stage1-basic-os.md` の決定 10・原則 G10（2026-12-05 オーナー承認。#1181）。原則の節は決定 13
+- 前提: ADR 0030（状態保存の PoC）、0049（起動）、0081（待機点保存のライフサイクル）、0082（節の中身）、0084（書き込みのスレッド）、0085（復元）、0086（殺したプロセスの通知）、0087（復元のイベント）、0088（MOD の版の違い）、0124（内蔵ディスク）、0131（プレイヤーの権限）、0306（`kibi:power`）、0564（掃除）、0635（起動ループの抑止）、0719（マシンの上限のコンフィグ）
+- 後続: #1189（全マスのテスト）、#132（チャンクの外での休止）、#128（電力）、#133（チャンクローダー）、#224（1.20.1 への移植）、#269（p2 の保存）、#1221・#1222・#1223（下の「今の実装と食い違うマス」）
+- 番号は Issue 番号にそろえている
+
+## 背景
+
+保存・復元・電源の状態は、別々の印に散っている。
+
+- マシンの `MachineState`（STOPPED・RUNNING・STOPPING・CRASHED）
+- 起動・再起動の印（`bootingValue`・`rebootRequested`・`rebootNotified`・`rebootDueTick`）と、写しに書く冷えた起動の理由（`ColdBootReason`）
+- ケースの電源（`ComputerCase.poweredOn`・NBT の `PoweredOn`）、表示（`ComputerStatus`・`ComputerError`）、復元の順番待ち（`isRestorePending`）、claim の待ち（`CaseBlockEntity.isClaimDeferred`）
+- 復元の印（`restoringValue`・`restoreHandle`・`coldBootPending`）
+- 保存の判定（`SaveReadiness`）、取り出しの quiesce、書き込み中（`CaseBlockEntity.pendingSave`・`MachineSaveStore.inFlight`）
+
+全体の「状態 × 事象 → 動作」の表がなく、追記で継ぎ足された（#589・#640・#641・#671・#677・#696・#698・#808、#1020→#1035→#1098）。
+ADR の文もコードからずれている（例: ADR 0085 の冷えた起動の表は 14 行で、`OVER_LIMIT`（#719）がない）。この ADR は今のコードを読んで表にし、これからはこの表を正とする。
+
+## 決定
+
+1. 状態は、印の直積ではなく、実際に起きる組に名前を付けた **13 の合成状態**（S01〜S13）にする。取り出しの quiesce と書き込み中は、どの状態にも重なる**直交の印**（Q・W）として別に書く。
+2. 事象は **E01〜E27** にする。マスの ID は `S<状態>×E<事象>`（例: `S09×E01`）。#1189 のテストはこの ID で参照するので、**ID は振り直さない**。足すときは末尾に番号を足し、消すときは欠番にする。
+3. 事象ごとに「状態 → 次の状態・動作」の表を置く。起きないマスも「起きない（理由）」と書き、空欄にしない。似た動作の状態は 1 行にまとめ、行の先頭に含むマスの ID を並べる。
+4. 実装の場所は「クラス.メソッド」で書き、行番号は書かない。
+5. **保存形式は変えない。** MOD の更新をまたぐ互換は、v0.1.0 までは今のまま（MOD の版が違えば冷えた起動。ADR 0088）にし、#249 の後に人に聞く（決定 10）。
+6. 今の実装が表の想定と違うマスは、直さずに下の「今の実装と食い違うマス」に挙げ、Issue にした。
+7. 自動保存は `READY` の台だけを書く（`UNSAVEABLE` の台は飛ばして前の世代を残す）を、表の振る舞いとする（下の「決めたこと（細部）」）。
+
+## 原則（決定 13）
+
+**ディスクはその場で書き、プロセスは世代に戻る。異常終了の後は食い違いうる。**
+
+- ディスク（`disk:<id>`・内蔵ディスク。ADR 0124）への書き込みは、ゲストが書いた時点でホストのファイルに入る。世代のファイルには入らない
+- プロセスの状態（メモリ・fd の位置・待ち）は、最後に書けた世代に戻る（チャンクのアンロード・停止・自動保存の時点）
+- そのため、サーバーが異常終了した後や、自動保存の前の世代に戻ったときは、「ディスクは新しく、プロセスは古い」ことがある（例: エディタが書き終えたファイルを、戻ったプロセスはまだ書く前だと思っている）
+- 食い違いを防ぐ仕組みは、ステージ1では作らない。エディタの「保存の失敗で元を失わない」（#837）は、この前提の上にある。man への記載は決定 13 の別の作業
+
+## スレッドとロック
+
+表の「スレッド」の列は次の略号で書く。
+
+| 略号 | スレッド |
+| --- | --- |
+| M | サーバーのメインスレッド（tick・チャンクのイベント・ブロックの操作・通知の配り（`MachineManager.tick`）） |
+| B | 起動用のスレッド（`MachineScheduler.bootExecutor`。`BootSequence`・`MachineRestore`（前段）・`Machine.completeRestore`（後段）） |
+| W | 書き込みのスレッド（`SaveWriter`。符号化・圧縮・fsync・`owner.bin`・削除・掃除の調べ） |
+| P | プロセスのワーカー・専用スレッド（ゲストのシステムコール。`reboot`・`poweroff`・init の終了） |
+
+「L」はカーネルロックの中、「外」はロックの外。メインスレッドの通知の受け手（`ComputerCase.host`）は、カーネルが通知の列に積んだもの（`Machine.postNotification`）を次の `MachineManager.tick` で受ける。そのため、カーネルで状態が変わってから、ケースが外すまでに 1 tick 以内の間がある（下の S11・S12）。
+
+## 状態
+
+| ID | 名前 | 定義となる印の組 | 書くスレッド |
+| --- | --- | --- | --- |
+| S01 | 電源オフ | マシンなし。`status` OFF、`poweredOn` 偽、`isRestorePending` 偽、claim の待ちでない | M |
+| S02 | エラー表示 | マシンなし。`status` ERROR（`ComputerError` の `MISSING_PARTS`・`CRASHED`・`UNAVAILABLE`・`BOOT_FAILED`）。`poweredOn` は偽。ただし復元の用意・マシンを作る処理が投げた `UNAVAILABLE`（#808。`ComputerCase.abandonRestore`・`startRestore` の `load`）だけは真のまま | M |
+| S03 | claim の待ち | `CaseBlockEntity.isClaimDeferred`（#869）。`identity` なし、索引に入っていない。`poweredOn` が真なら `isRestorePending` も真（`status` RUNNING の表示）だが、順番待ちの列には入っていない | M |
+| S04 | 復元の順番待ち | `isRestorePending` 真、マシンなし、`status` RUNNING。`RestoreQueue` に積んである | M |
+| S05 | 復元の前段 | マシンあり、`MachineState.STOPPED`、`restoringValue` 真、`restoreHandle` あり（`isRestoring`） | B（`Machine.restore` は M） |
+| S06 | 冷えた起動待ち | `coldBootPending` 真、`restoreHandle` あり、STOPPED。`restoringValue` は偽。COLD_BOOT の知らせを積んでから `coldBootAfterRestore` まで | B → M |
+| S07 | 戻した後の知らせ待ち | RUNNING、`restoringValue` 偽、`restoreHandle` あり（quiesce で止まっている）。RESTORED の知らせが返るまで | B → M |
+| S08 | 起動中 | `bootingValue` 真（`Machine.boot`・`coldBootAfterRestore` から、init を作るか失敗・取り消しまで） | M・B |
+| S09 | 動作中 | RUNNING、上の印がどれもない。副列に `SaveReadiness`（READY・TRANSIENT・UNSAVEABLE） | P（判定はプロセスの状態で変わる） |
+| S10 | 再起動待ち | `rebootRequested` か `rebootNotified`（STOPPING・STOPPED。`rebootDueTick` が 0 でなければ起動ループの抑止で遅らせている。ADR 0635）、CRASHED でない | P・M |
+| S11 | ゲストが止めた | STOPPING か STOPPED で、起動中・復元の途中・再起動の途中でない（`poweroff`・init の終了）。ケースがまだ外していない | P → M |
+| S12 | CRASHED | `MachineState.CRASHED`。ケースがまだ外していない | P・B（L） |
+| S13 | 電力不足 | `status` NO_POWER（#128）。**空けておく行**（下の「空けておく行」） | — |
+
+直交の印:
+
+| 印 | 定義 | どの状態に重なるか |
+| --- | --- | --- |
+| Q（取り出しの quiesce） | `MachineManager.beginQuiesce`（アンロード・FULL でなくなった・停止の `ComputerCase.prepareUnload`）か、自動保存の `AutosaveRotation` の handle。停止の後は「取り出し済み」（`ComputerCase.isCaptured`）も立つ | マシンのある S05〜S12（S05〜S07 は呼び手が先に外すので、実際に立つのは S08〜S12） |
+| W（書き込み中） | `CaseBlockEntity.pendingSave`（最後の予約）と `MachineSaveStore.inFlight`（予約して完了を受け取っていない世代） | すべて（マシンを外した後も、完了を受け取るまで残る） |
+
+### 読む順と書く順の不変条件
+
+- **印と状態を読む順**: `bootingValue` → `stateValue` → `rebootRequested` → `rebootNotified`。書く側は「次の印を立ててから前の印を下ろす」（init を作るときは RUNNING にしてから起動中の印を下ろす、`reboot` は求めの印を立ててから止める、`maybePostRebootLocked` は通知の印を立ててから求めの印を下ろす）。`Machine.isRunningOrBooting`・`isRunningBootingOrRebooting`・`ComputerCase.settleStoppedMachine` がこの順で読む（#625・#626）
+- `restoringValue` は `restoreHandle` より先に立たず、後に下りない。保存の判定は両方と `coldBootPending` を見る（`Machine.restoreTransient`。#589）
+- CRASHED の台は、どの方針でも写さない（`Machine.captureCopyAttempt`。#698）。`Machine.isSettlingForSave` は CRASHED と `rebootNotified` のときに偽（待っても解けない。ADR 0635）
+- `CaptureAttempt.Transient` は、カーネルロックの中の `SKIP_IF_TRANSIENT` の判定でだけ付ける。ほかの断りはすべて `Declined`（#1098）
+- アンロードは書き込みの終わりを待たず、予約した世代を NBT に載せる（ADR 0084 の規則 4）。自動保存・停止・FULL でなくなったは、完了を受け取ってから `identity` を進める（規則 2・3・5）
+- 戻す世代: NBT の世代 G のファイルがあれば G。なければ G より小さい世代のうちディスクにある最大のもの。それもなければ `NO_GENERATION`（規則 9）
+- 前段の失敗は冷えた起動（`ColdBootCause`）、後段の失敗は CRASHED で知らせは出さない、取り消しは `CANCELLED` で `StateChanged` は出さない
+- `setRemoved` ではディレクトリを消さない。消すのは `CaseBlock.playerWillDestroy`・`onBlockExploded` だけ
+
+## 事象
+
+| ID | 事象 | 入口 |
+| --- | --- | --- |
+| E01 | チャンクのアンロード | `ServerMachines.onChunkUnload` → `saveForUnload(adopt = true)` → `CaseBlockEntity.onChunkUnloaded` |
+| E02 | チャンクが FULL でなくなった（#545） | `ServerMachines.onChunkTicketLevelUpdated` → `onServerTickPost` → `saveForDemotion` → `CaseBlockEntity.chunkDemoted` |
+| E03 | チャンクが FULL に戻った | `ServerMachines.restorePromoted` → `restorePromotedCase` |
+| E04 | ケースの読み込み・設置 | `CaseBlockEntity.loadAdditional`（`ComputerCase.loadPoweredOn`）→ `onLoad`（`claimIdentity` → `ComputerCase.beginRestore` → `ServerMachines.offerRestore`） |
+| E05 | 待っていた claim の確定（#869） | `ServerMachines.processDeferredClaims` → `CaseBlockEntity.onDeferredClaim` |
+| E06 | サーバーの停止 | `ServerMachines.onServerStopping`（`flushChangedLater` → `saveForStop` → `ChunkUnloadDrain.drainAll`）→ `onServerStopped` |
+| E07 | 停止の後に来る `ChunkEvent.Unload` | `ServerMachines.saveForUnload` の `isCaptured` の枝 |
+| E08 | 自動保存 | `ServerMachines.autosaveTick` → `AutosaveRotation.tick` → `ServerMachines.writeIfReady` → `AutosaveCapture.writeOrNotReady` |
+| E09 | 書き込みの完了 | `ServerMachines.processCompletions` → `CaseBlockEntity.onSaveCompleted` |
+| E10 | 電源ボタン | `CaseBlockEntity.pressPowerButton` → `ComputerCase.pressPowerButton`（`turnOn`・`turnOff`） |
+| E11 | `reboot` の求め | `Machine.reboot`（ゲストの `kibi:power`。ADR 0306） |
+| E12 | 再起動の通知と、起動ループの待ちの期限 | `Machine.maybePostRebootLocked`・`wakeDeferredReboot` → `MachineHost.onRebootRequested`（既定は `lastBootConfig` で `boot`） |
+| E13 | init の終了・`poweroff` | `Machine.stop`（ゲスト）・`checkAllDoneLocked` → STOPPED の知らせ → `ComputerCase.onMachineStateChanged` |
+| E14 | 起動の失敗 | `BootSequence` → `MachineHost.onBootFailed` → `ComputerCase.onMachineBootFailed` |
+| E15 | カーネルの不整合 | `Machine.inconsistencyLocked` → CRASHED の知らせ → `ComputerCase.onMachineStateChanged` |
+| E16 | プレイヤーがブロックを壊す・爆発 | `CaseBlock.playerWillDestroy`・`onBlockExploded` → `CaseBlockEntity.deleteSaves` → `setRemoved` |
+| E17 | そのほかの `setRemoved`（置き換え・ブロックを運ぶ MOD） | `CaseBlockEntity.setRemoved` |
+| E18 | 部品・ディスクを抜く・挿す | `CaseBlockEntity.onPartsChanged` → `ComputerCase.partsChanged`（→ `Machine.disksChanged`） |
+| E19 | 持ち主の変更（`owner.bin` の epoch） | `MachineSaveStore.claim`・`claimOrDefer`（`ClaimResult`）、書く前の確かめ（`WriteResult.reassigned`） |
+| E20 | 持ち主の変更（プレイヤーの権限。ADR 0131） | `CaseBlockEntity.playerAccess` の setter（`Machine.updateFairnessKey`） |
+| E21 | 復元の順番が来た | `RestoreQueue.tick` → `CaseBlockEntity.startRestore` → `ComputerCase.startRestore` |
+| E22 | 復元の前段の成否 | `MachineRestore.run`（成功は E23 へ、失敗は `Machine.restoreFellBack`、取り消しは `stopLocked`） |
+| E23 | 復元の後段の成否 | `Machine.completeRestore` |
+| E24 | 復元の終わりの知らせ | `Machine.postRestoreFinishedLocked` の Callback → `ComputerCase.startRestore` の `RestoreListener` |
+| E25 | 異常終了の後の起動（書きかけの世代） | 読み込みは E04・E21 と同じ。差は置き場の側（ADR 0084 の規則 8・9） |
+| E26 | 掃除（ADR 0564） | `SaveCleanups.start`・`tick` → `SaveCleanup.tick`・`judge` → `MachineSaveStore.deleteUnreferenced` |
+| E27 | デバイスのつなぎ替え | `DeviceWiring.schedule` → `CaseWiring.rewire`（`wantsRewire`） |
+
+「設定で上限を下げた後の復元（`OVER_LIMIT`）」は E22、「書き出しの遅れ（`WRITES_PENDING`）」は E21 の行にある。
+
+## 表
+
+列の意味: **次**は次の状態、**PoweredOn** は `ComputerCase.poweredOn` の変化（「—」は変えない）、**写す**は取り出しの方針と結果、**スレッド**は上の略号。
+
+### E01 チャンクのアンロード
+
+スレッド: M（`ChunkMap` の順は `setLoaded(false)` → `ChunkEvent.Unload` → `save` → `level.unload`。ADR 0081）。取り出しは L の中、書き込みは W。
+
+| マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| S01×E01, S02×E01 | 外すものはない。`onChunkUnloaded` で OFF、索引・追跡から外す。W があれば予約の世代を NBT に載せる（規則 4） | — | しない | `CaseBlockEntity.onChunkUnloaded`・`adoptPendingSave` |
+| S03×E01 | claim の待ちを取り消す（`cancelDeferredClaim`）。OFF | — | しない（ID が未確定） | `CaseBlockEntity.onChunkUnloaded`・`cancelDeferredClaim` |
+| S04×E01 | 順番待ちから外し（`cancelRestore`）、印を下ろして OFF。NBT は前の世代と `PoweredOn` 真のまま、次の読み込みで戻す | — | しない（マシンなし） | `ServerMachines.cancelRestore`、`ComputerCase.chunkUnloaded` |
+| S05×E01, S06×E01, S07×E01 | 取り出さない（`isRestoring`）。外すと `close` → `stopLocked` が復元を取り消す（S05 は CANCELLED、S06 は配るときに CANCELLED、S07 は RESTORED の知らせが届いても今のマシンでないので何もしない）。NBT は前の世代のまま | — | しない | `ServerMachines.saveForUnload`、`Machine.stopLocked` |
+| S08×E01 | Q を立てて待つ（`isSettlingForSave` が真。予算 `unloadWaitBudgetMillis`）。起動が終われば S09 の行。終わらなければ `KILL_TRANSIENT` で写し、理由 `BOOTING`（次は冷えた起動） | — | `KILL_TRANSIENT` → `Captured`（`BOOTING`） | `ServerMachines.saveForUnload`・`anySettling`、`Machine.captureCopyAttempt` |
+| S09×E01 | Q を立て、TRANSIENT なら予算まで待ち、`KILL_TRANSIENT` で写す（TRANSIENT・UNSAVEABLE のプロセスは写しの中で殺し、`KILLED` 節に書く。ADR 0086）。予約の世代を NBT に載せて `isUnsaved`。外して OFF | —（真のまま） | `KILL_TRANSIENT` → `Captured` | `ServerMachines.saveForUnload`、`CaseBlockEntity.captureAndSubmit`・`adoptPendingSave` |
+| S10×E01 | `rebootRequested` だけなら待つ。`rebootNotified`（遅らせている間を含む）なら待たない。写しの理由は `REBOOT_PENDING`（次は冷えた起動） | — | `KILL_TRANSIENT` → `Captured`（`REBOOT_PENDING`） | 同上、`Machine.isSettlingForSave` |
+| S11×E01 | 写す前に知らせを待たずにそろえる: 外して OFF（`quiet`。`setChanged` を呼ばずチャンクに `isUnsaved`） | 偽 | しない | `ServerMachines.settleStopped`、`ComputerCase.settleStoppedMachine` |
+| S12×E01 | 同じくそろえる: 原因を出し（`MachineSlot.reportCrash`）、外して ERROR（CRASHED） | 偽 | しない（`Declined`） | 同上 |
+
+待ち・取り出しの間に S11・S12 になった台は、取り出しの後にもう一度そろえる（`saveForUnload` の後ろの `settleStopped`）。自動保存の Q は、アンロードが引き継ぐ（`AutosaveRotation.remove` → `close`）。
+
+### E02 チャンクが FULL でなくなった
+
+スレッド: M（`ServerTickEvent.Post`。1 tick に最低 1 チャンク、あとは時間のある間）。E01 と同じ手順を `adopt = false` で回し、その後に `chunkDemoted` で外す。ブロックエンティティは残るので、索引・追跡には残す。
+
+| マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| S01×E02, S02×E02 | 何もしない（マシンも順番待ちもない） | — | しない | `ServerMachines.saveForDemotion` |
+| S03×E02 | `poweredOn` が真（`isRestorePending` 真）なら、`chunkDemoted` で印を下ろして OFF。claim の待ちは続く。確定しても FULL でなければ順番待ちに入れず（`offerRestoreAfterClaim`）、FULL に戻ったときに E03 | — | しない | `CaseBlockEntity.chunkDemoted`・`offerRestoreAfterClaim` |
+| S04×E02 | 順番待ちから外して OFF（FULL でないチャンクにマシンを作らない） | — | しない | `ServerMachines.saveForDemotion`、`CaseBlockEntity.chunkDemoted` |
+| S05×E02〜S12×E02 | E01 と同じ（S05〜S07 は取り出さずに外して取り消す、S08〜S10 は写す、S11・S12 はそろえる）。違いは、書いた世代を NBT に載せるのは**完了を受け取ってから**（E09。規則 5）で、チャンクの印は `markDemotedChunkUnsaved`（holder の `wasAccessibleSinceLastSave` も立て直す。#761） | E01 と同じ | E01 と同じ | `ServerMachines.saveForUnload`・`markDemotedChunkUnsaved`、`CaseBlockEntity.chunkDemoted` |
+
+#132 の「チャンクの外での休止」とは別物（今はマシンを外す。空けておく行）。
+
+### E03 チャンクが FULL に戻った
+
+スレッド: M（`ServerTickEvent.Post` の先頭）。
+
+| マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| S01×E03 | 何もしない（電源が切れている） | — | しない | `ComputerCase.beginRestore` |
+| S02×E03 | `poweredOn` が真（#808 の UNAVAILABLE）なら S04。偽なら何もしない | — | しない | `ServerMachines.restorePromotedCase` |
+| S03×E03 | 何もしない（確定のときに `offerRestoreAfterClaim` が入れる） | — | しない | `ServerMachines.restorePromotedCase`（`isClaimDeferred`） |
+| S04×E03 | 何もしない（もう順番待ち） | — | しない | `ComputerCase.beginRestore` |
+| `onLoad` の前のケース（全状態） | 何もしない。`onLoad`（E04）が入れる（#653） | — | しない | `ServerMachines.restorePromotedCase`（`isLoadedOnServer`） |
+| S05×E03〜S12×E03 | 起きない（FULL でなくなったときに E02 がマシンを外している。下がって同じ tick に戻ったときは、E02 の側が FULL を見て何もしない） | — | — | `ServerMachines.saveForDemotion` |
+
+### E04 ケースの読み込み・設置
+
+スレッド: M。読み込まれた直後のケースにはマシンがないので、元の状態は「アンロード済み」か「新しく置いた」だけ。
+
+| マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| S01×E04 | 新しく置いた・`PoweredOn` 偽のケース。claim（ID があれば）を通し、S01 のまま | NBT の値（偽） | しない | `CaseBlockEntity.onLoad`・`claimIdentity` |
+| S04×E04（読み込みの結果） | `PoweredOn` 真で、claim がその場で決まった（`KEPT`・`TAKEN_OVER`・`NEW_ID_*`）。順番待ちに積む | NBT の値（真） | しない | `ComputerCase.loadPoweredOn`・`beginRestore`、`ServerMachines.offerRestore` |
+| S03×E04（読み込みの結果） | claim が `owner.bin` の読みを待つ。`poweredOn` が真なら順番待ちの印（RUNNING の表示）だけ立て、列には積まない | NBT の値 | しない | `CaseBlockEntity.resolveClaim`（`claimOrDefer`） |
+| S05×E04〜S12×E04 | 起きない（読み込んだばかりのケースにマシンはない。動いている台が `/data merge` で ID を得たときの claim は E19） | — | — | — |
+
+### E05 待っていた claim の確定
+
+スレッド: M（tick の始め、`processCompletions` の後）。読みは W か先読みのスレッド。
+
+| マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| S03×E05 | claim を当てる（`identity`・`lastClaim`）。電源が入っていてチャンクが FULL なら S04。そうでなければ S01（電源が入っていれば FULL に戻ったときに E03） | — | しない | `CaseBlockEntity.onDeferredClaim`・`applyClaim`・`offerRestoreAfterClaim` |
+| 待ちでなくなった・消えた・アンロード済みのケース | 索引から外して捨てる | — | しない | `CaseBlockEntity.onDeferredClaim` |
+| S01×E05, S02×E05, S04×E05〜S12×E05 | 起きない（claim を待っているのは S03 だけ） | — | — | — |
+
+### E06 サーバーの停止
+
+スレッド: M。`ServerStoppingEvent` は `saveAllChunks` の前。待ちは全台でまとめて最大 `stopQuiesceMillis`、書き込みは W で、`drainSaves` が列の空くのを最大 `writerFlushMillis` 待つ（規則 3）。取り出した台は `ServerStoppedEvent` まで Q のまま（取り出し済み）。
+
+| マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| S01×E06, S02×E06 | 何もしない。claim の予約した印（`markChangedLater`）があれば先に流す（#762） | — | しない | `ServerMachines.flushChangedLater` |
+| S03×E06 | 何もしない（取り出すと新しい ID を振って元の状態を失う。#869） | — | しない（`Declined`） | `CaseBlockEntity.captureAndSubmitAttempt` |
+| S04×E06 | 何もしない。NBT は前の世代と `PoweredOn` 真のまま、次の起動で戻す | — | しない | `ServerMachines.saveForStop` |
+| S05×E06, S06×E06, S07×E06 | 取り出さない。NBT は前の世代を指したまま。`onServerStopped` の `MachineManager.shutdown` で閉じる（復元は取り消し） | — | しない | `ServerMachines.saveForStop` |
+| S08×E06 | Q を立てて待ち、終わらなければ `BOOTING` で写す | — | `KILL_TRANSIENT` → `Captured` | `ServerMachines.saveForStop` |
+| S09×E06 | Q を立てて待ち、`KILL_TRANSIENT` で写す。書き終わってから世代を進め、チャンクに印（FULL なら `setChanged`、FULL でなければ `isUnsaved`。#653） | — | `KILL_TRANSIENT` → `Captured` | `ServerMachines.saveForStop`・`drainSaves`・`markChunkUnsaved` |
+| S10×E06 | `REBOOT_PENDING` で写す（`rebootNotified` なら待たない） | — | `KILL_TRANSIENT` → `Captured` | 同上 |
+| S11×E06, S12×E06 | 写す前と後にそろえる（`settleStoppedForStop`。FULL なら `setChanged`、FULL でなければ `quiet` と `markChunkUnsaved`） | 偽 | しない | `ServerMachines.settleStoppedForStop` |
+
+取り出しの後に `ChunkUnloadDrain.drainAll` がアンロードの列を流す（#540。流れたアンロードは E07）。
+
+### E07 停止の後に来る `ChunkEvent.Unload`
+
+| マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| S08×E07〜S10×E07（取り出し済み） | 取り出し直さない。NBT がまだ古い世代を指していれば `isUnsaved` を付ける | — | しない | `ServerMachines.saveForUnload`（`isCaptured`） |
+| S01×E07〜S07×E07, S11×E07, S12×E07 | E01 と同じ（取り出し済みでない台。S11・S12 は E06 でそろえ済みなので外すだけ） | E01 と同じ | E01 と同じ | `ServerMachines.saveForUnload` |
+
+### E08 自動保存
+
+スレッド: M（周期は仮 6,000 tick。tick ごとの書き込みの予算 `autosaveWritesPerTick`）。取り出しは L、書き込みは W。周期に入れるのは、マシンがあって `isRestoring` でない台だけ。GameTest のサーバーでは切る。
+
+| マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| S01×E08〜S04×E08 | 周期に入れない（マシンなし） | — | しない | `ServerMachines.autosaveTick` |
+| S05×E08, S06×E08, S07×E08 | 周期に入れない（`isRestoring`）。周期の途中でこの状態の台が来ても、取り出しは `Declined`（0 として外す） | — | `Declined` | `ServerMachines.autosaveTick`、`Machine.captureCopyAttempt` |
+| S08×E08 | Q を立てても READY にならず、`autosaveQuiesceTicks` を過ぎて飛ばす（前の世代を残す。次の周期の先頭へ） | — | 写さない | `AutosaveRotation.tick` |
+| S09×E08（READY） | 予算の中で `SKIP_IF_TRANSIENT` で写す。完了を受け取ってから世代を進め `setChanged`（E09） | — | `Captured` | `ServerMachines.writeIfReady`、`AutosaveCapture.writeOrNotReady` |
+| S09×E08（READY を見た後の一瞬の TRANSIENT） | 取り出しが `Transient` → `NOT_READY`、`hitWindow` を立てて次の tick に取り直す。延ばすのは合計 `autosaveQuiesceTicks` まで、使い切ったら飛ばす（#1035・#1098） | — | `Transient` | `AutosaveCapture.writeOrNotReady`、`AutosaveRotation.tick` |
+| S09×E08（TRANSIENT・UNSAVEABLE） | READY にならなければ飛ばす（前の世代を残す）。UNSAVEABLE の台は自動保存では書かない（下の「決めたこと（細部）」） | — | 写さない | `AutosaveRotation.tick` |
+| S10×E08 | TRANSIENT のまま飛ばす | — | 写さない | 同上 |
+| S11×E08, S12×E08 | 呼ばない（知らせは同じ tick の `MachineManager.tick` で先に届き、ケースが外す。届く前に周期に入っていた台は、S11 は READY なら写すが電源は次の tick に切れる、S12 は `Declined`） | 次の tick に偽 | S11: 写しうる、S12: `Declined` | `ComputerCase.onMachineStateChanged` |
+
+### E09 書き込みの完了
+
+スレッド: M（tick の始めと `drainSaves`）。書き込みは W。
+
+| マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| 全状態 × E09（W あり） | 完了の ID が今の ID でなければ採らない。ID が違う（振り直し）なら世代を比べずに採る。同じ ID なら大きい世代だけ採る（ADR 0084 の「完了の扱い」）。採ったら `setChanged`、FULL でないチャンクなら `isUnsaved`。失敗なら NBT は前の世代のまま（warn）。最後の予約なら W を下ろす | — | — | `ServerMachines.processCompletions`、`CaseBlockEntity.onSaveCompleted` |
+| 壊したケース × E09 | 数えるだけ | — | — | `ServerMachines.processCompletions` |
+
+### E10 電源ボタン
+
+スレッド: M。電力の有無は今は常に「ある」（#128）。
+
+| マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| S01×E10, S02×E10 | `turnOn`: 部品がそろっていればマシンを作り、結線してから `boot` → S08。足りなければ S02（`MISSING_PARTS`）。マシンを作れなければ S02（`UNAVAILABLE`）。起動するプレイヤーの言語を覚える（#661） | 作れたら真、部品不足なら偽 | — | `ComputerCase.turnOn`・`load`、`CaseWiring.connect` |
+| S03×E10 | 効かない（ID のないまま動かさない。#869） | — | — | `CaseBlockEntity.pressPowerButton` |
+| S04×E10 | `status` が RUNNING なので `turnOff`: 印を下ろして OFF | 偽 | — | `ComputerCase.turnOff`（**食い違い D2**: 列から外さない） |
+| S05×E10〜S10×E10 | `turnOff`: 外して閉じる（`stop` が起動・再起動・復元を取り消す）、結線を外す、OFF | 偽 | — | `ComputerCase.turnOff`、`MachineSlot.removed` |
+| S11×E10, S12×E10 | ケースがまだ外していなければ `status` は RUNNING なので `turnOff`（S12 も ERROR でなく OFF になる。後で届く知らせは外したマシンのもので捨てる） | 偽 | — | 同上、`ManagedHost`（`released`） |
+
+### E11 `reboot` の求め
+
+スレッド: P（L の中）。
+
+| マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| S09×E11 | 求めの印を立てて止める（STOPPING）→ S10。init が動いた時間を数える（ADR 0635） | — | — | `Machine.reboot` |
+| S10×E11 | 重ねた求め。予定は変えず、借りも増やさない | — | — | `Machine.maybePostRebootLocked` |
+| S11×E11 | まれ（止まりかけのプロセスが割り込みの前に呼んだ）。受け付けて S10（STOPPED の知らせを受けても、`isRebootPending` なので外さない） | — | — | `Machine.reboot`、`ComputerCase.onMachineStateChanged` |
+| S12×E11 | 断る（CRASHED） | — | — | `Machine.reboot` |
+| S01×E11〜S08×E11 | 起きない（マシンがない、`quiesce` で止まっている（S05〜S07）、ゲストのプロセスがまだない（S08）） | — | — | — |
+
+### E12 再起動の通知と、起動ループの待ちの期限
+
+スレッド: 通知の印は P か B（L）、配りと期限は M。
+
+| マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| S10×E12 | 全プロセスが止まったら `rebootNotified` を立て、遅らせなければ通知を積む。遅らせるなら `rebootDueTick` を置き、期限に `wakeDeferredReboot` が積む。配ると `onRebootRequested` → `boot(lastBootConfig)` → S08（戻した台の再起動・冷えた起動も、復元の求めの `BootConfig`） | — | — | `Machine.maybePostRebootLocked`・`wakeDeferredReboot`、`MachineHost.onRebootRequested` |
+| S10×E12（外した後） | 外したマシンの通知は捨てる（起動し直さない） | — | — | `ManagedHost.onRebootRequested` |
+| そのほかの状態 × E12 | 起きない（`stop`・`boot`・`coldBootAfterRestore` が印と期限を下ろす） | — | — | `Machine.stop`・`boot` |
+
+### E13 init の終了・`poweroff`
+
+スレッド: P（L）→ 知らせは M。
+
+| マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| S09×E13 | 全プロセスを止めて STOPPED → S11。次の tick の知らせで、ケースが外して OFF・結線を外す（#640）→ S01 | 偽 | — | `Machine.checkAllDoneLocked`、`ComputerCase.onMachineStateChanged` |
+| S11×E13（保存の経路が先に来た） | 知らせを待たずに `settleStoppedMachine` が同じ後始末をする（STOPPING も通す）。後で届く知らせは捨てる | 偽 | しない | `ComputerCase.settleStoppedMachine` |
+| S10×E13 | `reboot` の後に init が自分で終わっただけなら、求めの印が残り再起動が続く（外さない） | — | — | `ComputerCase.onMachineStateChanged`（`isRebootPending`） |
+| S05×E13〜S07×E13 | 起きない（`quiesce` でプロセスが動かない。復元は STOPPED からしか受け付けず、その間 `setStateLocked` を呼ばないので、STOPPED の知らせは出ない） | — | — | `Machine.restore`・`stopLocked` |
+| S01×E13〜S04×E13, S08×E13, S12×E13 | 起きない（init が動いていない・CRASHED は抜けない） | — | — | — |
+
+`onMachineStateChanged` は STOPPED で `isBooting`・`isRebootPending` だけを見て、`settleStoppedMachine` は加えて `isRestoring` を見る。上の S05〜S07 のとおり、復元の途中に STOPPED の知らせは出ないので、結果は同じ。
+
+### E14 起動の失敗
+
+スレッド: B → 知らせは M。
+
+| マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| S08×E14 | コンソールに理由を書き、STOPPED のまま知らせる。ケースが外して ERROR（`BOOT_FAILED`）、結線を外す（#641）→ S02。電源ボタンの起動・再起動・冷えた起動のどれでも同じ | 偽 | — | `BootSequence`、`ComputerCase.onMachineBootFailed` |
+| S08×E14（知らせの前に保存の経路） | `settleStoppedMachine` が「ゲストが止めた」と同じに外し、表示は OFF になる（見分ける印は足さない。ADR 0085 の追記（#698）） | 偽 | しない | `ComputerCase.settleStoppedMachine` |
+| S08×E14（知らせの前にもう起動し直した） | 外さない | — | — | `ComputerCase.onMachineBootFailed`（`isRunningOrBooting`） |
+| `stop` で取り消した起動 | 知らせは出ない | — | — | `BootSequence` |
+| そのほかの状態 × E14 | 起きない（起動中でない） | — | — | — |
+
+### E15 カーネルの不整合（CRASHED）
+
+スレッド: P か B（L）→ 知らせは M。
+
+| マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| S05×E15 | 後段の失敗だけがここに来る（E23） | 偽 | — | `Machine.completeRestore` |
+| S07×E15〜S11×E15 | CRASHED → S12。次の tick の知らせで、ケースが外して ERROR（CRASHED）→ S02。原因は 1 台につき 1 回だけ出す | 偽 | 以後は `Declined` | `Machine.inconsistencyLocked`、`ComputerCase.onMachineStateChanged` |
+| S12×E15（知らせの前に保存の経路） | `settleStoppedMachine` が先に外す（`MachineSlot.reportCrash`） | 偽 | しない | `ComputerCase.settleStoppedMachine` |
+| S01×E15〜S04×E15, S06×E15 | 起きない（マシンがない・表が空） | — | — | — |
+
+### E16 プレイヤーがブロックを壊す・爆発
+
+スレッド: M。削除は W の列の仕事（同じ ID の書き込みの後に走る。規則 7）。権限のない人の破壊は `BreakEvent` で止まり、持ち主のあるケースは爆発で壊れない（ADR 0131）。
+
+| マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| S01×E16, S02×E16, S04×E16〜S12×E16 | 今の ID（`currentIdentity`。W があれば予約の ID）のディレクトリを消す。続く `setRemoved` で外して閉じる（S05〜S07 は復元を取り消す） | —（ブロックごと消える） | しない | `CaseBlock.playerWillDestroy`・`onBlockExploded`、`CaseBlockEntity.deleteSaves`・`setRemoved` |
+| S03×E16 | ID が未確定なので消さない（**食い違い D3**）。claim の待ちを取り消す | — | しない | `CaseBlockEntity.deleteSaves` |
+
+### E17 そのほかの `setRemoved`
+
+スレッド: M。
+
+| マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| 全状態 × E17 | 取り出さずに外して閉じる（復元の途中なら取り消す）。ディレクトリは消さない（運んだ先が `TAKEN_OVER` で引き取る。残りは E26）。順番待ち・claim の待ちを外す | — | しない | `CaseBlockEntity.setRemoved`、`ComputerCase.removed` |
+
+### E18 部品・ディスクを抜く・挿す
+
+スレッド: M（`Machine.disksChanged` は L）。`status` が RUNNING のときだけ見る。
+
+| マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| S01×E18, S02×E18, S03×E18（電源オフ） | 何もしない（足りない部品の表示も変えない） | — | — | `ComputerCase.partsChanged` |
+| S03×E18（電源あり）, S04×E18 | マシンがないので部品だけを見る。起動に要る部品が抜けたら印を下ろして S02（`MISSING_PARTS`）。ディスクは見ない（順番が来たときの用意で決まる） | 抜けたら偽 | — | `ComputerCase.partsChanged`（**食い違い D2**: 列から外さない） |
+| S05×E18〜S07×E18 | 復元が頼るディスクが抜けたら止める → S02（`MISSING_PARTS`、`STORAGE` を含む）。そのほかは予約に記録して続ける（ADR 0056） | 止めたら偽 | — | `Machine.disksChanged` |
+| S08×E18〜S10×E18 | 起動に要る部品・`/`・`/home` のディスク（起動の途中ならそれが頼るディスク）が抜けたら止めて S02（`MISSING_PARTS`）。そのほかのディスクは `/mnt` から外す・挿したら自動マウント。同じディスクの挿し直しでは止めない | 止めたら偽 | — | 同上、`ComputerCase.partsChanged` |
+| S11×E18, S12×E18 | ケースがまだ外していなければ同じ判定（止めると表示は `MISSING_PARTS`） | 止めたら偽 | — | 同上 |
+
+### E19 持ち主の変更（`owner.bin` の epoch）
+
+ここでの「持ち主」は `owner.bin` の持ち主（位置）と epoch（ADR 0081 の「マシンの ID と持ち主」）。スレッド: 判定は M、`owner.bin` の読み書きは W（規則 7a）。
+
+| マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| 読み込み（E04・E05）× `KEPT`・`TAKEN_OVER` | その ID の世代から戻す（`TAKEN_OVER` は epoch + 1 の `owner.bin` を W に積む。待たない） | — | — | `MachineSaveStore.claim`・`claimOrDefer` |
+| 読み込み × `NEW_ID_*` | 新しい UUID。振った直後（世代 0）に順番が来たら冷えた起動（E21）。その後に書いた世代があれば戻す | — | — | `CaseBlockEntity.startRestore`（`lastClaim.isNewId`） |
+| S08×E19〜S10×E19（ID のない台に `/data merge` で ID を足した） | その場で同期の claim（規則 7a の例外）。マシンは止めない | — | — | `CaseBlockEntity.resolveClaim`（`computer.machine != null`） |
+| `identity` のある台 × `/data merge` | 確定した ID は変えない（debug でログ）。次の `saveAdditional` が上書き | — | — | `CaseBlockEntity.loadAdditional` |
+| 書くとき × 持ち主・epoch が合わない | 新しい UUID に振り直して書く（`reassigned`）。完了は E09 の「ID が違う」で採る | — | — | `MachineSaveStore.write`・`submit` |
+
+マシンの状態（S05〜S12）は、どれでも変えない。
+
+### E20 持ち主の変更（プレイヤーの権限）
+
+| マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| 全状態 × E20 | 状態は変えない。マシンがあれば公平の組を差し替える（ADR 0738）。`setChanged` | — | — | `CaseBlockEntity.playerAccess`（setter）、`Machine.updateFairnessKey` |
+
+### E21 復元の順番が来た
+
+スレッド: M（tick の始め。1 tick に `restoresPerTick` 台まで）。書き込みの終わりは待たずに確かめる（`MachineSaveStore.awaitRestorable(id, 0)`）。
+
+| マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| S04×E21（その ID の書き込みが終わっていない） | 後回し。`restoreWriteWaitMillis`（仮 2 秒）を過ぎたら `writesTimedOut` で始める（下の行の冷えた起動。`WRITES_PENDING`） | — | — | `RestoreQueue.tick` |
+| S04×E21（保存元あり） | マシンを作り `Machine.restore` → S05 | 真 | — | `CaseBlockEntity.startRestore`、`ComputerCase.startRestore`、`Machine.restore` |
+| S04×E21（保存元なし: ID がない・新しい ID の世代 0・書き込みの期限切れ、または `restore` が断った） | `onReady` で結線してから `boot` → S08（冷えた起動。`NO_IDENTITY`・`NEW_ID`・`WRITES_PENDING` の場面。**食い違い D1**: 理由が知らせに出ない） | 真 | — | `ComputerCase.startRestore` |
+| S04×E21（部品が足りない） | S02（`MISSING_PARTS`） | 偽 | — | `ComputerCase.load` |
+| S04×E21（用意・マシンを作る処理が投げた） | 印を下ろして S02（`UNAVAILABLE`）。積み直さない（#785・#808） | —（真のまま） | — | `ComputerCase.abandonRestore`・`load`、`RestoreQueue.tick` |
+| 順番待ちでない台 × E21 | 何もしない（**食い違い D2** で列に残った台もここ） | — | — | `CaseBlockEntity.startRestore`（`isRestorePending`） |
+
+### E22 復元の前段の成否
+
+スレッド: B（外）。モジュールの読み込みは起動用のスレッドを持たずに待つ（#577）。
+
+| マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| S05×E22（成功） | 後段へ（E23） | — | — | `MachineRestore.run` |
+| S05×E22（失敗） | 作ったものを返し、`restoringValue` を下ろして `coldBootPending` を立て、COLD_BOOT（理由つき）を積む → S06 | — | — | `Machine.restoreFellBack` |
+| S05×E22（取り消し: `stop`・`close`） | 作ったものを返す。CANCELLED を積む（`StateChanged` は出さない）。台は外された後 | — | — | `Machine.stopLocked` |
+| S06×E22（配る前の取り消し） | 配るときに CANCELLED に替える（#576） | — | — | `Machine.postRestoreFinishedLocked` |
+
+前段の失敗の理由（`ColdBootCause`。コードの順。E21 の場面の 3 つを含めて 15 種）:
+
+| 理由 | 場面 | 出す場所 |
+| --- | --- | --- |
+| `NO_IDENTITY` | 電源は入っていたが ID がない | E21（D1: 今は値を出さない） |
+| `NEW_ID` | claim が新しい ID を振った直後 | E21（D1） |
+| `WRITES_PENDING` | その ID の書き込みが期限までに終わらない | E21（D1） |
+| `NO_GENERATION` | 戻せる世代がない（規則 9） | `MachineRestore` |
+| `MOD_VERSION` | MOD の版が違う（ADR 0088。要約のログ） | `MachineRestore` |
+| `KILLED_SECTION` | `KILLED` 節の理由が 0 以外（`BOOTING`・`REBOOT_PENDING`・`INIT_KILLED`） | `MachineRestore` |
+| `UNREADABLE` | 読めない・壊れている・差分の基準がない | `MachineRestore` |
+| `MODULE_MISSING` | モジュールが置き場にない | `MachineRestore` |
+| `MODULE_MISMATCH` | モジュールのハッシュ・変換器の版が合わない | `MachineRestore` |
+| `UNSUPPORTED_PROCESS` | 戻せないプロセス（p1 でない層・入口と状態の組・BLOCKING のドライバー。p2 は #269） | `MachineRestore` |
+| `NO_LIVE_INIT` | init が終わっている・表にない | `MachineRestore` |
+| `MOUNT` | 根・`/home`・イメージが開けない、`/tmp` の節がない | `MachineRestore` |
+| `NO_MEMORY` | RAM の勘定が断った | `MachineRestore` |
+| `RESTORE_FAILED` | そのほか（インスタンスを作り直せない・内部の例外・読み込みが混み続けた） | `MachineRestore` |
+| `OVER_LIMIT` | 設定・部品で上限（プロセスの数・RAM）を下げた後で、保存データが収まらない（#719。要約のログ） | `MachineRestore` |
+
+### E23 復元の後段の成否
+
+スレッド: B（L）。
+
+| マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| S05×E23（成功） | 表に入れ、RUNNING、`restored` イベント（ADR 0087）、RESTORED を積む → S07 | — | — | `Machine.completeRestore`・`installRestoredLocked` |
+| S05×E23（失敗） | CRASHED にし、知らせは送らない。作ったものは B が外で `discard`。半端な表は巻き戻さない（#671・#696）→ S12 | 次の tick に偽 | 以後は `Declined` | `Machine.completeRestore`・`endUnadoptedRestoredProcessesLocked` |
+| S05×E23（取り消し済み） | 表に入れない（`false`） | — | — | `Machine.completeRestore` |
+
+### E24 復元の終わりの知らせ
+
+スレッド: M（通知の列）。知らせは `close` の後も配られるので、受け手は今のマシンかを確かめる。
+
+| マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| S07×E24（RESTORED、今のマシン） | `onReady` で結線（画面の大きさがコンソールに入る）→ 実行していないデバイスの呼び出しを回し直す → `finished` → `restoreHandle` を閉じて S09。表にない挿さったディスクを自動マウント | — | — | `ComputerCase.startRestore`（`RestoreListener`）、`Machine.redispatchRestoredDeviceCalls`・`postRestoreFinishedLocked` |
+| S06×E24（COLD_BOOT、今のマシン） | `onReady` で結線 → `coldBootAfterRestore`（`INIT_KILLED` ならコンソールに知らせ。ADR 0086）→ S08 | — | — | `Machine.coldBootAfterRestore` |
+| `onReady` が投げた | 後の手順（回し直し・冷えた起動・`finished`）は必ず走らせ、例外は `Machine` が受け手の失敗としてログに出す（#677） | — | — | `ComputerCase.RestoreSteps` |
+| 今のマシンでない・CANCELLED | 何もしない（`finished` だけ） | — | — | `ComputerCase.startRestore` |
+
+### E25 異常終了の後の起動（書きかけの世代）
+
+スレッド: 読み込みは E04・E21 と同じ。置き場の判定は B（前段）と W。
+
+| マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| S04×E25（NBT の世代のファイルがある） | ふつうの復元（E21） | — | — | `MachineSaveStore.restorableGeneration` |
+| S04×E25（NBT の世代のファイルがない。アンロードで予約を載せた後に落ちたなど） | それより小さい世代のうちディスクにある最大のものから戻す（warn）。なければ `NO_GENERATION` で冷えた起動 | — | — | `MachineSaveStore.restorableGeneration`（規則 9） |
+| S04×E25（`owner.bin` を書く前に落ちた） | 次の読み込みで同じ claim の判定に戻る | — | — | `MachineSaveStore.claim` |
+| 全状態 × E25（残った `*.tmp`） | このサーバーで初めて書くディレクトリで、書く前に消す | — | — | `SaveWriter`（規則 8） |
+| S01×E25・S04×E25（`PoweredOn` が古い） | 電源を切った後のチャンクの NBT がディスクに行く前に落ちると、前の値（真）と前の世代に戻る（ADR 0085 の「失う場面」） | 前の値 | — | `CaseBlockEntity.loadAdditional` |
+| 全状態 × E25（ディスクの中身） | ディスクはその場で書いたもの、プロセスは世代に戻る（上の「原則」） | — | — | — |
+
+### E26 掃除（ADR 0564）
+
+スレッド: 判定は M（サーバーの起動から仮 600 tick 後に 1 回と、OP のコマンド）、調べと削除は W。
+
+| マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| S01×E26〜S12×E26 | 読み込まれたケースの ID は「このサーバーで見た ID」（S03 は claim の待ちの表で見る）なので候補にならない。状態は変えない | — | — | `SaveCleanup.judge`（`seenThisSession`） |
+| 読み込まれていない台 | `owner.bin` の位置のチャンクに同じ ID のケースがなければ、猶予（仮 7 日）と安全の上限の後に消す | — | — | `SaveCleanup.judge`、`MachineSaveStore.deleteUnreferenced` |
+
+### E27 デバイスのつなぎ替え
+
+スレッド: M（tick の終わり）。
+
+| マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| S08×E27, S09×E27, S10×E27 | 隣と中継の候補を引き直してつなぐ（`isRunningBootingOrRebooting`。#626） | — | — | `CaseWiring.rewire`・`wantsRewire` |
+| S05×E27, S06×E27, S07×E27 | 見送る（結線はまだマシンにつないでいない）。知らせの `onReady` で `CaseWiring.attach` がつなぐ（E24） | — | — | `CaseWiring.wantsRewire`、`ComputerCase.startRestore` |
+| S11×E27, S12×E27 | 見送る（止まっている。外したら結線も外す） | — | — | `CaseWiring.wantsRewire` |
+| S01×E27〜S04×E27 | 見送る（マシンがない） | — | — | `CaseWiring.rewire` |
+
+## 決めたこと（細部）
+
+- **「持ち主の変更」は 2 つに分けた**: `owner.bin` の epoch（E19。マシンの ID が変わりうる）とプレイヤーの権限の持ち主（E20。状態を変えない）。Issue の「持ち主の変更」はどちらとも読めるため
+- **自動保存は READY の台だけを書く**: `AutosaveRotation` は handle の判定が READY の台だけを書き、UNSAVEABLE の台は `autosaveQuiesceTicks` の後に飛ばす（前の世代を残す）。`Machine.captureCopyAttempt` の「`SKIP_IF_TRANSIENT` でも UNSAVEABLE のプロセスは写しの中で殺す」枝は、今の本番の呼び手からは通らない（呼ぶのは自動保存だけで、その前に READY を確かめる）。動いている台の自動保存の世代で、待機点にいないブロッキング型のプロセスが殺されて戻るより、前の世代が残るほうが失うものが少ないので、この振る舞いを表とする
+- **CRASHED と S11 の間の 1 tick**: 知らせはケースに次の `MachineManager.tick` で届く。自動保存はその tick の後に回るので、S12 は `Declined`、S11 は READY なら写しうる（電源はその tick のうちに切れるので、次の読み込みでは戻されない）。アンロード・FULL でなくなった・停止は `settleStoppedMachine` で先にそろえる
+- `ComputerStatus`・`ComputerError` は保存しない。S02 はアンロードで OFF に戻る（`PoweredOn` が真の #808 の台だけは、次の読み込みで復元し直す）
+
+## 空けておく行
+
+ステージ1の外で状態や事象を足すもの。今は行の ID だけを取っておき、マスは書かない。
+
+| ID | 何 | 今あるコードの断片 |
+| --- | --- | --- |
+| S13・E28 | 電力不足（#128）。状態 S13（`ComputerStatus.NO_POWER`）と、事象 E28「電力が尽きた」 | `ComputerStatus.NO_POWER`、`ComputerCase.powerLost`（動いていれば外して `poweredOn` 偽）、`ComputerCase.load` の `hasPower`。接続層は `hasPower` を常に `true` で渡し、`powerLost` を呼ばない |
+| E29 | チャンクの外での休止（#132） | なし。今は E01・E02 でマシンを外す |
+| E30 | チャンクローダー（#133） | なし。強制読み込みのチャンクは E01・E02 が来ないので、停止（E06）と自動保存（E08）だけが書く |
+
+## 1.20.1
+
+1.20.1（Forge）には、ケースのブロックも、マシン・電源・保存の一式もない（`platform-forge-1.20.1/src/main` は設定・ログの橋渡し・スモークテストだけ）。この表の全マスは 1.21.1 NeoForge のもの。
+#224 で移植するときは、この表と同じ経路（`ComputerCase`・`AutosaveCapture`・`RestoreQueue`・`MachineSaveStore`）を通し、表のマスごとに同じ振る舞いにする（ADR 0081 の追記（#1035）と同じ）。
+
+## 今の実装と食い違うマス
+
+直さずに一覧にし、Issue にした（どれも「依存: #1188」。保存形式は変えない）。
+
+| ID | マス | 今の振る舞い | 表の想定 | Issue |
+| --- | --- | --- | --- | --- |
+| D1 | S04×E21（保存元なし） | ID がない・新しい ID の世代 0・書き込みの期限切れで冷えた起動にするとき、接続層は `ComputerCase.startRestore` で直に `boot` する。`ColdBootCause` の `NO_IDENTITY`・`NEW_ID`・`WRITES_PENDING` はどこからも出ず、`RestoreListener` も呼ばれない（数え口は `restoreFallbacks` でなく `restoresColdStart`） | ADR 0085 の表どおり、この 3 つも冷えた起動の理由として知らせ・ログ・数え口に出る | #1221 |
+| D2 | S04×E10、S04×E18 | `turnOff`・`partsChanged`（と `powerLost`）は `isRestorePending` を下ろすが、`RestoreQueue` から外さない。残った台は順番が来たとき何もしないが、その tick の `restoresPerTick` の枠を 1 つ使う | 印を下ろす経路は、列からも外す（`RestoreQueue.remove` の KDoc の「電源を切った」） | #1222 |
+| D3 | S03×E16 | claim の待ちの間に壊すと、ID が未確定（`currentIdentity` が `null`）なのでディレクトリを消さない（後で掃除が拾う） | プレイヤーの破壊・爆発は、そのケースのディレクトリを消す（ADR 0081） | #1223 |
+
+## 比べた案
+
+- **状態の直積の表**: `MachineState` 4 × 旗 × 電源 × 復元の段 × 保存の段は、起きない組がほとんどで読めず、#1189 で全マスを回せない。採らない
+- **20 列近い 1 枚の表**: 事象ごとの小さな表のほうが、マスごとに実装の場所と根拠を書ける。採らない
+- **ADR 0081・0085 の本文を書き換える**: 追記の多い ADR に要約を書き足さない（決定 11）。冒頭からこの ADR にリンクするだけにした
