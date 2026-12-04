@@ -45,6 +45,9 @@ import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 class AsyncFuelTest {
     private val limit = Duration.ofSeconds(120)
 
+    /** `pauseAll` が止まるまで待つ上限（保険。CI の負荷で落ちないよう長く取る）。tick のループの待ちはこれより長くする */
+    private val pauseAllLimitMs = 60_000L
+
     private fun resource(name: String): ByteArray =
         requireNotNull(javaClass.getResourceAsStream("/kibicomputers/wasm/$name")) { "$name がリソースにない" }.use { it.readBytes() }
 
@@ -366,7 +369,7 @@ class AsyncFuelTest {
                     if (counted && countedByWaker && armed.compareAndSet(true, false)) {
                         stateAtWake.set(state)
                         // 止まるまでの上限は保険（実行中の側が手持ちのスライスを使い切れば止まる）。CI の負荷で落ちないよう長く取る
-                        pause.set(h.scheduler.pauseAll(60_000))
+                        pause.set(h.scheduler.pauseAll(pauseAllLimitMs))
                         blockingWaitsAtPause.set(h.scheduler.fuelBlockingWaits.get())
                         queuedBlocksAtPause.set(mm.queuedYieldFuelBlockCount)
                         paused.set(true)
@@ -402,7 +405,8 @@ class AsyncFuelTest {
                 val queues0 = m.yieldQueueCount
                 val blocks0 = m.queuedYieldFuelBlockCount
                 h.scheduler.tick()
-                eventuallyDescribe(30_000, { "tick $k: 燃料を使い切らず、一時停止もしない。${describe()}" }) {
+                // 待ちの上限は pauseAll の上限より長く取る。一時停止が遅いときは、pauseAll の失敗（failure）が先に出て原因が分かる
+                eventuallyDescribe(pauseAllLimitMs + 30_000, { "tick $k: 燃料を使い切らず、一時停止もしない。${describe()}" }) {
                     // 一時停止に入った（armed が下りた）後は、一時停止が終わるのを待つ
                     paused.get() || failure.get() != null || (armed.get() && settled())
                 }
