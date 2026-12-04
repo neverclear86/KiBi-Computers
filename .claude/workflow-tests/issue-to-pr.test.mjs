@@ -353,6 +353,34 @@ test('取り込みが Already up to date で CI が通っていれば、マー�
   assert.match(p, /Already up to date で push もせず、先頭のコミットの CI がもう通っていれば、待たずにそのまま手順 4/)
 })
 
+// ---- PR のタイトルは英語の命令形（#1168。squash マージの件名になる） ----
+
+test('PR のタイトルを英語の命令形にする決まりが、実装・PR 作りの段階のプロンプトに入っている（#1168）', async () => {
+  const r = await run()
+  for (const k of ['implement', 'implement-check']) {
+    assert.match(r.promptOf(k), /PR のタイトルは英語の命令形にする（例: `Add VFS path normalization`。日本語にしない。squash マージの件名/, k)
+  }
+})
+
+test('マージの段階は、タイトルが英語かを確かめて直し、件名を固定して squash マージする（#1168）', async () => {
+  const p = (await run()).promptOf('merge')
+  assert.match(p, /PR（#906）のタイトルが英語の命令形かを/)
+  assert.match(p, /`gh pr edit <n> --title "<英語の件名>"`/)
+  assert.match(p, /`gh pr merge 906 --squash --delete-branch --subject "<確かめたタイトル> \(#906\)"`/)
+})
+
+test('スタックのマージの段階は、gh stack merge の前に全段のタイトルを確かめて直す（#1168）', async () => {
+  const r = await run({
+    'stack-detect': [STACK2],
+    'stack-check': [STACK2],
+    'stack-sync': prompt => ({ outcome: 'merged', pushed: true, headSha: 'abc', worktree: prompt.includes('PR #900') ? 'D:/KiBi/.worktrees/issue-338' : 'D:/w/issue-904', summary: 'ok' }),
+  })
+  const m = r.promptOf('stack-merge')
+  assert.match(m, /PR（#900・#906）のタイトルが英語の命令形かを/)
+  assert.match(m, /`gh pr edit <n> --title "<英語の件名>"`/)
+  assert.ok(m.indexOf('--title "<英語の件名>"') < m.indexOf(`\`${STACK_CMD}\` を 1 回だけ`))
+})
+
 test('マージの段階が結果を返さなければ、呼び直さずに人に上がる', async () => {
   const r = await run({ merge: [null] })
   assert.notEqual(r.issue.status, 'merged')
@@ -480,7 +508,7 @@ test('ふつうのマージの指示は、取り込みの前と gh pr merge の�
   const first = p.indexOf(check)
   const second = p.indexOf(check, first + 1)
   assert.ok(first >= 0 && first < p.indexOf('git merge origin/main'))
-  assert.ok(second > first && second < p.indexOf(`\`gh pr merge ${PR} --squash --delete-branch\``))
+  assert.ok(second > first && second < p.indexOf(`\`gh pr merge ${PR} --squash --delete-branch --subject`))
   assert.match(p, /failedStep=labeled/)
   assert.ok(r.schemaOf('merge').properties.failedStep.enum.includes('labeled'))
 })

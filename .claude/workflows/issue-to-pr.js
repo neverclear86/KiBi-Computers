@@ -1069,7 +1069,7 @@ ${failure}
 3. 実装ループ: 実装 → 下の「手元の確認」を、通るまで繰り返す。通しの \`./gradlew build\` と \`runGameTestServer\` は回さない（次の段階が回し、落ちたらこの段階に戻ってくる）。
 4. **/simplify（#1144）**: 手元の確認が通ったら、\`Skill\` ツールで \`simplify\` を呼ぶ。args には「origin/main からの差分（\`git diff origin/main...HEAD\` と、まだコミットしていない変更）を対象にする」と書く。呼べない（ツールがない・中で失敗する）ときは、同じ観点（使い回せる既存のコードがないか、もっと簡単に書けないか、無駄な処理がないか、置き場所が合っているか）で自分で差分を見直して直す。どちらでも、コードを変えたら手元の確認をもう一度通す。どうしたか（呼べたか、何を変えたか）を simplify に書く。${attempt ? '戻された回は、直した差分だけを対象にしてよい。' : ''}
 5. コミットする（英語の命令形のメッセージ）。**push はしない。PR も作らない。** 1 つの Issue を複数の PR に分けない（分けるべき残りがあれば、新しい Issue にして適切な Epic のサブ Issue にし、本文に番号を書く）。PR の base は main にする。まだマージされていない別の PR の変更が要るときだけ、そのブランチから worktree を作り、baseRef にそのブランチ名を入れる（次の段階が、その base で PR を作って Stacked PRs として紐づける。#936）。main なら baseRef=main。
-6. PR のタイトルを prTitle に入れ、本文をリポジトリのルートの \`${bodyFile}\`（worktree の外）に書いて、その絶対パスを prBodyFile に入れる。本文の書き方は SKILL の手順 4 に従う（\`Closes #${info.number}\`、「概要」に実装中に決めた細かい設計（設計メモ）、テスト）。${attempt ? '戻された回は、前の回の本文を、直したことに合わせて書き直す。' : ''}
+6. PR のタイトルを prTitle に入れ（${PR_TITLE_RULE}）、本文をリポジトリのルートの \`${bodyFile}\`（worktree の外）に書いて、その絶対パスを prBodyFile に入れる。本文の書き方は SKILL の手順 4 に従う（\`Closes #${info.number}\`、「概要」に実装中に決めた細かい設計（設計メモ）、テスト）。${attempt ? '戻された回は、前の回の本文を、直したことに合わせて書き直す。' : ''}
 7. 仮素材（テクスチャ・モデル・GUI 画像）を追加したら、#250 の「仮素材の一覧」に追記する。
 
 ${IMPLEMENT_LOCAL_CHECKS}
@@ -1101,7 +1101,7 @@ ${waitNote}
 1. worktree で \`git fetch origin\` し、\`git status --porcelain\` が空で、\`git log --oneline origin/main..HEAD\` にコミットがあることを確かめる。まだコミットしていない変更が残っていれば、直さずに status=check_failed で、failure に「コミットしていない変更が残っている: <ファイル>」と書いて返す。コミットが 1 つもなければ、同じく check_failed で「実装のコミットがない」と書く。
 2. 通しの確認（実装の段階の完了の条件。縮めない）: \`./gradlew build\` を回し、通ったら別の \`./gradlew\` で \`:platform-neoforge-1.21.1:runGameTestServer :platform-forge-1.20.1:runGameTestServer\` を回す。例外は、下の「ビルドに入らないファイルだけの差分」に当たるときだけ。
 3. どれかが落ちたら（依存の取得の失敗・起動の失敗の決まりどおりの回し直しのあとも落ちたら）、直さずに status=check_failed で返す。failure には、落ちたタスク、落ちたテストの名前、原因が分かるエラーの抜粋（コンパイルのエラー、テストの assertion、GameTest の失敗の行。3,000 文字まで）、ログのパスを書く。
-4. 全部通ったら、\`git -C ${wt} push -u origin HEAD\` で push する。PR がもうあれば（\`gh pr list --head <ブランチ> --state open --json number\`）作らずに、その番号を使う。なければ \`gh pr create --base ${base} --head <ブランチ> --title <タイトル> --body-file <本文のファイル>\` で作る。${stackNote}タイトルは${title}、本文のファイルは ${body}。作る前に、本文の末尾に「## 通しの確認（#1144）」として、回したコマンドと結果を足す。マージはしない。
+4. 全部通ったら、\`git -C ${wt} push -u origin HEAD\` で push する。PR がもうあれば（\`gh pr list --head <ブランチ> --state open --json number\`）作らずに、その番号を使う。なければ \`gh pr create --base ${base} --head <ブランチ> --title <タイトル> --body-file <本文のファイル>\` で作る。${stackNote}タイトルは${title}、本文のファイルは ${body}。${PR_TITLE_RULE}。上のタイトルが日本語や命令形でない英語なら、コミットの件名から英語の命令形に直して付ける。作る前に、本文の末尾に「## 通しの確認（#1144）」として、回したコマンドと結果を足す。マージはしない。
 5. status=pr_opened・pr に番号・baseRef に PR の base のブランチ（${base}）を入れて返す。
 
 ${gradleRules(info.number, stage)}
@@ -1447,6 +1447,17 @@ function unpushedMergeStop(branch, srcRef) {
   return `${unpushedCheckStep(branch, srcRef)}外れたコミットがあれば、取り込みも push もマージもせず status=needs_human・failedStep=merge で、理由に「レビューを通っていない、push していないローカルのコミットがある（push すると main に入る）」と、外れたコミットの \`NG\` の行（hash と種類）と件名、「${UNPUSHED_GUIDANCE}」を書く（reset・stash・revert で消さない。人が判断する）。\`NG - list-failed rc=<n>\` だけが出たときは、これに当たらない（外れたコミットではなく、列挙の失敗）。取り込みも push もマージもせず status=needs_human・failedStep=merge で、理由に「push していないコミットの確かめで、コミットの列挙に失敗した（rc=<n>。remote-tracking ref がないか fetch の失敗が原因のことが多い）」と書く（UNPUSHED_GUIDANCE は書かない）。`
 }
 
+// PR のタイトルの決まり（#1168）。squash マージの件名は PR のタイトルになる（`gh pr merge --squash` は件名を指定しない）ので、
+// コミットメッセージと同じに英語の命令形にする（AGENTS.md の「Git」）。本文は日本語のまま
+const PR_TITLE_RULE = 'PR のタイトルは英語の命令形にする（例: `Add VFS path normalization`。日本語にしない。squash マージの件名がそのまま main の履歴に入るため。本文は日本語）'
+
+// マージの前に PR のタイトルが英語かを確かめ、違えば直す手順（#1168）。prs は PR の番号の配列（スタックは全段）。
+// 英語の件名は、その PR の実装のコミットの件名から取る
+function prTitleStep(prs) {
+  const list = prs.map(n => `#${n}`).join('・')
+  return `PR（${list}）のタイトルが英語の命令形かを、それぞれ \`gh pr view <n> --json title --jq .title\` で確かめる（#1168。squash マージの件名になる）。日本語（ひらがな・カタカナ・漢字）を含むか、命令形の英語でなければ、その PR の一番古い実装のコミットの件名（\`git log --format=%s origin/<base>..<ブランチ> | tail -n 1\`。日本語なら、内容を英語の命令形にまとめる）から \`gh pr edit <n> --title "<英語の件名>"\` で直し、取り直して確かめる（PR にコメントはしない）。もう英語なら何もしない`
+}
+
 // PR に needs-human が付いていないかを確かめる手順（#1008）。実行の途中（CI 待ち・レビューのあいだ）に人が付けたラベルで止まる。
 // 入口（選択の段階・prepareResume）では見ているので、穴は途中で付いたものだけ。読むだけなので、確かめてからマージするまでの数秒の窓は残る
 function labelCheckStep(pr, what) {
@@ -1461,7 +1472,7 @@ function mergePrompt(info, impl, note) {
 2. ${mergePushStep(impl.pr, impl.branch)}
 3. \`${ciWatch(impl.pr)}\` で、先頭のコミットの CI がすべて終わって通るのを待つ（pending が残っている間はマージしない。${CI_WATCH_SLICE}）。「通った」は、\`gh pr checks ${impl.pr} --json name,state,bucket\` の全チェックが pass か skipping のとき（必須の \`build\` だけでは決めない）。取り込みが Already up to date で push もせず、先頭のコミットの CI がもう通っていれば、待たずにそのまま手順 4 に進む。通らなければ status=needs_human・failedStep=ci で、落ちたチェックと run の ID を理由に書く。**CI は自分で回し直さない**（\`gh run rerun\` はしない。不安定なテストかどうかは、このスクリプトが別の段階で確かめて、回し直すかを決める）。
    CI の待ちには、下の「CI の待ちの上限」を当てる。待ちをあきらめたら、マージせず status=needs_human・failedStep=ci で、理由に「CI が終わる前に待ちの上限（または接続の失敗）で待つのをやめた」と、まだ終わっていないチェックと run の ID を書く（このスクリプトが別の段階で CI を確かめ直す）。
-4. マージの前に \`gh api repos/${REPO}/pulls/${impl.pr} --jq '{base: .base.ref, stack: .stack}'\` を確かめる。stack が null でないか、base が main でなければ（実装の後でスタックに積まれた、など。#936）、\`gh pr merge\` を実行せず status=needs_human・failedStep=merge で「スタックの PR になっている」と返す。続けて、もう 1 回 ${labelCheckStep(impl.pr, 'マージせず')}（手順 3 の CI の待ちの間に付いたもの）。\`gh pr merge ${impl.pr} --squash --delete-branch\` でマージする。「base branch policy prohibits the merge」で断られたら、\`gh pr view ${impl.pr} --json mergeStateStatus,statusCheckRollup\` で理由を確かめ、CI の待ちが理由なら 3 からもう1回やり直す。2回目も断られたら status=needs_human・failedStep=merge で理由を返す。マージできたら status=merged・failedStep=null。
+4. マージの前に \`gh api repos/${REPO}/pulls/${impl.pr} --jq '{base: .base.ref, stack: .stack}'\` を確かめる。stack が null でないか、base が main でなければ（実装の後でスタックに積まれた、など。#936）、\`gh pr merge\` を実行せず status=needs_human・failedStep=merge で「スタックの PR になっている」と返す。続けて、もう 1 回 ${labelCheckStep(impl.pr, 'マージせず')}（手順 3 の CI の待ちの間に付いたもの）。${prTitleStep([impl.pr])}。そのうえで \`gh pr merge ${impl.pr} --squash --delete-branch --subject "<確かめたタイトル> (#${impl.pr})"\` でマージする（件名を固定する。#1168）。「base branch policy prohibits the merge」で断られたら、\`gh pr view ${impl.pr} --json mergeStateStatus,statusCheckRollup\` で理由を確かめ、CI の待ちが理由なら 3 からもう1回やり直す。2回目も断られたら status=needs_human・failedStep=merge で理由を返す。マージできたら status=merged・failedStep=null。
 
 ${ciWaitRules(impl.pr, 'マージせずに返す（手順 3）。')}`
 }
@@ -1816,7 +1827,7 @@ function stackMergePrompt(info, impl, note, plan) {
 2. ${mergePushStep(impl.pr, impl.branch)}
 3. 全段の PR（${prs}）について、それぞれ \`${ciWatch('<n>')}\` で、先頭のコミットの CI がすべて終わって通るのを待つ（${CI_WATCH_SLICE}下の段に push すると下の段の CI、上の段に push すると上の段の CI が走る。どの段も、pending が残っている間はマージしない。「通った」は、\`gh pr checks <n> --json name,state,bucket\` の全チェックが pass か skipping のとき）。もう通っている段は待たなくてよい。どれかが通らなければ status=needs_human・failedStep=ci で、PR の番号・落ちたチェック・run の ID を理由に書く。**CI は自分で回し直さない**（\`gh run rerun\` はしない）。
    CI の待ちには、下の「CI の待ちの上限」を当てる（\`<n>\` は各段の PR の番号。上限は全段を合わせて測る）。待ちをあきらめたら、マージせず status=needs_human・failedStep=ci で、理由に「CI が終わる前に待ちの上限（または接続の失敗）で待つのをやめた」と、まだ終わっていない PR・チェック・run の ID を書く。
-4. 実行の前に、全段（${prs}）について \`gh pr view <n> --json labels --jq '[.labels[].name]'\` でラベルを確かめる（手順 3 の CI の待ちの間に人が付けたもの。#1008）。どれかの段に \`needs-human\` が付いていれば（人の回答待ち）、マージせず、status=needs_human・failedStep=labeled・labeledPr=<付いていた段のうち一番下の段の PR の番号> で、理由に付いていた段の PR の番号を書いて返す（質問のコメントもラベルの付け外しもしない）。
+4. 実行の前に、${prTitleStep(plan.members.map(m => m.pr))}（\`gh stack merge\` は件名を指定できないので、全段のタイトルを先に直す）。続けて、全段（${prs}）について \`gh pr view <n> --json labels --jq '[.labels[].name]'\` でラベルを確かめる（手順 3 の CI の待ちの間に人が付けたもの。#1008）。どれかの段に \`needs-human\` が付いていれば（人の回答待ち）、マージせず、status=needs_human・failedStep=labeled・labeledPr=<付いていた段のうち一番下の段の PR の番号> で、理由に付いていた段の PR の番号を書いて返す（質問のコメントもラベルの付け外しもしない）。
    付いていなければ、\`${cmd}\` を 1 回だけ実行する（\`--squash\` は必ず付ける。\`--yes\` だけだと前回の方式でマージする）。**\`gh pr merge\`、\`gh api\` の \`PUT .../pulls/<n>/merge\`・\`merge-async\` など、別の口では試さない**（スタックの PR は \`gh pr merge\` では入らず、別の口で通すのは権限の判定の回避になる）。下の段だけの部分マージ（\`gh stack merge <下の段>\`）もしない。
    - ツールの権限の判定で拒否された（コマンドが実行されなかった）ら、ほかの手段を試さず、status=needs_human・failedStep=merge・stackMergeOutcome=permission_denied で返す。reason には、確かめた事実（この木の先頭のコミット、各段の CI の run の ID と結果）を書く。
    - GitHub が断ったら（rebase が要る、チェックが終わっていない、など）、メッセージを確かめる。CI の待ちが理由なら 3 からもう 1 回だけやり直す。それ以外（rebase が要る、など）は、rebase も force push もせず、status=needs_human・failedStep=merge・stackMergeOutcome=github_rejected で、メッセージを理由に書く。
