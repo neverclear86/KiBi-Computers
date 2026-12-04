@@ -1,7 +1,6 @@
 package pro.ikili.kibicomputers.core.kernel
 
 import org.junit.jupiter.api.Assertions.assertEquals
-import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -37,6 +36,7 @@ import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 import java.nio.file.Path
 import java.time.Duration
 import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.jupiter.api.assertTimeoutPreemptively as timeout
@@ -282,13 +282,24 @@ class GcRecountSliceExecTest {
             h.scheduler.hooks.gcRecountSliceWork = null
             h.scheduler.hooks.gcRecountFuel = null
             val restored = h.machine(fuelPerTick = 1_000_000, memoryBytes = 2L shl 20)
-            // 数え直し 1 回の最初の区切りを辿る直前（このフックは数え直し 1 回につき 1 度）に、そのときの gcRecount がまだ 1 区切りも辿っていないかを記録する。
-            // 戻したプロセスが 0 から数え直すなら、戻した後に最初に始まる数え直しは、辿った手間 0 の新しいもの
-            val begunWith = Collections.synchronizedList(ArrayList<Boolean>())
+            // 戻したマシンで辿った区切りが、どれも戻したマシンで始めた数え直しのものかを記録する。duringGcRecount は数え直し 1 回の最初の区切りの
+            // 辿る直前にだけ呼ぶ（そのとき gcRecount はもう置いてある）ので、始めた数え直しを同一性で覚える。afterGcRecountSlice（区切りを辿った後・
+            // gcRecount を外す前。同じプロセスのスレッド）では、辿った区切りの数え直しが覚えたものかを見る。途中の状態を戻して続けると、
+            // その続きの区切りは戻したマシンで始めていない数え直しのものになる（タイミングによらず、辿った区切りごとに確かめる）
+            val begun = Collections.synchronizedSet(Collections.newSetFromMap(IdentityHashMap<Any, Boolean>()))
+            val slices = AtomicInteger()
+            val foreignSlices = AtomicInteger()
             h.scheduler.hooks.duringGcRecount = { m, pid ->
-                if (m === restored) begunWith += m.lock.withLockValue { m.runtimes[pid]?.gcRecount?.run?.lastSliceWork == 0L }
+                if (m === restored) m.lock.withLockValue { m.runtimes[pid]?.gcRecount?.run }?.let { begun += it }
             }
-            val outcomes =Collections.synchronizedList(ArrayList<RestoreOutcome>())
+            h.scheduler.hooks.afterGcRecountSlice = { m, pid, _ ->
+                if (m === restored) {
+                    slices.incrementAndGet()
+                    val run = m.lock.withLockValue { m.runtimes[pid]?.gcRecount?.run }
+                    if (run == null || run !in begun) foreignSlices.incrementAndGet()
+                }
+            }
+            val outcomes = Collections.synchronizedList(ArrayList<RestoreOutcome>())
             val listener = RestoreListener { _, outcome, _ -> outcomes += outcome }
             val boot = BootConfig.builder().addBootDisk("none").build()
             assertTrue(restored.restore(RestoreRequest(RestoreSource(store, written.identity.id, written.identity.generation), boot, listener)))
@@ -298,15 +309,12 @@ class GcRecountSliceExecTest {
                 outcomes.isNotEmpty()
             }
             assertEquals(listOf(RestoreOutcome.RESTORED), outcomes.toList())
-            // 戻した知らせは通知の列で配るので、その時にはもう戻したプロセスが動き出し、ワーカーの上で新しく数え直していることがある
-            // （そのときは gcRecount があり、thread も立っている）。戻した途中の状態なら、スレッドを持たずに待っている
-            assertFalse(parked(Run(h, restored, r.pid)), "途中の状態を戻した")
             runToEnd(Run(h, restored, r.pid))
             assertEquals(ProcessState.EXITED, restored.stateOf(r.pid))
             assertEquals(0, restored.lock.withLockValue { restored.kernel.processes[r.pid]?.exitCode })
-            // 戻した後に数え直しを始めていて（途中から続けたのではない）、始めた時点で途中の状態はなかった
-            assertTrue(begunWith.isNotEmpty(), "戻した後に 0 から数え直していない")
-            assertTrue(begunWith.first(), "戻した後の最初の数え直しが、辿った手間 0 の新しいものでない")
+            // 戻した後に数え直していて、辿った区切りはどれも戻したマシンで 0 から始めた数え直しのもの（途中の状態を戻して続けたのではない）
+            assertTrue(slices.get() > 0, "戻した後に数え直していない")
+            assertEquals(0, foreignSlices.get(), "戻した後に、始めていない（戻した途中の状態の）数え直しの区切りを辿った")
         }
     }
 

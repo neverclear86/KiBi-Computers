@@ -703,8 +703,9 @@ class AsyncifyLivenessTest {
             "call" to "$makeExn (local.set ${'$'}e) (call ${'$'}inner) (drop (local.get ${'$'}e)) (i32.const 7) i32.add",
             "call_indirect" to "$makeExn (local.set ${'$'}e) (call_indirect (type ${'$'}v_i) (i32.const 0)) (drop (local.get ${'$'}e)) (i32.const 7) i32.add",
             "call_ref" to "$makeExn (local.set ${'$'}e) (call_ref ${'$'}v_i (ref.func ${'$'}inner)) (drop (local.get ${'$'}e)) (i32.const 7) i32.add",
-            // 燃料の確かめを畳んだ loop の場所（#338）で exnref が生きている形（止まりうる import への call がなく、燃料切れの待ち点だけをまたぐ）
-            "folded_fuel_check" to "$makeExn (local.set ${'$'}e) (call ${'$'}wait) (loop) (drop (local.get ${'$'}e)) (i32.const 7) i32.add",
+            // 燃料の確かめを畳んだ loop の場所（#338）で exnref が生きている形（exnref は止まりうる import への call の後で作るので、
+            // その call はまたがず、loop の先頭の燃料切れの待ち点だけをまたぐ）
+            "folded_fuel_check" to "(call ${'$'}wait) $makeExn (local.set ${'$'}e) (loop) (drop (local.get ${'$'}e)) (i32.const 7) i32.add",
             "operand" to "(call ${'$'}wait) $makeExn (loop) (drop) (i32.const 7) i32.add",
         )
         for ((name, body) in shapes) {
@@ -721,12 +722,16 @@ class AsyncifyLivenessTest {
 
     @Test
     fun `畳んだ燃料の確かめの場所で exnref が死んでいる形は段1で読み込め、生きている形は断られる`() {
-        // 畳んだ確かめ（loop の先頭）の待ち点でだけ exnref の生死が違う 2 つの形（#1152）。死んでいる形は巻き戻しの出口で null にして積む
+        // 畳んだ確かめ（loop の先頭）の待ち点でだけ exnref の生死が違う 2 つの形（#1152）。死んでいる形は巻き戻しの出口で null にして積む。
+        // loop のない形を基準にして、loop の先頭の確かめが畳んだ確かめになっていることを、畳んだ確かめの数の差で確かめる
+        // （モジュールのほかの場所（関数の入口など）の確かめを畳んだかどうかに左右されない）
+        val noLoop = transformStage1(exnModule("$makeExn (local.set ${'$'}e) (call ${'$'}wait) (drop (local.get ${'$'}e)) (i32.const 7) i32.add"))
         val dead = exnModule("$makeExn (local.set ${'$'}e) (call ${'$'}wait) (drop (local.get ${'$'}e)) (loop) (i32.const 7) i32.add")
         val result = transformStage1(dead)
-        assertTrue(result.foldedChecks > 0, "燃料の確かめを畳んでいない")
+        assertEquals(noLoop.foldedChecks + 1, result.foldedChecks, "loop の先頭の燃料の確かめを畳んでいない")
         assertNull(WitTool.validate(result.bytes))
-        val live = exnModule("$makeExn (local.set ${'$'}e) (call ${'$'}wait) (loop) (drop (local.get ${'$'}e)) (i32.const 7) i32.add")
+        // 生きている形は dead と loop の位置だけが違い、loop を除くと noLoop（読み込める）になる。断るのは loop の先頭の畳んだ確かめのため
+        val live =exnModule("$makeExn (local.set ${'$'}e) (call ${'$'}wait) (loop) (drop (local.get ${'$'}e)) (i32.const 7) i32.add")
         val e = assertThrows<AsyncifyUnsupported> { transformStage1(live) }
         assertTrue(e.message!!.contains("null を許さない exnref を、燃料切れで止まりうる待ち点をまたいで持つ"), e.message)
     }
