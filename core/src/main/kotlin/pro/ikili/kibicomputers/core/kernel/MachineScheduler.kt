@@ -948,7 +948,8 @@ public class SchedulerConfig private constructor(builder: Builder) {
     /**
      * [programCacheEntries] で残すものの、重さ（`Program.cacheWeight`）の合計の上限（仮: 32 MiB。#37）。
      * core モジュールの重さは読み込む前の WASM のバイト数。コンポーネントは、燃料の計測コードを挿入した後の中の core モジュールの
-     * バイト数の合計 ＋ モジュール数 × 64 KiB ＋ 計画の項目数 × 256 の見積もり（#687）
+     * バイト数の合計 ＋ モジュール数 × 64 KiB ＋ 計画の項目数 × 256 の見積もり（#687）。どちらも、インタプリタで動く関数が持ち続ける
+     * 命令の列の見積もり（`WasmModule.retainedCodeBytes`。#1129）を足す
      */
     public val programCacheBytes: Long = builder.programCacheBytes
 
@@ -1049,7 +1050,8 @@ public class SchedulerConfig private constructor(builder: Builder) {
 
         /**
          * 使われていなくても残す、読み込んだ実行ファイルの重さの合計（1 以上）。core モジュールは読み込む前のバイト数、
-         * コンポーネントは中の core モジュールの大きさと数、計画の大きさからの見積もり（`Program.cacheWeight`）
+         * コンポーネントは中の core モジュールの大きさと数、計画の大きさからの見積もり。どちらも、インタプリタで動く関数が持ち続ける
+         * 命令の列の見積もりを足す（`Program.cacheWeight`。#1129）
          */
         public fun programCacheBytes(value: Long): Builder = apply {
             require(value >= 1) { "programCacheBytes は 1 以上" }
