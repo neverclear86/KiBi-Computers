@@ -26,12 +26,15 @@ import pro.ikili.kibicomputers.core.runtime.validation.ParseHeapWork.Reader
  * その組の名前 1 つごとに、その種類で入れた名前の数を写すと数える（多めに数える）。名前のない組（数 0）は Endive が組を作らないので数えない。
  *
  * 並びは名前のセクション 1 つごとに作り直す（Endive も `NameCustomSection.parse` を名前のセクションごとに呼ぶ）。同じ id の部分セクションが
- * 繰り返されたときは、同じ並びに足していく（Endive と同じ）。Endive がその場で止まるところ（部分セクションの大きさが残りを超える、名前の大きさが負、
- * 読み切れない、2 つ目のモジュールの名前）で数えるのをやめる。名前の大きさと中身のヒープは [ParseHeapWork] が数えるので、ここでは数えない。
+ * 繰り返されたときは、同じ並びに足していく（Endive と同じ）。Endive がその場で止まるところ（部分セクションの大きさが残りを超える、
+ * 部分セクションの大きさが負で、中身を読む id か、戻り先が名前のセクションの頭より前、名前の大きさが負、読み切れない、2 つ目のモジュールの名前）で
+ * 数えるのをやめる。部分セクションの大きさが負（u32 で 2^31 以上）で、知らない id（4・10・12 以上）なら、Endive は止まらずに読む位置を `pos + size` へ
+ * 戻して読み続ける（`NameCustomSection.slice` は `limit`・`position` を呼ぶだけ）。同じ名前を何度も読み直し、終わらないこともあるので、写しの数は
+ * 上界にならない。この形は数えずに、[ParseHeapWork.BACKWARD_MESSAGE] で断る（正しいモジュールには現れない。[ParseHeapWork.nameSubsection]）。名前の大きさと中身のヒープは [ParseHeapWork] が数えるので、ここでは数えない。
  *
  * 結果はバイト列だけで決まる（時間で分岐しない）。数えに使う状態は呼び出しの中のローカルだけで、名前の数に比例する確保はしない。
  *
- * Endive を上げたら、`NameCustomSection.java` の `parse`・`oneLevelParse`・`twoLevelParse`・`oneLevelStore`・`twoLevelStore`・`binarySearch` を
+ * Endive を上げたら、`NameCustomSection.java` の `parse`・`slice`・`oneLevelParse`・`twoLevelParse`・`oneLevelStore`・`twoLevelStore`・`binarySearch` を
  * 読み直し、この数え方と ADR 0048 の「名前のセクションの写しの上限（#1128）」を直す。
  */
 internal object NameSectionWork {
@@ -44,21 +47,25 @@ internal object NameSectionWork {
      * [bytes]（WASM のコアモジュール）を Endive が parse するときに、名前のセクションの名前を並びに入れて写す参照の数の上界。
      * [max] を超えたところで数えるのをやめ、超えた値を返す
      */
-    fun estimate(bytes: ByteArray, max: Long = Long.MAX_VALUE): Long {
+    fun estimate(bytes: ByteArray, max: Long = Long.MAX_VALUE): Long = run(bytes, max).total
+
+    private fun run(bytes: ByteArray, max: Long): Work {
         val w = Work(max)
         try {
             scan(bytes, w)
         } catch (e: Exceeded) {
             // 超えた値は w.total
         }
-        return w.total
+        return w
     }
 
     /** [bytes] の見積もりが [max] を超えれば断る。[stage] は、どの段のバイト列か（元のバイト列なら空）をメッセージに足す */
     @Throws(WasmLoadException::class)
     fun check(bytes: ByteArray, max: Long, stage: String = "") {
-        if (estimate(bytes, max) <= max) return
+        val w = run(bytes, max)
         val at = if (stage.isEmpty()) "" else "（$stage）"
+        if (w.backward) throw WasmLoadException(ParseHeapWork.BACKWARD_MESSAGE + at)
+        if (w.total <= max) return
         throw WasmLoadException(
             "WASM の構造が上限を超える、または壊れている: 名前のセクション（name）の名前の番号が昇順に並んでいない。名前を 1 つ入れるたびに並びを写すので、" +
                 "写す量の見積もりが上限 $max を超える$at（名前の数の 2 乗に比例する。デバッグ情報を除いてビルドするか、名前を番号の順に並べる）",
@@ -94,16 +101,14 @@ internal object NameSectionWork {
 
     /** 名前のセクション 1 つ（Endive の `NameCustomSection.parse`）。並びの状態はここで作り、このセクションの中だけで使う */
     private fun nameSection(s: Reader, w: Work) {
+        val start = s.pos
         val oneLevel = Array(ONE_LEVEL.size) { Sorted() }
         val locals = Groups()
         val labels = Groups()
         var moduleName = false
         while (s.pos < s.end) {
             val id = s.u8()
-            val size = s.u32().toInt()
-            if (size < 0 || size > s.end - s.pos) throw Malformed()
-            val sub = Reader(s.bytes, s.pos, s.pos + size)
-            s.pos += size
+            val sub = ParseHeapWork.nameSubsection(s, start, id) ?: w.backward()
             when (id) {
                 0 -> {
                     if (moduleName) throw Malformed() // duplicate module name
@@ -202,6 +207,15 @@ internal object NameSectionWork {
     /** 数えた写しの数。[max] を超えたら [Exceeded] で止める（桁あふれさせない） */
     private class Work(val max: Long) {
         var total = 0L
+
+        /** 部分セクションの大きさが負で、Endive が読む位置を前へ戻した（[ParseHeapWork.nameSubsection]）。写しの数は上界にならないので、超えた値にして止める */
+        var backward = false
+
+        fun backward(): Nothing {
+            backward = true
+            total = if (max == Long.MAX_VALUE) Long.MAX_VALUE else max + 1
+            throw Exceeded()
+        }
 
         fun add(n: Long) {
             if (n <= 0) return

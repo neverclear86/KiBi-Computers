@@ -195,19 +195,116 @@ class NameSectionWorkTest {
         assertEquals(1001L, NameSectionWork.estimate(wasm, 1000))
     }
 
+    /** 名前のセクションの中身を、Endive の `NameCustomSection.parse` に渡す（止まれば例外） */
+    private fun endiveParse(content: WasmBin): NameCustomSection = NameCustomSection.parse(content.toByteArray())
+
+    private fun assertEndiveStops(content: WasmBin, message: String) {
+        assertThrows<RuntimeException>(message) { endiveParse(content) }
+    }
+
+    /** 名前のセクションの中身（部分セクションに分けていないバイト列）だけのモジュール */
+    private fun rawNameModule(content: WasmBin): ByteArray = WasmBin.module(0 to WasmBin().u(4).bytes("name".toByteArray()).bin(content))
+
+    /** u32 で、int の -[k] になる値 */
+    private fun negative(k: Int): Long = 0x1_0000_0000L - k
+
+    /** id と大きさだけの（中身のない）部分セクション。[size] は u32 の値 */
+    private fun rawSub(id: Int, size: Long): WasmBin = WasmBin().b(id).u(size)
+
     @Test
-    fun `Endiveが止まるところで数えるのをやめる`() {
+    fun `Endiveが止まるところで数えるのをやめ、止まることをEndiveで確かめる`() {
         val n = 100
         val tail = 1 to oneLevel(descending(n))
+        val all = n.toLong() * (n - 1) / 2
         // 2 つ目のモジュールの名前（duplicate module name）の後は読まない
+        assertEndiveStops(content(0 to WasmBin().u(0), 0 to WasmBin().u(0), tail), "2 つ目のモジュールの名前")
         assertEquals(0L, NameSectionWork.estimate(nameModule(0 to WasmBin().u(0), 0 to WasmBin().u(0), tail)))
-        assertEquals(n.toLong() * (n - 1) / 2, NameSectionWork.estimate(nameModule(0 to WasmBin().u(0), tail)))
+        assertEquals(all, NameSectionWork.estimate(nameModule(0 to WasmBin().u(0), tail)))
         // 名前の大きさが負なら止まる（そこまでの分だけ）
-        val negative = WasmBin().u(3).u(2).u(0).u(1).u(0).u(0).u(0xFFFF_FFFFL)
-        assertEquals(1L, NameSectionWork.estimate(nameModule(1 to negative, tail)))
+        val negativeName = WasmBin().u(3).u(2).u(0).u(1).u(0).u(0).u(0xFFFF_FFFFL)
+        assertEndiveStops(content(1 to negativeName, tail), "名前の大きさが負")
+        assertEquals(1L, NameSectionWork.estimate(nameModule(1 to negativeName, tail)))
         // 部分セクションの大きさが残りを超えれば止まる
-        val broken = WasmBin.module(0 to WasmBin().u(4).bytes("name".toByteArray()).bin(content(tail)).b(1).u(1000))
-        assertEquals(n.toLong() * (n - 1) / 2, NameSectionWork.estimate(broken))
+        val broken = content(tail).b(1).u(1000)
+        assertEndiveStops(broken, "大きさが残りを超える")
+        assertEquals(all, NameSectionWork.estimate(rawNameModule(broken)))
+    }
+
+    @Test
+    fun `部分セクションの大きさが負で、中身を読むidか、戻り先が頭より前なら、Endiveも止まるので、そこで数えるのをやめて断らない`() {
+        val n = 100
+        val tail = 1 to oneLevel(descending(n))
+        val all = n.toLong() * (n - 1) / 2
+        // 中身を読む id（空の slice を読んで止まる）。戻り先は頭より後ろ
+        for (id in intArrayOf(0, 1, 2, 3, 5, 6, 7, 8, 9, 11)) {
+            val c = content(tail).bin(rawSub(id, negative(3))).bin(content(tail))
+            assertEndiveStops(c, "id $id")
+            val module = rawNameModule(c)
+            assertEquals(all, NameSectionWork.estimate(module), "id $id")
+            assertDoesNotThrow("id $id") { NameSectionWork.check(module, all) }
+            assertDoesNotThrow("id $id") { ParseHeapWork.check(module, ModuleLimits.DEFAULT.maxParseHeapBytes) }
+        }
+        // 戻り先が名前のセクションの中身の頭より前なら、知らない id でも `limit` が止まる
+        for (id in intArrayOf(4, 10, 12, 255)) {
+            val c = rawSub(id, negative(100)).bin(content(tail))
+            assertEndiveStops(c, "頭より前 id $id")
+            val module = rawNameModule(c)
+            assertEquals(0L, NameSectionWork.estimate(module), "id $id")
+            assertDoesNotThrow("id $id") { NameSectionWork.check(module, 0) }
+            assertDoesNotThrow("id $id") { ParseHeapWork.check(module, ModuleLimits.DEFAULT.maxParseHeapBytes) }
+        }
+    }
+
+    /**
+     * 知らない id（[id]）の部分セクションの中に、名前 [n] 個の降順の部分セクションを置き、その後ろに、大きさが負で中の部分セクションの頭へ戻る
+     * 同じ id の部分セクション（6 バイト）を置いた、名前のセクションの中身。戻った先の部分セクションの大きさは末尾まで（戻り先から先は 1 回で読み終わる）
+     */
+    private fun backwardContent(id: Int, n: Int): WasmBin {
+        val body = oneLevel(descending(n)).toByteArray()
+        val trailer = 6
+        val inner = WasmBin().b(1).u((body.size + trailer).toLong()).bytes(body)
+        val innerSize = inner.toByteArray().size
+        return WasmBin().b(id).u(innerSize.toLong()).bin(inner).bin(rawSub(id, negative(innerSize + trailer)))
+    }
+
+    @Test
+    fun `部分セクションの大きさが負で、知らないidなら、Endiveは位置を戻して読み続けるので、数えずに断る`() {
+        for (id in intArrayOf(4, 10, 12, 255)) {
+            // Endive は止まらずに、戻った先の名前を読む（外側の知らない id の部分セクションの中は読み飛ばしているので、戻らなければ名前は 0 個）
+            assertEquals(10, endiveParse(backwardContent(id, 10)).functionNameCount(), "id $id")
+            val module = rawNameModule(backwardContent(id, 10))
+            assertEquals(Long.MAX_VALUE, NameSectionWork.estimate(module), "id $id")
+            assertEquals(1001L, NameSectionWork.estimate(module, 1000), "id $id")
+            val limits = ModuleLimits.DEFAULT
+            for (stage in listOf("", "燃料の計測コードの挿入の後")) {
+                val at = if (stage.isEmpty()) "" else "（$stage）"
+                val e1 = assertThrows<WasmLoadException> { NameSectionWork.check(module, limits.maxNameSectionWork, stage) }
+                assertEquals(ParseHeapWork.BACKWARD_MESSAGE + at, e1.message, "id $id")
+                val e2 = assertThrows<WasmLoadException> { ParseHeapWork.check(module, limits.maxParseHeapBytes, stage) }
+                assertEquals(ParseHeapWork.BACKWARD_MESSAGE + at, e2.message, "id $id")
+            }
+            assertThrows<WasmLoadException> { ModulePrescan.check(module, ModuleLimits.DEFAULT, null) }
+        }
+    }
+
+    @Test
+    fun `名前の降順の部分セクションを知らないidで包み、負の大きさで戻る形は、parseに入る前に断る`() {
+        // 名前 40 万個（約 1.6 MB）。包まない同じ並びは写しの見積もりが 8 × 10^10 で断られる。包んでも、Endive が戻って読む名前の分の見積もりと
+        // 写しの見積もりのどちらも上界にならないので、数えずに断る（parse に入れば数秒かかる）
+        val n = 400_000
+        val module = rawNameModule(backwardContent(4, n))
+        assertTrue(module.size <= ModuleLimits.DEFAULT_MAX_BYTES, "${module.size} バイト")
+        assertEquals(ParseHeapWork.BACKWARD_MESSAGE, assertThrows<WasmLoadException> { ModulePrescan.check(module, ModuleLimits.DEFAULT, null) }.message)
+        val plain = nameModule(1 to oneLevel(descending(n)))
+        assertEquals(n.toLong() * (n - 1) / 2, NameSectionWork.estimate(plain))
+    }
+
+    @Test
+    fun `自分の頭へ戻る21バイトのモジュールは、構造の確認が断る（Endiveのparseは終わらない）`() {
+        // 名前のセクションの中身は `04 FA FF FF FF 0F`（id 4、大きさ -6）。読んだ後の位置 6 から 6 戻って 0 に戻り、同じ部分セクションを読み続ける
+        val module = rawNameModule(rawSub(4, negative(6)))
+        assertEquals(21, module.size)
+        assertEquals(ParseHeapWork.BACKWARD_MESSAGE, assertThrows<WasmLoadException> { ModulePrescan.check(module, ModuleLimits.DEFAULT, null) }.message)
     }
 
     /** 呼ばれた回数を数える時計（時間切れにはしない） */
