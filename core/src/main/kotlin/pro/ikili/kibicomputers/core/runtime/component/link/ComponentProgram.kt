@@ -92,7 +92,7 @@ internal class ComponentProgram private constructor(
          * 5. ランタイムに読み込ませる（パース・検証・コンパイル。各モジュール 1 回だけ）
          *
          * [requireWaitPoints] が偽で変換をかけられなかったときは、理由をログに出す（同じコンポーネントでは 1 回だけ。[WaitPointRejectionLog]）。
-         * `BLOCKING` のコンポーネントは待つ間スレッドを持ち、`maxBlockingProcesses`（1 台・全体）に数えられるので、運用の側から原因を追えるようにする。
+         * `BLOCKING`（テスト専用。#1182）のコンポーネントは待つ間スレッドを持ち、ブロッキング型の枠（1 台・全体）に数えられるので、原因を追えるようにする。
          * [requireWaitPoints] が真なら、ログは出さず、理由は例外で呼んだ側に返す（p1 の `Program.loadMetered` と同じ。#367・#844）。
          *
          * 燃料の挿入と変換の順は p1 と同じ（[Instrumentation]。#341）。燃料切れの待ち点（`kibi.async_fuel`）で巻き戻すときは、
@@ -310,13 +310,13 @@ internal abstract class ComponentOnceLog {
  * コンポーネントを待機点に変換できなかった（[ComponentProgram.waitPointRejection]）ときの、理由のログ（#757）。
  * `requireWaitPoints` で読む `exec` の道（#844）では断るので出さない。直接の読み込み（テストなど）の道だけで出る。
  *
- * 変換できなかったコンポーネントは `BLOCKING` で動き、待つ間スレッドを持つ。スレッドは `maxBlockingProcesses`（1 台・サーバー全体。ADR 0263）に
- * 数えられ、超えると子の `spawn` が `NFILE` になるので、運用の側から原因（どの core モジュールの、どの関数か）を追えるように出す。
- * 同じコンポーネントでは 1 回だけ出す（[ComponentOnceLog]）
+ * 変換できなかったコンポーネントは `BLOCKING`（テスト専用。#1182）で動き、待つ間スレッドを持つ。スレッドはブロッキング型の枠
+ * （`MachineConfig.maxBlockingProcesses`・`SchedulerConfig.maxBlockingProcesses`。ADR 0263）に数えられ、超えると子の `spawn` が `NFILE` になるので、
+ * 原因（どの core モジュールの、どの関数か）を追えるように出す。同じコンポーネントでは 1 回だけ出す（[ComponentOnceLog]）
  */
 internal object WaitPointRejectionLog : ComponentOnceLog() {
     override fun message(key: String, reason: String): String =
-        "WASM コンポーネント $key は待機点に変換できないので、待つ間スレッドを持つ（`maxBlockingProcesses` に数える）: $reason"
+        "WASM コンポーネント $key は待機点に変換できないので、待つ間スレッドを持つ（ブロッキング型の枠に数える）: $reason"
 }
 
 /**
@@ -324,8 +324,8 @@ internal object WaitPointRejectionLog : ComponentOnceLog() {
  * 理由のログ（#803。p1 の `pro.ikili.kibicomputers.core.kernel.process.FuelYieldRejectionLog` に当たる）。
  * [WaitPointRejectionLog]（`BLOCKING` に落ちた理由）とは別に出す。
  *
- * 段2に落ちたモジュールの中で燃料が尽きると、待機点型のプロセスでも燃料を待つ間スレッドを持つ（`maxBlockingProcesses` には数えない）ので、
- * 運用の側から原因を追えるように出す。同じコンポーネントでは 1 回だけ出す（[ComponentOnceLog]）
+ * 段2に落ちたモジュールの中で燃料が尽きると、待機点型のプロセスでも燃料を待つ間スレッドを持つ（ブロッキング型の枠には数えない。
+ * 決まりは ADR 1182）ので、運用の側から原因を追えるように出す。同じコンポーネントでは 1 回だけ出す（[ComponentOnceLog]）
  */
 internal object FuelYieldRejectionLog : ComponentOnceLog() {
     override fun message(key: String, reason: String): String =

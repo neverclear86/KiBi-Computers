@@ -126,6 +126,8 @@ descriptor の `mutate-directory` は `get-flags` で返すだけでなく、確
 
 追記（#760）: #269 でコンポーネントのプロセスを保存するときは、`HostResourceTable.initialCwd` も保存する。保存しないと、戻した後に今の cwd で決め直され、`get-environment` の `PWD` と `initial-cwd` が起動時の値から変わる。
 
+追記（#1183）: p1 との差は、この ADR の「カーネルへの写し方」の各節に散らばっている。ADR 1183 で `docs/syscalls/{ja,en}/p2-p3.md` の「p1 との差」の表にまとめたので、今は表を正とする。この ADR の各節は経緯として残す。
+
 ## 制約と残り
 
 - `WasiP2Driver` は、コンポーネントを待機点に変換できれば `WAIT_POINT` で動き、待っている間スレッドを持たない（#757。ADR 0757）。`kibi:device` の `invoke`、`kibi:process` の `spawn`・`spawn-with-handles` も #800 から巻き戻して待つ（`HostWait.UNWIND`。ADR 0800）ので、これらを import するものも `WAIT_POINT` で動く。ホストの関数に、巻き戻せない待ち（`BLOCK`）はもうない。`BLOCKING` に残るのは、ゲスト側の作りで待機点に変換できないもの（#801）。

@@ -80,6 +80,7 @@
 - `kibi:process` の `spawn`・`spawn-with-handles` は、変換できないコンポーネントの子で `no-exec` を返す（今までは `BLOCKING` の枠が尽きていれば `nfile`、でなければ動いた）。init がそうなら `INIT_NOT_EXECUTABLE` で、コンソールに理由が出る（p1 と同じ道）。
 - 保存形式には触れない（コンポーネントは `UNSAVEABLE`）。改ざんされた保存データが変換できないコンポーネントを指していれば、復元は `MODULE_MISMATCH` の冷えた起動になる（今までも冷えた起動で、原因の種類が変わるだけ）。
 - `maxBlockingProcesses` の設定は消さない（p1 の `asyncifyExecutables = false` などでまだ使う。消すかは #251 と合わせた別の task）。
+- 追記（#1182）: この決定は変わった。ブロッキング型はテスト専用になり、本番では何も数えていなかったので、コンフィグの 3 項目（`scheduler.maxBlockingProcesses`・`scheduler.maxBlockingProcessesPerOwner`・`machine.maxBlockingProcesses`）は外した（`SchedulerConfig`・`MachineConfig` のフィールドはテストのために残す）。燃料待ちでスレッドを持つ待ちの決まり（数える上限を足さない理由を含む）は ADR 1182。
 
 ## テスト
 
