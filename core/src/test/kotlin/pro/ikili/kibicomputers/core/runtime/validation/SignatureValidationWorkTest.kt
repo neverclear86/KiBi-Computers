@@ -278,23 +278,130 @@ class SignatureValidationWorkTest {
         assertDoesNotThrow { Program.loadMetered(runtime, module(8, 1000), ModuleLimits.DEFAULT) }
     }
 
+    /** 1 つずつのグループの struct の鎖 %a ← %b ← %c ← %s（深さ 3）と [extra] の型。本体は `unreachable` の後に `local.set 0` を [times] 回 */
+    private fun localSets(local: String, extra: String, times: Int) = wat(
+        """
+        (module
+          (type %a (sub (struct (field i32) (field i32) (field i32) (field i32))))
+          (type %b (sub %a (struct (field i32) (field i32) (field i32) (field i32))))
+          (type %c (sub %b (struct (field i32) (field i32) (field i32) (field i32))))
+          (type %s (sub %c (struct (field i32) (field i32) (field i32) (field i32))))
+          $extra
+          (func (export "f") (local $local)
+            unreachable
+            ${"(local.set 0) ".repeat(times)}))
+        """.trimIndent(),
+    )
+
     @Test
-    fun `比べの手間のある具体的な型を期待する値の確かめは、比べの重みを足す`() {
-        // 1 つずつのグループの struct（相手がいる）と鎖の深さ 3。local.set は (ref null %s) を期待する
-        fun module(local: String, times: Int) = wat(
+    fun `構造で等しい別の型がある具体的な型を期待する値の確かめは、比べの重みを足す`() {
+        // %s2 は %s と構造で等しい（別のグループ）。%s を期待する比べは、canonicallyEquivalent で別のグループを構造で比べうる
+        val equal = "(type %s2 (sub %c (struct (field i32) (field i32) (field i32) (field i32))))"
+        fun diff(local: String) = work(localSets(local, equal, 2)) - work(localSets(local, equal, 1))
+        assertEquals(0L, diff("i32"))
+        assertTrue(diff("(ref null %s)") > 1, "${diff("(ref null %s)")}")
+    }
+
+    @Test
+    fun `構造で等しい別の型がない型を期待する値の確かめは、下にある鎖の長さだけを数える（#1118）`() {
+        fun diff(local: String) = work(localSets(local, "", 2)) - work(localSets(local, "", 1))
+        // %s の下には型がない（比べが成功するのは番号が同じときだけ）
+        assertEquals(0L, diff("(ref null %s)"))
+        // %a の下には深さ 3 の鎖がある（親を 3 段たどれば届く。4 段で 1）
+        assertEquals(1L, diff("(ref null %a)"))
+    }
+
+    @Test
+    fun `構造で等しい別のグループの型どうしを何度も比べる正しいモジュールは、予算で断る（#1118）`() {
+        // 1 つずつのグループの A_k = struct { (ref null A_{k-1}) × 2 } と、同じ形の B_k。B_12 の値を A_12 のローカルに入れるたびに、
+        // Endive は canonicallyEquivalent で 2^12 ほどの段を比べる（成功する比べ）
+        fun types(name: String) = (0..12).joinToString(" ") { i ->
+            val fields = if (i == 0) "(field i32)" else "(field (ref null %$name${i - 1})) ".repeat(2)
+            "(type %$name$i (struct $fields))"
+        }
+        fun module(param: String, times: Int) = wat(
             """
             (module
-              (type %a (sub (struct (field i32) (field i32) (field i32) (field i32))))
-              (type %b (sub %a (struct (field i32) (field i32) (field i32) (field i32))))
-              (type %c (sub %b (struct (field i32) (field i32) (field i32) (field i32))))
-              (type %s (sub %c (struct (field i32) (field i32) (field i32) (field i32))))
-              (func (export "f") (local $local)
-                unreachable
-                ${"(local.set 0) ".repeat(times)}))
+              ${types("a")} ${types("b")}
+              (func (export "f") (param (ref null $param)) (local (ref null %a12))
+                ${"(local.set 1 (local.get 0)) ".repeat(times)}))
             """.trimIndent(),
         )
-        assertEquals(0L, work(module("i32", 2)) - work(module("i32", 1)))
-        assertTrue(work(module("(ref null %s)", 2)) - work(module("(ref null %s)", 1)) > 0)
+        assertMessage(rejects(module("%b12", 400)), "関数の型の引数・戻り値とサブタイプの比べの検証の手間")
+        // 同じ型の値を入れるだけなら、番号が同じなので比べない（B_k があって A_12 に等しい型があっても、比べ 1 回の手間の上限には収まる）
+        assertDoesNotThrow { ModulePrescan.check(module("%a12", 1), ModuleLimits.DEFAULT, null) }
+        assertDoesNotThrow { Program.load(runtime, module("%b12", 1), ModuleLimits.DEFAULT) }
+    }
+
+    @Test
+    fun `構造で等しい別の型がない型との食い違いを並べた正しくないモジュールは、検証のなぞりが最初の1回で断る（#1118）`() {
+        // %x と %y は構造で等しくない。食い違う比べは手間の見積もりに数えないが、検証のなぞり（#1037）が最初の 1 回で断る
+        val wasm = wat(
+            """
+            (module
+              (type %x (struct (field i32)))
+              (type %y (struct (field i64)))
+              (func (export "f") (param (ref null %y)) (local (ref null %x))
+                ${"(local.set 1 (local.get 0)) ".repeat(1000)}))
+            """.trimIndent(),
+        )
+        val e = assertThrows<WasmLoadException> { ModulePrescan.check(wasm, ModuleLimits.DEFAULT, null) }
+        assertTrue(e.message!!.startsWith("WASM の検証に通らない: "), e.message)
+    }
+
+    @Test
+    fun `関数の型のサブタイプの確かめは、引数を反変で比べるので、子の引数の型の重みで数える（#1118）`() {
+        // %x は構造で等しい別の型 %x2 がある（比べに手間がかかる）。%leaf は %x の子で、構造で等しい別の型も下の型もない（重み 0）。
+        // F1 <: F0 の確かめは、typeMatches(親の引数 %leaf, 子の引数 %x) の向きなので、期待する型は子の引数 %x
+        val wasm = wat(
+            """
+            (module
+              (type %x (sub (struct (field i32) (field i32) (field i32) (field i32))))
+              (type %x2 (sub (struct (field i32) (field i32) (field i32) (field i32))))
+              (type %leaf (sub %x (struct (field i32) (field i32) (field i32) (field i32) (field i32))))
+              (type %f0 (sub (func (param (ref null %leaf)))))
+              (type %f1 (sub %f0 (func (param (ref null %x))))))
+            """.trimIndent(),
+        )
+        val costs = costsOf(wasm)
+        val x = costs.compareUnits(0)
+        assertTrue(x > 0, "$x")
+        assertEquals(0L, costs.compareUnits(2))
+        val checks = ArrayList<Long>()
+        costs.forEachSubtypeCheck { checks.add(it) }
+        // %leaf <: %x（要素は i32 だけで 0）と %f1 <: %f0（子の引数 %x の重み）
+        assertEquals(listOf(0L, x), checks)
+    }
+
+    @Test
+    fun `struct・arrayのサブタイプの確かめは、要素を親と子の重みの大きい方で数える（#1118）`() {
+        // %x は構造で等しい別の型 %x2 があり（重みが正）、%leaf は %x の子で重み 0。
+        // 子の要素の型の方が重い（%sc・%ac）: 可変の要素は両向きで比べうるので、子の要素 %x の重みで数える（親の %leaf の 0 ではない）。
+        // 親の要素の型の方が重い（%sc2・%ac2）: 親の要素 %x の重みで数える
+        val wasm = wat(
+            """
+            (module
+              (type %x (sub (struct (field i32) (field i32) (field i32) (field i32))))
+              (type %x2 (sub (struct (field i32) (field i32) (field i32) (field i32))))
+              (type %leaf (sub %x (struct (field i32) (field i32) (field i32) (field i32) (field i32))))
+              (type %sp (sub (struct (field (mut (ref null %leaf))))))
+              (type %sc (sub %sp (struct (field (mut (ref null %x))))))
+              (type %ap (sub (array (mut (ref null %leaf)))))
+              (type %ac (sub %ap (array (mut (ref null %x)))))
+              (type %sp2 (sub (struct (field (ref null %x)))))
+              (type %sc2 (sub %sp2 (struct (field (ref null %leaf)))))
+              (type %ap2 (sub (array (ref null %x))))
+              (type %ac2 (sub %ap2 (array (ref null %leaf)))))
+            """.trimIndent(),
+        )
+        val costs = costsOf(wasm)
+        val x = costs.compareUnits(0)
+        assertTrue(x > 0, "$x")
+        assertEquals(0L, costs.compareUnits(2))
+        val checks = ArrayList<Long>()
+        costs.forEachSubtypeCheck { checks.add(it) }
+        // %leaf <: %x（要素は i32 だけで 0）、%sc <: %sp・%ac <: %ap（子の要素 %x）、%sc2 <: %sp2・%ac2 <: %ap2（親の要素 %x）
+        assertEquals(listOf(0L, x, x, x, x), checks)
     }
 
     /** 既定の slack のまま、[wasm] の検証の手間を、断られない最小の予算として求める */
@@ -316,13 +423,18 @@ class SignatureValidationWorkTest {
         return lo
     }
 
+    /** [ModulePrescan] の手間の確かめと同じに、Endive が読んだ型の表と同値類から作る */
     private fun costsOf(wasm: ByteArray): TypeCosts {
-        val module = Parser.builder().withValidation(false).build().parse { ByteArrayInputStream(wasm) }
-        return TypeCosts.compute(TypeShape.of(module.typeSection()), ModuleLimits.DEFAULT)
+        val types = Parser.builder().withValidation(false).build().parse { ByteArrayInputStream(wasm) }.typeSection()
+        return TypeCosts.compute(TypeShape.of(types), ModuleLimits.DEFAULT, TypeClasses.uniqueTypes(types))
     }
 
+    /** slack を超えた分（超えなければ 0） */
+    private fun overSlack(n: Long): Long = maxOf(0L, n - ModuleLimits.DEFAULT.signatureValidationSlack)
+
     /**
-     * 1 つの rec グループに、深さ 48 の鎖 %t0..%t48（[kind] は `struct` か `func`）と [extra] の型を置く（相手のグループがないので、比べ 1 回の手間は鎖の深さ）。
+     * 1 つの rec グループに、深さ 48 の鎖 %t0..%t48（[kind] は `struct` か `func`）と [extra] の型を置く（構造で等しい別の型がないので、
+     * 比べ 1 回の手間は、期待する型の下にある鎖の長さ。%t0 なら 48）。
      * 本体は `unreachable` の後に [body] を [times] 回
      */
     private fun recChain(kind: String, extra: String, body: String, times: Int): ByteArray {
@@ -332,31 +444,38 @@ class SignatureValidationWorkTest {
 
     @Test
     fun `値1つの比べの重みがslack以下でも、1命令で比べる値の合計がslackを超えた分を数える`() {
-        val extra = "(type %big (struct ${"(field (mut (ref null %t48))) ".repeat(20)})) (type %arr (array (mut (ref null %t48))))"
+        // %big と %arr も深さ 48 の鎖の先頭にする（構造で等しい別の型がなく、下に鎖があるので、比べの重みが %t0 と同じ 48 段になる。
+        // 下に型がないと 0 で、参照のオペランドと要素の比べを合わせて数える確かめが「0 == 0」になる）
+        val bigFields = "(field (mut (ref null %t0))) ".repeat(20)
+        val bigs = (0..48).joinToString(" ") { if (it == 0) "(type %big (sub (struct $bigFields)))" else "(type %big$it (sub %big${if (it == 1) "" else (it - 1)} (struct $bigFields)))" }
+        val arrs = (0..48).joinToString(" ") { if (it == 0) "(type %arr (sub (array (mut (ref null %t0)))))" else "(type %arr$it (sub %arr${if (it == 1) "" else (it - 1)} (array (mut (ref null %t0)))))" }
+        val extra = "$bigs $arrs"
         val costs = costsOf(recChain("struct", extra, "", 1))
         val slack = ModuleLimits.DEFAULT.signatureValidationSlack.toLong()
-        val cu = costs.compareUnits(48)
-        val arr = costs.compareUnits(50)
+        val cu = costs.compareUnits(0)
+        val big = costs.compareUnits(49)
+        val arr = costs.compareUnits(49 + 49)
         // 値 1 つの重みは slack 以下（値 1 つだけを比べる命令は数えない）だが、2 つ合わせると slack を超える
         assertTrue(costs.maxValueWeight <= slack, "${costs.maxValueWeight}")
-        assertTrue(2 * cu > slack && 2 * arr > slack, "$cu $arr")
+        assertTrue(2 * cu > slack, "$cu")
+        assertTrue(big == cu && arr == cu, "big=$big arr=$arr cu=$cu")
         val cases = listOf(
             // フィールド 20 個の比べ
-            "(drop (struct.new %big)) " to 20 * cu - slack,
+            "(drop (struct.new %big)) " to overSlack(20 * cu),
             // 要素 20 個の比べ
-            "(drop (array.new_fixed %arr 20)) " to 20 * cu - slack,
+            "(drop (array.new_fixed %arr 20)) " to overSlack(20 * cu),
             // 参照のオペランドとフィールドの比べ
-            "(struct.set %big 0) " to costs.compareUnits(49) + cu - slack,
+            "(struct.set %big 0) " to overSlack(big + cu),
             // 参照のオペランドと要素の比べ
-            "(array.set %arr) " to arr + cu - slack,
-            "(drop (array.new %arr)) " to arr + cu - slack,
-            "(array.fill %arr) " to arr + cu - slack,
+            "(array.set %arr) " to overSlack(arr + cu),
+            "(drop (array.new %arr)) " to overSlack(arr + cu),
+            "(array.fill %arr) " to overSlack(arr + cu),
             // 参照のオペランド 2 つと要素の比べ
-            "(array.copy %arr %arr) " to 2 * arr + cu - slack,
+            "(array.copy %arr %arr) " to overSlack(2 * arr + cu),
             // 2 つの値の比べ
-            "(drop (select (result (ref null %t48)))) " to 2 * cu - slack,
+            "(drop (select (result (ref null %t0)))) " to overSlack(2 * cu),
             // ラベルの pop・push（値 1 つずつで slack 以下）と、rt2 <: rt1 の照合と rt1 の pop
-            "(drop (block (result (ref null %t48)) unreachable (br_on_cast 0 (ref null %t48) (ref null %t48)))) " to 2 * cu - slack,
+            "(drop (block (result (ref null %t0)) unreachable (br_on_cast 0 (ref null %t0) (ref null %t0)))) " to overSlack(2 * cu),
             // 値 1 つだけを比べる命令は数えない
             "(drop (struct.get %big 0)) " to 0L,
         )
@@ -372,11 +491,11 @@ class SignatureValidationWorkTest {
         // 関数の型だけの鎖（GC の型（struct・array）はない）。値 1 つの重みも関数の型も slack 以下だが、型つき select と br_on_cast は 2 つ比べる
         val costs = costsOf(recChain("func", "", "", 1))
         val slack = ModuleLimits.DEFAULT.signatureValidationSlack.toLong()
-        val cu = costs.compareUnits(48)
+        val cu = costs.compareUnits(0)
         assertTrue(costs.maxValueWeight <= slack && costs.maxSignatureWeight <= slack && 2 * cu > slack, "$cu")
         val cases = listOf(
-            "(drop (select (result (ref null %t48)))) " to 2 * cu - slack,
-            "(drop (block (result (ref null %t48)) unreachable (br_on_cast 0 (ref null %t48) (ref null %t48)))) " to 2 * cu - slack,
+            "(drop (select (result (ref null %t0)))) " to 2 * cu - slack,
+            "(drop (block (result (ref null %t0)) unreachable (br_on_cast 0 (ref null %t0) (ref null %t0)))) " to 2 * cu - slack,
         )
         for ((body, units) in cases) {
             val one = workAtDefaultSlack(recChain("func", "", body, 1))

@@ -72,17 +72,20 @@ public object RuntimeSelfCheck {
      * この処理は ASM の `MethodTooLargeException` を直接参照するが、参照は SIMD を使う関数と大きすぎる関数があるモジュールの
      * コンパイルが失敗したときにしか解決されず、ふつうの GameTest は通らない。ローダーの ASM から解決できることを、ここで確かめる
      * （解決できないと `NoClassDefFoundError`。本番では特定できない失敗として扱われ、黙って別の経路になる）。
+     * クラスの定数プールの溢れ（ASM の `ClassTooLargeException`。#1136）を見分ける処理も、同じく確かめる。
      */
     @JvmStatic
     public fun readsTooLargeFunction(): Boolean {
         val failure = RuntimeException(org.objectweb.asm.MethodTooLargeException("Machine", "func_7", "()I", 70_000))
-        return EndiveRuntime.readTooLargeFunction(failure, 0..9) == 7
+        val classFailure = RuntimeException(org.objectweb.asm.ClassTooLargeException("Machine", 70_000))
+        return EndiveRuntime.readTooLargeFunction(failure, 0..9) == 7 && EndiveRuntime.readClassTooLarge(classFailure) &&
+            !EndiveRuntime.readClassTooLarge(failure)
     }
 
     /**
      * JVM のメソッドの上限を超える関数を1つだけ持つモジュール（[TOO_LARGE_GROUPS] 回 1 を足して返す `big`）を読み込み、
      * その関数だけがインタプリタに回り（モジュールはコンパイルしたまま）、正しく動いたなら `true`（#680）。
-     * Endive の自動の切り替え（`InterpreterFallback.SILENT`）の経路で、GameTest はこの間に標準エラーに
+     * SIMD のないモジュールの経路（#1109 の前は Endive の自動の切り替え `InterpreterFallback.SILENT`。今は `FAIL` の失敗から読み取ってやり直す）で、GameTest はこの間に標準エラーに
      * 何も出ないことを見る。重い（0.5 秒ほど）ので、起動時には呼ばない。
      *
      * @throws WasmLoadException 読み込めない

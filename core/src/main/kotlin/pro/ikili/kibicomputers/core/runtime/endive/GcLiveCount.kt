@@ -20,6 +20,8 @@ import run.endive.runtime.WasmStruct
  * 定数式の `ref.i31` と同じく 1 つ [GcCosts.I31_BYTES] で数える。
  *
  * 再帰でなく明示のスタックで辿り（長いリストで JVM のスタックを使い切らない）、循環と共有は同一性の集合で 1 回だけ数える。
+ * 作業の列は塊をつないだスタック（[ChunkedStack]）で、大きくするときに全部を写さない（配列の走査は取り出しより先なので、幅の広い配列では
+ * 走査が終わるまで列が配列の長さまで伸びる。写しの手間は区切りの手間に入らないため。#1122）。
  * 知らない参照（exnref の `WasmException`、ホストのオブジェクトなど）に当たったら、数えずにやめる（数え落として勘定を下げすぎない）。
  * 辿る手間（オブジェクト 1 つで [OBJECT_WORK]、参照のスロット 1 つで 1、グローバル 1 つで 1、根のテーブルは null でないスロット 1 つで 1 と
  * [NULL_SLOTS_PER_WORK] スロットで 1 の走査の分）が [maxWork] を超えたら、やめる（数えていないものが混ざっても必ず終わる）。null のスロットも
@@ -43,7 +45,7 @@ internal class GcLiveCount private constructor(
     private val roots: Array<Any?>,
 ) {
     private val seen = IdentitySet()
-    private val pending = ArrayDeque<Any>()
+    private val pending = ChunkedStack()
 
     /** 数えたバイト数 */
     private var live = 0L
@@ -87,6 +89,9 @@ internal class GcLiveCount private constructor(
     /** 辿った手間（やめたときも、そこまでの分。先にまとめて引いた分を含む） */
     val totalWork: Long get() = GcCosts.saturatedAdd(work, revisits)
 
+    /** 作業の列が作った塊の枠の数の合計（テストが、1 回の区切りで作る量が区切りの手間に比例することを確かめる。#1122） */
+    val pendingAllocatedSlots: Long get() = pending.allocatedSlots
+
     /** 終わったか（辿り終えたか、やめた） */
     val done: Boolean get() = finished || aborted
 
@@ -127,7 +132,7 @@ internal class GcLiveCount private constructor(
             if (fromGlobal) live = GcCosts.saturatedAdd(live, GcCosts.I31_BYTES)
             return
         }
-        pending.addLast(ref)
+        pending.push(ref)
     }
 
     /**
@@ -140,7 +145,7 @@ internal class GcLiveCount private constructor(
             if (progress >= end) return false
             when {
                 scanRefs != null || scanStruct != null -> scan(end)
-                pending.isNotEmpty() -> visit(pending.removeLast())
+                pending.isNotEmpty() -> visit(pending.pop())
                 else -> nextRoot(end)
             }
         }
@@ -153,7 +158,7 @@ internal class GcLiveCount private constructor(
             // `extern.convert_any` が包んだもの: 包みは数えず（確保のときも数えない）、中身を辿る
             is WasmExternRef -> {
                 revisits++
-                obj.objectValue()?.let { pending.addLast(it) }
+                obj.objectValue()?.let { pending.push(it) }
             }
             is WasmStruct -> visitStruct(obj)
             is WasmArray -> visitArray(obj)
@@ -206,7 +211,7 @@ internal class GcLiveCount private constructor(
         val stop = scanAt + minOf((end - progress).coerceAtLeast(1L), (scanEnd - scanAt).toLong()).toInt()
         for (i in scanAt until stop) {
             val r = if (refs != null) refs[i] else s!!.fieldRef(i)
-            if (r != null && r !is WasmI31Ref) pending.addLast(r)
+            if (r != null && r !is WasmI31Ref) pending.push(r)
         }
         deferred -= (stop - scanAt).toLong()
         scanAt = stop

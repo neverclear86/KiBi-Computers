@@ -20,6 +20,9 @@ const IMPL = {
   status: 'pr_opened', pr: PR, branch: 'issue-904-x', worktree: 'D:/w/issue-904', publicApiChanged: false,
   touchesConcurrency: false, summary: 'done', openQuestions: [], gradleStillRunning: false, runningLogs: [],
 }
+// pr・baseRef は null にして、実装の段階の偽の結果（IMPL など）の値を使う（実物はこの段階が作った PR を返す）
+const CHECK_OK = { status: 'pr_opened', pr: null, baseRef: null, failure: null, summary: 'ok', gradleStillRunning: false, runningLogs: [] }
+const checkFailed = failure => ({ status: 'check_failed', pr: null, baseRef: null, failure, summary: 'failed', gradleStillRunning: false, runningLogs: [] })
 const OK_CI = { passed: true, failingChecks: [], failureLog: '', mergeable: 'MERGEABLE', noChecks: false }
 const MERGED = {
   status: 'merged', reason: null, failedStep: null, gameTestFailedOnly: false, gradleStartupFailed: false, gameTestSeconds: 100, maxTicksBehind: 0,
@@ -51,6 +54,8 @@ async function run(overrides = {}, args = { issues: [904] }) {
     select: () => ({ issues: [{ number: 904, title: 't', areas: ['tooling'], openDeps: [], blockedReason: null, needsPlan: false }] }),
     advise: () => 'advice',
     implement: () => IMPL,
+    // 通しの確認と PR 作り（#1144）。既定は通って PR を作る
+    'implement-check': () => CHECK_OK,
     ci: () => OK_CI,
     review: () => ({ findings: [] }),
     verify: () => ({ confirmed: [], notes: '' }),
@@ -60,6 +65,8 @@ async function run(overrides = {}, args = { issues: [904] }) {
     report: () => 'ok',
     ask: () => 'ok',
     'cross-check': prompt => ({ premiseSound: true, needsHuman: true, findings: prompt, question: 'q', guidance: null }),
+    // Opus が「人が要る」としたときだけ呼ばれる Fable の確かめ直し（#1142）。既定は同じく人に聞く
+    'cross-check-fable': prompt => ({ premiseSound: true, needsHuman: true, findings: prompt, question: 'q', guidance: null }),
     // スタック（#936）。既定はスタックでない PR
     'stack-detect': () => NO_STACK,
     'stack-check': () => NO_STACK,
@@ -72,7 +79,7 @@ async function run(overrides = {}, args = { issues: [904] }) {
     calls.push(kind)
     prompts.push({ kind, prompt, opts })
     const q = queues[kind]
-    const next = responders[kind] ? responders[kind](prompt, opts.label) : q && q.length ? q.shift() : (defaults[kind] ?? (() => undefined))(prompt)
+    const next = responders[kind] ? responders[kind](prompt, opts.label, opts) : q && q.length ? q.shift() : (defaults[kind] ?? (() => undefined))(prompt)
     return typeof next === 'function' ? next() : next
   }
   const parallel = fns => Promise.all(fns.map(f => f()))
@@ -557,7 +564,7 @@ test('確かめが runId を数値で返しても、そのまま merge-rerun に
 async function gradleStagePrompts() {
   const out = {}
   const take = (r, kinds) => { for (const k of kinds) { const p = r.promptOf(k); if (p) out[k] = p } }
-  take(await run({ ci: [CONFLICT, OK_CI], conflict: [CONFLICT_OK] }), ['implement', 'conflict', 'merge', 'cleanup'])
+  take(await run({ ci: [CONFLICT, OK_CI], conflict: [CONFLICT_OK] }), ['implement', 'implement-check', 'conflict', 'merge', 'cleanup'])
   take(await run({ ci: [FAILED_CI, OK_CI], 'ci-fix': [{ pushed: true, summary: 'ok', gradleStillRunning: false, runningLogs: [] }] }), ['ci-fix'])
   take(await run({ review: [{ findings: [FINDING] }], verify: [{ confirmed: [0], notes: '' }], fix: [{ pushed: true, summary: 'ok', gradleStillRunning: false, runningLogs: [] }] }), ['fix'])
   take(await run({
@@ -572,7 +579,7 @@ async function gradleStagePrompts() {
 }
 
 // Gradle を動かす段階（マージの段階は #985 から入らない）
-const GRADLE_KINDS = ['implement', 'conflict', 'ci-fix', 'fix', 'resolve', 'merge-flaky', 'stack-merge-flaky']
+const GRADLE_KINDS = ['implement', 'implement-check', 'conflict', 'ci-fix', 'fix', 'resolve', 'merge-flaky', 'stack-merge-flaky']
 
 test('プロンプト: Gradle を動かす全段階に、ターンを終えない待ち方（前景のループ）があり、Monitor で待てとは書かない', async () => {
   const prompts = await gradleStagePrompts()
@@ -582,7 +589,9 @@ test('プロンプト: Gradle を動かす全段階に、ターンを終えな�
     assert.ok(p, k)
     assert.match(p, /ツールを呼ばない返事[^。]*でターンを終えない/, k)
     assert.match(p, /timeout: 600000/, k)
-    assert.match(p, /seq 1 57/, k)
+    // 1 回の待ちは 270 秒以内（#1143。キャッシュの寿命の 5 分を超えない）
+    assert.match(p, /seq 1 27\); do/, k)
+    assert.match(p, /270 秒以内に必ず抜ける/, k)
     assert.match(p, /待ちに Monitor を使わない/, k)
     assert.doesNotMatch(p, /Monitor (など)?で待つ/, k)
     assert.doesNotMatch(p, /前景の `sleep` は使えない/, k)
@@ -624,8 +633,12 @@ test('プロンプト: マージの段階（ふつう・CI の回し直しのあ
 
 test('プロンプト: 実装の段階は通しの build と両 GameTest を残し、直しの段階は触ったものだけを手元で確かめる（#985）', async () => {
   const prompts = await gradleStagePrompts()
-  assert.match(prompts.implement, /`\.\/gradlew build` → `\.\/gradlew :platform-neoforge-1\.21\.1:runGameTestServer :platform-forge-1\.20\.1:runGameTestServer`/)
-  assert.doesNotMatch(prompts.implement, /手元の確認（#985/)
+  // 実装は 2 つの段階に分ける（#1144）: コードを書く段階は触ったものだけ（GameTest も回さない）、通しの確認の段階が build と両 GameTest を回す
+  assert.match(prompts.implement, /手元の確認（#985。通しの `\.\/gradlew build` と両バージョンの `runGameTestServer` は、ここでは回さない。次の段階/)
+  assert.match(prompts.implement, /GameTest は、次の通しの確認の段階が両バージョンで回す/)
+  assert.doesNotMatch(prompts.implement, /そのバージョンの `runGameTestServer` だけ/)
+  assert.match(prompts['implement-check'], /`\.\/gradlew build` を回し、通ったら別の `\.\/gradlew` で `:platform-neoforge-1\.21\.1:runGameTestServer :platform-forge-1\.20\.1:runGameTestServer`/)
+  assert.match(prompts['implement-check'], /\*\*コードは直さない\*\*/)
   for (const k of ['fix', 'resolve', 'ci-fix']) {
     const p = prompts[k]
     assert.match(p, /手元の確認（#985。通しの `\.\/gradlew build` と両バージョンの `runGameTestServer` は、ここでは回さない/, k)
@@ -1420,8 +1433,14 @@ test('スタック: ふつうのマージの手順は、gh pr merge の前にス
 })
 
 test('スタック: 実装の指示に、base を main 以外にしたら gh stack link で紐づけることが入る', async () => {
-  const r = await run()
-  assert.match(r.promptOf('implement'), /gh stack link <下の PR の番号> <この PR の番号>/)
+  // base は実装の段階が選び（baseRef）、PR を作る通しの確認の段階が紐づける（#1144）
+  const r = await run({ implement: [{ ...IMPL, status: 'implemented', pr: null, baseRef: 'issue-338-lower' }], 'implement-check': [{ ...CHECK_OK, pr: PR }] })
+  assert.match(r.promptOf('implement'), /baseRef にそのブランチ名を入れる/)
+  assert.match(r.promptOf('implement-check'), /--base issue-338-lower/)
+  assert.match(r.promptOf('implement-check'), /gh stack link <下の PR の番号> <この PR の番号>/)
+  const main = await run({ implement: [{ ...IMPL, status: 'implemented', pr: null, baseRef: 'main' }], 'implement-check': [{ ...CHECK_OK, pr: PR }] })
+  assert.match(main.promptOf('implement-check'), /--base main/)
+  assert.doesNotMatch(main.promptOf('implement-check'), /gh stack link/)
 })
 
 test('スタック: CI の段階の衝突は、上の段では main ではなく base（下の段のブランチ）を取り込む', async () => {
@@ -2362,10 +2381,19 @@ test('#1072 プロンプト: 確かめは merge-tree の木で比べ、0 以外�
     assert.match(p, /0 以外はすべて外れ/)
     assert.match(p, /`git diff-tree --cc` で代えない/)
     // そのまま流すループ（外れ方の 4 種類を出し分ける）
-    assert.match(p, /```bash\nfor c in \$\(git rev-list HEAD \^origin\//)
-    for (const kind of ['parents=', 'second-parent', 'conflict-or-error', 'tree-differs']) assert.ok(p.includes(kind), kind)
+    assert.match(p, /```bash\nlist=\$\(git rev-list HEAD \^origin\//)
+    for (const kind of ['parents=', 'second-parent', 'conflict-or-error', 'tree-differs', 'list-failed']) assert.ok(p.includes(kind), kind)
     assert.match(p, /push すると ?(レビューなしで )?main に入る/)
+    // list-failed は外れたコミットではない（#1121）: 「push していないコミットがある」とも件名の調べ方も当てはめない
+    assert.match(p, /`NG - list-failed rc=<n>` は別/)
+    assert.match(p, /外れたコミットではない/)
+    // ref の有無は 1 本ずつ確かめる（--verify は引数を 1 つしか取らない）
+    assert.match(p, /`git rev-parse --verify --quiet origin\/[^`\s]+`(?= と `git rev-parse --verify --quiet origin\/[^`\s]+` を 1 本ずつ)/)
+    assert.doesNotMatch(p, /git rev-parse --verify(?: --quiet)? origin\/\S+ origin\//)
   }
+  // マージ・取り込みの段階は、list-failed だけのときの止め方を別にする（unpushedCommits=false。UNPUSHED_GUIDANCE は書かない）
+  assert.match(merge, /`NG - list-failed rc=<n>` だけが出たときは、これに当たらない/)
+  for (const p of syncs) assert.match(p, /`NG - list-failed rc=<n>` だけが出たときは[^]*unpushedCommits=false/)
   // マージの段階の確かめは、この回の取り込み（git merge origin/<取り込み元>）より前（#1072）
   assert.ok(merge.indexOf('git rev-list HEAD ^origin/') < merge.indexOf('`git merge origin/main`'))
   assert.ok(stackMerge.indexOf('git rev-list HEAD ^origin/') < stackMerge.indexOf(`\`git merge origin/${LOWER.branch}\``))
@@ -2524,7 +2552,233 @@ test('#1072 本物の git: 衝突のない取り込みと合わせ直しは通�
 
     refs(32, 30)
     assert.deepEqual(check(), [])
+
+    // 列挙そのものの失敗（#1121）: remote-tracking ref がないと rev-list がエラーになる。「対象 0 件」として通さず、NG の行を出す
+    git(['update-ref', '-d', `refs/remotes/origin/${branch}`])
+    assert.deepEqual(check(), ['NG - list-failed rc=128'])
+    refs(32, 30)
+    git(['update-ref', '-d', 'refs/remotes/origin/main'])
+    assert.deepEqual(check(), ['NG - list-failed rc=128'])
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+// ---- #1142〜#1146: Fable の配分・CI の待ちの区切り・実装の分割・軽い Issue・エージェントの種類 ----
+
+const heavyIssue = (areas = ['kernel']) => ({ select: [{ issues: [{ number: 904, title: 't', areas, openDeps: [], blockedReason: null, needsPlan: false }] }] })
+const HEAD1 = 'a'.repeat(40)
+const PUSHED = { pushed: true, summary: 'ok', gradleStillRunning: false, runningLogs: [] }
+const IMPLEMENTED = { ...IMPL, status: 'implemented', pr: null, baseRef: 'main', prTitle: 'Add x', prBodyFile: 'D:/l/pr-body.md', simplify: 'called' }
+
+test('#1142 レビュー: 重い PR で 200 行以上なら 1 回目だけ Fable、2 回目は Opus で前回の指摘と直しの差分だけを見る', async () => {
+  const r = await run({
+    ...heavyIssue(),
+    ci: [{ ...OK_CI, diffLines: 350, headSha: HEAD1 }, OK_CI],
+    'review-fable': [{ findings: [FINDING] }],
+    verify: [{ confirmed: [0], notes: '' }],
+    fix: [PUSHED],
+    review: [{ findings: [] }],
+  })
+  assert.equal(r.issue.status, 'merged')
+  assert.equal(r.count('review-fable'), 1)
+  assert.equal(r.count('review'), 1)
+  const second = r.promptOf('review')
+  assert.match(second, /2 回目のレビュー（#1142）/)
+  assert.match(second, /\[should\] a\.kt:1 p/)
+  assert.match(second, new RegExp(`diff ${HEAD1}\\.\\.HEAD`))
+  assert.equal(r.promptsOf('review')[0].opts.model, 'opus')
+})
+
+test('#1142 レビュー: 重い PR でも 200 行未満なら Opus だけ。行数が分からなければ Fable に倒す。軽い PR はいつも Opus', async () => {
+  const small = await run({ ...heavyIssue(), ci: [{ ...OK_CI, diffLines: 120 }] })
+  assert.equal(small.count('review-fable'), 0)
+  assert.equal(small.count('review'), 1)
+  const unknown = await run({ ...heavyIssue(), ci: [OK_CI] })
+  assert.equal(unknown.count('review-fable'), 1)
+  assert.equal(unknown.count('review'), 0)
+  const light = await run({ ci: [{ ...OK_CI, diffLines: 900 }] })
+  assert.equal(light.count('review-fable'), 0)
+  // 前回の先頭のコミットが分からないときは、PR のコミットから直しの範囲を探させる
+  const noHead = await run({ ...heavyIssue(), ci: [{ ...OK_CI, diffLines: 50 }, OK_CI], review: [{ findings: [FINDING] }, { findings: [] }], verify: [{ confirmed: [0], notes: '' }], fix: [PUSHED] })
+  assert.match(noHead.promptsOf('review')[1].prompt, /gh pr view 906 --json commits/)
+})
+
+test('#1142 確かめ: Opus が「人は要らない」なら Fable を呼ばずに進める', async () => {
+  const r = await run({
+    implement: [{ ...IMPL, openQuestions: ['q'] }],
+    'cross-check': [{ premiseSound: true, needsHuman: false, findings: 'f', question: null, guidance: 'g' }],
+    resolve: [PUSHED],
+  })
+  assert.equal(r.issue.status, 'merged')
+  assert.equal(r.count('cross-check'), 1)
+  assert.equal(r.count('cross-check-fable'), 0)
+})
+
+test('#1142 確かめ: Opus が「人が要る」なら Fable が確かめ直し、その結論（人は要らない）で進める', async () => {
+  const r = await run({
+    implement: [{ ...IMPL, openQuestions: ['q'] }],
+    'cross-check': [{ premiseSound: true, needsHuman: true, findings: 'opus-f', question: 'opus-q', guidance: null }],
+    'cross-check-fable': [{ premiseSound: true, needsHuman: false, findings: 'fable-f', question: null, guidance: 'fable-g' }],
+    resolve: [PUSHED],
+  })
+  assert.equal(r.issue.status, 'merged')
+  assert.match(r.promptOf('cross-check-fable'), /別のモデル（Opus）の確かめは「人の判断が要る」とした/)
+  assert.match(r.promptOf('cross-check-fable'), /opus-f/)
+  assert.match(r.promptOf('resolve'), /fable-g/)
+  assert.equal(r.promptsOf('cross-check-fable')[0].opts.model, 'fable')
+  assert.equal(r.promptsOf('cross-check')[0].opts.model, 'opus')
+})
+
+test('#1142 確かめ: Fable が返らなければ、Opus の結論で人に聞き、そう書き添える', async () => {
+  const r = await run({
+    implement: [{ ...IMPL, status: 'blocked', summary: 's' }],
+    'cross-check': [{ premiseSound: true, needsHuman: true, findings: 'opus-f', question: 'opus-q', guidance: null }],
+    'cross-check-fable': [null],
+  })
+  assert.equal(r.issue.status, 'needs_human')
+  assert.match(r.issue.question, /別のモデル（Opus）による確かめ/)
+  assert.match(r.issue.question, /この確かめは Opus だけのもの/)
+})
+
+test('#1143 CI 待ちとマージの段階は、gh pr checks --watch を 270 秒で区切る', async () => {
+  const r = await run()
+  assert.match(r.promptOf('ci'), /timeout 270 gh pr checks 906 --watch --interval 30/)
+  assert.match(r.promptOf('merge'), /timeout 270 gh pr checks 906 --watch --interval 30/)
+  assert.match(r.promptOf('ci'), /終了コード 124 は失敗ではない/)
+})
+
+test('#1144 実装: コードの段階は /simplify とコミットまでで push も PR も作らず、通しの確認の段階（Sonnet）が PR を作る', async () => {
+  const r = await run({ implement: [IMPLEMENTED], 'implement-check': [{ ...CHECK_OK, pr: PR, baseRef: 'main' }] })
+  assert.equal(r.issue.status, 'merged')
+  const at = r.calls.indexOf('implement')
+  assert.deepEqual(r.calls.slice(at, at + 3), ['implement', 'implement-check', 'ci'])
+  const p = r.promptOf('implement')
+  assert.match(p, /`Skill` ツールで `simplify` を呼ぶ/)
+  assert.match(p, /\*\*push はしない。PR も作らない。\*\*/)
+  assert.match(p, /status=implemented/)
+  const c = r.promptOf('implement-check')
+  assert.match(c, /--title <タイトル> --body-file <本文のファイル>/)
+  assert.match(c, /「Add x」/)
+  assert.match(c, /`D:\/l\/pr-body\.md`/)
+  assert.equal(r.promptsOf('implement-check')[0].opts.model, 'sonnet')
+  assert.equal(r.schemaOf('implement-check').properties.status.enum.join(','), 'pr_opened,check_failed')
+})
+
+test('#1144 実装: 通しの確認が落ちたら、落ちた内容を添えて Opus の実装に戻し、2 回戻しても落ちたら CI に進まず失敗で止まる', async () => {
+  const r = await run({
+    implement: [IMPLEMENTED],
+    'implement-fix': [IMPLEMENTED, IMPLEMENTED],
+    'implement-check': [checkFailed('fail-1'), checkFailed('fail-2'), checkFailed('fail-3')],
+  })
+  assert.equal(r.issue.status, 'failed')
+  assert.match(r.issue.reason, /通しの確認が 3 回落ちた/)
+  assert.match(r.issue.reason, /fail-3/)
+  assert.equal(r.count('implement'), 1)
+  assert.equal(r.count('implement-fix'), 2)
+  assert.equal(r.count('implement-check'), 3)
+  assert.equal(r.count('ci'), 0)
+  const fixes = r.promptsOf('implement-fix')
+  assert.match(fixes[0].prompt, /通しの確認が落ちたので、実装に戻された（1 回目）/)
+  assert.match(fixes[0].prompt, /fail-1/)
+  assert.match(fixes[1].prompt, /fail-2/)
+  assert.deepEqual(fixes.map(f => f.opts.model), ['opus', 'opus'])
+  assert.deepEqual(fixes.map(f => f.opts.label), ['implement-fix:#904#1', 'implement-fix:#904#2'])
+})
+
+test('#1144 実装: 1 回戻して通れば PR を作って先へ進み、記録に戻した回数が残る', async () => {
+  const r = await run({
+    implement: [IMPLEMENTED],
+    'implement-fix': [IMPLEMENTED],
+    'implement-check': [checkFailed('fail-1'), { ...CHECK_OK, pr: PR }],
+  })
+  assert.equal(r.issue.status, 'merged')
+  assert.equal(r.issue.trial.checkReturns, 1)
+  assert.deepEqual(r.issue.trial.models, ['sonnet', 'opus'])
+})
+
+test('#1144 実装: 通しの確認の段階が返らなければ失敗で止まり、Gradle を待たずに返し続けたら人に上がる', async () => {
+  const none = await run({ implement: [IMPLEMENTED], 'implement-check': [null] })
+  assert.equal(none.issue.status, 'failed')
+  assert.match(none.issue.reason, /通しの確認と PR 作りの段階が結果を返さなかった/)
+  const pend = { ...checkFailed('x'), gradleStillRunning: true, runningLogs: ['implement-check-1.log'] }
+  const pending = await run({ implement: [IMPLEMENTED], 'implement-check': [pend], 'implement-check-wait': [pend] })
+  assert.equal(pending.count('implement-check-wait'), 1)
+  assert.equal(pending.issue.status, 'needs_human')
+  assert.equal(pending.count('ci'), 0)
+})
+
+test('#1145 軽い Issue: 実装の 1 回目は Sonnet で、着手前の助言を省く。記録（trial）を結果に載せる', async () => {
+  const r = await run()
+  assert.equal(r.count('advise'), 0)
+  assert.equal(r.promptsOf('implement')[0].opts.model, 'sonnet')
+  assert.deepEqual(r.issue.trial, { light: true, models: ['sonnet'], checkReturns: 0, reviewConfirmed: [0], fixRounds: 0, ciFixes: 0 })
+  assert.ok(r.logs.some(l => /着手前の助言を省く/.test(l)))
+})
+
+test('#1145 重い Issue: 実装は Opus で、助言を書かせる', async () => {
+  const r = await run(heavyIssue(['storage']))
+  assert.equal(r.count('advise'), 1)
+  assert.equal(r.promptsOf('implement')[0].opts.model, 'opus')
+  assert.equal(r.issue.trial.light, false)
+})
+
+test('#1145 args: lightImplement: opus で軽い Issue も Opus、advise: all で軽い Issue にも助言', async () => {
+  const r = await run({}, { issues: [904], lightImplement: 'opus', advise: 'all' })
+  assert.equal(r.promptsOf('implement')[0].opts.model, 'opus')
+  assert.equal(r.count('advise'), 1)
+})
+
+test('#1145 記録: CI の直しの回数を数える', async () => {
+  const r = await run({ ci: [{ ...OK_CI, passed: false, failingChecks: ['build'] }, OK_CI], 'ci-fix': [PUSHED] })
+  assert.equal(r.issue.status, 'merged')
+  assert.equal(r.issue.trial.ciFixes, 1)
+})
+
+test('#1146 エージェントの種類: 全段階を workflow-worker で呼び、Java 相互運用のレビューだけは専用の種類を使う', async () => {
+  const r = await run({ implement: [{ ...IMPL, publicApiChanged: true }], 'java-api': [{ findings: [] }] })
+  assert.equal(r.issue.status, 'merged')
+  for (const p of r.prompts) {
+    assert.equal(p.opts.agentType, p.kind === 'java-api' ? 'java-api-reviewer' : 'workflow-worker', p.kind)
+  }
+  const plain = await run({}, { issues: [904], agentType: 'default' })
+  assert.ok(plain.prompts.every(p => p.opts.agentType === undefined))
+})
+
+test('#1146 エージェントの種類: 種類を解決できず投げたら、その実行の残りは既定のエージェントで呼ぶ', async () => {
+  const r = await run({
+    select: (prompt, label, opts) => {
+      if (opts.agentType) throw new Error('unknown agent type')
+      return { issues: [{ number: 904, title: 't', areas: ['tooling'], openDeps: [], blockedReason: null, needsPlan: false }] }
+    },
+  })
+  assert.equal(r.issue.status, 'merged')
+  assert.ok(r.logs.some(l => /workflow-worker で select を呼べなかった/.test(l)))
+  assert.equal(r.prompts[0].opts.agentType, 'workflow-worker')
+  assert.ok(r.prompts.slice(1).every(p => p.opts.agentType === undefined))
+})
+
+test('#1146 エージェントの定義: workflow-worker は段階に要る道具（Skill を含む）に絞る', () => {
+  const def = readFileSync(join(here, '..', 'agents', 'workflow-worker.md'), 'utf8')
+  assert.match(def, /^name: workflow-worker$/m)
+  assert.match(def, /^tools: Bash, PowerShell, Read, Edit, Write, Grep, Glob, Skill$/m)
+})
+
+test('resume と issues を一緒に渡すと、止まった PR の続きと新しい Issue を 1 回の実行で流す（resume の Issue は選択に渡さない）', async () => {
+  const resume = () => ({ ok: true, title: 't', areas: ['tooling'], branch: 'issue-904-x', worktree: 'D:/w/issue-904', publicApiChanged: false, touchesConcurrency: false, summary: 's', baseRef: 'main' })
+  const r = await run({
+    resume,
+    select: [{ issues: [{ number: 905, title: 'u', areas: ['infra'], openDeps: [], blockedReason: null, needsPlan: false }] }],
+    implement: [{ ...IMPL, pr: 908, branch: 'issue-905-y', worktree: 'D:/w/issue-905' }],
+  }, { resume: [{ issue: 904, pr: 907 }], issues: [904, 905] })
+  assert.equal(r.count('resume'), 1)
+  assert.equal(r.count('select'), 1)
+  assert.match(r.promptOf('select'), /対象は #905。/)
+  assert.equal(r.count('implement'), 1)
+  assert.deepEqual(r.result.results.map(x => x.issue).sort(), [904, 905])
+  assert.ok(r.result.results.every(x => x.status === 'merged'))
+  // resume の Issue だけを issues に渡したら、選択は呼ばない
+  const only = await run({ resume }, { resume: [{ issue: 904, pr: 907 }], issues: [904] })
+  assert.equal(only.count('select'), 0)
+  assert.deepEqual(only.result.results.map(x => x.issue), [904])
 })

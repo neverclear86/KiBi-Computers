@@ -26,6 +26,13 @@ public enum class InterpreterReason {
 
     /** コンパイルに失敗して、モジュール全体をインタプリタで動かす */
     WHOLE_MODULE,
+
+    /**
+     * 引数の多い関数の型で、Endive 1.2.0 のコンパイラが正しく扱えない形を避ける（#1139。`EndiveRuntime.manyParameterFunctions`）。
+     * 引数の多い `call_indirect`・`call_ref` を含む関数だけをインタプリタで動かすか、例外処理を使うモジュールやコンパイルできない型を持つモジュールなら、
+     * モジュール全体をインタプリタで動かす（[InterpreterUse.wholeModules] で見分ける）。値の順番（`ordinal`）を添字とビットに使うので、末尾に足した
+     */
+    MANY_PARAMETERS,
     ;
 
     /** 理由の集合を1つの `Int` に詰めるときのビット */
@@ -69,7 +76,11 @@ public class InterpreterUse internal constructor(
 
         /** [functions] 個の関数をインタプリタで動かす（[reason] で）。0 個なら `null` */
         fun functions(reason: InterpreterReason, functions: Int): InterpreterUse? =
-            if (functions <= 0) null else InterpreterUse(reason.bit, 0, functions)
+            functions(listOf(reason), functions)
+
+        /** [functions] 個の関数をインタプリタで動かす（[reasons] のどれか以上で）。0 個か理由がなければ `null` */
+        fun functions(reasons: Collection<InterpreterReason>, functions: Int): InterpreterUse? =
+            if (functions <= 0 || reasons.isEmpty()) null else InterpreterUse(reasons.fold(0) { bits, r -> bits or r.bit }, 0, functions)
 
         /** 中の core モジュールの和（コンポーネント）。どれも持たなければ `null` */
         fun combine(uses: Iterable<InterpreterUse?>): InterpreterUse? {

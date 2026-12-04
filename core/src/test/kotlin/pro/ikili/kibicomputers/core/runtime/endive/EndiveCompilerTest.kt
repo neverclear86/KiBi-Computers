@@ -491,6 +491,184 @@ class EndiveCompilerTest {
         assertEquals(EndiveRuntime.MAX_IDENTIFIED_RETRIES + 1, calls)
     }
 
+    /** 大きすぎる関数が [count] 個あるモジュールを、1 回のコンパイルの手間を [perCompile] として、時計を止めてコンパイルしたときの回数と、通ったか */
+    private fun compilesWithManyTooLarge(count: Int, perCompile: Long, costCalls: IntArray = IntArray(1)): Pair<Int, Boolean> {
+        var calls = 0
+        val result = EndiveRuntime.compileWithFallback(
+            emptySet(), true, 0 until count, { emptyList() }, clock = { 0L }, compileCost = { costCalls[0]++; perCompile },
+        ) { set ->
+            calls++
+            // まだ回していない大きすぎる関数のうち、いちばん番号の小さいもので落ちる（Endive の FAIL と同じく、1 回で 1 つだけ分かる）
+            val next = (0 until count).firstOrNull { it !in set } ?: return@compileWithFallback "ok"
+            throw tooLarge("func_$next")
+        }
+        return calls to (result != null)
+    }
+
+    @Test
+    fun `大きすぎる関数が多数でも、コンパイルの回数は手間の合計の上限で止まり、時計に頼らない`() {
+        // #1109: SIMD のないモジュール（自動の切り替え SILENT を使っていた経路）でも、やり直しを数えて止める。時計は止めてある
+        val perCompile = 400_000_000L
+        val (calls, compiled) = compilesWithManyTooLarge(1_000, perCompile)
+        assertFalse(compiled)
+        // コンパイルの回数 × 1 回の手間 ≦ 上限 に収まる最大の回数（MAX_IDENTIFIED_RETRIES + 1 より小さい）
+        val expected = (EndiveRuntime.MAX_RETRY_WORK / perCompile).toInt()
+        assertTrue(expected in (EndiveRuntime.MAX_COMPILE_RETRIES + 2)..EndiveRuntime.MAX_IDENTIFIED_RETRIES)
+        assertEquals(expected, calls)
+        assertTrue(calls * perCompile <= EndiveRuntime.MAX_RETRY_WORK)
+    }
+
+    @Test
+    fun `1回のコンパイルが大きいモジュールほど、やり直しの回数が減り、3回までのやり直しにも手間の上限を掛ける`() {
+        // #1109 のレビュー: 1 回で上限を使い切る大きさなら、最初の失敗の後にやり直さない（4 回のフルのコンパイルを走らせない）
+        assertEquals(1 to false, compilesWithManyTooLarge(1_000, EndiveRuntime.MAX_RETRY_WORK))
+        // 1 回が上限の 3 分の 1 なら、3 回のコンパイルまで（4 回目は上限を超える）。大きすぎる関数が 3 つでも、4 回目には行かない
+        assertEquals(3 to false, compilesWithManyTooLarge(3, EndiveRuntime.MAX_RETRY_WORK / 3))
+        // 1 回が上限の 4 分の 1 なら、大きすぎる関数が 3 つのモジュールは 4 回目で全部コンパイルできる
+        assertEquals(EndiveRuntime.MAX_COMPILE_RETRIES + 1 to true, compilesWithManyTooLarge(3, EndiveRuntime.MAX_RETRY_WORK / 4))
+        // 小さなモジュールは、特定できた分の上限（MAX_IDENTIFIED_RETRIES）まで
+        assertEquals(EndiveRuntime.MAX_IDENTIFIED_RETRIES + 1, compilesWithManyTooLarge(1_000, 1_000).first)
+        assertEquals(10 to true, compilesWithManyTooLarge(9, 1_000))
+    }
+
+    @Test
+    fun `1回のコンパイルの手間は、最初のコンパイルが通れば見積もらず、失敗したら1回だけ見積もる`() {
+        val costCalls = IntArray(1)
+        compilesWithManyTooLarge(0, EndiveRuntime.MAX_RETRY_WORK, costCalls)
+        assertEquals(0, costCalls[0])
+        compilesWithManyTooLarge(3, 1_000, costCalls)
+        assertEquals(1, costCalls[0])
+        compilesWithManyTooLarge(1_000, 1_000, costCalls)
+        assertEquals(2, costCalls[0])
+    }
+
+    @Test
+    fun `手間の上限が Long_MAX_VALUE でも、手間の掛け算と足し算は溢れない`() {
+        // #1109 のレビュー: 上限 + 1 や 回数 × 手間 が溢れて負になると、手間の上限に決して当たらない
+        val stops = EndiveRuntime.compileWithFallback(
+            emptySet(), true, 0..1_000, { emptyList() }, clock = { 0L }, compileCost = { Long.MAX_VALUE }, maxRetryWork = Long.MAX_VALUE,
+        ) { set -> throw tooLarge("func_${set.size}") }
+        assertEquals(null, stops)
+        val bytes = WasmBinary().run {
+            exportFunc("a", func(emptyList(), listOf(WasmBinary.I32), sumBody(10, 1), locals = listOf(WasmBinary.I32)))
+            build()
+        }
+        val parsed = Parser.parse(bytes)
+        assertEquals(EndiveRuntime.compileCost(parsed, emptySet(), BIG), EndiveRuntime.compileCost(parsed, emptySet(), Long.MAX_VALUE))
+        assertTrue(EndiveRuntime.compileCost(parsed, emptySet(), Long.MAX_VALUE) > 0)
+    }
+
+    @Test
+    fun `呼んだ側の時間の上限の残りを超えると見込めば、3回までのやり直しでもやめる`() {
+        // #1109 のレビュー: 1 回 2 秒、残り 5 秒なら、1 回目の失敗の後は 2 + 2 = 4 秒で収まるのでやり直し、2 回目の失敗の後は 4 + 2 = 6 秒で超えるのでやめる。
+        // SIMD のないモジュール（CPU 時間の予算は見ない）でも同じ
+        var now = 0L
+        var calls = 0
+        val result = EndiveRuntime.compileWithFallback(
+            emptySet(), true, 0..100, { emptyList() }, clock = { now }, budgetNanos = Long.MAX_VALUE, deadlineNanos = 5_000_000_000L,
+        ) { set ->
+            calls++
+            now += 2_000_000_000L
+            throw tooLarge("func_${10 + set.size}")
+        }
+        assertEquals(null, result)
+        assertEquals(2, calls)
+        assertEquals(5_000_000_000L, EndiveRuntime.deadlineBudget(6_000_000_000L, 1_000_000_000L))
+        assertEquals(0L, EndiveRuntime.deadlineBudget(1_000_000_000L, 2_000_000_000L))
+        assertEquals(Long.MAX_VALUE, EndiveRuntime.deadlineBudget(Long.MAX_VALUE, -1))
+    }
+
+    @Test
+    fun `コンパイルする命令の数は、インタプリタに回す関数を数えない`() {
+        val bytes = WasmBinary().run {
+            exportFunc("a", func(emptyList(), listOf(WasmBinary.I32), WasmBinary.code(0x41, 1)))
+            exportFunc("b", func(emptyList(), listOf(WasmBinary.I32), sumBody(10, 1), locals = listOf(WasmBinary.I32)))
+            build()
+        }
+        val parsed = Parser.parse(bytes)
+        val a = parsed.codeSection().getFunctionBody(0).instructions().size.toLong()
+        val b = parsed.codeSection().getFunctionBody(1).instructions().size.toLong()
+        assertTrue(b > a)
+        assertEquals(a + b, EndiveRuntime.compileInstructions(parsed, emptySet()))
+        assertEquals(a, EndiveRuntime.compileInstructions(parsed, setOf(1)))
+    }
+
+    @Test
+    fun `1回のコンパイルの手間は、命令の数に加えて CompileWork の見積もりを数え、インタプリタに回す関数を除く`() {
+        // 値を 200 個積んだまま、ブロックを 200 重に入れ子にする（命令は 1,000 ほどだが、スタックの高さ × ブロックの数の手間が大きい）
+        val deep = java.io.ByteArrayOutputStream().apply {
+            repeat(200) { write(WasmBinary.code(0x41, 1)) }
+            repeat(200) { write(WasmBinary.code(0x02, 0x40)) }
+            repeat(200) { write(WasmBinary.code(0x0B)) }
+            repeat(199) { write(WasmBinary.code(0x1A)) }
+        }.toByteArray()
+        val bytes = WasmBinary().run {
+            exportFunc("flat", func(emptyList(), listOf(WasmBinary.I32), WasmBinary.code(0x41, 1)))
+            exportFunc("deep", func(emptyList(), listOf(WasmBinary.I32), deep))
+            build()
+        }
+        val parsed = Parser.parse(bytes)
+        val work = pro.ikili.kibicomputers.core.runtime.validation.CompileWork.estimate(parsed, emptySet(), BIG)
+        assertTrue(work > 0, "入れ子のブロックはスタックを写す手間がある")
+        val instructions = EndiveRuntime.compileInstructions(parsed, emptySet())
+        assertEquals(instructions * EndiveRuntime.RETRY_WORK_PER_INSTRUCTION + work, EndiveRuntime.compileCost(parsed, emptySet(), BIG))
+        // 深い方をインタプリタに回せば、その関数の命令の数も見積もりも数えない
+        val flat = EndiveRuntime.compileInstructions(parsed, setOf(1))
+        assertEquals(flat * EndiveRuntime.RETRY_WORK_PER_INSTRUCTION, EndiveRuntime.compileCost(parsed, setOf(1), BIG))
+        // 命令の数だけで上限を超えるなら、見積もりに行かずにその値を返す（上限を超えている）
+        assertTrue(EndiveRuntime.compileCost(parsed, emptySet(), 1L) > 1L)
+    }
+
+    /** 大きすぎる関数を [count] 個持つモジュール。[simd] なら SIMD を使う関数（v128 のローカルを持つ関数）も 1 つ持つ。大きすぎる関数の番号を返す */
+    private fun manyTooLargeModule(count: Int, simd: Boolean): Pair<ByteArray, Set<Int>> {
+        val tooLarge = LinkedHashSet<Int>()
+        val bytes = WasmBinary().run {
+            if (simd) exportFunc("seven", func(emptyList(), listOf(WasmBinary.I32), WasmBinary.code(0x41, 7), locals = listOf(0x7B)))
+            exportFunc("small", func(emptyList(), listOf(WasmBinary.I32), WasmBinary.code(0x41, 8)))
+            repeat(count) { i ->
+                tooLarge += func(emptyList(), listOf(WasmBinary.I32), sumBody(TOO_LARGE_GROUPS, 100_003 + i), locals = listOf(WasmBinary.I32)).also { exportFunc("big$i", it) }
+            }
+            build()
+        }
+        return bytes to tooLarge
+    }
+
+    @Test
+    fun `読み込みは、モジュールの手間をやり直しの上限に渡し、上限に当たればモジュール全体をインタプリタで動かす`() {
+        // compileModule が compileWithFallback に 1 回のコンパイルの手間を渡していることを、実際のモジュールで確かめる（渡し忘れると既定の 0 で、いつまでもやり直す）。
+        // 大きすぎる関数は 5 つ。上限が小さければ、最初の失敗の後にやり直さずに止まる
+        val (bytes, tooLarge) = manyTooLargeModule(5, simd = false)
+        val limited = EndiveRuntime(true, maxRetryWork = 1L) { 0L }.load(bytes)
+        assertFalse(isCompiled(limited))
+        assertUse(limited, setOf(InterpreterReason.WHOLE_MODULE), wholeModules = 1, functions = 0)
+        // 上限が十分なら、同じモジュールが大きすぎる関数だけをインタプリタに回して通る
+        val open = EndiveRuntime(true) { 0L }.load(bytes)
+        assertTrue(isCompiled(open))
+        assertEquals(tooLarge, interpretedFunctions(open))
+    }
+
+    @Test
+    fun `SIMD のないモジュールは CPU 時間の予算で止めず、SIMD のある関数を持つモジュールは止める`() {
+        // 1 回の読み取りごとに 10 秒進む時計。予算（4 秒）を見るなら、4 回目の失敗の後に諦める（#1109 の前の SILENT は時計に左右されなかった）
+        fun slowClock(): () -> Long {
+            var t = 0L
+            return { t += 10_000_000_000L; t }
+        }
+        val (plain, plainTooLarge) = manyTooLargeModule(5, simd = false)
+        val noSimd = EndiveRuntime(true, clock = slowClock()).load(plain)
+        assertTrue(isCompiled(noSimd))
+        assertEquals(plainTooLarge, interpretedFunctions(noSimd))
+        val (withSimd, _) = manyTooLargeModule(5, simd = true)
+        val simdModule = EndiveRuntime(true, clock = slowClock()).load(withSimd)
+        assertFalse(isCompiled(simdModule))
+        assertUse(simdModule, setOf(InterpreterReason.WHOLE_MODULE), wholeModules = 1, functions = 0)
+        // ただし呼んだ側の時間の上限の残りは、SIMD のないモジュールも見る（#1109 のレビュー）。パースに 10 秒、1 回のコンパイルに 10 秒の時計で、
+        // 残りが 35 秒なら、2 回目の失敗の後（20 秒 + 10 秒が残りの 25 秒を超える）にやめ、モジュール全体をインタプリタで動かす
+        val bounded = EndiveRuntime(true, clock = slowClock()).load(plain, 35_000_000_000L)
+        assertFalse(isCompiled(bounded))
+        assertUse(bounded, setOf(InterpreterReason.WHOLE_MODULE), wholeModules = 1, functions = 0)
+    }
+
     @Test
     fun `やり直しが3回までなら、1回が遅くても時間で諦めない`() {
         // #446 の前は、時間を見ずに 3 回までやり直していた。1回に 2 秒かかっても、4 回目のコンパイルで通る
@@ -626,6 +804,62 @@ class EndiveCompilerTest {
         assertEquals(1, calls)
     }
 
+    @Test
+    fun `クラスの定数プールが溢れたら、やり直さずにモジュール全体をインタプリタで動かす`() {
+        // #1136: Endive は組を 1 まで縮め、bridge にも切り替えた後に ClassTooLargeException を外に出す。関数を回しても直らない
+        var calls = 0
+        var costCalls = 0
+        val result = EndiveRuntime.compileWithFallback(
+            emptySet(), true, 0..9, { listOf(3, 4, 5) }, clock = { 0L }, compileCost = { costCalls++; 1L },
+        ) {
+            calls++
+            throw run.endive.wasm.WasmEngineException("too large", org.objectweb.asm.ClassTooLargeException("Machine", 70_000))
+        }
+        assertEquals(null, result)
+        assertEquals(1, calls)
+        assertEquals(0, costCalls)
+        assertTrue(EndiveRuntime.classTooLarge(org.objectweb.asm.ClassTooLargeException("Machine", 70_000)))
+        assertFalse(EndiveRuntime.classTooLarge(tooLarge("func_3")))
+    }
+
+    @Test
+    fun `本体のクラスが溢れうるモジュールは、1回のコンパイルを2回分に数え、最初のコンパイルも手間の上限で止める`() {
+        // #1136: 関数が多いと Endive は本体のクラスの溢れで bridge に切り替え、1 回のコンパイルで全体を 2 回作りうる
+        val bytes = WasmBinary().run {
+            repeat(24_000) { func(emptyList(), listOf(WasmBinary.I32), WasmBinary.code(0x41, 1)) }
+            build()
+        }
+        val parsed = Parser.parse(bytes)
+        assertEquals(2, ClassPoolWork.plan(parsed).rebuilds)
+        val once = EndiveRuntime.compileCost(parsed, emptySet(), BIG)
+        // 1 回分の手間では収まるが 2 回分では超える上限なら、コンパイルに入らずに全体をインタプリタで動かす
+        val refused = EndiveRuntime(true, maxRetryWork = 2 * once - 1) { 0L }.load(bytes)
+        assertFalse(isCompiled(refused))
+        assertUse(refused, setOf(InterpreterReason.WHOLE_MODULE), wholeModules = 1, functions = 0)
+        assertTrue(isCompiled(EndiveRuntime(true, maxRetryWork = 2 * once) { 0L }.load(bytes)))
+    }
+
+    @Test
+    fun `関数1つでもクラスの定数プールに収まらないモジュールは、その関数だけをインタプリタで動かし、ほかはコンパイルする`() {
+        // 異なる i64 の定数を 33,000 個（Long は 2 枠なので、関数 1 つで 65,535 枠を超える）。Endive は組を 1 まで縮めても作れない。
+        // #1136 の前は MethodTooLargeException でこの関数だけをインタプリタに回していた（全体をインタプリタにするのは後退）
+        val body = java.io.ByteArrayOutputStream().apply {
+            write(WasmBinary.code(0x42, 0))
+            repeat(33_000) { write(WasmBinary.code(0x42, WasmBinary.sleb(1_000_000_000_000L + it), 0x7C)) }
+        }.toByteArray()
+        val bytes = WasmBinary().run {
+            exportFunc("one", func(emptyList(), listOf(WasmBinary.I32), WasmBinary.code(0x41, 1)))
+            exportFunc("many", func(emptyList(), listOf(WasmBinary.I64), body))
+            build()
+        }
+        assertEquals(setOf(1), ClassPoolWork.plan(Parser.parse(bytes)).tooLarge)
+        val module = EndiveRuntime(true) { 0L }.load(bytes)
+        assertTrue(isCompiled(module))
+        assertUse(module, setOf(InterpreterReason.TOO_LARGE_FUNCTIONS), wholeModules = 0, functions = 1)
+        assertEquals(1L, module.instantiate(WasmInstanceConfig.EMPTY).use { it.call("one")[0] })
+        assertEquals(1_000_000_000_000L * 33_000 + 33_000L * 32_999 / 2, module.instantiate(WasmInstanceConfig.EMPTY).use { it.call("many")[0] })
+    }
+
     /** Endive の FAIL の分岐と同じ形（ASM の例外を原因に持つ） */
     private fun tooLarge(method: String): RuntimeException =
         run.endive.wasm.WasmEngineException("too large", org.objectweb.asm.MethodTooLargeException("Machine", method, "()I", 70_000))
@@ -644,8 +878,9 @@ class EndiveCompilerTest {
     }
 
     @Test
-    fun `大きすぎる関数だけのモジュールは、Endiveの自動の切り替えでその関数だけをインタプリタに回し、標準エラーに何も書かない`() {
-        // #680: SIMD の関数がないので、Endive の自動の切り替え（SILENT）の経路を通る。燃料の計測コードも挿入する（製品の経路と同じ）
+    fun `大きすぎる関数だけのモジュールは、その関数だけをインタプリタに回し、標準エラーに何も書かない`() {
+        // #680: SIMD の関数がないモジュール。#1109 からは Endive の自動の切り替え（SILENT）を使わず、失敗の例外から読み取って回す
+        // （compileWithFallback）。燃料の計測コードも挿入する（製品の経路と同じ）
         val tooLarge = ArrayList<Int>()
         val original = WasmBinary().run {
             exportFunc("small", func(emptyList(), listOf(WasmBinary.I32), WasmBinary.code(0x41, 8)))
@@ -687,19 +922,6 @@ class EndiveCompilerTest {
     }
 
     @Test
-    fun `コンパイルした後のモジュールに本体が残った関数を、importを含めた番号で返す`() {
-        val bytes = WasmBinary().run {
-            exportFunc("a", func(emptyList(), listOf(WasmBinary.I32), WasmBinary.code(0x41, 1)))
-            exportFunc("b", func(emptyList(), listOf(WasmBinary.I32), WasmBinary.code(0x41, 2)))
-            build()
-        }
-        val parsed = Parser.parse(bytes)
-        assertEquals(setOf(0, 1), EndiveRuntime.retainedFunctions(parsed))
-        assertEquals(setOf(1), EndiveRuntime.retainedFunctions(parsed.stripped(setOf(1))))
-        assertEquals(emptySet<Int>(), EndiveRuntime.retainedFunctions(parsed.stripped(emptySet())))
-    }
-
-    @Test
     fun `ログに並べる関数の番号は、上限を超えた分を個数にする`() {
         assertEquals("[0, 1, 2]", EndiveRuntime.describeFunctions(setOf(0, 1, 2)))
         val n = EndiveRuntime.MAX_LOGGED_FUNCTIONS
@@ -728,8 +950,9 @@ class EndiveCompilerTest {
     }
 
     @Test
-    fun `大きすぎる関数が間接の末尾呼び出しを持つと、本体が残る関数が広がるが、ログの1行は短いまま`() {
-        // #680: Endive は、インタプリタに回した関数に return_call_indirect があると、定義した関数の全部の本体を残す
+    fun `大きすぎる関数が間接の末尾呼び出しを持っても、インタプリタに回すのはその関数だけ`() {
+        // #680: Endive は、インタプリタに回した関数に return_call_indirect があると、定義した関数の全部の本体を残す。
+        // #1109 からは、本体が残った関数でなく、自分で決めて渡した集合を数える（ほかの関数はコンパイルしたコードで動く）
         val type = WasmBinary().typeIndex(emptyList(), listOf(WasmBinary.I32))
         val smalls = ArrayList<Int>()
         var big = -1
@@ -748,10 +971,8 @@ class EndiveCompilerTest {
         }
         val module = EndiveRuntime().load(bytes)
         assertTrue(isCompiled(module))
-        val retained = interpretedFunctions(module)
-        assertTrue(big in retained)
-        assertTrue(retained.size > 1, "末尾呼び出しで本体が残る関数が広がる: $retained")
-        assertTrue(EndiveRuntime.describeFunctions(retained).length < 300)
+        assertEquals(setOf(big), interpretedFunctions(module))
+        assertUse(module, setOf(InterpreterReason.TOO_LARGE_FUNCTIONS), wholeModules = 0, functions = 1)
         module.instantiate(WasmInstanceConfig.EMPTY).use {
             assertEquals(0L, it.call("big")[0])
             assertEquals(7L, it.call("small7")[0])
@@ -761,5 +982,8 @@ class EndiveCompilerTest {
     private companion object {
         /** JVM のメソッドの上限（64 KiB）を超える数の、[sumBody] の命令の組 */
         const val TOO_LARGE_GROUPS: Int = 30_000
+
+        /** 手間の上限として十分に大きい値（見積もりの途中で打ち切らない。`Long.MAX_VALUE` は上限 + 1 が溢れる） */
+        const val BIG: Long = 1L shl 50
     }
 }

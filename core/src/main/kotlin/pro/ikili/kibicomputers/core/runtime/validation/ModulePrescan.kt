@@ -35,6 +35,8 @@ import java.io.ByteArrayInputStream
  *   Endive の parse（ここの検証なしの parse を含む）に入る前に、自前の読みで数える
  * - Endive の parse が使うヒープ（命令・`br_table` の行き先・ローカル変数・要素・データと名前の大きさに比例する。読む前に確保する大きさも。#1110。
  *   [ParseHeapWork]）。型の解決の手間と同じく、Endive の parse に入る前に数える
+ * - Endive の parse が名前のセクション（`name`）の名前を番号の順の並びに入れるときに写す量（番号が降順なら名前の数の 2 乗。#1128。
+ *   [NameSectionWork]）。これも Endive の parse に入る前に数える
  * - GC の型（struct・array）があれば、ランタイムの検証の手間が struct の型の大きさ・即値に比例する命令（具体的な型を名指しする命令・値の型が具体的な型のブロックと
  *   `array.new_fixed` など）の手間の合計（#1009。[checkWork]）
  * - 型と関数の本体の検証を、Endive 1.2.0 の検証の写し（[FirstErrorValidator]）でなぞり、Endive が検証の失敗をリストに積む最初のところで断る
@@ -114,6 +116,8 @@ internal object ModulePrescan {
         TypeResolveWork.check(bytes, limits.maxTypeResolveWork)
         // parse が使うヒープ（命令・ローカル変数・要素・データの数に比例する）も、Endive の parse に入る前に数えて断る（#1110）
         ParseHeapWork.check(bytes, limits.maxParseHeapBytes)
+        // 名前のセクションの名前を並びに入れる写し（番号が降順なら名前の数の 2 乗）も、Endive の parse に入る前に数えて断る（#1128）
+        NameSectionWork.check(bytes, limits.maxNameSectionWork)
         deadline?.check("構造の確認")
         // 命令の中身は、Endive の検証なしの parse で読む（後の検証が見るものと同じ並び。自前のデコーダーは作らない）。parse は 1 回にし、
         // GC の手間・関数の型の手間の確かめと検証のなぞりで共有する。parse が失敗するモジュールは、ここでは断らずに通す（後のランタイムの parse が同じところで
@@ -357,8 +361,9 @@ internal object ModulePrescan {
         val maxFields = structFields.maxOrNull()?.toLong() ?: 0L
         // struct の型の数（フィールドが 0 の struct も数える。structFields は struct でない型も 0 になるので、そこからは数えられない）
         val structTypeCount = (0 until typeSection.subTypeCount()).count { typeSection.getSubType(it).compType().structType() != null }
-        // 関数の型とサブタイプの比べの手間（#1038）も、Endive が読んだ型の表から作り、自前の読み手と同じ上限を当てる
-        val sig = signatureWork(TypeCosts.compute(TypeShape.of(typeSection), limits), limits, module)
+        // 関数の型とサブタイプの比べの手間（#1038）も、Endive が読んだ型の表から作り、自前の読み手と同じ上限を当てる。比べの重みは、
+        // 構造で等しい別の型がない型を、成功する比べの上界で数える（#1118。失敗する比べは、この後の検証のなぞりが最初の 1 回で断る）
+        val sig = signatureWork(TypeCosts.compute(TypeShape.of(typeSection), limits, TypeClasses.uniqueTypes(typeSection)), limits, module)
         sig.subtypeChecks()
 
         /** 型の番号（ヒープの型。抽象の型は負）[heapType] が struct の型なら、そのフィールドの数。ほかは 0 */

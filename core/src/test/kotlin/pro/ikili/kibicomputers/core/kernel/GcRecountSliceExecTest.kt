@@ -312,7 +312,8 @@ class GcRecountSliceExecTest {
             eventually(60_000, "2 台目が上限で待たない") {
                 second.h.scheduler.tick()
                 Thread.sleep(1)
-                second.m.lock.withLockValue { second.m.runtimes[second.pid]?.gcRecount?.reserved == false }
+                // gcRecount を置いた後、step のスレッドが外れる（rt.thread = null）までは待ち点でないので、外れるのも待つ
+                second.m.lock.withLockValue { second.m.runtimes[second.pid]?.let { it.gcRecount?.reserved == false && it.thread == null } == true }
             }
             assertTrue(h.scheduler.gcRecountDeferrals.get() > 0)
             assertEquals(1, h.scheduler.gcRecountHeap.waitingNow)
@@ -387,7 +388,9 @@ class GcRecountSliceExecTest {
             eventually(60_000, "2 台目が上限で待たない") {
                 second.h.scheduler.tick()
                 Thread.sleep(1)
-                second.m.stateOf(second.pid).isTerminal || second.m.lock.withLockValue { second.m.runtimes[second.pid]?.gcRecount?.reserved == false }
+                // gcRecount を置いた後、step のスレッドが外れる（rt.thread = null）までは待ち点でないので、外れるのも待つ
+                second.m.stateOf(second.pid).isTerminal ||
+                    second.m.lock.withLockValue { second.m.runtimes[second.pid]?.let { it.gcRecount?.reserved == false && it.thread == null } == true }
             }
             assertTrue(!second.m.stateOf(second.pid).isTerminal, "2 台目が上限で待たずに終わった")
             second.m.lock.withLockValue {

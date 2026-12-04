@@ -1,22 +1,22 @@
 export const meta = {
   name: 'issue-to-pr',
   description: 'Issue を worktree で実装して PR を作り、CI とレビューエージェントで確認・修正してマージする。人の確認が要るものは質問して止まる',
-  whenToUse: 'KiBi Computers の Issue を自動で進めたいとき。args は Issue 番号・番号の配列・{ issues, window, merge }。省略するとエージェントが選ぶ。merge: false でマージしない。resume: [{ issue, pr }] で止まった PR を CI から続ける。',
+  whenToUse: 'KiBi Computers の Issue を自動で進めたいとき。args は Issue 番号・番号の配列・{ issues, window, merge }。省略するとエージェントが選ぶ。merge: false でマージしない。resume: [{ issue, pr }] で止まった PR を CI から続ける（issues と一緒に渡すと、新しい Issue も同じ実行で流す）。lightImplement: "opus"・advise: "all"・agentType: "default" で、軽い Issue の Sonnet 実装・助言の省略・段階のエージェントの種類（#1145・#1146）を戻せる。',
   phases: [
     { title: 'Select', detail: '対象の Issue と依存・area・プランの要否を調べる' },
     { title: 'Plan', detail: 'ABI・保存形式・公開 API に関わる Issue だけ、プランを書いてレビューする' },
-    { title: 'Implement', detail: 'worktree で実装し、build と両バージョンの GameTest が通るまで直して PR を作る（ビルドに入らないファイルだけの差分なら、node --test だけ）' },
+    { title: 'Implement', detail: 'worktree で実装し、触ったものの手元の確認と /simplify を通してコミットする（Opus。軽い Issue の 1 回目は Sonnet）。別の段階（Sonnet）が build と両バージョンの GameTest を回し、通ったら push して PR を作る。落ちたら実装に戻す（最大 2 回）。ビルドに入らないファイルだけの差分なら、node --test だけ（#1144・#1145）' },
     { title: 'CI', detail: 'PR の CI を待つ（1 回の待ちは最大 60 分。接続の失敗が続いたら未完了として返す）。main と衝突していたら取り込む。落ちたら直す。3 回待ち直しても終わらなければ直さずに人に上げる。待ちの段階が結果を返さなければ 1 回だけ呼び直す' },
     { title: 'Review', detail: '正しさ・ルール違反のレビュー、公開 API の Java 相互運用レビュー、指摘の検証' },
     { title: 'Fix', detail: '確かな指摘を直して CI を待ち直す' },
     { title: 'Merge', detail: '1件ずつ main を取り込み、確認してからマージする。Stacked PRs は 1 つの単位にし、下の段から順に取り込んで全段の CI を待ち、gh stack merge でまとめてマージする（拒否されたら 1 回だけ聞く）。手元では Gradle を動かさず（#985）、取り込みで新しいコミットができたら push して、先頭のコミットの CI が通ってからマージする（取り込むものがなく CI が通っていれば、そのままマージする）。push の後の CI が不安定なテストで落ちたら、Issue に記録して 1 回だけ回し直す（スタックは全段を 1 回で確かめ、回し直しはスタック全体で 1 回。#974）（merge: false なら飛ばす）' },
-    { title: 'Report', detail: 'PR に結果をまとめる。人の確認が要るものは Fable が前提と推奨を確かめてから質問して needs-human を付ける。マージ済みなら、Gradle が終わってから worktree を片付ける。報告と質問の投稿が結果を返さなければ 1 回だけ呼び直す。結果を返さなかった段階は、最後の結果の stalled に載る（止まったエージェントを /workflows でスキップすると、ここに載り、読むだけの段階なら呼び直される）' },
+    { title: 'Report', detail: 'PR に結果をまとめる。人の確認が要るものは、まず Opus が前提と推奨を確かめ、Opus が人が要るとしたときだけ Fable が確かめ直してから質問して needs-human を付ける（#1142）。マージ済みなら、Gradle が終わってから worktree を片付ける。報告と質問の投稿が結果を返さなければ 1 回だけ呼び直す。結果を返さなかった段階は、最後の結果の stalled に載る（止まったエージェントを /workflows でスキップすると、ここに載り、読むだけの段階なら呼び直される）' },
   ],
 }
 
 // 開発フロー（#242）。
 // 選択 → (プラン) → 実装ループ → CI → レビュー → 修正 → マージ → 報告。最終確認の段階は置かない。
-// 人の確認が要るものは、まず別のモデル（Fable）が前提と推奨を確かめ（escalate）、エージェントで直せるなら直して進む。
+// 人の確認が要るものは、まず別のモデル（Opus。人が要るとしたときだけ Fable が確かめ直す。#1142）が前提と推奨を確かめ（escalate）、エージェントで直せるなら直して進む。
 // それでも人の判断が要るものは Issue / PR にコメントで質問して needs-human ラベルを付け、返り値の questions にも入れる
 // （起動したセッションがチャットでユーザーに聞く）。
 // モデル: 判断の重い段階は Opus、定型の段階は Sonnet / Haiku。
@@ -31,12 +31,22 @@ const MAX_CONFLICT_MERGES = 2
 // 待ち方（#962）。ワークフローの段階のエージェントは、ツールを呼ばない返事でターンを終えると、その場で返り値を求められて返ってしまう
 // （PR #951 の fix:951#2 は、Monitor を張って「通知を待つ」とターンを終え、起動から約 30 秒で gradleStillRunning=true を返した。
 // やり直しも同じ形で約 85 秒で返した）。返すとバックグラウンドのシェルが殺され、.exit は二度とできない（Gradle の java だけが孤児として走り切る）。
-// 待ちを通せた回は、前景の Bash で有限のループを繰り返していた。前景の Bash の上限は 600 秒なので、ループは 570 秒以内に必ず抜ける形にする
-const WAIT_LOOP_COUNT = 57
+// 待ちを通せた回は、前景の Bash で有限のループを繰り返していた。前景の Bash の上限は 600 秒だが、ループは 270 秒以内に必ず抜ける形にする（#1143）。
+// サブエージェントのプロンプトキャッシュの寿命は 5 分で、1 回の待ちがそれを超えると、戻ったときに会話全体（中央値で約 8 万トークン）を
+// キャッシュに書き直す（10/31〜11/30 で約 $950、全体の約 13%）。5 分未満で区切れば、呼び直しは増えるが、1 回ごとは読み込みだけで済む（約 25 分の 1）。
+// 余裕を見て 270 秒にする
+const WAIT_LOOP_COUNT = 27
 const WAIT_LOOP_SECONDS = 10
 // 1 本の Gradle の起動から、終わりを待つ全体の上限（分）。build は 20〜25 分、-Pkibi.stackHeadroom の JVM は 45 分前後、
 // GameTest はロックの待ち（既定の上限 90 分）を含めると 90 分を超えることがある。これを過ぎても java が生きていれば gradleStillRunning=true で返す
 const GRADLE_WAIT_LIMIT_MINUTES = 150
+// 1 回の待ちの長さ（秒）。CI を待つ `gh pr checks --watch` も、これで区切る（#1143）
+const WAIT_SLICE_SECONDS = WAIT_LOOP_COUNT * WAIT_LOOP_SECONDS
+// CI を待つ前景のコマンド（#1143）。`timeout` が切ると終了コード 124 で返るので、そのたびに状態を取り直して、同じ呼び出しを繰り返す
+function ciWatch(pr) {
+  return `timeout ${WAIT_SLICE_SECONDS} gh pr checks ${pr} --watch --interval 30`
+}
+const CI_WATCH_SLICE = `1 回の \`--watch\` は \`timeout ${WAIT_SLICE_SECONDS}\` で ${WAIT_SLICE_SECONDS} 秒に区切る（#1143。前景で 5 分を超えて待つと、戻ったときに会話全体のキャッシュを書き直すことになる）。\`timeout\` が切った終了コード 124 は失敗ではないので、状態を取り直して、終わるまで同じ呼び出しを繰り返す。`
 // 待ち方の決まり（Gradle を動かす段階と、片付けの段階で共有する）
 const WAIT_HOW = `**待っている間に、ツールを呼ばない返事（「通知を待つ」「Monitor が知らせる」など）でターンを終えない**（#962）。ワークフローの段階では、ターンを終えるとその場で返り値を求められて返ってしまい、バックグラウンドのシェルが殺されて \`.exit\` は二度とできない。Monitor の通知はターンを終えたあとには届かないので、待ちに Monitor を使わない。待つときは、前景の Bash（\`timeout: 600000\`）で、${WAIT_LOOP_SECONDS} 秒ごとに条件を確かめて ${WAIT_LOOP_COUNT * WAIT_LOOP_SECONDS} 秒以内に必ず抜けるループ（\`for i in $(seq 1 ${WAIT_LOOP_COUNT}); do <条件> && break; sleep ${WAIT_LOOP_SECONDS}; done\`）を実行し、条件が満たされるまで同じ呼び出しを何回でも繰り返す。先頭が \`sleep N\` のコマンドは止められるが、ループの中の \`sleep\` は動く。1 回ごとの出力は \`tail -n 1\` 程度に絞る。`
 // .exit を待つ前景のループ（#962）
@@ -86,19 +96,24 @@ function unpushedReportStep(branch) {
   return `最後に（push しなかったときも）、\`git fetch origin\` してから \`git rev-list origin/${branch}..HEAD\` を見る。空でなければ（コミットしたが push できなかったものが残っている）、unpushedCommits=true・pushed=false で、summary に残ったコミットの hash と push できなかった理由を書く（reset・stash で消さない）。空なら unpushedCommits=false。`
 }
 const PLATFORM_COMPILE_BOTH = '`:platform-neoforge-1.21.1:compileKotlin :platform-neoforge-1.21.1:compileDevKotlin :platform-forge-1.20.1:compileKotlin :platform-forge-1.20.1:compileDevKotlin`（main と、`src/dev/` の dev のソースセット）'
-const FIX_LOCAL_CHECKS = `手元の確認（#985。通しの \`./gradlew build\` と両バージョンの \`runGameTestServer\` は、ここでは回さない。push の後の CI が確かめる）:
-- 差分の取り方: ${FIX_BASE_DIFF}。
+// 手元の確認の決まり（#985）。lead は「通しの確認をどこが行うか」、diffHow は差分の取り方、gameTest は接続層を触ったときにそのバージョンの GameTest を回すか
+// （実装の段階は、次の通しの確認の段階が両バージョンを回すので回さない。#1144）
+function localChecks(lead, diffHow, gameTest = true) {
+  return `手元の確認（#985。${lead}）:
+- 差分の取り方: ${diffHow}。
 - 触ったファイルに合わせて、次のタスクを 1 本の \`./gradlew\` にまとめて回す（下の Gradle の決まりに従う）:
   - \`core/\` を触ったら \`:core:testClasses\`（\`:core:compileKotlin\` では足りない。processTestResources が \`core/src/test/wasm\` の C と同梱の OS イメージをビルドする）と、触ったクラスのテスト（\`:core:test --tests '<クラスの完全名か *クラス名>'\`）。\`core/src/main/\` を触ったら、接続層は core の内部の型を使うので、${PLATFORM_COMPILE_BOTH} も回す。
   - core にトップレベルの public な宣言を足した・変えたら \`:core:test --tests '*InternalMarkerTest'\`。WIT（\`*.wit\`）・\`WasiP1Kibi\`・\`docs/syscalls/**\` を触ったら \`:core:test --tests '*SyscallDocTest'\`。
   - 公開 API（\`pro.ikili.kibicomputers.api\`、接続層の \`...api\`）か、そのダンプ（\`core/api/*.api\`・\`platform-*/api/*.api\`）を触ったら \`checkKotlinAbi\`（ダンプを直すなら \`updateKotlinAbi\` で作り直してコミットする。ダンプは手で直さない）。
   - \`dev-driver/\` を触ったら \`:dev-driver:compileKotlin\`（テストがあれば \`:dev-driver:test\` も）。\`dev-driver\` は各接続層の \`src/dev/\` から使われるので、公開の宣言を変えたら、${PLATFORM_COMPILE_BOTH} も回す。
-  - \`platform-<ローダー>-<MC>/\` を触ったら、そのバージョンの \`:platform-<ローダー>-<MC>:compileKotlin :platform-<ローダー>-<MC>:compileDevKotlin\` と、別の \`./gradlew\` で、そのバージョンの \`runGameTestServer\` だけを回す（触っていないバージョンの GameTest は回さない）。
+  - \`platform-<ローダー>-<MC>/\` を触ったら、そのバージョンの \`:platform-<ローダー>-<MC>:compileKotlin :platform-<ローダー>-<MC>:compileDevKotlin\`${gameTest ? 'と、別の \`./gradlew\` で、そのバージョンの \`runGameTestServer\` だけを回す（触っていないバージョンの GameTest は回さない）。' : 'を回す（GameTest は、次の通しの確認の段階が両バージョンで回すので、ここでは回さない）。'}
   - \`os/\`・\`build-logic/\`・\`gradle/\`・\`*.gradle.kts\` を触ったら、影響の範囲が読みにくいので、通しの \`./gradlew build\` を回す。
   - **上のどの決まりにも当たらない、ビルドに入るファイル**（ルートの \`gradlew\`・\`gradlew.bat\`・\`.editorconfig\`・\`gradle.properties\`、\`poc/\`、そのほか上に挙げていない置き場所、など）を 1 つでも触ったら、手元で何も回さずに push してはいけない。影響の範囲が読めないので、通しの \`./gradlew build\` を回す（ビルドに入らないファイルだけの差分は、下の決まりに従う）。
   - \`--tests\` が 1 件にも当たらないと「No tests found for given includes」で落ちる。これはコードの失敗ではない（名前を直して回し直す）。
 - summary には、手元で回したコマンド（\`./gradlew\` のタスクの一覧か「Gradle は起動していない」）を書く（報告とレビューで見えるように）。
-${nonBuildRule(`${FIX_BASE_DIFF}。`)}`
+${nonBuildRule(`${diffHow}。`)}`
+}
+const FIX_LOCAL_CHECKS = localChecks('通しの \`./gradlew build\` と両バージョンの \`runGameTestServer\` は、ここでは回さない。push の後の CI が確かめる', FIX_BASE_DIFF)
 
 // Gradle を動かす段階に共通の決まり（#855）。ログは worktree の外（.worktrees/.logs/issue-<n>/）に残し、片付けで消えないようにする。
 // GameTest の同時実行は Gradle の側（build-logic の kibicomputers.gametest-lock）で止めるので、ここでは待ち方だけを書く。
@@ -269,19 +284,29 @@ const WINDOW = OPTS.window ?? 3
 const MERGE = OPTS.merge !== false
 // resume: [{ issue, pr }] で、途中で止まった PR を CI → レビュー → マージの続きから進める（選択・助言・実装は飛ばす）
 const RESUME = Array.isArray(OPTS.resume) ? OPTS.resume : []
-// 既定では、着手前の助言は Opus、コードのレビューは1本（壊れると重い PR は Fable、それ以外は Opus）、指摘の検証は Opus 1本。
+// 既定では、着手前の助言は Opus、コードのレビューは1本、指摘の検証は Opus 1本。
+// レビューの 1 回目は、壊れると重い PR で差分が FABLE_MIN_DIFF_LINES 行以上なら Fable、それ以外は Opus。
+// 2 回目はいつも Opus で、直しの差分と前回の指摘だけを見る（#1142）。
 // 壊れると重い PR = area が HEAVY_AREAS に入る Issue か、実装がスレッド・並行処理に触れたと答えた PR。
-// （#576〜#579 での比較の結論。2本立ての費用の大半は Fable 側で、検証は Sonnet だと範囲外として外す指摘が多かった）
+// （#576〜#579 での比較の結論。2本立ての費用の大半は Fable 側で、検証は Sonnet だと範囲外として外す指摘が多かった。
+// #1142: Fable はサブスクの別枠で上限に何度も達した。10/31〜11/30 の Fable（約 $1,938）の 82% がレビューで、その半分が 2 回目。
+// 差分が 200 行未満の重い PR で Fable の must は 2 回合わせて 1 件、2 回目は 35 回のうち 13 回が空振りだった）
 // fable: true は比較用。助言・プランのレビュー・コードのレビュー・指摘の検証を Opus と Fable の両方で行い（指摘は両方の和を使う）、
 // 人に聞く前の確かめには Opus を影として並べる。両者の判断は結果の comparison に残す
 const FABLE = OPTS.fable === true
 const HEAVY_AREAS = ['kernel', 'persistence', 'runtime', 'storage']
+// 重い PR の 1 回目のレビューを Fable にする、差分の行数（additions + deletions）の下限（#1142）
+const FABLE_MIN_DIFF_LINES = 200
 
 const M = {
   select: { model: 'sonnet', effort: 'medium' },
   plan: { model: 'opus', effort: 'medium' },
   planReview: { model: 'opus', effort: 'high' },
   implement: { model: 'opus', effort: 'medium' },
+  // 軽い Issue（area が HEAVY_AREAS に入らない）の実装の 1 回目（#1145。比べながら試す。args の lightImplement: 'opus' で戻せる）
+  implementLight: { model: 'sonnet', effort: 'high' },
+  // 通しの確認と PR 作り（#1144）。コードは直さず、Gradle を回して待ち、push して PR を作るだけ
+  implementCheck: { model: 'sonnet', effort: 'medium' },
   ciWait: { model: 'haiku', effort: 'low' },
   fixFirst: { model: 'sonnet', effort: 'high' },
   fixAgain: { model: 'opus', effort: 'medium' },
@@ -290,7 +315,9 @@ const M = {
   verify: { model: 'opus', effort: 'medium' },
   merge: { model: 'sonnet', effort: 'medium' },
   report: { model: 'haiku', effort: 'low' },
-  crossCheck: { model: 'fable', effort: 'high' },
+  // 人に聞く前の確かめは、まず Opus。Opus が「人が要る」としたときだけ Fable が確かめ直す（#1142）
+  crossCheck: { model: 'opus', effort: 'high' },
+  crossCheckFable: { model: 'fable', effort: 'high' },
   advise: { model: 'opus', effort: 'high' },
   // 壊れると重い PR のレビューと、fable: true のときに並べるもの
   fable: { model: 'fable', effort: 'high' },
@@ -326,8 +353,23 @@ function stallTarget(label) {
 async function step(prompt, opts) {
   return (await stepWithEntry(prompt, opts)).r
 }
+// 段階のエージェントの種類（#1146）。既定は `.claude/agents/workflow-worker.md`（道具を段階に要るものに絞り、毎回の前置きを小さくする）。
+// 10/31〜11/30 では、段階の最初の 1 回の前置き（約 62k トークン。道具の定義と AGENTS.md）の書き込みが $1,226 で、その 8 割がキャッシュに当たらなかった。
+// args の agentType で変える（'default' なら指定しない = ワークフローの既定のエージェント）。種類を指定した段階（Java 相互運用のレビュー）はそのまま。
+// 種類を解決できず agent() が投げたら、その実行の残りは指定せずに呼ぶ（エージェントの定義を読み直す前のセッションなど）
+let workerType = OPTS.agentType === 'default' ? null : (OPTS.agentType ?? 'workflow-worker')
+async function callAgent(prompt, opts) {
+  if (opts.agentType || !workerType) return agent(prompt, opts)
+  try {
+    return await agent(prompt, { ...opts, agentType: workerType })
+  } catch (e) {
+    log(`エージェントの種類 ${workerType} で ${opts.label} を呼べなかった（${e?.message ?? e}）。この実行の残りは既定のエージェントで呼ぶ（#1146）`)
+    workerType = null
+    return agent(prompt, opts)
+  }
+}
 async function stepWithEntry(prompt, opts) {
-  const r = await agent(prompt, opts)
+  const r = await callAgent(prompt, opts)
   if (r != null) return { r, entry: null }
   const entry = { ...stallTarget(opts.label), stage: opts.label.split(':')[0], label: opts.label, retried: false, recovered: false }
   stalls.push(entry)
@@ -342,7 +384,7 @@ async function stepRetrying(prompt, opts, retryNote) {
   if (r != null) return { result: r, retried: false }
   entry.retried = true
   log(`段階 ${opts.label} を 1 回だけ呼び直す`)
-  const again = await agent(`${STALL_RETRY_NOTE}${retryNote ? `\n${retryNote}` : ''}\n\n${prompt}`, { ...opts, label: `${opts.label}~stall` })
+  const again = await callAgent(`${STALL_RETRY_NOTE}${retryNote ? `\n${retryNote}` : ''}\n\n${prompt}`, { ...opts, label: `${opts.label}~stall` })
   entry.recovered = again != null
   if (again == null) log(`段階 ${opts.label} は呼び直しでも結果を返さなかった`)
   return { result: again, retried: true }
@@ -449,11 +491,17 @@ const PLAN_REVIEW_SCHEMA = {
   required: ['verdict', 'must', 'undecided'],
 }
 
+// 実装の段階（#1144 からはコードを書く側だけ）。implemented: コミットまで済んだ（push と PR は次の段階）。
+// pr_opened は決まりに反して PR まで作った回で、そのときも通しの確認の段階を通す
 const IMPLEMENT_SCHEMA = withGradlePending({
   type: 'object',
   properties: {
-    status: { type: 'string', enum: ['pr_opened', 'blocked', 'already_done'] },
-    pr: { type: ['integer', 'null'] },
+    status: { type: 'string', enum: ['implemented', 'pr_opened', 'blocked', 'already_done'] },
+    pr: { type: ['integer', 'null'], description: 'PR はこの段階では作らないので、ふつう null' },
+    // 省略可能（#1144）。次の段階（通しの確認と PR 作り）が使う
+    prTitle: { type: ['string', 'null'], description: 'PR のタイトル' },
+    prBodyFile: { type: ['string', 'null'], description: 'PR の本文を書いたファイルの絶対パス（.worktrees/.logs/issue-<番号>/ の中）' },
+    simplify: { type: ['string', 'null'], description: '/simplify を呼べたか、何を変えたか（呼べなかったなら、代わりに自分で見直した結果）' },
     branch: { type: ['string', 'null'] },
     worktree: { type: ['string', 'null'], description: 'worktree の絶対パス' },
     publicApiChanged: { type: 'boolean' },
@@ -464,6 +512,19 @@ const IMPLEMENT_SCHEMA = withGradlePending({
     baseRef: { type: ['string', 'null'], description: 'PR の base のブランチ（`gh pr view --json baseRefName`）。ふつうは main' },
   },
   required: ['status', 'pr', 'branch', 'worktree', 'publicApiChanged', 'touchesConcurrency', 'summary', 'openQuestions'],
+})
+
+// 通しの確認と PR 作りの段階（#1144）。コードは直さない。落ちたら、落ちた内容を failure に書いて返し、スクリプトが実装に戻す
+const IMPLEMENT_CHECK_SCHEMA = withGradlePending({
+  type: 'object',
+  properties: {
+    status: { type: 'string', enum: ['pr_opened', 'check_failed'] },
+    pr: { type: ['integer', 'null'], description: 'pr_opened のとき、PR の番号' },
+    failure: { type: ['string', 'null'], description: 'check_failed のとき、落ちたタスク・テストの名前と、原因が分かるエラーの抜粋（3,000 文字まで）とログのパス。それ以外は null' },
+    baseRef: { type: ['string', 'null'], description: 'PR の base のブランチ（ふつう main）' },
+    summary: { type: 'string', description: '回したコマンドと結果' },
+  },
+  required: ['status', 'pr', 'failure', 'summary'],
 })
 
 // 必須は passed と mergeable だけ（#953）。CI 待ちは Haiku なので、長い自由記述の欄に別の欄を紛れ込ませて必須の欄が欠け、
@@ -482,6 +543,8 @@ const CI_SCHEMA = {
     attempt: { type: ['integer', 'string', 'null'], description: '落ちた run の試行の番号（分かれば）' },
     // 省略可能（#1010）。「## 自動レビューの結果」に、レビューと CI が見た先頭のコミットとして書く（報告のエージェントに投稿時の headRefOid を読ませない）
     headSha: { type: ['string', 'null'], description: 'チェックの結果を読む前と後に取った `gh pr view --json headRefOid` が同じなら、その 40 桁の値。違う・取れなければ省略か null' },
+    // 省略可能（#1142）。レビューのモデルを決める（重い PR で FABLE_MIN_DIFF_LINES 行以上なら Fable）
+    diffLines: { type: ['integer', 'string', 'null'], description: '`gh pr view --json additions,deletions` の additions と deletions の合計。取れなければ省略か null' },
   },
   required: ['passed', 'mergeable'],
 }
@@ -489,6 +552,11 @@ const CI_SCHEMA = {
 // 40 桁の 16 進のコミットの hash（#1010）
 const SHA40 = /^[0-9a-f]{40}$/
 const sha40 = v => (typeof v === 'string' && SHA40.test(v.trim().toLowerCase()) ? v.trim().toLowerCase() : null)
+// 差分の行数（#1142）。数でも数字の文字列でも受け、それ以外は null（分からない）
+const diffLinesOf = v => {
+  const n = typeof v === 'string' && /^\s*\d+\s*$/.test(v) ? Number(v) : v
+  return Number.isInteger(n) && n >= 0 ? n : null
+}
 
 // CI 待ちの結果の欄の既定値を補う（#953）。noChecks の既定は false（true にすると、衝突していないのにチェックが出ない扱いに化ける）
 function normalizeCi(raw) {
@@ -503,6 +571,7 @@ function normalizeCi(raw) {
     failureLog: head && !failureLog.includes(String(raw.runId)) ? `${head}${failureLog}` : failureLog,
     noChecks: raw.noChecks === true,
     headSha: sha40(raw.headSha),
+    diffLines: diffLinesOf(raw.diffLines),
   }
 }
 
@@ -646,7 +715,7 @@ const STACK_SYNC_SCHEMA = {
     outcome: { type: 'string', enum: ['merged', 'up_to_date', 'conflict', 'failed'], description: 'merged: 取り込みのコミット（と、前の回の取り込みの続きのマージのコミット）を push した。up_to_date: 取り込むものも push するものもなかった。conflict: 字面で解けない衝突（取り込みは戻した）。failed: 作業ツリーが汚れている、push していないローカルのコミットの確かめで外れたもの（`NG` の行）がある、push が断られ続けた、など' },
     pushed: { type: 'boolean' },
     // #1007・#1072。省略可能。push していないローカルのコミットの確かめで外れたものがあって止めた
-    unpushedCommits: { type: 'boolean', description: 'push していないローカルのコミットの確かめで `NG` の行が 1 つでも出たので、取り込みも push もせずに止めた（outcome=failed）なら true。外れ方は、ふつうのコミット、取り込み元でないものとのマージ、3 つ以上の親のマージ、親は取り込みの続きの形でも衝突の解消や余分な編集を含むマージ（conflict-or-error rc=1・tree-differs）、エラーのどれでも同じく true' },
+    unpushedCommits: { type: 'boolean', description: 'push していないローカルのコミットの確かめで `NG` の行が 1 つでも出たので、取り込みも push もせずに止めた（outcome=failed）なら true。外れ方は、ふつうのコミット、取り込み元でないものとのマージ、3 つ以上の親のマージ、親は取り込みの続きの形でも衝突の解消や余分な編集を含むマージ（conflict-or-error rc=1・tree-differs）、エラーのどれでも同じく true。ただし `NG - list-failed rc=<n>`（コミットの列挙そのものの失敗。外れたコミットではない）だけのときは false（outcome=failed にして summary に書く）' },
     headSha: { type: ['string', 'null'] },
     worktree: { type: ['string', 'null'], description: '作業した worktree の絶対パス' },
     summary: { type: 'string' },
@@ -718,9 +787,9 @@ const CROSS_CHECK_SCHEMA = {
 
 // ---- 各段階 ----
 
-async function select() {
-  const target = OPTS.issues && OPTS.issues.length
-    ? `対象は ${OPTS.issues.map(n => `#${n}`).join(', ')}。`
+async function select(issues = OPTS.issues) {
+  const target = issues && issues.length
+    ? `対象は ${issues.map(n => `#${n}`).join(', ')}。`
     : `\`.claude/skills/work-issue/SKILL.md\` の手順 0 に従って、着手できる Issue を最大 ${WINDOW} 件選ぶ。同じ area の Issue は ${AREA_WINDOW} 件までにする。`
   return step(
     `${REPO} の Issue を調べる。${target}
@@ -734,8 +803,14 @@ async function select() {
   )
 }
 
-// 着手の前に設計の助言を書かせる。既定は Opus だけ。fable: true なら Fable の助言を使い、比べるために Opus にも同じことをさせる
+// 着手の前に設計の助言を書かせる。既定は Opus だけ。fable: true なら Fable の助言を使い、比べるために Opus にも同じことをさせる。
+// 軽い Issue（area が HEAVY_AREAS に入らない）は助言を省く（#1145。10/31〜11/30 の助言 $138 の多くが軽い Issue で、実装の質の差は見えなかった）。
+// args の advise: 'all' で、軽い Issue にも助言を書かせる
 async function advise(info) {
+  if (!FABLE && OPTS.advise !== 'all' && isLight(info)) {
+    log(`Issue #${info.number}: 軽い Issue なので、着手前の助言を省く（#1145）`)
+    return null
+  }
   const prompt = `${REPO} の Issue #${info.number}「${info.title}」に着手する前に、設計の助言を書く。コードとリポジトリは変更せず、Issue・PR にも書き込まない。
 Issue の本文、オーナー・共同作業者のコメント（\`authorAssociation\` が OWNER / MEMBER / COLLABORATOR）、依存先の Issue・PR、関連する ADR（\`docs/adr/\`）・\`decision\` Issue・既存のコードを実際に読んで、次を箇条書きで書く（根拠のファイル・行や Issue 番号を付ける）:
 1. 守らなければならない前提（オーナーの回答、ADR の規則、既存の不変条件）
@@ -817,7 +892,7 @@ ${p.plan}`
   return { ok: false, reason: 'プランが承認されなかった' }
 }
 
-// 人に聞く前に、別のモデル（Fable）が論点を確かめる。前提が間違っていないか、推奨が妥当か、
+// 人に聞く前に、別のモデル（Opus。人が要るとしたときだけ Fable。#1142）が論点を確かめる。前提が間違っていないか、推奨が妥当か、
 // そもそも人の判断が要るものか。エージェントで直せるなら直し方（guidance）を返し、人には聞かない。
 // 人に聞くときは、確かめた結果で直した論点を投稿する
 async function escalate(kind, number, question, context, canResolve) {
@@ -833,18 +908,40 @@ needsHuman=false なら guidance に、エージェントが人を待たずに�
 
 出そうとしている質問:
 ${question}`
-  // 使うのは Fable の結論。fable: true なら、比べるために Opus にも同じことをさせる（結論は使わない）
-  const [c, shadow] = await parallel([
-    () => step(checkPrompt, { label: `cross-check:${kind}#${number}`, phase: 'Report', schema: CROSS_CHECK_SCHEMA, ...M.crossCheck }),
-    ...(FABLE ? [() => step(checkPrompt, { label: `cross-check-opus:${kind}#${number}`, phase: 'Report', schema: CROSS_CHECK_SCHEMA, ...M.crossCheckShadow })] : []),
-  ])
-  record(label, { stage: 'cross-check', context, question, opus: shadow ?? null, fable: c })
-  if (c &&!c.needsHuman && c.guidance && canResolve) {
-    log(`${label}: 人に聞く前の確かめで、エージェントが直せると判断した（${c.premiseSound ? '前提は正しい' : '前提に誤りあり'}）`)
+  // まず Opus が確かめる。Opus が「人が要る」としたときだけ、Fable が確かめ直して、その結論を使う（#1142。
+  // 10/31〜11/30 の確かめ 103 回のうち 85% は「人は要らない」だった）。Fable が返らなければ（利用上限など）、Opus の結論で進める。
+  // fable: true（比較用）なら、今までどおり両方を並べて Fable の結論を使う
+  let c = null
+  let by = null
+  let fableFailed = false
+  if (FABLE) {
+    const [fable, opus] = await parallel([
+      () => step(checkPrompt, { label: `cross-check-fable:${kind}#${number}`, phase: 'Report', schema: CROSS_CHECK_SCHEMA, ...M.crossCheckFable }),
+      () => step(checkPrompt, { label: `cross-check:${kind}#${number}`, phase: 'Report', schema: CROSS_CHECK_SCHEMA, ...M.crossCheck }),
+    ])
+    record(label, { stage: 'cross-check', context, question, opus: opus ?? null, fable: fable ?? null })
+    c = fable ?? opus ?? null
+    by = fable ? 'Fable' : opus ? 'Opus' : null
+    fableFailed = !fable
+  } else {
+    const opus = await step(checkPrompt, { label: `cross-check:${kind}#${number}`, phase: 'Report', schema: CROSS_CHECK_SCHEMA, ...M.crossCheck })
+    c = opus
+    by = opus ? 'Opus' : null
+    if (!opus || opus.needsHuman) {
+      const fable = await step(
+        `${checkPrompt}${opus ? `\n\n別のモデル（Opus）の確かめは「人の判断が要る」とした。その結果（鵜呑みにせず、自分で確かめ直す）:\n${opus.findings}${opus.question ? `\n\n直した論点:\n${opus.question}` : ''}` : ''}`,
+        { label: `cross-check-fable:${kind}#${number}`, phase: 'Report', schema: CROSS_CHECK_SCHEMA, ...M.crossCheckFable },
+      )
+      if (fable) { c = fable; by = 'Fable' } else fableFailed = true
+    }
+  }
+  if (c && !c.needsHuman && c.guidance && canResolve) {
+    log(`${label}: 人に聞く前の確かめ（${by}）で、エージェントが直せると判断した（${c.premiseSound ? '前提は正しい' : '前提に誤りあり'}）`)
     return { guidance: c.guidance }
   }
+  const fableNote = fableFailed && c ? '\n- Fable による確かめ直しは、結果を返さなかった（利用上限など）。この確かめは Opus だけのもの' : ''
   const checked = c
-    ? `${c.question ?? question}\n\n### 別のモデル（Fable）による確かめ\n- 前提: ${c.premiseSound ? '正しい' : '誤りあり'}\n- 人の判断が要るか: ${c.needsHuman ? '要る' : '要らないと判断したが、もう直す機会がないため聞く'}\n\n${c.findings}${!c.needsHuman && c.guidance ? `\n\n直し方の案:\n${c.guidance}` : ''}`
+    ? `${c.question ?? question}\n\n### 別のモデル（${by}）による確かめ\n- 前提: ${c.premiseSound ? '正しい' : '誤りあり'}\n- 人の判断が要るか: ${c.needsHuman ? '要る' : '要らないと判断したが、もう直す機会がないため聞く'}${fableNote}\n\n${c.findings}${!c.needsHuman && c.guidance ? `\n\n直し方の案:\n${c.guidance}` : ''}`
     : `${question}\n\n（人に聞く前の確かめに失敗した）`
   await askHuman(kind, number, checked)
   return { question: checked }
@@ -862,18 +959,82 @@ async function askHuman(kind, number, question) {
   return result
 }
 
-// 実装の段階。Gradle を待たずに返したら（gradleStillRunning）、待つ指示を付けて 1 回だけ呼び直す（#904。worktree はそのまま続けて使う）。
+// 実装の段階（#1144）は 2 つに分ける。
+// 1. コードを書く（implementOnce。Opus、軽い Issue の 1 回目は Sonnet。#1145）: 実装 → 触ったものの手元の確認 → /simplify → コミット。push と PR は作らない。
+// 2. 通しの確認と PR 作り（implementCheckOnce。Sonnet）: 新しい小さな会話で、通しの build と両バージョンの GameTest を回し、通ったら push して PR を作る。
+// 10/31〜11/30 の実装の段階（Opus、$2,290）のうち約 $770 は、Gradle の待ち・起動と git・PR の操作のターンで、大きくなった Opus の会話を毎回読み直していた。
+// 通しの確認が落ちたら、落ちた内容を添えて実装に戻す（最大 MAX_CHECK_RETURNS 回。戻した回はいつも Opus）。
+// どちらの段階も、Gradle を待たずに返したら（gradleStillRunning）、待つ指示を付けて 1 回だけ呼び直す（#904。worktree はそのまま続けて使う）。
 // already_done（着手の前に閉じていた）と blocked（人の判断が要る）は、ビルドの結果に関係なく止まるので、待つやり直しをしない
+const MAX_CHECK_RETURNS = 2
+
+// 軽い Issue（area が HEAVY_AREAS に入らない）か（#1145）
+function isLight(info) {
+  return !lockAreas(info.areas ?? []).some(a => HEAVY_AREAS.includes(a))
+}
+
+// 実装のモデル（#1145）。軽い Issue の 1 回目だけ Sonnet（args の lightImplement: 'opus' で戻せる）。通しの確認から戻した回はいつも Opus
+function implementModel(info, attempt) {
+  return attempt === 0 && isLight(info) && OPTS.lightImplement !== 'opus' ? M.implementLight : M.implement
+}
+
 async function implement(info, approvedPlan, guidance, advice) {
+  // 比べるための記録（#1145）。最後の結果の trial に載せる
+  const trial = { light: isLight(info), models: [], checkReturns: 0 }
+  let failure = null
+  let code = null
+  for (let attempt = 0; attempt <= MAX_CHECK_RETURNS; attempt++) {
+    const model = implementModel(info, attempt)
+    trial.models.push(model.model)
+    code = await implementCode(info, approvedPlan, guidance, advice, failure, attempt, model)
+    if (!code) return null
+    if (code.status === 'already_done' || code.status === 'blocked' || code.status === 'gradle_pending') return { ...code, trial }
+    const chk = await implementCheck(info, code, attempt)
+    if (!chk) return { ...code, status: 'failed', pr: null, summary: `通しの確認と PR 作りの段階が結果を返さなかった。最後の実装の報告: ${code.summary}`, trial }
+    if (chk.status === 'gradle_pending') return { ...code, status: 'gradle_pending', pr: chk.pr ?? code.pr ?? null, summary: chk.summary, trial }
+    // PR の番号は通しの確認の段階のもの（前の回に作った PR を使い回したときも、その段階が返す）
+    const pr = chk.pr ?? code.pr
+    if (chk.status === 'pr_opened' && pr) {
+      return { ...code, status: 'pr_opened', pr, baseRef: chk.baseRef ?? code.baseRef ?? 'main', checkSummary: chk.summary, trial }
+    }
+    failure = chk.failure || chk.summary
+    if (attempt < MAX_CHECK_RETURNS) {
+      trial.checkReturns++
+      log(`Issue #${info.number}: 通しの確認が落ちた。落ちた内容を添えて実装に戻す（${attempt + 1}/${MAX_CHECK_RETURNS}）`)
+    }
+  }
+  return {
+    ...code,
+    status: 'check_failed',
+    pr: null,
+    summary: `通しの確認が ${MAX_CHECK_RETURNS + 1} 回落ちた（実装に戻したのは ${MAX_CHECK_RETURNS} 回。ブランチ ${code.branch ?? '-'} は push していない）。最後の失敗: ${failure}`,
+    trial,
+  }
+}
+
+async function implementCode(info, approvedPlan, guidance, advice, failure, attempt, model) {
+  const what = attempt ? `Issue #${info.number} の実装の直し（${attempt}）` : `Issue #${info.number} の実装`
   const { result, stillPending } = await withGradleWait(
-    `Issue #${info.number} の実装`, info.number, null,
-    note => implementOnce(info, approvedPlan, guidance, advice, note),
+    what, info.number, null,
+    note => implementOnce(info, approvedPlan, guidance, advice, note, failure, attempt, model),
     r => r && r.status !== 'already_done' && r.status !== 'blocked' ? gradlePending(r, r.summary, false) : null,
   )
-  // やり直しでも待たずに返したら、ビルドを確かめていない PR を CI に進めない。
-  // status=gradle_pending（このスクリプトの中だけのもの）で返し、呼ぶ側が人に上げる（pr はそのまま残す）
+  // やり直しでも待たずに返したら、ビルドを確かめていない実装を先に進めない。
+  // status=gradle_pending（このスクリプトの中だけのもの）で返し、呼ぶ側が人に上げる
   if (result && stillPending) {
     return { ...result, status: 'gradle_pending', summary: `${pendingReason('実装の段階', result)}。最後の報告: ${result.summary}${result.pr ? `（PR #${result.pr} は作られている）` : ''}` }
+  }
+  return result
+}
+
+async function implementCheck(info, code, attempt) {
+  const { result, stillPending } = await withGradleWait(
+    `Issue #${info.number} の通しの確認${attempt ? `（${attempt + 1}）` : ''}`, info.number, code.worktree,
+    note => implementCheckOnce(info, code, note, attempt),
+    r => r ? gradlePending(r, r.summary, r.status === 'check_failed') : null,
+  )
+  if (result && stillPending) {
+    return { ...result, status: 'gradle_pending', summary: `${pendingReason('通しの確認の段階', result)}。最後の報告: ${result.summary}` }
   }
   return result
 }
@@ -886,28 +1047,67 @@ async function escalateUnverified(info, pr, reason, context) {
   return { issue: info.number, status: 'needs_human', pr: pr ?? null, reason, question: e.question }
 }
 
-function implementOnce(info, approvedPlan, guidance, advice, waitNote) {
+// 実装の段階の手元の確認（#1144）。差分は origin/main からの全部。通しの build と両 GameTest は、次の段階が回す
+const IMPLEMENT_BASE_DIFF = 'worktree で `git fetch origin` したあとの `git diff --name-only origin/main...HEAD` と、まだコミットしていない変更（`git status --porcelain`）を合わせたもの'
+const IMPLEMENT_LOCAL_CHECKS = localChecks('通しの \`./gradlew build\` と両バージョンの \`runGameTestServer\` は、ここでは回さない。次の段階（通しの確認と PR 作り）が回す', IMPLEMENT_BASE_DIFF, false)
+
+function implementOnce(info, approvedPlan, guidance, advice, waitNote, failure, attempt, model) {
+  const stage = attempt ? 'implement-fix' : 'implement'
+  const logStage = `${stage}${waitNote ? '-wait' : ''}`
+  const bodyFile = `.worktrees/.logs/issue-${info.number}/pr-body.md`
   return step(
-    `${REPO} の Issue #${info.number}「${info.title}」を実装して PR を作る。${waitNote ? `
+    `${REPO} の Issue #${info.number}「${info.title}」を実装する。この段階は、コードを書いて、触ったものの手元の確認と /simplify を通し、コミットするまで（#1144）。通しの \`./gradlew build\`・両バージョンの GameTest・push・PR の作成は、次の段階（別のエージェント）が行うので、ここではしない。${waitNote ? `
 ${waitNote}
-` : ''}手順は \`.claude/skills/work-issue/SKILL.md\` の 1〜4 に従う。ただし作業場所は、ユーザーのチェックアウトとは別の worktree にする:
+` : ''}${failure ? `
+**通しの確認が落ちたので、実装に戻された（${attempt} 回目）。** worktree の今のコミットから続けて、原因を直す（作り直さない。reset・force push はしない）。落ちた内容:
+${failure}
+` : ''}
+手順は \`.claude/skills/work-issue/SKILL.md\` の 1〜4 に従う（ただし push と PR の作成はしない）。作業場所は、ユーザーのチェックアウトとは別の worktree にする:
 
 1. リポジトリのルートで \`git fetch origin\` し、\`git worktree add .worktrees/issue-${info.number} -b issue-${info.number}-<短い英語名> origin/main\` を実行する（\`.worktrees/issue-${info.number}\` がもうあれば、それを続けて使う）。${worktreeCheck(info.number)}
-2. 以降の編集・ビルド・テスト・コミット・push はすべてその worktree の中で行う（絶対パスで操作する）。\`git stash\` は使わない。
-3. 実装ループ: 実装 → \`./gradlew build\` → \`./gradlew :platform-neoforge-1.21.1:runGameTestServer :platform-forge-1.20.1:runGameTestServer\` を、すべて通るまで繰り返す（通しの確認。直しの段階のように縮めない）。例外は、下の「ビルドに入らないファイルだけの差分」に当たるときだけ。
-4. PR を \`gh pr create\` で作る（1つの Issue を複数の PR に分けるときは、AGENTS.md の手順で Stacked PRs にする）。本文の「概要」に、実装中に決めた細かい設計（設計メモ）を書く。マージはしない。base を main 以外（ほかの PR のブランチ）にしたときは、必ず \`gh stack link <下の PR の番号> <この PR の番号>\` でスタックとして紐づける（#936。PR の番号を渡す。ブランチ名を渡すと push が走る。base を向けただけの PR はスタックとして扱えず、マージの段階で止まる）。\`gh stack sync\`・\`gh stack rebase\`・\`gh stack push\`・\`gh stack submit\` は force-with-lease で push するので使わない。baseRef に PR の base のブランチを入れる。
-5. 仮素材（テクスチャ・モデル・GUI 画像）を追加したら、#250 の「仮素材の一覧」に追記する。
+2. 以降の編集・ビルド・テスト・コミットはすべてその worktree の中で行う（絶対パスで操作する）。\`git stash\` は使わない。
+3. 実装ループ: 実装 → 下の「手元の確認」を、通るまで繰り返す。通しの \`./gradlew build\` と \`runGameTestServer\` は回さない（次の段階が回し、落ちたらこの段階に戻ってくる）。
+4. **/simplify（#1144）**: 手元の確認が通ったら、\`Skill\` ツールで \`simplify\` を呼ぶ。args には「origin/main からの差分（\`git diff origin/main...HEAD\` と、まだコミットしていない変更）を対象にする」と書く。呼べない（ツールがない・中で失敗する）ときは、同じ観点（使い回せる既存のコードがないか、もっと簡単に書けないか、無駄な処理がないか、置き場所が合っているか）で自分で差分を見直して直す。どちらでも、コードを変えたら手元の確認をもう一度通す。どうしたか（呼べたか、何を変えたか）を simplify に書く。${attempt ? '戻された回は、直した差分だけを対象にしてよい。' : ''}
+5. コミットする（英語の命令形のメッセージ）。**push はしない。PR も作らない。** 1 つの Issue を複数の PR に分けない（分けるべき残りがあれば、新しい Issue にして適切な Epic のサブ Issue にし、本文に番号を書く）。PR の base は main にする。まだマージされていない別の PR の変更が要るときだけ、そのブランチから worktree を作り、baseRef にそのブランチ名を入れる（次の段階が、その base で PR を作って Stacked PRs として紐づける。#936）。main なら baseRef=main。
+6. PR のタイトルを prTitle に入れ、本文をリポジトリのルートの \`${bodyFile}\`（worktree の外）に書いて、その絶対パスを prBodyFile に入れる。本文の書き方は SKILL の手順 4 に従う（\`Closes #${info.number}\`、「概要」に実装中に決めた細かい設計（設計メモ）、テスト）。${attempt ? '戻された回は、前の回の本文を、直したことに合わせて書き直す。' : ''}
+7. 仮素材（テクスチャ・モデル・GUI 画像）を追加したら、#250 の「仮素材の一覧」に追記する。
 
-${gradleRules(info.number, waitNote ? 'implement-wait' : 'implement')}
+${IMPLEMENT_LOCAL_CHECKS}
 
-${nonBuildRule('worktree で `git fetch origin` したあとの `git diff --name-only origin/main...HEAD` と、まだコミットしていない変更（`git status --porcelain`）を合わせたもの。')}
+${gradleRules(info.number, logStage)}
 
-着手する前に \`gh issue view ${info.number} --json state,closedByPullRequestsReferences\` で Issue の状態を取り直す。もう閉じていたら（同じ実行の別の PR が一緒に閉じた、など）、worktree・ブランチ・PR を作らず、コメントもせずに status=already_done で終え、summary に閉じた PR を書く。
+着手する前に \`gh issue view ${info.number} --json state,closedByPullRequestsReferences\` で Issue の状態を取り直す。もう閉じていたら（同じ実行の別の PR が一緒に閉じた、など）、worktree・ブランチを作らず、コメントもせずに status=already_done で終え、summary に閉じた PR を書く。
 
 未決の \`decision\` に左右される論点や、AGENTS.md で人に聞くと決めた4つ（ABI・保存形式・公開 API・ゲームバランスの最終値）に当たったら、実装を止めて status=blocked で終える。summary に論点・選択肢・推奨を書く（Issue には質問をコメントしない。このスクリプトが確かめてから聞く）。
-PR を作ったうえで、人に確かめてほしい点が残る（PR 本文に「確認してほしいこと」を書いた）なら、論点・選択肢・推奨を1件ずつ openQuestions に入れる。なければ空にする（マージの前に、このスクリプトが確かめる）。
-publicApiChanged には、\`public\` な宣言（特に \`pro.ikili.kibicomputers.api\` 以下）を追加・変更したかを入れる。touchesConcurrency には、スレッド・ロック・非同期の完了待ちなど、並行して動く処理の振る舞いを変えたかを入れる。${approvedPlan ? `\n\n承認済みのプラン（これに従う。従えない点があれば PR に理由を書く）:\n${approvedPlan}` : ''}${guidance ? `\n\n前に止まった論点について、人に聞く前の確かめで示された進め方（これに従う）:\n${guidance}` : ''}${advice ? `\n\n着手前の設計の助言（別のモデル。鵜呑みにせず、コードと突き合わせて使う）:\n${advice}` : ''}`,
-    { label: `${waitNote ? 'implement-wait' : 'implement'}:#${info.number}`, phase: 'Implement', schema: IMPLEMENT_SCHEMA, ...M.implement },
+コミットまで済んだら status=implemented・pr=null で返す。branch と worktree（絶対パス）を入れる。人に確かめてほしい点が残る（PR 本文に「確認してほしいこと」を書いた）なら、論点・選択肢・推奨を1件ずつ openQuestions に入れる。なければ空にする（PR ができたあと、このスクリプトが確かめる）。
+publicApiChanged には、\`public\` な宣言（特に \`pro.ikili.kibicomputers.api\` 以下）を追加・変更したかを入れる。touchesConcurrency には、スレッド・ロック・非同期の完了待ちなど、並行して動く処理の振る舞いを変えたかを入れる。${approvedPlan ? `\n\n承認済みのプラン（これに従う。従えない点があれば PR 本文に理由を書く）:\n${approvedPlan}` : ''}${guidance ? `\n\n前に止まった論点について、人に聞く前の確かめで示された進め方（これに従う）:\n${guidance}` : ''}${advice ? `\n\n着手前の設計の助言（別のモデル。鵜呑みにせず、コードと突き合わせて使う）:\n${advice}` : ''}`,
+    { label: `${logStage}:#${info.number}${attempt ? `#${attempt}` : ''}`, phase: 'Implement', schema: IMPLEMENT_SCHEMA, ...model },
+  )
+}
+
+// 通しの確認と PR 作り（#1144）。コードは直さない
+function implementCheckOnce(info, code, waitNote, attempt) {
+  const stage = `implement-check${waitNote ? '-wait' : ''}`
+  const wt = code.worktree ?? `.worktrees/issue-${info.number}`
+  const branch = code.branch ?? `issue-${info.number}-<短い英語名>`
+  const base = code.baseRef || 'main'
+  const stackNote = base === 'main' ? '' : `base が main でないので、作ったら必ず \`gh stack link <下の PR の番号> <この PR の番号>\` でスタックとして紐づける（#936。PR の番号を渡す。ブランチ名を渡すと push が走る。base を向けただけの PR はスタックとして扱えず、マージの段階で止まる）。\`gh stack sync\`・\`gh stack rebase\`・\`gh stack push\`・\`gh stack submit\` は force-with-lease で push するので使わない。`
+  const title = code.prTitle ? `「${code.prTitle}」` : '（実装の段階が返さなかった。コミットの件名から作る）'
+  const body = code.prBodyFile ? `\`${code.prBodyFile}\`` : `（実装の段階が返さなかった。コミットと差分から、\`Closes #${info.number}\` と概要を書いて作る）`
+  return step(
+    `${REPO} の Issue #${info.number}「${info.title}」の実装（ブランチ ${branch}、worktree ${wt}）を通しで確かめ、通ったら push して PR を作る（#1144）。**コードは直さない**（直すのは前の段階の実装のエージェント。落ちたら、落ちた内容を返せば、このスクリプトが実装に戻す）。${waitNote ? `
+${waitNote}
+` : ''}
+1. worktree で \`git fetch origin\` し、\`git status --porcelain\` が空で、\`git log --oneline origin/main..HEAD\` にコミットがあることを確かめる。まだコミットしていない変更が残っていれば、直さずに status=check_failed で、failure に「コミットしていない変更が残っている: <ファイル>」と書いて返す。コミットが 1 つもなければ、同じく check_failed で「実装のコミットがない」と書く。
+2. 通しの確認（実装の段階の完了の条件。縮めない）: \`./gradlew build\` を回し、通ったら別の \`./gradlew\` で \`:platform-neoforge-1.21.1:runGameTestServer :platform-forge-1.20.1:runGameTestServer\` を回す。例外は、下の「ビルドに入らないファイルだけの差分」に当たるときだけ。
+3. どれかが落ちたら（依存の取得の失敗・起動の失敗の決まりどおりの回し直しのあとも落ちたら）、直さずに status=check_failed で返す。failure には、落ちたタスク、落ちたテストの名前、原因が分かるエラーの抜粋（コンパイルのエラー、テストの assertion、GameTest の失敗の行。3,000 文字まで）、ログのパスを書く。
+4. 全部通ったら、\`git -C ${wt} push -u origin HEAD\` で push する。PR がもうあれば（\`gh pr list --head <ブランチ> --state open --json number\`）作らずに、その番号を使う。なければ \`gh pr create --base ${base} --head <ブランチ> --title <タイトル> --body-file <本文のファイル>\` で作る。${stackNote}タイトルは${title}、本文のファイルは ${body}。作る前に、本文の末尾に「## 通しの確認（#1144）」として、回したコマンドと結果を足す。マージはしない。
+5. status=pr_opened・pr に番号・baseRef に PR の base のブランチ（${base}）を入れて返す。
+
+${gradleRules(info.number, stage)}
+
+${nonBuildRule(IMPLEMENT_BASE_DIFF + '。')}`,
+    { label: `${stage}:#${info.number}${attempt ? `#${attempt}` : ''}`, phase: 'Implement', schema: IMPLEMENT_CHECK_SCHEMA, ...M.implementCheck },
   )
 }
 
@@ -928,6 +1128,7 @@ const CI_NET_MINUTES = 15
 function ciWaitRules(pr, onGiveUp) {
   return `CI の待ちの上限（#953。必ず守る）:
 - 上限を測り始めるのは、CI を待ち始める時点（\`gh pr checks ${pr}\` や \`gh pr view ${pr}\` で CI の状態を見るのを始める直前）からで、段階の開始からではない。その直前に \`date +%s\` で時刻を記録する。main の取り込み・build・GameTest・GameTest のロックの待ちなど、CI を待つ前の作業の時間は数えない。CI を待つのは、記録した時刻から合わせて最大 ${CI_WAIT_MINUTES} 分にする。超えたら、待つのをやめて${onGiveUp}
+- ${CI_WATCH_SLICE}
 - \`gh pr checks ${pr} --watch\` が終了コード 0 以外で終わったら、そのたびに \`gh pr checks ${pr} --json name,state,bucket\` を取り直して判断する（\`--watch\` は、チェックが落ちたときも、接続が切れたときも 0 以外で終わる）。
 - 接続の失敗（\`api.github.com\`・\`error connecting\`・\`dial tcp\`・\`connection\`・\`timeout\`・\`EOF\`・HTTP の 5xx など）なら、前景の Bash で 30 秒ほど間を空けてから回し直す（Monitor は使わず、ターンも終えない。例: \`for i in 1 2 3; do sleep 10; done\`）。接続の失敗が続けて ${CI_NET_FAILURES} 回になるか、接続の失敗が続いている時間が ${CI_NET_MINUTES} 分を超えたら、あきらめて${onGiveUp}
 - 待ちをあきらめたときも、決まりに沿って結果を返す（返さずに止まらない）。`
@@ -939,9 +1140,10 @@ async function waitCi(pr, label) {
   for (let attempt = 0; attempt < 3; attempt++) {
     const prompt = `${REPO} の PR #${pr} の CI が終わるまで待ち、結果を返す。コードは変更しない。
 1. 先に \`gh pr view ${pr} --json mergeable,mergeStateStatus\` で main との衝突を確かめる。\`mergeable\` は計算が終わるまで UNKNOWN を返すので、UNKNOWN の間は 30 秒ほどおいて 5 回まで取り直す（前景の \`sleep\` は使えないので、\`gh pr checks ${pr} --watch --interval 30\` を 1 回はさむなどで間を空ける）。CONFLICTING なら、GitHub は衝突している PR の CI を動かさないので、待たずに passed=false・mergeable=CONFLICTING・noChecks=true で返す。
-2. \`gh pr checks ${pr} --watch --interval 30\` で待つ（10分を超えそうならもう一度実行する）。pending・queued・in_progress のチェックが残っている間は、下の待ちの上限までは返さない。チェックが 1 つも出ないまま（「no checks reported」など）${NO_CHECKS_MINUTES} 分ほどたったら、待つのをやめ、もう一度 \`mergeable\` を取って、passed=false・noChecks=true で返す。
+2. \`${ciWatch(pr)}\` で待つ（区切られたら、もう一度実行する）。pending・queued・in_progress のチェックが残っている間は、下の待ちの上限までは返さない。チェックが 1 つも出ないまま（「no checks reported」など）${NO_CHECKS_MINUTES} 分ほどたったら、待つのをやめ、もう一度 \`mergeable\` を取って、passed=false・noChecks=true で返す。
 3. 終わったら \`gh pr checks ${pr} --json name,state,bucket\` で全部のチェックの結果を確かめ、passed は「すべて pass か skipping」のときだけ true にする。failingChecks に入れるのは、終わって bucket が fail・cancel になったチェックだけ（終わっていないものは入れない）。失敗したら failingChecks に落ちたチェックの名前を入れ、runId と attempt に落ちた run の ID と試行の番号（\`gh run view <run-id> --json attempt\`）を入れ、\`gh run view <run-id> --log-failed\` の末尾から原因が分かる部分を failureLog に抜き出す（CI は、落ちた run に artifact \`test-reports-attempt-<試行の番号>\` としてテスト結果の XML と GameTest のログを残す）。
    headSha（#1010）: この手順の \`gh pr checks ${pr} --json\` の直前と直後に 1 回ずつ \`gh pr view ${pr} --json headRefOid\` を取り、2 回が同じなら、その 40 桁の値を headSha に入れる（違えば、チェックの結果がどの先頭のコミットのものか分からないので入れない）。
+   diffLines（#1142）: \`gh pr view ${pr} --json additions,deletions\` の additions と deletions の合計を入れる（取れなければ入れない）。
 ${ciWaitRules(pr, 'passed=false・unfinished=true で返す（failingChecks には何も入れない）。')}
 返し方:
 - mergeable には、最後に取った \`mergeable\` の値を入れる。必須は passed と mergeable だけで、ほかの欄は当てはまるときだけ入れる。
@@ -1058,6 +1260,8 @@ async function untilGreen(info, impl, tag) {
   let ci = await waitCiResolvingConflicts(info, impl, `ci:${tag}`, conflictState)
   for (let i = 1; ci && !ci.passed && ci.mergeable !== 'CONFLICTING' && !ci.noChecksOnly && !ci.unfinishedOnly && !ci.stalled && i <= MAX_CI_FIXES; i++) {
     log(`PR #${impl.pr}: CI 失敗（${ci.failingChecks.join(', ')}）。修正 ${i}/${MAX_CI_FIXES}`)
+    // 実装のモデルを比べる記録（#1145）。CI の直しに回った回数
+    impl.ciFixCount = (impl.ciFixCount ?? 0) + 1
     const failing = ci.failingChecks.join(', ')
     const failureLog = ci.failureLog
     const { result: fixed, stillPending } = await withGradleWait(
@@ -1093,15 +1297,38 @@ ${failureLog}`,
   return ci
 }
 
-async function review(info, impl, round) {
+// 1 回目のレビューを Fable にするか（#1142）。壊れると重い PR で、差分が FABLE_MIN_DIFF_LINES 行以上のときだけ。
+// 行数が分からない（CI 待ちが返さなかった）ときは、重い PR を軽く見ないよう Fable に倒す
+function reviewByFable(info, impl, diffLines) {
+  const heavy = lockAreas(info.areas).some(a => HEAVY_AREAS.includes(a)) || impl.touchesConcurrency === true
+  return heavy && (diffLines == null || diffLines >= FABLE_MIN_DIFF_LINES)
+}
+
+// 2 回目からのレビュー（#1142）の範囲。PR 全体を見直さず、前回の指摘が直ったかと、直しの差分が新しい問題を持ち込んでいないかだけを見る
+function followUpScope(impl, prev) {
+  const listed = prev.findings.map((f, i) => `${i + 1}. [${f.severity}] ${f.file}:${f.line ?? '-'} ${f.problem}`).join('\n')
+  const range = prev.headSha
+    ? `\`git -C ${impl.worktree} diff ${prev.headSha}..HEAD\`（前回のレビューの時点の先頭のコミット ${prev.headSha} から、今の先頭まで）`
+    : `前回のレビューの時点の先頭のコミットは分からない。\`gh pr view ${impl.pr} --json commits\` から、下の指摘を直したコミット（前回のレビューのあとのもの）を見つけ、その範囲の差分`
+  return `これは ${prev.round + 1} 回目のレビュー（#1142）。前回のレビューで認められた指摘を直したコミットが push されている。見る範囲は次の 2 つに絞り、PR 全体を最初から見直さない:
+1. 前回の指摘が、それぞれ正しく直っているか。直っていない・直し方が新しい問題を生んだものは、指摘として挙げ直す。
+2. 直しの差分 ${range} が、新しい問題（バグ、境界条件、スレッド安全性、エラー処理、足りないテスト、ADR・KDoc・PR 本文とのずれ）を持ち込んでいないか。直しの差分の外の、前回から変わっていないコードは見ない。
+前回の指摘:
+${listed}`
+}
+
+async function review(info, impl, round, ctx = {}) {
   const base = `${REPO} の PR #${impl.pr}（Issue #${info.number}）をレビューする。差分は \`gh pr diff ${impl.pr}\`、コードは worktree ${impl.worktree} で読める。コードは変更しない。CI（build と両バージョンの GameTest）は通っているので、その再現はしない。
 must は「このままマージすると壊れる・ルールに反する」と確信できるものだけ。推測や好みは should にする。直し方は書かない。`
   const correctness = `${base}
 観点: 正しさ（バグ、境界条件、スレッド安全性、エラー処理）、AGENTS.md のルール違反（core に Minecraft を持ち込む、Kotlin 2.2 より新しい API、片方のバージョンだけ壊れる変更）、Issue の要件の取りこぼし、足りないテスト。`
-  // 既定ではレビューは1本。壊れると重い PR は Fable、それ以外は Opus。fable: true なら両方
-  const heavy = lockAreas(info.areas).some(a => HEAVY_AREAS.includes(a)) || impl.touchesConcurrency === true
+  // 2 回目からは Opus 1 本で、直しの差分と前回の指摘だけを見る（#1142）。fable: true（比較用）は今までどおり両方で全体を見る
+  const followUp = !FABLE && round > 1 && ctx.prev?.findings?.length
+  const prompt = followUp ? `${correctness}\n${followUpScope(impl, ctx.prev)}` : correctness
+  // 1 回目は 1 本。壊れると重い PR で FABLE_MIN_DIFF_LINES 行以上なら Fable、それ以外は Opus（2 回目からはいつも Opus）。fable: true なら両方
+  const heavy = round === 1 && reviewByFable(info, impl, ctx.diffLines ?? null)
   const reviewers = FABLE || !heavy
-    ? [() => step(correctness, { label: `review:${impl.pr}#${round}`, phase: 'Review', schema: FINDINGS_SCHEMA, ...M.review })
+    ? [() => step(prompt, { label: `review:${impl.pr}#${round}`, phase: 'Review', schema: FINDINGS_SCHEMA, ...M.review })
       .then(r => r && { by: 'opus', findings: r.findings })]
     : []
   if (FABLE || heavy) {
@@ -1120,7 +1347,7 @@ must は「このままマージすると壊れる・ルールに反する」と
   // 返らなかったのを「指摘なし」と同じに扱うと、レビューなしでマージに進んでしまう
   if (!results.some(r => r.by === 'opus' || r.by === 'fable')) {
     log(`PR #${impl.pr}: 正しさのレビューが返らなかった。Opus でやり直す（${round}/${MAX_REVIEW_ROUNDS}）`)
-    const retry = await step(correctness, { label: `review-retry:${impl.pr}#${round}`, phase: 'Review', schema: FINDINGS_SCHEMA, ...M.review })
+    const retry = await step(prompt, { label: `review-retry:${impl.pr}#${round}`, phase: 'Review', schema: FINDINGS_SCHEMA, ...M.review })
     if (!retry) {
       log(`PR #${impl.pr}: やり直しのレビューも返らなかった。マージしない`)
       record(`PR #${impl.pr}`, { stage: 'review', round, reviewFailed: true })
@@ -1179,9 +1406,13 @@ const MERGE_TREE_NOTE = '`git diff-tree --cc` で代えない（片側を丸ご�
 // push していないローカルのコミットを 1 つずつ見るループ（#1007・#1072）。Git Bash で流す。外れたコミットごとに `NG <hash> <種類>` を 1 行出す。
 // 種類: parents=<n>（親がちょうど 2 つでない）、second-parent（2 つ目の親が取り込み元からも push 済みの先頭からも辿れない）、
 // conflict-or-error rc=<n>（merge-tree が 0 以外。1 は衝突の解消を含む、128 などはエラー。どちらも外れ）、tree-differs（衝突はないが木が違う＝余分な編集）。
+// 列挙そのもの（`git rev-list`）の失敗（origin/<branch> の remote-tracking ref がない、など）は、先に変数に取って終了コードを見て、
+// `NG - list-failed rc=<n>` を 1 行出す（コマンド置換を `for` に直に書くと、失敗が「対象 0 件」に見えて通ってしまう。#1121）。
 // テスト（issue-to-pr.test.mjs）が、プロンプトからこのループを取り出して、本物の git の使い捨てのリポジトリで流す
 function unpushedCheckLoop(branch, srcRef) {
-  return `for c in $(git rev-list HEAD ^origin/${branch} ^origin/${srcRef}); do
+  return `list=$(git rev-list HEAD ^origin/${branch} ^origin/${srcRef}); rc=$?
+if [ $rc -ne 0 ]; then echo "NG - list-failed rc=$rc"; list=; fi
+for c in $list; do
   set -- $(git rev-list --parents -n 1 $c)
   if [ $# -ne 3 ]; then echo "NG $c parents=$(($#-1))"; continue; fi
   if ! git merge-base --is-ancestor $3 origin/${srcRef} && ! git merge-base --is-ancestor $3 origin/${branch}; then echo "NG $c second-parent"; continue; fi
@@ -1203,7 +1434,8 @@ function unpushedCheckStep(branch, srcRef) {
 \`\`\`bash
 ${unpushedCheckLoop(branch, srcRef)}
 \`\`\`
-\`NG\` の行が 1 つでも出たら（ふつうのコミット、取り込み元でないものとのマージ、衝突の解消を含むマージ（\`conflict-or-error rc=1\`）、衝突はないが木が違うマージ（\`tree-differs\`）、エラー）、**push しない**。外れたコミットの説明には、\`NG\` の行（hash と種類）と件名（\`git log -1 --format=%s <c>\`）を書く。`
+\`NG\` の行が 1 つでも出たら（ふつうのコミット、取り込み元でないものとのマージ、衝突の解消を含むマージ（\`conflict-or-error rc=1\`）、衝突はないが木が違うマージ（\`tree-differs\`）、エラー）、**push しない**。外れたコミットの説明には、\`NG\` の行（hash と種類）と件名（\`git log -1 --format=%s <c>\`）を書く。
+ただし \`NG - list-failed rc=<n>\` は別（コミットの列挙そのものの失敗。origin/${branch} や origin/${srcRef} の remote-tracking ref がない、\`git fetch origin\` の失敗、など）。これは外れたコミットではない（hash がなく、push していないコミットがあるとは限らない）ので、「push していないローカルのコミットがある」とは書かず、件名も調べず、列挙が失敗したこと（rc と、remote-tracking ref の有無）を書く。ref の有無は、\`git rev-parse --verify --quiet origin/${branch}\` と \`git rev-parse --verify --quiet origin/${srcRef}\` を 1 本ずつ流し、それぞれの終了コード（0 ならある）で決める（\`--verify\` は引数を 1 つしか取らず、2 つ渡すと ref があっても \`fatal: Needed a single revision\` で落ちるので、まとめて渡さない）。この行が出たときは、ほかの \`NG\` の行は出ない。**push しない**のは同じ。`
 }
 
 // push していないコミットで止まったときに、理由に書く案内（#1007・#1072）。Fable の確かめが「push して進めればよい」と勧めないように事実を書く
@@ -1212,7 +1444,7 @@ const UNPUSHED_GUIDANCE = 'push するとレビューなしで main に入る。
 
 // マージの段階（ふつうの PR とスタック）の、push していないコミットの確かめと止まり方（#1007・#1072）。failedStep=ci にしない（不安定なテストの回し直しに入る）
 function unpushedMergeStop(branch, srcRef) {
-  return `${unpushedCheckStep(branch, srcRef)}外れたコミットがあれば、取り込みも push もマージもせず status=needs_human・failedStep=merge で、理由に「レビューを通っていない、push していないローカルのコミットがある（push すると main に入る）」と、外れたコミットの \`NG\` の行（hash と種類）と件名、「${UNPUSHED_GUIDANCE}」を書く（reset・stash・revert で消さない。人が判断する）。`
+  return `${unpushedCheckStep(branch, srcRef)}外れたコミットがあれば、取り込みも push もマージもせず status=needs_human・failedStep=merge で、理由に「レビューを通っていない、push していないローカルのコミットがある（push すると main に入る）」と、外れたコミットの \`NG\` の行（hash と種類）と件名、「${UNPUSHED_GUIDANCE}」を書く（reset・stash・revert で消さない。人が判断する）。\`NG - list-failed rc=<n>\` だけが出たときは、これに当たらない（外れたコミットではなく、列挙の失敗）。取り込みも push もマージもせず status=needs_human・failedStep=merge で、理由に「push していないコミットの確かめで、コミットの列挙に失敗した（rc=<n>。remote-tracking ref がないか fetch の失敗が原因のことが多い）」と書く（UNPUSHED_GUIDANCE は書かない）。`
 }
 
 // PR に needs-human が付いていないかを確かめる手順（#1008）。実行の途中（CI 待ち・レビューのあいだ）に人が付けたラベルで止まる。
@@ -1227,7 +1459,7 @@ function mergePrompt(info, impl, note) {
 0. ${labelCheckStep(impl.pr, '取り込み・push・マージをせず')}。
 1. worktree で \`git fetch origin\` する。main を取り込む前に（この回の取り込みのマージを作る前に）、${unpushedMergeStop(impl.branch, 'main')}外れたコミットがなければ、\`git merge origin/main\` で main を取り込む（rebase と force push はしない）。衝突が字面の解消で済まない（ロジックの判断が要る）なら、\`git merge --abort\` で戻し、マージせず status=needs_human・failedStep=conflict で理由を返す。${mergeNodeTestStep('main')}
 2. ${mergePushStep(impl.pr, impl.branch)}
-3. \`gh pr checks ${impl.pr} --watch --interval 30\` で、先頭のコミットの CI がすべて終わって通るのを待つ（pending が残っている間はマージしない）。「通った」は、\`gh pr checks ${impl.pr} --json name,state,bucket\` の全チェックが pass か skipping のとき（必須の \`build\` だけでは決めない）。取り込みが Already up to date で push もせず、先頭のコミットの CI がもう通っていれば、待たずにそのまま手順 4 に進む。通らなければ status=needs_human・failedStep=ci で、落ちたチェックと run の ID を理由に書く。**CI は自分で回し直さない**（\`gh run rerun\` はしない。不安定なテストかどうかは、このスクリプトが別の段階で確かめて、回し直すかを決める）。
+3. \`${ciWatch(impl.pr)}\` で、先頭のコミットの CI がすべて終わって通るのを待つ（pending が残っている間はマージしない。${CI_WATCH_SLICE}）。「通った」は、\`gh pr checks ${impl.pr} --json name,state,bucket\` の全チェックが pass か skipping のとき（必須の \`build\` だけでは決めない）。取り込みが Already up to date で push もせず、先頭のコミットの CI がもう通っていれば、待たずにそのまま手順 4 に進む。通らなければ status=needs_human・failedStep=ci で、落ちたチェックと run の ID を理由に書く。**CI は自分で回し直さない**（\`gh run rerun\` はしない。不安定なテストかどうかは、このスクリプトが別の段階で確かめて、回し直すかを決める）。
    CI の待ちには、下の「CI の待ちの上限」を当てる。待ちをあきらめたら、マージせず status=needs_human・failedStep=ci で、理由に「CI が終わる前に待ちの上限（または接続の失敗）で待つのをやめた」と、まだ終わっていないチェックと run の ID を書く（このスクリプトが別の段階で CI を確かめ直す）。
 4. マージの前に \`gh api repos/${REPO}/pulls/${impl.pr} --jq '{base: .base.ref, stack: .stack}'\` を確かめる。stack が null でないか、base が main でなければ（実装の後でスタックに積まれた、など。#936）、\`gh pr merge\` を実行せず status=needs_human・failedStep=merge で「スタックの PR になっている」と返す。続けて、もう 1 回 ${labelCheckStep(impl.pr, 'マージせず')}（手順 3 の CI の待ちの間に付いたもの）。\`gh pr merge ${impl.pr} --squash --delete-branch\` でマージする。「base branch policy prohibits the merge」で断られたら、\`gh pr view ${impl.pr} --json mergeStateStatus,statusCheckRollup\` で理由を確かめ、CI の待ちが理由なら 3 からもう1回やり直す。2回目も断られたら status=needs_human・failedStep=merge で理由を返す。マージできたら status=merged・failedStep=null。
 
@@ -1566,7 +1798,7 @@ function stackSyncPrompt(plan, i) {
     : `作業場所: このブランチをもうチェックアウトしている worktree があれば（\`git worktree list --porcelain\` の \`branch refs/heads/${m.branch}\`）、そこで作業する（同じブランチは 2 つの worktree で開けない）。なければリポジトリのルートで \`git worktree add ${dir} ${m.branch}\`（ローカルにブランチがなければ \`git worktree add -b ${m.branch} ${dir} origin/${m.branch}\`）で作る。${dir !== prDir ? `\`${dir}\` がもうあって、ほかのブランチを開いた worktree なら、それは別の流れのものなので触らず、ブランチも切り替えず、\`${prDir}\` に同じ手順で作る。` : ''}${m.issue != null && !shared ? worktreeCheck(m.issue) : ''}`
   return `${REPO} の${stackLabel(plan)}の ${i + 1}/${plan.members.length} 段目、PR #${m.pr}（ブランチ ${m.branch}）に、\`origin/${src}\` を取り込んで push する（#936。取り込みは下の段から順に行い、この段階はスクリプトが段ごとに呼ぶ）。**Gradle は動かさない**（確かめは、全段の取り込みのあとの各段の先頭のコミットの CI が行う。#985）。${where}
 1. \`git status --porcelain\` で作業ツリーが汚れていたら（コミットしていない変更がある）、何もせず outcome=failed・pushed=false で、summary に残っているファイルを書く。reset・stash・checkout で消さない。
-2. \`git fetch origin\` する。手順 3 の取り込みより前に（ここで合わせるマージを作る前に）、${unpushedCheckStep(m.branch, src)}外れたコミットがあれば、取り込みもせず outcome=failed・pushed=false・unpushedCommits=true で、summary に「レビューを通っていない、push していないローカルのコミット（push すると main に入る）」と、外れたコミットの \`NG\` の行（hash と種類）と件名を書く（reset・stash・revert で消さない。人が判断する）。外れたコミットがなければ、ローカルのブランチが \`origin/${m.branch}\` より遅れていれば \`git merge --ff-only origin/${m.branch}\`、分かれていれば \`git merge origin/${m.branch}\` で合わせる（push していない取り込みの続きは捨てない。reset しない）。
+2. \`git fetch origin\` する。手順 3 の取り込みより前に（ここで合わせるマージを作る前に）、${unpushedCheckStep(m.branch, src)}外れたコミットがあれば、取り込みもせず outcome=failed・pushed=false・unpushedCommits=true で、summary に「レビューを通っていない、push していないローカルのコミット（push すると main に入る）」と、外れたコミットの \`NG\` の行（hash と種類）と件名を書く（reset・stash・revert で消さない。人が判断する）。\`NG - list-failed rc=<n>\` だけが出たときは、外れたコミットではなく列挙の失敗なので、取り込みもせず outcome=failed・pushed=false・**unpushedCommits=false**（省略でもよい）で、summary に「push していないコミットの確かめで、コミットの列挙に失敗した（rc=<n>）」を書く。外れたコミットがなければ、ローカルのブランチが \`origin/${m.branch}\` より遅れていれば \`git merge --ff-only origin/${m.branch}\`、分かれていれば \`git merge origin/${m.branch}\` で合わせる（push していない取り込みの続きは捨てない。reset しない）。
 3. \`git merge origin/${src}\` する。rebase はしない。衝突が字面の解消で済む（両方の変更を残せば済む、など）なら解いてコミットする。ロジックの判断が要るなら \`git merge --abort\` で戻し、push せず outcome=conflict・pushed=false で、summary に衝突したファイルと判断が要る理由を書く。
 4. push するもの（取り込みのコミットや、手順 2 の確かめで残った、前の回の取り込みの続きのマージのコミット）があれば、通常の \`git push origin ${m.branch}\` で push し、outcome=merged・pushed=true。なければ何もせず outcome=up_to_date・pushed=false。push が non-fast-forward で断られたら、\`git fetch origin\` して \`git merge origin/${m.branch}\` してから 1 回だけ push し直す。それでも断られたら outcome=failed。
 5. headSha に \`git rev-parse HEAD\`、worktree に作業した worktree の絶対パスを入れる。
@@ -1582,7 +1814,7 @@ function stackMergePrompt(info, impl, note, plan) {
   return `${REPO} の${stackLabel(plan)}を、一番上の段 PR #${impl.pr}（ブランチ ${impl.branch}、worktree ${impl.worktree}）の木で取り込みを確かめ、全段の CI を待ってから、スタックごとマージする（#936）。他の PR のマージとは直列に行っている。下の段から順の取り込み（一番下の段は main、上の段は一つ下の段のブランチ）は、この段階の前に済ませて push してある。${note ? `\n${note}` : ''}
 1. worktree で \`git fetch origin\` する。取り込む前に（ここで取り込みのマージを作る前に）、${unpushedMergeStop(impl.branch, belowRef)}外れたコミットがなければ、\`git merge origin/${belowRef}\` する（ふつうは Already up to date）。${belowRef === 'main' ? '' : 'main は直接取り込まない（下の段を通して入っている）。'}rebase と force push はしない。\`gh stack sync\`・\`gh stack rebase\`・\`gh stack push\`・\`gh stack submit\` は force-with-lease で push するので使わない。衝突が字面の解消で済まないなら、\`git merge --abort\` で戻し、マージせず status=needs_human・failedStep=conflict で理由を返す。${mergeNodeTestStep('main', 'スタック全体')}
 2. ${mergePushStep(impl.pr, impl.branch)}
-3. 全段の PR（${prs}）について、それぞれ \`gh pr checks <n> --watch --interval 30\` で、先頭のコミットの CI がすべて終わって通るのを待つ（下の段に push すると下の段の CI、上の段に push すると上の段の CI が走る。どの段も、pending が残っている間はマージしない。「通った」は、\`gh pr checks <n> --json name,state,bucket\` の全チェックが pass か skipping のとき）。もう通っている段は待たなくてよい。どれかが通らなければ status=needs_human・failedStep=ci で、PR の番号・落ちたチェック・run の ID を理由に書く。**CI は自分で回し直さない**（\`gh run rerun\` はしない）。
+3. 全段の PR（${prs}）について、それぞれ \`${ciWatch('<n>')}\` で、先頭のコミットの CI がすべて終わって通るのを待つ（${CI_WATCH_SLICE}下の段に push すると下の段の CI、上の段に push すると上の段の CI が走る。どの段も、pending が残っている間はマージしない。「通った」は、\`gh pr checks <n> --json name,state,bucket\` の全チェックが pass か skipping のとき）。もう通っている段は待たなくてよい。どれかが通らなければ status=needs_human・failedStep=ci で、PR の番号・落ちたチェック・run の ID を理由に書く。**CI は自分で回し直さない**（\`gh run rerun\` はしない）。
    CI の待ちには、下の「CI の待ちの上限」を当てる（\`<n>\` は各段の PR の番号。上限は全段を合わせて測る）。待ちをあきらめたら、マージせず status=needs_human・failedStep=ci で、理由に「CI が終わる前に待ちの上限（または接続の失敗）で待つのをやめた」と、まだ終わっていない PR・チェック・run の ID を書く。
 4. 実行の前に、全段（${prs}）について \`gh pr view <n> --json labels --jq '[.labels[].name]'\` でラベルを確かめる（手順 3 の CI の待ちの間に人が付けたもの。#1008）。どれかの段に \`needs-human\` が付いていれば（人の回答待ち）、マージせず、status=needs_human・failedStep=labeled・labeledPr=<付いていた段のうち一番下の段の PR の番号> で、理由に付いていた段の PR の番号を書いて返す（質問のコメントもラベルの付け外しもしない）。
    付いていなければ、\`${cmd}\` を 1 回だけ実行する（\`--squash\` は必ず付ける。\`--yes\` だけだと前回の方式でマージする）。**\`gh pr merge\`、\`gh api\` の \`PUT .../pulls/<n>/merge\`・\`merge-async\` など、別の口では試さない**（スタックの PR は \`gh pr merge\` では入らず、別の口で通すのは権限の判定の回避になる）。下の段だけの部分マージ（\`gh stack merge <下の段>\`）もしない。
@@ -2005,8 +2237,14 @@ ${e.guidance}`,
     const rounds = []
     let unverified = null
     let unpushed = null
+    // レビューのモデルと 2 回目の範囲を決める材料（#1142）。行数は最初に分かった値を使い、前回の指摘と、そのレビューの時点の先頭のコミットを渡す
+    let diffLines = ci?.diffLines ?? null
+    let prevReview = null
     for (let round = 1; ci && ci.passed && round <= MAX_REVIEW_ROUNDS; round++) {
-      const confirmed = await review(info, impl, round)
+      diffLines = diffLines ?? ci.diffLines ?? null
+      const reviewedHead = ci.headSha ?? null
+      const confirmed = await review(info, impl, round, { diffLines, prev: prevReview })
+      prevReview = { round, headSha: reviewedHead, findings: confirmed }
       // 検証で残った指摘は must・should を問わず直す（should をマージ前に止めるため）
       const toFix = confirmed
       const entry = { round, confirmed, fixed: false }
@@ -2082,6 +2320,8 @@ ${toFix.map((f, i) => `${i + 1}. [${f.severity}] ${f.file}:${f.line ?? '-'} ${f.
       remainingFindings: remaining,
       fixedUnreviewedFindings: fixedUnreviewed,
       mergeReason: merge?.reason ?? null,
+      // 実装のモデルを比べる記録（#1145）。軽い Issue を Sonnet で実装した回と、Opus の回の後工程の手間を比べる
+      trial: impl.trial ? { ...impl.trial, reviewConfirmed: rounds.map(r => r.confirmed.length), fixRounds: rounds.filter(r => r.fixed).length, ciFixes: impl.ciFixCount ?? 0 } : null,
       question,
     }
   } finally {
@@ -2157,9 +2397,14 @@ const resumeDup = [...resumeCount].filter(([, n]) => n > 1).map(([issue]) => {
     blockedReason: `resume に Issue #${issue} の PR が複数ある（${prs.map(p => `PR #${p}`).join('・')}）。1 回の resume では、1 つの Issue につき PR を 1 つだけ渡す（流れの状態を Issue の番号で引くため、2 つを同時に流すと、上の段が下の段の CI・レビューを待たずにマージしうる）。どれも流していない。1 つの Issue を分けたスタックなら、下の段の PR を 1 つずつ別の起動で resume してレビューを通し（「## 自動レビューの結果」が付く。上の段がその実行にないので、その段だけではマージしない）、最後に一番上の段の PR を resume すると、スタックごとマージする`,
   }
 })
-const selected = RESUME.length
-  ? { issues: [...resumeDup, ...(await parallel(RESUME.filter(x => resumeCount.get(x.issue) === 1).map(x => () => prepareResume(x)))).filter(Boolean)] }
-  : await select()
+// resume と issues を一緒に渡したら、止まった PR の続きと新しい Issue を 1 回の実行で流す。
+// resume だけなら選択の段階は呼ばない（今までどおり）。resume に入っている Issue は、issues から外す
+const freshIssues = (OPTS.issues ?? []).filter(n => !RESUME.some(x => x.issue === n))
+const resumed = RESUME.length
+  ? [...resumeDup, ...(await parallel(RESUME.filter(x => resumeCount.get(x.issue) === 1).map(x => () => prepareResume(x)))).filter(Boolean)]
+  : []
+const picked = !RESUME.length || freshIssues.length ? await select(freshIssues) : null
+const selected = RESUME.length ? { issues: [...resumed, ...(picked?.issues ?? [])] } : picked
 const infos = (selected?.issues ?? []).filter(i => {
   if (i.blockedReason) log(`#${i.number} は着手しない: ${i.blockedReason}`)
   return !i.blockedReason

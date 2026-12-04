@@ -1106,6 +1106,129 @@ class ComponentLoaderTest {
     }
 
     /**
+     * 鎖の `$U(d-1)` のインスタンスを export するコンポーネント型 `$CX` を、受ける側の [k] 個の import に渡して [m] 回インスタンス化する
+     * （#1075。渡す側にだけ鎖がある形）。`component` は `$CX` のコンポーネント `$a` を空のコンポーネントの import に、`type` は `$CX` そのものを
+     * `(type (eq $E))`（`$E` は空のコンポーネント型）の import に、`instance` は `$a` を export する並び `$bag` を、空のコンポーネントを
+     * export するインスタンスの import に渡す
+     */
+    private fun componentArgInstantiations(form: String, r: Int, d: Int, k: Int, m: Int): String {
+        val names = (0 until k).map { "c$it" }
+        val (prelude, import, arg) = when (form) {
+            "component" -> Triple("", "(component)", "(component \$a)")
+            "type" -> Triple("(type \$E (component)) ", "(type (eq \$e))", "(type \$CX)")
+            "instance" -> Triple(
+                "(instance \$bag (export \"c\" (component \$a))) ",
+                "(instance (export \"c\" (component)))",
+                "(instance \$bag)",
+            )
+            else -> error(form)
+        }
+        val outer = if (form == "type") "(alias outer 1 \$E (type \$e)) " else ""
+        val body = "(type \$CX (component (alias outer 1 \$U${d - 1} (type \$u)) (export \"u\" (instance (type \$u))))) " +
+            "(import \"a\" (component \$a (type \$CX))) " + prelude +
+            "(component \$r $outer" + names.joinToString(" ") { "(import \"$it\" $import)" } + ") " +
+            (0 until m).joinToString(" ") { "(instance (instantiate \$r " + names.joinToString(" ") { "(with \"$it\" $arg)" } + "))" }
+        return withInstanceChain(r, d, body)
+    }
+
+    @Test
+    fun `インスタンス化の引数がコンポーネント（型）なら、渡す側のresourceの表の写しを数える`() {
+        // #1075: wasmparser の `open_instance_type(args, target, Import)` は、引数ごとに `component_entity_type` → `component_type` で、
+        // 渡す側のコンポーネント型の export のインスタンス型も表ごと写し直す。渡す側は受ける側より多く export してよいので、渡す側にだけ
+        // 鎖を持たせられる。前は渡す側の大きさ（`remapBound`）しか数えず、r = 1,000・d = 64・k = 50・m = 2 の 27 KB で、見積もり 54 万の
+        // まま検証が CPU 2.7 秒かかった（引数 1 つあたり約 26 ms。d × r = 6.4 万件で、1 件あたり約 0.4 µs）
+        val r = 1_000
+        val d = 64
+        // 型の引数は、wasm-tools v1.256.0 が受ける側の `(type (eq ..))` の import を 2 つ以上持つ形で異常終了する（unreachable）ので、k = 1 で回数を増やす
+        for ((form, k) in listOf("component" to 10, "type" to 1)) {
+            val none = estimateOf(wat(componentArgInstantiations(form, r, d, k, m = 0)))
+            val one = estimateOf(wat(componentArgInstantiations(form, r, d, k, m = 1)))
+            // 引数ごとに、渡す側の鎖の d × r 件ずつ
+            assertTrue(one.remapCost - none.remapCost >= k.toLong() * d * r) { "$form: ${one.remapCost - none.remapCost}" }
+            rejectedBeforeValidation(wat(componentArgInstantiations(form, r, d, k, m = 40 / k)))
+            // 小さな形は通る（text が正しいことの確認）
+            val small = wat(componentArgInstantiations(form, r = 20, d = 4, k = minOf(k, 3), m = 2))
+            try {
+                ComponentLoader.load(small, policy = ComponentImportPolicy { null })
+            } catch (e: WasmLoadException) {
+                throw AssertionError("$form: ${e.message}", e)
+            }
+        }
+    }
+
+    @Test
+    fun `インスタンスの引数は、中のコンポーネントのresourceの表の写しを2重に数えない`() {
+        // #1075: インスタンスの引数（中にコンポーネントを export する）は、wasmparser の `component_instance_type` がインスタンス型の段では
+        // 写し直さず、中のコンポーネントの段の表は、確かめる型の `nested`（#1023）がもう数えている。実測でも、引数 1 つあたりの検証の CPU は
+        // コンポーネントを直に渡す形と同じ約 26 ms（d × r 件）だった。表の件数をもう 1 回足すと、増分が 2 × d × r を超える
+        val r = 1_000
+        val d = 64
+        val none = estimateOf(wat(componentArgInstantiations("instance", r, d, k = 1, m = 0)))
+        val one = estimateOf(wat(componentArgInstantiations("instance", r, d, k = 1, m = 1)))
+        val delta = one.cost - none.cost
+        assertTrue(delta >= 1L * d * r) { "$delta" }
+        assertTrue(delta < 2L * d * r) { "$delta" }
+        // 小さな形は通る（text が正しいことの確認）
+        val small = wat(componentArgInstantiations("instance", r = 20, d = 4, k = 3, m = 2))
+        assertDoesNotThrow { ComponentLoader.load(small, policy = ComponentImportPolicy { null }) }
+    }
+
+    /**
+     * 鎖（[withInstanceChain]）の前置きの後ろで、型の引数 `(with "t<i>" (type ..))` を [k] 個、`(import "t<i>" (type (sub resource)))` の
+     * 空のコンポーネントに渡して [m] 回インスタンス化する（#1075 のレビュー。引数は [prelude] で作った `$x`）
+     */
+    private fun typeArgInstantiations(prelude: String, r: Int, d: Int, k: Int, m: Int): String {
+        val names = (0 until k).map { "t$it" }
+        val body = "$prelude (component \$r " + names.joinToString(" ") { "(import \"$it\" (type (sub resource)))" } + ") " +
+            (0 until m).joinToString(" ") { "(instance (instantiate \$r " + names.joinToString(" ") { "(with \"$it\" (type \$x))" } + "))" }
+        return withInstanceChain(r, d, body)
+    }
+
+    @Test
+    fun `インスタンス化の型の引数が本物のresourceの型なら、resourceの表の写しを数えない`() {
+        // #1075 のレビュー: resource の型は表を持たないので、型の引数が [Info.isResource] でも 0。引けない型（unknown）と同じに数えると、
+        // 鎖があるだけで見積もりが引数の数 × d × r 増える
+        val r = 1_000
+        val d = 64
+        val k = 10
+        val prelude = "(type \$x (resource (rep i32)))"
+        val none = estimateOf(wat(typeArgInstantiations(prelude, r, d, k, m = 0)))
+        val many = estimateOf(wat(typeArgInstantiations(prelude, r, d, k, m = 4)))
+        // 引けない型（下のテスト）は、引数ごとに r 件以上。本物の resource の型は、それより桁違いに少ない
+        assertTrue(many.remapCost - none.remapCost < r.toLong()) { "${many.remapCost - none.remapCost}" }
+        // 小さな形は通る（text が正しいことの確認）
+        assertDoesNotThrow {
+            ComponentLoader.load(wat(typeArgInstantiations(prelude, r = 20, d = 4, k = 3, m = 2)), policy = ComponentImportPolicy { null })
+        }
+    }
+
+    @Test
+    fun `インスタンス化の型の引数が引けない型なら、それまでの最大のresourceの表の写しを数える`() {
+        // #1075 のレビュー: 引けない型の引数は、コンポーネント型かもしれないので、引数ごとにそれまでの最大の表の写し
+        // （[Walker.maxExplicit]。鎖の export 1 つあたり r 件）を数える（大きい側）。本物の resource の型（上のテスト）は数えない。
+        // 引けない型は、alias が引けないとき（unknown）と、型の添字が範囲外のとき（null）の 2 つ
+        val r = 1_000
+        val d = 64
+        val k = 4
+        val unknownPrelude = "(instance \$e (export \"e\" (type \$U${d - 1}))) (alias export \$e \"missing\" (type \$x))"
+        val none = estimateOf(wat(typeArgInstantiations(unknownPrelude, r, d, k, m = 0)))
+        val one = estimateOf(wat(typeArgInstantiations(unknownPrelude, r, d, k, m = 1)))
+        assertTrue(one.remapCost - none.remapCost >= k.toLong() * r) { "unknown: ${one.remapCost - none.remapCost}" }
+        // インスタンス化の数に比例して増える
+        val three = estimateOf(wat(typeArgInstantiations(unknownPrelude, r, d, k, m = 3)))
+        assertTrue(three.remapCost - none.remapCost >= 3L * k * r) { "unknown x3: ${three.remapCost - none.remapCost}" }
+        // 型の添字が範囲外（引けない）
+        val outOfRange = withInstanceChain(
+            r, d,
+            "(component \$r " + (0 until k).joinToString(" ") { "(import \"t$it\" (type (sub resource)))" } + ") " +
+                "(instance (instantiate \$r " + (0 until k).joinToString(" ") { "(with \"t$it\" (type 9999))" } + "))",
+        )
+        val e = estimateOf(wat(outOfRange))
+        val base = estimateOf(wat(typeArgInstantiations("(type \$x (resource (rep i32)))", r, d, k, m = 0)))
+        assertTrue(e.remapCost - base.remapCost >= k.toLong() * r) { "out of range: ${e.remapCost - base.remapCost}" }
+    }
+
+    /**
      * [typedComponentExports] のコンポーネント型 `$CT` を [n] 個の名前で export するインスタンス型 `$IT` を、[wraps] 段のインスタンス型
      * （`(export "x" (instance (type ..)))`）で包んだ型を import した `$i` を、同じ型を付けて [k] 回 export する（#1077 のレビュー。
      * 渡す側の export は名前ごとに別の型で、共有がない形）
