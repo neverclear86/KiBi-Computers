@@ -1,6 +1,7 @@
 package pro.ikili.kibicomputers.core.runtime.validation
 
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
+import pro.ikili.kibicomputers.core.runtime.endive.ClassPoolWork
 import run.endive.wasm.WasmModule
 import run.endive.wasm.types.AnnotatedInstruction
 import run.endive.wasm.types.BlockType
@@ -10,6 +11,7 @@ import run.endive.wasm.types.FunctionType
 import run.endive.wasm.types.GlobalImport
 import run.endive.wasm.types.OpCode
 import run.endive.wasm.types.TableImport
+import run.endive.wasm.types.TypeSection
 import run.endive.wasm.types.ValType
 
 /**
@@ -45,8 +47,11 @@ import run.endive.wasm.types.ValType
  * 多めに数える向きに丸めてある。型を追えない命令（SIMD など。SIMD を使う関数は Endive に渡す前にインタプリタに回すので、ふつうは来ない）が
  * あれば、その関数の残りを、命令の数の 2 乗で数える。
  *
- * Endive を上げたら、compiler の `.resolve(`・`valType(`・`new ArrayDeque<>(types())`・`DROP_KEEP`・`TRY_SAVE_STACK` を grep し直し、
- * ここの数え方と ADR 0048 の表を直す。
+ * 命令の数によらないモジュール単位の項（関数の型 × 関数の数の照合。#1140）は [dispatchWork] で数える。
+ *
+ * Endive を上げたら、compiler の `.resolve(`・`valType(`・`new ArrayDeque<>(types())`・`DROP_KEEP`・`TRY_SAVE_STACK` と、
+ * `isFuncTypeMatch`・`compileCallIndirect`・`compileCallIndirectApply`・`MAX_CALL_INDIRECT_METHODS`・`tailCallTypes`・`functionTypeIndex`、
+ * `TypeSection.crossModuleCanonicallyEquivalent` を grep し直し、ここの数え方と ADR 0048 の表を直す。
  */
 internal object CompileWork {
     /** ブロックに入るときに、スタックの値 1 つを写す手間（ラベルのフレームを含む）。else のある if は、もう 1 回 */
@@ -104,7 +109,7 @@ internal object CompileWork {
      */
     @Throws(WasmLoadException::class)
     fun check(module: WasmModule, interpreted: Set<Int>, limit: Long) {
-        val work = estimate(module, interpreted, limit)
+        val work = estimateFunctions(module, interpreted, limit)
         if (work > limit) {
             throw WasmLoadException(
                 "WASM の構造が上限を超える、または壊れている: コンパイルの手間（型の大きさ・スタックの高さ × 命令の数）が上限 $limit を超える（#1079）",
@@ -112,9 +117,28 @@ internal object CompileWork {
         }
     }
 
-    /** [check] の見積もり。[limit] を超えたところでやめ、そのときの値（[limit] より大きい）を返す */
-    fun estimate(module: WasmModule, interpreted: Set<Int>, limit: Long): Long {
-        val estimator = Estimator(module, limit)
+    /**
+     * 1 回のコンパイルの、命令の数の基本の分を除いた手間の見積もり。モジュール単位の項（[dispatchWork]。#1140）と関数ごとの項
+     * （[estimateFunctions]。[check] が断るのはこちら）の和。[limit] を超えたところでやめ、そのときの値（[limit] より大きい）を返す。
+     * [known] は、呼んだ側がすでに求めた [dispatchWork] の値（同じモジュール。もう 1 回求めない）
+     */
+    fun estimate(module: WasmModule, interpreted: Set<Int>, limit: Long, known: Long? = null): Long {
+        val funcTypes = functionTypes(module)
+        val costs = compareCosts(module)
+        val dispatch = known ?: dispatchWork(module, funcTypes, costs)
+        if (dispatch > limit) return dispatch
+        return plus(dispatch, estimateFunctions(module, interpreted, limit - dispatch, funcTypes, costs))
+    }
+
+    /** [estimate] のうち、関数ごとの命令を読む項（#1079・#1114）。[interpreted] の関数は数えない */
+    fun estimateFunctions(
+        module: WasmModule,
+        interpreted: Set<Int>,
+        limit: Long,
+        funcTypes: IntArray = functionTypes(module),
+        costs: TypeCosts = compareCosts(module),
+    ): Long {
+        val estimator = Estimator(module, limit, funcTypes, costs)
         val imported = module.importSection().count(ExternalType.FUNCTION)
         val bodies = module.codeSection().functionBodies()
         for (i in bodies.indices) {
@@ -123,6 +147,406 @@ internal object CompileWork {
             if (estimator.work > limit) break
         }
         return estimator.work
+    }
+
+    /** 具体的な型との比べの手間（#1114）。上限で断らない計算（構造の確認を通らない読み込みでも止まる） */
+    private fun compareCosts(module: WasmModule): TypeCosts = TypeCosts.bounded(TypeShape.of(module.typeSection(), strict = false), COMPARE_MAX_STEPS)
+
+    /** 関数（import を含めた番号）ごとの型の番号 */
+    private fun functionTypes(module: WasmModule): IntArray {
+        val imports = module.importSection()
+        val section = module.functionSection()
+        val funcs = ArrayList<Int>(imports.importCount() + section.functionCount())
+        for (i in 0 until imports.importCount()) (imports.getImport(i) as? FunctionImport)?.let { funcs += it.typeIndex() }
+        for (i in 0 until section.functionCount()) funcs += section.getFunctionType(i)
+        return funcs.toIntArray()
+    }
+
+    /** 負でない [a] と [b] の和。溢れるなら `Long.MAX_VALUE` */
+    private fun plus(a: Long, b: Long): Long = if (b > Long.MAX_VALUE - a) Long.MAX_VALUE else a + b
+
+    /** 負でない [a] と [b] の積。溢れるなら `Long.MAX_VALUE` */
+    private fun times(a: Long, b: Long): Long = if (a == 0L || b == 0L) 0L else if (a > Long.MAX_VALUE / b) Long.MAX_VALUE else a * b
+
+    // --- 関数の型 × 関数の数（#1140） ---
+
+    /**
+     * `compileCallIndirect` が関数 1 つと型 1 つを照合する手間のうち、比べの段（[COMPARE_STEP]。1 回に少なくとも 1 段）を除いた分
+     * （`isFuncTypeMatch` の呼び出しと、ループ）。手元で、別々の関数の型 500〜2,000 個 × 関数 2,000〜4,000 個で 1 組 13〜29 ns
+     * （段を含む）、Kotlin/Wasm の development の出力で、段を含めて 1 組約 32 ns（そのうち `canonicallyEquivalent` が約 28 ns）だった。
+     * development の照合全体（`compileCallIndirect` の約 0.22 秒）を少し上回るように丸めた
+     */
+    const val PAIR: Long = 15
+
+    /** 関数の型 1 つの `call_indirect_<型>` のメソッドを作る、一致する関数の数と引数の数によらない手間 */
+    const val TYPE_METHOD: Long = 20_000
+
+    /**
+     * 関数の型 1 つのメソッドで、引数・戻り値 1 つ（[TypeCosts.paramCount] + [TypeCosts.resultCount]）あたりの手間（引数を読んで箱に入れる）。
+     * 手元で、引数 120〜250 個の型 400〜2,000 個（関数 1 個）のコンパイルが、型 1 つあたり約 70〜200 µs（引数なしは約 20 µs）だった。
+     * 引数 1 つあたり約 230〜550 ns を、多めに丸めた
+     */
+    const val TYPE_PARAM: Long = 600
+
+    /** import の関数の型を引く（`WasmAnalyzer.functionTypeIndex` が import を全部なめてリストを作る）ときの、import 1 つの手間 */
+    const val IMPORT_SCAN: Long = 30
+
+    /**
+     * 一致した関数 1 つの case と呼び出しを `call_indirect_<型>` に出す、引数の数によらない手間（一致が [MAX_DIRECT_MATCHES] 以下）。
+     * 引数の数に比例する分は [MATCH_PARAM]
+     */
+    const val MATCH_EMIT: Long = 2_500
+
+    /**
+     * 一致した関数 1 つの case と呼び出しを出す手間（[MATCH_EMIT]・[MATCH_EMIT_APPLY]）に足す、型の引数・戻り値 1 つあたりの手間
+     * （Endive は一致ごとに `methodTypeFor(type).toMethodDescriptorString()` と、引数ごとの呼び出しを出す）。手元で、引数 60・120・250 個の
+     * 構造の同じ型 100 個 × 関数 1,000 個（一致 10 万組。apply クラスも）が、一致 1 つあたり約 9・17・30〜46 µs（引数なしは約 2.3 µs）だった。
+     * 引数 1 つあたり約 110〜175 ns を、多めに丸めた
+     */
+    const val MATCH_PARAM: Long = 180
+
+    /** 一致した関数 1 つの case と呼び出しを apply クラスに出す手間（一致が [MAX_DIRECT_MATCHES] を超える。大きなメソッドとクラスの定義を含む） */
+    const val MATCH_EMIT_APPLY: Long = 10_000
+
+    /** 末尾呼び出しの表（`WasmAnalyzer.tailCallTypes`）で、末尾呼び出しを含む関数 1 つと型 1 つを照合する手間 */
+    const val TAIL_TYPE: Long = 25
+
+    /** Endive 1.2.0 の `MAX_CALL_INDIRECT_METHODS`。一致がこれを超える型は、関数 [APPLY_CHUNK] 個ずつの apply クラスに分ける */
+    private const val MAX_DIRECT_MATCHES: Long = 1_024
+
+    /** apply クラス 1 つの関数の数（`MAX_CALL_INDIRECT_METHODS << 2`）。クラスごとに全部の関数を照合し直す */
+    private const val APPLY_CHUNK: Long = 4_096
+
+    /** 一致の数の上界で、親の鎖をたどる段の上限。超えたら（構造の確認が断る形）、どの型も全部の関数と一致すると数える */
+    private const val MAX_CHAIN: Int = 64
+
+    /**
+     * 比べの字句（[Tokens]）を持つ数の上限。字句は型の引数・戻り値・フィールドごとに 1 つで、全部を 2 回並べ替え、字句ごとに二分探索を
+     * 数回かけるので、型の表が大きい（引数の多い型が多い）と、見積もり自身が共有のコンパイル用のスレッドを長く占有する（手元で、字句 1,600 万個で
+     * 約 6 秒、字句 1 つあたり約 350 ns）。超えたら、字句を使わずに、同じ鍵（[TypeCosts.equivalenceKey]）の型の重みで抑える多めの上界にする。
+     * 約 50 万個（約 0.2 秒）。Kotlin/Wasm・lua.wasm の実物は十分下に収まる
+     */
+    const val MAX_TOKENS: Int = 1 shl 19
+
+    /**
+     * 命令の数によらない、モジュール単位のコンパイルの手間（#1140）。Endive 1.2.0 の `Compiler.compileClass` は、使われていなくても全部の
+     * 関数の型 e ごとに `call_indirect_<e>` を作り、その中で全部の関数（import とインタプリタに回す関数を含む）を `isFuncTypeMatch` で照合し、
+     * 一致した関数ごとに case と呼び出しを出す。一致が [MAX_DIRECT_MATCHES] を超える型は、関数 [APPLY_CHUNK] 個ずつの apply クラスに分け、
+     * クラスごとに全部の関数を照合し直す。import の関数の型を引くたびに import を全部なめる。末尾呼び出しを含む関数ごとに、全部の型と
+     * 照合する（`tailCallTypes`）。bridge クラス（型 12,288 個ずつ）の定数プールが溢れると半分にして作り直す。
+     *
+     * 照合 1 回の `heapTypeSubtype(a, e)` は、実際の型 a の親の鎖の段 s ごとに `canonicallyEquivalent(s, e)` を呼ぶ。これは s と e の
+     * 鍵（[TypeCosts.equivalenceKey]。グループの大きさ・位置・位置 0 の形）が違えば O(1) で、同じなら [TypeCosts.equivalenceSteps] 段までかかる。
+     * そこで、型 e ごとに「Σ 関数の鎖の段の数」+ 段 ×「鎖に e と同じ鍵の型を持つ関数の数」で抑える（[Chains]）。一致の数は、
+     * 関数の型ごとの関数の数を、その型と親の鎖の上の型の同値類（[TypeClasses.representatives]）に足して抑える。
+     * どれも型の数 + 関数の数（+ 命令の数）に比例する手間で求め、照合の二重のループは回さない。
+     *
+     * 一致 1 つと型 1 つの手間は、型の引数・戻り値の数に比例する分（[MATCH_PARAM]・[TYPE_PARAM]）も数える。見積もり自身の手間と
+     * ヒープも、型の表の大きさに比例する量で抑える（字句は [maxTokens] 個まで。超えたら字句を使わない多めの上界にする）
+     */
+    fun dispatchWork(
+        module: WasmModule,
+        funcTypes: IntArray = functionTypes(module),
+        costs: TypeCosts = compareCosts(module),
+        maxTokens: Int = MAX_TOKENS,
+    ): Long {
+        val types = module.typeSection()
+        val n = types.subTypeCount()
+        val f = funcTypes.size.toLong()
+        val imports = module.importSection()
+        val importScan = times(imports.count(ExternalType.FUNCTION).toLong() * imports.importCount(), IMPORT_SCAN)
+        val count = LongArray(n)
+        for (a in funcTypes) if (a in 0 until n) count[a]++
+        val tokens = Tokens(types, costs, maxTokens)
+        val chains = Chains(count, funcTypes.size - count.sum(), costs, tokens)
+        val applyClasses = (f + APPLY_CHUNK - 1) / APPLY_CHUNK
+        var work = 0L
+        // bridge クラスの定数プール（型の記述子・apply クラスの参照と、直に呼ぶ関数の参照）の累積和
+        val entries = LongArray(n + 1)
+        val direct = LongArray(n + 1)
+        for (e in 0 until n) {
+            entries[e + 1] = entries[e]
+            direct[e + 1] = direct[e]
+            if (!costs.isFunc(e)) continue
+            val m = minOf(f, chains.matches(e))
+            val directly = m <= MAX_DIRECT_MATCHES
+            // 照合の回数（一致が多い型は、apply クラスごとにもう 1 回ずつ）
+            val passes = if (directly) 1L else 1L + applyClasses
+            val pass = plus(plus(f * PAIR, importScan), times(COMPARE_STEP, chains.steps(e)))
+            // 引数・戻り値の数に比例する分（型のメソッドの引数の読み込みと、一致ごとの呼び出し）
+            val slots = (costs.paramCount(e) + costs.resultCount(e)).toLong()
+            val emit = (if (directly) MATCH_EMIT else MATCH_EMIT_APPLY) + MATCH_PARAM * slots
+            work = plus(work, plus(times(passes, pass), plus(TYPE_METHOD + TYPE_PARAM * slots, times(m, emit))))
+            entries[e + 1] += ClassPoolWork.MAIN_TYPE_ENTRIES + if (directly) 0L else applyClasses * ClassPoolWork.CALL_ENTRIES
+            if (directly) direct[e + 1] += m
+        }
+        // bridge クラスの半減は、照合と emit を全部やり直す（多めに、本体のクラスが溢れないときも数える）
+        work = times(work, 1L + bridgeHalvings(n, f, entries, direct))
+        return plus(work, tailCallWork(module, n, funcTypes, costs, tokens))
+    }
+
+    /**
+     * 型の表の同値類の代表（[rep]。作れなければ null）と、rec グループごとの比べの字句（[TypeClasses.TokenSink]）。グループ g の字句は
+     * [start] の g 番目から g + 1 番目の手前まで
+     */
+    private class Tokens(types: TypeSection, private val costs: TypeCosts, private val maxTokens: Int) : TypeClasses.TokenSink {
+        val start = IntArray(types.typeCount() + 1)
+        var prefix = LongArray(64)
+            private set
+        var outside = IntArray(64)
+            private set
+        private var size = 0
+        private var current = -1
+
+        /** 字句が [maxTokens] 個を超えたので、字句を持たない（[start]・[prefix]・[outside] は使えない） */
+        var overflow: Boolean = false
+            private set
+
+        val rep: IntArray? = TypeClasses.representatives(types, this)
+
+        /** 字句を使った見積もりができるか（同値類を作れて、字句が上限に収まる） */
+        val usable: Boolean get() = rep != null && !overflow
+
+        /**
+         * グループごとの、別のグループとの `canonicallyEquivalent` 1 回の手間の上界（字句の単位。字句を作れなければ null）。字句 k を比べるのは、
+         * 相手のグループと k の手前まで一致したとき（手前までのハッシュが同じ字句がほかにあるとき）だけなので、その 1 を足す。外への参照の
+         * 字句は、相手の参照が同じ番号なら O(1) で、違えば参照先のグループの手間までかかるので、手前までのハッシュが同じで参照の番号が違う字句が
+         * ほかにあるときだけ、参照先の手間を足す。参照先は前のグループなので、グループの順に 1 回で求まる。同じグループの中の重なりや
+         * ハッシュのぶつかりは、多めに数えるだけ
+         */
+        private val recursion: LongArray?
+
+        init {
+            group(start.size - 1)
+            recursion = if (!usable) {
+                null
+            } else {
+                val sorted = prefix.copyOf(size).also { it.sort() }
+                val sortedExact = LongArray(size) { exact(it) }.also { it.sort() }
+                LongArray(start.size - 1).also { r ->
+                    for (g in r.indices) {
+                        var sum = 0L
+                        for (k in start[g] until start[g + 1]) {
+                            val same = count(sorted, prefix[k])
+                            if (same < 2) continue
+                            val ref = outside[k]
+                            sum += 1 + if (ref >= 0 && count(sortedExact, exact(k)) < same) refSteps(ref, r) else 0
+                            if (sum >= COMPARE_MAX_STEPS) {
+                                sum = COMPARE_MAX_STEPS
+                                break
+                            }
+                        }
+                        r[g] = sum
+                    }
+                }
+            }
+        }
+
+        /** 字句 [k] の手前までのハッシュに、外への参照の番号を混ぜたもの（参照でない字句は、手前までのハッシュのまま） */
+        fun exact(k: Int): Long = if (outside[k] < 0) prefix[k] else TypeClasses.mix(prefix[k], outside[k].toLong())
+
+        /** 並べた [sorted] の中の [h] の数 */
+        private fun count(sorted: LongArray, h: Long): Int = upper(sorted, h) - upper(sorted, h - 1).let { if (h == Long.MIN_VALUE) 0 else it }
+
+        /** 並べた [sorted] の中で、[h] より大きい最初の位置 */
+        private fun upper(sorted: LongArray, h: Long): Int {
+            var lo = 0
+            var hi = sorted.size
+            while (lo < hi) {
+                val mid = (lo + hi) ushr 1
+                if (sorted[mid] <= h) lo = mid + 1 else hi = mid
+            }
+            return lo
+        }
+
+        private fun refSteps(t: Int, r: LongArray?): Long {
+            val eq = costs.equivalenceSteps(t)
+            val g = costs.groupOf(t)
+            return if (r == null || g !in r.indices) eq else minOf(eq, r[g])
+        }
+
+        /** 型 [t] と別の型との `canonicallyEquivalent` 1 回の、O(1) の分を除いた手間の上界 */
+        fun equivalenceSteps(t: Int): Long = refSteps(t, recursion)
+
+        override fun group(g: Int) {
+            while (current < g) start[++current] = size
+        }
+
+        override fun token(prefix: Long, outside: Int) {
+            if (overflow) return
+            if (size >= maxTokens) {
+                overflow = true
+                return
+            }
+            if (size == this.prefix.size) {
+                this.prefix = this.prefix.copyOf(size * 2)
+                this.outside = this.outside.copyOf(size * 2)
+            }
+            this.prefix[size] = prefix
+            this.outside[size] = outside
+            size++
+            start[current + 1] = size
+        }
+    }
+
+    /**
+     * 実際の型ごとの関数の数 [count]（ほかに、型の番号が範囲の外の関数が [invalid] 個）から、期待する型 e との照合の手間と一致の数を
+     * 型の数 + 関数の数（+ 型の表の大きさ）に比例する手間で引けるようにしたもの。関数の型 a の親の鎖（a を含む）の型 s ごとに、a の関数の数を
+     * s の重みに足す。鎖が [MAX_CHAIN] より長い（構造の確認が断る形）か、同値類を作れなければ、多めの上界に倒す。
+     *
+     * `canonicallyEquivalent(s, e)` は、s と e のグループを字句の順に比べ、最初に食い違った字句で止まる（グループの外への参照の字句は、
+     * 参照先どうしを再帰で比べ、[TypeCosts.equivalenceSteps] 段まで）。字句 k まで比べるのは、k の手前までのハッシュが同じときだけなので、
+     * 鎖の重みをグループの字句の手前までのハッシュごとに足した表から、e のグループの字句ごとの手間 × 同じハッシュの重みの和で抑える。
+     * 位置の違う型どうし（O(1) で終わる）も数えるので多めになる。これと「段 × [TypeCosts.equivalenceKey] が同じ型の重み」の小さい方を使う
+     */
+    private class Chains(count: LongArray, invalid: Long, private val costs: TypeCosts, private val tokens: Tokens) {
+        /** Σ 関数の (鎖の段の数)。照合 1 回は段ごとに `heapTypeSubtype` を 1 回呼ぶ */
+        var chainSum = invalid
+            private set
+
+        /** 型ごとの、鎖にその型を持つ関数の数（鎖が長すぎれば null） */
+        private var weight: LongArray? = LongArray(count.size)
+
+        private val total = count.sum() + invalid
+
+        init {
+            for (a in count.indices) {
+                if (count[a] == 0L) continue
+                var s = a
+                var steps = 0
+                while (true) {
+                    chainSum += count[a]
+                    weight?.let { it[s] += count[a] }
+                    val p = costs.superOf(s)
+                    if (p !in 0 until s) break
+                    if (++steps > MAX_CHAIN) {
+                        weight = null
+                        // 残りの段は、鎖の深さの最大（構造の確認の上限を超える長さでも、型の数まで）で数える
+                        chainSum = plus(chainSum, times(count[a], s.toLong()))
+                        break
+                    }
+                    s = p
+                }
+            }
+        }
+
+        /** [TypeCosts.equivalenceKey] ごとの重み */
+        private val keyed: HashMap<Long, Long>? = weight?.let { w ->
+            HashMap<Long, Long>().also { map -> for (s in w.indices) if (w[s] > 0) map.merge(costs.equivalenceKey(s), w[s], Long::plus) }
+        }
+
+        private val exacted = HashMap<Long, Long>()
+
+        /**
+         * 字句の手前までのハッシュごとの重みと、外への参照の字句の [Tokens.exact] ごとの重み（[exacted]。グループの中の型の重みの和を、
+         * そのグループの全部の字句に足す）
+         */
+        private val prefixed: HashMap<Long, Long>? = weight?.takeIf { tokens.usable }?.let { w ->
+            val map = HashMap<Long, Long>()
+            val groupWeight = LongArray(tokens.start.size - 1)
+            for (s in w.indices) if (w[s] > 0) groupWeight[costs.groupOf(s)] += w[s]
+            for (g in groupWeight.indices) {
+                if (groupWeight[g] == 0L) continue
+                for (k in tokens.start[g] until tokens.start[g + 1]) {
+                    map.merge(tokens.prefix[k], groupWeight[g], Long::plus)
+                    if (tokens.outside[k] >= 0) exacted.merge(tokens.exact(k), groupWeight[g], Long::plus)
+                }
+            }
+            map
+        }
+
+        /** グループごとの、そのグループの型 e との比べの段の和（-1 はまだ求めていない） */
+        private val groupSteps = LongArray(tokens.start.size - 1) { -1L }
+
+        /**
+         * グループ [g] の型 e との比べの、全部の関数の段の和。字句ごとに、そこまで一致しうる重み × 1 と、外への参照の字句なら
+         * 参照の番号が違う重み × 参照先の手間
+         */
+        private fun groupSteps(g: Int, map: HashMap<Long, Long>): Long {
+            if (groupSteps[g] >= 0) return groupSteps[g]
+            var sum = 0L
+            for (k in tokens.start[g] until tokens.start[g + 1]) {
+                val reached = map[tokens.prefix[k]] ?: 0L
+                sum = plus(sum, reached)
+                val ref = tokens.outside[k]
+                if (ref >= 0) sum = plus(sum, times(reached - (exacted[tokens.exact(k)] ?: 0L), tokens.equivalenceSteps(ref)))
+            }
+            groupSteps[g] = sum
+            return sum
+        }
+
+        /** 期待する型 [e] との照合を、全部の関数に 1 回ずつかける比べの段の上界 */
+        fun steps(e: Int): Long {
+            val eq = tokens.equivalenceSteps(e)
+            if (eq == 0L) return chainSum
+            var bound = times(eq, keyed?.let { it[costs.equivalenceKey(e)] ?: 0L } ?: chainSum)
+            val map = prefixed
+            val g = costs.groupOf(e)
+            if (map != null && g >= 0) bound = minOf(bound, groupSteps(g, map))
+            return plus(chainSum, bound)
+        }
+
+        /** 同値類の代表ごとの一致の数の上界（作れなければ null。どの型も全部の関数と一致すると数える） */
+        private val matches: LongArray? = weight?.let { w ->
+            val rep = tokens.rep ?: return@let null
+            LongArray(w.size).also { m -> for (s in w.indices) m[rep[s]] += w[s] }
+        }
+
+        /** 期待する型 [e] と一致する関数の数の上界 */
+        fun matches(e: Int): Long {
+            val m = matches ?: return total
+            return m[tokens.rep!![e]]
+        }
+    }
+
+    /**
+     * bridge クラス（`compileCallIndirectBridgeClasses`。型 [ClassPoolWork.DEFAULT_GROUP_SIZE] 個ずつ）の定数プールが溢れて、組を半分にする
+     * 回数の上界。組 1 つの上界は、本体のクラスの固定分 + 型ごとの枠 [entries] + 直に呼ぶ関数（全部で [f] 個まで）× 3 + 関数の組のクラスの参照
+     */
+    private fun bridgeHalvings(n: Int, f: Long, entries: LongArray, direct: LongArray): Int {
+        val fixed = ClassPoolWork.MAIN_FIXED.toLong() + ClassPoolWork.MAX_GROUP_CLASSES.toLong() * ClassPoolWork.MAIN_GROUP_ENTRIES
+        fun fits(g: Int): Boolean {
+            var start = 0
+            while (start < n) {
+                val end = minOf(start + g, n)
+                val refs = minOf(direct[end] - direct[start], f) * ClassPoolWork.MAIN_FUNCTION_ENTRIES
+                if (fixed + entries[end] - entries[start] + refs > ClassPoolWork.POOL_LIMIT) return false
+                start = end
+            }
+            return true
+        }
+        var g = ClassPoolWork.DEFAULT_GROUP_SIZE
+        var halvings = 0
+        while (g > 1 && !fits(g)) {
+            g = g shr 1
+            halvings++
+        }
+        return halvings
+    }
+
+    /**
+     * 末尾呼び出しの表（`WasmAnalyzer.tailCallTypes`）の手間。末尾呼び出しを含む関数ごとに、全部の型（[n] 個）をなめ、関数の型と照合する。
+     * 多めに、届かない場所も含めて `return_call*` を 1 つでも含む関数を数える
+     */
+    private fun tailCallWork(module: WasmModule, n: Int, funcTypes: IntArray, costs: TypeCosts, tokens: Tokens): Long {
+        val imported = module.importSection().count(ExternalType.FUNCTION)
+        val bodies = module.codeSection().functionBodies()
+        val count = LongArray(n)
+        var functions = 0L
+        for (i in bodies.indices) {
+            val tail = bodies[i].instructions().any {
+                it.opcode() == OpCode.RETURN_CALL || it.opcode() == OpCode.RETURN_CALL_INDIRECT || it.opcode() == OpCode.RETURN_CALL_REF
+            }
+            if (!tail) continue
+            functions++
+            val a = funcTypes.getOrElse(i + imported) { -1 }
+            if (a in 0 until n) count[a]++
+        }
+        if (functions == 0L) return 0L
+        val chains = Chains(count, functions - count.sum(), costs, tokens)
+        var work = times(functions * n, TAIL_TYPE)
+        for (e in 0 until n) if (costs.isFunc(e)) work = plus(work, times(COMPARE_STEP, chains.steps(e)))
+        return work
     }
 
     /** 型を追えない命令。見つけた関数の残りを重く数える */
@@ -143,7 +567,14 @@ internal object CompileWork {
         val savedHeaps: IntArray?,
     )
 
-    private class Estimator(private val module: WasmModule, private val limit: Long) {
+    private class Estimator(
+        private val module: WasmModule,
+        private val limit: Long,
+        /** 関数（import を含めた番号）ごとの型の番号 */
+        private val funcTypes: IntArray,
+        /** 具体的な型との比べの手間（#1114） */
+        private val compareCosts: TypeCosts,
+    ) {
         var work = 0L
             private set
 
@@ -161,32 +592,29 @@ internal object CompileWork {
             }
         }
 
-        /** 具体的な型との比べの手間（#1114）。上限で断らない計算（構造の確認を通らない読み込みでも止まる） */
-        private val compareCosts = TypeCosts.bounded(TypeShape.of(types, strict = false), COMPARE_MAX_STEPS)
-
-        private val funcTypes: IntArray
         private val globalTypes: List<ValType>
         private val tableTypes: List<ValType>
 
+        /** import の関数の数と、import 全体の数（`ref.func` で import の関数の型を引く手間。#1140） */
+        private val importedFuncs: Int
+        private val importCount: Int
+
         init {
             val imports = module.importSection()
-            val funcs = ArrayList<Int>()
+            importedFuncs = imports.count(ExternalType.FUNCTION)
+            importCount = imports.importCount()
             val globals = ArrayList<ValType>()
             val tables = ArrayList<ValType>()
             for (i in 0 until imports.importCount()) {
                 when (val imp = imports.getImport(i)) {
-                    is FunctionImport -> funcs += imp.typeIndex()
                     is GlobalImport -> globals += imp.type()
                     is TableImport -> tables += imp.entryType()
                     else -> Unit
                 }
             }
-            val section = module.functionSection()
-            for (i in 0 until section.functionCount()) funcs += section.getFunctionType(i)
             for (g in module.globalSection().globals()) globals += g.valueType()
             val tableSection = module.tableSection()
             for (i in 0 until tableSection.tableCount()) tables += tableSection.getTable(i).elementType()
-            funcTypes = funcs.toIntArray()
             globalTypes = globals
             tableTypes = tables
         }
@@ -510,6 +938,8 @@ internal object CompileWork {
                     push(w, heapOf(ins.operand(0)))
                 }
                 OpCode.REF_FUNC -> {
+                    // import の関数の型は、Endive が import を全部なめて引く（`WasmAnalyzer.functionTypeIndex`。#1140）
+                    if (ins.operand(0) < importedFuncs) add(importCount * IMPORT_SCAN)
                     val t = funcTypes.getOrElse(ins.operand(0).toInt()) { -1 }.toLong()
                     val w = heapCost(t)
                     add(w)

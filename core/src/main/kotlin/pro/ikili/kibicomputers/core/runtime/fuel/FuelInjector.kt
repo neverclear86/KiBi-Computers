@@ -84,8 +84,17 @@ internal object FuelCosts {
     const val TYPE_COMPARE_SLACK: Long = 64
 
     /**
+     * 抽象の型の戻り値 1 つの、別のインスタンスの関数との比べの段の数の上界（#1154）。相手の戻り値の型の親の鎖の段の数で、鎖の深さの上限
+     * （`ModuleLimits.maxSubtypeDepth` の既定 63）に 1 を足した値。挿入の出力がバイト列だけで決まるよう、`ModuleLimits` からは読まない。
+     * [TYPE_COMPARE_SLACK]（数えない分の調整用の仮の値。確定は #251）とは別の値で、今は同じ 64 だが、変えるときは `Instrumentation.VERSION` も上げる
+     */
+    const val TYPE_COMPARE_CHAIN_STEPS: Long = 64
+
+    /**
      * 比べ 1 回の段の数を数える上限（#1114）。構造の確認の上限（`ModuleLimits.maxTypeComparisonWork` の既定）と同じ値だが、挿入の出力が
-     * バイト列だけで決まるよう、`ModuleLimits` からは読まない。命令 1 つに足す燃料は最大 (この値 − [TYPE_COMPARE_SLACK]) × [TYPE_COMPARE_STEP]（約 2 × 10^5）
+     * バイト列だけで決まるよう、`ModuleLimits` からは読まない。比べ 1 回に足す燃料は最大 (この値 − [TYPE_COMPARE_SLACK]) × [TYPE_COMPARE_STEP]（約 2 × 10^5）。
+     * 別のインスタンスの関数との `call_indirect`（#1154）は、具体的な型の引数・戻り値 1 つごとにこの値を数えるので、命令 1 つで最大 約 4 × 10^8
+     * （引数・戻り値の上限 1,000 ずつ）
      */
     const val TYPE_COMPARE_MAX_STEPS: Long = 100_000
 
