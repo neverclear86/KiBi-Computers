@@ -1827,39 +1827,17 @@ private class EndiveWasmModule(
         }
         isAsyncified = asyncParts == 3
         // 参照の退避（#1059）: import 2 つは組で、待機点に変換したモジュールだけが持てる。型は (anyref) -> () と () -> (anyref)
-        val pushRefImport = rawImports.firstOrNull { it.module == WasmAsync.IMPORT_MODULE && it.name == WasmAsync.PUSH_REF }
-        val popRefImport = rawImports.firstOrNull { it.module == WasmAsync.IMPORT_MODULE && it.name == WasmAsync.POP_REF }
-        if (pushRefImport != null || popRefImport != null) {
-            if (!isAsyncified) throw WasmLoadException("${WasmAsync.IMPORT_MODULE}.${WasmAsync.PUSH_REF}・${WasmAsync.POP_REF} は待機点に変換したモジュールだけが持てる")
-            if (pushRefImport == null || popRefImport == null) throw WasmLoadException("参照の退避の import の一部しかない")
-            val pushType = rawFunctionTypeOf(pushRefImport)
-            val popType = rawFunctionTypeOf(popRefImport)
-            if (pushType.params().size != 1 || !isAnyRef(pushType.params()[0]) || pushType.returns().isNotEmpty() ||
-                popType.params().isNotEmpty() || popType.returns().size != 1 || !isAnyRef(popType.returns()[0])
-            ) {
-                throw WasmLoadException("参照の退避の import の型が違う")
-            }
-        }
+        val (pushRefImport, popRefImport) = refStackImports(WasmAsync.PUSH_REF, WasmAsync.POP_REF, "参照の退避", ::isAnyRef)
         // 関数の参照の退避（#1090）: 参照の退避と同じく、import 2 つは組で、待機点に変換したモジュールだけが持てる。型は (funcref) -> () と () -> (funcref)
-        val pushFuncImport = rawImports.firstOrNull { it.module == WasmAsync.IMPORT_MODULE && it.name == WasmAsync.PUSH_FUNC }
-        val popFuncImport = rawImports.firstOrNull { it.module == WasmAsync.IMPORT_MODULE && it.name == WasmAsync.POP_FUNC }
-        if (pushFuncImport != null || popFuncImport != null) {
-            if (!isAsyncified) throw WasmLoadException("${WasmAsync.IMPORT_MODULE}.${WasmAsync.PUSH_FUNC}・${WasmAsync.POP_FUNC} は待機点に変換したモジュールだけが持てる")
-            if (pushFuncImport == null || popFuncImport == null) throw WasmLoadException("関数の参照の退避の import の一部しかない")
-            val pushType = rawFunctionTypeOf(pushFuncImport)
-            val popType = rawFunctionTypeOf(popFuncImport)
-            if (pushType.params().size != 1 || !isFuncRef(pushType.params()[0]) || pushType.returns().isNotEmpty() ||
-                popType.params().isNotEmpty() || popType.returns().size != 1 || !isFuncRef(popType.returns()[0])
-            ) {
-                throw WasmLoadException("関数の参照の退避の import の型が違う")
-            }
-        }
+        val (pushFuncImport, popFuncImport) = refStackImports(WasmAsync.PUSH_FUNC, WasmAsync.POP_FUNC, "関数の参照の退避", ::isFuncRef)
         // 巻き直しの型の比べの燃料（#1155）: 待機点に変換したモジュールだけが持てる。型は (i64) -> ()
         val rewindCostImport = rawImports.firstOrNull { it.module == WasmAsync.IMPORT_MODULE && it.name == WasmAsync.REWIND_COST }
         if (rewindCostImport != null) {
             if (!isAsyncified) throw WasmLoadException("${WasmAsync.IMPORT_MODULE}.${WasmAsync.REWIND_COST} は待機点に変換したモジュールだけが持てる")
             if (rewindCostImport.functionType != WasmAsync.PUSH_TYPE) throw WasmLoadException("${WasmAsync.IMPORT_MODULE}.${WasmAsync.REWIND_COST} の型が違う")
         }
+        // 例外の参照の退避（#1174）: 参照の退避と同じく、import 2 つは組で、待機点に変換したモジュールだけが持てる。型は (exnref) -> () と () -> (exnref)
+        val (pushExnImport, popExnImport) = refStackImports(WasmAsync.PUSH_EXN, WasmAsync.POP_EXN, "例外の参照の退避", ::isExnRef)
         // 止まりうる関数の中の燃料切れ（#339）: 燃料を計測し、変換もしたモジュールだけが持てる
         val asyncFuelImport = rawImports.firstOrNull { it.module == WasmAsync.IMPORT_MODULE && it.name == WasmAsync.FUEL }
         if (asyncFuelImport != null) {
@@ -1877,10 +1855,30 @@ private class EndiveWasmModule(
         instantiateGcBytes = if (isFuelMetered) GcCosts.estimate(module).instantiateBytes else 0L
         val hidden = listOfNotNull(
             fuelImport, fuelExport, fuelGlobalImport, pushImport, popImport, stateExport, asyncFuelImport, gcImport, pushRefImport, popRefImport, pushFuncImport, popFuncImport,
-            rewindCostImport,
+            rewindCostImport, pushExnImport, popExnImport,
         )
         imports = rawImports.filter { imp -> hidden.none { it === imp } }
         exports = rawExports.filter { exp -> hidden.none { it === exp } }
+    }
+
+    /**
+     * 参照を退避する import の組（[push] は `(T) -> ()`、[pop] は `() -> (T)`。T は [isType] に当たる参照の型）を探して確かめる（#1059・#1090・#1174）。
+     * 組で、待機点に変換したモジュールだけが持てる。どちらもなければ `(null, null)`。[label] は断るときの文面
+     */
+    private fun refStackImports(push: String, pop: String, label: String, isType: (ValType) -> Boolean): Pair<WasmImportDescriptor?, WasmImportDescriptor?> {
+        val pushImport = rawImports.firstOrNull { it.module == WasmAsync.IMPORT_MODULE && it.name == push }
+        val popImport = rawImports.firstOrNull { it.module == WasmAsync.IMPORT_MODULE && it.name == pop }
+        if (pushImport == null && popImport == null) return null to null
+        if (!isAsyncified) throw WasmLoadException("${WasmAsync.IMPORT_MODULE}.$push・$pop は待機点に変換したモジュールだけが持てる")
+        if (pushImport == null || popImport == null) throw WasmLoadException("${label}の import の一部しかない")
+        val pushType = rawFunctionTypeOf(pushImport)
+        val popType = rawFunctionTypeOf(popImport)
+        if (pushType.params().size != 1 || !isType(pushType.params()[0]) || pushType.returns().isNotEmpty() ||
+            popType.params().isNotEmpty() || popType.returns().size != 1 || !isType(popType.returns()[0])
+        ) {
+            throw WasmLoadException("${label}の import の型が違う")
+        }
+        return pushImport to popImport
     }
 
     /** import [imp]（関数）の Endive の型（参照の型まで見る。#1059） */
@@ -1896,6 +1894,8 @@ private class EndiveWasmModule(
     private fun isAnyRef(v: ValType): Boolean = v == ValType.AnyRef || (v.opcode() == 0x63 && v.typeIdx() == 0x6E - 0x80)
 
     private fun isFuncRef(v: ValType): Boolean = v == ValType.FuncRef || (v.opcode() == 0x63 && v.typeIdx() == 0x70 - 0x80)
+
+    private fun isExnRef(v: ValType): Boolean = v == ValType.ExnRef || (v.opcode() == 0x63 && v.typeIdx() == 0x69 - 0x80)
 
     /** インスタンスの関数の数（import と定義したもの。関数の参照の退避で、取り出した番号の範囲を確かめる。#1090） */
     private val functionCount: Int get() = importFunctionTypes.size + module.functionSection().functionCount()
@@ -1942,7 +1942,9 @@ private class EndiveWasmModule(
                 values.addFunction(hostFunction(imp.module, imp.name, type, wrapper) { args -> longArrayOf(wrapper.fuelExhaustedUnwindable(args[0])) })
                 continue
             }
-            if (isAsyncified && imp.module == WasmAsync.IMPORT_MODULE && (imp.name == WasmAsync.PUSH_REF || imp.name == WasmAsync.POP_REF)) {
+            if (isAsyncified && imp.module == WasmAsync.IMPORT_MODULE &&
+                (imp.name == WasmAsync.PUSH_REF || imp.name == WasmAsync.POP_REF || imp.name == WasmAsync.PUSH_EXN || imp.name == WasmAsync.POP_EXN)
+            ) {
                 val stack = config.asyncStack ?: throw WasmLinkException("待機点への変換をかけたモジュールに asyncStack がない")
                 values.addFunction(refStackFunction(imp, stack, wrapper))
                 continue
@@ -2089,10 +2091,14 @@ private class EndiveWasmModule(
 
     /**
      * 参照の退避の import（[WasmAsync.PUSH_REF]・[WasmAsync.POP_REF]。#1059）。参照は Endive の Object のまま受け渡す（`applyWithRefs`）。
-     * 積むのは null でない参照だけ（変換したコードが null を印で分ける）
+     * 積むのは null でない参照だけ（変換したコードが null を印で分ける）。
+     * 例外の参照の退避の import（[WasmAsync.PUSH_EXN]・[WasmAsync.POP_EXN]。#1174）も同じ並びにつなぐ。Endive の exnref は [EndiveWasmException] の
+     * オブジェクトなので、取り出したものの種類が import と合わなければ（順番の食い違い）、実行を止める。合わない参照が `throw_ref` や
+     * `ref.cast` に届くと、Endive の中で JVM の例外が漏れるため（#1003 と同じ種類）
      */
     private fun refStackFunction(imp: WasmImportDescriptor, stack: pro.ikili.kibicomputers.core.runtime.WasmAsyncStack, wrapper: EndiveWasmInstance): HostFunction {
-        val push = imp.name == WasmAsync.PUSH_REF
+        val exn = imp.name == WasmAsync.PUSH_EXN || imp.name == WasmAsync.POP_EXN
+        val push = imp.name == WasmAsync.PUSH_REF || imp.name == WasmAsync.PUSH_EXN
         return HostFunction(
             imp.module,
             imp.name,
@@ -2107,7 +2113,9 @@ private class EndiveWasmModule(
                             stack.pushRef(checkNotNull(refArgs?.getOrNull(0)) { "退避する参照が null" })
                             CallResult.of(NO_VALUES, null)
                         } else {
-                            CallResult.of(LongArray(1), arrayOf(stack.popRef()))
+                            val ref = stack.popRef()
+                            check((ref is EndiveWasmException) == exn) { "取り出した参照（${ref.javaClass.name}）の種類が ${imp.name} と合わない" }
+                            CallResult.of(LongArray(1), arrayOf(ref))
                         }
                     } catch (t: Throwable) {
                         throw HostThrowable(t)

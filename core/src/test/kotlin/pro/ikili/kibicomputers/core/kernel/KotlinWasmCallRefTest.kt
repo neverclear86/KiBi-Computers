@@ -144,6 +144,10 @@ class KotlinWasmCallRefTest {
             val parsed = run.endive.wasm.Parser.parse(out)
             val names = (0 until parsed.importSection().importCount()).map { parsed.importSection().getImport(it).name() }
             assertTrue(WasmAsync.PUSH_FUNC in names && WasmAsync.POP_FUNC in names, "${f.name}: $names")
+            // production には待ち点をまたいで exnref を持つ関数があるので、例外の参照の退避の import も付く（#1174 の調べ。#1174 の前は、null でない
+            // exnref を持ったまま燃料切れで巻き戻すと trap しうる形だった。上の実行（段1）は、この import で動いている）。optimized にはない
+            val exn = WasmAsync.PUSH_EXN in names && WasmAsync.POP_EXN in names
+            assertEquals(f === production, exn, "${f.name}: $names")
         }
     }
 }

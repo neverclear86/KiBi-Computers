@@ -9,6 +9,7 @@ import org.junit.jupiter.api.assertThrows
 import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.runtime.Instrumentation
 import pro.ikili.kibicomputers.core.runtime.TestWasiP1
+import pro.ikili.kibicomputers.core.runtime.WasmAsync
 import pro.ikili.kibicomputers.core.runtime.WasmAsyncStack
 import pro.ikili.kibicomputers.core.runtime.WasmAsyncState
 import pro.ikili.kibicomputers.core.runtime.WasmBinary
@@ -21,6 +22,8 @@ import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.WasmModule
 import pro.ikili.kibicomputers.core.runtime.WasmValueType
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
+import pro.ikili.kibicomputers.core.runtime.endive.interpretedFunctions
+import pro.ikili.kibicomputers.core.runtime.endive.isCompiled
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelInjector
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
@@ -43,7 +46,23 @@ class AsyncifyLivenessTest {
         }
 
         override fun pop(): Long = values.removeAt(values.size - 1)
+
+        /** 参照の並び（#1174。exnref を積む） */
+        val refs = ArrayList<Any>()
+
+        /** [pushRef] で積んだ数 */
+        var refPushes = 0
+
+        override fun pushRef(value: Any) {
+            refs += value
+            refPushes++
+        }
+
+        override fun popRef(): Any = refs.removeAt(refs.size - 1)
     }
+
+    /** 最後の [runMetered] が参照の並びに積んだ数（#1174） */
+    private var lastRefPushes = 0
 
     /** 燃料が切れるたびに巻き戻す（巻き戻せないところでは補充して続ける） */
     private class Unwinder(val grant: Long) : WasmFuelHandler {
@@ -231,7 +250,7 @@ class AsyncifyLivenessTest {
             instance.call("run")
             assertEquals(WasmAsyncState.UNWINDING, instance.asyncState)
             instance.asyncState = WasmAsyncState.REWINDING
-            instance.call("run")[0].also { assertTrue(stack.values.isEmpty()) }
+            instance.call("run")[0].also { assertTrue(stack.values.isEmpty() && stack.refs.isEmpty()) }
         }
     }
 
@@ -255,6 +274,8 @@ class AsyncifyLivenessTest {
                 result = instance.call("run")
             }
             assertTrue(stack.values.isEmpty())
+            assertTrue(stack.refs.isEmpty())
+            lastRefPushes = stack.refPushes
             result[0] to handler.unwinds
         }
     }
@@ -599,61 +620,22 @@ class AsyncifyLivenessTest {
         assertTrue(unwinds > 0, "燃料切れで巻き戻していない")
     }
 
-    @Test
-    fun `null を許さない exnref を燃料の確かめを入れたloopをまたいで持つ形は、段1だけ断られて段2で読み込める`() {
-        // catch_all_ref で作った exnref を (ref exn) のローカルに置き、止まらない loop をまたいで読む。燃料の挿入は loop の先頭に燃料の確かめを入れるので、
-        // 段1では loop が待ち点の構造になり、退避できない（null を許さない）exnref がまたぐ。入力待ちの後で作るので、入力待ちの待ち点ではまたがない。
-        // 関数の参照は #1090 で退避するようになったので断らない（上のテスト）。exnref だけが断りの対象（#1059）
-        val wasm = WitTool.wat(
-            """
-            (module
-              (type ${'$'}v_i (func (result i32)))
-              (import "w" "wait" (func ${'$'}wait (type ${'$'}v_i)))
-              (tag ${'$'}t)
-              (func (export "run") (result i32)
-                (local ${'$'}e (ref exn))
-                (call ${'$'}wait)
-                (block ${'$'}c (result exnref)
-                  (try_table (catch_all_ref ${'$'}c) (throw ${'$'}t))
-                  (unreachable))
-                (ref.as_non_null)
-                (local.set ${'$'}e)
-                (loop)
-                (drop (local.get ${'$'}e))
-                (i32.const 7)
-                i32.add))
-            """.trimIndent(),
-        )
-        EndiveRuntime().load(wasm)
-        // 燃料の確かめがなければ、待ち点をまたがないので変換できる
-        assertEquals(1, Asyncify.transform(wasm, setOf("w.wait")).instrumented)
-        val metered = FuelInjector.inject(wasm)
-        val e = assertThrows<AsyncifyUnsupported> {
-            Asyncify.transform(metered.bytes, setOf("w.wait"), Instrumentation.YIELD_IMPORT, metered::originalFunc, fuelSites = metered.sites)
-        }
-        assertTrue(e.message!!.contains("null を許さない exnref を、燃料切れで止まりうる待ち点をまたいで持つ"), e.message)
-        // 読み込みは段2（燃料切れを待ち点にしない）に落ちて、理由を持つ。巻き戻しは入力待ちでだけ起きる
-        val program = Program.loadMetered(EndiveRuntime(), wasm, null, setOf("w.wait"))
-        assertEquals(false, program.fuelYield)
-        assertTrue(program.fuelYieldRejection?.contains("null を許さない exnref を、燃料切れで止まりうる待ち点をまたいで持つ") == true, program.fuelYieldRejection)
-        assertEquals(48L, runMetered(program.module).first)
-    }
-
     /**
-     * `w.wait`（止まりうる import）・タグ `$t`・関数 `$inner`（`w.wait` を呼ぶ止まりうる定義済みの関数）・表（`$wait` を入れる）を持ち、
-     * export `run` の本体を [body] にするモジュール（#1152）。`$e` は catch_all_ref で作った `(ref exn)` のローカル
+     * `w.wait`（止まりうる import）・タグ `$t`・関数 `$inner`（`w.wait` を呼ぶ止まりうる定義済みの関数）・表（`$inner` を入れる）を持ち、
+     * export `run` の本体を [body] にするモジュール（#1152・#1174）。`$e` は [local] の型のローカル（既定は `(ref exn)`。LLVM の新しい EH が
+     * 出すのは null を許す `exnref`）
      */
-    private fun exnModule(body: String): ByteArray = WitTool.wat(
+    private fun exnModule(body: String, local: String = "(ref exn)"): ByteArray = WitTool.wat(
         """
         (module
           (type ${'$'}v_i (func (result i32)))
           (import "w" "wait" (func ${'$'}wait (type ${'$'}v_i)))
-          (table funcref (elem ${'$'}wait))
+          (table funcref (elem ${'$'}inner))
           (elem declare func ${'$'}inner)
           (tag ${'$'}t)
           (func ${'$'}inner (type ${'$'}v_i) (call ${'$'}wait))
           (func (export "run") (result i32)
-            (local ${'$'}e (ref exn))
+            (local ${'$'}e $local)
             $body))
         """.trimIndent(),
     )
@@ -666,80 +648,133 @@ class AsyncifyLivenessTest {
         (ref.as_non_null)
     """.trimIndent()
 
+    /**
+     * `$e` を `throw_ref` で投げ直して `$t` で捕まえる命令の並び（何も積まない）。巻き直しで戻した `$e` が null なら trap し、
+     * 別の例外なら捕まらずに外へ出るので、結果が合えば `$e` を正しく戻している（#1174）
+     */
+    private val rethrowExn = """
+        (block ${'$'}h
+          (try_table (catch ${'$'}t ${'$'}h) (throw_ref (local.get ${'$'}e)))
+          (unreachable))
+    """.trimIndent()
+
     private fun transformStage1(wasm: ByteArray, debug: AsyncifyDebug = AsyncifyDebug.NONE): Asyncify.Result {
         val metered = FuelInjector.inject(wasm)
         return Asyncify.transform(metered.bytes, setOf("w.wait"), Instrumentation.YIELD_IMPORT, metered::originalFunc, debug = debug, fuelSites = metered.sites)
     }
 
-    @Test
-    fun `null を許さない exnref が燃料切れで巻き戻りうる待ち点のすべてで死んでいれば、段1で読み込み、燃料切れで巻き戻せる`() {
-        // exnref は止まりうる import への直接の call だけをまたぎ、その後の燃料の確かめを入れた loop では死んでいる（#1152）。
-        // 止まりうる import はホストが入力待ちでだけ巻き戻すので、燃料切れで巻き戻すときには、巻き戻しの出口で null にしてから積む（#1092）
-        val wasm = exnModule("$makeExn (local.set ${'$'}e) (call ${'$'}wait) (drop (local.get ${'$'}e)) (loop) (i32.const 7) i32.add")
+    private fun importNames(wasm: ByteArray): List<String> {
+        val parsed = run.endive.wasm.Parser.parse(wasm)
+        return (0 until parsed.importSection().importCount()).map { parsed.importSection().getImport(it).name() }
+    }
+
+    /**
+     * [wasm] が段1（燃料切れも待ち点）で変換でき（どの [AsyncifyDebug] でも検証に通り、決定的）、コンパイルあり・インタプリタの両方で、
+     * 燃料 1 ずつで巻き戻しながら動かして 48 を返すことを確かめる（#1174）。[storesExn] なら、例外の参照の退避の import を足し、
+     * null でない exnref を実際に参照の並びに積んでいる
+     */
+    private fun assertStage1Runs(wasm: ByteArray, name: String, storesExn: Boolean = true) {
         EndiveRuntime().load(wasm)
-        for (debug in listOf(AsyncifyDebug.NONE, AsyncifyDebug.POISON_UNSAVED)) {
-            assertNull(WitTool.validate(transformStage1(wasm, debug).bytes), "$debug: 変換の出力が検証に通らない")
+        for (debug in AsyncifyDebug.entries) {
+            assertNull(WitTool.validate(transformStage1(wasm, debug).bytes), "$name $debug: 変換の出力が検証に通らない")
         }
-        // 待ち点ごとの生存を見ない形（すべてを退避する・死んでいる参照を null にしない）では、今までどおり断る
-        for (debug in listOf(AsyncifyDebug.SAVE_ALL, AsyncifyDebug.KEEP_DEAD_REFS)) {
-            val e = assertThrows<AsyncifyUnsupported>("$debug") { transformStage1(wasm, debug) }
-            assertTrue(e.message!!.contains("null を許さない exnref を、燃料切れで止まりうる待ち点をまたいで持つ"), e.message)
+        val out = transformStage1(wasm)
+        assertArrayEquals(out.bytes, transformStage1(wasm).bytes, "$name: 同じ入力から同じ出力でない")
+        assertEquals(storesExn, WasmAsync.PUSH_EXN in importNames(out.bytes) && WasmAsync.POP_EXN in importNames(out.bytes), "$name: ${importNames(out.bytes)}")
+        for (compile in listOf(true, false)) {
+            val program = Program.loadMetered(EndiveRuntime(compile), wasm, null, setOf("w.wait"))
+            assertTrue(program.fuelYield, "$name: ${program.fuelYieldRejection}")
+            assertNull(program.fuelYieldRejection, name)
+            // コンパイルあり: 黙ってインタプリタに落ちていないこと（exnref を引数・結果に持つホスト関数と throw_ref の道がコンパイルで動く確かめ）
+            if (compile) {
+                assertTrue(isCompiled(program.module), "$name: コンパイルできずにインタプリタに回った")
+                assertEquals(emptySet<Int>(), interpretedFunctions(program.module), "$name: インタプリタに回った関数がある")
+            }
+            val (result, unwinds) = runMetered(program.module)
+            assertEquals(48L, result, "$name compile=$compile")
+            assertTrue(unwinds > 0, "$name compile=$compile: 燃料切れで巻き戻していない")
+            if (storesExn) assertTrue(lastRefPushes > 0, "$name compile=$compile: null でない exnref を積んでいない")
+        }
+    }
+
+    @Test
+    fun `null を許さない exnref を燃料の確かめを入れたloopをまたいで持つ形も、段1で読み込み、燃料切れで巻き戻せる`() {
+        // catch_all_ref で作った exnref を (ref exn) のローカルに置き、止まらない loop をまたいで投げ直す。燃料の挿入は loop の先頭に燃料の確かめを入れるので、
+        // 段1では loop が待ち点の構造になり、null でない exnref がまたぐ。#1059・#1152 では段1だけ断って段2に落としていた。#1174 から退避する
+        assertStage1Runs(exnModule("(call ${'$'}wait) $makeExn (local.set ${'$'}e) (loop) $rethrowExn (i32.const 7) i32.add"), "loop")
+        // 燃料の確かめがなければ、待ち点をまたがないので exnref を退避しない
+        val noFuel = Asyncify.transform(exnModule("(call ${'$'}wait) $makeExn (local.set ${'$'}e) (loop) $rethrowExn (i32.const 7) i32.add"), setOf("w.wait"))
+        assertTrue(WasmAsync.PUSH_EXN !in importNames(noFuel.bytes), "${importNames(noFuel.bytes)}")
+    }
+
+    @Test
+    fun `exnref が燃料切れで巻き戻りうる待ち点のすべてで死んでいれば、印0だけを積み、段1で巻き戻せる`() {
+        // exnref は止まりうる import への直接の call だけをまたぎ、その後の燃料の確かめを入れた loop では死んでいる（#1152）。
+        // 燃料切れで巻き戻すときには、巻き戻しの出口で null にしてから積む（#1092）。入力待ちでは巻き戻さないので、参照の並びには積まない
+        val wasm = exnModule("$makeExn (local.set ${'$'}e) (call ${'$'}wait) $rethrowExn (loop) (i32.const 7) i32.add")
+        EndiveRuntime().load(wasm)
+        for (debug in AsyncifyDebug.entries) {
+            assertNull(WitTool.validate(transformStage1(wasm, debug).bytes), "$debug: 変換の出力が検証に通らない")
         }
         val program = Program.loadMetered(EndiveRuntime(), wasm, null, setOf("w.wait"))
         assertTrue(program.fuelYield, program.fuelYieldRejection)
-        assertNull(program.fuelYieldRejection)
-        // 同じ入力からは同じ出力（決定的）
-        assertArrayEquals(transformStage1(wasm).bytes, transformStage1(wasm).bytes)
         val (result, unwinds) = runMetered(program.module)
         assertEquals(48L, result)
         assertTrue(unwinds > 0, "燃料切れで巻き戻していない")
+        assertEquals(0, lastRefPushes, "死んでいる exnref を積んだ")
     }
 
     @Test
-    fun `null を許さない exnref が call・call_indirect・call_ref・燃料の確かめ・スタックで待ち点をまたげば、段1だけ断られて段2で読み込める`() {
-        // 定義済みの止まりうる関数への call・call_indirect・call_ref は、呼ばれた側の中の燃料切れで巻き戻りうる（#1152。燃料切れの呼び出しの場所だけを
-        // 見ると、ここで生きている exnref を通して、燃料切れのたびに trap する）。一時ローカル（オペランドスタックの値）は待ち点ごとの生存を持たない
+    fun `exnref が call・call_indirect・call_ref・燃料の確かめ・スタックで待ち点をまたいでも、段1で読み込み、燃料切れで巻き戻せる`() {
+        // 定義済みの止まりうる関数への call・call_indirect・call_ref は、呼ばれた側の中の燃料切れで巻き戻りうる（#1152）。一時ローカル（オペランドスタックの値）も
+        // 退避する（#1174。#1152 までは、どれも段1だけ断っていた）
         val shapes = mapOf(
-            "call" to "$makeExn (local.set ${'$'}e) (call ${'$'}inner) (drop (local.get ${'$'}e)) (i32.const 7) i32.add",
-            "call_indirect" to "$makeExn (local.set ${'$'}e) (call_indirect (type ${'$'}v_i) (i32.const 0)) (drop (local.get ${'$'}e)) (i32.const 7) i32.add",
-            "call_ref" to "$makeExn (local.set ${'$'}e) (call_ref ${'$'}v_i (ref.func ${'$'}inner)) (drop (local.get ${'$'}e)) (i32.const 7) i32.add",
-            // 燃料の確かめを畳んだ loop の場所（#338）で exnref が生きている形（exnref は止まりうる import への call の後で作るので、
-            // その call はまたがず、loop の先頭の燃料切れの待ち点だけをまたぐ）
-            "folded_fuel_check" to "(call ${'$'}wait) $makeExn (local.set ${'$'}e) (loop) (drop (local.get ${'$'}e)) (i32.const 7) i32.add",
-            "operand" to "(call ${'$'}wait) $makeExn (loop) (drop) (i32.const 7) i32.add",
+            "call" to "$makeExn (local.set ${'$'}e) (call ${'$'}inner) $rethrowExn (i32.const 7) i32.add",
+            "call_indirect" to "$makeExn (local.set ${'$'}e) (call_indirect (type ${'$'}v_i) (i32.const 0)) $rethrowExn (i32.const 7) i32.add",
+            "call_ref" to "$makeExn (local.set ${'$'}e) (call_ref ${'$'}v_i (ref.func ${'$'}inner)) $rethrowExn (i32.const 7) i32.add",
+            // 燃料の確かめを畳んだ loop の場所（#338）で exnref が生きている形
+            "folded_fuel_check" to "(call ${'$'}wait) $makeExn (local.set ${'$'}e) (loop) $rethrowExn (i32.const 7) i32.add",
+            // オペランドスタックの exnref が loop の先頭の燃料の確かめをまたぎ、その後で $e に入れて投げ直す
+            "operand" to "(call ${'$'}wait) $makeExn (loop) (local.set ${'$'}e) $rethrowExn (i32.const 7) i32.add",
         )
         for ((name, body) in shapes) {
-            val wasm = exnModule(body)
-            EndiveRuntime().load(wasm)
-            val e = assertThrows<AsyncifyUnsupported>(name) { transformStage1(wasm) }
-            assertTrue(e.message!!.contains("null を許さない exnref を、燃料切れで止まりうる待ち点をまたいで持つ"), "$name: ${e.message}")
-            val program = Program.loadMetered(EndiveRuntime(), wasm, null, setOf("w.wait"))
-            assertEquals(false, program.fuelYield, name)
-            assertTrue(program.fuelYieldRejection?.contains("null を許さない exnref を、燃料切れで止まりうる待ち点をまたいで持つ") == true, "$name: ${program.fuelYieldRejection}")
-            assertEquals(48L, runMetered(program.module).first, name)
+            assertStage1Runs(exnModule(body), name)
+            // 入力待ちで巻き戻す形（段2 と同じ。燃料の確かめなし）でも、巻き戻しで trap しない（#1174 の前は、入力待ちで実際に巻き戻すと trap した）
+            if (name != "folded_fuel_check" && name != "operand") {
+                for (debug in AsyncifyDebug.entries) assertEquals(48L, runWithWait(exnModule(body), debug), "$name $debug")
+            }
         }
     }
 
     @Test
-    fun `畳んだ燃料の確かめの場所で exnref が死んでいる形は段1で読み込め、生きている形は断られる`() {
-        // 畳んだ確かめ（loop の先頭）の待ち点でだけ exnref の生死が違う 2 つの形（#1152）。死んでいる形は巻き戻しの出口で null にして積む。
-        // loop のない形を基準にして、loop の先頭の確かめが畳んだ確かめになっていることを、畳んだ確かめの数の差で確かめる
-        // （モジュールのほかの場所（関数の入口など）の確かめを畳んだかどうかに左右されない）
-        val noLoop = transformStage1(exnModule("$makeExn (local.set ${'$'}e) (call ${'$'}wait) (drop (local.get ${'$'}e)) (i32.const 7) i32.add"))
-        val dead = exnModule("$makeExn (local.set ${'$'}e) (call ${'$'}wait) (drop (local.get ${'$'}e)) (loop) (i32.const 7) i32.add")
-        val result = transformStage1(dead)
-        assertEquals(noLoop.foldedChecks + 1, result.foldedChecks, "loop の先頭の燃料の確かめを畳んでいない")
-        assertNull(WitTool.validate(result.bytes))
-        // 生きている形は dead と loop の位置だけが違い、loop を除くと noLoop（読み込める）になる。断るのは loop の先頭の畳んだ確かめのため
-        val live =exnModule("$makeExn (local.set ${'$'}e) (call ${'$'}wait) (loop) (drop (local.get ${'$'}e)) (i32.const 7) i32.add")
-        val e = assertThrows<AsyncifyUnsupported> { transformStage1(live) }
-        assertTrue(e.message!!.contains("null を許さない exnref を、燃料切れで止まりうる待ち点をまたいで持つ"), e.message)
+    fun `LLVMの新しいEHの形（nullを許すexnrefで後片付けの間に止まりうるcall_indirectを呼んでthrow_ref）も、段1で巻き戻せる`() {
+        // wasi-sdk の C++ の例外（-fwasm-exceptions、新しい EH）が後片付けのブロックに出す形を、WAT で再現する（#1174）:
+        // try_table (catch_all_ref) で null を許す exnref のローカルに取り出し、デストラクタ（ここでは止まりうる関数への call_indirect）を呼んでから throw_ref する。
+        // 外側の catch で捕まえて 7 を足す
+        val wasm = exnModule(
+            """
+            (block ${'$'}done
+              (block ${'$'}c (result exnref)
+                (try_table (catch_all_ref ${'$'}c) (throw ${'$'}t))
+                (unreachable))
+              (local.set ${'$'}e)
+              (drop (call_indirect (type ${'$'}v_i) (i32.const 0)))
+              (try_table (catch ${'$'}t ${'$'}done) (throw_ref (local.get ${'$'}e)))
+              (unreachable))
+            (call ${'$'}inner)
+            (i32.const 7)
+            i32.add
+            """.trimIndent(),
+            local = "exnref",
+        )
+        assertStage1Runs(wasm, "llvm_cleanup")
+        for (debug in AsyncifyDebug.entries) assertEquals(48L, runWithWait(wasm, debug), "$debug")
     }
 
     @Test
-    fun `参照が取られうる関数の null を許さない exnref の引数は、待ち点の後で死んでいても段1で断られ、段2で読み込める`() {
-        // 型を替えていない関数の null を許さない引数は、巻き戻しの出口で null を入れられない（#1151 の印の方式は exnref に当てはまらない。#1152 の残る制約）。
-        // $f は elem declare で参照が取られうるので、引数の型を替えられない。引数 $e は入口の燃料の確かめと止まりうる import の呼び出しをまたいで生きる
+    fun `参照が取られうる関数の null を許さない exnref の引数も、段1で読み込み、燃料切れで巻き戻せる`() {
+        // 型を替えていない関数の null を許さない引数は、巻き戻しの出口で null を入れられない。死んでいる待ち点では印のローカルで印 0 を積み（#1151 の方式を
+        // exnref にも当てる。#1174）、生きている待ち点では参照の並びに積む。$f は elem declare で参照が取られうるので、引数の型を替えられない
         val wasm = WitTool.wat(
             """
             (module
@@ -748,40 +783,101 @@ class AsyncifyLivenessTest {
               (tag ${'$'}t)
               (elem declare func ${'$'}f)
               (func ${'$'}f (param ${'$'}e (ref exn)) (result i32)
-                (call ${'$'}wait) (drop (local.get ${'$'}e)) (loop) (i32.const 7) i32.add)
+                (call ${'$'}wait)
+                (loop)
+                (block ${'$'}h
+                  (try_table (catch ${'$'}t ${'$'}h) (throw_ref (local.get ${'$'}e)))
+                  (unreachable))
+                (loop)
+                (i32.const 7) i32.add)
               (func (export "run") (result i32)
-                (drop (ref.func ${'$'}f)) (call ${'$'}wait) (i32.const 7) i32.add))
+                (drop (ref.func ${'$'}f))
+                $makeExn
+                (call ${'$'}f)))
             """.trimIndent(),
         )
+        assertStage1Runs(wasm, "param")
+    }
+
+    @Test
+    fun `死んでいる参照の集合が上限を超えた関数の exnref も、段1で読み込み、燃料切れで巻き戻せる`() {
+        // 待ち点ごとの死んでいる参照の集合（#1092）の大きさの和が DEAD_REFS_LIMIT（2,048）を超えると、巻き戻しの出口で null にしない（deadRefs が null）。
+        // その exnref は、死んでいる待ち点でも参照の並びに積む（#1152 までは段1で断っていた）
+        val wasm = exnModule(
+            "(local ${(1..2_100).joinToString(" ") { "anyref" }}) " +
+                "$makeExn (local.set ${'$'}e) (call ${'$'}wait) $rethrowExn " +
+                (1..2_100).joinToString(" ") { "(drop (local.get $it))" } +
+                " (loop) (i32.const 7) i32.add",
+        )
         EndiveRuntime().load(wasm)
-        val e = assertThrows<AsyncifyUnsupported> { transformStage1(wasm) }
-        assertTrue(e.message!!.contains("null を許さない exnref を、燃料切れで止まりうる待ち点をまたいで持つ"), e.message)
+        assertNull(WitTool.validate(transformStage1(wasm).bytes))
         val program = Program.loadMetered(EndiveRuntime(), wasm, null, setOf("w.wait"))
-        assertEquals(false, program.fuelYield)
-        assertTrue(program.fuelYieldRejection?.contains("null を許さない exnref を、燃料切れで止まりうる待ち点をまたいで持つ") == true, program.fuelYieldRejection)
+        assertTrue(program.fuelYield, program.fuelYieldRejection)
         assertEquals(48L, runMetered(program.module).first)
     }
 
     @Test
-    fun `死んでいる参照の集合が上限を超えた関数の exnref は、死んでいても段1で断られ、上限の内なら段1で読み込める`() {
-        // 待ち点ごとの死んでいる参照の集合（#1092）の大きさの和が DEAD_REFS_LIMIT（2,048）を超えると、巻き戻しの出口で null にする出力を作らない
-        // （deadRefs が null）ので、exnref を null にできない。同じ形で、anyref のローカルを増やしただけの差で比べる
-        fun shape(extra: Int) = exnModule(
-            "(local ${(1..extra).joinToString(" ") { "anyref" }}) " +
-                "$makeExn (local.set ${'$'}e) (call ${'$'}wait) (drop (local.get ${'$'}e)) " +
-                (1..extra).joinToString(" ") { "(drop (local.get $it))" } +
-                " (loop) (i32.const 7) i32.add",
+    fun `取り出した参照の種類が例外の参照の退避のimportと合わなければ、実行を止める`() {
+        // 順番の食い違い（内部の誤り）で例外でない参照が async_pop_exn に届くと、throw_ref に JVM のオブジェクトが渡る。ホストが種類を確かめて止める（#1174）
+        runUntilRefPushed(exnModule("(call ${'$'}wait) $makeExn (local.set ${'$'}e) (loop) $rethrowExn (i32.const 7) i32.add")) { instance, stack ->
+            stack.refs[0] = Any()
+            instance.asyncState = WasmAsyncState.REWINDING
+            instance.fuel = 1
+            val e = assertThrows<IllegalStateException> { instance.call("run") }
+            assertTrue(e.message!!.contains("async_pop_exn と合わない"), e.message)
+        }
+    }
+
+    @Test
+    fun `取り出した参照が例外の参照なら、一般の参照の退避のimportでも実行を止める`() {
+        // async_pop_ref（#1059。any・extern の参照）に例外のオブジェクトが届く向き（#1174）。例外のオブジェクトは、exnref を積んだ別のモジュールから取る
+        var exn: Any? = null
+        runUntilRefPushed(exnModule("(call ${'$'}wait) $makeExn (local.set ${'$'}e) (loop) $rethrowExn (i32.const 7) i32.add")) { _, stack -> exn = stack.refs[0] }
+        val anyModule = WitTool.wat(
+            """
+            (module
+              (type ${'$'}v_i (func (result i32)))
+              (type ${'$'}s (struct))
+              (import "w" "wait" (func ${'$'}wait (type ${'$'}v_i)))
+              (func (export "run") (result i32)
+                (local ${'$'}a anyref)
+                (local.set ${'$'}a (struct.new ${'$'}s))
+                (call ${'$'}wait)
+                (loop)
+                (drop (local.get ${'$'}a))
+                (i32.const 7) i32.add))
+            """.trimIndent(),
         )
-        val small = shape(10)
-        EndiveRuntime().load(small)
-        assertNull(WitTool.validate(transformStage1(small).bytes))
-        val big = shape(2_100)
-        EndiveRuntime().load(big)
-        val e = assertThrows<AsyncifyUnsupported> { transformStage1(big) }
-        assertTrue(e.message!!.contains("null を許さない exnref を、燃料切れで止まりうる待ち点をまたいで持つ"), e.message)
-        val program = Program.loadMetered(EndiveRuntime(), big, null, setOf("w.wait"))
-        assertEquals(false, program.fuelYield)
-        assertEquals(48L, runMetered(program.module).first)
+        runUntilRefPushed(anyModule) { instance, stack ->
+            stack.refs[0] = checkNotNull(exn)
+            instance.asyncState = WasmAsyncState.REWINDING
+            instance.fuel = 1
+            val e = assertThrows<IllegalStateException> { instance.call("run") }
+            assertTrue(e.message!!.contains("async_pop_ref と合わない"), e.message)
+        }
+    }
+
+    /** [wasm] を段1で読み込み、燃料 1 ずつで巻き戻しながら `run` を動かして、参照が参照の並びに積まれて巻き戻した状態で [block] を呼ぶ */
+    private fun runUntilRefPushed(wasm: ByteArray, block: (WasmInstance, Stack) -> Unit) {
+        val program = Program.loadMetered(EndiveRuntime(), wasm, null, setOf("w.wait"))
+        assertTrue(program.fuelYield, program.fuelYieldRejection)
+        val stack = Stack()
+        val config = WasmInstanceConfig.builder()
+            .hostFunction("w", "wait", WasmFunctionType.of(emptyList(), listOf(WasmValueType.I32))) { _, _ -> longArrayOf(41) }
+            .asyncStack(stack)
+            .fuel(0, Unwinder(grant = 1))
+            .build()
+        program.module.instantiate(config).use { instance ->
+            instance.call("run")
+            while (stack.refs.isEmpty()) {
+                assertEquals(WasmAsyncState.UNWINDING, instance.asyncState)
+                instance.asyncState = WasmAsyncState.REWINDING
+                instance.fuel = 1
+                instance.call("run")
+            }
+            assertEquals(WasmAsyncState.UNWINDING, instance.asyncState)
+            block(instance, stack)
+        }
     }
 
     @Test
