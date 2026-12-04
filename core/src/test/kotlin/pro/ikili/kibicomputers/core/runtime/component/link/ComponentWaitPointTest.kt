@@ -142,22 +142,22 @@ class ComponentWaitPointTest {
         }
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = [false, true])
-    fun `モジュールをまたぐ止まりうるcall_refも、巻き戻して関数の参照を戻し、巻き直して同じ結果になる`(metered: Boolean) {
-        // shimShape の main を、止まりうる関数 $w（shim の export を呼ぶ）を ref.func で作って call_ref で呼ぶ形に替える（#1090）。
-        // call_ref が待ち点になり、巻き戻しで関数の参照を番号で退避して、巻き直しで戻して同じ関数を呼び直す。#923 では、止まりうる call_ref は変換を断っていた
+    /** shimShape の main の `run` の本体を、[decls]（型・関数などの宣言）と、`(local.get $x)` に足す [expr] に替える（#1090） */
+    private fun shimWithMainRun(decls: String, expr: String): String {
         val shape = shimShape.replace(
             "(func (export \"run\") (result i32)\n              (local ${'$'}x i32)\n              (local.set ${'$'}x (i32.const 40))\n              (i32.add (local.get ${'$'}x) (call ${'$'}g))))",
-            "(type ${'$'}t (func (result i32)))\n" +
-                "            (elem declare func ${'$'}w)\n" +
-                "            (func ${'$'}w (type ${'$'}t) (call ${'$'}g))\n" +
+            "$decls\n" +
                 "            (func (export \"run\") (result i32)\n" +
                 "              (local ${'$'}x i32)\n" +
                 "              (local.set ${'$'}x (i32.const 40))\n" +
-                "              (i32.add (local.get ${'$'}x) (call_ref ${'$'}t (ref.func ${'$'}w)))))",
+                "              (i32.add (local.get ${'$'}x) $expr)))",
         )
         assertTrue(shape.contains("call_ref"), "テストの書き換えが当たっていない")
+        return shape
+    }
+
+    /** [shape] を読み込んで、1 回目で巻き戻し、巻き直しで [first]、続けて呼んで [next] が返ることを確かめる */
+    private fun assertCallRefRewinds(shape: String, metered: Boolean, first: Int, next: Int) {
         val g = GetHost(HostWait.UNWIND)
         val p = load(shape, g.host, metered = metered)
         assertTrue(p.waitPoints, "変換していない: ${p.waitPointRejection}")
@@ -168,12 +168,47 @@ class ComponentWaitPointTest {
             assertTrue(c.unwound, "巻き戻していない")
             assertEquals(1, g.calls)
             c.beginRewind()
-            assertEquals(u32(43), c.call(run, emptyList()), "巻き直しで呼び直した関数・ローカルが合わない")
+            assertEquals(u32(first), c.call(run, emptyList()), "巻き直しで呼び直した関数・ローカルが合わない")
             assertFalse(c.unwound)
             assertEquals(2, g.calls)
-            assertEquals(u32(44), c.call(run, emptyList()))
+            assertEquals(u32(next), c.call(run, emptyList()))
         }
     }
+
+    /**
+     * main の中の関数 `$w`（shim の export を呼ぶ）を `ref.func` で作って `call_ref` で呼ぶ（#1090）。
+     * 参照の先は main の中の関数で、止まりうるかは main の中の型の照合でも決まる。import した関数の参照は、下のテストで確かめる
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun `同じモジュールの止まりうる関数へのcall_refも、巻き戻して関数の参照を戻し、巻き直して同じ結果になる`(metered: Boolean) {
+        // call_ref が待ち点になり、巻き戻しで関数の参照を番号で退避して、巻き直しで戻して同じ関数を呼び直す。#923 では、止まりうる call_ref は変換を断っていた
+        val shape = shimWithMainRun(
+            "(type ${'$'}t (func (result i32)))\n" +
+                "            (elem declare func ${'$'}w)\n" +
+                "            (func ${'$'}w (type ${'$'}t) (call ${'$'}g))",
+            "(call_ref ${'$'}t (ref.func ${'$'}w))",
+        )
+        assertCallRefRewinds(shape, metered, first = 43, next = 44)
+    }
+
+    /**
+     * import した関数（shim の export）を `ref.func` で取って `call_ref` で呼ぶ（#1090）。main には止まりうる関数を定義していないので、
+     * `call_ref` が止まりうるのは、ほかのモジュールの止まりうる関数の型（外の型）に当たるからだけ。退避する参照は、import した関数の番号
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun `importした止まりうる関数へのcall_refも、外の型で待ち点にし、巻き直して同じ結果になる`(metered: Boolean) {
+        val shape = shimWithMainRun(
+            "(type ${'$'}t (func (result i32)))\n" +
+                "            (elem declare func ${'$'}g)",
+            "(call_ref ${'$'}t (ref.func ${'$'}g))",
+        )
+        assertCallRefRewinds(shape, metered, first = 43, next = 44)
+    }
+
+    // ほかのモジュールの表から運んだ参照（table.get で取り出した、ほかのインスタンスの関数）への call_ref は、ここでは確かめていない。
+    // 変換をかけなくても、Endive では呼ぶ側のインスタンスの同じ番号の関数が呼ばれる（#1170）。直ったら、ここにそのテストを足す
 
     @Test
     fun `importもexportもしていないテーブルに移された参照への間接呼び出しも変換する`() {

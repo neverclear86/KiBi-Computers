@@ -84,7 +84,7 @@
 ## テスト
 
 - `ComponentWaitPointTest`: shim の形のモジュールをまたいだ巻き戻し・巻き直し（燃料あり・なし）、export していない表に移した参照への `call_indirect`、`NONE` のホスト、`BLOCK` のホストで変換しない、変換しない指定、ゲストからゲストの下の待ち、dtor が止まりうる、変換できない作り（`AsyncifyUnsupported`。元の関数の番号とモジュールが理由に入る）、変換の決定性、巻き戻しでハンドルを作らない。
-- `AsyncifyTest`: 外の型を `call_ref` と、外の参照が入りうる表への `call_indirect` に当てる範囲。外の型の `call_ref` は、解析では止まりうるとみなし、変換では待ち点にする（`AsyncifyCallRefTest`。#1090 の前は断っていた。#923）。モジュールをまたいで巻き戻す道は `ComponentWaitPointTest`。
+- `AsyncifyTest`: 外の型を `call_ref` と、外の参照が入りうる表への `call_indirect` に当てる範囲。外の型の `call_ref` は、解析では止まりうるとみなし、変換では待ち点にする（`AsyncifyCallRefTest`。#1090 の前は断っていた。#923）。`call_ref` でモジュールをまたいで巻き戻し・巻き直す道は `ComponentWaitPointTest` で、同じモジュールの関数への `ref.func` と、import した関数（main に止まりうる関数がなく、外の型だけで止まりうる）への `ref.func` の 2 つを動かして確かめる。ほかのモジュールの表などから運んだ参照への `call_ref` は、変換をかけなくても Endive が呼ぶ側の同じ番号の関数を呼ぶ（#1170）ので、まだ動かして確かめていない。
 - `AsyncP2Test`: プロンプトで待つ p2 のコマンドがスレッドを持たない、p1 の `BLOCKING` と出力が同じ（深い再帰・並べ替えを含む）、燃料、`poll` のタイマーの引き継ぎ、待っている間に殺したときの片付け、パイプがいっぱいのときの書き込み。アダプターを通らない WAT のコマンドで、`write`・`write-zeroes`（巻き直したら許可量をもう一度引かず、残りだけを順に書く）、`blocking-skip`、`pollable.block`、`blocking-splice`（入力待ち・出力の空き待ちで巻き直して最初からやり直す。巻き戻した書き込みに読んだバイト（`pendingSplice`）が残っていれば読まずに書く）。`splice` が読んだ後に書けずに巻き戻す道（`pendingSplice` を作るところ）は、読んだ後の書き込みの前に出力を埋める手段が race 以外にないので、置いた状態から巻き直す道だけを確かめている。core モジュールの start 関数（`LOADING`）の中の待ちは巻き戻さずスレッドを持って待つこと。時計で待っている・書きかけの `splice` を持つ待機点型のコンポーネントの台の写しで、プロセスを殺し、退避した値・やり直しの値・一時的なタイマー・ホストの resource を写しに残さないこと。
 - `HostWaitTest`: 実物のホストの `UNWIND`・`BLOCK` の一覧（#800 の後は `BLOCK` は空）。
 - `ComponentFuelYieldTest`（#803）: カーネルを通さず、モジュールをまたいだ燃料切れの巻き戻し・巻き直し（`endFuelRewind` で戻り、`onRewound` を呼ばない）、段1を断られたモジュールだけ段2で変換して待機点型のまま動くこと、理由のログが 1 回だけで `WaitPointRejectionLog` と別であること、段1を試さない指定。
