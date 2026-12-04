@@ -62,6 +62,7 @@ class RetainedCodeLimitTest {
             val refused = h.run(a, h.heavy(1_000))
             assertState(ProcessState.CRASHED, a, refused)
             assertTrue(a.rt(refused).lastError is WasmLinkException, "${a.rt(refused).lastError}")
+            assertTrue(a.rt(refused).lastError!!.message!!.contains("サーバー全体の上限"), "${a.rt(refused).lastError}")
             assertEquals("cannot instantiate module (out of memory, interpreter code limit reached)", a.rt(refused).crashReason)
             assertEquals(2_000L, h.scheduler.retainedCodeBytesNow, "断った子は数えない")
             assertEquals(1L, h.scheduler.retainedCodeRefusalCount)
@@ -159,7 +160,7 @@ class RetainedCodeLimitTest {
     }
 
     @Test
-    fun `1台あたりの上限を超える新しいプログラムは断り、ほかの台は動かせる。ほかの台が数えているものを使うだけなら断らない`() = timeout(limit) {
+    fun `1台あたりの上限を超えるプログラムは、ほかの台が数えていても断り、ほかの台は動かせる`() = timeout(limit) {
         Harness().use { h ->
             h.scheduler.hooks.retainedCodeLimit = 10_000
             h.scheduler.hooks.retainedCodeOwnerLimit = 1_500
@@ -172,13 +173,15 @@ class RetainedCodeLimitTest {
             val refused = h.run(a, h.heavy(1_000))
             assertState(ProcessState.CRASHED, a, refused)
             assertEquals("cannot instantiate module (out of memory, interpreter code limit reached)", a.rt(refused).crashReason)
+            assertTrue(a.rt(refused).lastError!!.message!!.contains("1 台あたりの上限"), a.rt(refused).lastError.toString())
             assertEquals(1L, h.scheduler.retainedCodeRefusalCount)
             assertEquals(1L, h.budget.ownerRefusalCount)
             assertEquals(2_000L, h.scheduler.retainedCodeBytesNow, "断った分は数えない")
-            // b が数えているものは、a の合計が上限を超えても使える（全体の合計は増えない）
-            assertState(ProcessState.EXITED, a, h.run(a, shared))
+            // b が数えているものでも、a の合計が上限を超えるなら断る（通るかどうかが数える順に左右されないように）
+            assertState(ProcessState.CRASHED, a, h.run(a, shared))
+            assertEquals(2L, h.budget.ownerRefusalCount)
             assertEquals(2_000L, h.scheduler.retainedCodeBytesNow)
-            assertEquals(2_000L, h.budget.bytesOf(a))
+            assertEquals(1_000L, h.budget.bytesOf(a))
             // ほかの台は、a が上限まで使っていても新しいものを動かせる
             val c = h.machine()
             assertState(ProcessState.EXITED, c, h.run(c, h.heavy(1_000)))

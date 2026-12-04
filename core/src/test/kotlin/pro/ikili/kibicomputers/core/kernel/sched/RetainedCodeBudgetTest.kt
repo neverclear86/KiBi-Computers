@@ -2,6 +2,7 @@ package pro.ikili.kibicomputers.core.kernel.sched
 
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
@@ -53,32 +54,30 @@ class RetainedCodeBudgetTest {
     }
 
     @Test
-    fun `持ち主ごとの上限を超える新しいものは断るが、数えているものを使うだけなら断らない。何も使っていない持ち主は大きいものも1つ使える`() {
+    fun `持ち主ごとの上限を超えるものは、ほかの持ち主が数えていても断る。使っているものをもう1つ使うだけなら断らない。何も使っていない持ち主は大きいものも1つ使える`() {
         val budget = RetainedCodeBudget(limit = { 1_000 }, ownerLimit = { 100 })
         val a = Any()
         val b = Any()
         val x = Any()
         val y = Any()
         val z = Any()
-        assertTrue(budget.tryAcquire(x, 500, a), "何も使っていない持ち主は上限より大きくても使える")
-        assertFalse(budget.tryAcquire(y, 1, a))
+        assertNull(budget.acquire(x, 500, a), "何も使っていない持ち主は上限より大きくても使える")
+        assertEquals(RetainedCodeBudget.Refusal.OWNER, budget.acquire(y, 1, a))
         assertEquals(1L, budget.refusalCount)
         assertEquals(1L, budget.ownerRefusalCount)
         // ほかの持ち主は影響されない
         assertTrue(budget.tryAcquire(y, 50, b))
         assertEquals(550L, budget.bytesNow)
-        // すでに数えているものは、持ち主の上限を超えても使える（全体は増えない）
-        assertTrue(budget.tryAcquire(y, 50, a))
+        // ほかの持ち主がすでに数えているものでも、持ち主の合計が上限を超えるなら断る
+        assertEquals(RetainedCodeBudget.Refusal.OWNER, budget.acquire(y, 50, a))
+        assertEquals(2L, budget.ownerRefusalCount)
+        assertEquals(500L, budget.bytesOf(a))
+        // すでに使っているものをもう 1 つ使うだけなら、上限を超えていても断らず、持ち主の合計にも 2 回は足さない
+        assertTrue(budget.tryAcquire(x, 500, a))
+        assertEquals(500L, budget.bytesOf(a))
         assertEquals(550L, budget.bytesNow)
-        assertEquals(550L, budget.bytesOf(a))
-        // 持ち主の合計に同じものを 2 回は足さない
-        assertTrue(budget.tryAcquire(y, 50, a))
-        assertEquals(550L, budget.bytesOf(a))
-        assertFalse(budget.tryAcquire(z, 1, a))
         // 返すと持ち主の合計から外れる（最後の 1 つのときだけ）
-        budget.release(y, a)
-        assertEquals(550L, budget.bytesOf(a))
-        budget.release(y, a)
+        budget.release(x, a)
         assertEquals(500L, budget.bytesOf(a))
         budget.release(x, a)
         assertEquals(0L, budget.bytesOf(a))
@@ -86,6 +85,34 @@ class RetainedCodeBudgetTest {
         assertEquals(50L, budget.bytesOf(b))
         assertTrue(budget.tryAcquire(z, 500, a))
         assertThrows<IllegalStateException> { budget.release(y, a) }
+    }
+
+    @Test
+    fun `持ち主の上限で通るかどうかは、ほかの持ち主と数える順に左右されない`() {
+        // 台 a が、台 b も使う x と自分だけの y を使う。保存の前と、立て直した後の復元でどちらの台が先に戻っても、結果は同じ
+        fun outcome(bFirst: Boolean, xBytes: Long, yBytes: Long): List<Boolean> {
+            val budget = RetainedCodeBudget(limit = { 10_000 }, ownerLimit = { 100 })
+            val a = Any()
+            val b = Any()
+            val x = Any()
+            val y = Any()
+            if (bFirst) assertTrue(budget.tryAcquire(x, xBytes, b))
+            val result = listOf(budget.tryAcquire(y, yBytes, a), budget.tryAcquire(x, xBytes, a))
+            if (!bFirst) assertTrue(budget.tryAcquire(x, xBytes, b))
+            return result
+        }
+        assertEquals(listOf(true, false), outcome(bFirst = true, xBytes = 60, yBytes = 60))
+        assertEquals(listOf(true, false), outcome(bFirst = false, xBytes = 60, yBytes = 60))
+        assertEquals(listOf(true, true), outcome(bFirst = true, xBytes = 40, yBytes = 50))
+        assertEquals(listOf(true, true), outcome(bFirst = false, xBytes = 40, yBytes = 50))
+    }
+
+    @Test
+    fun `サーバー全体の上限で断ったときは、それを返す`() {
+        val budget = RetainedCodeBudget(limit = { 100 })
+        assertNull(budget.acquire(Any(), 80))
+        assertEquals(RetainedCodeBudget.Refusal.SERVER, budget.acquire(Any(), 30))
+        assertEquals(0L, budget.ownerRefusalCount)
     }
 
     @Test

@@ -45,6 +45,7 @@ import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import pro.ikili.kibicomputers.core.kernel.wait.WaitSet
 import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
 import pro.ikili.kibicomputers.core.kernel.sched.MachineCpu
+import pro.ikili.kibicomputers.core.kernel.sched.RetainedCodeBudget
 import pro.ikili.kibicomputers.core.runtime.WasmAsyncStack
 import pro.ikili.kibicomputers.core.runtime.WasmAsyncState
 import pro.ikili.kibicomputers.core.runtime.endive.GcRecount
@@ -1432,9 +1433,14 @@ internal class ProcessRunner(private val machine: Machine) {
 
     /** [reserveRetainedCodeLocked] の数える部分（復元はマシンの表に入れる前のプロセスなので、カーネルロックを持たずに呼ぶ） */
     private fun reserveRetainedCode(rt: ProcessRuntime, bytes: Long) {
-        if (!scheduler.retainedCode.tryAcquire(rt.program, bytes, rt.machine)) {
+        val refusal = scheduler.retainedCode.acquire(rt.program, bytes, rt.machine)
+        if (refusal != null) {
             rt.retainedCodeRefused = true
-            throw WasmLinkException("インタプリタで動く命令の列（$bytes バイト）を、サーバー全体の上限に数えられない")
+            val which = when (refusal) {
+                RetainedCodeBudget.Refusal.SERVER -> "サーバー全体の上限"
+                RetainedCodeBudget.Refusal.OWNER -> "1 台あたりの上限"
+            }
+            throw WasmLinkException("インタプリタで動く命令の列（$bytes バイト）を、${which}に数えられない")
         }
         rt.retainedCodeCharged.set(true)
     }

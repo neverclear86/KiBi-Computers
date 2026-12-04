@@ -16,8 +16,9 @@ import java.util.IdentityHashMap
  * どこでも動かなくならないように。1 つの大きさは、読み込みの parse のヒープの上限（#1110）で上が決まる）。
  *
  * 1 つの持ち主（台）がほかの全台の枠を埋めないよう、持ち主ごとにも上限を置く（[ownerLimit]。持ち主が使っているプログラムの見積もりの合計で、
- * 同じプログラムは持ち主の中で 1 回だけ足す）。持ち主の上限で断るのは、サーバー全体の勘定に新しく足すものだけで、すでに数えている
- * プログラム（ほかの台が使っているもの）を使うだけなら、持ち主の上限を超えていても断らない（サーバー全体の合計が増えないので）。
+ * 同じプログラムは持ち主の中で 1 回だけ足す）。持ち主の上限は、ほかの台がすでに数えているプログラムを使い始めるときにも当てる
+ * （持ち主の合計が増えるなら断る）。通るかどうかが持ち主の使うものの組だけで決まり、数える順（復元でどの台が先か、ほかの台が先に
+ * 手放したか）に左右されないようにするため。持ち主がすでに使っているものをもう 1 つ使うだけなら断らない。
  * 持ち主が何も使っていなければ、上限より大きくても 1 つは許す
  *
  * どのスレッドから呼んでもよい（末端のロック。カーネルロックの中からも呼ぶ。中から別のロックを取らない）
@@ -42,36 +43,51 @@ internal class RetainedCodeBudget(private val limit: () -> Long, private val own
     private var refusals = 0L
     private var ownerRefusals = 0L
 
+    /** 断った理由 */
+    enum class Refusal {
+        /** サーバー全体の上限 */
+        SERVER,
+
+        /** 持ち主 1 つあたりの上限 */
+        OWNER,
+    }
+
     /**
-     * [key]（見積もり [bytes]。0 より大きい）を、持ち主 [owner] が使い始める。もう数えていれば使う数を増やすだけ（持ち主の上限では断らない）。
-     * 数えていなければ、今の合計に足して上限に収まるか（1 つも数えていなければ収まらなくても）、持ち主の合計に足して持ち主の上限に
-     * 収まるか（持ち主が何も使っていなければ収まらなくても）を見て、どちらも収まれば数えて `true`。収まらなければ数えずに `false`
-     * （断った回数に足す）。`true` なら、使い終わったら同じ [owner] で [release] を 1 回呼ぶ
+     * [key]（見積もり [bytes]。0 より大きい）を、持ち主 [owner] が使い始める。持ち主がもう [key] を使っていれば、使う数を増やすだけ。
+     * そうでなければ、持ち主の合計に足して持ち主の上限に収まるか（持ち主が何も使っていなければ収まらなくても）を見る。全体でまだ数えて
+     * いなければ、今の合計に足して上限に収まるか（1 つも数えていなければ収まらなくても）も見る。収まれば数えて `null`、収まらなければ
+     * 数えずに当たった上限（断った回数に足す）。`null` なら、使い終わったら同じ [owner] で [release] を 1 回呼ぶ
      */
     @Synchronized
-    fun tryAcquire(key: Any, bytes: Long, owner: Any = key): Boolean {
+    fun acquire(key: Any, bytes: Long, owner: Any = key): Refusal? {
         require(bytes > 0) { "見積もりが 0 のものは数えない" }
-        entries[key]?.let {
-            it.users++
-            chargeOwner(owner, key, it.bytes)
-            return true
+        val use = owners[owner]
+        val counted = entries[key]
+        if (use == null || !use.counts.containsKey(key)) {
+            if (counted == null && totalBytes > 0 && totalBytes + bytes > limit()) {
+                refusals++
+                return Refusal.SERVER
+            }
+            val used = use?.bytes ?: 0L
+            if (used > 0 && used + (counted?.bytes ?: bytes) > ownerLimit()) {
+                refusals++
+                ownerRefusals++
+                return Refusal.OWNER
+            }
         }
-        if (totalBytes > 0 && totalBytes + bytes > limit()) {
-            refusals++
-            return false
+        if (counted != null) {
+            counted.users++
+        } else {
+            entries[key] = Entry(bytes, 1)
+            totalBytes += bytes
+            if (totalBytes > maxBytes) maxBytes = totalBytes
         }
-        val used = owners[owner]?.bytes ?: 0L
-        if (used > 0 && used + bytes > ownerLimit()) {
-            refusals++
-            ownerRefusals++
-            return false
-        }
-        entries[key] = Entry(bytes, 1)
-        totalBytes += bytes
-        if (totalBytes > maxBytes) maxBytes = totalBytes
-        chargeOwner(owner, key, bytes)
-        return true
+        chargeOwner(owner, key, counted?.bytes ?: bytes)
+        return null
     }
+
+    /** [acquire] で数えられたら `true` */
+    fun tryAcquire(key: Any, bytes: Long, owner: Any = key): Boolean = acquire(key, bytes, owner) == null
 
     private fun chargeOwner(owner: Any, key: Any, bytes: Long) {
         val use = owners.getOrPut(owner) { OwnerUse() }
