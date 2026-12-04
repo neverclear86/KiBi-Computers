@@ -189,6 +189,25 @@ class ClassPoolWorkTest {
         assertEquals(emptySet<Int>(), ClassPoolWork.plan(Parser.parse(bytes), setOf(1)).tooLarge)
     }
 
+    @Test
+    fun `呼び先の多い関数をインタプリタに回すのは、Endive でもメソッドの上限を超える関数だけ`() {
+        // 関数 0 が、引数も戻り値もない関数 1..10,580 を 1 回ずつ呼ぶ。呼び先が全部組の外なら関数 1 つの組が溢れうる最小の数
+        // （2,048 + 6 + 4 + 10,580 × 6 > 65,535）で、全部が同じ組に入る既定の大きさなら、実際には定数プールに収まる
+        val callees = 10_580
+        val bytes = WasmBinary().run {
+            val body = java.io.ByteArrayOutputStream()
+            for (k in 1..callees) body.write(WasmBinary.code(0x10, WasmBinary.uleb(k.toLong())))
+            func(emptyList(), emptyList(), body.toByteArray())
+            repeat(callees) { func(emptyList(), emptyList(), ByteArray(0)) }
+            build()
+        }
+        assertEquals(setOf(0), ClassPoolWork.plan(Parser.parse(bytes)).tooLarge)
+        // それでも、Endive は呼び出し 1 つに 7 バイトを超える命令を出すので、関数 0 はメソッドの上限を超え、#1136 の前も
+        // インタプリタに回っていた（Endive を上げて呼び出しが短くなり、ここが落ちたら、ClassPoolWork の tooLarge の判定を見直す）
+        val failure = emit(bytes).failure
+        assertEquals(0, failure?.let { EndiveRuntime.tooLargeFunction(it, 0..callees) }, "関数 0 がメソッドの上限で断られない: $failure")
+    }
+
     private fun manyConstants(count: Int): ByteArray = java.io.ByteArrayOutputStream().apply {
         write(WasmBinary.code(0x42, 0))
         repeat(count) { write(WasmBinary.code(0x42, WasmBinary.sleb(1_000_000_000_000L + it), 0x7C)) }
