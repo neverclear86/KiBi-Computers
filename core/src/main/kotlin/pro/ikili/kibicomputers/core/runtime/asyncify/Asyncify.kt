@@ -2,12 +2,10 @@ package pro.ikili.kibicomputers.core.runtime.asyncify
 
 import pro.ikili.kibicomputers.core.runtime.WasmAsync
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
-import pro.ikili.kibicomputers.core.runtime.fuel.FuelCosts
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelSites
+import pro.ikili.kibicomputers.core.runtime.fuel.TypeComparePlan
 import pro.ikili.kibicomputers.core.runtime.fuel.typeCompareFuel
 import pro.ikili.kibicomputers.core.runtime.validation.LoadFailureMessages
-import pro.ikili.kibicomputers.core.runtime.validation.TypeCosts
-import pro.ikili.kibicomputers.core.runtime.validation.TypeShape
 import run.endive.wasm.Parser
 import run.endive.wasm.WasmModule
 import run.endive.wasm.types.AnnotatedInstruction
@@ -34,6 +32,7 @@ import java.io.ByteArrayOutputStream
  * 待ち点をまたぐ関数の参照（`ref.func` の値も）は、正確な型の一時ローカルに移して変換し（#1059）、巻き戻しでは関数の番号をホストの i64 の並びに退避する（#1090）。
  * 止まりうる関数への末尾呼び出し（`return_call_ref` も）は、今までどおり断る。
  * 燃料切れも待ち点にする変換（段1）では、null を許さない exnref を退避するローカルがあれば断る（燃料切れのたびに trap しうる。段2 に落とす）。
+ * ただし、燃料切れで巻き戻りうる待ち点のすべてで死んでいて、巻き戻しの出口で null にされる元のローカルなら断らない（#1152）。
  */
 internal class AsyncifyUnsupported(message: String) : RuntimeException(message)
 
@@ -759,13 +758,12 @@ private class Transformer(
     private val rewindCostFunc: Int get() = pushFuncFunc + if (funcStack) 2 else 0
 
     /**
-     * 型の比べの段の数（#1155。巻き直しの入口の `ref.cast` の見込み）。燃料の挿入（`TypeComparePlan`）と同じく、`ModuleLimits` によらない上限で
-     * バイト列だけから作る。変換の入力（挿入の後）の型の表で作る（変換が足す型は後ろに並ぶので、元の型の番号は変わらない）。
+     * 型の比べの段の数（#1155。巻き直しの入口の `ref.cast` の見込み）。燃料の挿入と同じ [TypeComparePlan.compareSteps]（#1160。`cmp` を字句で
+     * 細かくした、失敗する比べも抑える上界。燃料の挿入の `ref.cast` と同じ式にそろえる）で、
+     * `ModuleLimits` によらない上限でバイト列だけから作る。変換の入力（挿入の後）の型の表で作る（変換が足す型は後ろに並ぶので、元の型の番号は変わらない）。
      * 具体的な型の参照のローカルを退避する関数があるときだけ作る（lua.wasm・標準 OS の読み込みを重くしない）
      */
-    private val typeCosts: TypeCosts by lazy {
-        TypeCosts.bounded(TypeShape.of(module.typeSection(), strict = false), FuelCosts.TYPE_COMPARE_MAX_STEPS)
-    }
+    private val typeCompare: TypeComparePlan by lazy { TypeComparePlan(module) }
 
     /** テーブルの番号 → import か export したテーブルか（#757。中身をほかのモジュールが入れられる） */
     private val sharedTables = ArrayList<Boolean>()
@@ -1666,24 +1664,27 @@ private class Transformer(
                     else -> i in savedTemps
                 }
             }
+            val isSaved = BooleanArray(localTypes.size).also { a -> saved.forEach { a[it] = true } }
+            val deadRefs = if (live == null) null else deadRefsAtSites(refLive, isSaved)
             // 燃料切れも待ち点にする変換（段1）では、null を許さない exnref（退避できない）を退避するローカルがあると、燃料切れで
             // 巻き戻すたびに trap しうるので断り、燃料切れを待ち点にしない読み込み（段2）に落とす（#1059。入力待ちだけなら、
-            // 実際にその待ち点で巻き戻したときだけ trap する）。関数の参照は退避できるようになった（#1090）ので、ここでは断らない
+            // 実際にその待ち点で巻き戻したときだけ trap する）。関数の参照は退避できるようになった（#1090）ので、ここでは断らない。
+            // 燃料切れで巻き戻りうる待ち点のすべてで死んでいて、巻き戻しの出口で null にされる（#1092）なら断らない（#1152。[clearedAtFuelSites]）
             if (yieldFunc >= 0) {
-                saved.firstOrNull { isNonNull(localTypes[it]) && !storesRef(localTypes[it]) && !storesFunc(localTypes[it]) }?.let {
+                saved.firstOrNull {
+                    isNonNull(localTypes[it]) && !storesRef(localTypes[it]) && !storesFunc(localTypes[it]) && !clearedAtFuelSites(it, refLive, deadRefs)
+                }?.let {
                     throw AsyncifyUnsupported("null を許さない exnref を、燃料切れで止まりうる待ち点をまたいで持つことには対応していない（exnref は退避できず、巻き戻しで trap する）")
                 }
             }
             // 巻き直しの入口で、退避した具体的な型の参照のローカルを ref.cast で元の型に戻す比べの燃料（#1155）。値の実際の型がローカルの型と
             // 同じ形の別の rec グループの型だと、比べが cmp 段まで走る。null の値（印 0）や同じ型の値は軽いが、フレームごとの定数（上界）にして、
             // 巻き戻しの出口でカーネルに渡す（マシンの燃料の借りになる。変換が足すコードは燃料を引かないので、巻き直しの入口では数えない）
-            val rewindCost = saved.sumOf { i -> localTypes[i].let { t -> if (isTyped(t)) typeCompareFuel(typeCosts.compareSteps(typeIndexOf(t))) else 0L } }
+            val rewindCost = saved.sumOf { i -> localTypes[i].let { t -> if (isTyped(t)) typeCompareFuel(typeCompare.compareSteps(typeIndexOf(t))) else 0L } }
             if (rewindCost > 0) {
                 needsRewindCost = true
                 maxRewindCost = maxOf(maxRewindCost, rewindCost)
             }
-            val isSaved = BooleanArray(localTypes.size).also { a -> saved.forEach { a[it] = true } }
-            val deadRefs = if (live == null) null else deadRefsAtSites(refLive, isSaved)
             // 死んでいる待ち点のある、null を許さない引数ごとの印のローカル（#1151。i32）。巻き戻しの出口で 1 にし、積む側がそれを見て印 0 を積む。
             // [saved]・[isSaved] を作った後に足すので退避しない。巻き戻しの出口でしか書かないので、呼び出しのフレームごとに既定の 0 から始まる
             val deadFlag = HashMap<Int, Int>()
@@ -1836,6 +1837,30 @@ private class Transformer(
             dummies(out, sig.results)
             out.u8(0x0B)
             return siteCount to saved.size
+        }
+
+        /**
+         * 退避するローカル [x] が、燃料切れで巻き戻りうる待ち点のすべてで、巻き戻しの出口で null にされるか（#1152。段1 の exnref の断りを緩める）。
+         * 燃料切れで巻き戻りうる待ち点は、止まりうる import への直接の `call` 以外のすべて: 燃料切れの呼び出し（畳んだ確かめの中のものも）と、
+         * 定義済みの関数への `call`・`call_indirect`・`call_ref`（呼ばれた側の中の燃料切れで巻き戻りうる）。止まりうる import は、ホストが
+         * 入力待ちでだけ巻き戻す（燃料切れの巻き戻しは `kibi.async_fuel` からしか始まらない）ので、段2 と同じく、実際にそこで巻き戻したときだけ trap する。
+         * null にされるのは、元のローカル（一時ローカルは待ち点ごとの生存を持たない）で、null を入れられる（型を替えていない関数の
+         * null を許さない引数でない）もので、[deadRefs] がある（上限を超えていない）ときに、その待ち点の生存の値があって死んでいるもの
+         * （[deadRefsAtSites] は、生存の値のある待ち点で死んでいる、退避する候補をすべて入れる）
+         */
+        private fun clearedAtFuelSites(x: Int, refLive: RefLiveness?, deadRefs: DeadRefs?): Boolean {
+            if (x >= origLocals || isNonNullParam(x) || deadRefs == null) return false
+            val at = refLive?.at ?: return false
+            val j = refLive.cand.binarySearch(x)
+            if (j < 0) return false
+            for (k in siteIns.indices) {
+                if ((k and 0x3FF) == 0x3FF) checkpoint()
+                val ins = siteIns[k]
+                if (ins.opcode() == OpCode.CALL && ins.operand(0).toInt() < importedFuncs && !isYieldCall(ins)) continue
+                val bits = at[ins] ?: return false
+                if (bits[j ushr 6] and (1L shl (j and 63)) != 0L) return false
+            }
+            return true
         }
 
         /** [i] が、型を替えていない関数の null を許さない参照の引数か（ローカルの型が関数の型で決まり、null を入れられない。#1059・#1151） */
