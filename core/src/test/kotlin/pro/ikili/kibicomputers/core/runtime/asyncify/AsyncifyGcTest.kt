@@ -872,6 +872,8 @@ class AsyncifyGcTest {
      *   中身は `retyped` と同じ（41）。`viaRef`・`viaTable` は、同じ `%use` を `call_ref`・`call_indirect` で呼ぶ（41）
      * - `rewritten`: 参照が取られうる関数 `%use3` の、null を許さない参照の引数を待ち点 A の前に別の struct（7）に書き換え、A の後で読み、
      *   B・C の後では読まない（#1151。48）
+     * - `ext`: 参照が取られうる関数 `%usex` の、null を許さない externref の引数（`(ref extern)`。any の階層とは積む・戻す道が違う。#1151）を
+     *   A の後で読み、B の後では読まない（42）
      * - `catch`: `try_table` の catch 先でだけ読む参照（5）
      * - `loop`: loop の次の周でだけ読む参照（15）
      * - `table`: `br_table` の既定の先でだけ読む参照（6）
@@ -883,11 +885,12 @@ class AsyncifyGcTest {
               (type %s (struct (field i32)))
               (type %f (func (param i32) (result i32)))
               (type %u (func (param (ref %s)) (result i32)))
+              (type %ue (func (param (ref extern)) (result i32)))
               (tag %t)
               (import "w" "wait" (func %wait (result i32)))
               (table 1 funcref)
               (elem (i32.const 0) func %use)
-              (elem declare func %one %use %use3)
+              (elem declare func %one %use %use3 %usex)
               (func %one (param i32) (result i32) (local.get 0))
               (func (export "issue") (result i32)
                 (local %x (ref null %s))
@@ -919,6 +922,12 @@ class AsyncifyGcTest {
                 (drop (call %wait))
                 (drop (struct.get %s 0 (local.get %p)))
                 (call %wait))
+              (func %usex (type %ue) (param %p (ref extern)) (result i32)
+                (local %v i32)
+                (drop (call %wait))
+                (local.set %v (struct.get %s 0 (ref.cast (ref %s) (any.convert_extern (local.get %p)))))
+                (i32.add (local.get %v) (call %wait)))
+              (func (export "ext") (result i32) (call %usex (extern.convert_any (struct.new %s (i32.const 1)))))
               (func (export "param") (result i32) (call %use (struct.new %s (i32.const 1))))
               (func (export "viaRef") (result i32) (call_ref %u (struct.new %s (i32.const 1)) (ref.func %use)))
               (func (export "viaTable") (result i32) (call_indirect (type %u) (struct.new %s (i32.const 1)) (i32.const 0)))
@@ -1001,6 +1010,29 @@ class AsyncifyGcTest {
                     runUnwindingEveryWait(rt, deadRefModule, AsyncifyDebug.KEEP_DEAD_REFS, "rewritten", unwindAt = { it == 1 }).third,
                     runUnwindingEveryWait(rt, deadRefModule, debug, "rewritten", unwindAt = { it == 1 }).third,
                     "$name $debug rewritten A",
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `参照が取られうる関数のnullを許さないexternrefの引数も、死んでいる待ち点では積まず、生きている待ち点では元の値を戻す`() {
+        for ((name, rt) in runtimes) {
+            for (debug in listOf(AsyncifyDebug.NONE, AsyncifyDebug.POISON_UNSAVED)) {
+                assertEquals(42L, runUnwindingEveryWait(rt, deadRefModule, debug, "ext", unwindAt = { false }).first, "$name $debug")
+                // A（引数が生きている。印 1 の道）・B（死んでいる。印 0 の道）・すべてで巻き戻しても結果は変わらない
+                for ((at, label) in listOf<Pair<(Int) -> Boolean, String>>({ n: Int -> n == 1 } to "A", { n: Int -> n == 2 } to "B", { _: Int -> true } to "すべて")) {
+                    val (result, unwinds, _) = runUnwindingEveryWait(rt, deadRefModule, debug, "ext", unwindAt = at)
+                    assertEquals(42L, result, "$name $debug ext $label")
+                    assertTrue(unwinds > 0, "$name $debug ext $label")
+                }
+                // B では、呼ぶ側の一時ローカルの分は残るので、引数の分だけ（1 個）参照が減る。A では #1092 の前の形と同じ
+                val keepB = runUnwindingEveryWait(rt, deadRefModule, AsyncifyDebug.KEEP_DEAD_REFS, "ext", unwindAt = { it == 2 }).third
+                assertEquals(keepB - 1, runUnwindingEveryWait(rt, deadRefModule, debug, "ext", unwindAt = { it == 2 }).third, "$name $debug ext B")
+                assertEquals(
+                    runUnwindingEveryWait(rt, deadRefModule, AsyncifyDebug.KEEP_DEAD_REFS, "ext", unwindAt = { it == 1 }).third,
+                    runUnwindingEveryWait(rt, deadRefModule, debug, "ext", unwindAt = { it == 1 }).third,
+                    "$name $debug ext A",
                 )
             }
         }
