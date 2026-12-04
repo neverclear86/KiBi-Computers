@@ -10,6 +10,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.ImageFileSystem
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
+import pro.ikili.kibicomputers.core.runtime.validation.EquivalenceWork
 import pro.ikili.kibicomputers.core.runtime.validation.ModuleLimits
 import pro.ikili.kibicomputers.core.runtime.validation.TypeCosts
 import pro.ikili.kibicomputers.core.runtime.validation.TypeShape
@@ -351,6 +352,73 @@ class TypeCompareFuelTest {
         val regular = irregularModule(n, 0)
         assertFalse(TypeShape.of(parse(regular).typeSection(), strict = false).irregular)
         assertTrue(TypeComparePlan(parse(regular)).compareSteps(0) < 10, "${TypeComparePlan(parse(regular)).compareSteps(0)}")
+    }
+
+    /**
+     * 型の節だけのバイト列。型 0 は最初のフィールドだけ i64 の、型 1 から [count] - 1 はフィールドが全部 i32 の、フィールド [n] 個の struct
+     * （どれも別のグループ。型 0 の比べは最初で食い違う）。[bad] なら、最後に、グループの外の後ろの型を指す参照 1 つの
+     * struct（型 [count]）と、その参照先の要素のない struct（型 [count] + 1）を足す（検証を通らない形も、読み込みは通る。
+     * [TypeShape.irregular] にはならない）
+     */
+    private fun twinsModule(n: Int, count: Int, bad: Boolean = false): ByteArray {
+        val body = java.io.ByteArrayOutputStream()
+        body.write(leb(count + if (bad) 2 else 0))
+        for (t in 0 until count) {
+            body.write(0x5F)
+            body.write(leb(n))
+            for (i in 0 until n) {
+                body.write(if (t == 0 && i == 0) 0x7E else 0x7F)
+                body.write(0x00)
+            }
+        }
+        if (bad) {
+            body.write(0x5F)
+            body.write(leb(1))
+            body.write(0x63) // ref null
+            body.write(count + 1) // 次の（最後の）型。後ろの型への参照は、読み込みは通る（1 バイトの s33。64 未満）
+            body.write(0x00)
+            body.write(0x5F) // 参照される、要素のない struct
+            body.write(leb(0))
+        }
+        val out = java.io.ByteArrayOutputStream()
+        out.write(byteArrayOf(0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00))
+        out.write(0x01)
+        out.write(leb(body.size()))
+        out.write(body.toByteArray())
+        return out.toByteArray()
+    }
+
+    @Test
+    fun `字句が上限を超える表は、字句を使わず、cmpのまま数える`() {
+        val n = 8000
+        val over = FuelCosts.TYPE_COMPARE_MAX_TOKENS / n + 2 // 字句の数 over × n が上限を超える
+        val big = parse(twinsModule(n, over))
+        val bigCosts = TypeCosts.bounded(TypeShape.of(big.typeSection(), strict = false), FuelCosts.TYPE_COMPARE_MAX_STEPS)
+        assertTrue(EquivalenceWork(big.typeSection(), bigCosts, FuelCosts.TYPE_COMPARE_MAX_TOKENS, FuelCosts.TYPE_COMPARE_MAX_STEPS).overflow)
+        val plan = TypeComparePlan(big)
+        // 型 0 は最初の要素で食い違う相手なので、字句を使えば数段で済む。使わないので cmp（全部の要素）のまま
+        assertTrue(bigCosts.compareSteps(0) > n, "${bigCosts.compareSteps(0)}")
+        for (t in 0 until bigCosts.count) assertEquals(bigCosts.compareSteps(t), plan.compareSteps(t), "type $t")
+        // 対照: 字句が上限に収まる同じ形の表は、字句を使って数段で済む
+        assertTrue(TypeComparePlan(parse(twinsModule(n, 3))).compareSteps(0) < 10)
+    }
+
+    @Test
+    fun `同値類を作れない表（グループの外の後ろを指す参照）は、字句を使わず、cmpのまま数える`() {
+        val n = 8000
+        val wasm = twinsModule(n, 3, bad = true)
+        val module = parse(wasm)
+        val shape = TypeShape.of(module.typeSection(), strict = false)
+        assertFalse(shape.irregular)
+        val costs = TypeCosts.bounded(shape, FuelCosts.TYPE_COMPARE_MAX_STEPS)
+        val work = EquivalenceWork(module.typeSection(), costs, FuelCosts.TYPE_COMPARE_MAX_TOKENS, FuelCosts.TYPE_COMPARE_MAX_STEPS)
+        assertFalse(work.usable)
+        assertEquals(null, work.rep)
+        val plan = TypeComparePlan(module)
+        assertTrue(costs.compareSteps(0) > n, "${costs.compareSteps(0)}")
+        for (t in 0 until costs.count) assertEquals(costs.compareSteps(t), plan.compareSteps(t), "type $t")
+        // 対照: 後ろを指す参照がなければ、字句を使って数段で済む
+        assertTrue(TypeComparePlan(parse(twinsModule(n, 3))).compareSteps(0) < 10)
     }
 
     /**

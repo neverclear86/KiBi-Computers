@@ -171,7 +171,10 @@ internal class TypeCosts private constructor(
     private val cmp: LongArray?,
     /** 鎖の深さの最大 */
     val maxDepth: Int,
-    /** 検証の比べの手間の上界（#1118。[compute] に同値類を渡したときだけ。ほかは [cmp] と同じ） */
+    /**
+     * 成功する比べの手間の上界（#1118・#1160。[compute]・[bounded] に同値類（`unique`）を渡したときの、[TypeShape.irregular] でない形だけ。
+     * ほかは [cmp] と同じ）。検証の重み（[compareUnits]）と、コンパイルの見積もりの [successSteps] が読む
+     */
     private val validationSteps: LongArray? = cmp,
     /** 型ごとの、`canonicallyEquivalent` 1 回の手間の上界（相手のグループがなければ 0。#1140） */
     private val equivalence: LongArray? = null,
@@ -181,7 +184,9 @@ internal class TypeCosts private constructor(
 
     /**
      * Endive の検証での、具体的な型 [heapType] との比べ 1 回の重み（値 1 つの確かめを単位にしたもの。[COMPARE_STEPS_PER_UNIT] 段で 1）。
-     * [compute] に同値類を渡したときは、構造で等しい別の型がない型を、成功する比べの上界（下にある鎖の長さ）で数える（#1118）
+     * [compute]・[bounded] に同値類を渡したときは、構造で等しい別の型がない型を、成功する比べの上界（下にある鎖の長さ）で数える
+     * （#1118・#1160）。ただし [TypeShape.irregular] の形（親が 2 つ以上・形の分からない型・自分より前にない親）は、同値類を渡しても
+     * [compareSteps] と同じ（`cmp`）のまま
      */
     fun compareUnits(heapType: Int): Long {
         val c = validationSteps ?: return 0
@@ -201,7 +206,8 @@ internal class TypeCosts private constructor(
 
     /**
      * 期待する型が具体的な型 [heapType] のときの、成功する比べ 1 回の手間の上界（段の数。範囲の外は 0。#1160）。[compute]・[bounded] に
-     * 同値類を渡したときは、構造で等しい別の型がない型を、下にある鎖の長さで数える（[compute] の説明）。ほかは [compareSteps] と同じ。
+     * 同値類を渡したときは、構造で等しい別の型がない型を、下にある鎖の長さで数える（[compute] の説明）。同値類を渡さなかったとき、
+     * [TypeShape.irregular] の形のときは [compareSteps] と同じ。
      * 失敗する比べは抑えないので、検証を通ったモジュールの比べ（コンパイルの見積もり。`CompileWork` の D）だけに使う
      */
     fun successSteps(heapType: Int): Long {
@@ -350,7 +356,8 @@ internal class TypeCosts private constructor(
          * [shape] から、上限で断らずに作る（燃料の挿入。#1114）。挿入の出力がバイト列だけで決まるよう、[ModuleLimits] によらない
          * 決まった値 [maxSteps] で比べ 1 回の手間を止める（超えた型は [maxSteps]）。自分より前にない親は、ないものと数える
          * （構造の確認が断る形。上限なしの読み込みでも、ここは止まる）。[unique] を渡すと、[successSteps] を成功する比べの上界で数える
-         * （#1160。自分より前にない親があれば使わない）。[compareSteps] は変わらない
+         * （#1160）。[TypeShape.irregular] の形（自分より前にない親・親が 2 つ以上・形の分からない型）では、[unique] を渡しても使わず
+         * [successSteps] は [compareSteps] と同じ。[compareSteps] は変わらない
          */
         fun bounded(shape: TypeShape, maxSteps: Long, unique: BooleanArray? = null): TypeCosts =
             build(shape, Int.MAX_VALUE, maxSteps, Int.MAX_VALUE, strict = false, unique)
