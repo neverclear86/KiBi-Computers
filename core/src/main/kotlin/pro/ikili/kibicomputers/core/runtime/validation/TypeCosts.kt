@@ -158,14 +158,20 @@ internal class TypeCosts private constructor(
     private val cmp: LongArray?,
     /** 鎖の深さの最大 */
     val maxDepth: Int,
+    /** 検証の比べの手間の上界（#1118。[compute] に同値類を渡したときだけ。ほかは [cmp] と同じ） */
+    private val validationSteps: LongArray? = cmp,
 ) {
     /** 期待する型が具体的な型 [heapType]（ほかは -1 か範囲の外）の値 1 つを確かめる重み（単位の 1 は、値 1 つの確かめ） */
     fun weight(heapType: Int): Long = 1 + compareUnits(heapType)
 
-    /** 具体的な型 [heapType] との比べ 1 回の重み（値 1 つの確かめを単位にしたもの。[COMPARE_STEPS_PER_UNIT] 段で 1） */
+    /**
+     * Endive の検証での、具体的な型 [heapType] との比べ 1 回の重み（値 1 つの確かめを単位にしたもの。[COMPARE_STEPS_PER_UNIT] 段で 1）。
+     * [compute] に同値類を渡したときは、構造で等しい別の型がない型を、成功する比べの上界（下にある鎖の長さ）で数える（#1118）
+     */
     fun compareUnits(heapType: Int): Long {
-        val steps = compareSteps(heapType)
-        return (steps + COMPARE_STEPS_PER_UNIT - 1) / COMPARE_STEPS_PER_UNIT
+        val c = validationSteps ?: return 0
+        if (heapType < 0 || heapType >= c.size) return 0
+        return (c[heapType] + COMPARE_STEPS_PER_UNIT - 1) / COMPARE_STEPS_PER_UNIT
     }
 
     /**
@@ -247,10 +253,20 @@ internal class TypeCosts private constructor(
 
         private const val NONE = -1
 
-        /** [shape] から作り、上限（[limits]）を当てる。だめなら [WasmLoadException] */
+        /**
+         * [shape] から作り、上限（[limits]）を当てる。だめなら [WasmLoadException]。
+         *
+         * [unique]（[TypeClasses.uniqueTypes]。型ごとに、構造で等しい別の型がなければ `true`）を渡すと、検証の比べの重み（[compareUnits]）を
+         * 成功する比べの上界で数える（#1118）。期待する型 e に等しい別の型がなければ、Endive の `heapTypeSubtype` が true を返すのは、
+         * 番号が同じとき（`matchesRef` が比べずに返す）か、実際の型の親の鎖が e に届くとき（親を先にたどり、届けば `canonicallyEquivalent` を
+         * 呼ばずに返す）だけなので、手間は e の下にある鎖の長さで済む。失敗する比べは、[ModulePrescan] の検証のなぞり（[ModulePrescan.check] は
+         * この手間の確かめの後になぞる）が最初の 1 回で断り（手間は [ModuleLimits.maxTypeComparisonWork] まで）、なぞりを通ったモジュールの
+         * Endive の検証では起きない。上限で断る守り（親の位置・鎖の深さ・比べ 1 回の手間と再帰の深さ）と、燃料・コンパイルの見積もりが使う
+         * [compareSteps] は変えない
+         */
         @Throws(WasmLoadException::class)
-        fun compute(shape: TypeShape, limits: ModuleLimits): TypeCosts =
-            build(shape, limits.maxSubtypeDepth, limits.maxTypeComparisonWork, limits.maxTypeComparisonDepth, strict = true)
+        fun compute(shape: TypeShape, limits: ModuleLimits, unique: BooleanArray? = null): TypeCosts =
+            build(shape, limits.maxSubtypeDepth, limits.maxTypeComparisonWork, limits.maxTypeComparisonDepth, strict = true, unique)
 
         /**
          * [shape] から、上限で断らずに作る（燃料の挿入。#1114）。挿入の出力がバイト列だけで決まるよう、[ModuleLimits] によらない
@@ -259,7 +275,14 @@ internal class TypeCosts private constructor(
          */
         fun bounded(shape: TypeShape, maxSteps: Long): TypeCosts = build(shape, Int.MAX_VALUE, maxSteps, Int.MAX_VALUE, strict = false)
 
-        private fun build(shape: TypeShape, maxSubtypeDepth: Int, maxWork: Long, maxNest: Int, strict: Boolean): TypeCosts {
+        private fun build(
+            shape: TypeShape,
+            maxSubtypeDepth: Int,
+            maxWork: Long,
+            maxNest: Int,
+            strict: Boolean,
+            unique: BooleanArray? = null,
+        ): TypeCosts {
             val n = shape.count
             // 親の番号と鎖の深さ。親が自分より前にあることを確かめてから深さを足すので、ループ 1 回で出る
             var depth: IntArray? = null
@@ -360,7 +383,16 @@ internal class TypeCosts private constructor(
                 }
                 cmp[t] = c
             }
-            return TypeCosts(shape, cmp, maxDepth)
+            if (unique == null || unique.size != n) return TypeCosts(shape, cmp, maxDepth)
+            // 型ごとの、下にある鎖の長さ（子は親より後ろなので、後ろから 1 回で出る）
+            val below = LongArray(n)
+            for (t in n - 1 downTo 0) {
+                val s = shape.superOf(t)
+                if (s in 0 until t && below[t] + 1 > below[s]) below[s] = below[t] + 1
+            }
+            // 等しい別の型がある型は今までどおり cmp（鎖の長さは鎖の深さの最大以下なので、cmp を超えない）
+            for (t in 0 until n) if (!unique[t]) below[t] = cmp[t]
+            return TypeCosts(shape, cmp, maxDepth, below)
         }
     }
 }

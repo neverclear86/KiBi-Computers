@@ -31,15 +31,19 @@ class RealGcModuleTest {
     }
 
     @Test
-    fun `Kotlin_Wasmの実物のGCの検証の手間は、既定の上限の半分以下`() {
-        // development の出力は、関数の型とサブタイプの比べの手間（#1038）の見積もりで断られる（#1118）ので、その予算だけを外して GC の手間を数える
-        val limits = ModuleLimits(maxSignatureValidationWork = Long.MAX_VALUE / 4)
+    fun `Kotlin_Wasmの実物のGCの検証の手間と、関数の型とサブタイプの比べの手間は、既定の上限の半分以下`() {
         for (f in listOf(development, production, optimized)) {
-            val estimate = ModulePrescan.estimateWork(bytes(f), limits)!!
+            val estimate = ModulePrescan.estimateWork(bytes(f), ModuleLimits.DEFAULT)!!
+            println("#1118 ${f.name}: $estimate（比べの手間は上限の ${"%.4f".format(estimate.signature.toDouble() / ModuleLimits.DEFAULT.maxSignatureValidationWork)}）")
             assertTrue(estimate.structTypes > 0, "${f.name}: GC の型がある実物で測る")
             assertTrue(
                 2 * estimate.gc.total <= ModuleLimits.DEFAULT.maxGcValidationWork,
                 "${f.name}: GC の検証の手間 ${estimate.gc} が上限 ${ModuleLimits.DEFAULT.maxGcValidationWork} の半分を超える",
+            )
+            // 構造で等しい別の型がない型との比べを、成功する比べの上界で数える（#1118）
+            assertTrue(
+                2 * estimate.signature <= ModuleLimits.DEFAULT.maxSignatureValidationWork,
+                "${f.name}: 関数の型とサブタイプの比べの手間 ${estimate.signature} が上限 ${ModuleLimits.DEFAULT.maxSignatureValidationWork} の半分を超える",
             )
         }
     }
@@ -56,14 +60,15 @@ class RealGcModuleTest {
                 "#1114 ${f.name}: コンパイルの見積もり $work（上限の ${"%.4f".format(work.toDouble() / ModuleLimits.DEFAULT.maxCompileWork)}）、" +
                     "比べの燃料を足す命令 ${extras.size} 個（最大 ${extras.maxOrNull() ?: 0}、合計 ${extras.sum()}）",
             )
-            // production と optimized は既定の上限で読める（下のテスト）。見積もりは上限の半分以下に収まる
-            if (f != development) assertTrue(2 * work <= ModuleLimits.DEFAULT.maxCompileWork, "${f.name}: $work")
+            // どれも既定の上限で読める（下のテスト）。見積もりは上限の半分以下に収まる
+            assertTrue(2 * work <= ModuleLimits.DEFAULT.maxCompileWork, "${f.name}: $work")
         }
     }
 
     @Test
-    fun `Kotlin_Wasmのproductionの出力は、既定の上限で構造の確認を通り、燃料ありでも燃料なしでも読み込める`() {
-        for (f in listOf(production, optimized)) {
+    fun `Kotlin_Wasmの出力は、既定の上限で構造の確認を通り、燃料ありでも燃料なしでも読み込める`() {
+        // development の出力は、#1118 までは関数の型とサブタイプの比べの手間の見積もりで断られていた
+        for (f in listOf(development, production, optimized)) {
             val b = bytes(f)
             assertDoesNotThrow("${f.name}: 構造の確認") { ModulePrescan.check(b, ModuleLimits.DEFAULT, null) }
             assertDoesNotThrow("${f.name}: 燃料なし") { Program.load(EndiveRuntime(), b, ModuleLimits.DEFAULT) }
