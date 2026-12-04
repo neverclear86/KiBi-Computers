@@ -39,7 +39,7 @@ import run.endive.wasm.types.WasmEncoding
  *
  * Endive を上げたら、`Parser.java` の `parseInstruction`・`parseCodeSection`・`parseCodeSectionLocalTypes`・`parseSingleElement`・
  * `parseDataSection`・`parseCustomSection`、`Encoding.readName`、`WasmEncoding` の値と、`new ArrayList<>(`・`new byte[` を grep し直し、
- * この一覧・重みと ADR 0048 の表を直す。
+ * この一覧・重みと ADR 0048 の表を直す。名前のセクションの名前を並びに入れる時間（写しの数）は、ここでなく [NameSectionWork] で数える（#1128）。
  */
 internal object ParseHeapWork {
     private const val SEC_CUSTOM = 0
@@ -123,21 +123,27 @@ internal object ParseHeapWork {
     /**
      * [bytes]（WASM のコアモジュール）を Endive が parse するときのヒープの見積もり（バイト）。[max] を超えたところで数えるのをやめ、超えた値を返す
      */
-    fun estimate(bytes: ByteArray, max: Long = Long.MAX_VALUE): Long {
+    fun estimate(bytes: ByteArray, max: Long = Long.MAX_VALUE): Long = run(bytes, max).total
+
+    private fun run(bytes: ByteArray, max: Long): Counter {
         val c = Counter(max, null)
         try {
             scan(bytes, c)
         } catch (e: Exceeded) {
             // 超えた値は c.total
         }
-        return c.total
+        return c
     }
 
     /** [bytes] の見積もりと内訳（上限なし）。テストと計測のための口 */
     fun breakdown(bytes: ByteArray): Pair<Long, Breakdown> {
         val b = Breakdown()
         val c = Counter(Long.MAX_VALUE, b)
-        scan(bytes, c)
+        try {
+            scan(bytes, c)
+        } catch (e: Exceeded) {
+            // 名前のセクションの部分セクションが読む位置を前へ戻す形（total は Long.MAX_VALUE）
+        }
         return c.total to b
     }
 
@@ -147,8 +153,10 @@ internal object ParseHeapWork {
      */
     @Throws(WasmLoadException::class)
     fun check(bytes: ByteArray, max: Long, stage: String = "") {
-        if (estimate(bytes, max) <= max) return
+        val counted = run(bytes, max)
         val at = if (stage.isEmpty()) "" else "（$stage）"
+        if (counted.backward) throw WasmLoadException(BACKWARD_MESSAGE + at)
+        if (counted.total <= max) return
         throw WasmLoadException(
             "WASM の構造が上限を超える、または壊れている: parse が使うヒープの見積もり（命令・ローカル変数・要素・データなどの数から）が" +
                 "上限 $max バイトを超える$at。${cause(bytes, max)}",
@@ -253,15 +261,14 @@ internal object ParseHeapWork {
     /**
      * 名前のセクション（`name`）の中身。Endive の `NameCustomSection.parse` と同じに、部分セクション（id・大きさ・中身）を読み、
      * 中の名前（`readName`）ごとに、宣言された大きさを数える（読む前に `new byte[大きさ]` を確保するので、数バイトで GB になる）。
-     * 読めないところ（大きさが残りより大きい・負の名前の大きさなど）は [Malformed]（Endive もそこで例外を投げて止まる）
+     * 読めないところ（大きさが残りより大きい・負の名前の大きさなど）は [Malformed]（Endive もそこで例外を投げて止まる）。
+     * 部分セクションの大きさが負（u32 で 2^31 以上）で、Endive が止まらずに読む位置を前へ戻す形（[nameSubsection]）は、数えずに断る
      */
     private fun nameSection(s: Reader, c: Counter) {
+        val start = s.pos
         while (s.pos < s.end) {
             val id = s.u8()
-            val size = s.u32().toInt()
-            if (size < 0 || size > s.end - s.pos) throw Malformed()
-            val sub = Reader(s.bytes, s.pos, s.pos + size)
-            s.pos += size
+            val sub = nameSubsection(s, start, id) ?: c.backward()
             when (id) {
                 0 -> sectionName(sub, c) // モジュールの名前
                 1, 5, 6, 7, 8, 9, 11 -> { // 番号と名前の並び
@@ -288,6 +295,39 @@ internal object ParseHeapWork {
             }
         }
     }
+
+    /** 名前のセクションの部分セクションのうち、Endive が中身を読むものの id（モジュール名・関数・局所変数・ラベル・テーブル・メモリ・global・要素・データ・タグ） */
+    private val NAME_SUBSECTION_IDS = intArrayOf(0, 1, 2, 3, 5, 6, 7, 8, 9, 11)
+
+    /**
+     * 名前のセクションの部分セクション 1 つの大きさを、Endive の `NameCustomSection.slice` と同じに読み、中身の [Reader] を返す（[id] は読んだ後。
+     * [s] は中身の後ろに進む。[start] は名前のセクションの中身の頭）。[NameSectionWork] も使う。
+     *
+     * 大きさは int にして（u32 で 2^31 以上は負になる）、`slice` は `buf.limit(pos + size)`・`buf.position(pos + size)` を呼ぶだけなので:
+     * - 0 以上で残りを超えれば、`limit` が `IllegalArgumentException` で止まる（[Malformed]）
+     * - 負で `pos + size` が頭より前なら、同じく止まる（[Malformed]）
+     * - 負で頭以降なら、例外にならずに位置が `pos + size` へ戻り、中身は空の slice になる。id がモジュール名・関数など中身を読むものなら、
+     *   空の slice を読んで `BufferUnderflowException` で止まる（[Malformed]）が、知らない id（4・10・12 以上）は何も読まずに、戻った位置から
+     *   読み続ける（同じところを何度も読み直して終わらないことがある。前に読んだ名前を読み直すので、数えた量が実際の上界にならない）。
+     *   この形は null を返す（呼び出し側が断る）
+     */
+    internal fun nameSubsection(s: Reader, start: Int, id: Int): Reader? {
+        val size = s.u32().toInt()
+        if (size >= 0) {
+            if (size > s.end - s.pos) throw Malformed()
+            val sub = Reader(s.bytes, s.pos, s.pos + size)
+            s.pos += size
+            return sub
+        }
+        if (s.pos.toLong() + size < start) throw Malformed()
+        if (id in NAME_SUBSECTION_IDS) throw Malformed()
+        return null
+    }
+
+    /** 名前のセクションの部分セクションの大きさが負で、読む位置が前へ戻る形を断る理由（[nameSubsection]） */
+    internal const val BACKWARD_MESSAGE: String =
+        "WASM の構造が上限を超える、または壊れている: 名前のセクション（name）の部分セクションの大きさが負（2^31 以上）で、" +
+            "知らない id の部分セクションが読む位置を前へ戻す（Endive が同じ名前を読み直し続ける）"
 
     /**
      * 名前のセクションの中の名前 1 つ。[name] と同じく宣言された大きさの配列を先に数え、読めたら（Endive が文字列と項目を作るので）
@@ -511,6 +551,15 @@ internal object ParseHeapWork {
     private class Counter(val max: Long, val breakdown: Breakdown?, val byKind: LongArray? = null) {
         var total = 0L
 
+        /** 名前のセクションの部分セクションが読む位置を前へ戻した（[nameSubsection]）。見積もりは上界にならないので、[total] を超えた値にして止める */
+        var backward = false
+
+        fun backward(): Nothing {
+            backward = true
+            total = if (max == Long.MAX_VALUE) Long.MAX_VALUE else max + 1
+            throw Exceeded()
+        }
+
         fun add(times: Long, each: Long, kind: Int) {
             if (times <= 0) return
             if (times > (max - total) / each) {
@@ -556,10 +605,10 @@ internal object ParseHeapWork {
 
     private class Exceeded : RuntimeException(null, null, false, false)
 
-    private class Malformed : RuntimeException(null, null, false, false)
+    internal class Malformed : RuntimeException(null, null, false, false)
 
-    /** [bytes] の [pos]〜[end] を読む。読めなければ [Malformed]。整数の読み方は Endive の `Encoding` と同じ */
-    private class Reader(val bytes: ByteArray, var pos: Int, val end: Int) {
+    /** [bytes] の [pos]〜[end] を読む。読めなければ [Malformed]。整数の読み方は Endive の `Encoding` と同じ（[NameSectionWork] も使う） */
+    internal class Reader(val bytes: ByteArray, var pos: Int, val end: Int) {
         fun u8(): Int {
             if (pos >= end) throw Malformed()
             return bytes[pos++].toInt() and 0xff
