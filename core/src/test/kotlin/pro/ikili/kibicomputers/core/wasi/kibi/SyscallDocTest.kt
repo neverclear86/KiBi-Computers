@@ -8,6 +8,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmValueType
 import pro.ikili.kibicomputers.core.wasi.p1.P1
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1Kibi
+import pro.ikili.kibicomputers.core.wasi.p2.WasiP2Errors
 import java.io.File
 
 /**
@@ -20,7 +21,9 @@ import java.io.File
  *   [WasiP1Kibi] と [WasiP1.WAIT_IMPORTS] と一致し、全体で出している関数をちょうど覆う
  * - `check:wait-imports`: 「止まりうる import」の表が [WasiP1.WAIT_IMPORTS] とちょうど一致する。p1 の関数の表で「止まりうる」と書いたものも、
  *   `wasi_snapshot_preview1` の [WasiP1.WAIT_IMPORTS] とちょうど一致する
- * - ```wit のブロック: コメントと空行を除いて、`core/src/main/wit/` の元のファイルと一致し、p1 で使う WIT をすべて載せている
+ * - `check:layer-differences`: p1 との差の表（ADR 1183）の ID が言語の中で重ならず、日本語と英語で同じ集合
+ * - `check:p2-errno`: errno → `wasi:filesystem` の `error-code` の表が [WasiP2Errors.TABLE] と並びまで一致する
+ * - ```wit のブロック:コメントと空行を除いて、`core/src/main/wit/` の元のファイルと一致し、p1 で使う WIT をすべて載せている
  */
 class SyscallDocTest {
     private val root = File("../docs/syscalls")
@@ -113,8 +116,7 @@ class SyscallDocTest {
                 assertEquals(i.toString(), row[0], "$lang: 判別子")
                 assertEquals(KibiErrors.NAMES[i], code(row[1]), "$lang: 判別子 $i の名前")
                 assertEquals(errnos[i].code.toString(), row[2], "$lang: 判別子 $i の errno")
-                val p1Name = if (errnos[i] == Errno.TOOBIG) "2BIG" else errnos[i].name
-                assertEquals(p1Name, code(row[3]), "$lang: 判別子 $i の p1 の名前")
+                assertEquals(p1Name(errnos[i]), code(row[3]), "$lang: 判別子 $i の p1 の名前")
             }
         }
     }
@@ -144,6 +146,33 @@ class SyscallDocTest {
             assertEquals(expected, seen.toSet(), "$lang: 表の関数")
         }
     }
+
+    @Test
+    fun `p1との差の表はIDが重ならず、日本語と英語で同じID`() {
+        val ids = langs.associateWith { lang ->
+            val tables = checked(lang, "layer-differences")
+            assertEquals(1, tables.size, "$lang: p1 との差の表は1つ")
+            val rows = tables.single().second
+            val ids = rows.map { code(it[0]) }
+            assertEquals(ids.size, ids.toSet().size, "$lang: ID が重なっている")
+            for (row in rows) assertEquals(7, row.size, "$lang: ${row[0]} の欄の数")
+            ids.toSet()
+        }
+        assertEquals(ids.getValue("ja"), ids.getValue("en"), "日本語と英語の ID")
+    }
+
+    @Test
+    fun `p2のerrnoの写し方の表はWasiP2Errorsと一致する`() {
+        val expected = WasiP2Errors.TABLE.map { (errno, name) -> p1Name(errno) to name }
+        for (lang in langs) {
+            val tables = checked(lang, "p2-errno")
+            assertEquals(1, tables.size, "$lang: errno の写し方の表は1つ")
+            assertEquals(expected, tables.single().second.map { code(it[0]) to code(it[1]) }, lang)
+        }
+    }
+
+    /** p1 の errno の名前（`TOOBIG` は `2BIG`） */
+    private fun p1Name(errno: Errno): String = if (errno == Errno.TOOBIG) "2BIG" else errno.name
 
     /** `(a: i32, b: i64) -> ()`・`() -> i32` を読む（引数の名前は捨てる） */
     private fun parseSignature(sig: String): Pair<List<WasmValueType>, List<WasmValueType>> {
