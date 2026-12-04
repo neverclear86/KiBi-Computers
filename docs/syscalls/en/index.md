@@ -22,7 +22,7 @@ This reference is for people who write programs (in C, Zig, Rust, or anything el
 | p3 interfaces for `kibi:*` (`*-async`) | **Provisional**. The WIT exists, but its shape will change when the p3 layer is built ([p2 and p3 plans](./p2-p3.md)) |
 | Sockets (`sock_*`, `wasi:sockets`) | **Not implemented**. The p1 `sock_*` functions return `NOSYS` ([#76](https://github.com/neverclear86/KiBi-Computers/issues/76)) |
 
-p2, p3, and the Component Model are thin layers over the same kernel foundation (file descriptors, event waiting, streams). p2 commands run now; p3 and the rest will be added later. p2 and p3 will use the same `kibi:*` WIT.
+p2, p3, and the Component Model are thin layers over the same kernel foundation (file descriptors, event waiting, streams). p2 commands run now; p3 and the rest will be added later. p2 and p3 will use the same `kibi:*` WIT. The same operation goes through the same kernel function, and each layer maps it into the terms of its own specification. The differences from p1 are listed in [Differences from p1](./p2-p3.md#differences-from-p1) (ADR 1183).
 
 ## Pages
 
