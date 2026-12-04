@@ -373,6 +373,37 @@ class SignatureValidationWorkTest {
         assertEquals(listOf(0L, x), checks)
     }
 
+    @Test
+    fun `struct・arrayのサブタイプの確かめは、要素を親と子の重みの大きい方で数える（#1118）`() {
+        // %x は構造で等しい別の型 %x2 があり（重みが正）、%leaf は %x の子で重み 0。
+        // 子の要素の型の方が重い（%sc・%ac）: 可変の要素は両向きで比べうるので、子の要素 %x の重みで数える（親の %leaf の 0 ではない）。
+        // 親の要素の型の方が重い（%sc2・%ac2）: 親の要素 %x の重みで数える
+        val wasm = wat(
+            """
+            (module
+              (type %x (sub (struct (field i32) (field i32) (field i32) (field i32))))
+              (type %x2 (sub (struct (field i32) (field i32) (field i32) (field i32))))
+              (type %leaf (sub %x (struct (field i32) (field i32) (field i32) (field i32) (field i32))))
+              (type %sp (sub (struct (field (mut (ref null %leaf))))))
+              (type %sc (sub %sp (struct (field (mut (ref null %x))))))
+              (type %ap (sub (array (mut (ref null %leaf)))))
+              (type %ac (sub %ap (array (mut (ref null %x)))))
+              (type %sp2 (sub (struct (field (ref null %x)))))
+              (type %sc2 (sub %sp2 (struct (field (ref null %leaf)))))
+              (type %ap2 (sub (array (ref null %x))))
+              (type %ac2 (sub %ap2 (array (ref null %leaf)))))
+            """.trimIndent(),
+        )
+        val costs = costsOf(wasm)
+        val x = costs.compareUnits(0)
+        assertTrue(x > 0, "$x")
+        assertEquals(0L, costs.compareUnits(2))
+        val checks = ArrayList<Long>()
+        costs.forEachSubtypeCheck { checks.add(it) }
+        // %leaf <: %x（要素は i32 だけで 0）、%sc <: %sp・%ac <: %ap（子の要素 %x）、%sc2 <: %sp2・%ac2 <: %ap2（親の要素 %x）
+        assertEquals(listOf(0L, x, x, x, x), checks)
+    }
+
     /** 既定の slack のまま、[wasm] の検証の手間を、断られない最小の予算として求める */
     private fun workAtDefaultSlack(wasm: ByteArray): Long {
         var lo = 0L
