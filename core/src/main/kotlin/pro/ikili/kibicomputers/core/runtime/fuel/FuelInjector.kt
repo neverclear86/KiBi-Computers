@@ -99,6 +99,13 @@ internal object FuelCosts {
     const val TYPE_COMPARE_MAX_STEPS: Long = 100_000
 
     /**
+     * 比べの段の数を字句（`EquivalenceWork`）で細かくするとき（#1160）の、字句の数の上限。超えたら細かくせず、`cmp` で数える。字句の計算は
+     * 字句 N 個で O(N log N)（約 50 万個で約 0.2 秒）。`CompileWork.MAX_TOKENS` と同じ値だが、挿入の出力がバイト列だけで決まるよう、別に置く
+     * （変えるときは `Instrumentation.VERSION` も上げる）
+     */
+    const val TYPE_COMPARE_MAX_TOKENS: Int = 1 shl 19
+
+    /**
      * 待機点への変換（#329）が足したコードの見込み（#389。ADR 0329 の「#389: 変換が足すコードの見込み」）。
      * 変換は、止まりうる関数（変換した関数）のセグメントの課金を、[ASYNCIFY_NUMERATOR] / [ASYNCIFY_DENOMINATOR] 倍（切り上げ）にする。
      * 変換したモジュールは、同じ燃料でも CPU 時間が長い（足したコードと、JVM のコンパイルの効きの差）ので、燃料で tick あたりの CPU を抑える前提をそろえる。

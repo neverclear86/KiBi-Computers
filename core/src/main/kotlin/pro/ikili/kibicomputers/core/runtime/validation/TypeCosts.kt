@@ -25,6 +25,14 @@ internal class TypeShape {
     private var groupBase = IntArray(8)
     private var groups = 0
 
+    /**
+     * 構造の確認が断る形（親が 2 つ以上・形の分からない型・自分より前にない親）があるか（[of] の `strict` が false のときだけ true になりうる）。
+     * この形では、ここでの数え方（先頭の親だけ・要素のない struct）と [TypeClasses] の読み方が食い違うので、両方を合わせた細かい数え方
+     * （成功の上界・字句。#1160）をやめ、[TypeCosts] の `cmp` だけを使う
+     */
+    var irregular: Boolean = false
+        private set
+
     /** rec グループを 1 つ始める */
     fun beginGroup() {
         if (groups + 1 >= groupBase.size) groupBase = groupBase.copyOf(groupBase.size * 2)
@@ -46,6 +54,7 @@ internal class TypeShape {
         kind[count] = k.toByte()
         // 番号が Int に収まらない親は、どの型よりも後ろ（compute が断る）
         superOf[count] = if (superIdx < 0) -1 else superIdx.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        if (superIdx >= count) irregular = true
         group[count] = groups - 1
         elemStart[count] = elemCount
         paramCount[count] = 0
@@ -99,6 +108,7 @@ internal class TypeShape {
                     // 親が 2 つ以上は自前の読み手が断る。Endive の表でも同じに断る
                     if (supers.size > 1 && strict) fail("型 ${shape.count} の親の型の数 ${supers.size} が上限 1 を超える（仕様では親は 1 つまで）")
                     val superIdx = if (supers.isEmpty()) -1L else supers[0].toLong() and 0xFFFF_FFFFL
+                    if (supers.size > 1) shape.irregular = true
                     // 合成の型を持たない SubType（Endive の builder で作れる）も「形の分からない型」に入れる
                     val comp: CompType? = st.compType()
                     val func = comp?.funcType()
@@ -120,7 +130,10 @@ internal class TypeShape {
                             shape.addElem(heapOf(array.fieldType().storageType().valType()))
                         }
                         strict -> fail("型 ${shape.count} の形が分からない")
-                        else -> shape.beginType(STRUCT, superIdx)
+                        else -> {
+                            shape.irregular = true
+                            shape.beginType(STRUCT, superIdx)
+                        }
                     }
                 }
             }
@@ -178,10 +191,21 @@ internal class TypeCosts private constructor(
 
     /**
      * 期待する型が具体的な型 [heapType]（ほかは -1 か範囲の外で、0）のときの、比べ 1 回の手間の上界（段の数。`heapTypeSubtype` の 1 回、
-     * `canonicallyEquivalent` の要素 1 つが 1 段）。燃料の挿入（#1114。`TypeComparePlan`）とコンパイルの見積もり（`CompileWork`）が使う
+     * `canonicallyEquivalent` の要素 1 つが 1 段）。失敗する比べも抑える。燃料の挿入（#1114。`TypeComparePlan` が、字句で細かくする元にする。#1160）が使う
      */
     fun compareSteps(heapType: Int): Long {
         val c = cmp ?: return 0
+        if (heapType < 0 || heapType >= c.size) return 0
+        return c[heapType]
+    }
+
+    /**
+     * 期待する型が具体的な型 [heapType] のときの、成功する比べ 1 回の手間の上界（段の数。範囲の外は 0。#1160）。[compute]・[bounded] に
+     * 同値類を渡したときは、構造で等しい別の型がない型を、下にある鎖の長さで数える（[compute] の説明）。ほかは [compareSteps] と同じ。
+     * 失敗する比べは抑えないので、検証を通ったモジュールの比べ（コンパイルの見積もり。`CompileWork` の D）だけに使う
+     */
+    fun successSteps(heapType: Int): Long {
+        val c = validationSteps ?: return 0
         if (heapType < 0 || heapType >= c.size) return 0
         return c[heapType]
     }
@@ -325,9 +349,11 @@ internal class TypeCosts private constructor(
         /**
          * [shape] から、上限で断らずに作る（燃料の挿入。#1114）。挿入の出力がバイト列だけで決まるよう、[ModuleLimits] によらない
          * 決まった値 [maxSteps] で比べ 1 回の手間を止める（超えた型は [maxSteps]）。自分より前にない親は、ないものと数える
-         * （構造の確認が断る形。上限なしの読み込みでも、ここは止まる）
+         * （構造の確認が断る形。上限なしの読み込みでも、ここは止まる）。[unique] を渡すと、[successSteps] を成功する比べの上界で数える
+         * （#1160。自分より前にない親があれば使わない）。[compareSteps] は変わらない
          */
-        fun bounded(shape: TypeShape, maxSteps: Long): TypeCosts = build(shape, Int.MAX_VALUE, maxSteps, Int.MAX_VALUE, strict = false)
+        fun bounded(shape: TypeShape, maxSteps: Long, unique: BooleanArray? = null): TypeCosts =
+            build(shape, Int.MAX_VALUE, maxSteps, Int.MAX_VALUE, strict = false, unique)
 
         private fun build(
             shape: TypeShape,
@@ -439,7 +465,7 @@ internal class TypeCosts private constructor(
                 }
                 cmp[t] = c
             }
-            if (unique == null || unique.size != n) return TypeCosts(shape, cmp, maxDepth, cmp, equivalence)
+            if (unique == null || unique.size != n || shape.irregular) return TypeCosts(shape, cmp, maxDepth, cmp, equivalence)
             // 型ごとの、下にある鎖の長さ（子は親より後ろなので、後ろから 1 回で出る）
             val below = LongArray(n)
             for (t in n - 1 downTo 0) {

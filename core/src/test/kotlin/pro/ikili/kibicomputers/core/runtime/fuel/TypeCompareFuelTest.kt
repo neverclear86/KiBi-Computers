@@ -104,6 +104,56 @@ class TypeCompareFuelTest {
         assertEquals(0L, extraOf(abstract, OpCode.REF_TEST))
     }
 
+    /** 別々のグループの struct %a（[a] のフィールド）と %b（[b] のフィールド。どちらも [n] 個）を置き、%a で `ref.test` するモジュール */
+    private fun pair(a: String, b: String, n: Int, head: String = "") = wat(
+        """
+        (module
+          $head
+          (type %a ${a.replace("F", "(field ${"i32 ".repeat(n)})")})
+          (type %b ${b.replace("F", "(field ${"i32 ".repeat(n)})")})
+          (func (export "f") (param anyref) (result i32) (ref.test (ref %a) (local.get 0))))
+        """.trimIndent(),
+    )
+
+    @Test
+    fun `構造で等しくなりえない相手との比べは、食い違う字句で止まるものとして数え、足さない`() {
+        val n = 1000
+        val cases = mapOf(
+            // 位置 0 の最初の要素で食い違う（種類と要素の数は同じなので、cmp は全部の要素を数える）
+            "最初の要素" to pair("(struct (field i64) F)", "(struct (field i32) F)", n),
+            // 可変か
+            "可変か" to pair("(struct (field (mut i32)) F)", "(struct (field i32) F)", n),
+            // packed の種類
+            "packed" to pair("(struct (field i8) F)", "(struct (field i16) F)", n),
+            // isFinal（位置 0 の頭で食い違う）
+            "isFinal" to pair("(sub (struct F))", "(struct F)", n),
+            // 参照先の同値類（%x と %y は別の形）
+            "参照先" to pair("(struct (field (ref null %x)) F)", "(struct (field (ref null %y)) F)", n, "(type %x (struct (field i32))) (type %y (struct (field i64)))"),
+        )
+        for ((name, wasm) in cases) {
+            val shape = TypeShape.of(parse(wasm).typeSection())
+            val a = shape.count - 2
+            val cmp = TypeCosts.bounded(shape, FuelCosts.TYPE_COMPARE_MAX_STEPS).compareSteps(a)
+            assertTrue(cmp > n, "$name: cmp は形（種類・要素の数）だけで相手と見るので、全部の要素を数える: $cmp")
+            val plan = TypeComparePlan(parse(wasm))
+            assertTrue(plan.compareSteps(a) <= 3, "$name: ${plan.compareSteps(a)}")
+            assertEquals(0L, extraOf(wasm, OpCode.REF_TEST), name)
+            assertFalse(plan.active, name)
+        }
+        // 最後の要素だけ違う相手（[module]）は、今までどおり全部の要素を数える
+        val last = module(n, 1, bodies.getValue(OpCode.REF_TEST))
+        assertEquals(n + 1L, TypeComparePlan(parse(last)).compareSteps(0))
+        // 参照先が構造で等しい双子なら、参照先の比べも数える（参照先 %x・%y はフィールド n 個の双子。%a・%b の比べは参照先の比べを含む）
+        val twins = pair(
+            "(struct (field (ref null %x)) (field i64))",
+            "(struct (field (ref null %y)) (field i32))",
+            0,
+            "(type %x (struct (field ${"i32 ".repeat(n)}))) (type %y (struct (field ${"i32 ".repeat(n)})))",
+        )
+        assertTrue(TypeComparePlan(parse(twins)).compareSteps(2) > n, "${TypeComparePlan(parse(twins)).compareSteps(2)}")
+        assertArrayEquals(FuelInjector.inject(twins).bytes, FuelInjector.inject(twins).bytes)
+    }
+
     @Test
     fun `実行すると、比べる命令の燃料が足した分だけ増える`() {
         val n = 1000
@@ -124,14 +174,18 @@ class TypeCompareFuelTest {
 
     @Test
     fun `段の数は構造の確認の上限で断らずに、決まった上限で止め、挿入は決定的`() {
-        // A_k = struct { (ref A_{k-1}) × 2 } を 1 つずつのグループに置く（比べは 2^k 段）。構造の確認は断るが、挿入の計算は断らずに上限で止める
+        // A_k = struct { (ref A_{k-1}) × 2 } と、構造で等しい双子 B_k を 1 つずつのグループに置く（A_40 と B_40 の比べは 2^40 段）。
+        // 構造の確認は断るが、挿入の計算は断らずに上限で止める。字句で細かくしても、双子の参照の再帰は細かくならない（#1160）
         val types = (0..40).joinToString(" ") { i ->
-            "(type %a$i (struct ${if (i == 0) "(field i32)" else "(field (ref null %a${i - 1})) ".repeat(2)}))"
+            listOf("a", "b").joinToString(" ") { x ->
+                "(type %$x$i (struct ${if (i == 0) "(field i32)" else "(field (ref null %$x${i - 1})) ".repeat(2)}))"
+            }
         }
         val wasm = wat("(module $types (func (export \"f\") (param anyref) (result i32) (ref.test (ref %a40) (local.get 0))))")
         val shape = TypeShape.of(parse(wasm).typeSection())
         assertThrows<WasmLoadException> { TypeCosts.compute(shape, ModuleLimits.DEFAULT) }
-        assertEquals(FuelCosts.TYPE_COMPARE_MAX_STEPS, TypeCosts.bounded(shape, FuelCosts.TYPE_COMPARE_MAX_STEPS).compareSteps(40))
+        assertEquals(FuelCosts.TYPE_COMPARE_MAX_STEPS, TypeCosts.bounded(shape, FuelCosts.TYPE_COMPARE_MAX_STEPS).compareSteps(80))
+        assertEquals(FuelCosts.TYPE_COMPARE_MAX_STEPS, TypeComparePlan(parse(wasm)).compareSteps(80))
         assertEquals(expected(FuelCosts.TYPE_COMPARE_MAX_STEPS), extraOf(wasm, OpCode.REF_TEST))
         assertArrayEquals(FuelInjector.inject(wasm).bytes, FuelInjector.inject(wasm).bytes)
     }
@@ -172,8 +226,10 @@ class TypeCompareFuelTest {
         val wasm = wat("(module $types (func (export \"f\") (param anyref) (result i32) (ref.test (ref %t99) (local.get 0))))")
         val shape = TypeShape.of(parse(wasm).typeSection())
         assertThrows<WasmLoadException> { TypeCosts.compute(shape, ModuleLimits.DEFAULT) }
-        val steps = TypeCosts.bounded(shape, FuelCosts.TYPE_COMPARE_MAX_STEPS).compareSteps(99)
-        assertTrue(steps >= 99, "$steps")
+        // 親の参照の再帰（t_i と t_j は、親どうしを比べ直す）は鎖ごとに数える。字句で細かくした値（#1160）も、cmp を超えない
+        val steps = TypeComparePlan(parse(wasm)).compareSteps(99)
+        assertTrue(steps >= 99 + 100 * 99, "$steps")
+        assertTrue(steps <= TypeCosts.bounded(shape, FuelCosts.TYPE_COMPARE_MAX_STEPS).compareSteps(99), "$steps")
         assertTrue(expected(steps) > 0)
         assertEquals(expected(steps), extraOf(wasm, OpCode.REF_TEST))
     }
