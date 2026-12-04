@@ -27,6 +27,7 @@ import java.nio.ByteBuffer
  * @property sha256 元のバイト列の SHA-256
  * @property metered 中の core モジュールに燃料の計測コードを挿入したか（挿入したものは燃料を共有する。[WasmModule.sharesFuel]）
  * @property cacheWeight `ProgramCache` で持つときの重さの見積もり（#687。[weightOf]）
+ * @property retainedCodeBytes 中の core モジュール（同じ中身は 1 つ）に残る関数の本体の見積もり（[WasmModule.retainedCodeBytes]）の合計（#1164）
  * @property waitPoints 中の core モジュールすべてに待機点への変換をかけたか（#757。かけたものは `WAIT_POINT` で動かせる）
  * @property waitPointRejection 変換を試して、かけなかった理由（[ComponentAsyncify]。かけた・試していないなら `null`）
  * @property fuelYield 待機点への変換で、燃料切れの待ち点（`kibi.async_fuel`）を 1 つ以上作った（#803。段1。`Program.fuelYield` に渡す。
@@ -38,6 +39,7 @@ internal class ComponentProgram private constructor(
     val metered: Boolean,
     private val hash: ByteArray,
     val cacheWeight: Long,
+    val retainedCodeBytes: Long,
     val waitPoints: Boolean,
     val waitPointRejection: String?,
     val fuelYield: Boolean,
@@ -184,6 +186,7 @@ internal class ComponentProgram private constructor(
             }
             val modules = ArrayList<WasmModule>(finalBytes.size)
             var moduleBytes = 0L
+            var retainedCode = 0L
             // 待機点への変換はローカルの宣言の組と関数の型を足す（具体的な型への参照が増えうる）ので、ランタイムが parse する前にもう一度数える（#1042）
             if (finalBytes !== injected) {
                 for (b in finalBytes) {
@@ -200,7 +203,9 @@ internal class ComponentProgram private constructor(
                 // 計画は変換の前の形で作った。ランタイムは変換・挿入が足したものを見せないので、同じ形になる
                 check(module.imports == shapes[i].imports && module.exports == shapes[i].exports) { "読み込んだ core モジュール $i の形が計画と違う" }
                 modules += module
-                moduleBytes += b.size + module.retainedCodeBytes
+                val retained = module.retainedCodeBytes
+                moduleBytes += b.size + retained
+                retainedCode += retained
             }
             val plan = planned.link(modules)
             val waitPoints = asyncify && rejection == null
@@ -209,6 +214,7 @@ internal class ComponentProgram private constructor(
                 metered,
                 loaded.sha256,
                 weightOf(moduleBytes, plan),
+                retainedCode,
                 waitPoints,
                 rejection,
                 fuelYield = waitPoints && yielded,

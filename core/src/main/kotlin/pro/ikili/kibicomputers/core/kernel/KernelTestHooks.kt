@@ -75,6 +75,14 @@ internal class KernelTestHooks {
     @Volatile
     var gcRecountHeapLimit: Long? = null
 
+    /** 使われている間のプログラムが持ち続ける命令の列の、サーバー全体の上限の差し替え（#1164。バイト。`null` なら最大ヒープの 1/8） */
+    @Volatile
+    var retainedCodeLimit: Long? = null
+
+    /** 使われている間のプログラムが持ち続ける命令の列の、1 台あたりの上限の差し替え（#1164。バイト。`null` なら全体の上限（差し替えを含む）の 1/4） */
+    @Volatile
+    var retainedCodeOwnerLimit: Long? = null
+
     /** GC の数え直しの区切りを辿った後（カーネルロックの外。プロセスのスレッド。#1095。引数は、終わったか） */
     @Volatile
     var afterGcRecountSlice: ((Machine, Int, Boolean) -> Unit)? = null

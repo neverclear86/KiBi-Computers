@@ -1792,6 +1792,8 @@ public class Machine private constructor(
         lock.withLockValue {
             closedValue = true
             timers.cancelAll()
+            // 表に残るプロセス（ゾンビ・止まり切っていないもの）の命令の列の勘定を返す（#1164。stop で kill 済みなので、この後に数えるものはない）
+            for (rt in runtimes.values) runner.releaseRetainedCode(rt)
         }
         scheduler.removeMachine(this)
     }
@@ -2902,6 +2904,8 @@ public class Machine private constructor(
         kernel.processes.remove(pid)
         val rt = runtimes.remove(pid)
         if (rt != null) {
+            // ゾンビまで持っていた命令の列の勘定を返す（#1164）
+            runner.releaseRetainedCode(rt)
             fuelWaiters.remove(rt)
             rt.dedicatedThread?.let { if (it.isAlive) retiredThreads += it }
         }
@@ -3818,7 +3822,10 @@ public class Machine private constructor(
         }
         if (bootCancelled || scheduler.isClosed) return@withLockValue false
         check(kernel.processes.liveCount() == 0) { "起動の前に終わっていないプロセスがある" }
-        for (rt in runtimes.values) rt.dedicatedThread?.let { retiredThreads += it }
+        for (rt in runtimes.values) {
+            rt.dedicatedThread?.let { retiredThreads += it }
+            runner.releaseRetainedCode(rt)
+        }
         retiredThreads.removeAll { !it.isAlive }
         runtimes.clear()
         fuelWaiters.removeAll { it.process.state.isTerminal }

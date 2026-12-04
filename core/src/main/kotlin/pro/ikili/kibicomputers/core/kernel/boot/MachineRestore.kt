@@ -84,7 +84,11 @@ internal class PreparedRestore(
      * [FileSystem.retire]・[TmpFileSystem.onUnmounted] は2回目に何もしない。#576）
      */
     fun discard() {
-        for ((_, instance) in runtimes) closeQuietly(instance)
+        for ((rt, instance) in runtimes) {
+            closeQuietly(instance)
+            // 命令の列の勘定（#1164）。表に入れ終えたものも重ねて呼んでよい（1 回だけ返る）
+            rt.machine.runner.releaseRetainedCode(rt)
+        }
         for (fs in fileSystems.values) retireQuietly(fs)
     }
 
@@ -582,7 +586,7 @@ internal class MachineRestore(private val machine: Machine, private val request:
 
         /** インスタンスを作り直せなかった理由（#576）: [rt] の RAM の勘定が確保を断っていたら NO_MEMORY、ほかは RESTORE_FAILED */
         internal fun restoreInstanceFailureCause(rt: ProcessRuntime): ColdBootCause =
-            if (rt.memory.refusedReservation) ColdBootCause.NO_MEMORY else ColdBootCause.RESTORE_FAILED
+            if (rt.memory.refusedReservation || rt.retainedCodeRefused) ColdBootCause.NO_MEMORY else ColdBootCause.RESTORE_FAILED
 
         /** 読み込みの待ち行列が混んでいるときに、やり直し続ける上限（仮の値） */
         private const val BUSY_RETRY_MILLIS: Long = 60_000
