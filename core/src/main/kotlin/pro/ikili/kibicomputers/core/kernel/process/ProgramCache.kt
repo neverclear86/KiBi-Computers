@@ -2,6 +2,7 @@ package pro.ikili.kibicomputers.core.kernel.process
 
 import pro.ikili.kibicomputers.core.kernel.sched.FairShareGroup
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
+import pro.ikili.kibicomputers.core.runtime.validation.LoadDeadline
 import java.lang.ref.ReferenceQueue
 import java.lang.ref.WeakReference
 import java.security.MessageDigest
@@ -216,6 +217,18 @@ internal class ProgramCache(
 
     /** 実際に読み込んだ回数（数え口。テスト用） */
     val loads: AtomicLong = AtomicLong()
+
+    /**
+     * 読み込み（[Job.loader]。変換・挿入・パース・検証・コンパイル）に使った、読み込むスレッドの CPU 時間の合計（ナノ秒。#1203。
+     * 負荷試験が起動の区間の増分を読み、ビルド時 AOT で減らせる分の目安にする）。成功でも失敗でも足す。スレッドの CPU 時間が取れない JVM では 0 のまま
+     */
+    val loadCpuNanos: AtomicLong = AtomicLong()
+
+    /** [loadCpuNanos] と同じ読み込みの経過時間（壁時計。ナノ秒。#1203） */
+    val loadWallNanos: AtomicLong = AtomicLong()
+
+    /** 1 回の読み込みの CPU 時間の最大（ナノ秒。#1203。読み込みの時間の上限 `ModuleLimits.timeLimitNanos` との余裕を見る） */
+    val maxLoadCpuNanos: AtomicLong = AtomicLong()
 
     /** 強い参照で持っている数（テスト用） */
     val retainedCount: Int get() = synchronized(lock) { retained.size }
@@ -524,12 +537,18 @@ internal class ProgramCache(
     /** コンパイル用のスレッドで、次の1つを読み込む（取り消されて無くなっていれば何もしない） */
     private fun runNext() {
         val job = synchronized(lock) { takeNextLocked() } ?: return
+        val wall0 = System.nanoTime()
+        val cpu0 = threadCpuNanos()
         val result = try {
             loads.incrementAndGet()
             Result.success(job.loader(job.bytes))
         } catch (t: Throwable) {
             Result.failure(t)
         }
+        val cpu = threadCpuNanos() - cpu0
+        loadWallNanos.addAndGet(System.nanoTime() - wall0)
+        loadCpuNanos.addAndGet(cpu)
+        maxLoadCpuNanos.accumulateAndGet(cpu, ::maxOf)
         val waiters = synchronized(lock) {
             // 借りは成功でも失敗でも（VM のエラーでも）付ける。close() の後は表を消したので付けない（#750）
             if (!closed) chargeLocked(job, nanoTime())
@@ -711,6 +730,12 @@ internal class ProgramCache(
                 }
             }.apply { allowCoreThreadTimeOut(true) }
         }
+
+        /** 読み込むスレッドの CPU 時間の時計（読み込みの時間の上限と同じもの。取れない JVM では `null`） */
+        private val cpuClock: (() -> Long)? = LoadDeadline.cpuClock()
+
+        /** 今のスレッドの CPU 時間（ナノ秒。取れない JVM では 0） */
+        private fun threadCpuNanos(): Long = cpuClock?.invoke() ?: 0
 
         private fun sha256(bytes: ByteArray): String =
             MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 0xff) }

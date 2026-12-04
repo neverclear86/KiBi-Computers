@@ -176,7 +176,7 @@ fun Test.cliTestPatterns(): Set<String> =
     (filter as org.gradle.api.internal.tasks.testing.filter.DefaultTestFilter).commandLineIncludePatterns
 
 // ベンチマークの起動（ほかのクラスと CPU を取り合うと測定が歪むので、fork を 1 にする）
-val benchmarkOn = listOf("kibi.overdraftBenchmark", "kibi.asyncifyBenchmark", "kibi.asyncifyFuelBenchmark").any { providers.gradleProperty(it).orNull == "true" } ||
+val benchmarkOn = listOf("kibi.overdraftBenchmark", "kibi.asyncifyBenchmark", "kibi.asyncifyFuelBenchmark", "kibi.moduleLoadBenchmark").any { providers.gradleProperty(it).orNull == "true" } ||
     providers.gradleProperty("kibi.luaReplMachines").orNull != null
 // :core:test の JVM の数（-Pkibi.test.forks=<数>。CI は組ごとのマシンが 4 vCPU なので 1 を渡す）。
 // 既定は論理 CPU 5 個につき 1 本（最大 6。手元の 32 コアで 6。#984 の測定で、4 本より並列の部分が 500 秒から 283 秒に縮んだ）。1 つの JVM の中でも MachineScheduler が CPU 数の半分のスレッドを使い、
@@ -199,7 +199,7 @@ fun Test.coreTestDefaults(classFilter: (FileTreeElement) -> Boolean = { true }) 
     // 1 本 10 分で落とす（合否の基準ではない）。既定は src/test/resources/junit-platform.properties にあり、IDE の JUnit ランナーで
     // 直に回すときにも効く。ここでは、長くかかる起動（ベンチマーク。下の kibi.*Benchmark・kibi.luaReplMachines）でだけ延ばす
     // （`-Pkibi.test.timeoutDefault=<JUnit の書式。例: 30 m>` で、どの起動でも変えられる）
-    val benchmarkOn = listOf("kibi.overdraftBenchmark", "kibi.asyncifyBenchmark", "kibi.asyncifyFuelBenchmark").any { providers.gradleProperty(it).orNull == "true" } ||
+    val benchmarkOn = listOf("kibi.overdraftBenchmark", "kibi.asyncifyBenchmark", "kibi.asyncifyFuelBenchmark", "kibi.moduleLoadBenchmark").any { providers.gradleProperty(it).orNull == "true" } ||
         providers.gradleProperty("kibi.luaReplMachines").orNull != null
     (providers.gradleProperty("kibi.test.timeoutDefault").orNull ?: if (benchmarkOn) "2 h" else null)
         ?.let { systemProperty("junit.jupiter.execution.timeout.default", it) }
@@ -254,6 +254,8 @@ fun Test.coreTestDefaults(classFilter: (FileTreeElement) -> Boolean = { true }) 
         systemProperty("kibi.asyncifyFuelBenchmark", "true")
         providers.gradleProperty("kibi.asyncifyFuelBenchmark.rounds").orNull?.let { systemProperty("kibi.asyncifyFuelBenchmark.rounds", it) }
     }
+    // 同梱の WASM（標準 OS の全コマンドと lua.wasm）を 1 つずつ読み込む時間を測る（#1203。`-Pkibi.moduleLoadBenchmark=true`。ふつうは動かさない）
+    if (providers.gradleProperty("kibi.moduleLoadBenchmark").orNull == "true") systemProperty("kibi.moduleLoadBenchmark", "true")
     // Lua の REPL を何台で測るか（#334。`-Pkibi.luaReplMachines=1000` で 1,000 台を測る）
     providers.gradleProperty("kibi.luaReplMachines").orNull?.let {
         systemProperty("kibi.luaReplMachines", it)

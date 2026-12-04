@@ -154,6 +154,10 @@ neoForge {
             systemProperty("kibicomputers.loadTest.hostCallers", providers.gradleProperty("loadTestHostCallers").getOrElse("0"))
             systemProperty("kibicomputers.loadTest.hostCallMicros", providers.gradleProperty("loadTestHostCallMicros").getOrElse("100"))
             systemProperty("kibicomputers.loadTest.hostCallParallel", providers.gradleProperty("loadTestHostCallParallel").getOrElse("1"))
+            // 起動の時間と CPU（#1203）: -PloadTestPrewarm=true で、先に 1 台を起動して同梱の WASM を読み込ませてから残りの電源を入れる
+            // （ビルド時 AOT に近い回）。-PloadTestStopAfter=idle などで、その段階で試験を終える（既定は全部）
+            systemProperty("kibicomputers.loadTest.prewarm", providers.gradleProperty("loadTestPrewarm").getOrElse("false"))
+            systemProperty("kibicomputers.loadTest.stopAfter", providers.gradleProperty("loadTestStopAfter").getOrElse(""))
             // -PloadTestJfr=<ファイル> で、JFR のプロファイルを取る（メインスレッドで重いところを探すとき。#351）
             providers.gradleProperty("loadTestJfr").orNull?.let {
                 jvmArgument("-XX:StartFlightRecording=filename=${file(it).absolutePath},settings=profile,dumponexit=true")

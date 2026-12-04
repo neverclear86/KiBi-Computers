@@ -416,6 +416,18 @@ public class MachineScheduler private constructor(
     /** [fuelUnwindCost] の今の値（接続層の負荷試験が読む。#740） */
     public val fuelUnwindCostTotal: Long get() = fuelUnwindCost.get()
 
+    /** 実行ファイルを実際に読み込んだ回数（共有に当たった分は数えない。接続層の負荷試験が読む。#1203） */
+    public val programLoadCount: Long get() = programs.loads.get()
+
+    /** 実行ファイルの読み込みに使った、コンパイル用のスレッドの CPU 時間の合計（ナノ秒。接続層の負荷試験が読む。#1203） */
+    public val programLoadCpuNanosTotal: Long get() = programs.loadCpuNanos.get()
+
+    /** 実行ファイルの読み込みの経過時間の合計（ナノ秒。接続層の負荷試験が読む。#1203） */
+    public val programLoadWallNanosTotal: Long get() = programs.loadWallNanos.get()
+
+    /** 実行ファイルの 1 回の読み込みの CPU 時間の最大（ナノ秒。起動してからの最大。接続層の負荷試験が読む。#1203） */
+    public val programLoadMaxCpuNanos: Long get() = programs.maxLoadCpuNanos.get()
+
     /** [fuelUnwinds] の今の値（接続層の負荷試験が読む。#821） */
     public val fuelUnwindCount: Long get() = fuelUnwinds.get()
 

@@ -277,7 +277,20 @@ internal data class LoadSettings(
     val hostCallParallel: Int = 1,
     /** GC の負荷試験の設定（#1063。[LoadOs.STANDARD_GC] のときだけ。ほかは `null`） */
     val gc: GcLoadSettings? = null,
+    /**
+     * 起動の前に、先頭の 1 台だけを起動してプロンプトまで待ち、その台の読み込んだ実行ファイルを `ProgramCache` に入れておくか
+     * （`-PloadTestPrewarm=true`。#1203）。ビルド時 AOT で同梱の WASM の読み込みを済ませた形に近い回（JIT は温まらない）。
+     * 先に起動した台は動かしたままにし、起動の段階で測るのは残りの台
+     */
+    val prewarm: Boolean = System.getProperty(PREWARM_PROPERTY).toBoolean(),
+    /** この段階で試験を終える（`-PloadTestStopAfter=<段階の名前>`。#1203。`null` なら全部。起動と入力待ちだけを何回も測るため） */
+    val stopAfter: LoadPhase? = stopAfterProperty(),
 ) {
+    init {
+        // 先に起動した 1 台を除いて測るので、2 台以上が要る（1 台だと測る台が 0 台で、起動の内訳が負の数になる）
+        require(!prewarm || count >= 2) { "-PloadTestPrewarm=true needs -PloadTestCounts of 2 or more: $count" }
+    }
+
     companion object {
         /**
          * GameTest のサーバーの進み具合のログ（20 tick ごと。メインスレッドがログのファイルに書く）を止めるシステムプロパティ
@@ -314,6 +327,20 @@ internal data class LoadSettings(
 
         /** 1台が同時に積む呼び出しの数のシステムプロパティ（`-PloadTestHostCallParallel`。#356） */
         const val HOST_CALL_PARALLEL_PROPERTY: String = "kibicomputers.loadTest.hostCallParallel"
+
+        /** 起動の前に 1 台で同梱の WASM を読み込ませておくシステムプロパティ（`-PloadTestPrewarm=true`。#1203） */
+        const val PREWARM_PROPERTY: String = "kibicomputers.loadTest.prewarm"
+
+        /** 試験を終える段階のシステムプロパティ（`-PloadTestStopAfter=idle` など。#1203。空なら全部） */
+        const val STOP_AFTER_PROPERTY: String = "kibicomputers.loadTest.stopAfter"
+
+        /** [STOP_AFTER_PROPERTY] の値（段階の名前。大文字小文字を問わない。空なら `null`。読めなければ失敗にする） */
+        fun stopAfterProperty(): LoadPhase? {
+            val v = System.getProperty(STOP_AFTER_PROPERTY)?.trim().orEmpty()
+            if (v.isEmpty()) return null
+            return LoadPhase.entries.firstOrNull { it.name.equals(v, ignoreCase = true) }
+                ?: throw IllegalArgumentException("$STOP_AFTER_PROPERTY should be one of ${LoadPhase.entries.joinToString { it.name.lowercase() }}: $v")
+        }
 
         /** [hostCallMicros] の既定（マイクロ秒） */
         const val DEFAULT_HOST_CALL_MICROS: Long = 100
@@ -468,6 +495,69 @@ internal data class HostCallStats(
                 "通知 / tick（ms） | Pre の区間 / tick（平均 / 最大 ms） | 打ち切った tick | 持ち越した台 / tick | 実行した件数 / tick（平均 / 最大） | " +
                 "1件の実効の重さ | 台ごとの件数（最小 / 最大） |\n" +
                 "| --- | --- | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: |\n"
+    }
+}
+
+/**
+ * 起動の段階の内訳（#1203。#1028・#1070 の一時の測りを常設にしたもの）。tick と秒は、測る台の電源を入れた tick（[LoadReport.powerOnMillis] の tick）から数える。
+ * 差（燃料・CPU 時間・読み込み）は、測る台の電源を入れる直前から全台がプロンプトを出した tick まで
+ *
+ * @property machines 測った台数（[prewarmSeconds] が 0 以上なら、先に起動した 1 台を除いた数）
+ * @property prewarmSeconds 先に起動した 1 台がプロンプトを出すまでの秒（[LoadSettings.prewarm]。しなければ -1）
+ * @property prewarmLoadCpuNanos 先に起動した 1 台のために実行ファイルを読み込んだ CPU 時間（しなければ 0）
+ * @property firstTick 最初の 1 台がプロンプトを出した tick（[firstSeconds] はその秒）
+ * @property halfTick 半分（切り上げ）の台がプロンプトを出した tick
+ * @property allTick 全台がプロンプトを出した tick（段階の終わりは 10 tick ごとに見るので、[PhaseResult.durationTicks] はこれ以上）
+ * @property firstFuelSeconds 使った燃料の合計が初めて増えた秒（最初の 1 台が実行を始めた時。初回の読み込みの終わりの目安。増えなければ -1）
+ * @property cpuNanos サーバーのプロセスの CPU 時間（全スレッド。取れなければ -1）
+ * @property loads 実行ファイルを実際に読み込んだ回数（`ProgramCache`。共有に当たった分は数えない）
+ * @property loadCpuNanos 読み込みに使ったコンパイル用のスレッドの CPU 時間（変換・挿入・パース・検証・コンパイル。ビルド時 AOT で減らせる分の目安）
+ * @property loadWallNanos 読み込みの経過時間の合計
+ * @property maxLoadCpuNanos サーバーが起動してから全台がそろうまでの、1 回の読み込みの CPU 時間の最大（先に起動した台の分も入る）
+ * @property fuel 燃料と許可の数え口の差（サーバー全体）
+ */
+internal data class BootTimeline(
+    val machines: Int,
+    val prewarmSeconds: Double,
+    val prewarmLoadCpuNanos: Long,
+    val firstTick: Int,
+    val firstSeconds: Double,
+    val halfTick: Int,
+    val halfSeconds: Double,
+    val allTick: Int,
+    val allSeconds: Double,
+    val firstFuelSeconds: Double,
+    val cpuNanos: Long,
+    val loads: Long,
+    val loadCpuNanos: Long,
+    val loadWallNanos: Long,
+    val maxLoadCpuNanos: Long,
+    val fuel: FuelCounts,
+) {
+    /** 報告の行（[LoadReport.toMarkdown]） */
+    fun describe(): String {
+        val sb = StringBuilder()
+        if (prewarmSeconds >= 0) {
+            sb.append(
+                String.format(
+                    Locale.ROOT, "- 先に 1 台を起動して同梱の WASM を読み込ませた（#1203）: プロンプトまで %.2f s、読み込みの CPU %.2f s\n",
+                    prewarmSeconds, prewarmLoadCpuNanos / 1e9,
+                ),
+            )
+        }
+        sb.append(
+            String.format(
+                Locale.ROOT,
+                "- 起動の内訳（#1203。%d 台）: 最初 / 半分 / 全台のプロンプト %d / %d / %d tick（%.2f / %.2f / %.2f s）、最初の燃料 %s、" +
+                    "プロセスの CPU %s、読み込み %d 回（コンパイル用のスレッドの CPU %.2f s、経過 %.2f s、1 回の最大 %.2f s）、1 台の燃料 %.0f\n",
+                machines, firstTick, halfTick, allTick, firstSeconds, halfSeconds, allSeconds,
+                if (firstFuelSeconds >= 0) String.format(Locale.ROOT, "%.2f s", firstFuelSeconds) else "-",
+                if (cpuNanos >= 0) String.format(Locale.ROOT, "%.1f s", cpuNanos / 1e9) else "-",
+                loads, loadCpuNanos / 1e9, loadWallNanos / 1e9, maxLoadCpuNanos / 1e9, if (machines > 0) fuel.consumed.toDouble() / machines else 0.0,
+            ),
+        )
+        sb.append("  - 燃料の数え口（電源を入れてから全台がそろうまで）: ").append(fuel).append('\n')
+        return sb.toString()
     }
 }
 
@@ -861,6 +951,8 @@ internal class LoadReport(
     val powerOffMultiMillis: Double = -1.0,
     /** GC の負荷試験の回の条件（#1063。その回でなければ `null`） */
     val gcInfo: GcRunInfo? = null,
+    /** 起動の段階の内訳（#1203。起動の段階を終えていなければ `null`） */
+    val boot: BootTimeline? = null,
 ) {
     fun phase(phase: LoadPhase): PhaseResult = phases.first { it.phase == phase }
 
@@ -961,6 +1053,7 @@ internal class LoadReport(
             sb.append(String.format(Locale.ROOT, "、1台に %d 本の台の電源を切る: %.1f ms", s.computeProcesses, powerOffMultiMillis))
         }
         sb.append("（それぞれ 1 tick の中）\n")
+        boot?.let { sb.append(it.describe()) }
         sb.append(String.format(Locale.ROOT, "- 出力させる台が全部、画面に出すまで: %d tick（ここから「一部が出力し続ける」を測る）\n", outputWaitTicks))
         sb.append(
             String.format(
@@ -1328,6 +1421,22 @@ internal class LoadRun(
 
     private var placeMillis = 0.0
     private var powerOnMillis = 0.0
+
+    /** 起動の段階の内訳（#1203）。測る台の電源を入れるまで `null` */
+    private var bootProbe: BootProbe? = null
+
+    /** 測る台の電源を入れたときの段階の中の tick（[LoadSettings.prewarm] でなければ 0） */
+    private var bootTickOffset = 0
+
+    /** 全台がそろったときの起動の内訳（[LoadReport.boot]） */
+    private var bootTimeline: BootTimeline? = null
+
+    /** [LoadSettings.prewarm] の、先に起動した 1 台の電源を入れた時刻・プロンプトまでの秒（しなければ -1）・読み込みの CPU 時間 */
+    private var prewarmStartNanos = 0L
+    private var prewarmSeconds = -1.0
+    private var prewarmLoadCpu0 = 0L
+    private var prewarmLoadCpu = 0L
+
     private var powerOffMillis = 0.0
 
     /** [LoadReport.powerOffMultiMillis] */
@@ -1691,7 +1800,8 @@ internal class LoadRun(
         val store = WorldMachineSaves.current
         longTicks += LongTick(
             phase = p,
-            phaseTick = phaseTick,
+            // 起動の段階は、測る台の電源を入れた tick から数える（先に起動した 1 台を待った分を引く。#1203）
+            phaseTick = phaseTick - (if (p == LoadPhase.BOOT) bootTickOffset else 0),
             wallMillis = System.currentTimeMillis(),
             uptimeMillis = runtime.uptime,
             tickStartNanos = tickStart,
@@ -1860,7 +1970,14 @@ internal class LoadRun(
     }
 
     /** 段階の順番。計算・出力させる台がなければ、その段階は飛ばす */
-    private val sequence: List<LoadPhase> = if (gcMode) {
+    private val sequence: List<LoadPhase> = fullSequence().let { all ->
+        // -PloadTestStopAfter（#1203）: その段階で終える（この回で動かない段階なら、黙って全部を回さずに落とす）
+        val stop = settings.stopAfter ?: return@let all
+        require(stop in all) { "-PloadTestStopAfter=${stop.name.lowercase()} is not a phase of this run: ${all.joinToString { it.name.lowercase() }}" }
+        all.subList(0, all.indexOf(stop) + 1)
+    }
+
+    private fun fullSequence(): List<LoadPhase> = if (gcMode) {
         // GC の負荷試験（#1063）: GC の段階と、燃料 1 あたりの CPU 時間を比べる計算の段階で終える。GC のオブジェクトは状態の保存を
         // またがない（ADR 0048）ので、自動保存・アンロード・復元には進まない（GC の台を残すと、保存の写しの中で殺されて数が変わる）
         buildList {
@@ -1916,20 +2033,166 @@ internal class LoadRun(
         if (i < sequence.size) enter(sequence[i]) else done()
     }
 
-    private fun boot() {
-        if (phaseTick % 10 != 0) return
-        sampleKernelThreads()
-        var waiting = 0
+    /** [i] 番目の台の電源を入れる */
+    private fun powerOn(i: Int) {
+        val case = computers[i].case
+        if (case.pressPowerButton() != ComputerStatus.RUNNING) fail("computer #$i did not turn on: ${case.computer.status}")
+    }
+
+    /**
+     * 起動の段階で測る台（[LoadSettings.prewarm] なら先頭の 1 台を除いた全台）の電源を 1 tick で入れ、起動の内訳（[BootProbe]）を測りはじめる。
+     * 起動は、電源を入れた次の tick から終わるまでを全部測る
+     */
+    private fun powerOnMeasured() {
+        val from = if (settings.prewarm) 1 else 0
+        bootTickOffset = phaseTick
+        bootProbe = BootProbe(settings.count - from)
+        val t0 = System.nanoTime()
+        for (i in from until settings.count) powerOn(i)
+        powerOnMillis = (System.nanoTime() - t0) / 1e6
         for (c in computers) {
-            if (!c.ready) c.ready = hasPrompt(c.screen.text, settings.os.prompt)
-            if (!c.ready) waiting++
+            if (c.case.wiring.connectedScreen !== c.screen || c.case.wiring.connectedKeyboard !== c.keyboard) {
+                fail("computer at ${c.case.blockPos} is not wired to its own screen and keyboard")
+            }
         }
+        val wired = (if (settings.devicesEvery > 0) computers.indices.step(settings.devicesEvery).toSet() else emptySet()) +
+            computers.indices.filter(::isCaller)
+        for (i in wired.sorted()) {
+            if (computers[i].case.wiring.connected.none { it is ExternalDeviceHolder<*> }) {
+                fail("computer #$i is not wired to the test device next to it (is kibicomputers.dev.testDevices set?)")
+            }
+        }
+        recording = true
+    }
+
+    /**
+     * [LoadSettings.prewarm]（#1203）: 先に起動した先頭の 1 台がプロンプトを出すまで待ち（測らない）、出たら残りの電源を入れる。
+     * 段階の秒・tick・長い tick の記録は、残りの電源を入れた tick から数え直す
+     */
+    private fun prewarm() {
+        val c = computers[0]
+        if (!hasPrompt(c.screen.text, settings.os.prompt)) {
+            if (phaseTick >= settings.bootTimeoutTicks) fail("the prewarm computer did not show the prompt within ${settings.bootTimeoutTicks} ticks: ${lines(c.screen.text)}")
+            return
+        }
+        c.ready = true
+        prewarmSeconds = (System.nanoTime() - prewarmStartNanos) / 1e9
+        prewarmLoadCpu = (ServerMachines.current?.scheduler?.programLoadCpuNanosTotal ?: 0L) - prewarmLoadCpu0
+        phaseStartNanos = System.nanoTime()
+        sampleCount = 0
+        longTicks.clear()
+        longTickCount = 0
+        sectionMarks.fill(0)
+        threads.resetPeakThreadCount()
+        peakKernelThreads = 0
+        peakPhaseKernelThreads = 0
+        powerOnMeasured()
+    }
+
+    private fun boot() {
+        val probe = bootProbe ?: return prewarm()
+        val t = phaseTick - bootTickOffset
+        // 最初の 1 台・半分・全台は毎 tick 見る（まだプロンプトを出していない台だけ）。段階の終わりは今までどおり 10 tick ごとに見る
+        if (probe.observe()) {
+            for (c in computers) {
+                if (!c.ready && hasPrompt(c.screen.text, settings.os.prompt)) {
+                    c.ready = true
+                    probe.ready(t)
+                }
+            }
+        }
+        if (t % 10 != 0) return
+        sampleKernelThreads()
+        val waiting = computers.count { !it.ready }
         if (waiting == 0) {
+            bootTimeline = probe.timeline(prewarmSeconds, prewarmLoadCpu)
             next(LoadPhase.BOOT)
-        } else if (phaseTick >= settings.bootTimeoutTicks) {
+        } else if (t >= settings.bootTimeoutTicks) {
             val c = computers.first { !it.ready }
             fail("$waiting of ${settings.count} computers did not show the prompt within ${settings.bootTimeoutTicks} ticks: ${lines(c.screen.text)}")
         }
+    }
+
+    /**
+     * 起動の段階の内訳を数える（#1203。[BootTimeline]）。作ったときに数え口を読み、[machines] 台がそろった tick で差を取る。
+     * 燃料と CPU 時間は、全台がそろった tick（段階の終わりの 10 tick ごとの判定や、スレッドの数え・検証より前）で読む
+     */
+    private inner class BootProbe(private val machines: Int) {
+        private val startNanos = System.nanoTime()
+        private val fuel0 = FuelCounts.current()
+        private val cpu0 = osBean?.processCpuTime ?: -1
+        private val scheduler0 = ServerMachines.current?.scheduler
+        private val loads0 = scheduler0?.programLoadCount ?: 0L
+        private val loadCpu0 = scheduler0?.programLoadCpuNanosTotal ?: 0L
+        private val loadWall0 = scheduler0?.programLoadWallNanosTotal ?: 0L
+        private var readyCount = 0
+        private var firstTick = -1
+        private var firstSeconds = 0.0
+        private var halfTick = -1
+        private var halfSeconds = 0.0
+        private var allTick = -1
+        private var allSeconds = 0.0
+        private var firstFuelSeconds = -1.0
+        private var endFuel = FuelCounts.ZERO
+        private var endCpu = -1L
+        private var endLoads = 0L
+        private var endLoadCpu = 0L
+        private var endLoadWall = 0L
+        private var endMaxLoadCpu = 0L
+
+        private fun seconds() = (System.nanoTime() - startNanos) / 1e9
+
+        /** 毎 tick 呼ぶ。まだそろっていなければ `true`（呼んだ側が、プロンプトを出した台ごとに [ready] を呼ぶ） */
+        fun observe(): Boolean {
+            if (firstFuelSeconds < 0 && (ServerMachines.current?.scheduler?.fuelConsumedTotal ?: 0L) > fuel0.consumed) firstFuelSeconds = seconds()
+            return allTick < 0
+        }
+
+        /** 台が 1 台プロンプトを出した（tick [t]） */
+        fun ready(t: Int) {
+            readyCount++
+            if (readyCount == 1) {
+                firstTick = t
+                firstSeconds = seconds()
+            }
+            if (readyCount == (machines + 1) / 2) {
+                halfTick = t
+                halfSeconds = seconds()
+            }
+            if (readyCount == machines) {
+                allTick = t
+                allSeconds = seconds()
+                endFuel = FuelCounts.current()
+                endCpu = osBean?.processCpuTime ?: -1
+                ServerMachines.current?.scheduler?.let {
+                    endLoads = it.programLoadCount
+                    endLoadCpu = it.programLoadCpuNanosTotal
+                    endLoadWall = it.programLoadWallNanosTotal
+                    endMaxLoadCpu = it.programLoadMaxCpuNanos
+                }
+            }
+        }
+
+        /** 全台がそろった後の内訳 */
+        fun timeline(prewarmSeconds: Double, prewarmLoadCpuNanos: Long): BootTimeline =
+            BootTimeline(
+                machines = machines,
+                prewarmSeconds = prewarmSeconds,
+                prewarmLoadCpuNanos = prewarmLoadCpuNanos,
+                firstTick = firstTick,
+                firstSeconds = firstSeconds,
+                halfTick = halfTick,
+                halfSeconds = halfSeconds,
+                allTick = allTick,
+                allSeconds = allSeconds,
+                firstFuelSeconds = firstFuelSeconds,
+                cpuNanos = if (cpu0 >= 0 && endCpu >= 0) endCpu - cpu0 else -1,
+                loads = endLoads - loads0,
+                loadCpuNanos = endLoadCpu - loadCpu0,
+                loadWallNanos = endLoadWall - loadWall0,
+                maxLoadCpuNanos = endMaxLoadCpu,
+                fuel = endFuel - fuel0,
+            )
     }
 
     private fun autosave() {
@@ -2574,28 +2837,18 @@ internal class LoadRun(
                 placeMillis = (System.nanoTime() - t0) / 1e6
             }
             LoadPhase.BOOT -> {
-                val t0 = System.nanoTime()
                 for (i in 0 until settings.count) {
                     val pos = LoadGameTests.Layout.casePos(i, columns)
-                    val case = helper.getBlockEntity<CaseBlockEntity>(pos)
-                    if (case.pressPowerButton() != ComputerStatus.RUNNING) fail("computer #$i did not turn on: ${case.computer.status}")
-                    computers += Computer(case, helper.getBlockEntity(pos.above()), helper.getBlockEntity(pos.south()))
+                    computers += Computer(helper.getBlockEntity(pos), helper.getBlockEntity(pos.above()), helper.getBlockEntity(pos.south()))
                 }
-                powerOnMillis = (System.nanoTime() - t0) / 1e6
-                for (c in computers) {
-                    if (c.case.wiring.connectedScreen !== c.screen || c.case.wiring.connectedKeyboard !== c.keyboard) {
-                        fail("computer at ${c.case.blockPos} is not wired to its own screen and keyboard")
-                    }
+                if (settings.prewarm) {
+                    // 先に 1 台だけ起動し、プロンプトが出てから残りの電源を入れる（#1203。boot() の prewarm()）。待つ間は測らない
+                    prewarmLoadCpu0 = ServerMachines.current?.scheduler?.programLoadCpuNanosTotal ?: 0L
+                    prewarmStartNanos = System.nanoTime()
+                    powerOn(0)
+                } else {
+                    powerOnMeasured()
                 }
-                val wired = (if (settings.devicesEvery > 0) computers.indices.step(settings.devicesEvery).toSet() else emptySet()) +
-                    computers.indices.filter(::isCaller)
-                for (i in wired.sorted()) {
-                    if (computers[i].case.wiring.connected.none { it is ExternalDeviceHolder<*> }) {
-                        fail("computer #$i is not wired to the test device next to it (is kibicomputers.dev.testDevices set?)")
-                    }
-                }
-                // 起動は、電源を入れた次の tick から終わるまでを全部測る
-                recording = true
             }
             LoadPhase.AUTOSAVE -> {
                 ServerMachines.Stats.reset()
@@ -2905,7 +3158,7 @@ internal class LoadRun(
             peakJvmThreads = threads.peakThreadCount,
             heapUsedBytes = heapAfterGc(),
             sentBytes = sentBytes,
-            durationTicks = phaseTick + 1,
+            durationTicks = phaseTick + 1 - (if (p == LoadPhase.BOOT) bootTickOffset else 0),
             wallSeconds = wall,
             kernelThreadNames = names,
             longTicks = longTicks.toList(),
@@ -2947,6 +3200,7 @@ internal class LoadRun(
             restoreResult,
             fuelPerTick = reportFuelPerTick, fuelSlice = reportFuelSlice, powerOffMultiMillis = powerOffMultiMillis,
             gcInfo = gcInfo,
+            boot = bootTimeline,
         )
         cleanUp()
         onDone(report)
