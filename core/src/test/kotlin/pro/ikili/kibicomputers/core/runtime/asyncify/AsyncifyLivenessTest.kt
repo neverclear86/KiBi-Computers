@@ -737,6 +737,54 @@ class AsyncifyLivenessTest {
     }
 
     @Test
+    fun `参照が取られうる関数の null を許さない exnref の引数は、待ち点の後で死んでいても段1で断られ、段2で読み込める`() {
+        // 型を替えていない関数の null を許さない引数は、巻き戻しの出口で null を入れられない（#1151 の印の方式は exnref に当てはまらない。#1152 の残る制約）。
+        // $f は elem declare で参照が取られうるので、引数の型を替えられない。引数 $e は入口の燃料の確かめと止まりうる import の呼び出しをまたいで生きる
+        val wasm = WitTool.wat(
+            """
+            (module
+              (type ${'$'}v_i (func (result i32)))
+              (import "w" "wait" (func ${'$'}wait (type ${'$'}v_i)))
+              (tag ${'$'}t)
+              (elem declare func ${'$'}f)
+              (func ${'$'}f (param ${'$'}e (ref exn)) (result i32)
+                (call ${'$'}wait) (drop (local.get ${'$'}e)) (loop) (i32.const 7) i32.add)
+              (func (export "run") (result i32)
+                (drop (ref.func ${'$'}f)) (call ${'$'}wait) (i32.const 7) i32.add))
+            """.trimIndent(),
+        )
+        EndiveRuntime().load(wasm)
+        val e = assertThrows<AsyncifyUnsupported> { transformStage1(wasm) }
+        assertTrue(e.message!!.contains("null を許さない exnref を、燃料切れで止まりうる待ち点をまたいで持つ"), e.message)
+        val program = Program.loadMetered(EndiveRuntime(), wasm, null, setOf("w.wait"))
+        assertEquals(false, program.fuelYield)
+        assertTrue(program.fuelYieldRejection?.contains("null を許さない exnref を、燃料切れで止まりうる待ち点をまたいで持つ") == true, program.fuelYieldRejection)
+        assertEquals(48L, runMetered(program.module).first)
+    }
+
+    @Test
+    fun `死んでいる参照の集合が上限を超えた関数の exnref は、死んでいても段1で断られ、上限の内なら段1で読み込める`() {
+        // 待ち点ごとの死んでいる参照の集合（#1092）の大きさの和が DEAD_REFS_LIMIT（2,048）を超えると、巻き戻しの出口で null にする出力を作らない
+        // （deadRefs が null）ので、exnref を null にできない。同じ形で、anyref のローカルを増やしただけの差で比べる
+        fun shape(extra: Int) = exnModule(
+            "(local ${(1..extra).joinToString(" ") { "anyref" }}) " +
+                "$makeExn (local.set ${'$'}e) (call ${'$'}wait) (drop (local.get ${'$'}e)) " +
+                (1..extra).joinToString(" ") { "(drop (local.get $it))" } +
+                " (loop) (i32.const 7) i32.add",
+        )
+        val small = shape(10)
+        EndiveRuntime().load(small)
+        assertNull(WitTool.validate(transformStage1(small).bytes))
+        val big = shape(2_100)
+        EndiveRuntime().load(big)
+        val e = assertThrows<AsyncifyUnsupported> { transformStage1(big) }
+        assertTrue(e.message!!.contains("null を許さない exnref を、燃料切れで止まりうる待ち点をまたいで持つ"), e.message)
+        val program = Program.loadMetered(EndiveRuntime(), big, null, setOf("w.wait"))
+        assertEquals(false, program.fuelYield)
+        assertEquals(48L, runMetered(program.module).first)
+    }
+
+    @Test
     fun `関数の参照を持ったまま待ってからcall_ref以外に渡す形は、今までどおり変換する`() {
         // i32.const 0; ref.func; 待ち点; table.set。(ref $t) の一時ローカルのままで検証に通る（巻き戻せば、関数の参照を番号で退避する。#1090）
         val wasm = callRefModule(
