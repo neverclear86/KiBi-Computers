@@ -8,6 +8,7 @@ import pro.ikili.kibicomputers.core.kernel.wait.WaitSet
 import pro.ikili.kibicomputers.core.runtime.WasmFuelHandler
 import pro.ikili.kibicomputers.core.runtime.WasmInstance
 import pro.ikili.kibicomputers.core.runtime.component.link.LinkedComponent
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.Condition
 
 /**
@@ -18,9 +19,32 @@ import java.util.concurrent.locks.Condition
 internal class ProcessRuntime(
     val machine: Machine,
     val process: Process,
-    val program: Program,
-    val driver: ProcessDriver,
+    program: Program,
+    driver: ProcessDriver,
 ) {
+    @Volatile
+    private var programRef: Program? = program
+
+    @Volatile
+    private var driverRef: ProcessDriver? = driver
+
+    /** 動かす実行ファイル。[dropCode] の後（終わったプロセス）は読めない */
+    val program: Program get() = checkNotNull(programRef) { "命令の列を手放した後のプロセスの program を読んだ（pid ${process.pid}）" }
+
+    /** プロセスのドライバー。[dropCode] の後（終わったプロセス）は読めない */
+    val driver: ProcessDriver get() = checkNotNull(driverRef) { "命令の列を手放した後のプロセスの driver を読んだ（pid ${process.pid}）" }
+
+    /**
+     * 勘定に数えていない（[retainedCodeCharged] が立っていない）重い [Program]（[Program.retainedCodeBytes] が正）を持ったまま、
+     * 終わったプロセス（断られた子、最初のインスタンスを作る前に kill された子）が、ゾンビとして表に残る間、命令の列を生かし続けないよう、
+     * [program] とドライバー（これも同じモジュールを持つ）への参照を切る（#1164）。終わった後のプロセスは、どちらも読まない。
+     * 勘定に数えているものは、返すまで持ち続けるのでこれを呼ばない。カーネルロックの中、終わりの片付けの最後で呼ぶ
+     */
+    fun dropCode() {
+        programRef = null
+        driverRef = null
+    }
+
     val pid: Int get() = process.pid
 
     /** 今このプロセスを動かしているスレッド（専用スレッド、または step を動かしているワーカー）。カーネルロックの中で書く */
@@ -194,6 +218,13 @@ internal class ProcessRuntime(
     var fuelUnwindRemaining: Long = 0
 
     /**
+     * 巻き戻しで退避したフレームが知らせた、次の巻き直しの型の比べの燃料の和（#1155。`WasmAsyncStack.rewindCost`）。WASM を動かしている
+     * スレッドだけが読み書きする（フレームごとにカーネルロックを取らない）。待ち点に着いたとき（`ProcessRunner.drive`）に取り出して 0 に戻し、
+     * マシンの燃料から借りとして引く。保存の対象ではない（巻き戻すたびに、巻き直しの前に引き終える）
+     */
+    var rewindCost: Long = 0
+
+    /**
      * [fuelUnwound] を立てたとき、マシンの燃料がまだ残っていた（燃料切れでなく、譲るための巻き戻し）。数え口を分けるだけ（#47）。
      * 巻き戻しの費用を引いた後に 0 以下になったら、燃料切れとして数える（[fuelUnwound] の後始末のところで決める）
      */
@@ -246,6 +277,21 @@ internal class ProcessRuntime(
      */
     @Volatile
     var instantiateRefusedMemory: Boolean = false
+
+    /**
+     * [program] の命令の列（[Program.retainedCodeBytes]）を、サーバー全体の勘定（`MachineScheduler.retainedCode`）に数えている（#1164）。
+     * 最初のインスタンスを作る前に立て、プロセスがゾンビを含めてマシンの表（`Machine.runtimes`）から外れるとき（刈り取り・次の起動・
+     * マシンの close）か、表に入らずに捨てる復元のとき（`PreparedRestore.discard`）に、`compareAndSet` で 1 回だけ下ろして返す
+     * （勘定に数えたゾンビは [program] を持ち続けるので、終わったときには返さない。数えていない重いものは終わりで [dropCode] が参照を切る）
+     */
+    val retainedCodeCharged: AtomicBoolean = AtomicBoolean()
+
+    /**
+     * 最初のインスタンスを作る前に、命令の列のサーバー全体の上限（#1164）で断られた。この後の [pro.ikili.kibicomputers.core.runtime.WasmLinkException] の
+     * 異常終了は、どの上限に当たったかを書いたメモリ不足にする
+     */
+    @Volatile
+    var retainedCodeRefused: Boolean = false
 
     /** このプロセスの燃料切れの処理（カーネルが作る） */
     lateinit var fuelHandler: WasmFuelHandler

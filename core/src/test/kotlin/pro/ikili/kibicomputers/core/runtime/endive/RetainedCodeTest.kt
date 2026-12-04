@@ -132,13 +132,35 @@ class RetainedCodeTest {
     }
 
     @Test
-    fun `ProgramCacheは、バイト数では収まってもインタプリタの命令の列が重いものを1つしか持たない`() {
+    fun `ProgramCacheは、バイト数では収まってもインタプリタの命令の列が重いものを強い参照で持たない`() {
         val bytes = simdModule(drops = 1000)
         val program = Program.load(EndiveRuntime(), bytes)
         val direct = Executor { it.run() }
         // バイト数だけなら 10 個収まる上限
         val cache = ProgramCache(100, bytes.size * 10L, direct)
         (1..2).forEach { n -> cache.load(1, "simd-$n".toByteArray(), false, emptySet()) { program }.get() }
+        // 1 つで上限を超えるものは、最新の 1 つでも強い参照で持たない（#1164。使っている間はサーバー全体の勘定に数える）
+        assertEquals(0, cache.retainedCount)
+        assertEquals(program.module.retainedCodeBytes, program.retainedCodeBytes)
+    }
+
+    @Test
+    fun `ProgramCacheは、持たない重いものが来ても、表に入っているほかのものを追い出さない`() {
+        val heavyBytes = simdModule(drops = 1000)
+        val heavy = Program.load(EndiveRuntime(), heavyBytes)
+        val light = Program.load(EndiveRuntime(), simdModule())
+        val direct = Executor { it.run() }
+        val cache = ProgramCache(100, heavyBytes.size * 10L, direct)
+        assertTrue(light.cacheWeight < heavyBytes.size * 10L && heavy.cacheWeight > heavyBytes.size * 10L, "${light.cacheWeight} ${heavy.cacheWeight}")
+        cache.load(1, "light".toByteArray(), false, emptySet()) { light }.get()
+        assertEquals(1, cache.retainedCount)
+        // 重いものは弱い参照の表にだけ入り、軽いものは強い参照のまま残る
+        cache.load(1, "heavy".toByteArray(), false, emptySet()) { heavy }.get()
+        assertEquals(1, cache.retainedCount)
+        val reloaded = cache.load(1, "light".toByteArray(), false, emptySet()) { error("読み込み直した") }.get()
+        assertTrue(reloaded === light)
+        // 重いものを使っている間に弱い参照で当たって、もう一度持とうとしても、同じ
+        cache.load(1, "heavy".toByteArray(), false, emptySet()) { error("読み込み直した") }.get()
         assertEquals(1, cache.retainedCount)
     }
 
@@ -155,6 +177,9 @@ class RetainedCodeTest {
         val p = ComponentProgram.load(EndiveRuntime(), WitTool.wat(text), ComponentHost.NONE, metered = true)
         val retained = p.plan.modules.sumOf { it.retainedCodeBytes }
         assertTrue(retained >= 1000 * DROP_PAIR, "$retained")
+        // サーバー全体の勘定に数える値（#1164）は、中の core モジュールの合計
+        assertEquals(retained, p.retainedCodeBytes)
+        assertEquals(retained, Program.component(p).retainedCodeBytes)
         // 残りは、ランタイムに渡したバイト数（正）
         val bytes = p.cacheWeight - ComponentProgram.weightOf(retained, p.plan)
         assertTrue(bytes > 0 && bytes < retained, "${p.cacheWeight} $retained")
@@ -165,6 +190,7 @@ class RetainedCodeTest {
         val lua = requireNotNull(javaClass.getResourceAsStream("/kibicomputers/wasm/lua.wasm")) { "lua.wasm がない" }.use { it.readBytes() }
         val program = SharedPrograms.loadMetered(lua, WasiP1.WAIT_IMPORTS)
         assertEquals(0L, program.module.retainedCodeBytes)
+        assertEquals(0L, program.retainedCodeBytes, "lua.wasm はサーバー全体の勘定（#1164）に触らない")
         assertEquals(lua.size.toLong(), program.cacheWeight)
     }
 
@@ -185,6 +211,7 @@ class RetainedCodeTest {
         for ((name, b) in commands) {
             val program = SharedPrograms.loadMetered(b, WasiP1.WAIT_IMPORTS)
             assertEquals(0L, program.module.retainedCodeBytes, name)
+            assertEquals(0L, program.retainedCodeBytes, name)
             assertEquals(b.size.toLong(), program.cacheWeight, name)
         }
     }

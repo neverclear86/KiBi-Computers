@@ -41,8 +41,14 @@ internal fun memoryLimitText(serverRefused: Boolean, limitBytes: Long): String =
 internal fun outOfMemoryReason(limit: String): String = "out of memory ($limit)"
 
 /**
+ * 使われている間のプログラムが持ち続ける命令の列の、サーバー全体の上限か 1 台あたりの上限（#1164。`MachineScheduler.retainedCode`）で、最初のインスタンスを
+ * 作るのを断ったときの、当たった上限の部分（RAM の上限・サーバー全体の RAM の上限と取り違えないように）
+ */
+internal const val RETAINED_CODE_LIMIT_TEXT: String = "interpreter code limit reached"
+
+/**
  * インスタンスを作る間に RAM の上限で確保を断られて、プロセスを作れなかったときの理由（#48）。
- * 例: `cannot instantiate module (out of memory, RAM limit 128 KiB)`。[limit] は [memoryLimitText] の文
+ * 例: `cannot instantiate module (out of memory, RAM limit 128 KiB)`。[limit] は [memoryLimitText] の文か、命令の列の上限（#1164）なら [RETAINED_CODE_LIMIT_TEXT]
  */
 internal fun instantiateOutOfMemoryReason(limit: String): String = "cannot instantiate module (out of memory, $limit)"
 

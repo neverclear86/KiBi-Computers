@@ -11,6 +11,7 @@ import pro.ikili.kibicomputers.core.kernel.sched.FairShareGroup
 import pro.ikili.kibicomputers.core.kernel.sched.GcRecountHeapBudget
 import pro.ikili.kibicomputers.core.kernel.sched.KernelThread
 import pro.ikili.kibicomputers.core.kernel.sched.PermitPool
+import pro.ikili.kibicomputers.core.kernel.sched.RetainedCodeBudget
 import pro.ikili.kibicomputers.core.kernel.sched.WorkerPool
 import pro.ikili.kibicomputers.core.kernel.time.ExecutorTimerService
 import pro.ikili.kibicomputers.core.kernel.time.TimerService
@@ -261,6 +262,18 @@ public class MachineScheduler private constructor(
     /** 燃料切れで巻き戻したときに、マシンの燃料から引いた巻き戻し・巻き直しの費用の合計（数え口。#740。[fuelConsumed] にも含む） */
     internal val fuelUnwindCost = AtomicLong()
 
+    /**
+     * 巻き戻すときに、マシンの燃料から引いた巻き直しの型の比べの燃料の合計（数え口。#1155。[fuelConsumed] にも含む）。燃料切れと入出力の待ちの
+     * 両方の巻き戻しで数える。[fuelUnwindCost]（退避した値の数 × `ASYNC_VALUE`）とは別に数える
+     */
+    internal val rewindCompareFuel = AtomicLong()
+
+    /**
+     * 入出力の待ちで条件が最初からそろっていたが、巻き直しの型の比べの燃料を引いた後のマシンの燃料が 0 以下だったので、巻き直さずに
+     * 燃料待ちの列へ並んだ回数（数え口。#1155）。燃料が正に戻ってから巻き直す（燃料切れの巻き戻しと同じ）
+     */
+    internal val rewindCompareParks = AtomicLong()
+
     /** 待ち点で GC のオブジェクトの勘定を生きている量で数え直した回数（数え口。#1002。下がらなかった・途中でやめたものも数える） */
     internal val gcRecounts = AtomicLong()
 
@@ -314,6 +327,26 @@ public class MachineScheduler private constructor(
      * テストは [KernelTestHooks.gcRecountHeapLimit] で差し替える
      */
     internal val gcRecountHeap = GcRecountHeapBudget(limit = { hooks.gcRecountHeapLimit ?: (Runtime.getRuntime().maxMemory() / 8) })
+
+    /**
+     * 使われている間のプログラムが持ち続ける命令の列（`Program.retainedCodeBytes`。インタプリタで動く関数の本体）の、サーバー全体の上限（#1164）。
+     * 既定は最大ヒープの 1/8（仮の値で、確定は #251）。プロセスの最初のインスタンスを作る前に数え、プロセスがマシンの表から外れるときに返す。
+     * 1 台（持ち主）あたりの上限は、その 1/4（仮の値で、確定は #251）: 1 台が別々の重いプログラムでサーバー全体の枠を埋め、ほかの全台が
+     * 重いプログラムを動かせなくなることを防ぐ。テストは [KernelTestHooks.retainedCodeLimit]・[KernelTestHooks.retainedCodeOwnerLimit] で差し替える
+     */
+    internal val retainedCode = RetainedCodeBudget(
+        limit = { hooks.retainedCodeLimit ?: (Runtime.getRuntime().maxMemory() / 8) },
+        ownerLimit = { hooks.retainedCodeOwnerLimit ?: ((hooks.retainedCodeLimit ?: (Runtime.getRuntime().maxMemory() / 8)) / 4) },
+    )
+
+    /** [retainedCode] に今数えているバイト数（接続層の負荷試験が読む。#1164） */
+    public val retainedCodeBytesNow: Long get() = retainedCode.bytesNow
+
+    /** [retainedCode] の上限で、最初のインスタンスを作るのを断った回数の累計（接続層の負荷試験が読む。#1164） */
+    public val retainedCodeRefusalCount: Long get() = retainedCode.refusalCount
+
+    /** 前に読んでからの、[retainedCode] に数えたバイト数の最大を読み、今の値に戻す（接続層の負荷試験が読む。#1164） */
+    public fun takeRetainedCodeMaxBytes(): Long = retainedCode.takeMaxBytes()
 
     /** 数え直しの区切りの数（数え口。#1095。区切らずに終わった数え直しは 1 つ） */
     internal val gcRecountSlices = AtomicLong()
