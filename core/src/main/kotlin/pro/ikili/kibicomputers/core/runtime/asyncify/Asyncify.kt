@@ -30,6 +30,7 @@ import java.io.ByteArrayOutputStream
  * 待ち点をまたぐ関数の参照（`ref.func` の値も）は、正確な型の一時ローカルに移して変換し（#1059）、巻き戻しでは関数の番号をホストの i64 の並びに退避する（#1090）。
  * 止まりうる関数への末尾呼び出し（`return_call_ref` も）は、今までどおり断る。
  * 燃料切れも待ち点にする変換（段1）では、null を許さない exnref を退避するローカルがあれば断る（燃料切れのたびに trap しうる。段2 に落とす）。
+ * ただし、燃料切れで巻き戻りうる待ち点のすべてで死んでいて、巻き戻しの出口で null にされる元のローカルなら断らない（#1152）。
  */
 internal class AsyncifyUnsupported(message: String) : RuntimeException(message)
 
@@ -1625,16 +1626,19 @@ private class Transformer(
                     else -> i in savedTemps
                 }
             }
+            val isSaved = BooleanArray(localTypes.size).also { a -> saved.forEach { a[it] = true } }
+            val deadRefs = if (live == null) null else deadRefsAtSites(refLive, isSaved)
             // 燃料切れも待ち点にする変換（段1）では、null を許さない exnref（退避できない）を退避するローカルがあると、燃料切れで
             // 巻き戻すたびに trap しうるので断り、燃料切れを待ち点にしない読み込み（段2）に落とす（#1059。入力待ちだけなら、
-            // 実際にその待ち点で巻き戻したときだけ trap する）。関数の参照は退避できるようになった（#1090）ので、ここでは断らない
+            // 実際にその待ち点で巻き戻したときだけ trap する）。関数の参照は退避できるようになった（#1090）ので、ここでは断らない。
+            // 燃料切れで巻き戻りうる待ち点のすべてで死んでいて、巻き戻しの出口で null にされる（#1092）なら断らない（#1152。[clearedAtFuelSites]）
             if (yieldFunc >= 0) {
-                saved.firstOrNull { isNonNull(localTypes[it]) && !storesRef(localTypes[it]) && !storesFunc(localTypes[it]) }?.let {
+                saved.firstOrNull {
+                    isNonNull(localTypes[it]) && !storesRef(localTypes[it]) && !storesFunc(localTypes[it]) && !clearedAtFuelSites(it, refLive, deadRefs)
+                }?.let {
                     throw AsyncifyUnsupported("null を許さない exnref を、燃料切れで止まりうる待ち点をまたいで持つことには対応していない（exnref は退避できず、巻き戻しで trap する）")
                 }
             }
-            val isSaved = BooleanArray(localTypes.size).also { a -> saved.forEach { a[it] = true } }
-            val deadRefs = if (live == null) null else deadRefsAtSites(refLive, isSaved)
             // 死んでいる待ち点のある、null を許さない引数ごとの印のローカル（#1151。i32）。巻き戻しの出口で 1 にし、積む側がそれを見て印 0 を積む。
             // [saved]・[isSaved] を作った後に足すので退避しない。巻き戻しの出口でしか書かないので、呼び出しのフレームごとに既定の 0 から始まる
             val deadFlag = HashMap<Int, Int>()
@@ -1783,6 +1787,30 @@ private class Transformer(
             dummies(out, sig.results)
             out.u8(0x0B)
             return siteCount to saved.size
+        }
+
+        /**
+         * 退避するローカル [x] が、燃料切れで巻き戻りうる待ち点のすべてで、巻き戻しの出口で null にされるか（#1152。段1 の exnref の断りを緩める）。
+         * 燃料切れで巻き戻りうる待ち点は、止まりうる import への直接の `call` 以外のすべて: 燃料切れの呼び出し（畳んだ確かめの中のものも）と、
+         * 定義済みの関数への `call`・`call_indirect`・`call_ref`（呼ばれた側の中の燃料切れで巻き戻りうる）。止まりうる import は、ホストが
+         * 入力待ちでだけ巻き戻す（燃料切れの巻き戻しは `kibi.async_fuel` からしか始まらない）ので、段2 と同じく、実際にそこで巻き戻したときだけ trap する。
+         * null にされるのは、元のローカル（一時ローカルは待ち点ごとの生存を持たない）で、null を入れられる（型を替えていない関数の
+         * null を許さない引数でない）もので、[deadRefs] がある（上限を超えていない）ときに、その待ち点の生存の値があって死んでいるもの
+         * （[deadRefsAtSites] は、生存の値のある待ち点で死んでいる、退避する候補をすべて入れる）
+         */
+        private fun clearedAtFuelSites(x: Int, refLive: RefLiveness?, deadRefs: DeadRefs?): Boolean {
+            if (x >= origLocals || isNonNullParam(x) || deadRefs == null) return false
+            val at = refLive?.at ?: return false
+            val j = refLive.cand.binarySearch(x)
+            if (j < 0) return false
+            for (k in siteIns.indices) {
+                if ((k and 0x3FF) == 0x3FF) checkpoint()
+                val ins = siteIns[k]
+                if (ins.opcode() == OpCode.CALL && ins.operand(0).toInt() < importedFuncs && !isYieldCall(ins)) continue
+                val bits = at[ins] ?: return false
+                if (bits[j ushr 6] and (1L shl (j and 63)) != 0L) return false
+            }
+            return true
         }
 
         /** [i] が、型を替えていない関数の null を許さない参照の引数か（ローカルの型が関数の型で決まり、null を入れられない。#1059・#1151） */

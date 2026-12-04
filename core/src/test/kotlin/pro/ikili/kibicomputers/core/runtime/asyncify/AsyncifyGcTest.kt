@@ -195,7 +195,14 @@ class AsyncifyGcTest {
         assertTrue(programs.size > 10, "標準 OS のコマンドを読めていない: ${programs.keys}")
         for ((name, bytes) in programs) {
             for (fuel in listOf(false, true)) {
-                val out = if (fuel) Instrumentation.applyDetailed(bytes, WasiP1.WAIT_IMPORTS).bytes else Asyncify.transform(bytes, WasiP1.WAIT_IMPORTS).bytes
+                val out = if (fuel) {
+                    // 段1（燃料切れも待ち点）で読み込める（#1152 で段1 の断りを緩めても、段1 で通っていたものはそのまま）
+                    val applied = Instrumentation.applyDetailed(bytes, WasiP1.WAIT_IMPORTS)
+                    assertTrue(applied.fuelYield, "$name: ${applied.fuelYieldRejection}")
+                    applied.bytes
+                } else {
+                    Asyncify.transform(bytes, WasiP1.WAIT_IMPORTS).bytes
+                }
                 val parsed = run.endive.wasm.Parser.parse(out)
                 val names = (0 until parsed.importSection().importCount()).map { parsed.importSection().getImport(it).name() }
                 assertTrue(WasmAsync.PUSH_REF !in names && WasmAsync.POP_REF !in names, "$name fuel=$fuel: $names")
