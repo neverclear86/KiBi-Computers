@@ -868,7 +868,10 @@ class AsyncifyGcTest {
      * - `issue`: Issue の例。struct を持ち、待ち点 A の後で読み、待ち点 B の後では読まない（41）
      * - `fn`: null を許す関数の参照と、null を許さない関数の参照（`(ref %f)`）のローカルを A の後で使い、B の後では使わない（41）
      * - `retyped`: 参照の取られない関数 `%use2` の、null を許さない参照の引数（型を null を許す型に替える）を A の後で読み、B の後では読まない（41）
-     * - `param`: 参照が取られうる関数 `%use` の、null を許さない参照の引数（型を替えられないので null にしない）。中身は `retyped` と同じ（41）
+     * - `param`: 参照が取られうる関数 `%use` の、null を許さない参照の引数（型を替えられないので null にせず、死んでいる待ち点では印 0 だけを積む。#1151）。
+     *   中身は `retyped` と同じ（41）。`viaRef`・`viaTable` は、同じ `%use` を `call_ref`・`call_indirect` で呼ぶ（41）
+     * - `rewritten`: 参照が取られうる関数 `%use3` の、null を許さない参照の引数を待ち点 A の前に別の struct（7）に書き換え、A の後で読み、
+     *   B・C の後では読まない（#1151。48）
      * - `catch`: `try_table` の catch 先でだけ読む参照（5）
      * - `loop`: loop の次の周でだけ読む参照（15）
      * - `table`: `br_table` の既定の先でだけ読む参照（6）
@@ -879,9 +882,12 @@ class AsyncifyGcTest {
             (module
               (type %s (struct (field i32)))
               (type %f (func (param i32) (result i32)))
+              (type %u (func (param (ref %s)) (result i32)))
               (tag %t)
               (import "w" "wait" (func %wait (result i32)))
-              (elem declare func %one %use)
+              (table 1 funcref)
+              (elem (i32.const 0) func %use)
+              (elem declare func %one %use %use3)
               (func %one (param i32) (result i32) (local.get 0))
               (func (export "issue") (result i32)
                 (local %x (ref null %s))
@@ -898,15 +904,25 @@ class AsyncifyGcTest {
                 (drop (call_ref %f (i32.const 1) (local.get %r)))
                 (drop (call_ref %f (i32.const 2) (local.get %n)))
                 (call %wait))
-              (func %use (param %p (ref %s)) (result i32)
+              (func %use (type %u) (param %p (ref %s)) (result i32)
                 (drop (call %wait))
                 (drop (struct.get %s 0 (local.get %p)))
                 (call %wait))
+              (func %use3 (type %u) (param %p (ref %s)) (result i32)
+                (local %v i32)
+                (local.set %p (struct.new %s (i32.const 7)))
+                (drop (call %wait))
+                (local.set %v (struct.get %s 0 (local.get %p)))
+                (drop (call %wait))
+                (i32.add (local.get %v) (call %wait)))
               (func %use2 (param %p (ref %s)) (result i32)
                 (drop (call %wait))
                 (drop (struct.get %s 0 (local.get %p)))
                 (call %wait))
               (func (export "param") (result i32) (call %use (struct.new %s (i32.const 1))))
+              (func (export "viaRef") (result i32) (call_ref %u (struct.new %s (i32.const 1)) (ref.func %use)))
+              (func (export "viaTable") (result i32) (call_indirect (type %u) (struct.new %s (i32.const 1)) (i32.const 0)))
+              (func (export "rewritten") (result i32) (call %use3 (struct.new %s (i32.const 1))))
               (func (export "retyped") (result i32) (call %use2 (struct.new %s (i32.const 1))))
               (func %waitThrow (drop (call %wait)) (throw %t))
               (func (export "catch") (result i32)
@@ -956,11 +972,37 @@ class AsyncifyGcTest {
             // 参照の取られない関数の、null を許さない参照の引数（型を替えたもの）も、B では積まない
             assertEquals(0, runUnwindingEveryWait(rt, deadRefModule, entry = "retyped", unwindAt = { it == 2 }).third, name)
             assertEquals(1, runUnwindingEveryWait(rt, deadRefModule, AsyncifyDebug.KEEP_DEAD_REFS, "retyped", unwindAt = { it == 2 }).third, name)
-            // 参照が取られうる関数の、null を許さない参照の引数は null にできないので、今までどおり積む（検証に通り、結果も同じ）
-            val param = runUnwindingEveryWait(rt, deadRefModule, entry = "param", unwindAt = { it == 2 })
-            assertEquals(41L, param.first, name)
-            assertEquals(runUnwindingEveryWait(rt, deadRefModule, AsyncifyDebug.KEEP_DEAD_REFS, "param", unwindAt = { it == 2 }).third, param.third, name)
-            assertTrue(param.third > 0, name)
+        }
+    }
+
+    @Test
+    fun `参照が取られうる関数のnullを許さない引数は、死んでいる待ち点では参照の並びに積まない`() {
+        for ((name, rt) in runtimes) {
+            for (debug in listOf(AsyncifyDebug.NONE, AsyncifyDebug.POISON_UNSAVED)) {
+                // 引数のローカルは null にできないので、B では印 0 だけを積む（#1151）。呼ぶ側の一時ローカル（直接の call の null を許さない引数、
+                // call_ref・call_indirect の引数）も同じ struct を退避するので 0 にはならず、#1092 の前の形よりちょうど 1 個減る
+                for (entry in listOf("param", "viaRef", "viaTable")) {
+                    val (result, unwinds, maxRefs) = runUnwindingEveryWait(rt, deadRefModule, debug, entry, unwindAt = { it == 2 })
+                    assertEquals(41L, result, "$name $debug $entry")
+                    assertEquals(1, unwinds, "$name $debug $entry")
+                    val keep = runUnwindingEveryWait(rt, deadRefModule, AsyncifyDebug.KEEP_DEAD_REFS, entry, unwindAt = { it == 2 }).third
+                    assertEquals(keep - 1, maxRefs, "$name $debug $entry: 待ち点 B の後で死んでいる引数を退避した")
+                    // A では生きているので積んで戻す（印 1 の道）
+                    assertEquals(41L, runUnwindingEveryWait(rt, deadRefModule, debug, entry, unwindAt = { it == 1 }).first, "$name $debug $entry")
+                    assertEquals(41L, runUnwindingEveryWait(rt, deadRefModule, debug, entry).first, "$name $debug $entry")
+                }
+                // 待ち点の前に書き換えた引数: A で巻き戻すと書き換えた値（7）を戻し、B・C で巻き戻すと積まずに、呼ぶ側の値のまま進む（読まれない）
+                for ((at, label) in listOf<Pair<(Int) -> Boolean, String>>({ n: Int -> n == 1 } to "A", { n: Int -> n == 2 } to "B", { n: Int -> n == 3 } to "C", { _: Int -> true } to "すべて")) {
+                    assertEquals(48L, runUnwindingEveryWait(rt, deadRefModule, debug, "rewritten", unwindAt = at).first, "$name $debug rewritten $label")
+                }
+                val keepB = runUnwindingEveryWait(rt, deadRefModule, AsyncifyDebug.KEEP_DEAD_REFS, "rewritten", unwindAt = { it == 2 }).third
+                assertEquals(keepB - 1, runUnwindingEveryWait(rt, deadRefModule, debug, "rewritten", unwindAt = { it == 2 }).third, "$name $debug rewritten")
+                assertEquals(
+                    runUnwindingEveryWait(rt, deadRefModule, AsyncifyDebug.KEEP_DEAD_REFS, "rewritten", unwindAt = { it == 1 }).third,
+                    runUnwindingEveryWait(rt, deadRefModule, debug, "rewritten", unwindAt = { it == 1 }).third,
+                    "$name $debug rewritten A",
+                )
+            }
         }
     }
 

@@ -108,7 +108,8 @@ internal enum class AsyncifyDebug {
  * 巻き直しで読む一時ローカル（待ち点の前に移したオペランドスタック、待ち点の構造の引数、やり直す呼び出しに要る引数）。
  * 参照の一時ローカルは読んだ直後に null で上書きするので、その待ち点で使っていない一時ローカルの参照は退避しない（#1059）。
  * 元のローカルは待ち点ごとに分けない（並びの形は関数ごと）が、参照の元のローカルは、巻き戻しの出口で、止まった待ち点の後で死んでいるものを
- * null にしてから積む（#1092。印 0 だけになる）。生存解析が大きすぎる関数、型を替えていない関数の null を許さない引数、大きさの上限を超えた関数では、
+ * null にしてから積む（#1092。印 0 だけになる）。型を替えていない関数の null を許さない引数は null にできないので、死んでいる待ち点では積む側が印 0 を選び、巻き直しの入口は印 0 なら戻さない（#1151。
+ * 呼ぶ側が渡し直した値のまま）。生存解析が大きすぎる関数、大きさの上限を超えた関数では、
  * ある待ち点で生きている参照のローカルを、ほかの待ち点でも退避する（古い参照が残りうる）。
  * 退避しないローカルは、巻き直しの後は呼ばれたときの値（引数）か 0 のまま。巻き直しの道（止まった呼び出しより前の待ち点の構造を通る）で
  * それを読んでも、ランと呼び出しを飛ばすので害はない（`if` の条件は退避した一時ローカルから読む）。
@@ -1603,12 +1604,13 @@ private class Transformer(
             labelStack.removeAt(labelStack.size - 1)
             check(siteIns.size == siteCount) { "記録した待ち点（${siteIns.size}）と、振った番号（$siteCount）が合わない" }
             val liveAt = if (perSite == null) null else java.util.IdentityHashMap<AnnotatedInstruction, LongArray>()
-            // 待ち点ごとに死んでいる参照を null にする候補（#1092）: 参照型の元のローカル。ただし、型を替えていない関数の null を許さない引数は
-            // null を入れられない（ローカルの型が null を許さず、巻き直しの入口でも `ref.as_non_null` で戻す）ので除く
+            // 待ち点ごとに死んでいる参照を null にする候補（#1092）: 参照型の元のローカル。型を替えていない関数の null を許さない引数は
+            // null を入れられないので、死んでいる待ち点では null にする代わりに印 0 だけを積む（#1151。[isNonNullParam]）。
+            // そのうち any・extern の階層でないもの（関数の参照は番号で積むので GC の根にならず、exnref は退避できない）は候補にしない
             val refLive = if (debug == AsyncifyDebug.SAVE_ALL || debug == AsyncifyDebug.KEEP_DEAD_REFS) {
                 null
             } else {
-                val cand = (0 until origLocals).filter { isRef(localTypes[it]) && !(it < sig.params.size && isNonNull(localTypes[it]) && !paramsRetyped) }
+                val cand = (0 until origLocals).filter { isRef(localTypes[it]) && (!isNonNullParam(it) || storesRef(localTypes[it])) }
                 if (cand.isEmpty()) null else RefLiveness(cand.toIntArray())
             }
             val live = if (debug == AsyncifyDebug.SAVE_ALL) null else liveAcrossWaitPoints(liveAt, refLive)
@@ -1633,6 +1635,10 @@ private class Transformer(
             }
             val isSaved = BooleanArray(localTypes.size).also { a -> saved.forEach { a[it] = true } }
             val deadRefs = if (live == null) null else deadRefsAtSites(refLive, isSaved)
+            // 死んでいる待ち点のある、null を許さない引数ごとの印のローカル（#1151。i32）。巻き戻しの出口で 1 にし、積む側がそれを見て印 0 を積む。
+            // [saved]・[isSaved] を作った後に足すので退避しない。巻き戻しの出口でしか書かないので、呼び出しのフレームごとに既定の 0 から始まる
+            val deadFlag = HashMap<Int, Int>()
+            deadRefs?.sets?.forEach { set -> for (x in set) if (isNonNullParam(x) && x !in deadFlag) deadFlag[x] = newLocal(I32) }
             savedTotal += saved.size
             if (perSite != null) countPerSite(perSite, saved.size, if (live == null) null else liveAt)
             localsTotal += localTypes.size - 1
@@ -1672,13 +1678,18 @@ private class Transformer(
                     if (refStack && storesRef(t)) {
                         // 印（0 = null、1 = 参照の退避先に積んだ）で分け、積んだものは取り出して元の型に戻す（#1059。順番が食い違っても、型の混ざりを trap で止める）
                         out.u8(0x10); out.leb(popFunc); out.u8(0xA7)
+                        if (i in deadFlag) {
+                            // 死んでいる待ち点のある null を許さない引数（#1151）: 印 0（死んでいる待ち点で積まなかった）なら戻さず、呼ぶ側が渡し直した値の
+                            // ままにする（その待ち点の後では読まれない）
+                            out.u8(0x04); out.u8(0x40)
+                            emitPopRef(out, t)
+                            out.u8(0xD4)
+                            out.u8(0x21); out.leb(i)
+                            out.u8(0x0B)
+                            continue
+                        }
                         out.u8(0x04); out.valType(nullable(t))
-                        out.u8(0x10); out.leb(pushRefFunc + 1)
-                        if (isExternRef(t)) { out.u8(0xFB); out.u8(0x1B) }
-                        // externref は extern.convert_any の結果がそのまま元の型なので cast しない。Endive 1.2.0 のインタプリタでは、
-                        // 取り出した参照に extern.convert_any → ref.cast null extern をかけると null になった（#1059 で確かめた）。
-                        // noextern は null だけで積まれないが、型を合わせるために cast する
-                        if (!isExternRef(t) || (t and 0xFF) == 0x72) { out.u8(0xFB); out.u8(0x17); out.heapType(t) }
+                        emitPopRef(out, t)
                         out.u8(0x05)
                         out.u8(0xD0); out.heapType(t)
                         out.u8(0x0B)
@@ -1691,7 +1702,7 @@ private class Transformer(
                         out.u8(0xD0); out.heapType(t)
                     }
                     // null を許さない引数（型を替えていない関数）。退避したなら null でない
-                    if (i < sig.params.size && isNonNull(t) && !paramsRetyped) out.u8(0xD4)
+                    if (isNonNullParam(i)) out.u8(0xD4)
                 } else {
                     out.u8(0x10); out.leb(popFunc)
                     when (t) {
@@ -1705,7 +1716,8 @@ private class Transformer(
             if (debug == AsyncifyDebug.POISON_UNSAVED) {
                 // テスト用: 戻さないローカルにごみを入れる（生存の解析の漏れを、0 で初期化された値がたまたま合うことで見逃さないため）
                 for (i in localTypes.indices) {
-                    if (i == kLocal || isSaved[i]) continue
+                    // 印のローカル（#1151。isSaved の後に足した）も 0 のままにする（ごみが入ると、生きている引数を積まなくなる）
+                    if (i == kLocal || i >= isSaved.size || isSaved[i]) continue
                     when (localTypes[i]) {
                         I32 -> { out.u8(0x41); out.sleb(POISON.toInt().toLong()) }
                         I64 -> { out.u8(0x42); out.sleb(POISON) }
@@ -1726,7 +1738,7 @@ private class Transformer(
             out.u8(0x0B)
 
             // 巻き戻し: 止まった待ち点の後で死んでいる参照の元のローカルを null にしてから（#1092）、ローカルと k を積んで、ダミーの値で戻る
-            if (deadRefs != null) emitClearDeadRefs(out, deadRefs)
+            if (deadRefs != null) emitClearDeadRefs(out, deadRefs, deadFlag)
             for (i in saved) {
                 val t = localTypes[i]
                 out.u8(0x20); out.leb(i)
@@ -1734,8 +1746,10 @@ private class Transformer(
                     if (storesRef(t)) {
                         needsRefStack = true
                         if (refStack) {
-                            // null なら印 0、null でなければ参照の退避先に積んで印 1（#1059。null だけのプロセスは、今までどおり保存できる）
+                            // null なら印 0、null でなければ参照の退避先に積んで印 1（#1059。null だけのプロセスは、今までどおり保存できる）。
+                            // null を許さない引数は、止まった待ち点の後で死んでいれば（印のローカルが 1）印 0（#1151）
                             out.u8(0xD1)
+                            deadFlag[i]?.let { out.u8(0x20); out.leb(it); out.u8(0x72) } // i32.or
                             out.u8(0x04); out.u8(I64)
                             out.u8(0x42); out.u8(0)
                             out.u8(0x05)
@@ -1769,6 +1783,20 @@ private class Transformer(
             dummies(out, sig.results)
             out.u8(0x0B)
             return siteCount to saved.size
+        }
+
+        /** [i] が、型を替えていない関数の null を許さない参照の引数か（ローカルの型が関数の型で決まり、null を入れられない。#1059・#1151） */
+        private fun isNonNullParam(i: Int): Boolean = i < sig.params.size && !paramsRetyped && isNonNull(localTypes[i])
+
+        /**
+         * 参照の退避先から 1 つ取り出し、[t] の null を許す型にする（#1059）。externref は extern.convert_any の結果がそのまま元の型なので cast しない。
+         * Endive 1.2.0 のインタプリタでは、取り出した参照に extern.convert_any → ref.cast null extern をかけると null になった（#1059 で確かめた）。
+         * noextern は null だけで積まれないが、型を合わせるために cast する
+         */
+        private fun emitPopRef(out: Sink, t: Int) {
+            out.u8(0x10); out.leb(pushRefFunc + 1)
+            if (isExternRef(t)) { out.u8(0xFB); out.u8(0x1B) }
+            if (!isExternRef(t) || (t and 0xFF) == 0x72) { out.u8(0xFB); out.u8(0x17); out.heapType(t) }
         }
 
         /**
@@ -1823,7 +1851,7 @@ private class Transformer(
          * 退避するローカルはどれかの待ち点の後で生きているので、すべての待ち点で同じ集合が死んでいることはなく、分けない形は要らない。
          * 退避の並びの形は変えない（null にしたローカルは、積む側が印 0 だけを積む）
          */
-        private fun emitClearDeadRefs(out: Sink, d: DeadRefs) {
+        private fun emitClearDeadRefs(out: Sink, d: DeadRefs, flags: Map<Int, Int>) {
             out.u8(0x02); out.u8(0x40) // $done
             for ((set, ranges) in d.sets.zip(d.ranges)) {
                 for (i in ranges.indices step 2) {
@@ -1836,8 +1864,13 @@ private class Transformer(
                 }
                 out.u8(0x04); out.u8(0x40)
                 for (x in set) {
-                    out.u8(0xD0); out.heapType(localTypes[x])
-                    out.u8(0x21); out.leb(x)
+                    // null を許さない引数は null を入れられないので、印のローカルを 1 にする（#1151。積む側が印 0 を積む）
+                    val f = flags[x]
+                    if (f != null) {
+                        out.u8(0x41); out.u8(1); out.u8(0x21); out.leb(f)
+                    } else {
+                        out.u8(0xD0); out.heapType(localTypes[x]); out.u8(0x21); out.leb(x)
+                    }
                 }
                 out.u8(0x0C); out.leb(1)
                 out.u8(0x0B)
