@@ -349,6 +349,30 @@ class SignatureValidationWorkTest {
         assertTrue(e.message!!.startsWith("WASM の検証に通らない: "), e.message)
     }
 
+    @Test
+    fun `関数の型のサブタイプの確かめは、引数を反変で比べるので、子の引数の型の重みで数える（#1118）`() {
+        // %x は構造で等しい別の型 %x2 がある（比べに手間がかかる）。%leaf は %x の子で、構造で等しい別の型も下の型もない（重み 0）。
+        // F1 <: F0 の確かめは、typeMatches(親の引数 %leaf, 子の引数 %x) の向きなので、期待する型は子の引数 %x
+        val wasm = wat(
+            """
+            (module
+              (type %x (sub (struct (field i32) (field i32) (field i32) (field i32))))
+              (type %x2 (sub (struct (field i32) (field i32) (field i32) (field i32))))
+              (type %leaf (sub %x (struct (field i32) (field i32) (field i32) (field i32) (field i32))))
+              (type %f0 (sub (func (param (ref null %leaf)))))
+              (type %f1 (sub %f0 (func (param (ref null %x))))))
+            """.trimIndent(),
+        )
+        val costs = costsOf(wasm)
+        val x = costs.compareUnits(0)
+        assertTrue(x > 0, "$x")
+        assertEquals(0L, costs.compareUnits(2))
+        val checks = ArrayList<Long>()
+        costs.forEachSubtypeCheck { checks.add(it) }
+        // %leaf <: %x（要素は i32 だけで 0）と %f1 <: %f0（子の引数 %x の重み）
+        assertEquals(listOf(0L, x), checks)
+    }
+
     /** 既定の slack のまま、[wasm] の検証の手間を、断られない最小の予算として求める */
     private fun workAtDefaultSlack(wasm: ByteArray): Long {
         var lo = 0L
@@ -389,15 +413,21 @@ class SignatureValidationWorkTest {
 
     @Test
     fun `値1つの比べの重みがslack以下でも、1命令で比べる値の合計がslackを超えた分を数える`() {
-        val extra = "(type %big (struct ${"(field (mut (ref null %t0))) ".repeat(20)})) (type %arr (array (mut (ref null %t0))))"
+        // %big と %arr も深さ 48 の鎖の先頭にする（構造で等しい別の型がなく、下に鎖があるので、比べの重みが %t0 と同じ 48 段になる。
+        // 下に型がないと 0 で、参照のオペランドと要素の比べを合わせて数える確かめが「0 == 0」になる）
+        val bigFields = "(field (mut (ref null %t0))) ".repeat(20)
+        val bigs = (0..48).joinToString(" ") { if (it == 0) "(type %big (sub (struct $bigFields)))" else "(type %big$it (sub %big${if (it == 1) "" else (it - 1)} (struct $bigFields)))" }
+        val arrs = (0..48).joinToString(" ") { if (it == 0) "(type %arr (sub (array (mut (ref null %t0)))))" else "(type %arr$it (sub %arr${if (it == 1) "" else (it - 1)} (array (mut (ref null %t0)))))" }
+        val extra = "$bigs $arrs"
         val costs = costsOf(recChain("struct", extra, "", 1))
         val slack = ModuleLimits.DEFAULT.signatureValidationSlack.toLong()
         val cu = costs.compareUnits(0)
         val big = costs.compareUnits(49)
-        val arr = costs.compareUnits(50)
+        val arr = costs.compareUnits(49 + 49)
         // 値 1 つの重みは slack 以下（値 1 つだけを比べる命令は数えない）だが、2 つ合わせると slack を超える
         assertTrue(costs.maxValueWeight <= slack, "${costs.maxValueWeight}")
         assertTrue(2 * cu > slack, "$cu")
+        assertTrue(big == cu && arr == cu, "big=$big arr=$arr cu=$cu")
         val cases = listOf(
             // フィールド 20 個の比べ
             "(drop (struct.new %big)) " to overSlack(20 * cu),

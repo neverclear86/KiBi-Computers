@@ -232,14 +232,31 @@ internal class TypeCosts private constructor(
         maxValueWeight = v
     }
 
-    /** 親のある型ごとに、Endive の `validateTypes` が親の要素と 1 つずつ比べる手間（比べの重みの分だけ。要素の数は型のセクションのバイト数に比例する）を [each] に渡す */
+    /**
+     * 親のある型ごとに、Endive の `validateTypes` が親の要素と 1 つずつ比べる手間（比べの重みの分だけ。要素の数は型のセクションのバイト数に比例する）を
+     * [each] に渡す。比べの重みは、期待する型で決まる。関数の型の引数は反変で比べる（`typeMatches(親の引数, 子の引数)`）ので、期待する型は
+     * 子の引数の型。戻り値は共変なので親の戻り値の型。struct・array の要素は、可変だと両向きで比べうるので、親と子の大きい方で数える
+     */
     fun forEachSubtypeCheck(each: (Long) -> Unit) {
         if (cmp == null) return
         for (t in 0 until shape.count) {
             val s = shape.superOf(t)
             if (s < 0 || s >= shape.count) continue
             var w = 0L
-            for (i in 0 until shape.elemsOf(s)) w += compareUnits(shape.elem(s, i))
+            val n = shape.elemsOf(s)
+            val childN = if (t in 0 until shape.count) shape.elemsOf(t) else 0
+            val params = if (shape.kindOf(s) == TypeShape.FUNC && shape.kindOf(t) == TypeShape.FUNC) minOf(shape.params(s), shape.params(t)) else 0
+            val func = shape.kindOf(s) == TypeShape.FUNC
+            for (i in 0 until n) {
+                val parentUnits = compareUnits(shape.elem(s, i))
+                w += when {
+                    // 引数: 期待する型は子の引数（子の引数の数が足りない不正な形は、親の型で数える）
+                    func && i < shape.params(s) -> if (i < params) compareUnits(shape.elem(t, i)) else parentUnits
+                    func -> parentUnits
+                    i < childN -> maxOf(parentUnits, compareUnits(shape.elem(t, i)))
+                    else -> parentUnits
+                }
+            }
             each(w)
         }
     }
