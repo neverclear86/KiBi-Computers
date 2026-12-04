@@ -826,7 +826,7 @@ class EndiveCompilerTest {
     fun `本体のクラスが溢れうるモジュールは、1回のコンパイルを2回分に数え、最初のコンパイルも手間の上限で止める`() {
         // #1136: 関数が多いと Endive は本体のクラスの溢れで bridge に切り替え、1 回のコンパイルで全体を 2 回作りうる
         val bytes = WasmBinary().run {
-            repeat(16_000) { func(emptyList(), listOf(WasmBinary.I32), WasmBinary.code(0x41, 1)) }
+            repeat(24_000) { func(emptyList(), listOf(WasmBinary.I32), WasmBinary.code(0x41, 1)) }
             build()
         }
         val parsed = Parser.parse(bytes)
@@ -840,8 +840,9 @@ class EndiveCompilerTest {
     }
 
     @Test
-    fun `関数1つでもクラスの定数プールに収まらないモジュールは、コンパイルに入らずに全体をインタプリタで動かす`() {
-        // 異なる i64 の定数を 33,000 個（Long は 2 枠なので、関数 1 つで 65,535 枠を超える）。Endive は組を 1 まで縮めても作れない
+    fun `関数1つでもクラスの定数プールに収まらないモジュールは、その関数だけをインタプリタで動かし、ほかはコンパイルする`() {
+        // 異なる i64 の定数を 33,000 個（Long は 2 枠なので、関数 1 つで 65,535 枠を超える）。Endive は組を 1 まで縮めても作れない。
+        // #1136 の前は MethodTooLargeException でこの関数だけをインタプリタに回していた（全体をインタプリタにするのは後退）
         val body = java.io.ByteArrayOutputStream().apply {
             write(WasmBinary.code(0x42, 0))
             repeat(33_000) { write(WasmBinary.code(0x42, WasmBinary.sleb(1_000_000_000_000L + it), 0x7C)) }
@@ -851,11 +852,12 @@ class EndiveCompilerTest {
             exportFunc("many", func(emptyList(), listOf(WasmBinary.I64), body))
             build()
         }
-        assertTrue(ClassPoolWork.plan(Parser.parse(bytes)).overflows)
+        assertEquals(setOf(1), ClassPoolWork.plan(Parser.parse(bytes)).tooLarge)
         val module = EndiveRuntime(true) { 0L }.load(bytes)
-        assertFalse(isCompiled(module))
-        assertUse(module, setOf(InterpreterReason.WHOLE_MODULE), wholeModules = 1, functions = 0)
+        assertTrue(isCompiled(module))
+        assertUse(module, setOf(InterpreterReason.TOO_LARGE_FUNCTIONS), wholeModules = 0, functions = 1)
         assertEquals(1L, module.instantiate(WasmInstanceConfig.EMPTY).use { it.call("one")[0] })
+        assertEquals(1_000_000_000_000L * 33_000 + 33_000L * 32_999 / 2, module.instantiate(WasmInstanceConfig.EMPTY).use { it.call("many")[0] })
     }
 
     /** Endive の FAIL の分岐と同じ形（ASM の例外を原因に持つ） */

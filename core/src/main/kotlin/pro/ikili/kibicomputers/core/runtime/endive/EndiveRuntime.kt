@@ -242,8 +242,10 @@ public class EndiveRuntime internal constructor(
      * Endive は、生成したクラスの定数プールが溢れると、1 クラスあたりの関数の数を半分にしてモジュール全体を作り直し（最大 14 回）、
      * 本体のクラスが溢れると bridge クラスに切り替えて全体をもう 1 回作る（#1136）。この作り直しは止められず、KiBi のやり直しのたびに
      * 繰り返されるので、コンパイルの前に [ClassPoolWork] で収まる組の大きさを見積もって Endive に渡す（既定の大きさで収まるなら渡さない）。
-     * 関数 1 つでも収まらないなら、コンパイルに入らずにモジュール全体をインタプリタで動かす。本体のクラスが溢れうるなら、1 回の手間
-     * （[compileCost]）を 2 倍に数え、最初のコンパイルも、その手間が [MAX_RETRY_WORK] を超えるなら入らずに全体をインタプリタで動かす。
+     * 関数 1 つでも収まらないなら、その関数だけを初めからインタプリタに回す（例外処理を使うモジュールは全体をインタプリタで動かす）。
+     * 本体のクラスが溢れうるなら（と、組を Endive が自分で縮めうるなら）、1 回の手間（[compileCost]）に作り直しの回数
+     * （[ClassPoolWork.Plan.rebuilds]）を掛けて数え、最初のコンパイルも、その手間が [MAX_RETRY_WORK] を超えるなら入らずに全体を
+     * インタプリタで動かす。
      * それでも Endive の外に `ClassTooLargeException` が出たら、やり直さない（[compileWithFallback]）。
      *
      * #1109 の前は、SIMD のないモジュールは `SILENT` の 1 回の `compileModule` の中で、大きすぎる関数がいくつあっても全部その関数だけを
@@ -279,22 +281,26 @@ public class EndiveRuntime internal constructor(
             }
             return Compilation.whole(InterpreterReason.SIMD_WITH_EXCEPTIONS)
         }
-        // コンパイルは途中で止められないので、手間が上限を超えるなら入る前に断る（#1079）
-        if (maxCompileWork != Long.MAX_VALUE) CompileWork.check(module, simd, maxCompileWork)
-        val imported = module.importSection().count(ExternalType.FUNCTION)
-        val defined = imported until imported + module.codeSection().functionBodies().size
-        // Endive がクラスの定数プールの溢れで組を半分にして作り直さないよう、収まる組の大きさを先に決めて渡す（#1136。ClassPoolWork）
-        val pool = ClassPoolWork.plan(module)
-        if (pool.overflows) {
+        // Endive がクラスの定数プールの溢れで組を半分にして作り直さないよう、収まる組の大きさを先に決めて渡す（#1136。ClassPoolWork）。
+        // 関数 1 つでも組が溢れうるなら、その関数を初めからインタプリタに回す（#1136 の前の MethodTooLargeException と同じ扱い）
+        val pool = ClassPoolWork.plan(module, simd)
+        if (pool.tooLarge.isNotEmpty() && !mixable) {
             FALLBACK_LOG.report(InterpreterReason.WHOLE_MODULE) {
-                "${label()} の関数が JVM のクラスの定数プールに収まらないので、モジュール全体をインタプリタで動かす（#1136）"
+                "例外処理を使う ${label()} の関数 ${describe(pool.tooLarge)} が JVM のクラスの定数プールに収まらないので、" +
+                    "モジュール全体をインタプリタで動かす（#1136）"
             }
             return Compilation.whole(InterpreterReason.WHOLE_MODULE)
         }
+        // 初めからインタプリタに回す関数（SIMD を使う関数と、定数プールに収まらない関数）
+        val first = if (pool.tooLarge.isEmpty()) simd else LinkedHashSet(simd).also { it += pool.tooLarge }
+        // コンパイルは途中で止められないので、手間が上限を超えるなら入る前に断る（#1079）
+        if (maxCompileWork != Long.MAX_VALUE) CompileWork.check(module, first, maxCompileWork)
+        val imported = module.importSection().count(ExternalType.FUNCTION)
+        val defined = imported until imported + module.codeSection().functionBodies().size
         // SIMD のないモジュールは、#1109 の前に時計に左右されなかった経路なので、CPU 時間の予算を掛けず、手間の上限だけで止める
         val timeBudget = if (simd.isEmpty()) Long.MAX_VALUE else budgetNanos
         // 本体のクラスが溢れうるなら、Endive は 1 回のコンパイルで全体を 2 回作る（bridge への切り替え）。その倍率を 1 回の手間に掛ける
-        val cost = lazy { saturatingMultiply(compileCost(module, simd, maxRetryWork), pool.rebuilds) }
+        val cost = lazy { saturatingMultiply(compileCost(module, first, maxRetryWork), pool.rebuilds) }
         // 倍率の掛かるモジュールは、最初のコンパイルも手間の上限に収まるときだけ行う（入ったら止められない）
         if (pool.rebuilds > 1 && cost.value > maxRetryWork) {
             FALLBACK_LOG.report(InterpreterReason.WHOLE_MODULE) {
@@ -304,6 +310,7 @@ public class EndiveRuntime internal constructor(
         }
         val result = compileWithFallback(
             simd, mixable, defined, { largeFunctions(module) }, clock, timeBudget, label, describe, cost::value, maxRetryWork, deadlineNanos,
+            pool.tooLarge,
         ) { interpreted ->
             // メソッドの名前から関数の番号を読むので、名前の付け方を固定する（既定。func_<番号>）
             val builder = MachineFactoryCompiler.builder(module).withMethodPrefixer(MethodPrefixer.defaultPrefixer())
@@ -393,7 +400,7 @@ public class EndiveRuntime internal constructor(
          * 掛けない（それは [CompileWork] の上限 `maxCompileWork` で抑える。ただし、Endive が 1 回のコンパイルで全体を 2 回作りうるモジュール
          * （[ClassPoolWork.Plan.rebuilds]。#1136）は、最初の 1 回もその倍率を掛けた手間がこの上限に収まるときだけ行う））。
          * 1 回のコンパイルは、インタプリタに回した関数を除くモジュール全体を作り直すので、1 回の手間（[compileCost]。本体のクラスが
-         * 溢れうるモジュールは 2 倍。#1136）× コンパイルの回数で数える。次のやり直しで超えるなら、やり直さずにモジュール全体をインタプリタで動かす。
+         * 溢れうるモジュールは 2 倍など、作り直しの回数を掛ける。#1136）× コンパイルの回数で数える。次のやり直しで超えるなら、やり直さずにモジュール全体をインタプリタで動かす。
          * [COMPILE_RETRY_BUDGET_NANOS] と違って、サーバーの混み具合で結果が変わらない（結果は `ProgramCache` で共有されて残る。ADR 0750 の (C)）。
          * 単位は [CompileWork] と同じ（温まった JVM でだいたい 1 ナノ秒）。この上限でおよそ 4 秒（[COMPILE_RETRY_BUDGET_NANOS] と同じ）になる。
          * 温まっていない JVM（2〜3 倍遅い）では 8〜12 秒になりうるので、読み込みの時間の上限（`LoadDeadline`）の残りも別に見る（[deadlineBudget]。
@@ -480,6 +487,9 @@ public class EndiveRuntime internal constructor(
          * （[MAX_COMPILE_RETRIES] 回までこの予算を見ないのは #446 の前と同じ）。特定できた分と特定できない分は別々に数える
          * （特定できない分の枠は、特定できた分で減らない）。
          *
+         * [tooLarge] は、コンパイルの前に分かっている、コンパイルできない関数（クラスの定数プールに収まらないもの。[ClassPoolWork.Plan.tooLarge]。
+         * #1136）。[simd] と同じく初めからインタプリタに回し、ログの理由は [InterpreterReason.TOO_LARGE_FUNCTIONS] にする。
+         *
          * [defined] は定義した関数の番号の範囲（import を含めた番号）。[clock] はナノ秒の時刻（このスレッドで呼ぶ。既定は [defaultCompileClock]。
          * テストで差し替える）。[label] と [describe] は、ログのモジュールの名前と関数の並び（[compileModule] が渡す）。
          *
@@ -498,9 +508,11 @@ public class EndiveRuntime internal constructor(
             compileCost: () -> Long = { 0L },
             maxRetryWork: Long = MAX_RETRY_WORK,
             deadlineNanos: Long = Long.MAX_VALUE,
+            tooLarge: Set<Int> = emptySet(),
             compile: (Set<Int>) -> T,
         ): Fallback<T>? {
             val interpreted = LinkedHashSet(simd)
+            interpreted += tooLarge
             var candidates: List<Int>? = null
             var identified = 0
             var unidentified = 0
@@ -513,7 +525,7 @@ public class EndiveRuntime internal constructor(
                     val value = compile(interpreted.toSet())
                     var reason: InterpreterReason? = null
                     if (interpreted.isNotEmpty()) {
-                        if (identified + unidentified > 0) {
+                        if (identified + unidentified > 0 || tooLarge.isNotEmpty()) {
                             reason = InterpreterReason.TOO_LARGE_FUNCTIONS
                             val what = if (simd.isEmpty()) "JVM のメソッドの上限を超えるなど、コンパイルできない関数" else "SIMD を使う関数と、コンパイルできない関数"
                             FALLBACK_LOG.report(InterpreterReason.TOO_LARGE_FUNCTIONS) {
