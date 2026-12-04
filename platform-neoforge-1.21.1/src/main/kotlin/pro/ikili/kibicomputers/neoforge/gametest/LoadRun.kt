@@ -286,6 +286,11 @@ internal data class LoadSettings(
     /** この段階で試験を終える（`-PloadTestStopAfter=<段階の名前>`。#1203。`null` なら全部。起動と入力待ちだけを何回も測るため） */
     val stopAfter: LoadPhase? = stopAfterProperty(),
 ) {
+    init {
+        // 先に起動した 1 台を除いて測るので、2 台以上が要る（1 台だと測る台が 0 台で、起動の内訳が負の数になる）
+        require(!prewarm || count >= 2) { "-PloadTestPrewarm=true needs -PloadTestCounts of 2 or more: $count" }
+    }
+
     companion object {
         /**
          * GameTest のサーバーの進み具合のログ（20 tick ごと。メインスレッドがログのファイルに書く）を止めるシステムプロパティ
@@ -1795,7 +1800,8 @@ internal class LoadRun(
         val store = WorldMachineSaves.current
         longTicks += LongTick(
             phase = p,
-            phaseTick = phaseTick,
+            // 起動の段階は、測る台の電源を入れた tick から数える（先に起動した 1 台を待った分を引く。#1203）
+            phaseTick = phaseTick - (if (p == LoadPhase.BOOT) bootTickOffset else 0),
             wallMillis = System.currentTimeMillis(),
             uptimeMillis = runtime.uptime,
             tickStartNanos = tickStart,

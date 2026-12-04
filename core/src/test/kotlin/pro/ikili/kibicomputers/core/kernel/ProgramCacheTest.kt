@@ -15,6 +15,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
+import pro.ikili.kibicomputers.core.runtime.validation.LoadDeadline
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
@@ -51,28 +52,38 @@ class ProgramCacheTest {
     @Test
     fun `読み込みのCPU時間と経過時間を、実際に読み込んだ分だけ数える`() {
         val cache = ProgramCache(4, Long.MAX_VALUE, direct)
-        // CPU を使う読み込み（スレッドの CPU 時間の粒度より長く回す）
-        val busy = { b: ByteArray ->
-            val end = System.nanoTime() + 30_000_000
-            var x = 0L
-            while (System.nanoTime() < end) x += b.size
-            check(x >= 0)
-            loader(b)
+        // スレッドの CPU 時間が取れない JVM では、CPU 時間は 0 のまま（経過時間だけ確かめる）
+        val clock = LoadDeadline.cpuClock()
+        // CPU を使う読み込み。スレッドの CPU 時間が進むまで回す（刻みが粗い OS や、CPU を取り合う回でも、いずれは進む。
+        // 経過時間の長さには頼らない）。回す最長は 60 秒
+        fun spin() {
+            if (clock != null) {
+                val start = clock()
+                val limit = System.nanoTime() + 60_000_000_000L
+                var x = 0L
+                while (clock() - start < 1_000_000 && System.nanoTime() < limit) x++
+                check(x >= 0)
+            }
         }
+        val busy = { b: ByteArray -> spin(); loader(b) }
         cache.load(1, bytes(1), true, emptySet(), busy).get()
         val cpu = cache.loadCpuNanos.get()
         val wall = cache.loadWallNanos.get()
-        assertTrue(cpu > 0, "CPU 時間: $cpu")
-        assertTrue(wall >= 30_000_000, "経過時間: $wall")
+        if (clock != null) assertTrue(cpu >= 1_000_000, "CPU 時間: $cpu") else assertEquals(0, cpu)
+        assertTrue(wall > 0, "経過時間: $wall")
         assertEquals(cpu, cache.maxLoadCpuNanos.get())
         // 共有に当たった分は数えない
         cache.load(2, bytes(1), true, emptySet(), busy).get()
         assertEquals(cpu, cache.loadCpuNanos.get())
         assertEquals(wall, cache.loadWallNanos.get())
-        // 失敗した読み込みも数える
-        cache.load(1, bytes(2), true, emptySet()) { throw WasmLoadException("だめ") }
+        // 失敗した読み込みも数える（回数・CPU 時間・経過時間のどれも増える）
+        val failing = { _: ByteArray -> spin(); Thread.sleep(5); throw WasmLoadException("だめ") }
+        assertThrows<ExecutionException> { cache.load(1, bytes(2), true, emptySet(), failing).get() }
         assertEquals(2, cache.loads.get())
-        assertTrue(cache.loadWallNanos.get() >= wall)
+        assertTrue(cache.loadWallNanos.get() >= wall + 5_000_000, "経過時間: ${cache.loadWallNanos.get()} (前 $wall)")
+        if (clock != null) assertTrue(cache.loadCpuNanos.get() >= cpu + 1_000_000, "CPU 時間: ${cache.loadCpuNanos.get()} (前 $cpu)")
+        // 1 回の最大は、増えた分以上
+        assertTrue(cache.maxLoadCpuNanos.get() >= cpu)
     }
 
     @Test
