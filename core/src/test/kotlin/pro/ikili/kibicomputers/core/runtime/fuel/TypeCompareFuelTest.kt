@@ -279,6 +279,78 @@ class TypeCompareFuelTest {
         assertFalse(costs.isFunc(0))
         assertEquals(0, costs.paramCount(0) + costs.resultCount(0))
         for (t in 0 until costs.count) assertTrue(costs.compareSteps(t) in 0..FuelCosts.TYPE_COMPARE_SLACK, "type $t: ${costs.compareSteps(t)}")
+        // 成功の上界も使わず cmp のまま（TypeClasses は形の分からない型を struct と読まないので、食い違う）
+        assertTrue(shape.irregular)
+        val unique = TypeCosts.bounded(shape, FuelCosts.TYPE_COMPARE_MAX_STEPS, BooleanArray(shape.count) { true })
+        for (t in 0 until unique.count) assertEquals(costs.compareSteps(t), unique.successSteps(t), "type $t")
+    }
+
+    private fun leb(v: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        var x = v
+        do {
+            var b = x and 0x7F
+            x = x ushr 7
+            if (x != 0) b = b or 0x80
+            out.write(b)
+        } while (x != 0)
+        return out.toByteArray()
+    }
+
+    /**
+     * 型の節だけのバイト列。型 0・1 はフィールド [n] 個の別のグループの struct（0 は最初のフィールドだけ i64。比べは最初で食い違う）、
+     * 型 2 は [supers] を親に持つ要素のない struct（検証を通らない形も、読み込みは通る）
+     */
+    private fun irregularModule(n: Int, vararg supers: Int): ByteArray {
+        val body = java.io.ByteArrayOutputStream()
+        body.write(leb(3))
+        body.write(0x5F)
+        body.write(leb(n))
+        body.write(0x7E)
+        body.write(0x00)
+        repeat(n - 1) {
+            body.write(0x7F)
+            body.write(0x00)
+        }
+        body.write(0x5F)
+        body.write(leb(n))
+        repeat(n) {
+            body.write(0x7F)
+            body.write(0x00)
+        }
+        body.write(0x50)
+        body.write(leb(supers.size))
+        supers.forEach { body.write(leb(it)) }
+        body.write(0x5F)
+        body.write(0x00)
+        val out = java.io.ByteArrayOutputStream()
+        out.write(byteArrayOf(0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00))
+        out.write(0x01)
+        out.write(leb(body.size()))
+        out.write(body.toByteArray())
+        return out.toByteArray()
+    }
+
+    @Test
+    fun `親が2つの型と前にない親があるモジュールは、字句も成功の上界も使わず、cmpのまま数える`() {
+        val n = 1000
+        val cases = mapOf("親が2つ" to irregularModule(n, 0, 1), "前にない親" to irregularModule(n, 5))
+        for ((name, wasm) in cases) {
+            val shape = TypeShape.of(parse(wasm).typeSection(), strict = false)
+            assertTrue(shape.irregular, name)
+            val costs = TypeCosts.bounded(shape, FuelCosts.TYPE_COMPARE_MAX_STEPS, BooleanArray(shape.count) { true })
+            val plan = TypeComparePlan(parse(wasm))
+            // 型 0 は最初の要素で食い違う相手なので、字句を使えば数段で済む。使わないので cmp（全部の要素）のまま
+            assertTrue(costs.compareSteps(0) > n, "$name: ${costs.compareSteps(0)}")
+            for (t in 0 until shape.count) {
+                assertEquals(costs.compareSteps(t), plan.compareSteps(t), "$name: 燃料の段の数 type $t")
+                assertEquals(costs.compareSteps(t), costs.successSteps(t), "$name: 成功の上界 type $t")
+            }
+        }
+        // 親が正しい（前にある親が 1 つ）モジュールは、字句を使って数段で済む（対照）
+        val regular = irregularModule(n, 0)
+        assertFalse(TypeShape.of(parse(regular).typeSection(), strict = false).irregular)
+        assertTrue(TypeComparePlan(parse(regular)).compareSteps(0) < 10, "${TypeComparePlan(parse(regular)).compareSteps(0)}")
     }
 
     /**

@@ -339,8 +339,8 @@ internal class TypeCosts private constructor(
          * 番号が同じとき（`matchesRef` が比べずに返す）か、実際の型の親の鎖が e に届くとき（親を先にたどり、届けば `canonicallyEquivalent` を
          * 呼ばずに返す）だけなので、手間は e の下にある鎖の長さで済む。失敗する比べは、[ModulePrescan] の検証のなぞり（[ModulePrescan.check] は
          * この手間の確かめの後になぞる）が最初の 1 回で断り（手間は [ModuleLimits.maxTypeComparisonWork] まで）、なぞりを通ったモジュールの
-         * Endive の検証では起きない。上限で断る守り（親の位置・鎖の深さ・比べ 1 回の手間と再帰の深さ）と、燃料・コンパイルの見積もりが使う
-         * [compareSteps] は変えない
+         * Endive の検証では起きない。上限で断る守り（親の位置・鎖の深さ・比べ 1 回の手間と再帰の深さ）と、[compareSteps]
+         * （燃料の `TypeComparePlan` が字句で細かくする元の上界。#1160 で、コンパイルの見積もりは [successSteps] を使うようになった）は変えない
          */
         @Throws(WasmLoadException::class)
         fun compute(shape: TypeShape, limits: ModuleLimits, unique: BooleanArray? = null): TypeCosts =
