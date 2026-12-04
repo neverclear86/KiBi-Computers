@@ -2,12 +2,10 @@ package pro.ikili.kibicomputers.core.runtime.asyncify
 
 import pro.ikili.kibicomputers.core.runtime.WasmAsync
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
-import pro.ikili.kibicomputers.core.runtime.fuel.FuelCosts
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelSites
+import pro.ikili.kibicomputers.core.runtime.fuel.TypeComparePlan
 import pro.ikili.kibicomputers.core.runtime.fuel.typeCompareFuel
 import pro.ikili.kibicomputers.core.runtime.validation.LoadFailureMessages
-import pro.ikili.kibicomputers.core.runtime.validation.TypeCosts
-import pro.ikili.kibicomputers.core.runtime.validation.TypeShape
 import run.endive.wasm.Parser
 import run.endive.wasm.WasmModule
 import run.endive.wasm.types.AnnotatedInstruction
@@ -760,13 +758,12 @@ private class Transformer(
     private val rewindCostFunc: Int get() = pushFuncFunc + if (funcStack) 2 else 0
 
     /**
-     * 型の比べの段の数（#1155。巻き直しの入口の `ref.cast` の見込み）。燃料の挿入（`TypeComparePlan`）と同じく、`ModuleLimits` によらない上限で
-     * バイト列だけから作る。変換の入力（挿入の後）の型の表で作る（変換が足す型は後ろに並ぶので、元の型の番号は変わらない）。
+     * 型の比べの段の数（#1155。巻き直しの入口の `ref.cast` の見込み）。燃料の挿入と同じ [TypeComparePlan.compareSteps]（#1160。`cmp` を字句で
+     * 細かくした、失敗する比べも抑える上界。燃料の挿入の `ref.cast` と同じ式にそろえる）で、
+     * `ModuleLimits` によらない上限でバイト列だけから作る。変換の入力（挿入の後）の型の表で作る（変換が足す型は後ろに並ぶので、元の型の番号は変わらない）。
      * 具体的な型の参照のローカルを退避する関数があるときだけ作る（lua.wasm・標準 OS の読み込みを重くしない）
      */
-    private val typeCosts: TypeCosts by lazy {
-        TypeCosts.bounded(TypeShape.of(module.typeSection(), strict = false), FuelCosts.TYPE_COMPARE_MAX_STEPS)
-    }
+    private val typeCompare: TypeComparePlan by lazy { TypeComparePlan(module) }
 
     /** テーブルの番号 → import か export したテーブルか（#757。中身をほかのモジュールが入れられる） */
     private val sharedTables = ArrayList<Boolean>()
@@ -1683,7 +1680,7 @@ private class Transformer(
             // 巻き直しの入口で、退避した具体的な型の参照のローカルを ref.cast で元の型に戻す比べの燃料（#1155）。値の実際の型がローカルの型と
             // 同じ形の別の rec グループの型だと、比べが cmp 段まで走る。null の値（印 0）や同じ型の値は軽いが、フレームごとの定数（上界）にして、
             // 巻き戻しの出口でカーネルに渡す（マシンの燃料の借りになる。変換が足すコードは燃料を引かないので、巻き直しの入口では数えない）
-            val rewindCost = saved.sumOf { i -> localTypes[i].let { t -> if (isTyped(t)) typeCompareFuel(typeCosts.compareSteps(typeIndexOf(t))) else 0L } }
+            val rewindCost = saved.sumOf { i -> localTypes[i].let { t -> if (isTyped(t)) typeCompareFuel(typeCompare.compareSteps(typeIndexOf(t))) else 0L } }
             if (rewindCost > 0) {
                 needsRewindCost = true
                 maxRewindCost = maxOf(maxRewindCost, rewindCost)

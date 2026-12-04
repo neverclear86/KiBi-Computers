@@ -17,6 +17,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.WasmValueType
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelCosts
+import pro.ikili.kibicomputers.core.runtime.fuel.TypeComparePlan
 import pro.ikili.kibicomputers.core.runtime.fuel.typeCompareFuel
 import pro.ikili.kibicomputers.core.runtime.validation.TypeCosts
 import pro.ikili.kibicomputers.core.runtime.validation.TypeShape
@@ -72,23 +73,27 @@ class AsyncifyRewindCostTest {
     /**
      * 別々の rec グループに同じ形の型の双子（struct %a・%b はフィールド [n] 個、関数の型 %fa・%fb は引数がそれぞれ `(ref null %a)`・`(ref null %b)`）を置く。
      * `run` は、宣言の型が `(ref null %a)` のローカル [k] 個に %b の値を、`(ref null %fa)` のローカルに型 %fb の関数を入れ、`w.wait` を [times] 回呼ぶ
-     * （呼ぶたびにローカルを読む）。結果はローカルの null でない数（[k] + 1）。[abstract] なら、ローカルの型を抽象の `structref`・`funcref` にする
+     * （呼ぶたびにローカルを読む）。結果はローカルの null でない数（[k] + 1）。[abstract] なら、ローカルの型を抽象の `structref`・`funcref` にする。
+     * [differ] なら、%b の最初のフィールドだけを i64 にし（形は同じで、構造で等しくなりえない）、ローカルには %a の値と型 %fa の関数を入れる
      */
-    private fun twins(n: Int, k: Int, abstract: Boolean = false): ByteArray {
+    private fun twins(n: Int, k: Int, abstract: Boolean = false, differ: Boolean = false): ByteArray {
         val fields = "(field i32) ".repeat(n)
+        val bFields = if (differ) "(field i64) " + "(field i32) ".repeat(n - 1) else fields
+        val value = if (differ) "%a" else "%b"
+        val gType = if (differ) "%fa" else "%fb"
         val st = if (abstract) "structref" else "(ref null %a)"
         val ft = if (abstract) "funcref" else "(ref null %fa)"
         val locals = (0 until k).joinToString(" ") { "(local %v$it $st)" }
-        val sets = (0 until k).joinToString(" ") { "(local.set %v$it (struct.new_default %b))" }
+        val sets = (0 until k).joinToString(" ") { "(local.set %v$it (struct.new_default $value))" }
         val count = (0 until k).joinToString(" ") { "(local.set %n (i32.add (local.get %n) (i32.eqz (ref.is_null (local.get %v$it)))))" }
         return wat(
             """
             (module
               (rec (type %a (struct $fields)) (type %fa (func (param (ref null %a)))))
-              (rec (type %b (struct $fields)) (type %fb (func (param (ref null %b)))))
+              (rec (type %b (struct $bFields)) (type %fb (func (param (ref null %b)))))
               (import "w" "wait" (func %wait (result i32)))
               (elem declare func %g)
-              (func %g (type %fb))
+              (func %g (type $gType))
               (func (export "run") (param %times i32) (result i32) $locals (local %f $ft) (local %n i32)
                 $sets
                 (local.set %f (ref.func %g))
@@ -103,10 +108,10 @@ class AsyncifyRewindCostTest {
         )
     }
 
-    /** [wasm] の型 [types] の比べ 1 回の燃料の和（燃料の挿入と同じ式。#1114） */
+    /** [wasm] の型 [types] の比べ 1 回の燃料の和（燃料の挿入と同じ式。#1114。段の数は字句で細かくしたもの。#1160） */
     private fun expectedFuel(wasm: ByteArray, vararg types: Int, times: Int = 1): Long {
-        val costs = TypeCosts.bounded(TypeShape.of(parse(wasm).typeSection(), strict = false), FuelCosts.TYPE_COMPARE_MAX_STEPS)
-        return types.sumOf { typeCompareFuel(costs.compareSteps(it)) } * times
+        val plan = TypeComparePlan(parse(wasm))
+        return types.sumOf { typeCompareFuel(plan.compareSteps(it)) } * times
     }
 
     /** 変換して `run` を動かし、`w.wait` のたびに巻き戻す。(結果, 巻き戻した回数, 退避先) を返す */
@@ -160,6 +165,18 @@ class AsyncifyRewindCostTest {
     }
 
     @Test
+    fun `形が同じでも構造で等しくなりえない相手だけなら、字句で細かくした段の数で数え、importを足さない（#1160）`() {
+        val wasm = twins(n = 500, k = 4, differ = true)
+        // 細かくする前の cmp（形だけで相手を見分ける）では、%a は slack を超えていた
+        val cmp = TypeCosts.bounded(TypeShape.of(parse(wasm).typeSection(), strict = false), FuelCosts.TYPE_COMPARE_MAX_STEPS)
+        assertTrue(typeCompareFuel(cmp.compareSteps(0)) > 0)
+        assertEquals(0L, expectedFuel(wasm, 0))
+        val r = Asyncify.transform(wasm, setOf("w.wait"))
+        assertEquals(0L, r.maxRewindCost)
+        assertFalse(importNames(r.bytes).any { it.endsWith(WasmAsync.REWIND_COST) }, "${importNames(r.bytes)}")
+    }
+
+    @Test
     fun `燃料の挿入と変換を通した出力にも、比べの燃料のimportが入る`() {
         val wasm = twins(n = 500, k = 2)
         assertTrue("${WasmAsync.IMPORT_MODULE}.${WasmAsync.REWIND_COST}" in importNames(Instrumentation.apply(wasm, setOf("w.wait"))))
@@ -167,7 +184,7 @@ class AsyncifyRewindCostTest {
 
     @Test
     fun `比べがslack以下の型と、抽象の型のローカルだけなら、importを足さない`() {
-        for (wasm in listOf(twins(n = 2, k = 4), twins(n = 500, k = 4, abstract = true))) {
+        for (wasm in listOf(twins(n = 2, k = 4), twins(n = 500, k = 4, abstract = true), twins(n = 500, k = 4, differ = true))) {
             val r = Asyncify.transform(wasm, setOf("w.wait"))
             assertEquals(0L, r.maxRewindCost)
             assertFalse(importNames(r.bytes).any { it.endsWith(WasmAsync.REWIND_COST) }, "${importNames(r.bytes)}")

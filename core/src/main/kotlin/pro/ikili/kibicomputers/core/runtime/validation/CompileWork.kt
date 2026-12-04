@@ -11,7 +11,6 @@ import run.endive.wasm.types.FunctionType
 import run.endive.wasm.types.GlobalImport
 import run.endive.wasm.types.OpCode
 import run.endive.wasm.types.TableImport
-import run.endive.wasm.types.TypeSection
 import run.endive.wasm.types.ValType
 
 /**
@@ -36,7 +35,12 @@ import run.endive.wasm.types.ValType
  * - **具体的な型との比べ（D。#1114）**: 宣言された型を期待する値の確かめ（`TypeStack.pop(type)` → `ValType.matches`。関数の戻り値・
  *   `return`・呼び出しと末尾呼び出しの引数・struct と array の命令の参照のオペランドとフィールド・要素）で、スタックの値の型と番号が違えば
  *   `heapTypeSubtype` が比べる。1 回の手間は構造の確認（#1038）の上界 `cmp` で抑えてあるが、命令の数と掛け算になる。値の型の番号を
- *   スタックの段ごとに追い、番号が違うとき（値が抽象の型なら比べは O(1) なので数えない）に `cmp` × [COMPARE_STEP] を足す。
+ *   スタックの段ごとに追い、番号が違うとき（値が抽象の型なら比べは O(1) なので数えない）に、成功する比べの上界
+ *   （[TypeCosts.successSteps]。#1160）× [COMPARE_STEP] を足す。期待する型に構造で等しい別の型がなければ、成功する比べは親の鎖を
+ *   たどるだけなので、その型の下にある鎖の長さで数え、ほかは `cmp` で数える（#1118 の検証の見積もりと同じ）。成功の上界で足りるのは、
+ *   見積もるのがパースと検証（`Parser.parse` の既定）を通ったモジュールだけで、コンパイルの `TypeStack.pop(type)` は検証と同じ確かめを
+ *   同じ型でするので失敗しない（失敗すれば `IllegalArgumentException` でコンパイルが止まるので、失敗する比べは多くても 1 回。
+ *   `cmp` × [COMPARE_STEP] の 5 × 10^5 単位（約 0.5 ms）までで、見積もりの丸めの余裕に収まる）から。
  *   `drop`・`local.tee`・`select`・`table.*`・`br_on_*` は、スタックにある型そのものを期待するので数えない
  *
  * ここでは、パースと検証を通った Endive のモジュールを、`WasmAnalyzer` と同じ順で読み（届かない場所の飛ばし方も同じ）、スタックの各段の
@@ -89,7 +93,7 @@ internal object CompileWork {
 
     /**
      * 宣言された具体的な型を期待する値の確かめ（`TypeStack.pop(type)` → `ValType.matches`）で、スタックの型と番号が違うときの、
-     * 比べ 1 段（[TypeCosts.compareSteps]）あたりの手間（#1114）。手元で、別のグループの同じ形の struct（フィールド 100〜1,000）を
+     * 比べ 1 段（[TypeCosts.successSteps]）あたりの手間（#1114）。手元で、別のグループの同じ形の struct（フィールド 100〜1,000）を
      * 期待する `call` の引数を 2 万回並べたコンパイルが、1 段あたり約 4.2〜4.5 ns 重くなった
      */
     const val COMPARE_STEP: Long = 5
@@ -149,8 +153,14 @@ internal object CompileWork {
         return estimator.work
     }
 
-    /** 具体的な型との比べの手間（#1114）。上限で断らない計算（構造の確認を通らない読み込みでも止まる） */
-    private fun compareCosts(module: WasmModule): TypeCosts = TypeCosts.bounded(TypeShape.of(module.typeSection(), strict = false), COMPARE_MAX_STEPS)
+    /**
+     * 具体的な型との比べの手間（#1114）。上限で断らない計算（構造の確認を通らない読み込みでも止まる）。[success] なら、成功する比べの
+     * 上界（[TypeCosts.successSteps]。#1160）のために同値類も作る（照合（[dispatchWork]）だけなら要らない）
+     */
+    private fun compareCosts(module: WasmModule, success: Boolean = true): TypeCosts {
+        val types = module.typeSection()
+        return TypeCosts.bounded(TypeShape.of(types, strict = false), COMPARE_MAX_STEPS, if (success) TypeClasses.uniqueTypes(types) else null)
+    }
 
     /** 関数（import を含めた番号）ごとの型の番号 */
     private fun functionTypes(module: WasmModule): IntArray {
@@ -221,7 +231,7 @@ internal object CompileWork {
     private const val MAX_CHAIN: Int = 64
 
     /**
-     * 比べの字句（[Tokens]）を持つ数の上限。字句は型の引数・戻り値・フィールドごとに 1 つで、全部を 2 回並べ替え、字句ごとに二分探索を
+     * 比べの字句（[EquivalenceWork]）を持つ数の上限。字句は型の引数・戻り値・フィールドごとに 1 つで、全部を 2 回並べ替え、字句ごとに二分探索を
      * 数回かけるので、型の表が大きい（引数の多い型が多い）と、見積もり自身が共有のコンパイル用のスレッドを長く占有する（手元で、字句 1,600 万個で
      * 約 6 秒、字句 1 つあたり約 350 ns）。超えたら、字句を使わずに、同じ鍵（[TypeCosts.equivalenceKey]）の型の重みで抑える多めの上界にする。
      * 約 50 万個（約 0.2 秒）。Kotlin/Wasm・lua.wasm の実物は十分下に収まる
@@ -247,7 +257,7 @@ internal object CompileWork {
     fun dispatchWork(
         module: WasmModule,
         funcTypes: IntArray = functionTypes(module),
-        costs: TypeCosts = compareCosts(module),
+        costs: TypeCosts = compareCosts(module, success = false),
         maxTokens: Int = MAX_TOKENS,
     ): Long {
         val types = module.typeSection()
@@ -257,7 +267,7 @@ internal object CompileWork {
         val importScan = times(imports.count(ExternalType.FUNCTION).toLong() * imports.importCount(), IMPORT_SCAN)
         val count = LongArray(n)
         for (a in funcTypes) if (a in 0 until n) count[a]++
-        val tokens = Tokens(types, costs, maxTokens)
+        val tokens = EquivalenceWork(types, costs, maxTokens, COMPARE_MAX_STEPS)
         val chains = Chains(count, funcTypes.size - count.sum(), costs, tokens)
         val applyClasses = (f + APPLY_CHUNK - 1) / APPLY_CHUNK
         var work = 0L
@@ -286,110 +296,6 @@ internal object CompileWork {
     }
 
     /**
-     * 型の表の同値類の代表（[rep]。作れなければ null）と、rec グループごとの比べの字句（[TypeClasses.TokenSink]）。グループ g の字句は
-     * [start] の g 番目から g + 1 番目の手前まで
-     */
-    private class Tokens(types: TypeSection, private val costs: TypeCosts, private val maxTokens: Int) : TypeClasses.TokenSink {
-        val start = IntArray(types.typeCount() + 1)
-        var prefix = LongArray(64)
-            private set
-        var outside = IntArray(64)
-            private set
-        private var size = 0
-        private var current = -1
-
-        /** 字句が [maxTokens] 個を超えたので、字句を持たない（[start]・[prefix]・[outside] は使えない） */
-        var overflow: Boolean = false
-            private set
-
-        val rep: IntArray? = TypeClasses.representatives(types, this)
-
-        /** 字句を使った見積もりができるか（同値類を作れて、字句が上限に収まる） */
-        val usable: Boolean get() = rep != null && !overflow
-
-        /**
-         * グループごとの、別のグループとの `canonicallyEquivalent` 1 回の手間の上界（字句の単位。字句を作れなければ null）。字句 k を比べるのは、
-         * 相手のグループと k の手前まで一致したとき（手前までのハッシュが同じ字句がほかにあるとき）だけなので、その 1 を足す。外への参照の
-         * 字句は、相手の参照が同じ番号なら O(1) で、違えば参照先のグループの手間までかかるので、手前までのハッシュが同じで参照の番号が違う字句が
-         * ほかにあるときだけ、参照先の手間を足す。参照先は前のグループなので、グループの順に 1 回で求まる。同じグループの中の重なりや
-         * ハッシュのぶつかりは、多めに数えるだけ
-         */
-        private val recursion: LongArray?
-
-        init {
-            group(start.size - 1)
-            recursion = if (!usable) {
-                null
-            } else {
-                val sorted = prefix.copyOf(size).also { it.sort() }
-                val sortedExact = LongArray(size) { exact(it) }.also { it.sort() }
-                LongArray(start.size - 1).also { r ->
-                    for (g in r.indices) {
-                        var sum = 0L
-                        for (k in start[g] until start[g + 1]) {
-                            val same = count(sorted, prefix[k])
-                            if (same < 2) continue
-                            val ref = outside[k]
-                            sum += 1 + if (ref >= 0 && count(sortedExact, exact(k)) < same) refSteps(ref, r) else 0
-                            if (sum >= COMPARE_MAX_STEPS) {
-                                sum = COMPARE_MAX_STEPS
-                                break
-                            }
-                        }
-                        r[g] = sum
-                    }
-                }
-            }
-        }
-
-        /** 字句 [k] の手前までのハッシュに、外への参照の番号を混ぜたもの（参照でない字句は、手前までのハッシュのまま） */
-        fun exact(k: Int): Long = if (outside[k] < 0) prefix[k] else TypeClasses.mix(prefix[k], outside[k].toLong())
-
-        /** 並べた [sorted] の中の [h] の数 */
-        private fun count(sorted: LongArray, h: Long): Int = upper(sorted, h) - upper(sorted, h - 1).let { if (h == Long.MIN_VALUE) 0 else it }
-
-        /** 並べた [sorted] の中で、[h] より大きい最初の位置 */
-        private fun upper(sorted: LongArray, h: Long): Int {
-            var lo = 0
-            var hi = sorted.size
-            while (lo < hi) {
-                val mid = (lo + hi) ushr 1
-                if (sorted[mid] <= h) lo = mid + 1 else hi = mid
-            }
-            return lo
-        }
-
-        private fun refSteps(t: Int, r: LongArray?): Long {
-            val eq = costs.equivalenceSteps(t)
-            val g = costs.groupOf(t)
-            return if (r == null || g !in r.indices) eq else minOf(eq, r[g])
-        }
-
-        /** 型 [t] と別の型との `canonicallyEquivalent` 1 回の、O(1) の分を除いた手間の上界 */
-        fun equivalenceSteps(t: Int): Long = refSteps(t, recursion)
-
-        override fun group(g: Int) {
-            while (current < g) start[++current] = size
-        }
-
-        override fun token(prefix: Long, outside: Int) {
-            if (overflow) return
-            if (size >= maxTokens) {
-                overflow = true
-                return
-            }
-            if (size == this.prefix.size) {
-                this.prefix = this.prefix.copyOf(size * 2)
-                this.outside = this.outside.copyOf(size * 2)
-            }
-            this.prefix[size] = prefix
-            this.outside[size] = outside
-            size++
-            start[current + 1] = size
-        }
-    }
-
-    /**
      * 実際の型ごとの関数の数 [count]（ほかに、型の番号が範囲の外の関数が [invalid] 個）から、期待する型 e との照合の手間と一致の数を
      * 型の数 + 関数の数（+ 型の表の大きさ）に比例する手間で引けるようにしたもの。関数の型 a の親の鎖（a を含む）の型 s ごとに、a の関数の数を
      * s の重みに足す。鎖が [MAX_CHAIN] より長い（構造の確認が断る形）か、同値類を作れなければ、多めの上界に倒す。
@@ -399,7 +305,7 @@ internal object CompileWork {
      * 鎖の重みをグループの字句の手前までのハッシュごとに足した表から、e のグループの字句ごとの手間 × 同じハッシュの重みの和で抑える。
      * 位置の違う型どうし（O(1) で終わる）も数えるので多めになる。これと「段 × [TypeCosts.equivalenceKey] が同じ型の重み」の小さい方を使う
      */
-    private class Chains(count: LongArray, invalid: Long, private val costs: TypeCosts, private val tokens: Tokens) {
+    private class Chains(count: LongArray, invalid: Long, private val costs: TypeCosts, private val tokens: EquivalenceWork) {
         /** Σ 関数の (鎖の段の数)。照合 1 回は段ごとに `heapTypeSubtype` を 1 回呼ぶ */
         var chainSum = invalid
             private set
@@ -438,7 +344,7 @@ internal object CompileWork {
         private val exacted = HashMap<Long, Long>()
 
         /**
-         * 字句の手前までのハッシュごとの重みと、外への参照の字句の [Tokens.exact] ごとの重み（[exacted]。グループの中の型の重みの和を、
+         * 字句の手前までのハッシュごとの重みと、外への参照の字句の [EquivalenceWork.exact] ごとの重み（[exacted]。グループの中の型の重みの和を、
          * そのグループの全部の字句に足す）
          */
         private val prefixed: HashMap<Long, Long>? = weight?.takeIf { tokens.usable }?.let { w ->
@@ -528,7 +434,7 @@ internal object CompileWork {
      * 末尾呼び出しの表（`WasmAnalyzer.tailCallTypes`）の手間。末尾呼び出しを含む関数ごとに、全部の型（[n] 個）をなめ、関数の型と照合する。
      * 多めに、届かない場所も含めて `return_call*` を 1 つでも含む関数を数える
      */
-    private fun tailCallWork(module: WasmModule, n: Int, funcTypes: IntArray, costs: TypeCosts, tokens: Tokens): Long {
+    private fun tailCallWork(module: WasmModule, n: Int, funcTypes: IntArray, costs: TypeCosts, tokens: EquivalenceWork): Long {
         val imported = module.importSection().count(ExternalType.FUNCTION)
         val bodies = module.codeSection().functionBodies()
         val count = LongArray(n)
@@ -684,7 +590,7 @@ internal object CompileWork {
             val actual = topHeap()
             pop()
             if (expected < 0 || actual == expected || actual == ABSTRACT) return
-            add(COMPARE_STEP * compareCosts.compareSteps(expected))
+            add(COMPARE_STEP * compareCosts.successSteps(expected))
         }
 
         /** 値の型の並び [list] を期待して、上から順に取る（`reversed(list)` の順の `TypeStack.pop`） */

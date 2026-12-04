@@ -510,9 +510,44 @@ class CompileWorkTest {
         """.trimIndent(),
     )
 
-    /** 型の番号 [typeIdx] を期待したときの、比べの段の数（[TypeCosts.compareSteps]。見積もりと同じ表から数える） */
-    private fun stepsOf(wasm: ByteArray, typeIdx: Int): Long =
-        TypeCosts.bounded(TypeShape.of(Parser.parse(wasm).typeSection(), strict = false), 100_000).compareSteps(typeIdx)
+    /** 型の番号 [typeIdx] を期待したときの、成功する比べの段の数（[TypeCosts.successSteps]。見積もりと同じ表から数える。#1160） */
+    private fun stepsOf(wasm: ByteArray, typeIdx: Int): Long {
+        val types = Parser.parse(wasm).typeSection()
+        return TypeCosts.bounded(TypeShape.of(types, strict = false), 100_000, TypeClasses.uniqueTypes(types)).successSteps(typeIdx)
+    }
+
+    @Test
+    fun `構造で等しい別の型がない型を期待する比べは、成功する比べの上界（下にある鎖の長さ）で数える`() {
+        // %p は構造で等しい別の型がない（%q は同じ形だがフィールドの型が違う）。%p の下の鎖は %c1・%c2 の 2 段
+        val n = 300
+        fun module(value: String) = wat(
+            """
+            (module
+              (type %p (sub (struct (field ${"i32 ".repeat(n)}))))
+              (type %q (sub (struct (field ${"i64 ".repeat(n)}))))
+              (type %c1 (sub %p (struct (field ${"i32 ".repeat(n)}))))
+              (type %c2 (sub %c1 (struct (field ${"i32 ".repeat(n)}))))
+              (func %g (param (ref null %p)))
+              (func (param %x (ref null $value)) (call %g (local.get %x))))
+            """.trimIndent(),
+        )
+        val mismatch = module("%c2")
+        val types = Parser.parse(mismatch).typeSection()
+        val shape = TypeShape.of(types, strict = false)
+        assertTrue(TypeCosts.bounded(shape, 100_000).compareSteps(0) > n, "cmp は形だけで %q を相手と見る")
+        assertEquals(2L, stepsOf(mismatch, 0))
+        assertEquals(CompileWork.COMPARE_STEP * 2, estimate(mismatch) - estimate(module("%p")))
+        // 同値類を作れない・渡さないときは cmp のまま
+        assertEquals(TypeCosts.bounded(shape, 100_000).compareSteps(0), TypeCosts.bounded(shape, 100_000).successSteps(0))
+    }
+
+    @Test
+    fun `構造で等しい双子の型を期待する比べは、今までどおりcmpで数える`() {
+        val wasm = twinModule(300, "")
+        val types = Parser.parse(wasm).typeSection()
+        assertEquals(TypeCosts.bounded(TypeShape.of(types, strict = false), 100_000).compareSteps(0), stepsOf(wasm, 0))
+        assertEquals(301L, stepsOf(wasm, 0))
+    }
 
     /**
      * [defs] に型の名前 [bad]（期待する型と番号が違うが、同じ形で別のグループの型）を渡して作ったモジュールと、[good]（期待する型と同じ番号）を
