@@ -85,7 +85,9 @@ internal object FuelCosts {
 
     /**
      * 比べ 1 回の段の数を数える上限（#1114）。構造の確認の上限（`ModuleLimits.maxTypeComparisonWork` の既定）と同じ値だが、挿入の出力が
-     * バイト列だけで決まるよう、`ModuleLimits` からは読まない。命令 1 つに足す燃料は最大 (この値 − [TYPE_COMPARE_SLACK]) × [TYPE_COMPARE_STEP]（約 2 × 10^5）
+     * バイト列だけで決まるよう、`ModuleLimits` からは読まない。比べ 1 回に足す燃料は最大 (この値 − [TYPE_COMPARE_SLACK]) × [TYPE_COMPARE_STEP]（約 2 × 10^5）。
+     * 別のインスタンスの関数との `call_indirect`（#1154）は、具体的な型の引数・戻り値 1 つごとにこの値を数えるので、命令 1 つで最大 約 4 × 10^8
+     * （引数・戻り値の上限 1,000 ずつ）
      */
     const val TYPE_COMPARE_MAX_STEPS: Long = 100_000
 

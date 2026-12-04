@@ -225,6 +225,143 @@ class TypeCompareFuelTest {
         for (t in 0 until costs.count) assertTrue(costs.compareSteps(t) in 0..FuelCosts.TYPE_COMPARE_SLACK, "type $t: ${costs.compareSteps(t)}")
     }
 
+    /**
+     * 別のインスタンスのテーブルの関数を `call_indirect` で呼ぶ形（#1154）。2 つのモジュールは、別々の rec グループに同じ形の struct の双子
+     * %a・%b（フィールド [n] 個）を置く。テーブルを export する側の関数 %g は、引数（[results] なら戻り値）が `(ref null %b)` × [k] 個の型で、
+     * import する側は `(ref null %a)` × [k] 個の型で呼ぶ。%a と %b は同じ形なので仕様どおり通る呼び出しで、要素ごとに双子の構造を全部比べる
+     */
+    private fun crossPair(n: Int, k: Int, results: Boolean): Pair<ByteArray, ByteArray> {
+        val twins = "(rec (type %a (struct ${fields(n)}))) (rec (type %b (struct ${fields(n)})))"
+        fun sig(t: String) = if (results) "(result ${"(ref null $t) ".repeat(k)})" else "(param ${"(ref null $t) ".repeat(k)})"
+        val exporter = wat(
+            """
+            (module $twins
+              (type %fb (func ${sig("%b")}))
+              (table (export "t") 1 funcref)
+              (elem (i32.const 0) func %g)
+              (func %g (type %fb) (local %v (ref null %b)) ${if (results) "(local.get %v) ".repeat(k) else ""}))
+            """.trimIndent(),
+        )
+        val call = if (results) {
+            "(call_indirect %t (type %fa) (i32.const 0)) ${"(drop) ".repeat(k)}"
+        } else {
+            "(call_indirect %t (type %fa) ${"(local.get %v) ".repeat(k)}(i32.const 0))"
+        }
+        val importer = wat(
+            """
+            (module $twins
+              (type %fa (func ${sig("%a")}))
+              (import "env" "t" (table %t 1 funcref))
+              (func (export "f") (param %times i32) (local %v (ref null %a))
+                (loop %l
+                  $call
+                  (br_if %l (local.tee %times (i32.sub (local.get %times) (i32.const 1)))))))
+            """.trimIndent(),
+        )
+        return exporter to importer
+    }
+
+    @Test
+    fun `別のインスタンスの関数をcall_indirectで呼ぶと、具体的な型の要素ごとに比べの上限を足す`() {
+        // 直す前（#1154）は、どちらの向き・ランタイムでも 1 回の燃料が 179（足す分は (100 − 64) × 2 だけ）で、1 回に約 0.5 ms かかった
+        val n = 2000
+        val k = 100
+        for (results in listOf(false, true)) {
+            val (exporter, importer) = crossPair(n, k, results)
+            val perCall = expected(k * FuelCosts.TYPE_COMPARE_MAX_STEPS)
+            assertEquals(perCall, extraOf(importer, OpCode.CALL_INDIRECT))
+            for ((name, runtime) in listOf("compile" to EndiveRuntime(), "interpret" to EndiveRuntime(compile = false))) {
+                runtime.load(exporter).instantiate(WasmInstanceConfig.builder().build()).use { e ->
+                    val module = runtime.load(FuelInjector.inject(importer).bytes)
+                    val b = WasmInstanceConfig.builder().fuel(1L shl 50, null).tableLimit(Int.MAX_VALUE, null)
+                    b.importExtern("env", "t", requireNotNull(e.extern("t")))
+                    module.instantiate(b.build()).use { inst ->
+                        fun used(times: Int): Pair<Long, Long> {
+                            val before = inst.fuel
+                            val t0 = System.nanoTime()
+                            inst.call("f", times.toLong())
+                            return (before - inst.fuel) to (System.nanoTime() - t0)
+                        }
+                        used(20)
+                        val (f1, t1) = used(10)
+                        val (f2, t2) = used(20)
+                        // 時間は記録だけ（判定には使わない）
+                        println("#1154 results=$results $name fuel/call=${(f2 - f1) / 10} ns/call=${(t2 - t1) / 10}")
+                        assertTrue((f2 - f1) / 10 >= perCall, "$name results=$results: ${(f2 - f1) / 10}")
+                    }
+                }
+            }
+        }
+    }
+
+    /** テーブル・グローバルの import・export を [head] に置き、`(ref null %a)` の引数 [params] 個の関数の型で `call_indirect` するモジュール */
+    private fun indirect(head: String, params: Int) = wat(
+        """
+        (module
+          (type %a (struct (field i32)))
+          (type %f (func (param ${"(ref null %a) ".repeat(params)})))
+          $head
+          (table %t 1 funcref)
+          (func (export "f") (local %v (ref null %a))
+            (call_indirect %t (type %f) ${"(local.get %v) ".repeat(params)}(i32.const 0))))
+        """.trimIndent(),
+    )
+
+    @Test
+    fun `別のインスタンスの関数がテーブルに入りうるモジュールだけ、要素ごとの上限で数える`() {
+        val concrete = expected(2 * FuelCosts.TYPE_COMPARE_MAX_STEPS)
+        // テーブルの import・export、参照の型のグローバルの import（アクティブの要素に置ける。#706）
+        for (head in listOf(
+            "(import \"env\" \"t2\" (table 1 funcref))",
+            "(table (export \"t2\") 1 funcref)",
+            "(import \"env\" \"g\" (global funcref))",
+        )) {
+            assertEquals(concrete, extraOf(indirect(head, 2), OpCode.CALL_INDIRECT), head)
+        }
+        // 共有しないモジュールは今までどおり（引数 2 個は slack 以下）。数値のグローバルの import と、テーブル以外の export も同じ
+        for (head in listOf("", "(import \"env\" \"n\" (global i32))", "(memory (export \"m\") 1)")) {
+            val wasm = indirect(head, 2)
+            assertEquals(0L, extraOf(wasm, OpCode.CALL_INDIRECT), head)
+            assertFalse(TypeComparePlan(parse(wasm)).active, head)
+        }
+    }
+
+    @Test
+    fun `抽象の型の戻り値は親の鎖の分、抽象の型の引数と数値は1で数える`() {
+        val shared = "(table (export \"t2\") 1 funcref)"
+        // 抽象の型の戻り値 2 つ: 64 × 2 = 128
+        val abstractResults = wat(
+            """
+            (module $shared
+              (type %f (func (result funcref funcref)))
+              (table %t 1 funcref)
+              (func (export "f") (call_indirect %t (type %f) (i32.const 0)) (drop) (drop)))
+            """.trimIndent(),
+        )
+        assertEquals(expected(2 * FuelCosts.TYPE_COMPARE_SLACK), extraOf(abstractResults, OpCode.CALL_INDIRECT))
+        // 抽象の型の引数 30 個と数値 30 個（60 は slack 以下）
+        val cheap = wat(
+            """
+            (module $shared
+              (type %f (func (param ${"funcref ".repeat(30)}${"i32 ".repeat(30)})))
+              (table %t 1 funcref)
+              (func (export "f") (call_indirect %t (type %f) ${"(ref.null func) ".repeat(30)}${"(i32.const 0) ".repeat(30)}(i32.const 0))))
+            """.trimIndent(),
+        )
+        assertEquals(0L, extraOf(cheap, OpCode.CALL_INDIRECT))
+        // ref.test の即値の関数の型は、call_indirect の数え方を使わない（cmp だけ）
+        val test = wat(
+            """
+            (module $shared
+              (type %a (struct (field i32)))
+              (type %f (func (param (ref null %a) (ref null %a))))
+              (func (export "f") (param funcref) (result i32) (ref.test (ref %f) (local.get 0))))
+            """.trimIndent(),
+        )
+        assertEquals(0L, extraOf(test, OpCode.REF_TEST))
+        assertArrayEquals(FuelInjector.inject(indirect(shared, 2)).bytes, FuelInjector.inject(indirect(shared, 2)).bytes)
+    }
+
     @Test
     fun `同梱のlua_wasmと標準OSのコマンドは、比べの燃料を足さず、挿入の出力が変わらない`() {
         val modules = LinkedHashMap<String, ByteArray>()
