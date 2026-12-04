@@ -5,8 +5,10 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertDoesNotThrow
 import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.runtime.InterpreterReason
+import pro.ikili.kibicomputers.core.runtime.asyncify.Asyncify
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.runtime.fuel.TypeComparePlan
+import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
 import run.endive.wasm.Parser
 import java.security.MessageDigest
 
@@ -82,6 +84,16 @@ class RealGcModuleTest {
         // production と optimized は、上限の半分以下
         for (f in listOf(production, optimized)) {
             assertTrue(2 * CompileWork.dispatchWork(Parser.parse(bytes(f))) <= ModuleLimits.DEFAULT.maxCompileWork, f.name)
+        }
+    }
+
+    @Test
+    fun `Kotlin_Wasmの実物の、巻き直しの型の比べの燃料（#1155）のフレームごとの最大`() {
+        for (f in listOf(development, production, optimized)) {
+            val r = Asyncify.transform(bytes(f), WasiP1.WAIT_IMPORTS)
+            // 測るだけ（ADR 0048 の #1155 の項）。待つたびに、止まっている関数のフレームごとにこの値以下を借りにする
+            println("#1155 ${f.name}: 変換した関数 ${r.instrumented} 個、巻き直しの比べの燃料のフレームごとの最大 ${r.maxRewindCost}")
+            assertTrue(r.maxRewindCost >= 0)
         }
     }
 

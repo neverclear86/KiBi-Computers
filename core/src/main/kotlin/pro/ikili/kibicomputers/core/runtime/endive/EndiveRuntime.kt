@@ -1854,6 +1854,12 @@ private class EndiveWasmModule(
                 throw WasmLoadException("関数の参照の退避の import の型が違う")
             }
         }
+        // 巻き直しの型の比べの燃料（#1155）: 待機点に変換したモジュールだけが持てる。型は (i64) -> ()
+        val rewindCostImport = rawImports.firstOrNull { it.module == WasmAsync.IMPORT_MODULE && it.name == WasmAsync.REWIND_COST }
+        if (rewindCostImport != null) {
+            if (!isAsyncified) throw WasmLoadException("${WasmAsync.IMPORT_MODULE}.${WasmAsync.REWIND_COST} は待機点に変換したモジュールだけが持てる")
+            if (rewindCostImport.functionType != WasmAsync.PUSH_TYPE) throw WasmLoadException("${WasmAsync.IMPORT_MODULE}.${WasmAsync.REWIND_COST} の型が違う")
+        }
         // 止まりうる関数の中の燃料切れ（#339）: 燃料を計測し、変換もしたモジュールだけが持てる
         val asyncFuelImport = rawImports.firstOrNull { it.module == WasmAsync.IMPORT_MODULE && it.name == WasmAsync.FUEL }
         if (asyncFuelImport != null) {
@@ -1869,7 +1875,10 @@ private class EndiveWasmModule(
         countsGcAllocations = gcImport != null
         // 大きさを決められない定数式は、計測コードの挿入がもう断っている（ここでも同じ理由で断る）
         instantiateGcBytes = if (isFuelMetered) GcCosts.estimate(module).instantiateBytes else 0L
-        val hidden = listOfNotNull(fuelImport, fuelExport, fuelGlobalImport, pushImport, popImport, stateExport, asyncFuelImport, gcImport, pushRefImport, popRefImport, pushFuncImport, popFuncImport)
+        val hidden = listOfNotNull(
+            fuelImport, fuelExport, fuelGlobalImport, pushImport, popImport, stateExport, asyncFuelImport, gcImport, pushRefImport, popRefImport, pushFuncImport, popFuncImport,
+            rewindCostImport,
+        )
         imports = rawImports.filter { imp -> hidden.none { it === imp } }
         exports = rawExports.filter { exp -> hidden.none { it === exp } }
     }
@@ -1941,6 +1950,18 @@ private class EndiveWasmModule(
             if (isAsyncified && imp.module == WasmAsync.IMPORT_MODULE && (imp.name == WasmAsync.PUSH_FUNC || imp.name == WasmAsync.POP_FUNC)) {
                 val stack = config.asyncStack ?: throw WasmLinkException("待機点への変換をかけたモジュールに asyncStack がない")
                 values.addFunction(funcStackFunction(imp, stack, wrapper))
+                continue
+            }
+            if (isAsyncified && imp.module == WasmAsync.IMPORT_MODULE && imp.name == WasmAsync.REWIND_COST) {
+                val stack = config.asyncStack ?: throw WasmLinkException("待機点への変換をかけたモジュールに asyncStack がない")
+                values.addFunction(
+                    hostFunction(imp.module, imp.name, type, wrapper) { args ->
+                        // 変換が出す値はいつも正。ほかの値は内部の誤り（燃料を増やさないよう、実行を止める）
+                        check(args[0] > 0) { "巻き直しの型の比べの燃料 ${args[0]} が正でない" }
+                        stack.rewindCost(args[0])
+                        NO_VALUES
+                    },
+                )
                 continue
             }
             if (isAsyncified && imp.module == WasmAsync.IMPORT_MODULE && (imp.name == WasmAsync.PUSH || imp.name == WasmAsync.POP)) {

@@ -261,6 +261,12 @@ public class MachineScheduler private constructor(
     /** 燃料切れで巻き戻したときに、マシンの燃料から引いた巻き戻し・巻き直しの費用の合計（数え口。#740。[fuelConsumed] にも含む） */
     internal val fuelUnwindCost = AtomicLong()
 
+    /**
+     * 巻き戻すときに、マシンの燃料から引いた巻き直しの型の比べの燃料の合計（数え口。#1155。[fuelConsumed] にも含む）。燃料切れと入出力の待ちの
+     * 両方の巻き戻しで数える。[fuelUnwindCost]（退避した値の数 × `ASYNC_VALUE`）とは別に数える
+     */
+    internal val rewindCompareFuel = AtomicLong()
+
     /** 待ち点で GC のオブジェクトの勘定を生きている量で数え直した回数（数え口。#1002。下がらなかった・途中でやめたものも数える） */
     internal val gcRecounts = AtomicLong()
 

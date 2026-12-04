@@ -493,6 +493,12 @@ public interface WasmAsyncStack {
      * WASM を動かしているスレッドから呼ぶ
      */
     public fun refRoots(): Array<Any?> = EMPTY_REFS
+
+    /**
+     * 巻き戻しで退避した 1 つのフレームが、次の巻き直しの型の比べ（`ref.cast`）に使う燃料 [fuel]（正の値。#1155）を知らせる。
+     * [WasmAsync.REWIND_COST] の import を持つモジュールだけが、巻き戻しの出口で呼ぶ。既定は何もしない（燃料を数えない退避先）
+     */
+    public fun rewindCost(fuel: Long) {}
 }
 
 private val EMPTY_REFS = arrayOfNulls<Any>(0)
@@ -553,7 +559,14 @@ public object WasmAsync {
      */
     public const val POP_FUNC: String = "async_pop_func"
 
+    /**
+     * 巻き直しの型の比べの燃料を知らせる import の名前（#1155）。型は [PUSH_TYPE]（`(i64) -> ()`）。巻き直しの入口で、退避した具体的な型の
+     * 参照のローカルを `ref.cast` で元の型に戻す関数が、その比べの段の数のうち slack を超えた分の燃料（関数ごとの定数）を、巻き戻しの出口で渡す。
+     * 比べの燃料が 0 でない関数があるモジュールだけが持つ（[PUSH_FUNC]・[POP_FUNC] の後に並ぶ）。ランタイムは [WasmAsyncStack.rewindCost] につなぐ
+     */
+    public const val REWIND_COST: String = "async_rewind_cost"
+
     /** 予約した import の名前（プログラムが同じ名前を使っていたら、変換が断る） */
     @JvmField
-    public val RESERVED_IMPORTS: Set<String> = setOf(PUSH, POP, FUEL, PUSH_REF, POP_REF, PUSH_FUNC, POP_FUNC)
+    public val RESERVED_IMPORTS: Set<String> = setOf(PUSH, POP, FUEL, PUSH_REF, POP_REF, PUSH_FUNC, POP_FUNC, REWIND_COST)
 }
