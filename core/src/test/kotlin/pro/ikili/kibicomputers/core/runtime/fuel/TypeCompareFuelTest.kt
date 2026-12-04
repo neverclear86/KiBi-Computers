@@ -326,6 +326,47 @@ class TypeCompareFuelTest {
         }
     }
 
+    /**
+     * `TypeComparePlan.foreignFuncs` の前提を留める（#1154。ADR 0048）: Endive 1.2.0 の funcref の値は関数の番号だけで、`table.set` は実行した側の
+     * インスタンスを記録する。だから、テーブルも参照の型のグローバルも共有しないモジュールは、引数で渡された別のインスタンスの funcref を
+     * `table.set` して `call_indirect` しても、自分のインスタンスの同じ番号の関数を呼ぶだけで、別のインスタンスの関数との比べは起きない。
+     * Endive が funcref に持ち主を持たせるよう直ると、この呼びは渡した側の関数（99）になって、このテストが落ちる。そのときは `foreignFuncs` を、
+     * `Asyncify` の `foreignFuncRefs` のように（funcref を引数・結果に持つ関数の import・export なども）広げる
+     */
+    @Test
+    fun `テーブルを共有しないモジュールは、引数で渡された別のインスタンスのfuncrefを自分のインスタンスの番号として呼ぶ`() {
+        // 渡す側は関数の 1 番が 99 を返す。受け取る側は 0 番が 10・1 番が 11（番号をずらして、取り違えが分かるようにする）
+        val provider = wat(
+            """
+            (module
+              (func %q (result i32) i32.const 1)
+              (func %p (result i32) i32.const 99)
+              (func (export "get") (result funcref) (ref.func %p)))
+            """.trimIndent(),
+        )
+        val consumer = wat(
+            """
+            (module
+              (type %t (func (result i32)))
+              (table %tb 1 funcref)
+              (func %f0 (result i32) i32.const 10)
+              (func %f1 (result i32) i32.const 11)
+              (func (export "run") (param funcref) (result i32)
+                (table.set %tb (i32.const 0) (local.get 0))
+                (call_indirect %tb (type %t) (i32.const 0))))
+            """.trimIndent(),
+        )
+        assertFalse(TypeComparePlan(parse(consumer)).active)
+        for ((name, runtime) in listOf("compile" to EndiveRuntime(), "interpret" to EndiveRuntime(compile = false))) {
+            runtime.load(provider).instantiate(WasmInstanceConfig.builder().build()).use { p ->
+                runtime.load(consumer).instantiate(WasmInstanceConfig.builder().build()).use { c ->
+                    val ref = p.call("get").single()
+                    assertEquals(11L, c.call("run", ref).single(), "$name: 渡した側の 1 番（99）ではなく、受け取った側の 1 番が呼ばれる")
+                }
+            }
+        }
+    }
+
     @Test
     fun `抽象の型の戻り値は親の鎖の分、抽象の型の引数と数値は1で数える`() {
         val shared = "(table (export \"t2\") 1 funcref)"
@@ -338,7 +379,7 @@ class TypeCompareFuelTest {
               (func (export "f") (call_indirect %t (type %f) (i32.const 0)) (drop) (drop)))
             """.trimIndent(),
         )
-        assertEquals(expected(2 * FuelCosts.TYPE_COMPARE_SLACK), extraOf(abstractResults, OpCode.CALL_INDIRECT))
+        assertEquals(expected(2 * FuelCosts.TYPE_COMPARE_CHAIN_STEPS), extraOf(abstractResults, OpCode.CALL_INDIRECT))
         // 抽象の型の引数 30 個と数値 30 個（60 は slack 以下）
         val cheap = wat(
             """

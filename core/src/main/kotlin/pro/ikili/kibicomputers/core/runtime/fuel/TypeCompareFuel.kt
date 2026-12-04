@@ -70,13 +70,13 @@ internal class TypeComparePlan(module: WasmModule) {
     /**
      * 別のインスタンスの関数との比べの、要素 [v] 1 つの段の数の上界（#1154）。具体的な型の参照は、どのモジュールの型も構造の確認で比べ 1 回を
      * 10^5 段までに抑えているので [FuelCosts.TYPE_COMPARE_MAX_STEPS]。抽象の型の戻り値は、相手の戻り値の型の親の鎖をたどる
-     * （`heapTypeSubtype(相手, 期待)`）ので [FuelCosts.TYPE_COMPARE_SLACK]（鎖の深さの上限 63 の次）。抽象の型の引数（`heapTypeSubtype(期待, 相手)` は
+     * （`heapTypeSubtype(相手, 期待)`）ので [FuelCosts.TYPE_COMPARE_CHAIN_STEPS]（鎖の深さの上限 63 の次）。抽象の型の引数（`heapTypeSubtype(期待, 相手)` は
      * 1 つ目が抽象の型なら鎖をたどらない）と数値は 1
      */
     private fun crossWeight(v: ValType, result: Boolean): Long = when {
         !v.isReference -> 1L
         v.typeIdx() >= 0 -> FuelCosts.TYPE_COMPARE_MAX_STEPS
-        result -> FuelCosts.TYPE_COMPARE_SLACK
+        result -> FuelCosts.TYPE_COMPARE_CHAIN_STEPS
         else -> 1L
     }
 
