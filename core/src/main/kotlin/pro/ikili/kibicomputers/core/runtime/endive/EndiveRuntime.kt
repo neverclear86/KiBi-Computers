@@ -1820,6 +1820,20 @@ private class EndiveWasmModule(
                 throw WasmLoadException("参照の退避の import の型が違う")
             }
         }
+        // 関数の参照の退避（#1090）: 参照の退避と同じく、import 2 つは組で、待機点に変換したモジュールだけが持てる。型は (funcref) -> () と () -> (funcref)
+        val pushFuncImport = rawImports.firstOrNull { it.module == WasmAsync.IMPORT_MODULE && it.name == WasmAsync.PUSH_FUNC }
+        val popFuncImport = rawImports.firstOrNull { it.module == WasmAsync.IMPORT_MODULE && it.name == WasmAsync.POP_FUNC }
+        if (pushFuncImport != null || popFuncImport != null) {
+            if (!isAsyncified) throw WasmLoadException("${WasmAsync.IMPORT_MODULE}.${WasmAsync.PUSH_FUNC}・${WasmAsync.POP_FUNC} は待機点に変換したモジュールだけが持てる")
+            if (pushFuncImport == null || popFuncImport == null) throw WasmLoadException("関数の参照の退避の import の一部しかない")
+            val pushType = rawFunctionTypeOf(pushFuncImport)
+            val popType = rawFunctionTypeOf(popFuncImport)
+            if (pushType.params().size != 1 || !isFuncRef(pushType.params()[0]) || pushType.returns().isNotEmpty() ||
+                popType.params().isNotEmpty() || popType.returns().size != 1 || !isFuncRef(popType.returns()[0])
+            ) {
+                throw WasmLoadException("関数の参照の退避の import の型が違う")
+            }
+        }
         // 止まりうる関数の中の燃料切れ（#339）: 燃料を計測し、変換もしたモジュールだけが持てる
         val asyncFuelImport = rawImports.firstOrNull { it.module == WasmAsync.IMPORT_MODULE && it.name == WasmAsync.FUEL }
         if (asyncFuelImport != null) {
@@ -1835,7 +1849,7 @@ private class EndiveWasmModule(
         countsGcAllocations = gcImport != null
         // 大きさを決められない定数式は、計測コードの挿入がもう断っている（ここでも同じ理由で断る）
         instantiateGcBytes = if (isFuelMetered) GcCosts.estimate(module).instantiateBytes else 0L
-        val hidden = listOfNotNull(fuelImport, fuelExport, fuelGlobalImport, pushImport, popImport, stateExport, asyncFuelImport, gcImport, pushRefImport, popRefImport)
+        val hidden = listOfNotNull(fuelImport, fuelExport, fuelGlobalImport, pushImport, popImport, stateExport, asyncFuelImport, gcImport, pushRefImport, popRefImport, pushFuncImport, popFuncImport)
         imports = rawImports.filter { imp -> hidden.none { it === imp } }
         exports = rawExports.filter { exp -> hidden.none { it === exp } }
     }
@@ -1851,6 +1865,11 @@ private class EndiveWasmModule(
     }
 
     private fun isAnyRef(v: ValType): Boolean = v == ValType.AnyRef || (v.opcode() == 0x63 && v.typeIdx() == 0x6E - 0x80)
+
+    private fun isFuncRef(v: ValType): Boolean = v == ValType.FuncRef || (v.opcode() == 0x63 && v.typeIdx() == 0x70 - 0x80)
+
+    /** インスタンスの関数の数（import と定義したもの。関数の参照の退避で、取り出した番号の範囲を確かめる。#1090） */
+    private val functionCount: Int get() = importFunctionTypes.size + module.functionSection().functionCount()
 
     private fun functionTypeOf(index: Int): FunctionType = if (index < importFunctionTypes.size) {
         importFunctionTypes[index]
@@ -1897,6 +1916,11 @@ private class EndiveWasmModule(
             if (isAsyncified && imp.module == WasmAsync.IMPORT_MODULE && (imp.name == WasmAsync.PUSH_REF || imp.name == WasmAsync.POP_REF)) {
                 val stack = config.asyncStack ?: throw WasmLinkException("待機点への変換をかけたモジュールに asyncStack がない")
                 values.addFunction(refStackFunction(imp, stack, wrapper))
+                continue
+            }
+            if (isAsyncified && imp.module == WasmAsync.IMPORT_MODULE && (imp.name == WasmAsync.PUSH_FUNC || imp.name == WasmAsync.POP_FUNC)) {
+                val stack = config.asyncStack ?: throw WasmLinkException("待機点への変換をかけたモジュールに asyncStack がない")
+                values.addFunction(funcStackFunction(imp, stack, wrapper))
                 continue
             }
             if (isAsyncified && imp.module == WasmAsync.IMPORT_MODULE && (imp.name == WasmAsync.PUSH || imp.name == WasmAsync.POP)) {
@@ -2050,6 +2074,34 @@ private class EndiveWasmModule(
                 }
             },
         )
+    }
+
+    /**
+     * 関数の参照の退避の import（[WasmAsync.PUSH_FUNC]・[WasmAsync.POP_FUNC]。#1090）。Endive の関数の参照は、そのインスタンスの関数の番号
+     * （null は -1）で、long の引数・結果で渡る（GC のオブジェクトと違い `applyWithRefs` を通らない）。値の並びには Endive の表し方を持ち込まず、
+     * null なら 0、そうでなければ番号 + 1 を積む（保存データにも、この形で残る）。取り出した番号は、インスタンスの関数の数の範囲を確かめてから返す
+     * （壊れた保存データの値が `call_ref`・`ref.cast` に届くと、Endive の中で JVM の例外が漏れるため。外れたら実行を止め、プロセスは CRASHED）
+     */
+    private fun funcStackFunction(imp: WasmImportDescriptor, stack: pro.ikili.kibicomputers.core.runtime.WasmAsyncStack, wrapper: EndiveWasmInstance): HostFunction {
+        val push = imp.name == WasmAsync.PUSH_FUNC
+        val count = functionCount.toLong()
+        return HostFunction(imp.module, imp.name, rawFunctionTypeOf(imp)) { raw, args ->
+            wrapper.attachIfAbsent(raw)
+            try {
+                if (push) {
+                    val ref = args[0]
+                    check(ref == REF_NULL.toLong() || ref in 0 until count) { "退避する関数の参照の番号 $ref が関数の数 $count の範囲にない" }
+                    stack.push(if (ref == REF_NULL.toLong()) 0L else ref + 1)
+                    NO_VALUES
+                } else {
+                    val v = stack.pop()
+                    check(v in 0..count) { "取り出した関数の参照の値 $v が関数の数 $count の範囲にない" }
+                    longArrayOf(if (v == 0L) REF_NULL.toLong() else v - 1)
+                }
+            } catch (t: Throwable) {
+                throw HostThrowable(t)
+            }
+        }
     }
 
     private fun hostFunction(moduleName: String, name: String, type: WasmFunctionType, wrapper: EndiveWasmInstance, body: (LongArray) -> LongArray): HostFunction =
