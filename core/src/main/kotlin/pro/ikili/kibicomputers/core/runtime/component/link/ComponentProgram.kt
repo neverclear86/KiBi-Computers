@@ -15,6 +15,7 @@ import pro.ikili.kibicomputers.core.runtime.component.ComponentLoader
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelInjector
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelSites
 import pro.ikili.kibicomputers.core.runtime.validation.LoadDeadline
+import pro.ikili.kibicomputers.core.runtime.validation.NameSectionWork
 import pro.ikili.kibicomputers.core.runtime.validation.ParseHeapWork
 import pro.ikili.kibicomputers.core.runtime.validation.TypeResolveWork
 import java.nio.ByteBuffer
@@ -154,6 +155,7 @@ internal class ComponentProgram private constructor(
             for (b in injected) {
                 TypeResolveWork.check(b, limits.moduleLimits.maxTypeResolveWork, "燃料の計測コードの挿入の後")
                 ParseHeapWork.check(b, limits.moduleLimits.maxParseHeapBytes, "燃料の計測コードの挿入の後")
+                NameSectionWork.check(b, limits.moduleLimits.maxNameSectionWork, "燃料の計測コードの挿入の後")
             }
             val shapes = injected.map { runtime.describe(it) }
             deadline.check("core モジュールの読み込み")
@@ -187,6 +189,7 @@ internal class ComponentProgram private constructor(
                 for (b in finalBytes) {
                     TypeResolveWork.check(b, limits.moduleLimits.maxTypeResolveWork, "燃料の計測コードの挿入と待機点への変換の後")
                     ParseHeapWork.check(b, limits.moduleLimits.maxParseHeapBytes, "燃料の計測コードの挿入と待機点への変換の後")
+                    NameSectionWork.check(b, limits.moduleLimits.maxNameSectionWork, "燃料の計測コードの挿入と待機点への変換の後")
                 }
             }
             for ((i, b) in finalBytes.withIndex()) {
