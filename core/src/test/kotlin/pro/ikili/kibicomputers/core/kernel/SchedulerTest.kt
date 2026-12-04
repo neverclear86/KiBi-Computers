@@ -340,6 +340,7 @@ class SchedulerTest {
             val m = h.machine(fuelPerTick = 1000)
             val s = stream(m)
             val key = WaitKey(s.id, WaitCondition.READABLE)
+            val allPermits = h.scheduler.permits.availablePermits()
             val resumes = mutableListOf<List<WaitKey>>()
             val waitDriver = {
                 TestDriver(ProcessKind.WAIT_POINT, onResume = { _, ready ->
@@ -362,7 +363,9 @@ class SchedulerTest {
             h.scheduler.tick()
             eventuallyDescribe(describe = { listOf(p, q, r).map { m.stateOf(it) to m.rt(it).lastError }.toString() }) { listOf(p, q, r).all { m.stateOf(it) == ProcessState.WAITING_EVENT } }
             eventually { h.scheduler.workers.activeSteps.get() == 0 }
-            val permits = h.scheduler.permits.availablePermits()
+            // R（ブロッキング型）は、状態を WAITING_EVENT にしてからロックの外で許可を返す（activeSteps にも数えない）ので、
+            // 状態と activeSteps だけでは返し終えたと言えない。待つのは、走る前の許可の数に戻ること（#1163）
+            eventually { h.scheduler.permits.availablePermits() == allPermits }
             val fuel = m.lock.withLockValue { m.kernel.fuel }
             val submitted = h.scheduler.workers.submitted.get()
             // 書いてすぐ読み切る（起こされるが、動き出したときには空）
@@ -381,7 +384,7 @@ class SchedulerTest {
                 assertEquals(fuel, m.kernel.fuel)
             }
             // 許可は step を渡す前に取る（#350。許可を待つ間スレッドを持たないため）。空なら使わずに返す
-            assertEquals(permits, h.scheduler.permits.availablePermits(), "許可を返す")
+            assertEquals(allPermits, h.scheduler.permits.availablePermits(), "許可を返す")
             assertTrue(synchronized(resumes) { resumes.isEmpty() })
             // 次に書いたら、空でない並びで戻る
             m.lock.withLockValue { s.write(byteArrayOf(1, 2, 3), 0, 3, m.registry) }

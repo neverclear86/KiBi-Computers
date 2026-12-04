@@ -134,7 +134,8 @@ class ProcessKillTest {
             assertEquals(2, m.pendingHostCalls)
             m.kill(a)
             assertEquals(1, m.pendingHostCalls)
-            h.tickUntilTrue { m.stateOf(b).isTerminal }
+            // a が KILLED になるのは a のドライバーが kill に気づいて抜けた後で、b の終了より遅れうる。両方が終わるまで待つ
+            h.tickUntilTrue("a・b が終わらない") { m.stateOf(a).isTerminal && m.stateOf(b).isTerminal }
             assertEquals(ProcessState.EXITED, m.stateOf(b))
             assertEquals("done", gotB.get())
             assertTrue(ranB.get())
