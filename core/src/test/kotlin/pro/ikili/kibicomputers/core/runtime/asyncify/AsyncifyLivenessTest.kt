@@ -600,6 +600,46 @@ class AsyncifyLivenessTest {
     }
 
     @Test
+    fun `null を許さない exnref を燃料の確かめを入れたloopをまたいで持つ形は、段1だけ断られて段2で読み込める`() {
+        // catch_all_ref で作った exnref を (ref exn) のローカルに置き、止まらない loop をまたいで読む。燃料の挿入は loop の先頭に燃料の確かめを入れるので、
+        // 段1では loop が待ち点の構造になり、退避できない（null を許さない）exnref がまたぐ。入力待ちの後で作るので、入力待ちの待ち点ではまたがない。
+        // 関数の参照は #1090 で退避するようになったので断らない（上のテスト）。exnref だけが断りの対象（#1059）
+        val wasm = WitTool.wat(
+            """
+            (module
+              (type ${'$'}v_i (func (result i32)))
+              (import "w" "wait" (func ${'$'}wait (type ${'$'}v_i)))
+              (tag ${'$'}t)
+              (func (export "run") (result i32)
+                (local ${'$'}e (ref exn))
+                (call ${'$'}wait)
+                (block ${'$'}c (result exnref)
+                  (try_table (catch_all_ref ${'$'}c) (throw ${'$'}t))
+                  (unreachable))
+                (ref.as_non_null)
+                (local.set ${'$'}e)
+                (loop)
+                (drop (local.get ${'$'}e))
+                (i32.const 7)
+                i32.add))
+            """.trimIndent(),
+        )
+        EndiveRuntime().load(wasm)
+        // 燃料の確かめがなければ、待ち点をまたがないので変換できる
+        assertEquals(1, Asyncify.transform(wasm, setOf("w.wait")).instrumented)
+        val metered = FuelInjector.inject(wasm)
+        val e = assertThrows<AsyncifyUnsupported> {
+            Asyncify.transform(metered.bytes, setOf("w.wait"), Instrumentation.YIELD_IMPORT, metered::originalFunc, fuelSites = metered.sites)
+        }
+        assertTrue(e.message!!.contains("null を許さない exnref を、燃料切れで止まりうる待ち点をまたいで持つ"), e.message)
+        // 読み込みは段2（燃料切れを待ち点にしない）に落ちて、理由を持つ。巻き戻しは入力待ちでだけ起きる
+        val program = Program.loadMetered(EndiveRuntime(), wasm, null, setOf("w.wait"))
+        assertEquals(false, program.fuelYield)
+        assertTrue(program.fuelYieldRejection?.contains("null を許さない exnref を、燃料切れで止まりうる待ち点をまたいで持つ") == true, program.fuelYieldRejection)
+        assertEquals(48L, runMetered(program.module).first)
+    }
+
+    @Test
     fun `関数の参照を持ったまま待ってからcall_ref以外に渡す形は、今までどおり変換する`() {
         // i32.const 0; ref.func; 待ち点; table.set。(ref $t) の一時ローカルのままで検証に通る（巻き戻せば、関数の参照を番号で退避する。#1090）
         val wasm = callRefModule(

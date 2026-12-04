@@ -142,6 +142,39 @@ class ComponentWaitPointTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun `モジュールをまたぐ止まりうるcall_refも、巻き戻して関数の参照を戻し、巻き直して同じ結果になる`(metered: Boolean) {
+        // shimShape の main を、止まりうる関数 $w（shim の export を呼ぶ）を ref.func で作って call_ref で呼ぶ形に替える（#1090）。
+        // call_ref が待ち点になり、巻き戻しで関数の参照を番号で退避して、巻き直しで戻して同じ関数を呼び直す。#923 では、止まりうる call_ref は変換を断っていた
+        val shape = shimShape.replace(
+            "(func (export \"run\") (result i32)\n              (local ${'$'}x i32)\n              (local.set ${'$'}x (i32.const 40))\n              (i32.add (local.get ${'$'}x) (call ${'$'}g))))",
+            "(type ${'$'}t (func (result i32)))\n" +
+                "            (elem declare func ${'$'}w)\n" +
+                "            (func ${'$'}w (type ${'$'}t) (call ${'$'}g))\n" +
+                "            (func (export \"run\") (result i32)\n" +
+                "              (local ${'$'}x i32)\n" +
+                "              (local.set ${'$'}x (i32.const 40))\n" +
+                "              (i32.add (local.get ${'$'}x) (call_ref ${'$'}t (ref.func ${'$'}w)))))",
+        )
+        assertTrue(shape.contains("call_ref"), "テストの書き換えが当たっていない")
+        val g = GetHost(HostWait.UNWIND)
+        val p = load(shape, g.host, metered = metered)
+        assertTrue(p.waitPoints, "変換していない: ${p.waitPointRejection}")
+        assertNull(p.waitPointRejection)
+        instantiate(p).use { c ->
+            val run = c.function("run")!!
+            assertNull(c.call(run, emptyList()))
+            assertTrue(c.unwound, "巻き戻していない")
+            assertEquals(1, g.calls)
+            c.beginRewind()
+            assertEquals(u32(43), c.call(run, emptyList()), "巻き直しで呼び直した関数・ローカルが合わない")
+            assertFalse(c.unwound)
+            assertEquals(2, g.calls)
+            assertEquals(u32(44), c.call(run, emptyList()))
+        }
+    }
+
     @Test
     fun `importもexportもしていないテーブルに移された参照への間接呼び出しも変換する`() {
         // shim が、export した表の参照を、export していない表に table.copy してから call_indirect する（fixup が lower した import で埋めた参照が、
