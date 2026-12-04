@@ -267,6 +267,12 @@ public class MachineScheduler private constructor(
      */
     internal val rewindCompareFuel = AtomicLong()
 
+    /**
+     * 入出力の待ちで条件が最初からそろっていたが、巻き直しの型の比べの燃料を引いた後のマシンの燃料が 0 以下だったので、巻き直さずに
+     * 燃料待ちの列へ並んだ回数（数え口。#1155）。燃料が正に戻ってから巻き直す（燃料切れの巻き戻しと同じ）
+     */
+    internal val rewindCompareParks = AtomicLong()
+
     /** 待ち点で GC のオブジェクトの勘定を生きている量で数え直した回数（数え口。#1002。下がらなかった・途中でやめたものも数える） */
     internal val gcRecounts = AtomicLong()
 

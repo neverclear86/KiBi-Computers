@@ -31,6 +31,9 @@ import org.junit.jupiter.api.assertTimeoutPreemptively as timeout
 class RewindCompareFuelExecTest {
     private val limit = Duration.ofSeconds(120)
 
+    /** `true` の間は、テストの tick を進めない（待ちを登録する前のフックで待つあいだ。進めると借りが払われてしまう） */
+    private val holdTicks = java.util.concurrent.atomic.AtomicBoolean()
+
     private fun command(poll: Boolean, count: Int): ByteArray {
         val locals = (0 until K).joinToString(" ") { "(local %v$it (ref null %a))" }
         val sets = (0 until K).joinToString(" ") { "(local.set %v$it (call %mk))" }
@@ -74,8 +77,9 @@ class RewindCompareFuelExecTest {
         return K * typeCompareFuel(TypeCosts.bounded(TypeShape.of(types, strict = false), FuelCosts.TYPE_COMPARE_MAX_STEPS).compareSteps(0))
     }
 
-    private fun run(command: ByteArray, fuelPerTick: Long, check: (Harness, Machine, Int) -> Unit) {
+    private fun run(command: ByteArray, fuelPerTick: Long, setup: (Harness) -> Unit = {}, check: (Harness, Machine, Int) -> Unit) {
         Harness(execRuntime = EndiveRuntime()).use { h ->
+            setup(h)
             val m = h.machine(fuelPerTick = fuelPerTick)
             m.vfs.mount(VfsPath.ROOT, TestMemoryFileSystem(), readOnly = false, source = "test:root")
             val f = m.vfs.open(VfsPath.parse("/cmd"), OpenOptions(read = true, write = true, create = true, truncate = true))
@@ -83,7 +87,7 @@ class RewindCompareFuelExecTest {
             val pid = m.exec("/cmd", KernelDrivers.DEFAULT, SpawnOptions())
             assertEquals(ProcessKind.WAIT_POINT, m.lock.withLockValue { m.kernel.processes[pid]!!.kind })
             eventually(60_000, "終わらない") {
-                h.scheduler.tick()
+                if (!holdTicks.get()) h.scheduler.tick()
                 m.stateOf(pid).isTerminal
             }
             assertEquals(ProcessState.EXITED, m.stateOf(pid))
@@ -102,10 +106,41 @@ class RewindCompareFuelExecTest {
         // 1 ms の時計が呼ぶ前に過ぎていれば、poll_oneoff は待たずに返る（巻き戻さない）ことがあるので、回数はちょうど count とは限らない
         run(wasm, fuelPerTick = 500_000_000) { h, _, _ ->
             assertEquals(0L, h.scheduler.fuelUnwinds.get() + h.scheduler.fuelYields.get(), "燃料切れで巻き戻した")
+            assertEquals(0L, h.scheduler.rewindCompareParks.get(), "燃料が足りるのに止めた")
             val charged = h.scheduler.rewindCompareFuel.get()
             assertEquals(0L, charged % frame, "フレームの定数の倍でない: $charged（フレーム $frame）")
             assertTrue(charged / frame in (count / 2)..count, "巻き戻した回数 ${charged / frame}")
             assertTrue(h.scheduler.fuelConsumed.get() >= charged, "使った燃料 ${h.scheduler.fuelConsumed.get()}")
+        }
+    }
+
+    @Test
+    fun `入出力の待ちの条件が登録の時点でそろっていても、比べの燃料の借りが残るあいだは巻き直さずに燃料待ちへ並ぶ`() = timeout(limit) {
+        val count = 6
+        val wasm = command(poll = true, count = count)
+        val frame = perFrame(wasm)
+        val fuelPerTick = 1_000L
+        assertTrue(frame > fuelPerTick, "フレームの定数 $frame が 1 tick の燃料より大きくない")
+        run(
+            wasm,
+            fuelPerTick = fuelPerTick,
+            setup = { h ->
+                // 判定のときは待つ（1 ms の時計）が、待ちを登録する前に鳴り終わる: 登録の時点でそろっている道（その場で巻き直す道）を作る
+                h.scheduler.hooks.beforeWaitRegister = { _, _ ->
+                    holdTicks.set(true)
+                    try {
+                        Thread.sleep(30)
+                    } finally {
+                        holdTicks.set(false)
+                    }
+                }
+            },
+        ) { h, _, _ ->
+            val parks = h.scheduler.rewindCompareParks.get()
+            assertTrue(parks > 0, "借りがあるのに、巻き直しを止めなかった（比べの燃料 ${h.scheduler.rewindCompareFuel.get()}、燃料切れ ${h.scheduler.fuelUnwinds.get()}）")
+            val charged = h.scheduler.rewindCompareFuel.get()
+            assertEquals(0L, charged % frame, "フレームの定数の倍でない: $charged（フレーム $frame）")
+            assertTrue(parks <= charged / frame, "止めた回数 $parks が巻き戻した回数 ${charged / frame} より多い")
         }
     }
 

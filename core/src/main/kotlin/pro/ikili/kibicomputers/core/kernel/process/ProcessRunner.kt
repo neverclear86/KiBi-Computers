@@ -382,7 +382,8 @@ internal class ProcessRunner(private val machine: Machine) {
                         releasePermitAndCpu(rt, endOfStep = true)
                         return
                     }
-                    val immediate = registerWait(rt, r.keys, recountCost)
+                    hooks.beforeWaitRegister?.invoke(machine, rt.pid)
+                    val immediate = registerWait(rt, r.keys, recountCost, rewindCharged = rewindCost > 0)
                     if (immediate == null) {
                         releasePermitAndCpu(rt, endOfStep = true)
                         return
@@ -401,9 +402,19 @@ internal class ProcessRunner(private val machine: Machine) {
     /**
      * 待ちを登録する（[StepResult.Wait]）。条件が最初からそろっていれば登録を外して、そろった key を返す（CPU を持ったまま続ける）。
      * そろっていなければ手持ちを返して `WAITING_EVENT` にし、`null` を返す（呼んだ側が許可と CPU を返す）。
-     * [recountCost] は、待ち点で数え直した最初の区切りの燃料（マシンの燃料から借りとして引く）
+     * [recountCost] は、待ち点で数え直した最初の区切りの燃料（マシンの燃料から借りとして引く）。
+     *
+     * [rewindCharged]（#1155）は、巻き直しの型の比べの燃料をマシンの燃料から借りとして引いた直後か。条件が最初からそろっていても、
+     * 手持ちを返した後のマシンの燃料が 0 以下なら、手持ちを持ったまま巻き直さない（借りがどれだけ大きくても重い巻き直しを続けられると、
+     * 課金が step の長さを抑えない）。待ちの登録を残したまま手持ちを返し、スレッドを持たない `RUNNABLE` で燃料待ちの列の後ろに並ぶ
+     * （燃料切れの巻き戻しと同じく、燃料が正に戻ってから、起こされた step が巻き直す）。`null` を返す
      */
-    private fun registerWait(rt: ProcessRuntime, keys: List<WaitKey>, recountCost: Long): List<WaitKey>? = lock.withLockValue {
+    private fun registerWait(
+        rt: ProcessRuntime,
+        keys: List<WaitKey>,
+        recountCost: Long,
+        rewindCharged: Boolean = false,
+    ): List<WaitKey>? = lock.withLockValue {
         if (rt.killed) throw ProcessKilledException()
         // 数え直しの費用は、手持ちでなくマシンの燃料から借りとして引く（ADR 0048 の「燃料」）。条件が最初からそろっていて
         // CPU を持ったまま続ける道でも、手持ちを大きな負にして走り出さない（燃料の確かめがスレッドを持って待たない）
@@ -414,7 +425,22 @@ internal class ProcessRunner(private val machine: Machine) {
         val waiter = ProcessWaiter { machine.scheduleThreadlessLocked(rt) }
         val ws = WaitSet.register(machine.registry, machine.kernel.objects, keys, waiter)
         val readyNow = ws.readyKeys(machine.kernel.objects)
-        if (readyNow.isNotEmpty()) {
+        val holder = if (rewindCharged) rt.currentHolder else null
+        if (readyNow.isNotEmpty() && holder != null && machine.fuelAccount.afterGiveBack(now, holder.fuel) <= 0) {
+            // 巻き直しの借りを払い終えるまで巻き直さない。起こされた印は立てておく（登録は残るので、ほかの key のイベントで
+            // CPU の待ち行列に二重に入らない）。そろいがなくなっていれば、起こされた step が待ち直す
+            ws.waiter.markWoken()
+            val grantedTick = machine.fuelAccount.lastRefillTick
+            rt.waitSet = ws
+            rt.process.wait = ws.keys
+            rt.process.state = ProcessState.RUNNABLE
+            rt.stackActive = false
+            enqueueFuelWaitLocked(rt, threadless = true, behindCpu = true)
+            releaseFuelLocked(rt)
+            scheduler.rewindCompareParks.incrementAndGet()
+            if (now != grantedTick) scheduler.dispatcher.signal()
+            null
+        } else if (readyNow.isNotEmpty()) {
             // 最初からそろっていれば、CPU を持ったまま続ける
             ws.unregister(machine.registry)
             readyNow

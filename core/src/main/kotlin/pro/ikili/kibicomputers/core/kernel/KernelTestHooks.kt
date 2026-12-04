@@ -50,6 +50,13 @@ internal class KernelTestHooks {
     var beforeFuelUnwound: ((Machine, Int) -> Unit)? = null
 
     /**
+     * 待機点型の step で、入出力の待ち（`StepResult.Wait`）の待ちを登録する直前（カーネルロックの外。プロセスのスレッド。#1155）。
+     * ここで少し待つと、判定の時点ではそろっていなかった条件（短い時計）が、登録の時点でそろっている道を作れる
+     */
+    @Volatile
+    var beforeWaitRegister: ((Machine, Int) -> Unit)? = null
+
+    /**
      * 待ち点の GC の数え直し（#1002）で、インスタンスを辿る直前（カーネルロックの外。プロセスのスレッド）。例外を投げると、辿って出た例外として扱う。
      * ここで別のスレッドの kill と同じくインスタンスを閉じると、辿っている最中に閉じた場合を作れる
      */
