@@ -678,6 +678,7 @@ test('プロンプト: 実装の段階は通しの build と両 GameTest を残�
     assert.doesNotMatch(p, /接続層の `compileKotlin`（両バージョン）/, k)
     assert.match(p, /\*InternalMarkerTest/, k)
     assert.match(p, /\*SyscallDocTest/, k)
+    assert.match(p, /\*DesignDocTest/, k)
     assert.match(p, /checkKotlinAbi/, k)
     assert.match(p, /そのバージョンの `runGameTestServer` だけ/, k)
     assert.match(p, /No tests found for given includes/, k)
@@ -722,12 +723,12 @@ test('プロンプト: マージの段階の node --test は、Already up to dat
   }
 })
 
-test('プロンプト: 全段階に、ビルドに入らないファイルだけの差分の決まり（docs/syscalls と src の下の .md を除く）がある（#985）', async () => {
+test('プロンプト: 全段階に、ビルドに入らないファイルだけの差分の決まり（docs/syscalls・docs/design と src の下の .md を除く）がある（#985）', async () => {
   const prompts = await gradleStagePrompts()
   for (const k of ['implement', 'conflict', 'ci-fix', 'fix', 'resolve']) {
     const p = prompts[k]
     assert.match(p, /ビルドに入らないファイルだけの差分（#985）/, k)
-    assert.match(p, /`\.claude\/\*\*`、`docs\/\*\*`（`docs\/syscalls\/\*\*` を除く）、どの `src\/` の下でもない `\*\.md`/, k)
+    assert.match(p, /`\.claude\/\*\*`、`docs\/\*\*`（`docs\/syscalls\/\*\*`・`docs\/design\/\*\*` を除く）、どの `src\/` の下でもない `\*\.md`/, k)
     assert.match(p, /`\.github\/\*\*` を含むときは、手元では確かめられないので、push の後の PR の CI の結果で確かめる/, k)
     assert.match(p, /`node --test \.claude\/workflow-tests\/` を前景で回す/, k)
     assert.match(p, /Gradle は起動していない（差分が <ファイル> だけ）/, k)
