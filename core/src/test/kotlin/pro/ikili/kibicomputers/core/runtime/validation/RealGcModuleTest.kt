@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertDoesNotThrow
 import pro.ikili.kibicomputers.core.kernel.process.Program
+import pro.ikili.kibicomputers.core.runtime.InterpreterReason
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.runtime.fuel.TypeComparePlan
 import run.endive.wasm.Parser
@@ -52,7 +53,7 @@ class RealGcModuleTest {
     fun `Kotlin_Wasmの実物の、具体的な型との比べのコンパイルの見積もりと燃料（#1114）`() {
         for (f in listOf(development, production, optimized)) {
             val module = Parser.parse(bytes(f))
-            val work = CompileWork.estimate(module, emptySet(), Long.MAX_VALUE)
+            val work = CompileWork.estimateFunctions(module, emptySet(), Long.MAX_VALUE)
             // 命令ごとに足す燃料の分布（静的な数。実行の回数は掛けていない）
             val plan = TypeComparePlan(module)
             val extras = module.codeSection().functionBodies().flatMap { it.instructions() }.map { plan.staticFuel(it) }.filter { it > 0 }
@@ -62,6 +63,25 @@ class RealGcModuleTest {
             )
             // どれも既定の上限で読める（下のテスト）。見積もりは上限の半分以下に収まる
             assertTrue(2 * work <= ModuleLimits.DEFAULT.maxCompileWork, "${f.name}: $work")
+        }
+    }
+
+    @Test
+    fun `Kotlin_Wasmの実物の、関数の型 × 関数の数の照合の見積もり（#1140）は上限に収まり、コンパイルされる`() {
+        for (f in listOf(development, production, optimized)) {
+            val b = bytes(f)
+            val work = CompileWork.dispatchWork(Parser.parse(b))
+            println("#1140 ${f.name}: 照合の見積もり $work（上限の ${"%.4f".format(work.toDouble() / ModuleLimits.DEFAULT.maxCompileWork)}）")
+            // development の出力は、Endive だけでコンパイルすると、その約 45 %（約 0.2 秒）をこの照合に使う（手元でスタックを標本にとって測った）。
+            // 上限を超えたモジュールは断らずに全体をインタプリタで動かすので、ここでは上限に収まり、この理由でインタプリタに回らないことを確かめる
+            // （development・production は、型に v128 があるので、その理由（V128_SIGNATURE）で全体をインタプリタで動かす）
+            assertTrue(work <= ModuleLimits.DEFAULT.maxCompileWork, "${f.name}: $work")
+            val reasons = Program.load(EndiveRuntime(), b, ModuleLimits.DEFAULT).interpreterUse?.reasons.orEmpty()
+            assertTrue(InterpreterReason.WHOLE_MODULE !in reasons, "${f.name}: $reasons")
+        }
+        // production と optimized は、上限の半分以下
+        for (f in listOf(production, optimized)) {
+            assertTrue(2 * CompileWork.dispatchWork(Parser.parse(bytes(f))) <= ModuleLimits.DEFAULT.maxCompileWork, f.name)
         }
     }
 

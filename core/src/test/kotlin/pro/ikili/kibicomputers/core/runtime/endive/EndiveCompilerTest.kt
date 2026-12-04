@@ -612,9 +612,12 @@ class EndiveCompilerTest {
         assertTrue(work > 0, "入れ子のブロックはスタックを写す手間がある")
         val instructions = EndiveRuntime.compileInstructions(parsed, emptySet())
         assertEquals(instructions * EndiveRuntime.RETRY_WORK_PER_INSTRUCTION + work, EndiveRuntime.compileCost(parsed, emptySet(), BIG))
-        // 深い方をインタプリタに回せば、その関数の命令の数も見積もりも数えない
+        // 深い方をインタプリタに回せば、その関数の命令の数も見積もりも数えない（関数の型 × 関数の数の項は、インタプリタに回す関数も
+        // 照合するので残る。#1140）
         val flat = EndiveRuntime.compileInstructions(parsed, setOf(1))
-        assertEquals(flat * EndiveRuntime.RETRY_WORK_PER_INSTRUCTION, EndiveRuntime.compileCost(parsed, setOf(1), BIG))
+        val dispatch = pro.ikili.kibicomputers.core.runtime.validation.CompileWork.dispatchWork(parsed)
+        assertTrue(dispatch > 0)
+        assertEquals(flat * EndiveRuntime.RETRY_WORK_PER_INSTRUCTION + dispatch, EndiveRuntime.compileCost(parsed, setOf(1), BIG))
         // 命令の数だけで上限を超えるなら、見積もりに行かずにその値を返す（上限を超えている）
         assertTrue(EndiveRuntime.compileCost(parsed, emptySet(), 1L) > 1L)
     }

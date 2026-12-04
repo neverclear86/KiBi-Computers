@@ -31,7 +31,7 @@ class CompileWorkTest {
 
     private fun wat(source: String): ByteArray = WitTool.wat(source.replace('%', '$'))
 
-    private fun estimate(wasm: ByteArray, limit: Long = Long.MAX_VALUE): Long = CompileWork.estimate(Parser.parse(wasm), emptySet(), limit)
+    private fun estimate(wasm: ByteArray, limit: Long = Long.MAX_VALUE): Long = CompileWork.estimateFunctions(Parser.parse(wasm), emptySet(), limit)
 
     private fun assertCompileWork(e: WasmLoadException) {
         val message = e.message!!
@@ -389,19 +389,19 @@ class CompileWorkTest {
         val wasm = module(10, intArrayOf(0x20, 0x00, 0x1A), 7)
         val work = estimate(wasm)
         assertEquals(7 * structCost(10), work)
-        assertEquals(0, CompileWork.estimate(Parser.parse(wasm), setOf(0), Long.MAX_VALUE))
+        assertEquals(0, CompileWork.estimateFunctions(Parser.parse(wasm), setOf(0), Long.MAX_VALUE))
         // 関数の番号は import を含める。import の関数が 1 つあれば、本体の関数は 1 番
         val withImport = wat(
             "(module (import \"m\" \"f\" (func)) (type %s (struct ${"(field i32) ".repeat(10)})) (func (param (ref null %s)) (drop (local.get 0))))",
         )
         assertEquals(structCost(10), estimate(withImport))
-        assertEquals(structCost(10), CompileWork.estimate(Parser.parse(withImport), setOf(0), Long.MAX_VALUE))
-        assertEquals(0, CompileWork.estimate(Parser.parse(withImport), setOf(1), Long.MAX_VALUE))
+        assertEquals(structCost(10), CompileWork.estimateFunctions(Parser.parse(withImport), setOf(0), Long.MAX_VALUE))
+        assertEquals(0, CompileWork.estimateFunctions(Parser.parse(withImport), setOf(1), Long.MAX_VALUE))
         // SIMD の命令（v128.const）は型を追えない: 手前の 2 命令は数え（0）、v128.const から後ろ（END を含む）を、命令の数 n の 2 乗で数える
         val simd = wat("(module (func (i32.const 0) (drop) (v128.const i64x2 0 0) (drop)))")
         val n = Parser.parse(simd).codeSection().functionBodies()[0].instructions().size.toLong()
         assertEquals((n - 2) * n * CompileWork.UNWIND, estimate(simd))
-        assertEquals(0, CompileWork.estimate(Parser.parse(simd), setOf(0), Long.MAX_VALUE))
+        assertEquals(0, CompileWork.estimateFunctions(Parser.parse(simd), setOf(0), Long.MAX_VALUE))
     }
 
     @Test

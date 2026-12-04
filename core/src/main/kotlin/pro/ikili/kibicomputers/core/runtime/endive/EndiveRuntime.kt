@@ -238,6 +238,8 @@ public class EndiveRuntime internal constructor(
      * 呼んだ側の読み込みの時間の上限の残りで、どのモジュールにも、回数によらず掛ける（次のやり直しで超えると見込むなら、やり直さない。
      * 温まっていない JVM では手間の上限より先に当たりうる。超えれば読み込みが断られるので、全体をインタプリタで動かす方がよい）。
      * [maxCompileWork] はコンパイルの手間の上限（#1079。SIMD を使う関数を決めた後、コンパイルの前に [CompileWork] で見積もる）。
+     * 関数ごとの手間が超えれば断り、関数の型 × 関数の数の照合の手間（[CompileWork.dispatchWork]。#1140）が超えれば、
+     * コンパイルに入らずに全体をインタプリタで動かす。
      *
      * Endive は、生成したクラスの定数プールが溢れると、1 クラスあたりの関数の数を半分にしてモジュール全体を作り直し（最大 14 回）、
      * 本体のクラスが溢れると bridge クラスに切り替えて全体をもう 1 回作る（#1136）。この作り直しは止められず、KiBi のやり直しのたびに
@@ -318,7 +320,19 @@ public class EndiveRuntime internal constructor(
         // 初めからインタプリタに回す関数（SIMD を使う関数、引数の多い関数、定数プールに収まらない関数）
         val first = if (pool.tooLarge.isEmpty()) initial else LinkedHashSet(initial).also { it += pool.tooLarge }
         // コンパイルは途中で止められないので、手間が上限を超えるなら入る前に断る（#1079）
-        if (maxCompileWork != Long.MAX_VALUE) CompileWork.check(module, first, maxCompileWork)
+        if (maxCompileWork != Long.MAX_VALUE) {
+            CompileWork.check(module, first, maxCompileWork)
+            // 関数の型 × 関数の数の照合（命令の数によらない。#1140）が上限を超えるなら、コンパイルに入らずに全体をインタプリタで動かす。
+            // 実物の大きな出力（Kotlin/Wasm の development など）もこの手間が大きいので、断らない（#1136 の作り直しの倍率と同じ扱い）
+            val dispatch = CompileWork.dispatchWork(module)
+            if (dispatch > maxCompileWork) {
+                FALLBACK_LOG.report(InterpreterReason.WHOLE_MODULE) {
+                    "${label()} は関数の型 × 関数の数の照合の手間（$dispatch）がコンパイルの手間の上限 $maxCompileWork を超えるので、" +
+                        "モジュール全体をインタプリタで動かす（#1140）"
+                }
+                return Compilation.whole(InterpreterReason.WHOLE_MODULE)
+            }
+        }
         val imported = module.importSection().count(ExternalType.FUNCTION)
         val defined = imported until imported + module.codeSection().functionBodies().size
         // SIMD のないモジュールは、#1109 の前に時計に左右されなかった経路なので、CPU 時間の予算を掛けず、手間の上限だけで止める
@@ -459,7 +473,8 @@ public class EndiveRuntime internal constructor(
 
         /**
          * 1 回のコンパイルの手間（[compileWithFallback] の回数の上限に使う。#1109）。命令の数（[compileInstructions]）× [RETRY_WORK_PER_INSTRUCTION] に、
-         * 型の大きさ・スタックの高さ・ローカル変数の数の軸の見積もり（[CompileWork.estimate]。#1079）を足す。命令は少ないが
+         * 型の大きさ・スタックの高さ・ローカル変数の数の軸と、関数の型 × 関数の数の照合の見積もり（[CompileWork.estimate]。#1079・#1140。
+         * 照合はインタプリタに回す関数も含めて数える）を足す。命令は少ないが
          * [CompileWork] の手間が大きいモジュール（読み込みの上限 `maxCompileWork` に近い、1 回 0.4 秒ほどのもの）でも、回数が時間の上限に収まるようにする。
          * [limit] を超えたら、そこでやめて [limit] を超える値を返す。足し算が溢れるなら `Long.MAX_VALUE`（[limit] が `Long.MAX_VALUE` でも負にならない）
          */

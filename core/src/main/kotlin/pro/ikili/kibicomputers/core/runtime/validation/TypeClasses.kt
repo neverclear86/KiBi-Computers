@@ -23,6 +23,36 @@ internal object TypeClasses {
      * が 1 つでもあれば、同値類を作れないので `null`（呼び出し側は、どの型も等しい別の型がありうるものとして数える）
      */
     fun uniqueTypes(types: TypeSection): BooleanArray? {
+        val c = classes(types) ?: return null
+        val unique = BooleanArray(c.rep.size)
+        for (g in c.shared.indices) {
+            if (c.shared[g]) continue
+            for (t in c.groupBase[g] until c.groupBase[g + 1]) unique[t] = true
+        }
+        return unique
+    }
+
+    /**
+     * 型（平らな番号）ごとの同値類の代表（平らな番号。構造で等しい型どうしは同じ代表になる。ハッシュがぶつかった型も同じになる）。
+     * 作れないときは [uniqueTypes] と同じく `null`（#1140）
+     */
+    fun representatives(types: TypeSection, sink: TokenSink? = null): IntArray? = classes(types, sink)?.rep
+
+    /**
+     * Endive の `crossModuleCanonicallyEquivalent` が比べる順の「字句」を受け取る（#1140）。グループごとに [group] を呼び、その中の字句
+     * （型ごとの「isFinal と親の数」、親の参照 1 つずつ、「種類と要素の数」、要素 1 つずつ。位置 0 の型の「isFinal と親の数」と
+     * 「種類と要素の数」は渡さない（O(1) の分として呼び出し側が数える））ごとに、その字句の手前までのハッシュ
+     * （グループの大きさから始まる。ハッシュが同じ 2 つのグループは、そこまでの比べが全部一致しうる）と、字句がグループの外を指す参照なら
+     * その番号（ほかは -1。外への参照は再帰で比べる）を [token] に渡す
+     */
+    interface TokenSink {
+        fun group(g: Int)
+        fun token(prefix: Long, outside: Int)
+    }
+
+    private class Classes(val rep: IntArray, val groupBase: IntArray, val shared: BooleanArray)
+
+    private fun classes(types: TypeSection, sink: TokenSink? = null): Classes? {
         val n = types.subTypeCount()
         val groups = types.typeCount()
         // 型ごとの同値類の代表（平らな番号）
@@ -37,8 +67,9 @@ internal object TypeClasses {
             val size = subTypes.size
             groupBase[g] = base
             var h = mix(0L, size.toLong())
+            sink?.group(g)
             for ((pos, st) in subTypes.withIndex()) {
-                h = hashSubType(h, st, base, size, rep, base + pos) ?: return null
+                h = hashSubType(h, st, base, size, rep, base + pos, sink) ?: return null
             }
             val f = first.putIfAbsent(h, g)
             if (f != null) {
@@ -49,20 +80,22 @@ internal object TypeClasses {
             base += size
         }
         groupBase[groups] = base
-        val unique = BooleanArray(n)
-        for (g in 0 until groups) {
-            if (shared[g]) continue
-            for (t in groupBase[g] until groupBase[g + 1]) unique[t] = true
-        }
-        return unique
+        return Classes(rep, groupBase, shared)
     }
 
     /** 型 [st]（平らな番号 [self]。グループは [base] から [size] 個）を [h] に足す。外への参照を作れなければ `null` */
-    private fun hashSubType(h0: Long, st: SubType, base: Int, size: Int, rep: IntArray, self: Int): Long? {
+    private fun hashSubType(h0: Long, st: SubType, base: Int, size: Int, rep: IntArray, self: Int, sink: TokenSink? = null): Long? {
+        // 位置 0 の「isFinal と親の数」と「種類と要素の数」は、大きさと位置の確かめと合わせた O(1) の分として、呼び出し側が数える
+        val first = self == base
+        if (!first) sink?.token(h0, -1)
         var h = mix(h0, if (st.isFinal) 1L else 2L)
         val supers = st.typeIdx()
         h = mix(h, supers.size.toLong())
-        for (s in supers) h = mix(h, ref(s, base, size, rep) ?: return null)
+        for (s in supers) {
+            sink?.token(h, outside(s, base))
+            h = mix(h, ref(s, base, size, rep) ?: return null)
+        }
+        if (!first) sink?.token(h, -1)
         val comp = st.compType()
         val func = comp?.funcType()
         val struct = comp?.structType()
@@ -70,15 +103,29 @@ internal object TypeClasses {
         when {
             func != null -> {
                 h = mix(mix(mix(h, KIND_FUNC), func.params().size.toLong()), func.returns().size.toLong())
-                for (v in func.params()) h = valType(h, v, base, size, rep) ?: return null
-                for (v in func.returns()) h = valType(h, v, base, size, rep) ?: return null
+                for (v in func.params()) {
+                    sink?.token(h, outside(v, base))
+                    h = valType(h, v, base, size, rep) ?: return null
+                }
+                for (v in func.returns()) {
+                    sink?.token(h, outside(v, base))
+                    h = valType(h, v, base, size, rep) ?: return null
+                }
             }
             struct != null -> {
                 val fields = struct.fieldTypes()
                 h = mix(mix(h, KIND_STRUCT), fields.size.toLong())
-                for (f in fields) h = field(h, f, base, size, rep) ?: return null
+                for (f in fields) {
+                    sink?.token(h, if (f.storageType().packedType() != null) -1 else outside(f.storageType().valType(), base))
+                    h = field(h, f, base, size, rep) ?: return null
+                }
             }
-            array != null -> h = field(mix(h, KIND_ARRAY), array.fieldType(), base, size, rep) ?: return null
+            array != null -> {
+                h = mix(h, KIND_ARRAY)
+                val f = array.fieldType()
+                sink?.token(h, if (f.storageType().packedType() != null) -1 else outside(f.storageType().valType(), base))
+                h = field(h, f, base, size, rep) ?: return null
+            }
             // 形の分からない型は、Endive の比べがいつも false を返す（同じ番号どうしのほかは等しくない）ので、自分の番号を入れて分ける
             else -> h = mix(mix(h, KIND_UNKNOWN), self.toLong())
         }
@@ -99,6 +146,11 @@ internal object TypeClasses {
         return mix(m, ref(v.typeIdx(), base, size, rep) ?: return null)
     }
 
+    /** 値の型 [v] がグループ（[base] から）の前の型を指す参照なら、その番号。ほかは -1 */
+    private fun outside(v: ValType?, base: Int): Int = if (v != null && v.isReference()) outside(v.typeIdx(), base) else -1
+
+    private fun outside(idx: Int, base: Int): Int = if (idx in 0 until base) idx else -1
+
     /** 参照先 [idx] を、Endive の `refIdxCanonicallyEquals` が等しいとみなすものどうしで同じ値にする。後ろ・範囲の外は `null` */
     private fun ref(idx: Int, base: Int, size: Int, rep: IntArray): Long? = when {
         idx < 0 -> ABSTRACT + idx // 抽象の型の code（負）
@@ -108,7 +160,7 @@ internal object TypeClasses {
     }
 
     /** 64 ビットのハッシュ [h] に [v] を混ぜる */
-    private fun mix(h: Long, v: Long): Long {
+    fun mix(h: Long, v: Long): Long {
         var x = (h xor v) * -0x40a7b892e31b1a47L
         x = x xor (x ushr 29)
         return x * -0x61c8864680b583ebL
