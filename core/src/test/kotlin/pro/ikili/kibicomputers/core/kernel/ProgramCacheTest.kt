@@ -49,6 +49,33 @@ class ProgramCacheTest {
     }
 
     @Test
+    fun `読み込みのCPU時間と経過時間を、実際に読み込んだ分だけ数える`() {
+        val cache = ProgramCache(4, Long.MAX_VALUE, direct)
+        // CPU を使う読み込み（スレッドの CPU 時間の粒度より長く回す）
+        val busy = { b: ByteArray ->
+            val end = System.nanoTime() + 30_000_000
+            var x = 0L
+            while (System.nanoTime() < end) x += b.size
+            check(x >= 0)
+            loader(b)
+        }
+        cache.load(1, bytes(1), true, emptySet(), busy).get()
+        val cpu = cache.loadCpuNanos.get()
+        val wall = cache.loadWallNanos.get()
+        assertTrue(cpu > 0, "CPU 時間: $cpu")
+        assertTrue(wall >= 30_000_000, "経過時間: $wall")
+        assertEquals(cpu, cache.maxLoadCpuNanos.get())
+        // 共有に当たった分は数えない
+        cache.load(2, bytes(1), true, emptySet(), busy).get()
+        assertEquals(cpu, cache.loadCpuNanos.get())
+        assertEquals(wall, cache.loadWallNanos.get())
+        // 失敗した読み込みも数える
+        cache.load(1, bytes(2), true, emptySet()) { throw WasmLoadException("だめ") }
+        assertEquals(2, cache.loads.get())
+        assertTrue(cache.loadWallNanos.get() >= wall)
+    }
+
+    @Test
     fun `同時に頼まれても1回だけ読み込んで待ち合わせる`() {
         val pool = Executors.newSingleThreadExecutor()
         try {
