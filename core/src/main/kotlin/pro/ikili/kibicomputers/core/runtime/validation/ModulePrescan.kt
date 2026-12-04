@@ -361,8 +361,9 @@ internal object ModulePrescan {
         val maxFields = structFields.maxOrNull()?.toLong() ?: 0L
         // struct の型の数（フィールドが 0 の struct も数える。structFields は struct でない型も 0 になるので、そこからは数えられない）
         val structTypeCount = (0 until typeSection.subTypeCount()).count { typeSection.getSubType(it).compType().structType() != null }
-        // 関数の型とサブタイプの比べの手間（#1038）も、Endive が読んだ型の表から作り、自前の読み手と同じ上限を当てる
-        val sig = signatureWork(TypeCosts.compute(TypeShape.of(typeSection), limits), limits, module)
+        // 関数の型とサブタイプの比べの手間（#1038）も、Endive が読んだ型の表から作り、自前の読み手と同じ上限を当てる。比べの重みは、
+        // 構造で等しい別の型がない型を、成功する比べの上界で数える（#1118。失敗する比べは、この後の検証のなぞりが最初の 1 回で断る）
+        val sig = signatureWork(TypeCosts.compute(TypeShape.of(typeSection), limits, TypeClasses.uniqueTypes(typeSection)), limits, module)
         sig.subtypeChecks()
 
         /** 型の番号（ヒープの型。抽象の型は負）[heapType] が struct の型なら、そのフィールドの数。ほかは 0 */

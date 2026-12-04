@@ -135,6 +135,33 @@ class GcRecountSliceTest {
     }
 
     @Test
+    fun `同じオブジェクトを指す参照ばかりの幅の広い配列でも、1つの区切りで作業の列に作る枠は区切りの手間ほどに収まる`() {
+        // 配列の走査は取り出しより先なので、走査が終わるまで作業の列は配列の長さまで伸びる。列は塊をつないだスタックなので、
+        // 容量の境目（塊の大きさの数倍）をまたいでも、1 つの区切りで作る（0 で埋める）枠は、その区切りで積んだ分と塊 1 つの分しかない（#1122）
+        val n = ChunkedStack.CHUNK * 5 + 7
+        val slice = 64L
+        for ((name, rt) in runtimes) {
+            val mem = budget()
+            rt.load(module).instantiate(config(mem)).use { inst ->
+                inst.call("same", n.toLong())
+                inst.call("garbage", 2_000)
+                val run = checkNotNull(beginGcRecount(inst)) { "$name 数え直す頃でない" }
+                var prev = 0L
+                var maxSlots = 0L
+                while (true) {
+                    val r = run.advance(slice)
+                    maxSlots = maxOf(maxSlots, run.queueAllocatedSlots - prev)
+                    prev = run.queueAllocatedSlots
+                    if (r != null) break
+                }
+                // 列は配列の長さまで伸びた（塊を何度も作った）
+                assertTrue(prev >= n, "$name 作った枠 $prev")
+                assertTrue(maxSlots <= ChunkedStack.CHUNK, "$name 1 つの区切りで作った枠 $maxSlots")
+            }
+        }
+    }
+
+    @Test
     fun `大きなテーブルの走査も、スロットの途中で区切って続ける`() {
         // ほぼ空（null のスロットは 8 つで手間 1）の部分と、根を入れた部分の両方を通る
         compare(budget = 50, minSlices = 500) { inst ->
