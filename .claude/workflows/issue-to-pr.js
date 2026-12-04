@@ -68,14 +68,15 @@ const OFFLINE_RETRY_RULE = `- **依存の取得の失敗の回し直しには \`
 
 // ビルドに入らないファイルだけの差分（#985）。Gradle を回さず、ワークフローの検査（node --test）だけを回す。
 // docs/syscalls は SyscallDocTest（core/build.gradle.kts が :core:test の入力にしている）が実装・WIT と突き合わせ、
-// */src/** の下の .md（core/src/test/resources/component-spec/README.md など）はリソースとしてビルドに入るので、どちらも対象にしない。
-// os/man/** は .md ではないが同梱イメージに入るので、対象にしない（ビルドに入る）
-const NON_BUILD_FILES = '`.claude/**`、`docs/**`（`docs/syscalls/**` を除く）、どの `src/` の下でもない `*.md`（ルートの `README.md`・`AGENTS.md`・`CLAUDE.md`、`poc/*/results.md` など）'
+// docs/design は DesignDocTest（同じく入力）が設計書の数と名前をコードと突き合わせる（#1181）。
+// */src/** の下の .md（core/src/test/resources/component-spec/README.md など）はリソースとしてビルドに入る。
+// どれも対象にしない。os/man/** は .md ではないが同梱イメージに入るので、対象にしない（ビルドに入る）
+const NON_BUILD_FILES = '`.claude/**`、`docs/**`（`docs/syscalls/**`・`docs/design/**` を除く）、どの `src/` の下でもない `*.md`（ルートの `README.md`・`AGENTS.md`・`CLAUDE.md`、`poc/*/results.md` など）'
 // diffHow は段階ごとの差分の取り方（何と比べるか）
 function nonBuildRule(diffHow) {
   return `ビルドに入らないファイルだけの差分（#985）:
 - 差分の取り方: ${diffHow}
-- 差分のファイルが ${NON_BUILD_FILES} と \`.github/**\` だけなら、\`./gradlew\` は起動しない（build も GameTest も回さない。CI の \`build\` が確かめる）。\`docs/syscalls/**\` や \`src/\` の下の \`*.md\`、\`os/man/**\` はビルドに入るので、ほかのファイルと同じに扱う。
+- 差分のファイルが ${NON_BUILD_FILES} と \`.github/**\` だけなら、\`./gradlew\` は起動しない（build も GameTest も回さない。CI の \`build\` が確かめる）。\`docs/syscalls/**\`・\`docs/design/**\` や \`src/\` の下の \`*.md\`、\`os/man/**\` はビルドに入るので、ほかのファイルと同じに扱う。
 - そのときは、worktree の中で \`node --test .claude/workflow-tests/\` を前景で回す（1 秒かからない）。落ちたら直す。\`.github/**\` を含むときは、手元では確かめられないので、push の後の PR の CI の結果で確かめる（pull_request の run は PR 側の \`.github/workflows/build.yml\` で走る）。
 - 返す値は \`gradleStillRunning=false\`・\`runningLogs=[]\`。summary には「Gradle は起動していない（差分が <ファイル> だけ）。node --test は N 件通った」の形で書く（Gradle について「実行中」「動いている」「終わっていない」のような言い回しは使わない）。
 - ワークフローを変えた差分（\`.claude/workflows/\` か \`.claude/workflow-tests/\` のファイルを 1 つでも含む）は、ビルドに入るファイルと一緒でも、Gradle を回す前に worktree の中で \`node --test .claude/workflow-tests/\` を前景で回す（1 秒かからない。CI は回さない）。落ちたら直す。summary に、node --test を回したことと件数を書く`
@@ -103,7 +104,7 @@ function localChecks(lead, diffHow, gameTest = true) {
 - 差分の取り方: ${diffHow}。
 - 触ったファイルに合わせて、次のタスクを 1 本の \`./gradlew\` にまとめて回す（下の Gradle の決まりに従う）:
   - \`core/\` を触ったら \`:core:testClasses\`（\`:core:compileKotlin\` では足りない。processTestResources が \`core/src/test/wasm\` の C と同梱の OS イメージをビルドする）と、触ったクラスのテスト（\`:core:test --tests '<クラスの完全名か *クラス名>'\`）。\`core/src/main/\` を触ったら、接続層は core の内部の型を使うので、${PLATFORM_COMPILE_BOTH} も回す。
-  - core にトップレベルの public な宣言を足した・変えたら \`:core:test --tests '*InternalMarkerTest'\`。WIT（\`*.wit\`）・\`WasiP1Kibi\`・\`docs/syscalls/**\` を触ったら \`:core:test --tests '*SyscallDocTest'\`。
+  - core にトップレベルの public な宣言を足した・変えたら \`:core:test --tests '*InternalMarkerTest'\`。WIT（\`*.wit\`）・\`WasiP1Kibi\`・\`docs/syscalls/**\` を触ったら \`:core:test --tests '*SyscallDocTest'\`。\`docs/design/**\`（設計書）や、設計書が数・名前を突き合わせる定数・列挙（\`MachineState\`・\`ColdBootCause\`・\`kibi:*\` の WIT・fd・イベントキュー・TTY の履歴の上限、標準 OS のコマンド）を触ったら \`:core:test --tests '*DesignDocTest'\`。
   - 公開 API（\`pro.ikili.kibicomputers.api\`、接続層の \`...api\`）か、そのダンプ（\`core/api/*.api\`・\`platform-*/api/*.api\`）を触ったら \`checkKotlinAbi\`（ダンプを直すなら \`updateKotlinAbi\` で作り直してコミットする。ダンプは手で直さない）。
   - \`dev-driver/\` を触ったら \`:dev-driver:compileKotlin\`（テストがあれば \`:dev-driver:test\` も）。\`dev-driver\` は各接続層の \`src/dev/\` から使われるので、公開の宣言を変えたら、${PLATFORM_COMPILE_BOTH} も回す。
   - \`platform-<ローダー>-<MC>/\` を触ったら、そのバージョンの \`:platform-<ローダー>-<MC>:compileKotlin :platform-<ローダー>-<MC>:compileDevKotlin\`${gameTest ? 'と、別の \`./gradlew\` で、そのバージョンの \`runGameTestServer\` だけを回す（触っていないバージョンの GameTest は回さない）。' : 'を回す（GameTest は、次の通しの確認の段階が両バージョンで回すので、ここでは回さない）。'}
