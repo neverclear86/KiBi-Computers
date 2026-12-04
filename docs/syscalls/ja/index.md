@@ -22,7 +22,7 @@ KiBi Computers のコンピューターでは、プログラムは WebAssembly�
 | `kibi:*` の p3 向けの interface（`*-async`） | **仮置き**。WIT はありますが、形は p3 の層を作るときに変わります（[p2・p3 の予定](./p2-p3.md)） |
 | ソケット（`sock_*`・`wasi:sockets`） | **未実装**。p1 の `sock_*` は `NOSYS` を返します（[#76](https://github.com/neverclear86/KiBi-Computers/issues/76)） |
 
-p2・p3 と Component Model は、カーネルの同じ土台（fd、イベント待ち、ストリーム）の上の薄い層です。p2 のコマンドは動き、p3 などの残りは後で足す予定です。p2・p3 でも、`kibi:*` の同じ WIT を使います。
+p2・p3 と Component Model は、カーネルの同じ土台（fd、イベント待ち、ストリーム）の上の薄い層です。p2 のコマンドは動き、p3 などの残りは後で足す予定です。p2・p3 でも、`kibi:*` の同じ WIT を使います。同じ操作は同じカーネルの関数を通り、層ごとに仕様の言葉へ写します。p1 との差は [p1 との差](./p2-p3.md#p1-との差)の表にあります（ADR 1183）。
 
 ## ページ
 
