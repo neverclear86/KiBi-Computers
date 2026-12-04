@@ -22,6 +22,8 @@ import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.WasmModule
 import pro.ikili.kibicomputers.core.runtime.WasmValueType
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
+import pro.ikili.kibicomputers.core.runtime.endive.interpretedFunctions
+import pro.ikili.kibicomputers.core.runtime.endive.isCompiled
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelInjector
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
@@ -683,6 +685,11 @@ class AsyncifyLivenessTest {
             val program = Program.loadMetered(EndiveRuntime(compile), wasm, null, setOf("w.wait"))
             assertTrue(program.fuelYield, "$name: ${program.fuelYieldRejection}")
             assertNull(program.fuelYieldRejection, name)
+            // コンパイルあり: 黙ってインタプリタに落ちていないこと（exnref を引数・結果に持つホスト関数と throw_ref の道がコンパイルで動く確かめ）
+            if (compile) {
+                assertTrue(isCompiled(program.module), "$name: コンパイルできずにインタプリタに回った")
+                assertEquals(emptySet<Int>(), interpretedFunctions(program.module), "$name: インタプリタに回った関数がある")
+            }
             val (result, unwinds) = runMetered(program.module)
             assertEquals(48L, result, "$name compile=$compile")
             assertTrue(unwinds > 0, "$name compile=$compile: 燃料切れで巻き戻していない")
@@ -812,7 +819,47 @@ class AsyncifyLivenessTest {
     @Test
     fun `取り出した参照の種類が例外の参照の退避のimportと合わなければ、実行を止める`() {
         // 順番の食い違い（内部の誤り）で例外でない参照が async_pop_exn に届くと、throw_ref に JVM のオブジェクトが渡る。ホストが種類を確かめて止める（#1174）
-        val program = Program.loadMetered(EndiveRuntime(), exnModule("(call ${'$'}wait) $makeExn (local.set ${'$'}e) (loop) $rethrowExn (i32.const 7) i32.add"), null, setOf("w.wait"))
+        runUntilRefPushed(exnModule("(call ${'$'}wait) $makeExn (local.set ${'$'}e) (loop) $rethrowExn (i32.const 7) i32.add")) { instance, stack ->
+            stack.refs[0] = Any()
+            instance.asyncState = WasmAsyncState.REWINDING
+            instance.fuel = 1
+            val e = assertThrows<IllegalStateException> { instance.call("run") }
+            assertTrue(e.message!!.contains("async_pop_exn と合わない"), e.message)
+        }
+    }
+
+    @Test
+    fun `取り出した参照が例外の参照なら、一般の参照の退避のimportでも実行を止める`() {
+        // async_pop_ref（#1059。any・extern の参照）に例外のオブジェクトが届く向き（#1174）。例外のオブジェクトは、exnref を積んだ別のモジュールから取る
+        var exn: Any? = null
+        runUntilRefPushed(exnModule("(call ${'$'}wait) $makeExn (local.set ${'$'}e) (loop) $rethrowExn (i32.const 7) i32.add")) { _, stack -> exn = stack.refs[0] }
+        val anyModule = WitTool.wat(
+            """
+            (module
+              (type ${'$'}v_i (func (result i32)))
+              (type ${'$'}s (struct))
+              (import "w" "wait" (func ${'$'}wait (type ${'$'}v_i)))
+              (func (export "run") (result i32)
+                (local ${'$'}a anyref)
+                (local.set ${'$'}a (struct.new ${'$'}s))
+                (call ${'$'}wait)
+                (loop)
+                (drop (local.get ${'$'}a))
+                (i32.const 7) i32.add))
+            """.trimIndent(),
+        )
+        runUntilRefPushed(anyModule) { instance, stack ->
+            stack.refs[0] = checkNotNull(exn)
+            instance.asyncState = WasmAsyncState.REWINDING
+            instance.fuel = 1
+            val e = assertThrows<IllegalStateException> { instance.call("run") }
+            assertTrue(e.message!!.contains("async_pop_ref と合わない"), e.message)
+        }
+    }
+
+    /** [wasm] を段1で読み込み、燃料 1 ずつで巻き戻しながら `run` を動かして、参照が参照の並びに積まれて巻き戻した状態で [block] を呼ぶ */
+    private fun runUntilRefPushed(wasm: ByteArray, block: (WasmInstance, Stack) -> Unit) {
+        val program = Program.loadMetered(EndiveRuntime(), wasm, null, setOf("w.wait"))
         assertTrue(program.fuelYield, program.fuelYieldRejection)
         val stack = Stack()
         val config = WasmInstanceConfig.builder()
@@ -829,11 +876,7 @@ class AsyncifyLivenessTest {
                 instance.call("run")
             }
             assertEquals(WasmAsyncState.UNWINDING, instance.asyncState)
-            stack.refs[0] = Any()
-            instance.asyncState = WasmAsyncState.REWINDING
-            instance.fuel = 1
-            val e = assertThrows<IllegalStateException> { instance.call("run") }
-            assertTrue(e.message!!.contains("async_pop_exn と合わない"), e.message)
+            block(instance, stack)
         }
     }
 
