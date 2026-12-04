@@ -1346,7 +1346,7 @@ must は「このままマージすると壊れる・ルールに反する」と
   // 正しさのレビューが 1 本も返らなかったら（利用上限などでエージェントが失敗した）、Opus でやり直す。
   // 返らなかったのを「指摘なし」と同じに扱うと、レビューなしでマージに進んでしまう
   if (!results.some(r => r.by === 'opus' || r.by === 'fable')) {
-    log(`PR #${impl.pr}: 正しさのレビューが返らなかった。Opus でやり直す（${round}/${MAX_REVIEW_ROUNDS}）`)
+    log(`PR #${impl.pr}: 正しさのレビューが返らなかった。Opus でやり直す（${round > MAX_REVIEW_ROUNDS ? '確認のレビュー' : `${round}/${MAX_REVIEW_ROUNDS}`}）`)
     const retry = await step(prompt, { label: `review-retry:${impl.pr}#${round}`, phase: 'Review', schema: FINDINGS_SCHEMA, ...M.review })
     if (!retry) {
       log(`PR #${impl.pr}: やり直しのレビューも返らなかった。マージしない`)
@@ -2299,8 +2299,9 @@ ${toFix.map((f, i) => `${i + 1}. [${f.severity}] ${f.file}:${f.line ?? '-'} ${f.
       ci = await untilGreen(info, impl, `${tag}-r${round}`)
     }
 
-    // マージの条件は変えない: 最後のレビューの must は止める（確認のレビューで新しい must が出たとき。確認のレビューが回らなかった
-    // =最後の直しの後に CI が通らなかった・直しを確かめられなかったときは、直して push した must も、レビューし直していないので止める）
+    // マージの条件は変えない: 最後のレビューの must は止める（確認のレビューで新しい must が出たとき。最後の直しを push したあとに
+    // CI が通らず確認のレビューが回らなかったときは、直して push した must も、レビューし直していないので止める。直しを確かめられなかった・
+    // push できなかったときは entry.fixed に届かないので、その回の指摘は remaining のまま止まる）
     const { all: lastConfirmed, remaining, fixedUnreviewed } = lastFindings(rounds)
     const ready = ci && ci.passed && !unverified && !unpushed && !lastConfirmed.some(f => f.severity === 'must')
     // スタックの上の段が待つ「マージしてよいところまで進んだか」は、マージの段階に入る前（mergeLock を取る前）に知らせる（#936）
