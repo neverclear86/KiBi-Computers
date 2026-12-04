@@ -1,6 +1,7 @@
 package pro.ikili.kibicomputers.core.kernel
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -291,7 +292,9 @@ class GcRecountSliceExecTest {
                 outcomes.isNotEmpty()
             }
             assertEquals(listOf(RestoreOutcome.RESTORED), outcomes.toList())
-            assertNull(restored.lock.withLockValue { restored.runtimes[r.pid]?.gcRecount }, "途中の状態を戻した")
+            // 戻した知らせは通知の列で配るので、その時にはもう戻したプロセスが動き出し、ワーカーの上で新しく数え直していることがある
+            // （そのときは gcRecount があり、thread も立っている）。戻した途中の状態なら、スレッドを持たずに待っている
+            assertFalse(parked(Run(h, restored, r.pid)), "途中の状態を戻した")
             runToEnd(Run(h, restored, r.pid))
             assertEquals(ProcessState.EXITED, restored.stateOf(r.pid))
             assertEquals(0, restored.lock.withLockValue { restored.kernel.processes[r.pid]?.exitCode })
