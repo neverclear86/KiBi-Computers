@@ -16,7 +16,6 @@ import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
 import pro.ikili.kibicomputers.core.runtime.WasmInstance
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
-import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmValueType
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.runtime.endive.interpretedFunctions
@@ -200,6 +199,8 @@ class AsyncifyGcTest {
                 val parsed = run.endive.wasm.Parser.parse(out)
                 val names = (0 until parsed.importSection().importCount()).map { parsed.importSection().getImport(it).name() }
                 assertTrue(WasmAsync.PUSH_REF !in names && WasmAsync.POP_REF !in names, "$name fuel=$fuel: $names")
+                // 関数の参照の退避の import も足さない（#1090）
+                assertTrue(WasmAsync.PUSH_FUNC !in names && WasmAsync.POP_FUNC !in names, "$name fuel=$fuel: $names")
                 assertNull(WitTool.validate(out), "$name fuel=$fuel: 変換の出力が検証に通らない")
                 // 参照のローカルがないので、待ち点ごとに死んでいる参照を null にする形（#1092）は何も足さない
                 if (!fuel) assertTrue(out.contentEquals(Asyncify.transform(bytes, WasiP1.WAIT_IMPORTS, debug = AsyncifyDebug.KEEP_DEAD_REFS).bytes), "$name: #1092 の前と出力が違う")
@@ -226,7 +227,7 @@ class AsyncifyGcTest {
     }
 
     @Test
-    fun `関数の参照は今までどおりnullだけを退避し、nullでなければ巻き戻しでtrapする`() {
+    fun `関数の参照は、nullでもnullでなくても番号で退避して戻し、参照の並びには積まない`() {
         val wasm = wat(
             """
             (module
@@ -241,8 +242,18 @@ class AsyncifyGcTest {
                 (ref.is_null (local.get %r))))
             """,
         )
-        for ((name, rt) in runtimes) assertThrows<WasmTrapException>(name) { runUnwindingEveryWait(rt, wasm) }
-        // null なら印だけで巻き直せる
+        // #1090 の前は、null でない関数の参照は巻き戻しで trap した。今は関数の番号を値の並びに積む（参照の並びは使わない）
+        for ((name, rt) in runtimes) {
+            val (result, unwinds, maxRefs) = runUnwindingEveryWait(rt, wasm)
+            assertEquals(0L, result, name)
+            assertEquals(1, unwinds, name)
+            assertEquals(0, maxRefs, name)
+        }
+        val names = run.endive.wasm.Parser.parse(Asyncify.transform(wasm, setOf("w.wait")).bytes).importSection().let { s ->
+            (0 until s.importCount()).map { s.getImport(it).name() }
+        }
+        assertTrue(WasmAsync.PUSH_FUNC in names && WasmAsync.PUSH_REF !in names, "$names")
+        // null も巻き直せる
         val nullWasm = wat(
             """
             (module
@@ -533,9 +544,9 @@ class AsyncifyGcTest {
     }
 
     @Test
-    fun `関数の参照を持ったまま待つ形は、型付きの引数・structのフィールド・ローカルへ渡す形も型を保って変換し、巻き戻すとtrapする`() {
-        // ref.func の値を、正確な型（(ref $ft)）の一時ローカルに移す（#1059）。検証に通り、巻き戻さなければ動く。関数の参照は退避できないので、
-        // null でない参照を持ったまま巻き戻すと trap する（今までの funcref と同じ）
+    fun `関数の参照を持ったまま待つ形は、型付きの引数・structのフィールド・ローカルへ渡す形も型を保って変換し、巻き戻しても動く`() {
+        // ref.func の値を、正確な型（(ref $ft)）の一時ローカルに移す（#1059）。検証に通り、巻き戻さなければ動く。#1090 の前は関数の参照を退避できず、
+        // null でない参照を持ったまま巻き戻すと trap した。今は番号で退避して、巻き戻しても同じ結果になる
         val forms = mapOf(
             "引数" to """
                 (func %callee (param (ref null %ft) i32) (drop (local.get 1)))
@@ -565,7 +576,7 @@ class AsyncifyGcTest {
             )
             for ((rtName, rt) in runtimes) {
                 assertEquals(5L, runUnwindingEveryWait(rt, wasm, unwindAt = { false }).first, "$name $rtName")
-                assertThrows<WasmTrapException>("$name $rtName") { runUnwindingEveryWait(rt, wasm) }
+                assertEquals(5L, runUnwindingEveryWait(rt, wasm).first, "$name $rtName")
             }
         }
     }
@@ -586,7 +597,7 @@ class AsyncifyGcTest {
               (func %one (result i64) (i64.const 1))
               (func %h (param funcref) (result i32) (call %wait))
               (func %ht (param (ref %ft)) (result i32) (call %wait))
-              ;; 引数を待ち点の後で使う（呼ばれた側の生きているローカル。関数の参照は退避できないので、巻き戻すと trap する）
+              ;; 引数を待ち点の後で使う（呼ばれた側の生きているローカル。関数の参照は番号で退避する。#1090）
               (func %use (param %f (ref %ft)) (result i32) (i32.add (call %wait) (i32.wrap_i64 (call_ref %ft (local.get %f)))))
               (func %maybe (result i32) (call %wait))
               (func (export "a") (result i32) (call %h (ref.func %one)))
@@ -615,9 +626,9 @@ class AsyncifyGcTest {
                     assertEquals(41L, result, "$name $debug $entry")
                     assertEquals(1, unwinds, "$name $debug $entry")
                 }
-                // 呼ばれた側が待ち点の後で使う関数の参照は、退避できないので trap する（巻き戻さなければ動く）
+                // 呼ばれた側が待ち点の後で使う関数の参照は、呼ばれた側が番号で退避して戻す（#1090。前は trap した）
                 assertEquals(42L, runUnwindingEveryWait(rt, funcArgModule, debug, "u", unwindAt = { false }).first, "$name $debug")
-                assertThrows<WasmTrapException>("$name $debug") { runUnwindingEveryWait(rt, funcArgModule, debug, "u") }
+                assertEquals(42L, runUnwindingEveryWait(rt, funcArgModule, debug, "u").first, "$name $debug")
             }
         }
     }
@@ -625,7 +636,7 @@ class AsyncifyGcTest {
     @Test
     fun `使い終わった参照の一時ローカルは、後の待ち点で退避しない`() {
         for ((name, rt) in runtimes) {
-            // 1 回目の待ち点（%maybe の中）は待たず、2 回目だけで巻き戻す。捨てた関数の参照を退避すると trap する
+            // 1 回目の待ち点（%maybe の中）は待たず、2 回目だけで巻き戻す。捨てた関数の参照も退避しない（#1090 の前は、退避すると trap した）
             assertEquals(41L, runUnwindingEveryWait(rt, funcArgModule, entry = "d", unwindAt = { it == 2 }).first, name)
             // 捨てた struct は、後の待ち点で参照の並びに積まない（積むと、保存の写しで殺され、GC の数え直しの根になる）
             val (result, unwinds, maxRefs) = runUnwindingEveryWait(rt, funcArgModule, entry = "e", unwindAt = { it == 2 })
@@ -820,7 +831,7 @@ class AsyncifyGcTest {
 
     /**
      * 解析が大きすぎてすべてを退避する道（`live == null`。[AsyncifyDebug.SAVE_ALL] と同じ道）でも、構造の結果の専用ローカルは退避しない（#1059）。
-     * 結果が `(ref %f)`・`(ref %s)` の待ち点を含むブロックを通った後の待ち点で巻き戻しても、使い終わった参照を積まない（関数の参照なら trap する）
+     * 結果が `(ref %f)`・`(ref %s)` の待ち点を含むブロックを通った後の待ち点で巻き戻しても、使い終わった参照を積まない（#1090 の前は、関数の参照なら trap した）
      */
     @Test
     fun `すべてを退避する道でも、待ち点を含むブロックの結果の専用ローカルは後の待ち点で退避しない`() {
@@ -857,7 +868,12 @@ class AsyncifyGcTest {
      * - `issue`: Issue の例。struct を持ち、待ち点 A の後で読み、待ち点 B の後では読まない（41）
      * - `fn`: null を許す関数の参照と、null を許さない関数の参照（`(ref %f)`）のローカルを A の後で使い、B の後では使わない（41）
      * - `retyped`: 参照の取られない関数 `%use2` の、null を許さない参照の引数（型を null を許す型に替える）を A の後で読み、B の後では読まない（41）
-     * - `param`: 参照が取られうる関数 `%use` の、null を許さない参照の引数（型を替えられないので null にしない）。中身は `retyped` と同じ（41）
+     * - `param`: 参照が取られうる関数 `%use` の、null を許さない参照の引数（型を替えられないので null にせず、死んでいる待ち点では印 0 だけを積む。#1151）。
+     *   中身は `retyped` と同じ（41）。`viaRef`・`viaTable` は、同じ `%use` を `call_ref`・`call_indirect` で呼ぶ（41）
+     * - `rewritten`: 参照が取られうる関数 `%use3` の、null を許さない参照の引数を待ち点 A の前に別の struct（7）に書き換え、A の後で読み、
+     *   B・C の後では読まない（#1151。48）
+     * - `ext`: 参照が取られうる関数 `%usex` の、null を許さない externref の引数（`(ref extern)`。any の階層とは積む・戻す道が違う。#1151）を
+     *   A の後で読み、B の後では読まない（42）
      * - `catch`: `try_table` の catch 先でだけ読む参照（5）
      * - `loop`: loop の次の周でだけ読む参照（15）
      * - `table`: `br_table` の既定の先でだけ読む参照（6）
@@ -868,9 +884,13 @@ class AsyncifyGcTest {
             (module
               (type %s (struct (field i32)))
               (type %f (func (param i32) (result i32)))
+              (type %u (func (param (ref %s)) (result i32)))
+              (type %ue (func (param (ref extern)) (result i32)))
               (tag %t)
               (import "w" "wait" (func %wait (result i32)))
-              (elem declare func %one %use)
+              (table 1 funcref)
+              (elem (i32.const 0) func %use)
+              (elem declare func %one %use %use3 %usex)
               (func %one (param i32) (result i32) (local.get 0))
               (func (export "issue") (result i32)
                 (local %x (ref null %s))
@@ -887,15 +907,31 @@ class AsyncifyGcTest {
                 (drop (call_ref %f (i32.const 1) (local.get %r)))
                 (drop (call_ref %f (i32.const 2) (local.get %n)))
                 (call %wait))
-              (func %use (param %p (ref %s)) (result i32)
+              (func %use (type %u) (param %p (ref %s)) (result i32)
                 (drop (call %wait))
                 (drop (struct.get %s 0 (local.get %p)))
                 (call %wait))
+              (func %use3 (type %u) (param %p (ref %s)) (result i32)
+                (local %v i32)
+                (local.set %p (struct.new %s (i32.const 7)))
+                (drop (call %wait))
+                (local.set %v (struct.get %s 0 (local.get %p)))
+                (drop (call %wait))
+                (i32.add (local.get %v) (call %wait)))
               (func %use2 (param %p (ref %s)) (result i32)
                 (drop (call %wait))
                 (drop (struct.get %s 0 (local.get %p)))
                 (call %wait))
+              (func %usex (type %ue) (param %p (ref extern)) (result i32)
+                (local %v i32)
+                (drop (call %wait))
+                (local.set %v (struct.get %s 0 (ref.cast (ref %s) (any.convert_extern (local.get %p)))))
+                (i32.add (local.get %v) (call %wait)))
+              (func (export "ext") (result i32) (call %usex (extern.convert_any (struct.new %s (i32.const 1)))))
               (func (export "param") (result i32) (call %use (struct.new %s (i32.const 1))))
+              (func (export "viaRef") (result i32) (call_ref %u (struct.new %s (i32.const 1)) (ref.func %use)))
+              (func (export "viaTable") (result i32) (call_indirect (type %u) (struct.new %s (i32.const 1)) (i32.const 0)))
+              (func (export "rewritten") (result i32) (call %use3 (struct.new %s (i32.const 1))))
               (func (export "retyped") (result i32) (call %use2 (struct.new %s (i32.const 1))))
               (func %waitThrow (drop (call %wait)) (throw %t))
               (func (export "catch") (result i32)
@@ -945,11 +981,60 @@ class AsyncifyGcTest {
             // 参照の取られない関数の、null を許さない参照の引数（型を替えたもの）も、B では積まない
             assertEquals(0, runUnwindingEveryWait(rt, deadRefModule, entry = "retyped", unwindAt = { it == 2 }).third, name)
             assertEquals(1, runUnwindingEveryWait(rt, deadRefModule, AsyncifyDebug.KEEP_DEAD_REFS, "retyped", unwindAt = { it == 2 }).third, name)
-            // 参照が取られうる関数の、null を許さない参照の引数は null にできないので、今までどおり積む（検証に通り、結果も同じ）
-            val param = runUnwindingEveryWait(rt, deadRefModule, entry = "param", unwindAt = { it == 2 })
-            assertEquals(41L, param.first, name)
-            assertEquals(runUnwindingEveryWait(rt, deadRefModule, AsyncifyDebug.KEEP_DEAD_REFS, "param", unwindAt = { it == 2 }).third, param.third, name)
-            assertTrue(param.third > 0, name)
+        }
+    }
+
+    @Test
+    fun `参照が取られうる関数のnullを許さない引数は、死んでいる待ち点では参照の並びに積まない`() {
+        for ((name, rt) in runtimes) {
+            for (debug in listOf(AsyncifyDebug.NONE, AsyncifyDebug.POISON_UNSAVED)) {
+                // 引数のローカルは null にできないので、B では印 0 だけを積む（#1151）。呼ぶ側の一時ローカル（直接の call の null を許さない引数、
+                // call_ref・call_indirect の引数）も同じ struct を退避するので 0 にはならず、#1092 の前の形よりちょうど 1 個減る
+                for (entry in listOf("param", "viaRef", "viaTable")) {
+                    val (result, unwinds, maxRefs) = runUnwindingEveryWait(rt, deadRefModule, debug, entry, unwindAt = { it == 2 })
+                    assertEquals(41L, result, "$name $debug $entry")
+                    assertEquals(1, unwinds, "$name $debug $entry")
+                    val keep = runUnwindingEveryWait(rt, deadRefModule, AsyncifyDebug.KEEP_DEAD_REFS, entry, unwindAt = { it == 2 }).third
+                    assertEquals(keep - 1, maxRefs, "$name $debug $entry: 待ち点 B の後で死んでいる引数を退避した")
+                    // A では生きているので積んで戻す（印 1 の道）
+                    assertEquals(41L, runUnwindingEveryWait(rt, deadRefModule, debug, entry, unwindAt = { it == 1 }).first, "$name $debug $entry")
+                    assertEquals(41L, runUnwindingEveryWait(rt, deadRefModule, debug, entry).first, "$name $debug $entry")
+                }
+                // 待ち点の前に書き換えた引数: A で巻き戻すと書き換えた値（7）を戻し、B・C で巻き戻すと積まずに、呼ぶ側の値のまま進む（読まれない）
+                for ((at, label) in listOf<Pair<(Int) -> Boolean, String>>({ n: Int -> n == 1 } to "A", { n: Int -> n == 2 } to "B", { n: Int -> n == 3 } to "C", { _: Int -> true } to "すべて")) {
+                    assertEquals(48L, runUnwindingEveryWait(rt, deadRefModule, debug, "rewritten", unwindAt = at).first, "$name $debug rewritten $label")
+                }
+                val keepB = runUnwindingEveryWait(rt, deadRefModule, AsyncifyDebug.KEEP_DEAD_REFS, "rewritten", unwindAt = { it == 2 }).third
+                assertEquals(keepB - 1, runUnwindingEveryWait(rt, deadRefModule, debug, "rewritten", unwindAt = { it == 2 }).third, "$name $debug rewritten")
+                assertEquals(
+                    runUnwindingEveryWait(rt, deadRefModule, AsyncifyDebug.KEEP_DEAD_REFS, "rewritten", unwindAt = { it == 1 }).third,
+                    runUnwindingEveryWait(rt, deadRefModule, debug, "rewritten", unwindAt = { it == 1 }).third,
+                    "$name $debug rewritten A",
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `参照が取られうる関数のnullを許さないexternrefの引数も、死んでいる待ち点では積まず、生きている待ち点では元の値を戻す`() {
+        for ((name, rt) in runtimes) {
+            for (debug in listOf(AsyncifyDebug.NONE, AsyncifyDebug.POISON_UNSAVED)) {
+                assertEquals(42L, runUnwindingEveryWait(rt, deadRefModule, debug, "ext", unwindAt = { false }).first, "$name $debug")
+                // A（引数が生きている。印 1 の道）・B（死んでいる。印 0 の道）・すべてで巻き戻しても結果は変わらない
+                for ((at, label) in listOf<Pair<(Int) -> Boolean, String>>({ n: Int -> n == 1 } to "A", { n: Int -> n == 2 } to "B", { _: Int -> true } to "すべて")) {
+                    val (result, unwinds, _) = runUnwindingEveryWait(rt, deadRefModule, debug, "ext", unwindAt = at)
+                    assertEquals(42L, result, "$name $debug ext $label")
+                    assertTrue(unwinds > 0, "$name $debug ext $label")
+                }
+                // B では、呼ぶ側の一時ローカルの分は残るので、引数の分だけ（1 個）参照が減る。A では #1092 の前の形と同じ
+                val keepB = runUnwindingEveryWait(rt, deadRefModule, AsyncifyDebug.KEEP_DEAD_REFS, "ext", unwindAt = { it == 2 }).third
+                assertEquals(keepB - 1, runUnwindingEveryWait(rt, deadRefModule, debug, "ext", unwindAt = { it == 2 }).third, "$name $debug ext B")
+                assertEquals(
+                    runUnwindingEveryWait(rt, deadRefModule, AsyncifyDebug.KEEP_DEAD_REFS, "ext", unwindAt = { it == 1 }).third,
+                    runUnwindingEveryWait(rt, deadRefModule, debug, "ext", unwindAt = { it == 1 }).third,
+                    "$name $debug ext A",
+                )
+            }
         }
     }
 
@@ -961,9 +1046,12 @@ class AsyncifyGcTest {
             val (result, unwinds, _) = runUnwindingEveryWait(rt, deadRefModule, entry = "fn", unwindAt = { it == 2 })
             assertEquals(41L, result, name)
             assertEquals(1, unwinds, name)
-            // A の後では使うので、今までどおり trap する（関数の参照は退避できない）
-            assertThrows<WasmTrapException>(name) { runUnwindingEveryWait(rt, deadRefModule, entry = "fn", unwindAt = { it == 1 }) }
-            assertThrows<WasmTrapException>(name) { runUnwindingEveryWait(rt, deadRefModule, AsyncifyDebug.KEEP_DEAD_REFS, "fn", unwindAt = { it == 2 }) }
+            // A の後では使うので、関数の番号を値の並びに積んで戻す（#1090 の前は、退避できずに trap した）
+            val (atA, unwindsA, _) = runUnwindingEveryWait(rt, deadRefModule, entry = "fn", unwindAt = { it == 1 })
+            assertEquals(41L, atA, name)
+            assertEquals(1, unwindsA, name)
+            // 死んだ参照を null にしない形（KEEP_DEAD_REFS）でも、関数の参照は番号で積むので trap しない
+            assertEquals(41L, runUnwindingEveryWait(rt, deadRefModule, AsyncifyDebug.KEEP_DEAD_REFS, "fn", unwindAt = { it == 2 }).first, name)
         }
     }
 

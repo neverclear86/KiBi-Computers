@@ -591,7 +591,54 @@ class AsyncP1Test {
     fun `nullの参照だけをローカルに持ったまま待つコマンドを保存して戻すと、巻き直しでnullに戻して続きから終わる`() = timeout(limit) {
         // #1059: 参照の退避の import を持つモジュールを、保存の写しから戻す（instantiateForRestore の道）。巻き直しは印 0 を取り出して ref.null に戻し、
         // ローカルが null のまま続くので、7 で終わる（null でなければフィールドの値で終わる）
-        val command = gcLocalCommand("(ref.null ${'$'}s)")
+        savedAndRestored(gcLocalCommand("(ref.null ${'$'}s)"))
+    }
+
+    /**
+     * `call_ref` で呼んだ関数の中で標準入力から 1 バイト読み（止まりうる `call_ref`）、待ち点をまたいでローカルに持った関数の参照（`%seven`）を
+     * `call_ref` で呼んだ結果（7）で終わる p1 のコマンド（#1090）。関数の参照は値の並びに番号で積むので、GC の型を持たないこのモジュールは保存できる
+     */
+    private val funcRefCommand by lazy {
+        pro.ikili.kibicomputers.core.wasi.kibi.WitTool.wat(
+            """
+            (module
+              (type ${'$'}v (func (result i32)))
+              (import "wasi_snapshot_preview1" "fd_read" (func ${'$'}fd_read (param i32 i32 i32 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "proc_exit" (func ${'$'}exit (param i32)))
+              (memory (export "memory") 1)
+              (elem declare func ${'$'}read ${'$'}seven)
+              (func ${'$'}read (type ${'$'}v)
+                (i32.store (i32.const 0) (i32.const 16))
+                (i32.store (i32.const 4) (i32.const 1))
+                (drop (call ${'$'}fd_read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
+                (i32.const 0))
+              (func ${'$'}seven (type ${'$'}v) (i32.const 7))
+              (func (export "_start")
+                (local ${'$'}f (ref null ${'$'}v))
+                (local.set ${'$'}f (ref.func ${'$'}seven))
+                (drop (call_ref ${'$'}v (ref.func ${'$'}read)))
+                (call ${'$'}exit (call_ref ${'$'}v (local.get ${'$'}f)))))
+            """.trimIndent(),
+        )
+    }
+
+    @Test
+    fun `call_refの中で待ち、関数の参照をローカルに持ったまま待つコマンドは、待ち点で保存できる`() = timeout(limit) {
+        // #1090: 関数の参照は参照の並びに積まないので、保存の写しで殺さない
+        killedOnlyInCopy(funcRefCommand, killed = false)
+    }
+
+    @Test
+    fun `call_refの中で待つコマンドを保存して戻すと、関数の参照を番号から戻して続きから終わる`() = timeout(limit) {
+        // #1090: 関数の参照の退避の import を持つモジュールを、保存の写しから戻す。巻き直しは保存した番号から %read を呼び直し、
+        // ローカルの %seven も戻すので 7 で終わる（null に戻ると call_ref が trap して CRASHED）
+        savedAndRestored(funcRefCommand)
+    }
+
+    /**
+     * 標準入力から読んで待つ [command] を init として動かし、待っている間に保存して、別のマシンに戻してから入力を閉じ、`init exited with code 7` で終わることを確かめる
+     */
+    private fun savedAndRestored(command: ByteArray) {
         val program = Program.loadMetered(EndiveRuntime(), command, null, WasiP1.WAIT_IMPORTS)
         assertTrue(program.module.isAsyncified)
         val store = pro.ikili.kibicomputers.core.persist.MachineSaveStore(

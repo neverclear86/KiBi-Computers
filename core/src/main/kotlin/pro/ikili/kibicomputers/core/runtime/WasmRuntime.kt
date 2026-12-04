@@ -540,7 +540,20 @@ public object WasmAsync {
     /** [PUSH_REF] で積んだ参照を1つ取り出す import の名前（#1059）。型は `() -> (anyref)`。ランタイムは [WasmAsyncStack.popRef] につなぐ */
     public const val POP_REF: String = "async_pop_ref"
 
+    /**
+     * 関数の参照（func の階層）を1つ退避する import の名前（#1090）。型は `(funcref) -> ()`。func の階層の参照を待ち点をまたいで持つ
+     * 止まりうる関数があるモジュールだけが持つ（[POP_FUNC] と組で）。ランタイムは、関数の番号（null なら 0、そうでなければ番号 + 1）を
+     * [WasmAsyncStack.push] で値の並びに積む（参照の並びは使わないので、保存できる）
+     */
+    public const val PUSH_FUNC: String = "async_push_func"
+
+    /**
+     * [PUSH_FUNC] で積んだ関数の参照を1つ取り出す import の名前（#1090）。型は `() -> (funcref)`。ランタイムは [WasmAsyncStack.pop] で取り出した値を
+     * 関数の番号に戻す（0 なら null）。番号がインスタンスの関数の数の範囲になければ、実行を止める（壊れた保存データ）
+     */
+    public const val POP_FUNC: String = "async_pop_func"
+
     /** 予約した import の名前（プログラムが同じ名前を使っていたら、変換が断る） */
     @JvmField
-    public val RESERVED_IMPORTS: Set<String> = setOf(PUSH, POP, FUEL, PUSH_REF, POP_REF)
+    public val RESERVED_IMPORTS: Set<String> = setOf(PUSH, POP, FUEL, PUSH_REF, POP_REF, PUSH_FUNC, POP_FUNC)
 }

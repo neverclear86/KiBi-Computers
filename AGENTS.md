@@ -125,7 +125,7 @@ Windows では Git Bash から `./gradlew`、PowerShell から `.\gradlew.bat` �
 ## Git
 
 - `main` から `issue-<番号>-<短い英語名>` のブランチを切り、PR で `main` に入れる。`main` への直接 push と force push はしない。
-- コミットメッセージは英語の命令形（例: `Add VFS path normalization`）。PR の本文と Issue のコメントは日本語。
+- コミットメッセージと **PR のタイトル**は英語の命令形（例: `Add VFS path normalization`。squash マージの件名は PR のタイトルになり、そのまま `main` の履歴に入る。#1168）。PR の本文と Issue のコメントは日本語。
 - PR 本文に `Closes #<番号>` を書く。Issue の一部だけ済んだときは `Refs #<番号>` にし、済んだ項目を Issue のチェックリストに反映する。
 - **依存のある PR や、1つのタスクを複数の PR に分けるときは、GitHub の Stacked PRs にする**（`gh stack` 拡張。`gh` 2.90 以上）。下の PR のブランチの上に次のブランチを作り、`gh pr create --base <下のブランチ>` で PR を作ってから、`gh stack link <下のPR> <上のPR>`（PR の番号を渡す。ブランチ名を渡すと push が走る）でスタックとして紐づける。base を別の PR のブランチに向けただけの PR は、スタックとは見なされない（`issue-to-pr` はマージせずに止まる）。スタックは段ごとにでなく一括でマージする（#936。PR #924 で決定）: main の取り込みは下の段から順に通常の push で行い、確かめは全段の先頭のコミットの CI（#985）、マージは `gh stack merge <一番上のPR> --yes --squash`。下の段だけの部分マージはしない（残りに rebase が要る）。`gh stack sync`・`rebase`・`push`・`submit` は force-with-lease で push するので使わない。
 - 企画書、秘密情報、`run/` 以下の生成物はコミットしない。

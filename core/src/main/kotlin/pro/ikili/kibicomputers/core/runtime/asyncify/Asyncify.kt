@@ -26,10 +26,10 @@ import java.io.ByteArrayOutputStream
  * GC の命令は、止まりうる関数の中でも型を追って変換する（#1059。前は型を追えずに断っていた）。結果が null を許さない参照型で、参照が取られうる
  * 止まりうる関数は断る（呼ぶ側と型が食い違うため）。
  * struct・array の型の定義（rec グループの中のものも）は、それだけでは断らない（止まりうる関数があっても。#891）。
- * 止まりうる関数の中の、止まりうる `call_ref`（外の型に当たるものも。到達できないところのものも）は断る（参照は待ち点をまたいで退避できない。#923）。
- * 待ち点をまたぐ関数の参照（`ref.func` の値も）は、正確な型の一時ローカルに移して変換する（#1059。前は funcref の一時ローカルに移して型を失うので、
- * `call_ref`・`return_call_ref`・型付きの `select` に渡す形を断っていた）。退避はできないので、null でない参照を持ったまま巻き戻すと trap する。
- * 燃料切れも待ち点にする変換（段1）では、null を許さない関数の参照を退避するローカルがあれば断る（燃料切れのたびに trap しうる。段2 に落とす）。
+ * 止まりうる関数の中の、止まりうる `call_ref`（外の型に当たるものも）は、`call_indirect` と同じく待ち点にして変換する（#1090。#923 では断っていた）。
+ * 待ち点をまたぐ関数の参照（`ref.func` の値も）は、正確な型の一時ローカルに移して変換し（#1059）、巻き戻しでは関数の番号をホストの i64 の並びに退避する（#1090）。
+ * 止まりうる関数への末尾呼び出し（`return_call_ref` も）は、今までどおり断る。
+ * 燃料切れも待ち点にする変換（段1）では、null を許さない exnref を退避するローカルがあれば断る（燃料切れのたびに trap しうる。段2 に落とす）。
  */
 internal class AsyncifyUnsupported(message: String) : RuntimeException(message)
 
@@ -98,15 +98,18 @@ internal enum class AsyncifyDebug {
  *   線形メモリには書かない（モジュールのメモリの配置を変えない）。import の関数の最後に足すので、定義済みの関数の番号が2つずれる
  * - 可変の i32 のグローバル（状態。0 = NORMAL、1 = UNWINDING、2 = REWINDING）。`kibi_async_state` という名前で export する
  *
- * 1つの関数が巻き戻しで積む値の並び: 退避するローカル（番号の小さい順。i32・f32・f64 は 64 ビットに広げる。funcref・exnref の階層の
+ * 1つの関数が巻き戻しで積む値の並び: 退避するローカル（番号の小さい順。i32・f32・f64 は 64 ビットに広げる。exnref の階層の
  * 参照は null だけで、null でなければ trap。any・extern の階層の参照は、null なら 0、null でなければ 1 を積み、参照そのものは
- * `kibi.async_push_ref` でホストの参照の並びに積む。#1059）、最後に「どの呼び出しで止まったか」の番号。内側の関数から順に積み、巻き直しは外側から順に取り出す。
+ * `kibi.async_push_ref` でホストの参照の並びに積む。#1059。func の階層の参照は `kibi.async_push_func` に渡し、ホストが関数の番号
+ * （null なら 0、そうでなければ番号 + 1）を 1 つ積む。#1090）、最後に「どの呼び出しで止まったか」の番号。内側の関数から順に積み、巻き直しは外側から順に取り出す。
  * `kibi.async_push_ref`・`kibi.async_pop_ref` の import は、参照を積むローカルがあるモジュールにだけ、`async_pop`（と `async_fuel`）の後に足す（定義済みの関数の番号がさらに 2 つずれる）。
+ * `kibi.async_push_func`・`kibi.async_pop_func` の import も、関数の参照を積むローカルがあるモジュールにだけ、その後に足す（さらに 2 つずれる）。
  * 退避するローカルは関数ごとに決まった集合（#338）: 元のローカルのうち、どれかの待ち点の後で読まれうるもの（生存解析）と、
  * 巻き直しで読む一時ローカル（待ち点の前に移したオペランドスタック、待ち点の構造の引数、やり直す呼び出しに要る引数）。
  * 参照の一時ローカルは読んだ直後に null で上書きするので、その待ち点で使っていない一時ローカルの参照は退避しない（#1059）。
  * 元のローカルは待ち点ごとに分けない（並びの形は関数ごと）が、参照の元のローカルは、巻き戻しの出口で、止まった待ち点の後で死んでいるものを
- * null にしてから積む（#1092。印 0 だけになる）。生存解析が大きすぎる関数、型を替えていない関数の null を許さない引数、大きさの上限を超えた関数では、
+ * null にしてから積む（#1092。印 0 だけになる）。型を替えていない関数の null を許さない引数は null にできないので、死んでいる待ち点では積む側が印 0 を選び、巻き直しの入口は印 0 なら戻さない（#1151。
+ * 呼ぶ側が渡し直した値のまま）。生存解析が大きすぎる関数、大きさの上限を超えた関数では、
  * ある待ち点で生きている参照のローカルを、ほかの待ち点でも退避する（古い参照が残りうる）。
  * 退避しないローカルは、巻き直しの後は呼ばれたときの値（引数）か 0 のまま。巻き直しの道（止まった呼び出しより前の待ち点の構造を通る）で
  * それを読んでも、ランと呼び出しを飛ばすので害はない（`if` の条件は退避した一時ローカルから読む）。
@@ -190,7 +193,7 @@ internal object Asyncify {
      * [perSite] はテスト用（#338）: 渡すと、待ち点ごとに巻き直しで要るローカルを数えて入れる（[PerSiteLiveness]）。出力は変えない。本番は `null`
      *
      * @throws AsyncifyUnsupported 止まりうる関数を変換できない作り（その関数の中の SIMD（v128）のローカル変数や命令、
-     *   結果が null を許さない参照型で参照が取られうる関数（#1059）、止まりうる関数への末尾呼び出し、止まりうる `call_ref`（#923）など）。メッセージに、どの関数の、どの機能かを書く。`Program.loadMetered` は、これで読み込みを断る（#367）。
+     *   結果が null を許さない参照型で参照が取られうる関数（#1059）、止まりうる関数への末尾呼び出しなど）。メッセージに、どの関数の、どの機能かを書く。`Program.loadMetered` は、これで読み込みを断る（#367）。
      *   止まりうる関数がないモジュールは、止まりうる関数の中の作りでは断らない（#384）。定数式の `v128.const`（グローバル・要素セグメント）は断らない（#851）
      * @throws WasmLoadException WASM として読めない（定数式に使えない命令を含む。グローバル・能動な要素セグメントのものは Endive の検証が、
      *   パッシブ・宣言の要素セグメントのものは定数式の写しが断る。#851）、予約した名前（[WasmAsync]）をすでに使っている、時間の上限を超えた。読み込み自体を断る
@@ -246,7 +249,7 @@ internal object Asyncify {
          * 変換する（[Asyncify.transform] と同じ）。[externalSuspendTypes] は、モジュールの外から止まりうるとみなす関数の型（#757）。
          * import・export したテーブルへの `call_indirect` と `call_ref` は、型がこのどれかと構造で合いうる（引数・結果の数が同じで、参照の位置は同じ階層。#937）なら止まりうるとみなす
          * （テーブルの中身や関数の参照は、ほかのモジュールが入れられるため）。止まりうる関数の中の、そうして止まりうるとみなした
-         * `call_ref` は断る（#923）。空なら今までと同じ出力になる
+         * `call_ref` も待ち点にする（#1090。#923 では断っていた）。空なら今までと同じ出力になる
          *
          * @throws AsyncifyUnsupported 止まりうる関数を変換できない作り（[Asyncify.transform]）
          * @throws WasmLoadException 時間の上限を超えた
@@ -430,6 +433,12 @@ private const val ANYREF = 0x6E
 
 /** 参照の退避先に積む抽象ヒープ型（any・eq・i31・struct・array・none と extern・noextern。#1059） */
 private val STORED_HEAP_TYPES = setOf(0x6E, 0x6D, 0x6C, 0x6B, 0x6A, 0x71, 0x6F, 0x72)
+
+/** funcref（関数の参照の退避の import の型。#1090） */
+private const val FUNCREF = 0x70
+
+/** 関数の参照の退避（[WasmAsync.PUSH_FUNC]）で i64 の並びに積む抽象ヒープ型（func・nofunc。#1090） */
+private val FUNC_HEAP_TYPES = setOf(0x70, 0x73)
 
 private fun isRef(t: Int) = t != I32 && t != I64 && t != F32 && t != F64 && t != V128 && t != BOT
 
@@ -664,13 +673,23 @@ private class Transformer(
 
     /**
      * 参照の退避先（[WasmAsync.PUSH_REF]）に積める参照の型か（#1059）。any の階層（struct・array・eq・i31・any・none と、struct・array の型の番号）と
-     * extern の階層（`any.convert_extern` で anyref にして積む。Endive では同じ Object のまま）。関数の参照（long で運ぶので、この口では運べない）と
-     * exnref は、今までどおり null だけを退避する（null でなければ巻き戻しで trap）
+     * extern の階層（`any.convert_extern` で anyref にして積む。Endive では同じ Object のまま）。関数の参照（long で運ぶので、この口では運べない）は
+     * [storesFunc] の口で、exnref は今までどおり null だけを退避する（null でなければ巻き戻しで trap）
      */
     private fun storesRef(t: Int): Boolean = if (isTyped(t)) {
         typeIndexOf(t) in exactTypeSigs.indices && exactTypeSigs[typeIndexOf(t)] == null
     } else {
         isRef(t) && (t and 0xFF) in STORED_HEAP_TYPES
+    }
+
+    /**
+     * 関数の参照の退避（[WasmAsync.PUSH_FUNC]・[WasmAsync.POP_FUNC]。#1090）で退避する参照の型か。func の階層（funcref・nofunc と、関数の型の番号）。
+     * ホストが関数の番号を i64 の並びに積む（0 = null、番号 + 1）ので、参照の並び（[storesRef]）にも GC の数え直しの根にも入らない
+     */
+    private fun storesFunc(t: Int): Boolean = if (isTyped(t)) {
+        typeIndexOf(t) in exactTypeSigs.indices && exactTypeSigs[typeIndexOf(t)] != null
+    } else {
+        isRef(t) && (t and 0xFF) in FUNC_HEAP_TYPES
     }
 
     /** extern の階層の参照か（積むときに `any.convert_extern`、戻すときに `extern.convert_any` を挟む） */
@@ -695,7 +714,10 @@ private class Transformer(
     /** [yieldFunc] の型の番号（足す import に使う） */
     private val yieldType: Int
 
-    /** 定義済みの関数の番号のずれ（足す import の数。参照の退避の import を足すと決めたら 2 増える。[run]） */
+    /** いつも足す import（`async_push`・`async_pop` と、あれば `async_fuel`）の数 */
+    private val baseShift: Int
+
+    /** 定義済みの関数の番号のずれ（足す import の数。参照・関数の参照の退避の import を足すと決めたら、それぞれ 2 増える。[run]） */
     private var shift: Int
 
     /**
@@ -704,8 +726,17 @@ private class Transformer(
      */
     private var refStack = false
 
+    /**
+     * 関数の参照の退避の import（[WasmAsync.PUSH_FUNC]・[WasmAsync.POP_FUNC]。#1090）を足すか。[refStack] と同じく、止まりうる関数が func の階層の
+     * 参照のローカルを退避するときだけ足す。参照の退避の import の後に並ぶ
+     */
+    private var funcStack = false
+
     /** [WasmAsync.PUSH_REF] の import の番号（[refStack] のときだけ使う）。[WasmAsync.POP_REF] は次の番号 */
     private val pushRefFunc: Int
+
+    /** [WasmAsync.PUSH_FUNC] の import の番号（[funcStack] のときだけ使う）。[WasmAsync.POP_FUNC] は次の番号。import の番号の付け方は、ここと [shift] だけで決める */
+    private val pushFuncFunc: Int get() = pushRefFunc + if (refStack) 2 else 0
 
     /** テーブルの番号 → import か export したテーブルか（#757。中身をほかのモジュールが入れられる） */
     private val sharedTables = ArrayList<Boolean>()
@@ -777,8 +808,9 @@ private class Transformer(
         pushFunc = importedFuncs
         popFunc = importedFuncs + 1
         asyncFuelFunc = if (yieldFunc >= 0) importedFuncs + 2 else -1
-        shift = if (yieldFunc >= 0) 3 else 2
-        pushRefFunc = importedFuncs + shift
+        baseShift = if (yieldFunc >= 0) 3 else 2
+        shift = baseShift
+        pushRefFunc = importedFuncs + baseShift
         stateGlobal = globalTypes.size
     }
 
@@ -1046,12 +1078,16 @@ private class Transformer(
         // コードセクションを先に書き換える（multi-value のブロック型に使う型を、型セクションに足すため。#425）
         val codeSection = sections.firstOrNull { it.id == 10 }
         var code = codeSection?.let { rewriteCode(it, bodies) }
-        // any・extern の階層の参照を退避する関数があれば、参照の退避の import を足して書き換え直す（#1059。番号がずれるので、全部をやり直す）
-        if (needsRefStack) {
-            refStack = true
-            shift += 2
+        // any・extern の階層の参照（#1059）か func の階層の参照（#1090）を退避する関数があれば、その退避の import を足して書き換え直す
+        // （番号がずれるので、全部をやり直す。1 回目の集計と足した型も捨てる）。2 回目でも要るものは変わらない（足すかどうかで出力の形は変わるが、
+        // どのローカルを退避するかは変わらない）
+        if (needsRefStack || needsFuncStack) {
+            refStack = needsRefStack
+            funcStack = needsFuncStack
+            shift = baseShift + (if (refStack) 2 else 0) + (if (funcStack) 2 else 0)
             resetRewriteStats()
             code = rewriteCode(codeSection!!, bodies)
+            check(needsRefStack == refStack && needsFuncStack == funcStack) { "2 回目の書き換えで、退避の import の要否が変わった" }
         }
         val out = Sink()
         out.bytes(wasm, 0, 8)
@@ -1098,6 +1134,10 @@ private class Transformer(
                     if (refStack) {
                         body.name(WasmAsync.IMPORT_MODULE); body.name(WasmAsync.PUSH_REF); body.u8(0); body.leb(pushRefType)
                         body.name(WasmAsync.IMPORT_MODULE); body.name(WasmAsync.POP_REF); body.u8(0); body.leb(popRefType)
+                    }
+                    if (funcStack) {
+                        body.name(WasmAsync.IMPORT_MODULE); body.name(WasmAsync.PUSH_FUNC); body.u8(0); body.leb(pushFuncType)
+                        body.name(WasmAsync.IMPORT_MODULE); body.name(WasmAsync.POP_FUNC); body.u8(0); body.leb(popFuncType)
                     }
                     emit(2, body)
                 }
@@ -1159,7 +1199,7 @@ private class Transformer(
     /**
      * 引数の型を、null を許す型に替える関数（定義済みの関数の番号。#1059）。止まりうる関数で、引数に null を許さない参照があり、参照が取られないもの
      * （直接の `call` からしか呼ばれない）。巻き直しでは、呼ぶ側が引数を退避せずに null を渡す（呼ばれた側は自分の生きているローカルを戻すので、
-     * 引数を読まない）。参照が取られうる関数は替えられないので、呼ぶ側がその引数を退避する（関数の参照なら、巻き戻しで trap する）
+     * 引数を読まない）。参照が取られうる関数は替えられないので、呼ぶ側がその引数を退避する（関数の参照も退避できる。#1090）
      */
     private val retypedParamFuncs: Set<Int> by lazy {
         val referenced = referencedSet ?: return@lazy emptySet<Int>()
@@ -1169,9 +1209,16 @@ private class Transformer(
     /** 書き換えた止まりうる関数のどれかが、any・extern の階層の参照のローカルを退避する（#1059。[refStack] が `false` の書き換えで数える） */
     private var needsRefStack = false
 
+    /** 書き換えた止まりうる関数のどれかが、func の階層の参照のローカルを退避する（#1090。[funcStack] が `false` の書き換えで数える） */
+    private var needsFuncStack = false
+
     /** [WasmAsync.PUSH_REF]・[WasmAsync.POP_REF] の型の番号（[refStack] のときだけ） */
     private var pushRefType = -1
     private var popRefType = -1
+
+    /** [WasmAsync.PUSH_FUNC]・[WasmAsync.POP_FUNC] の型の番号（[funcStack] のときだけ） */
+    private var pushFuncType = -1
+    private var popFuncType = -1
 
     /** 関数のセクションを写し、型を替えた関数（[retypedFuncs]）の型の番号を差し替える */
     private fun rewriteFunctionSection(r: Reader): Sink {
@@ -1201,8 +1248,16 @@ private class Transformer(
         blockTypes.clear()
         blockTypeIndex.clear()
         retypedFuncs.clear()
-        pushRefType = blockTypeIdx(listOf(ANYREF), emptyList())
-        popRefType = blockTypeIdx(emptyList(), listOf(ANYREF))
+        needsRefStack = false
+        needsFuncStack = false
+        if (refStack) {
+            pushRefType = blockTypeIdx(listOf(ANYREF), emptyList())
+            popRefType = blockTypeIdx(emptyList(), listOf(ANYREF))
+        }
+        if (funcStack) {
+            pushFuncType = blockTypeIdx(listOf(FUNCREF), emptyList())
+            popFuncType = blockTypeIdx(emptyList(), listOf(FUNCREF))
+        }
     }
 
     // 変換の集計（[rewriteCode] が数える）
@@ -1501,8 +1556,7 @@ private class Transformer(
         /**
          * 巻き戻しで退避する一時ローカル（#338）。待ち点の直前でオペランドスタックを移した一時ローカル（`keep`）、
          * 待ち点の構造の引数（`if` の条件を含む。巻き直しで構造に入る直前に積み直す）、巻き直しで同じ呼び出しをやり直すのに要る
-         * 呼び出しの引数（止まりうる import は最初からやり直す。`call_indirect` の表の番号は同じ関数を呼ぶのに要る。
-         * 止まりうる `call_ref` は断る（#923）ので、`call_ref` の参照は退避しない）。
+         * 呼び出しの引数（止まりうる import は最初からやり直す。`call_indirect` の表の番号と `call_ref` の関数の参照は、同じ関数を呼ぶのに要る。#1090）。
          * 定義済みの関数への直接の `call` の引数（呼ばれた側が自分の生きているローカルを戻す）と、燃料切れの呼び出しの引数（巻き直しでは使わない）は退避しない。
          * ただし、呼ばれる側の引数の型が null を許さない参照（引数の型を替えられない、参照が取られうる関数。[retypedParamFuncs]）なら、
          * 巻き直しでも null でない値を渡す（`ref.as_non_null`）ので、その引数だけは退避する（#1059）。
@@ -1534,7 +1588,6 @@ private class Transformer(
 
         /** (呼び出しの数, 退避するローカルの数) */
         fun rewrite(out: Sink): Pair<Int, Int> {
-            rejectSuspendingCallRef()
             // 結果が null を許さない参照の関数は、巻き戻しで返すダミーの値を作れない。直接の `call` からしか呼ばれないなら、
             // 結果を null を許す型に替える（呼ぶ側は、結果を一時ローカルに移してから `ref.as_non_null` で戻す）。参照が取られうるなら断る（#1059）
             if (sig.results.any(::isNonNull) && referencedSet?.get(func) != false) {
@@ -1551,12 +1604,13 @@ private class Transformer(
             labelStack.removeAt(labelStack.size - 1)
             check(siteIns.size == siteCount) { "記録した待ち点（${siteIns.size}）と、振った番号（$siteCount）が合わない" }
             val liveAt = if (perSite == null) null else java.util.IdentityHashMap<AnnotatedInstruction, LongArray>()
-            // 待ち点ごとに死んでいる参照を null にする候補（#1092）: 参照型の元のローカル。ただし、型を替えていない関数の null を許さない引数は
-            // null を入れられない（ローカルの型が null を許さず、巻き直しの入口でも `ref.as_non_null` で戻す）ので除く
+            // 待ち点ごとに死んでいる参照を null にする候補（#1092）: 参照型の元のローカル。型を替えていない関数の null を許さない引数は
+            // null を入れられないので、死んでいる待ち点では null にする代わりに印 0 だけを積む（#1151。[isNonNullParam]）。
+            // そのうち any・extern の階層でないもの（関数の参照は番号で積むので GC の根にならず、exnref は退避できない）は候補にしない
             val refLive = if (debug == AsyncifyDebug.SAVE_ALL || debug == AsyncifyDebug.KEEP_DEAD_REFS) {
                 null
             } else {
-                val cand = (0 until origLocals).filter { isRef(localTypes[it]) && !(it < sig.params.size && isNonNull(localTypes[it]) && !paramsRetyped) }
+                val cand = (0 until origLocals).filter { isRef(localTypes[it]) && (!isNonNullParam(it) || storesRef(localTypes[it])) }
                 if (cand.isEmpty()) null else RefLiveness(cand.toIntArray())
             }
             val live = if (debug == AsyncifyDebug.SAVE_ALL) null else liveAcrossWaitPoints(liveAt, refLive)
@@ -1571,16 +1625,20 @@ private class Transformer(
                     else -> i in savedTemps
                 }
             }
-            // 燃料切れも待ち点にする変換（段1）では、null を許さない関数の参照・exnref（退避できない）を退避するローカルがあると、燃料切れで
-            // 巻き戻すたびに trap しうるので断り、燃料切れを待ち点にしない読み込み（段2）に落とす（#1059。入力待ちだけなら、今までの funcref と同じく、
-            // 実際にその待ち点で巻き戻したときだけ trap する）
+            // 燃料切れも待ち点にする変換（段1）では、null を許さない exnref（退避できない）を退避するローカルがあると、燃料切れで
+            // 巻き戻すたびに trap しうるので断り、燃料切れを待ち点にしない読み込み（段2）に落とす（#1059。入力待ちだけなら、
+            // 実際にその待ち点で巻き戻したときだけ trap する）。関数の参照は退避できるようになった（#1090）ので、ここでは断らない
             if (yieldFunc >= 0) {
-                saved.firstOrNull { isNonNull(localTypes[it]) && !storesRef(localTypes[it]) }?.let {
-                    throw AsyncifyUnsupported("null を許さない関数の参照を、燃料切れで止まりうる待ち点をまたいで持つことには対応していない（関数の参照は退避できず、巻き戻しで trap する）")
+                saved.firstOrNull { isNonNull(localTypes[it]) && !storesRef(localTypes[it]) && !storesFunc(localTypes[it]) }?.let {
+                    throw AsyncifyUnsupported("null を許さない exnref を、燃料切れで止まりうる待ち点をまたいで持つことには対応していない（exnref は退避できず、巻き戻しで trap する）")
                 }
             }
             val isSaved = BooleanArray(localTypes.size).also { a -> saved.forEach { a[it] = true } }
             val deadRefs = if (live == null) null else deadRefsAtSites(refLive, isSaved)
+            // 死んでいる待ち点のある、null を許さない引数ごとの印のローカル（#1151。i32）。巻き戻しの出口で 1 にし、積む側がそれを見て印 0 を積む。
+            // [saved]・[isSaved] を作った後に足すので退避しない。巻き戻しの出口でしか書かないので、呼び出しのフレームごとに既定の 0 から始まる
+            val deadFlag = HashMap<Int, Int>()
+            deadRefs?.sets?.forEach { set -> for (x in set) if (isNonNullParam(x) && x !in deadFlag) deadFlag[x] = newLocal(I32) }
             savedTotal += saved.size
             if (perSite != null) countPerSite(perSite, saved.size, if (live == null) null else liveAt)
             localsTotal += localTypes.size - 1
@@ -1620,21 +1678,31 @@ private class Transformer(
                     if (refStack && storesRef(t)) {
                         // 印（0 = null、1 = 参照の退避先に積んだ）で分け、積んだものは取り出して元の型に戻す（#1059。順番が食い違っても、型の混ざりを trap で止める）
                         out.u8(0x10); out.leb(popFunc); out.u8(0xA7)
+                        if (i in deadFlag) {
+                            // 死んでいる待ち点のある null を許さない引数（#1151）: 印 0（死んでいる待ち点で積まなかった）なら戻さず、呼ぶ側が渡し直した値の
+                            // ままにする（その待ち点の後では読まれない）
+                            out.u8(0x04); out.u8(0x40)
+                            emitPopRef(out, t)
+                            out.u8(0xD4)
+                            out.u8(0x21); out.leb(i)
+                            out.u8(0x0B)
+                            continue
+                        }
                         out.u8(0x04); out.valType(nullable(t))
-                        out.u8(0x10); out.leb(pushRefFunc + 1)
-                        if (isExternRef(t)) { out.u8(0xFB); out.u8(0x1B) }
-                        // externref は extern.convert_any の結果がそのまま元の型なので cast しない。Endive 1.2.0 のインタプリタでは、
-                        // 取り出した参照に extern.convert_any → ref.cast null extern をかけると null になった（#1059 で確かめた）。
-                        // noextern は null だけで積まれないが、型を合わせるために cast する
-                        if (!isExternRef(t) || (t and 0xFF) == 0x72) { out.u8(0xFB); out.u8(0x17); out.heapType(t) }
+                        emitPopRef(out, t)
                         out.u8(0x05)
                         out.u8(0xD0); out.heapType(t)
                         out.u8(0x0B)
+                    } else if (funcStack && storesFunc(t)) {
+                        // ホストが i64 の並びから関数の番号を取り出して funcref で返す（#1090。0 なら null）。funcref でない型（関数の型の番号・nofunc）は
+                        // ref.cast で元の型に戻す（変換したコードは型を検証で確かめないので、いつも戻す。番号の範囲はホストが確かめる）
+                        out.u8(0x10); out.leb(pushFuncFunc + 1)
+                        if (nullable(t) != FUNCREF) { out.u8(0xFB); out.u8(0x17); out.heapType(t) }
                     } else {
                         out.u8(0xD0); out.heapType(t)
                     }
                     // null を許さない引数（型を替えていない関数）。退避したなら null でない
-                    if (i < sig.params.size && isNonNull(t) && !paramsRetyped) out.u8(0xD4)
+                    if (isNonNullParam(i)) out.u8(0xD4)
                 } else {
                     out.u8(0x10); out.leb(popFunc)
                     when (t) {
@@ -1648,7 +1716,8 @@ private class Transformer(
             if (debug == AsyncifyDebug.POISON_UNSAVED) {
                 // テスト用: 戻さないローカルにごみを入れる（生存の解析の漏れを、0 で初期化された値がたまたま合うことで見逃さないため）
                 for (i in localTypes.indices) {
-                    if (i == kLocal || isSaved[i]) continue
+                    // 印のローカル（#1151。isSaved の後に足した）も 0 のままにする（ごみが入ると、生きている引数を積まなくなる）
+                    if (i == kLocal || i >= isSaved.size || isSaved[i]) continue
                     when (localTypes[i]) {
                         I32 -> { out.u8(0x41); out.sleb(POISON.toInt().toLong()) }
                         I64 -> { out.u8(0x42); out.sleb(POISON) }
@@ -1669,7 +1738,7 @@ private class Transformer(
             out.u8(0x0B)
 
             // 巻き戻し: 止まった待ち点の後で死んでいる参照の元のローカルを null にしてから（#1092）、ローカルと k を積んで、ダミーの値で戻る
-            if (deadRefs != null) emitClearDeadRefs(out, deadRefs)
+            if (deadRefs != null) emitClearDeadRefs(out, deadRefs, deadFlag)
             for (i in saved) {
                 val t = localTypes[i]
                 out.u8(0x20); out.leb(i)
@@ -1677,8 +1746,10 @@ private class Transformer(
                     if (storesRef(t)) {
                         needsRefStack = true
                         if (refStack) {
-                            // null なら印 0、null でなければ参照の退避先に積んで印 1（#1059。null だけのプロセスは、今までどおり保存できる）
+                            // null なら印 0、null でなければ参照の退避先に積んで印 1（#1059。null だけのプロセスは、今までどおり保存できる）。
+                            // null を許さない引数は、止まった待ち点の後で死んでいれば（印のローカルが 1）印 0（#1151）
                             out.u8(0xD1)
+                            deadFlag[i]?.let { out.u8(0x20); out.leb(it); out.u8(0x72) } // i32.or
                             out.u8(0x04); out.u8(I64)
                             out.u8(0x42); out.u8(0)
                             out.u8(0x05)
@@ -1688,6 +1759,13 @@ private class Transformer(
                             out.u8(0x42); out.u8(1)
                             out.u8(0x0B)
                             out.u8(0x10); out.leb(pushFunc)
+                            continue
+                        }
+                    } else if (storesFunc(t)) {
+                        needsFuncStack = true
+                        if (funcStack) {
+                            // 関数の参照（#1090）: ホストが関数の番号を i64 の並びに積む（null なら 0、そうでなければ番号 + 1）
+                            out.u8(0x10); out.leb(pushFuncFunc)
                             continue
                         }
                     }
@@ -1705,6 +1783,20 @@ private class Transformer(
             dummies(out, sig.results)
             out.u8(0x0B)
             return siteCount to saved.size
+        }
+
+        /** [i] が、型を替えていない関数の null を許さない参照の引数か（ローカルの型が関数の型で決まり、null を入れられない。#1059・#1151） */
+        private fun isNonNullParam(i: Int): Boolean = i < sig.params.size && !paramsRetyped && isNonNull(localTypes[i])
+
+        /**
+         * 参照の退避先から 1 つ取り出し、[t] の null を許す型にする（#1059）。externref は extern.convert_any の結果がそのまま元の型なので cast しない。
+         * Endive 1.2.0 のインタプリタでは、取り出した参照に extern.convert_any → ref.cast null extern をかけると null になった（#1059 で確かめた）。
+         * noextern は null だけで積まれないが、型を合わせるために cast する
+         */
+        private fun emitPopRef(out: Sink, t: Int) {
+            out.u8(0x10); out.leb(pushRefFunc + 1)
+            if (isExternRef(t)) { out.u8(0xFB); out.u8(0x1B) }
+            if (!isExternRef(t) || (t and 0xFF) == 0x72) { out.u8(0xFB); out.u8(0x17); out.heapType(t) }
         }
 
         /**
@@ -1759,7 +1851,7 @@ private class Transformer(
          * 退避するローカルはどれかの待ち点の後で生きているので、すべての待ち点で同じ集合が死んでいることはなく、分けない形は要らない。
          * 退避の並びの形は変えない（null にしたローカルは、積む側が印 0 だけを積む）
          */
-        private fun emitClearDeadRefs(out: Sink, d: DeadRefs) {
+        private fun emitClearDeadRefs(out: Sink, d: DeadRefs, flags: Map<Int, Int>) {
             out.u8(0x02); out.u8(0x40) // $done
             for ((set, ranges) in d.sets.zip(d.ranges)) {
                 for (i in ranges.indices step 2) {
@@ -1772,8 +1864,13 @@ private class Transformer(
                 }
                 out.u8(0x04); out.u8(0x40)
                 for (x in set) {
-                    out.u8(0xD0); out.heapType(localTypes[x])
-                    out.u8(0x21); out.leb(x)
+                    // null を許さない引数は null を入れられないので、印のローカルを 1 にする（#1151。積む側が印 0 を積む）
+                    val f = flags[x]
+                    if (f != null) {
+                        out.u8(0x41); out.u8(1); out.u8(0x21); out.leb(f)
+                    } else {
+                        out.u8(0xD0); out.heapType(localTypes[x]); out.u8(0x21); out.leb(x)
+                    }
                 }
                 out.u8(0x0C); out.leb(1)
                 out.u8(0x0B)
@@ -2057,18 +2154,6 @@ private class Transformer(
             else -> null
         }
 
-        /**
-         * 止まりうる型の `call_ref` は、どこにあっても断る（#923）。到達できないところのものも、デバッグの切り替え（[AsyncifyDebug]）・
-         * 引数やローカルの数にかかわらず断る（呼ばれる経路ごとに断るかどうかがばらつかないように、変換の最初に命令を全部見る）
-         */
-        private fun rejectSuspendingCallRef() {
-            for (ins in list) {
-                if (ins.opcode() == OpCode.CALL_REF && indirectMaySuspend(ins)) {
-                    throw AsyncifyUnsupported("止まりうる call_ref（関数の参照の提案）には対応していない（参照は待ち点をまたいで退避できない）")
-                }
-            }
-        }
-
         /** 待ち点になりうる呼び出し（[isSuspendCall]。末尾呼び出しは除く。到達できないところのものも含む） */
         private fun isWaitInstruction(op: OpCode, i: Int): Boolean =
             (op == OpCode.CALL || op == OpCode.CALL_INDIRECT || op == OpCode.CALL_REF) && isSuspendCall(list[i])
@@ -2106,9 +2191,9 @@ private class Transformer(
 
         private fun isSuspendCall(ins: AnnotatedInstruction): Boolean = when (ins.opcode()) {
             OpCode.CALL -> ins.operand(0).toInt() in suspendable || isYieldCall(ins)
-            OpCode.CALL_INDIRECT -> indirectMaySuspend(ins)
-            // 止まりうる型の call_ref は、変換の最初に断る（[rejectSuspendingCallRef]）ので、ここに届く call_ref は待ち点でない（#923）
-            OpCode.CALL_REF -> false
+            // call_ref も call_indirect と同じく、型が止まりうる関数の型（と外の型）に合えば待ち点（#1090。関数の参照は、巻き直しで同じ関数を
+            // 呼び直すのに要るので、ほかの引数と一緒に退避する。[needsArgsOnRewind]・[storesFunc]）
+            OpCode.CALL_INDIRECT, OpCode.CALL_REF -> indirectMaySuspend(ins)
             OpCode.RETURN_CALL -> if (ins.operand(0).toInt() in suspendable) throw AsyncifyUnsupported("止まりうる関数への末尾呼び出し（${ins.opcode()}。末尾呼び出しの提案）には対応していない") else false
             OpCode.RETURN_CALL_INDIRECT, OpCode.RETURN_CALL_REF ->
                 if (indirectMaySuspend(ins)) throw AsyncifyUnsupported("止まりうる関数への末尾呼び出し（${ins.opcode()}。末尾呼び出しの提案）には対応していない") else false
@@ -2607,7 +2692,7 @@ private class Transformer(
 
         /**
          * 読み終えた参照の一時ローカル [t] を null で上書きする（#1059）。退避するローカルは関数ごとに決まった集合（[savedTemps]）なので、
-         * 使い終わった参照が残ると、後の待ち点で退避される（保存の写しで殺される・GC の数え直しの根になる・関数の参照なら trap する）。
+         * 使い終わった参照が残ると、後の待ち点で退避される（保存の写しで殺される・GC の数え直しの根になる・exnref なら trap する）。
          * 一時ローカルは、書いてから一度だけ読む。構造の結果の専用ローカル（退避しない）と、数値は変えない
          */
         private fun clearTemp(out: Sink, t: Int, normalOnly: Boolean = false) {
@@ -2626,9 +2711,13 @@ private class Transformer(
             if (normalOnly) out.u8(0x0B)
         }
 
-        /** 待ち点の呼び出しの、呼ばれる側の引数の型（引数の型を替えた関数は null を許す型）。`call_indirect` は最後に表の番号（i32） */
+        /**
+         * 待ち点の呼び出しの、呼ばれる側の引数の型（引数の型を替えた関数は null を許す型）。`call_indirect` は最後に表の番号（i32）、
+         * `call_ref` は最後に関数の参照（`(ref null $t)`。#1090。null を許す型なので、参照の一時ローカルに `ref.as_non_null` を足さない）
+         */
         private fun calleeParams(ins: AnnotatedInstruction, callSig: Sig): List<Int> = when (ins.opcode()) {
             OpCode.CALL -> if (ins.operand(0).toInt() - importedFuncs in retypedParamFuncs) callSig.params.map(::nullable) else callSig.params
+            OpCode.CALL_REF -> callSig.params + typedRef(ins.operand(0).toInt(), true)
             else -> callSig.params + I32
         }
 
