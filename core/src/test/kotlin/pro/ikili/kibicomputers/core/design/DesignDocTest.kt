@@ -18,7 +18,8 @@ import java.util.zip.ZipInputStream
  * 設計書の守りたい行の末尾に `<!-- check: <名前>=<値> -->` の印を付ける。値は数か、名前の並び（`,` 区切り。`-names` で終わる印。順序は問わない）。
  * - 印の名前は [actual] の名前とちょうど一致する（コード側にある値は、設計書のどこかに印がある。設計書の印は、どれもコードに対応がある）
  * - 印の値は、コードの定数・列挙・ファイルから数えた値と一致する（名前の並びは、同じ名前の印を何行かに分けて書いてよい。合わせてコードの集合とちょうど一致し、重複しない）
- * - 印の値は、その行の文にも出てくる（印だけ書き換えて、文の数を放っておくことはできない）
+ * - 印の値は、その行の文にも出てくる（印だけ書き換えて、文の数を放っておくことはできない）。1 行に印が複数あるときは、同じ値の印の数だけ文にもその値が出てくることを求める
+ *   （別の印の数に当たって通らないように。#1211）。`#` の後の数（Issue の番号）は数えない。ただし、文の中に印と関係のない同じ数がたまたまあれば、それには当たってしまう
  */
 class DesignDocTest {
     private val doc = File("../docs/design/stage1-basic-os.md")
@@ -120,10 +121,37 @@ class DesignDocTest {
 
     @Test
     fun `設計書の印の値は、その行の文にも出てくる`() {
-        for (mark in marks()) {
-            for (value in values(mark)) {
-                val found = Regex("""(?<![\w.])${Regex.escape(value)}(?![\w])""").containsMatchIn(mark.text)
-                assertTrue(found, "${doc.name}:${mark.lineNumber} の文に ${mark.key} の値 $value がない: ${mark.text.trim()}")
+        val problems = marks().groupBy { it.lineNumber }.values.flatMap { lineMissing(it) }
+        assertTrue(problems.isEmpty(), problems.joinToString("\n"))
+    }
+
+    @Test
+    fun `1 行に印が複数あっても、印の値は印の数だけ文に出てこなければならない`() {
+        // #1211 のレビュー: 印が 3 つの行で、MachineState が 6 つに増えて印だけ直すと、同じ行の「6 パッケージ」に当たって通っていた
+        val line = "・`MachineState` は 4 つ。<br>・冷えた起動の理由は 15 種。<br>・`kibi:*` は 6 パッケージ。<br>・#1029 の節"
+        fun marksOf(vararg kv: Pair<String, String>) = kv.map { (k, v) -> Mark(k, v, 1, line) }
+        assertEquals(emptyList<String>(), lineMissing(marksOf("machine-states" to "4", "cold-boot-causes" to "15", "kibi-wit-packages" to "6")))
+        assertEquals(1, lineMissing(marksOf("machine-states" to "6", "cold-boot-causes" to "15", "kibi-wit-packages" to "6")).size)
+        assertEquals(1, lineMissing(marksOf("machine-states" to "4", "cold-boot-causes" to "6", "kibi-wit-packages" to "6")).size)
+        // Issue の番号（`#1029`）は数として数えない
+        assertEquals(1, lineMissing(marksOf("machine-states" to "1029")).size)
+    }
+
+    /**
+     * 1 行の印（[marks] は同じ行のもの）のうち、値が文に足りないものの説明。
+     * 同じ値の印が n 個あれば、文にもその値が n 回以上出てくることを求める（1 行に印が複数あるとき、別の印の数に当たって通らないように）。
+     * 名前の並びの印は名前ごとに数え、数の印とは別に数える（名前と数は重ならない）。
+     */
+    private fun lineMissing(marks: List<Mark>): List<String> {
+        val text = marks.first().text
+        val needed = marks.flatMap { m -> values(m).map { it to m } }.groupBy({ it.first }, { it.second })
+        return needed.mapNotNull { (value, owners) ->
+            // `#` の後の数（Issue の番号）、語や版の一部は数えない
+            val count = Regex("""(?<![\w.#])${Regex.escape(value)}(?![\w])""").findAll(text).count()
+            if (count >= owners.size) {
+                null
+            } else {
+                "${doc.name}:${owners.first().lineNumber} の文に値 $value が ${owners.size} 回要る（${owners.joinToString { it.key }}）が $count 回しかない: ${text.trim()}"
             }
         }
     }
