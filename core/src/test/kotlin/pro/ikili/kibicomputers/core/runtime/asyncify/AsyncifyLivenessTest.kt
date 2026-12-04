@@ -696,7 +696,7 @@ class AsyncifyLivenessTest {
     }
 
     @Test
-    fun `null を許さない exnref が定義済みの関数の呼び出し・call_indirect・call_ref・畳んだ燃料の確かめ・オペランドスタックで燃料切れの待ち点をまたげば、段1だけ断られて段2で読み込める`() {
+    fun `null を許さない exnref が call・call_indirect・call_ref・燃料の確かめ・スタックで待ち点をまたげば、段1だけ断られて段2で読み込める`() {
         // 定義済みの止まりうる関数への call・call_indirect・call_ref は、呼ばれた側の中の燃料切れで巻き戻りうる（#1152。燃料切れの呼び出しの場所だけを
         // 見ると、ここで生きている exnref を通して、燃料切れのたびに trap する）。一時ローカル（オペランドスタックの値）は待ち点ごとの生存を持たない
         val shapes = mapOf(
