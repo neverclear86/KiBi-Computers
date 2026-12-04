@@ -804,6 +804,60 @@ class EndiveCompilerTest {
         assertEquals(1, calls)
     }
 
+    @Test
+    fun `クラスの定数プールが溢れたら、やり直さずにモジュール全体をインタプリタで動かす`() {
+        // #1136: Endive は組を 1 まで縮め、bridge にも切り替えた後に ClassTooLargeException を外に出す。関数を回しても直らない
+        var calls = 0
+        var costCalls = 0
+        val result = EndiveRuntime.compileWithFallback(
+            emptySet(), true, 0..9, { listOf(3, 4, 5) }, clock = { 0L }, compileCost = { costCalls++; 1L },
+        ) {
+            calls++
+            throw run.endive.wasm.WasmEngineException("too large", org.objectweb.asm.ClassTooLargeException("Machine", 70_000))
+        }
+        assertEquals(null, result)
+        assertEquals(1, calls)
+        assertEquals(0, costCalls)
+        assertTrue(EndiveRuntime.classTooLarge(org.objectweb.asm.ClassTooLargeException("Machine", 70_000)))
+        assertFalse(EndiveRuntime.classTooLarge(tooLarge("func_3")))
+    }
+
+    @Test
+    fun `本体のクラスが溢れうるモジュールは、1回のコンパイルを2回分に数え、最初のコンパイルも手間の上限で止める`() {
+        // #1136: 関数が多いと Endive は本体のクラスの溢れで bridge に切り替え、1 回のコンパイルで全体を 2 回作りうる
+        val bytes = WasmBinary().run {
+            repeat(16_000) { func(emptyList(), listOf(WasmBinary.I32), WasmBinary.code(0x41, 1)) }
+            build()
+        }
+        val parsed = Parser.parse(bytes)
+        assertEquals(2, ClassPoolWork.plan(parsed).rebuilds)
+        val once = EndiveRuntime.compileCost(parsed, emptySet(), BIG)
+        // 1 回分の手間では収まるが 2 回分では超える上限なら、コンパイルに入らずに全体をインタプリタで動かす
+        val refused = EndiveRuntime(true, maxRetryWork = 2 * once - 1) { 0L }.load(bytes)
+        assertFalse(isCompiled(refused))
+        assertUse(refused, setOf(InterpreterReason.WHOLE_MODULE), wholeModules = 1, functions = 0)
+        assertTrue(isCompiled(EndiveRuntime(true, maxRetryWork = 2 * once) { 0L }.load(bytes)))
+    }
+
+    @Test
+    fun `関数1つでもクラスの定数プールに収まらないモジュールは、コンパイルに入らずに全体をインタプリタで動かす`() {
+        // 異なる i64 の定数を 33,000 個（Long は 2 枠なので、関数 1 つで 65,535 枠を超える）。Endive は組を 1 まで縮めても作れない
+        val body = java.io.ByteArrayOutputStream().apply {
+            write(WasmBinary.code(0x42, 0))
+            repeat(33_000) { write(WasmBinary.code(0x42, WasmBinary.sleb(1_000_000_000_000L + it), 0x7C)) }
+        }.toByteArray()
+        val bytes = WasmBinary().run {
+            exportFunc("one", func(emptyList(), listOf(WasmBinary.I32), WasmBinary.code(0x41, 1)))
+            exportFunc("many", func(emptyList(), listOf(WasmBinary.I64), body))
+            build()
+        }
+        assertTrue(ClassPoolWork.plan(Parser.parse(bytes)).overflows)
+        val module = EndiveRuntime(true) { 0L }.load(bytes)
+        assertFalse(isCompiled(module))
+        assertUse(module, setOf(InterpreterReason.WHOLE_MODULE), wholeModules = 1, functions = 0)
+        assertEquals(1L, module.instantiate(WasmInstanceConfig.EMPTY).use { it.call("one")[0] })
+    }
+
     /** Endive の FAIL の分岐と同じ形（ASM の例外を原因に持つ） */
     private fun tooLarge(method: String): RuntimeException =
         run.endive.wasm.WasmEngineException("too large", org.objectweb.asm.MethodTooLargeException("Machine", method, "()I", 70_000))

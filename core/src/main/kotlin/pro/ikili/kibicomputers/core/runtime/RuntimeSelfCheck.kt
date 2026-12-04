@@ -72,11 +72,14 @@ public object RuntimeSelfCheck {
      * この処理は ASM の `MethodTooLargeException` を直接参照するが、参照は SIMD を使う関数と大きすぎる関数があるモジュールの
      * コンパイルが失敗したときにしか解決されず、ふつうの GameTest は通らない。ローダーの ASM から解決できることを、ここで確かめる
      * （解決できないと `NoClassDefFoundError`。本番では特定できない失敗として扱われ、黙って別の経路になる）。
+     * クラスの定数プールの溢れ（ASM の `ClassTooLargeException`。#1136）を見分ける処理も、同じく確かめる。
      */
     @JvmStatic
     public fun readsTooLargeFunction(): Boolean {
         val failure = RuntimeException(org.objectweb.asm.MethodTooLargeException("Machine", "func_7", "()I", 70_000))
-        return EndiveRuntime.readTooLargeFunction(failure, 0..9) == 7
+        val classFailure = RuntimeException(org.objectweb.asm.ClassTooLargeException("Machine", 70_000))
+        return EndiveRuntime.readTooLargeFunction(failure, 0..9) == 7 && EndiveRuntime.readClassTooLarge(classFailure) &&
+            !EndiveRuntime.readClassTooLarge(failure)
     }
 
     /**
