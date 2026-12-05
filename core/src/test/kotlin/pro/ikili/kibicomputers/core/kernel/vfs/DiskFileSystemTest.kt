@@ -229,6 +229,49 @@ class DiskFileSystemTest {
         errno(Errno.NOENT) { fs.stat(p("/link/secret")) }
     }
 
+    /** 与えた種別だけを返す属性（ジャンクションのように `isDirectory` と `isOther` が両方真のものを、どのホストでも作る） */
+    private fun attrs(
+        regular: Boolean = false,
+        directory: Boolean = false,
+        other: Boolean = false,
+        symlink: Boolean = false,
+    ): BasicFileAttributes = object : BasicFileAttributes {
+        override fun lastModifiedTime() = java.nio.file.attribute.FileTime.fromMillis(0)
+        override fun lastAccessTime() = java.nio.file.attribute.FileTime.fromMillis(0)
+        override fun creationTime() = java.nio.file.attribute.FileTime.fromMillis(0)
+        override fun isRegularFile() = regular
+        override fun isDirectory() = directory
+        override fun isSymbolicLink() = symlink
+        override fun isOther() = other
+        override fun size() = 0L
+        override fun fileKey(): Any? = null
+    }
+
+    @Test
+    fun `見せる判定は、isOther のものを外す。ホストに依存しない（#1225）`() {
+        assertTrue(DiskFileSystem.isShown(attrs(regular = true)))
+        assertTrue(DiskFileSystem.isShown(attrs(directory = true)))
+        // ジャンクション・OneDrive などの reparse point のディレクトリ: isDirectory と isOther が両方真
+        assertFalse(DiskFileSystem.isShown(attrs(directory = true, other = true)))
+        // reparse point のファイルや、デバイス・FIFO など
+        assertFalse(DiskFileSystem.isShown(attrs(other = true)))
+        assertFalse(DiskFileSystem.isShown(attrs(regular = true, other = true)))
+        assertFalse(DiskFileSystem.isShown(attrs(symlink = true)))
+        assertFalse(DiskFileSystem.isShown(attrs()))
+    }
+
+    @Test
+    fun `根だけは、reparse point のディレクトリでも見せる。ほかは見せない（#1225）`() {
+        val junctionLike = attrs(directory = true, other = true)
+        assertTrue(DiskFileSystem.isVisible(junctionLike, isRoot = true))
+        assertFalse(DiskFileSystem.isVisible(junctionLike, isRoot = false))
+        // 根でも、ディレクトリでないものは見せない
+        assertFalse(DiskFileSystem.isVisible(attrs(other = true), isRoot = true))
+        assertFalse(DiskFileSystem.isVisible(attrs(regular = true, other = true), isRoot = true))
+        assertTrue(DiskFileSystem.isVisible(attrs(regular = true), isRoot = false))
+        assertTrue(DiskFileSystem.isVisible(attrs(directory = true), isRoot = false))
+    }
+
     @Test
     fun `ジャンクションは見せず、辿って外へ出られない（#1225）`() {
         val outside = Files.createDirectories(dir.resolve("outside"))

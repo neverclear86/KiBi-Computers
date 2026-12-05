@@ -500,16 +500,8 @@ internal class DiskFileSystem private constructor(
             // 途中が普通のファイル（ENOTDIR）・名前として不正など
             return null
         }
-        return if (isShown(attrs) || (path == root && attrs.isDirectory)) attrs else null
+        return if (isVisible(attrs, isRoot = path == root)) attrs else null
     }
-
-    /**
-     * 根より下の項目を見せるか（#1225）: 普通のファイルとディレクトリだけで、`isOther` のものは見せない。
-     * Windows のジャンクション（と OneDrive などのほかの reparse point のディレクトリ）は、リンクをたどらずに読むと
-     * `isDirectory` と `isOther` が両方真になるので、`isOther` で外す（reparse point のファイルは、もともと `isRegularFile` が偽）。
-     * 引くとき（[attrsOf]）と数え直し（[countHost]）が同じ判定を使う
-     */
-    private fun isShown(attrs: BasicFileAttributes): Boolean = !attrs.isOther && (attrs.isRegularFile || attrs.isDirectory)
 
     private fun typeOf(attrs: BasicFileAttributes): FileType = if (attrs.isDirectory) FileType.DIRECTORY else FileType.REGULAR_FILE
 
@@ -927,6 +919,17 @@ internal class DiskFileSystem private constructor(
 
         /** ファイル・ディレクトリ1つの容量の消費（中身を除く。`/tmp` と同じ。仮の値。確定は #251） */
         const val ENTRY_COST: Long = 256
+
+        /**
+         * 根より下の項目を見せるか（#1225）: 普通のファイルとディレクトリだけで、`isOther` のものは見せない。
+         * Windows のジャンクション（と OneDrive などのほかの reparse point のディレクトリ）は、リンクをたどらずに読むと
+         * `isDirectory` と `isOther` が両方真になるので、`isOther` で外す（reparse point のファイルは、もともと `isRegularFile` が偽）。
+         * 引くとき（[attrsOf]）と数え直し（[countHost]）が同じ判定を使う。ホストに依存しないテストのために companion に置く
+         */
+        fun isShown(attrs: BasicFileAttributes): Boolean = !attrs.isOther && (attrs.isRegularFile || attrs.isDirectory)
+
+        /** [isShown] に、根だけの例外（根は `toRealPath` 済みで、OneDrive の下などの reparse point でもディレクトリなら見せる）を足したもの */
+        fun isVisible(attrs: BasicFileAttributes, isRoot: Boolean): Boolean = isShown(attrs) || (isRoot && attrs.isDirectory)
 
         /**
          * [root] をディスクとして開く（なければ作る）。木をたどって使用量を数えるので、カーネルロックの外・起動用のスレッドから呼ぶ。
