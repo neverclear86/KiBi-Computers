@@ -452,8 +452,11 @@ var run_list: [process.MAX_SPAWN_ARGS][]const u8 = undefined;
 /// 自分が TTY の前景なら、待つ間は子を前景にする（Ctrl+C が子に届く）。終わったら自分に戻す。
 /// TTY は標準入力・標準エラー・標準出力の順に、最初に TTY だったものを見る（`seq 3 | xargs sleep 9` のように
 /// 標準入力がパイプでも、シェルが前景にした自分の子に Ctrl+C を届けるため。#482）。
-/// 前景にした子が Ctrl+C・Ctrl+\ で止まったときは、自分も同じシグナルで止まる
+/// 前景にした子が Ctrl+C・Ctrl+\ で止まったときは、自分も同じシグナルで止まる。
+/// 子が終わったら（正常・異常・殺された）、起こす前の端末のモードに戻す（[saveTtyMode]。#1184）
 pub fn run(path: []const u8, argv: []const []const u8, options: process.SpawnOptions) Error!process.ExitStatus {
+    const saved = saveTtyMode();
+    defer restoreTtyMode(saved);
     const child = process.spawn(path, argv, options) catch |e| blk: {
         if (e != error.NOEXEC) return e;
         if (argv.len > MAX_RUN_ARGS) return error.TOOBIG;
@@ -489,4 +492,33 @@ fn ttyFd() ?io.Fd {
         if (tty.isTty(fd)) return fd;
     }
     return null;
+}
+
+/// 前面の子を起こす前の端末のモード（[saveTtyMode] で取り、子が終わったら [restoreTtyMode] で戻す。#1184、ADR 0798）。
+/// [fg] は覚えた時点の端末の前景（0 は空き）
+pub const SavedTty = struct { fd: io.Fd, mode: tty.Mode, fg: u32 };
+
+/// 子を起こす前に、端末のモードと前景を覚える（標準入力・標準エラー・標準出力のどれも TTY でなければ null）。
+/// 起こしてから覚えると、子がもう変えた後のモードを覚えかねないので、起こす前に呼ぶ。
+/// 前景が自分でなくても覚える。前景を持たない前面のスクリプト（`./s.sh | tee log` の途中の段。対話型の sh は動いている
+/// 最後の段にしか前景を渡さない）でも、raw にした子が殺されたら戻すため（#1184 のレビュー）
+pub fn saveTtyMode() ?SavedTty {
+    const fd = ttyFd() orelse return null;
+    const mode = tty.getMode(fd) catch return null;
+    const fg = tty.getForeground(fd) catch return null;
+    return .{ .fd = fd, .mode = mode, .fg = fg };
+}
+
+/// [saved] のモードに戻す（今のモードがもう同じなら何もしない。null なら何もしない）。
+/// 子が raw にしたまま終わった・殺された・落ちたときの後始末で、終わり方は問わない。
+/// カーネルは戻さない（ADR 0798。`set-mode` の意味を変えないため）ので、子を起こした側が戻す。
+/// **待つ間に前景がほかのプロセスに移っていたら戻さない**（前景が覚えたときと同じか、自分か、空き（0）のときだけ戻す）。
+/// 後ろのジョブ（`&`）の中の sh・`cli.run` が子を待つ間に、利用者が前景で nano などを動かしたとき、そのモードを壊さないため
+pub fn restoreTtyMode(saved: ?SavedTty) void {
+    const s = saved orelse return;
+    const fg = tty.getForeground(s.fd) catch return;
+    if (fg != s.fg and fg != 0 and fg != process.selfPid()) return;
+    const now = tty.getMode(s.fd) catch return;
+    if (@as(u8, @bitCast(now)) == @as(u8, @bitCast(s.mode))) return;
+    tty.setMode(s.fd, s.mode) catch {};
 }
