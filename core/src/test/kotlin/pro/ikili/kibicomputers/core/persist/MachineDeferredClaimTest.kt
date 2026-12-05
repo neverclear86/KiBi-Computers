@@ -395,7 +395,6 @@ class MachineDeferredClaimTest {
         assertEquals(1, store.waitingClaims, "壊した台の待ちは数えない")
         // 後の setRemoved の取り消しは当たらない（壊した台の待ちは残る）
         store.cancelDeferredClaim(broken)
-        assertTrue(store.seenThisSession(id), "確定するまでは見た ID のまま（掃除しない）")
         manual.runAll()
         val done = store.pollDeferredClaims()
         assertEquals(listOf(copy), done.map { it.key }, "壊した台は返さない")
@@ -417,8 +416,15 @@ class MachineDeferredClaimTest {
         val manual = ManualSaveExecutor()
         val store = MachineSaveStore(dir, MachineIdIndex(), "test", manual)
         val broken = Key("broken")
+        assertFalse(store.seenThisSession(id), "待ちを出す前は見ていない ID")
         assertNull(store.claimOrDefer(id.toString(), 0, 0, at(1), broken))
         assertTrue(store.deleteWhenClaimed(broken))
+        // 壊した台の待ちだけが並びに残る場面: 同じ ID の写しの待ちはない。決まるまでは見た ID のまま（掃除しない）
+        assertFalse(store.isClaimDeferred(broken))
+        assertEquals(0, store.waitingClaims)
+        assertTrue(store.seenThisSession(id), "壊した台の待ちだけでも、確定するまでは見た ID のまま")
+        store.cancelDeferredClaim(broken)
+        assertTrue(store.seenThisSession(id), "後の取り消しは壊した台の待ちに当たらない")
         manual.runAll()
         assertTrue(store.pollDeferredClaims().isEmpty())
         assertEquals(1, store.deletedAfterDeferredClaim)
