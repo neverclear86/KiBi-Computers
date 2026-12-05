@@ -870,7 +870,7 @@ internal class ProductionAutosaveResult(
  * @property coldStart 復元を始めた台のうち、最初から冷えた起動にした数（[ServerMachines.Stats.restoresColdStart]）
  * @property writeTimeouts 書き込みが期限までに終わらず、冷えた起動にした数
  * @property restored 保存した世代から戻せた数
- * @property fallbacks 戻せずに冷えた起動にした数
+ * @property fallbacks 冷えた起動の知らせの数（戻せずに冷えた起動にした台と、最初から冷えた起動にした台の両方。#1221）
  * @property versionMismatches [fallbacks] のうち、MOD のバージョンが違ったもの
  * @property forceMillis 強制読み込みを戻すのにかかった時間（試験の呼び出しの中、1 tick。`setChunkForced` はその場でチャンクを読み込むので、
  *   ディスクからの読み込みまでを含む。MSPT には入らない）。ケースの `onLoad`（復元の順番待ちに入る。ブロックエンティティの

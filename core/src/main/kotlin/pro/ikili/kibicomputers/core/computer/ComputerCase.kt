@@ -13,6 +13,7 @@ import pro.ikili.kibicomputers.core.machine.MachineManager
 import pro.ikili.kibicomputers.core.machine.MachineSlot
 import pro.ikili.kibicomputers.core.machine.isFatal
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
+import pro.ikili.kibicomputers.core.persist.ColdBootCause
 import pro.ikili.kibicomputers.core.persist.DeltaBase
 import pro.ikili.kibicomputers.core.persist.FullSaveRule
 import pro.ikili.kibicomputers.core.persist.MachineSnapshotSource
@@ -287,19 +288,31 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
     }
 
     /**
+     * [startRestore] が保存元のあるマシンの [Machine.restore] を呼ぶ直前に呼ぶ（テスト用。#1221）。
+     * 受け付けられない状況（マシンを閉じるなど）を決まった順で作り、`RESTORE_FAILED` の知らせを確かめる。普段は `null`
+     */
+    internal var beforeRestoreRequest: ((Machine) -> Unit)? = null
+
+    /**
      * 復元を始める（#85、ADR 0085）。[beginRestore] で順番待ちでなければ何もしない。部品・電力・マシンを [turnOn] と同じに確かめて
      * マシンを作り、[source] があれば [Machine.restore] で戻す。終わったら（戻せた・冷えた起動にする）メインスレッドで、まだこのケースの
      * 今のマシンなら [onReady] を呼び（デバイスをつなぐ）、戻せたらまだ実行していないデバイスの呼び出しを回し直し、冷えた起動なら
      * [Machine.coldBootAfterRestore] を呼ぶ。[source] がない（ID がない・新しい ID・書き込みが終わらない）か、受け付けられなければ、
-     * [onReady] の後に [bootConfig] で起動する。
+     * マシンの復元の経路は通さずに（`quiesce` も取らない）、[onReady] → [bootConfig] での起動 → `finished`
+     * （[RestoreOutcome.COLD_BOOT]。理由は [coldStartCause]、受け付けられなければ [ColdBootCause.RESTORE_FAILED]）の順に、
+     * この関数の中から同期で進める（#1221、ADR 1188 の S04×E21）。マシンを作れなければ（部品・電力・管理・作る処理が投げた）
+     * `finished` は呼ばない。
      *
-     * [onReady] が投げても（接続層の不具合）、後の手順（回し直し・冷えた起動・`finished`・同期の起動）は必ず走らせる（#677）。
+     * [onReady] が投げても（接続層の不具合）、後の手順（回し直し・冷えた起動・同期の起動・`finished`）は必ず走らせる（#677）。
      * つなぎかけのまま続けるので、つながらなかったデバイスへの呼び出しは `detached` で終わる。例外は捨てずに投げ直す:
      * 復元の知らせの中なら [Machine] が「復元の受け手」としてログに出し（ADR 0044。マシンは続く）、同期の起動なら起動した後に
      * この関数から投げる。JVM の致命的なエラーだけは、後の手順を走らせずにそのまま投げる。
      *
      * マシンを作る処理が投げたら、順番待ちを抜けて [ComputerError.UNAVAILABLE] にし（[poweredOn] は変えない）、例外を投げ直す（#808）。
      *
+     * @param coldStartCause [source] がないときの冷えた起動の理由（[ColdBootCause.forColdStart]）。[source] がないのに `null` なら、
+     *   状態を触る前に [IllegalArgumentException]。[source] があるときは使わない
+     * @param finished 終わりの知らせ。保存元から戻すときはマシンの通知の列から、保存元がない・受け付けられないときはこの関数の中から届く
      * @return 始めた後の状態
      */
     @JvmOverloads
@@ -312,10 +325,12 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
         environment: MachineEnvironment,
         bootConfig: BootConfig,
         source: RestoreSource?,
+        coldStartCause: ColdBootCause?,
         onReady: RestoreReady,
         finished: RestoreListener? = null,
     ): ComputerStatus {
         if (!isRestorePending) return status
+        require(source != null || coldStartCause != null) { "A cold start without a restore source needs its cause" }
         isRestorePending = false
         val machine = load(manager, key, parts, hasPower, config, environment) ?: return status
         setPoweredOn(true)
@@ -339,11 +354,21 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
             // ログは Machine が受け手の種類で出す（間引き付き。#674）。ここでは出さずに投げ直す
             steps.rethrow()
         }
-        if (source == null || !machine.restore(RestoreRequest(source, bootConfig, listener))) {
-            // onReady が投げても起動する。例外は起動の後に呼び手へ投げ直す（#677）
+        val cause = when {
+            source == null -> coldStartCause
+            else -> {
+                beforeRestoreRequest?.invoke(machine)
+                // 受け付けられなかった（スケジューラが閉じたときなど）なら RESTORE_FAILED
+                if (machine.restore(RestoreRequest(source, bootConfig, listener))) null else ColdBootCause.RESTORE_FAILED
+            }
+        }
+        if (cause != null) {
+            // 保存元のない冷えた起動（#1221）: 復元の経路（E24）と同じ順に onReady → 起動 → finished。どれかが投げても
+            // 後の手順は走らせ、例外は最後に呼び手へ投げ直す（#677）
             val steps = RestoreSteps()
             steps.attempt { onReady.onReady(machine) }
             steps.attempt { machine.boot(bootConfig) }
+            steps.attempt { finished?.onRestoreFinished(machine, RestoreOutcome.COLD_BOOT, cause) }
             steps.rethrow()
         }
         return status

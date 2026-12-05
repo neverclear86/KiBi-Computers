@@ -405,15 +405,42 @@ class ComputerCaseTest {
         assertTrue(case.isRestorePending)
         assertEquals(ComputerStatus.RUNNING, case.status)
         assertNull(case.machine)
+        val steps = ArrayList<String>()
         val ready = ArrayList<Machine>()
-        case.startRestore(manager, "a", required(case.tier), true, config, MachineEnvironment.DEFAULT, boot, null, RestoreReady { ready += it })
+        val finished = ArrayList<Triple<Machine, RestoreOutcome, ColdBootCause?>>()
+        val onReady = RestoreReady {
+            ready += it
+            steps += "ready"
+        }
+        val listener = RestoreListener { m, outcome, cause ->
+            // 知らせは起動を受け付けた後に、startRestore の中から同期で届く（#1221）
+            steps += "finished(booted=${m.lastBootConfig === boot})"
+            finished += Triple(m, outcome, cause)
+        }
+        case.startRestore(manager, "a", required(case.tier), true, config, MachineEnvironment.DEFAULT, boot, null, ColdBootCause.NO_IDENTITY, onReady, listener)
         assertFalse(case.isRestorePending)
+        assertFalse(case.isRestoring, "マシンの復元の経路は通らない")
         val machine = case.machine!!
         assertEquals(listOf(machine), ready)
         assertTrue(machine.lastBootConfig === boot, "起動を受け付けた")
+        assertEquals(listOf("ready", "finished(booted=true)"), steps)
+        assertEquals(listOf(Triple(machine, RestoreOutcome.COLD_BOOT, ColdBootCause.NO_IDENTITY)), finished)
         // 2回目は何もしない
-        case.startRestore(manager, "a", required(case.tier), true, config, MachineEnvironment.DEFAULT, boot, null, RestoreReady { ready += it })
+        case.startRestore(manager, "a", required(case.tier), true, config, MachineEnvironment.DEFAULT, boot, null, ColdBootCause.NO_IDENTITY, onReady, listener)
         assertEquals(1, ready.size)
+        assertEquals(1, finished.size)
+    }
+
+    @Test
+    fun `保存元のない冷えた起動に理由がなければ、状態を触る前に断る`() {
+        val case = ComputerCase<String>(CaseTier.BASIC)
+        case.loadPoweredOn(true)
+        case.beginRestore()
+        assertThrows<IllegalArgumentException> {
+            case.startRestore(manager, "a", required(case.tier), true, config, MachineEnvironment.DEFAULT, boot, null, null, RestoreReady { error("呼ばない") })
+        }
+        assertTrue(case.isRestorePending, "順番待ちのまま（呼び手が abandonRestore で抜ける）")
+        assertNull(case.machine)
     }
 
     @Test
@@ -421,7 +448,10 @@ class ComputerCaseTest {
         val case = ComputerCase<String>(CaseTier.BASIC)
         case.loadPoweredOn(true)
         case.beginRestore()
-        case.startRestore(manager, "a", Parts(), true, config, MachineEnvironment.DEFAULT, boot, null, RestoreReady { error("呼ばない") })
+        case.startRestore(
+            manager, "a", Parts(), true, config, MachineEnvironment.DEFAULT, boot, null, ColdBootCause.NO_IDENTITY,
+            RestoreReady { error("呼ばない") }, RestoreListener { _, _, _ -> error("マシンを作れなければ知らせない") },
+        )
         assertEquals(ComputerStatus.ERROR, case.status)
         assertFalse(case.poweredOn)
         assertNull(case.machine)
@@ -441,7 +471,7 @@ class ComputerCaseTest {
         val finished = ArrayList<Pair<RestoreOutcome, ColdBootCause?>>()
         case.startRestore(
             manager, "a", required(case.tier), true, config, MachineEnvironment.DEFAULT, bootable,
-            RestoreSource(store, identity.id, 3), RestoreReady { m -> ready += m },
+            RestoreSource(store, identity.id, 3), null, RestoreReady { m -> ready += m },
             RestoreListener { _, outcome, cause -> finished += outcome to cause },
         )
         val machine = case.machine!!
@@ -468,7 +498,7 @@ class ComputerCaseTest {
         // 起動部品のない boot なので、復元に失敗した後の冷えた起動も失敗する
         case.startRestore(
             manager, "a", required(case.tier), true, config, MachineEnvironment.DEFAULT, boot,
-            RestoreSource(store, identity.id, 3), RestoreReady { },
+            RestoreSource(store, identity.id, 3), null, RestoreReady { },
             RestoreListener { _, outcome, cause -> finished += outcome to cause },
         )
         tickUntil("起動の失敗が届かない: ${case.status}") { events.failures.isNotEmpty() }
@@ -496,7 +526,7 @@ class ComputerCaseTest {
         val finished = ArrayList<RestoreOutcome>()
         case.startRestore(
             manager, "a", required(case.tier), true, config, MachineEnvironment.DEFAULT, boot,
-            RestoreSource(store, identity.id, 3), RestoreReady { ready += it },
+            RestoreSource(store, identity.id, 3), null, RestoreReady { ready += it },
             RestoreListener { _, outcome, _ -> finished += outcome },
         )
         val machine = case.machine!!
@@ -520,7 +550,10 @@ class ComputerCaseTest {
         case.beginRestore()
         case.turnOff()
         assertFalse(case.isRestorePending)
-        case.startRestore(manager, "a", required(case.tier), true, config, MachineEnvironment.DEFAULT, boot, null, RestoreReady { error("呼ばない") })
+        case.startRestore(
+            manager, "a", required(case.tier), true, config, MachineEnvironment.DEFAULT, boot, null, ColdBootCause.NO_IDENTITY,
+            RestoreReady { error("呼ばない") }, RestoreListener { _, _, _ -> error("順番待ちでなければ知らせない") },
+        )
         assertNull(case.machine)
         assertEquals(ComputerStatus.OFF, case.status)
     }
@@ -854,7 +887,7 @@ class ComputerCaseTest {
         val finished = ArrayList<RestoreOutcome>()
         case.startRestore(
             manager, "a", required(case.tier), true, config, MachineEnvironment.DEFAULT, boot,
-            RestoreSource(store, identity.id, 3), RestoreReady { },
+            RestoreSource(store, identity.id, 3), null, RestoreReady { },
             RestoreListener { _, outcome, _ -> finished += outcome },
         )
         val machine = case.machine!!
