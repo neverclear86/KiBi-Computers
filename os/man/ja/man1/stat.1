@@ -12,11 +12,13 @@ stat - ファイルの種類・大きさ・変更時刻を書く
 
 ファイルごとに 5 行を書きます（ファイルの間は空行）:
 
-    File: パス
-    Type: file・directory・symbolic link・device・other のどれか
-    Size: バイト数
+      File: パス
+      Type: file・directory・symbolic link・device・other のどれか
+      Size: バイト数
     Modify: YYYY-MM-DD HH:MM:SS UTC
-    Inode: 番号
+     Inode: 番号
+
+項目名は `Modify:` の幅に右揃えなので、各行は上のとおりの空白から始まります。
 
 KiBi のファイルには持ち主も権限もないので、書くものはありません。既定ではシンボリックリンクそのものを調べます。
 

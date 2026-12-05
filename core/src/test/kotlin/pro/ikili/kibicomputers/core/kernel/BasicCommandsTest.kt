@@ -606,6 +606,55 @@ class BasicCommandsTest {
     }
 
     @Test
+    fun `findのtype cはデバイスだけを書き、ほかの種類には出ない`() {
+        assertOutput(
+            """
+            /dev/null
+            /dev/random
+            /dev/tty
+            /dev/urandom
+            /dev/zero
+            --
+            /dev
+            /dev/device
+            --
+            0
+            """,
+            """
+            find /dev -type c | sort
+            echo --
+            find /dev -type d | sort
+            echo --
+            find /dev -type f | wc -l
+            """,
+        )
+    }
+
+    /** `tree.MAX_DEPTH`（32）段まで。指したパスを 0 として、深さ 32 のディレクトリを開く手前で `LOOP` */
+    @Test
+    fun `findは木がMAX_DEPTHより深いとLOOPを知らせて1で終わる`() {
+        val within = "t/" + "a/".repeat(30) + "a" // t が深さ 0、いちばん下の a が深さ 31（開ける最後の段）
+        val beyond = "u/" + "a/".repeat(31) + "a" // いちばん下の a が深さ 32（開けない）
+        val out = sh(
+            """
+            cd /tmp
+            mkdir -p $within $beyond
+            find t >/tmp/o1 2>/tmp/e1; echo ${'$'}?
+            wc -l </tmp/o1
+            wc -c </tmp/e1
+            find u >/tmp/o2 2>/tmp/e2; echo ${'$'}?
+            wc -l </tmp/o2
+            cat /tmp/e2
+            find u -maxdepth 31 >/dev/null; echo ${'$'}?
+            find u -type d 2>/dev/null | tail -n 1
+            """,
+        ).lines()
+        // 31 段まで開けるので、t の下の a は 31 個。LOOP を知らせない
+        assertEquals(listOf("0", "32", "0", "1", "33"), out.take(5).map { it.trim() })
+        assertEquals(listOf("find: $beyond: Too many levels of symbolic links", "0", beyond, ""), out.drop(5))
+    }
+
+    @Test
     fun `statは種類と大きさと時刻を書く`() {
         val out = sh(
             """
@@ -627,6 +676,35 @@ class BasicCommandsTest {
             listOf("stat: nosuch: No such file or directory", "1", "  File: f", "  Type: file") +
             listOf("stat: missing operand", "usage: stat [-L] file...", "2", "stat: unknown option -x", "usage: stat [-L] file...", "2")
         assertEquals(expected.joinToString("\n") + "\n", out)
+    }
+
+    /**
+     * `stat` の `lstat`（既定）と `stat`（`-L`）の使い分けは、ゲストから見えるファイルシステムにシンボリックリンクがない
+     * （`DiskFileSystem` はホストのリンクを一覧に出さず、メモリの FS・`/dev` にも作る手段がない）ので、リンクそのものとリンク先では確かめられない。
+     * ここでは、リンクでないものにはどちらでも同じ結果になること（デバイス・ディレクトリを含む）を確かめる
+     */
+    @Test
+    fun `statはデバイスをdeviceと書き、Lの有無で変わらない`() {
+        assertOutput(
+            """
+              File: /dev/null
+              Type: device
+            --
+              File: /dev/null
+              Type: device
+            --
+              Type: directory
+              Type: directory
+            """,
+            """
+            stat /dev/null | head -n 2
+            echo --
+            stat -L /dev/null | head -n 2
+            echo --
+            stat /dev | head -n 2 | tail -n 1
+            stat -L /dev | head -n 2 | tail -n 1
+            """,
+        )
     }
 
     @Test
