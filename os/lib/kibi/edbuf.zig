@@ -1,11 +1,16 @@
 //! 編集中のテキスト（ギャップバッファ）。バイト列をそのまま持ち、解釈は表示のときだけする。
 //!
+//! nano（ADR 0105）と vi（ADR 0104）が共有する（#1194）。状態は静的で、使うプログラムごとに 1 つ（読み込んだプログラムの外には見えない）。
 //! 領域は静的に置き、使う範囲（長さ + ギャップ）だけを `kibi:computer/memory` で先に数える（#407）。
-//! 数えずに書くと、RAM の上限を超えたところでトラップしてプロセスが落ち、保存していない編集を失うため。
 //! ギャップは [CHUNK] ずつ広げるので、触る区画は「長さ + CHUNK」を超えない。
-const kibi = @import("kibi");
+//!
+//! 行の数え方は 2 通り: [nextLine] は vi と同じく、改行で終わるテキストの最後の改行の後ろ（空）を行に数えない（[lineCount]）。
+//! [nextLineOrEnd] は nano と同じく、その空の行も行にする。
+const io = @import("io.zig");
+const errno = @import("errno.zig");
+const memory = @import("memory.zig");
 
-/// 扱えるテキストの大きさの上限（バイト。仮の値。4段目の HDD より小さい）
+/// 扱えるテキストの大きさの上限（バイト。仮の値）
 pub const MAX_LEN = 4 * 1024 * 1024;
 /// ギャップを広げる単位・RAM を数える単位
 pub const CHUNK = 64 * 1024;
@@ -18,7 +23,7 @@ pub var len: usize = 0;
 /// ギャップの始まり（論理の位置と同じ）と長さ
 var gap: usize = 0;
 var gap_len: usize = 0;
-/// 行の数（改行の数 + 1）
+/// 改行の数 + 1
 pub var lines: usize = 1;
 
 pub const Error = error{ TooBig, OutOfMemory };
@@ -28,7 +33,7 @@ fn commitTo(n: usize) Error!void {
     if (n > mem.len) return error.TooBig;
     while (committed < n) {
         const end = @min(committed + CHUNK, mem.len);
-        if (!kibi.memory.commit(mem[committed..end], 0)) return error.OutOfMemory;
+        if (!memory.commit(mem[committed..end], 0)) return error.OutOfMemory;
         committed = end;
     }
 }
@@ -41,25 +46,40 @@ pub fn at(i: usize) u8 {
 /// [i] から最大 [buf].len バイトを写す（写したバイト数）
 pub fn copy(i: usize, buf: []u8) usize {
     const n = @min(buf.len, len -| i);
-    for (buf[0..n], 0..) |*b, k| b.* = at(i + k);
+    var k: usize = 0;
+    if (i < gap) {
+        const a = @min(n, gap - i);
+        @memcpy(buf[0..a], mem[i..][0..a]);
+        k = a;
+    }
+    if (k < n) {
+        const from = i + k + gap_len;
+        @memcpy(buf[k..n], mem[from..][0 .. n - k]);
+    }
     return n;
 }
 
-/// fd から全部読んで、テキストにする（前の中身は捨てる）
-pub fn load(fd: kibi.io.Fd) (Error || kibi.Error)!void {
+/// 空にする
+pub fn clear() void {
     len = 0;
     gap = 0;
     gap_len = 0;
     lines = 1;
+}
+
+/// fd から全部読んで、テキストにする（前の中身は捨てる）
+pub fn load(fd: io.Fd) (Error || errno.Error)!void {
+    clear();
+    errdefer clear();
     while (true) {
         if (len >= MAX_LEN) {
             // ちょうど上限: もう 1 バイトあれば大きすぎる（途中まで読んだものは開かない）
             var probe: [1]u8 = undefined;
-            if (try kibi.io.read(fd, &probe) != 0) return error.TooBig;
+            if (try io.read(fd, &probe) != 0) return error.TooBig;
             break;
         }
         if (len == committed) try commitTo(len + 1);
-        const got = try kibi.io.read(fd, mem[len..@min(committed, MAX_LEN)]);
+        const got = try io.read(fd, mem[len..@min(committed, MAX_LEN)]);
         if (got == 0) break;
         len += got;
     }
@@ -70,9 +90,9 @@ pub fn load(fd: kibi.io.Fd) (Error || kibi.Error)!void {
 }
 
 /// 全部を fd に書く
-pub fn writeTo(fd: kibi.io.Fd) kibi.Error!void {
-    try kibi.io.writeAll(fd, mem[0..gap]);
-    try kibi.io.writeAll(fd, mem[gap + gap_len .. len + gap_len]);
+pub fn writeTo(fd: io.Fd) errno.Error!void {
+    try io.writeAll(fd, mem[0..gap]);
+    try io.writeAll(fd, mem[gap + gap_len .. len + gap_len]);
 }
 
 fn moveGap(pos: usize) void {
@@ -97,13 +117,19 @@ fn grow(need: usize) Error!void {
     gap_len = new_gap;
 }
 
+/// あと [n] バイト入れられるよう、先に場所と RAM を取る（元に戻すで、途中まで入れて止まらないように）
+pub fn reserve(n: usize) Error!void {
+    if (n > MAX_LEN - len) return error.TooBig;
+    if (gap_len < n) try grow(n);
+}
+
 fn countNewlines(s: []const u8) usize {
     var n: usize = 0;
     for (s) |c| n += @intFromBool(c == '\n');
     return n;
 }
 
-/// [pos] に [bytes] を入れる
+/// [pos] に [bytes] を入れる（[bytes] はこのバッファの中を指してはいけない）
 pub fn insert(pos: usize, bytes: []const u8) Error!void {
     if (bytes.len > MAX_LEN - len) return error.TooBig;
     if (gap_len < bytes.len) try grow(bytes.len);
@@ -115,6 +141,26 @@ pub fn insert(pos: usize, bytes: []const u8) Error!void {
     lines += countNewlines(bytes);
 }
 
+/// [a, b) の後ろに、[a, b) を [times] 回続けて入れる（挿入の回数。`3ix<Esc>` の後の 2 回分）
+pub fn repeatRange(a: usize, b: usize, times: usize) Error!void {
+    const n = b - a;
+    if (n == 0 or times == 0) return;
+    const total = n *| times;
+    if (total > MAX_LEN - len) return error.TooBig;
+    if (gap_len < total) try grow(total);
+    moveGap(b);
+    const nl = countNewlines(mem[a..b]);
+    var k: usize = 0;
+    while (k < times) : (k += 1) {
+        // [a, b) はギャップの前にあり、ギャップへ写すので重ならない
+        @memcpy(mem[gap..][0..n], mem[a..b]);
+        gap += n;
+    }
+    gap_len -= total;
+    len += total;
+    lines += nl * times;
+}
+
 /// [a, b) を消す
 pub fn remove(a: usize, b: usize) void {
     if (b <= a) return;
@@ -124,7 +170,20 @@ pub fn remove(a: usize, b: usize) void {
     len -= b - a;
 }
 
+/// [a, b) の改行の数
+pub fn newlinesIn(a: usize, b: usize) usize {
+    var n: usize = 0;
+    var i = a;
+    while (i < b) : (i += 1) n += @intFromBool(at(i) == '\n');
+    return n;
+}
+
 // ---- 行 ----
+
+/// 行の数（vi の数え方。改行で終わるテキストの最後の改行の後ろは数えない。空のテキストは 1 行）
+pub fn lineCount() usize {
+    return if (len > 0 and at(len - 1) == '\n') lines - 1 else lines;
+}
 
 /// [pos] のある行の頭
 pub fn lineStart(pos: usize) usize {
@@ -140,8 +199,14 @@ pub fn lineEnd(pos: usize) usize {
     return i;
 }
 
-/// [start]（行の頭）の次の行の頭。最後の行なら null
+/// [start]（行の頭）の次の行の頭。最後の行なら null（テキストの終わりの改行の後ろは行にしない）
 pub fn nextLine(start: usize) ?usize {
+    const e = lineEnd(start);
+    return if (e + 1 < len) e + 1 else null;
+}
+
+/// [nextLine] と同じだが、テキストの終わりの改行の後ろ（挿入で居られる空の行）も行にする
+pub fn nextLineOrEnd(start: usize) ?usize {
     const e = lineEnd(start);
     return if (e < len) e + 1 else null;
 }
@@ -152,22 +217,20 @@ pub fn prevLine(start: usize) ?usize {
     return lineStart(start - 1);
 }
 
-fn lower(c: u8) u8 {
-    return if (c >= 'A' and c <= 'Z') c + 32 else c;
+/// [regex] に渡す 1 行（[start, end)）
+pub const Line = struct {
+    start: usize,
+    len: usize,
+
+    pub fn at(self: Line, i: usize) u8 {
+        return mem[physical(self.start + i)];
+    }
+};
+
+fn physical(i: usize) usize {
+    return if (i < gap) i else i + gap_len;
 }
 
-/// [from] から後ろに [needle] を探す（終わりまでなければ頭から。ASCII の大文字・小文字は区別しない）。見つかった位置
-pub fn find(needle: []const u8, from: usize) ?usize {
-    if (needle.len == 0 or needle.len > len) return null;
-    const last = len - needle.len;
-    // 始める位置が最後の候補より後ろなら、頭から探す（剰余だと途中から始まって、頭に近い一致を飛ばす）
-    const start = if (from > last) 0 else from;
-    var k: usize = 0;
-    while (k <= last) : (k += 1) {
-        const i = (start + k) % (last + 1);
-        var j: usize = 0;
-        while (j < needle.len and lower(at(i + j)) == lower(needle[j])) j += 1;
-        if (j == needle.len) return i;
-    }
-    return null;
+pub fn line(start: usize, end: usize) Line {
+    return .{ .start = start, .len = end - start };
 }
