@@ -20,6 +20,12 @@ KiBi Computers の標準 OS は、小さな Unix 風のシステムです。プ�
 - `/dev`: デバイス（`null`・`zero`・`random`・`urandom`・`tty`、つないでいるデバイスは `/dev/device/<address>`）
 - `/usr/share/man`: マニュアルのページ
 
+## 文字と端末
+
+- 文字は UTF-8 だけです。ファイル・標準入出力・環境変数・コマンドの引数・画面のどれも UTF-8 として扱い、ほかの文字コードへの切り替えはありません。UTF-8 として正しくないバイトは、画面では U+FFFD になります。`LANG`（`ja_JP.UTF-8` など）は言語の選び方だけに使い、文字コードは変わりません
+- 端末の種類は `TERM=xterm-256color` で、実際は xterm-256color の一部です（`/etc/inittab` が渡します。`inittab(5)`）。色の数は画面のティアで変わります
+- 環境変数は `PATH`・`HOME`・`LANG`・`TERM` が標準です（`LANG` は電源を入れたプレイヤーの言語）
+
 ## 注意
 
 マニュアルのページは `/usr/share/man/[言語/]manN/名前.N` の小さな Markdown のファイルです。`/usr/share/man/fr` のような言語のディレクトリを作ると訳を足せます。訳のないページは英語で見せます。

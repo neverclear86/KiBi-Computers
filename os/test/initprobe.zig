@@ -6,6 +6,7 @@
 //! - `forever`: 書いた後、終わらずに眠り続ける
 //! - `lang`: 行の最後に ` LANG=<値>` を足す（#661。なければ `(none)`）
 //! - `path`: 行の最後に ` PATH=<値>` を足す（#1186。`lang` があればその後。なければ `(none)`）
+//! - `term`: 行の最後に ` TERM=<値>` を足す（#1201。`path` があればその後。なければ `(none)`）
 const kibi = @import("kibi");
 const io = kibi.io;
 const tty = kibi.tty;
@@ -22,6 +23,7 @@ pub fn main() u8 {
     var forever = false;
     var lang = false;
     var path = false;
+    var term = false;
     for (opts) |a| {
         if (eql(a, "raw")) {
             raw = true;
@@ -31,6 +33,8 @@ pub fn main() u8 {
             lang = true;
         } else if (eql(a, "path")) {
             path = true;
+        } else if (eql(a, "term")) {
+            term = true;
         } else if (io.parseUnsigned(a)) |v| {
             code = @intCast(v & 0xff);
         }
@@ -68,6 +72,10 @@ pub fn main() u8 {
     if (path) {
         io.out(" PATH=");
         io.out(process.getenv("PATH") orelse "(none)");
+    }
+    if (term) {
+        io.out(" TERM=");
+        io.out(process.getenv("TERM") orelse "(none)");
     }
     io.out("\n");
 
