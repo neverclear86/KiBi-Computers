@@ -15,6 +15,7 @@ import pro.ikili.kibicomputers.core.kernel.MachineEnvironment
 import pro.ikili.kibicomputers.core.kernel.SchedulerConfig
 import pro.ikili.kibicomputers.core.machine.MachineErrorListener
 import pro.ikili.kibicomputers.core.machine.MachineManager
+import pro.ikili.kibicomputers.core.persist.ColdBootCause
 import pro.ikili.kibicomputers.core.persist.RestoreListener
 
 /**
@@ -65,7 +66,7 @@ class ComputerCaseLoadFailureTest {
         environment: MachineEnvironment,
         onReady: RestoreReady = RestoreReady { error("呼ばない") },
         finished: RestoreListener = RestoreListener { _, _, _ -> error("呼ばない") },
-    ): ComputerStatus = startRestore(manager, "a", required(tier), true, config, environment, boot, null, onReady, finished)
+    ): ComputerStatus = startRestore(manager, "a", required(tier), true, config, environment, boot, null, ColdBootCause.NO_IDENTITY, onReady, finished)
 
     @Test
     fun `電源を入れてマシンを作る処理が投げたらエラーにして投げ直し電源は入れない`() {

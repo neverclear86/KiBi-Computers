@@ -36,6 +36,9 @@ public class RestoreRequest @JvmOverloads constructor(
 
 /**
  * 復元の終わりの知らせ（#85）。メインスレッドで、マシンの通知の列から1回だけ届く。
+ * 保存元のない冷えた起動（ID がない・新しい ID・書き込みが終わらない。#1221）と、[Machine.restore] が受け付けなかったときは、
+ * [pro.ikili.kibicomputers.core.computer.ComputerCase.startRestore] の中から同期で [RestoreOutcome.COLD_BOOT] が届く
+ * （マシンの復元の経路は通らないので、`quiesce` はない。下の `quiesce` の説明は当たらない）。
  * 後段の失敗（カーネルの不整合。[pro.ikili.kibicomputers.core.kernel.MachineState.CRASHED]）では呼ばない（ADR 0085）。
  * 知らせは [Machine.close] の後も配られるので、受け手は自分の今のマシンか確かめる（ADR 0085）。
  * これが返った後に、マシンが復元の `quiesce` を閉じる（そこで初めてプロセスに step が割り当てられる）。
@@ -116,4 +119,25 @@ public enum class ColdBootCause {
      * 下げる前に保存した台を戻したとき。壊れてはいない
      */
     OVER_LIMIT,
+    ;
+
+    public companion object {
+        /**
+         * 復元の順番が来たときに、保存元を作らず最初から冷えた起動にする理由を決める（#1221、ADR 1188 の S04×E21）。
+         * 保存元を作って戻すなら `null`。優先は [NO_IDENTITY] → [WRITES_PENDING] → [NEW_ID]。
+         *
+         * @param hasStore ID を確かめる置き場がある（ないときは ID を振れないので [NO_IDENTITY]）
+         * @param hasIdentity 今の ID がある
+         * @param writesTimedOut その ID の書き込みが期限までに終わらなかった
+         * @param newIdUnwritten `claim` が新しい ID を振った直後で、まだ1つも書いていない（世代 0）
+         */
+        @JvmStatic
+        public fun forColdStart(hasStore: Boolean, hasIdentity: Boolean, writesTimedOut: Boolean, newIdUnwritten: Boolean): ColdBootCause? =
+            when {
+                !hasStore || !hasIdentity -> NO_IDENTITY
+                writesTimedOut -> WRITES_PENDING
+                newIdUnwritten -> NEW_ID
+                else -> null
+            }
+    }
 }

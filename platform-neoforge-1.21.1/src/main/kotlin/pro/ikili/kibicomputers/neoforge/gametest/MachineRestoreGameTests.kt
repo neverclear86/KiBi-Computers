@@ -842,6 +842,11 @@ object MachineRestoreGameTests {
             helper.assertTrue(be.computer.machine != null, "the case should cold-boot: ${be.computer}")
         }.thenExecute {
             helper.assertTrue(be.lastRestoreSource == null, "a new id should cold-boot but was ${be.lastRestoreSource}")
+            // 保存元のない冷えた起動も、理由を付けて知らせる（#1221）
+            helper.assertTrue(
+                be.lastRestoreOutcome == RestoreOutcome.COLD_BOOT && be.lastColdBootCause == ColdBootCause.NEW_ID,
+                "a new id should report COLD_BOOT (NEW_ID) but was ${be.lastRestoreOutcome} (${be.lastColdBootCause})",
+            )
         }.thenWaitUntil { assertPrompt(helper, be) }.thenExecute {
             typeLine(helper, far.keyboard, WRITE_MARKER)
         }.thenWaitUntil { assertScreenShows(helper, be, MARKED) }.thenExecute {
@@ -973,6 +978,12 @@ object MachineRestoreGameTests {
             val after = RestoreStats.now()
             helper.assertTrue(after.writeTimeouts > before.writeTimeouts, "the write timeout should be counted")
             helper.assertTrue(after.coldStarts > before.coldStarts, "the cold boot should be counted")
+            // 保存元のない冷えた起動も、理由を付けて知らせ、冷えた起動の知らせとして数える（#1221）
+            helper.assertTrue(
+                be.lastRestoreOutcome == RestoreOutcome.COLD_BOOT && be.lastColdBootCause == ColdBootCause.WRITES_PENDING,
+                "a timed-out write should report COLD_BOOT (WRITES_PENDING) but was ${be.lastRestoreOutcome} (${be.lastColdBootCause})",
+            )
+            helper.assertTrue(after.fallbacks > before.fallbacks, "the cold boot should be reported as a fallback")
             val pending = be.pendingSave
             helper.assertTrue(pending != null, "the write should still be pending")
             ServerMachines.saveConfig = config
@@ -1033,6 +1044,11 @@ object MachineRestoreGameTests {
         before = RestoreStats.now()
         ServerMachines.countRestoreFinished(RestoreOutcome.COLD_BOOT, ColdBootCause.RESTORE_FAILED)
         expect("fallback", before, before.copy(fallbacks = before.fallbacks + 1))
+
+        // 保存元のない冷えた起動の理由も同じ口に入る（#1221）
+        before = RestoreStats.now()
+        ServerMachines.countRestoreFinished(RestoreOutcome.COLD_BOOT, ColdBootCause.NO_IDENTITY)
+        expect("no identity", before, before.copy(fallbacks = before.fallbacks + 1))
 
         before = RestoreStats.now()
         ServerMachines.countRestoreFinished(RestoreOutcome.COLD_BOOT, ColdBootCause.MOD_VERSION)

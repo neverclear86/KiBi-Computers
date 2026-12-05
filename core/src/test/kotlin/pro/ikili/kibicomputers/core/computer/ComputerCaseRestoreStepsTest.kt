@@ -155,7 +155,7 @@ class ComputerCaseRestoreStepsTest {
         assertTrue(case.beginRestore())
         case.startRestore(
             manager, "a", required(case.tier), true, config, MachineEnvironment.DEFAULT, bootable,
-            RestoreSource(store, identity.id, 3), onReady, finished,
+            RestoreSource(store, identity.id, 3), null, onReady, finished,
         )
         return case.machine!!
     }
@@ -255,7 +255,35 @@ class ComputerCaseRestoreStepsTest {
     }
 
     @Test
-    fun `同期の起動でもonReadyが投げたら、起動してから呼び手へ投げる`() = timeout(limit) {
+    fun `同期の起動でもonReadyが投げたら、起動して知らせてから呼び手へ投げる`() = timeout(limit) {
+        val manager = newManager()
+        try {
+            val case = ComputerCase<String>(CaseTier.BASIC)
+            case.loadPoweredOn(true)
+            assertTrue(case.beginRestore())
+            val boot = BootConfig.builder().addBootDisk("none").build()
+            val finished = ArrayList<Pair<RestoreOutcome, ColdBootCause?>>()
+            val e = assertThrows<IllegalStateException> {
+                case.startRestore(
+                    manager, "a", required(case.tier), true, config, MachineEnvironment.DEFAULT, boot, null, ColdBootCause.WRITES_PENDING,
+                    RestoreReady { throw IllegalStateException("つなぎのバグ") },
+                    RestoreListener { _, outcome, cause -> finished += outcome to cause },
+                )
+            }
+            assertEquals("つなぎのバグ", e.message)
+            val machine = case.machine!!
+            assertTrue(machine.lastBootConfig === boot, "起動を受け付けた")
+            assertEquals(listOf(RestoreOutcome.COLD_BOOT to ColdBootCause.WRITES_PENDING), finished, "知らせも届いた（#1221）")
+            assertTrue(case.poweredOn)
+            assertFalse(case.isRestorePending)
+            case.turnOff()
+        } finally {
+            manager.shutdownInCleanup()
+        }
+    }
+
+    @Test
+    fun `同期の起動の知らせが投げても、起動したまま呼び手へ1つにまとめて投げる`() = timeout(limit) {
         val manager = newManager()
         try {
             val case = ComputerCase<String>(CaseTier.BASIC)
@@ -264,15 +292,17 @@ class ComputerCaseRestoreStepsTest {
             val boot = BootConfig.builder().addBootDisk("none").build()
             val e = assertThrows<IllegalStateException> {
                 case.startRestore(
-                    manager, "a", required(case.tier), true, config, MachineEnvironment.DEFAULT, boot, null,
+                    manager, "a", required(case.tier), true, config, MachineEnvironment.DEFAULT, boot, null, ColdBootCause.NEW_ID,
                     RestoreReady { throw IllegalStateException("つなぎのバグ") },
+                    RestoreListener { _, _, _ -> throw IllegalStateException("受け手のバグ") },
                 )
             }
-            assertEquals("つなぎのバグ", e.message)
+            assertEquals("つなぎのバグ", e.message, "最初の例外を投げる")
+            assertEquals(listOf("受け手のバグ"), e.suppressed.map { it.message }, "後の例外は抑えた例外に入る")
             val machine = case.machine!!
-            assertTrue(machine.lastBootConfig === boot, "起動を受け付けた")
+            assertTrue(machine.lastBootConfig === boot, "受け手が投げても起動は受け付けた")
+            assertSame(machine, case.machine, "マシンは外さない")
             assertTrue(case.poweredOn)
-            assertFalse(case.isRestorePending)
             case.turnOff()
         } finally {
             manager.shutdownInCleanup()
@@ -343,7 +373,7 @@ class ComputerCaseRestoreStepsTest {
                 val finished = ArrayList<RestoreOutcome>()
                 case.startRestore(
                     manager, "a", required(case.tier), true, config, MachineEnvironment.DEFAULT, BootConfig.builder().addBootDisk("none").build(),
-                    RestoreSource(store, identity.id, identity.generation),
+                    RestoreSource(store, identity.id, identity.generation), null,
                     RestoreReady { throw IllegalStateException("つなぎのバグ") },
                     RestoreListener { _, outcome, _ -> finished += outcome },
                 )
@@ -379,7 +409,7 @@ class ComputerCaseRestoreStepsTest {
                 val finished = ArrayList<Pair<Machine, RestoreOutcome>>()
                 case.startRestore(
                     manager, "a", required(case.tier), true, config, MachineEnvironment.DEFAULT, BootConfig.builder().addBootDisk("none").build(),
-                    RestoreSource(store, identity.id, identity.generation),
+                    RestoreSource(store, identity.id, identity.generation), null,
                     // デバイスをつないでから、つなぎの途中で電源を切る（ケースがマシンを外して閉じる）
                     RestoreReady { m ->
                         assertTrue(m.devices.attach(address, device))
