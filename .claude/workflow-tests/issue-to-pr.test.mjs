@@ -2873,3 +2873,128 @@ test('resume と issues を一緒に渡すと、止まった PR の続きと新�
   assert.equal(only.count('select'), 0)
   assert.deepEqual(only.result.results.map(x => x.issue), [904])
 })
+
+// ---- ユーザーのメインのチェックアウトを守る（#1229） ----
+// 実装・直し（fix・ci-fix・resolve）・main の取り込み（conflict）の段階は、終わりにメインのチェックアウトの追跡ファイルの差分を確かめ、
+// 始めになかった差分を返したら、その段階の失敗として止めて人に知らせる（戻さない）。
+
+const DIRTY = ' M docs/adr/0052-x.md\n M docs/adr/0124-y.md'
+const GUARD_KINDS = [
+  ['implement', 'implement'],
+  ['conflict', 'conflict'],
+  ['ci-fix', 'ci-fix'],
+  ['fix', 'fix'],
+  ['resolve', 'resolve'],
+]
+
+test('#1229 プロンプト: 実装・直し・取り込みの段階に、.NET の相対パスを渡さないことと、終わりの確かめを書く', async () => {
+  const r = await run({
+    implement: [{ ...IMPL, openQuestions: ['q'] }],
+    'cross-check': [{ premiseSound: true, needsHuman: false, findings: 'f', question: null, guidance: 'g' }],
+    resolve: [PUSHED],
+    ci: [CONFLICT, FAILED_CI, OK_CI],
+    conflict: [CONFLICT_OK],
+    'ci-fix': [PUSHED],
+    review: [{ findings: [FINDING] }, { findings: [] }],
+    verify: [{ confirmed: [0], notes: '' }],
+    fix: [PUSHED],
+  })
+  for (const [kind] of GUARD_KINDS) {
+    const p = r.promptOf(kind)
+    assert.ok(p, `${kind} が呼ばれた`)
+    assert.match(p, /\[IO\.File\]::WriteAllText/, kind)
+    assert.match(p, /相対パスを渡さない/, kind)
+    assert.match(p, /絶対パス/, kind)
+    assert.match(p, /git status --porcelain --untracked-files=no/, kind)
+    assert.match(p, /mainCheckoutDirty/, kind)
+    assert.match(p, /戻さない/, kind)
+    assert.ok(r.schemaOf(kind).properties.mainCheckoutDirty, `${kind} のスキーマに mainCheckoutDirty がある`)
+    // 省略可能（返さなければ、変わっていない）
+    assert.ok(!r.schemaOf(kind).required.includes('mainCheckoutDirty'), kind)
+  }
+})
+
+for (const [kind, label] of GUARD_KINDS) {
+  test(`#1229 ${label} の段階がメインのチェックアウトの差分を返したら、その段階の失敗として止め、人に知らせる（戻さない）`, async () => {
+    const dirty = { ...IMPL, mainCheckoutDirty: DIRTY }
+    const overrides = {
+      implement: [IMPL],
+      'cross-check': [{ premiseSound: true, needsHuman: false, findings: 'f', question: null, guidance: 'g' }],
+    }
+    if (kind === 'implement') overrides.implement = [dirty]
+    if (kind === 'resolve') { overrides.implement = [{ ...IMPL, openQuestions: ['q'] }]; overrides.resolve = [{ ...PUSHED, mainCheckoutDirty: DIRTY }] }
+    if (kind === 'conflict') { overrides.ci = [CONFLICT, OK_CI]; overrides.conflict = [{ ...CONFLICT_OK, mainCheckoutDirty: DIRTY }] }
+    if (kind === 'ci-fix') { overrides.ci = [FAILED_CI, OK_CI]; overrides['ci-fix'] = [{ ...PUSHED, mainCheckoutDirty: DIRTY }] }
+    if (kind === 'fix') {
+      overrides.review = [{ findings: [FINDING] }]
+      overrides.verify = [{ confirmed: [0], notes: '' }]
+      overrides.fix = [{ ...PUSHED, mainCheckoutDirty: DIRTY }]
+    }
+    const r = await run(overrides)
+    assert.equal(r.issue.status, 'failed')
+    assert.match(r.issue.reason, /メインのチェックアウト/)
+    assert.equal(r.issue.mainCheckoutDirty, DIRTY)
+    assert.equal(r.issue.stage, kind)
+    // 人に知らせる（実行を起動したセッションがチャットで聞く questions に載る）。自動では戻さない
+    assert.ok(r.issue.question.includes(DIRTY))
+    assert.match(r.issue.question, /戻していない/)
+    assert.ok(r.result.questions.some(q => q.issue === 904 && q.question === r.issue.question))
+    assert.equal(r.result.mainCheckoutAlerts.length, 1)
+    assert.equal(r.result.mainCheckoutAlerts[0].stage, kind)
+    assert.equal(r.result.mainCheckoutAlerts[0].changes, DIRTY)
+    // 先へ進まない
+    assert.equal(r.count('merge'), 0)
+    assert.equal(r.count('report'), 0)
+    // Issue・PR にラベルを付けて質問する流れ（確かめと投稿）には回さない
+    assert.equal(r.count('ask'), 0)
+    assert.equal(r.count('cross-check') - (kind === 'resolve' ? 1 : 0), 0)
+  })
+}
+
+test('#1229 実装の段階が差分を返したら、通しの確認と PR 作りには進まない', async () => {
+  const r = await run({ implement: [{ ...IMPL, status: 'implemented', pr: null, mainCheckoutDirty: DIRTY }] })
+  assert.equal(r.issue.status, 'failed')
+  assert.equal(r.count('implement-check'), 0)
+  assert.equal(r.count('ci'), 0)
+})
+
+test('#1229 PR ができたあとの段階の差分は、結果に PR の番号を載せる', async () => {
+  const r = await run({ ci: [FAILED_CI, OK_CI], 'ci-fix': [{ ...PUSHED, mainCheckoutDirty: DIRTY }] })
+  assert.equal(r.issue.status, 'failed')
+  assert.equal(r.issue.pr, PR)
+  assert.equal(r.result.mainCheckoutAlerts[0].issue, 904)
+})
+
+for (const clean of [undefined, null, '', '  \n', 'null', 'なし', 'None', '変更なし', 'clean', '-']) {
+  test(`#1229 差分がない返し方（${JSON.stringify(clean)}）は、止めずに先へ進む`, async () => {
+    const r = await run({
+      implement: [{ ...IMPL, mainCheckoutDirty: clean }],
+      ci: [FAILED_CI, OK_CI],
+      'ci-fix': [{ ...PUSHED, mainCheckoutDirty: clean }],
+    })
+    assert.equal(r.issue.status, 'merged')
+    assert.deepEqual(r.result.mainCheckoutAlerts, [])
+  })
+}
+
+test('#1229 差分がなければ、結果に mainCheckoutAlerts は空で載る', async () => {
+  const r = await run()
+  assert.deepEqual(r.result.mainCheckoutAlerts, [])
+  assert.equal(r.issue.status, 'merged')
+})
+
+test('#1229 複数の Issue のうち 1 件の段階だけが差分を返したら、その Issue だけ止まり、ほかは進む', async () => {
+  const two = {
+    select: () => ({ issues: [
+      { number: 904, title: 't', areas: ['tooling'], openDeps: [], blockedReason: null, needsPlan: false },
+      { number: 905, title: 'u', areas: ['docs'], openDeps: [], blockedReason: null, needsPlan: false },
+    ] }),
+    implement: (prompt) => (prompt.includes('Issue #904') ? { ...IMPL, mainCheckoutDirty: DIRTY } : { ...IMPL, pr: 907, branch: 'issue-905-x', worktree: 'D:/w/issue-905' }),
+  }
+  const r = await run(two, { issues: [904, 905] })
+  const by = Object.fromEntries(r.result.results.map(x => [x.issue, x]))
+  assert.equal(by[904].status, 'failed')
+  assert.equal(by[905].status, 'merged')
+  assert.equal(r.result.mainCheckoutAlerts.length, 1)
+  assert.equal(r.result.mainCheckoutAlerts[0].issue, 904)
+})

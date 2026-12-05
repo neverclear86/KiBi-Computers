@@ -150,6 +150,61 @@ function withGradlePending(schema) {
   }
 }
 
+// ---- ユーザーのメインのチェックアウトを守る（#1229） ----
+// worktree で作業する段階（実装・直し・main の取り込み）が、誤ってユーザーのメインのチェックアウトのファイルを書き換えた実例がある
+// （#1183 の文書 5 ファイル、#1199 の ADR 2 つ）。原因は、PowerShell から .NET の API（`[IO.File]::WriteAllText` など）に相対パスを渡したこと。
+// .NET の相対パスは PowerShell の今の場所ではなく、プロセスの作業ディレクトリ（メインのチェックアウト）で解かれる。
+// 防ぎ方は 2 つ。(1) プロンプトで、絶対パスを使わせる。(2) 段階の終わりに、メインのチェックアウトの追跡ファイルの差分が
+// 段階の始めから増えていないかを、その段階のエージェントに確かめさせる（mainCheckoutDirty）。増えていたら、その段階の失敗として止め、
+// 人に知らせる（勝手に戻さない。人の作業中の変更かもしれない）。スクリプトは、エージェントの返り値だけを見る（stepWithEntry）
+const MAIN_CHECKOUT_RULES = `ユーザーのメインのチェックアウトを書き換えない（#1229）:
+- 始めに、リポジトリのルート（\`.worktrees/\` の親。worktree の中ではない）で \`git status --porcelain --untracked-files=no\` を取って控える（人の作業中の変更や、ほかの流れが残した変更が入っていることがある。それは今回のものではない）。
+- PowerShell から .NET の API（\`[IO.File]::WriteAllText\`・\`[IO.File]::ReadAllText\`・\`[IO.Directory]::CreateDirectory\`・\`[IO.Path]::GetFullPath\` など）に **相対パスを渡さない**。.NET の相対パスは、PowerShell の今の場所（\`Set-Location\`・\`cd\`）ではなく、プロセスの作業ディレクトリ（メインのチェックアウト）で解かれ、メインのチェックアウトのファイルを書き換える。いつも worktree の絶対パスを渡す（または \`Set-Content\`・\`Out-File\` のように PowerShell の場所で解くコマンドを使う）。Edit・Write・Read のツールも絶対パスで使う。
+- 終わりに（push しなかったときも）、もう一度同じ \`git status --porcelain --untracked-files=no\` をルートで取り、始めの控えと比べる。始めになかった行（増えた・変わった追跡ファイル）があれば、その行の一覧を mainCheckoutDirty に書く。**戻さない**（\`git restore\`・\`git checkout\`・\`git stash\` で直さない。人の作業中の変更かもしれない。このスクリプトが人に知らせる）。始めから変わっていなければ、mainCheckoutDirty は null（省略でもよい）。`
+
+// 段階のスキーマに足す項目（#1229）。省略可能（返さなければ、変わっていないものとして扱う）
+function withMainCheckoutGuard(schema) {
+  return {
+    ...schema,
+    properties: {
+      ...schema.properties,
+      mainCheckoutDirty: { type: ['string', 'null'], description: 'ユーザーのメインのチェックアウト（リポジトリのルート）で、段階の終わりの `git status --porcelain --untracked-files=no` に、始めになかった行（追跡ファイルの差分）があれば、その行の一覧。戻さない。変わっていなければ null（省略でもよい）' },
+    },
+  }
+}
+
+// 「変わっていない」を文字列で返したときの言い回し（null にしてほしいが、守られないことがある）
+const MAIN_CHECKOUT_CLEAN = /^(?:null|none|なし|無し|変更なし|差分なし|変わっていない|clean|-|—)$/i
+function dirtyMainCheckout(r) {
+  const v = r?.mainCheckoutDirty
+  if (typeof v !== 'string') return null
+  const t = v.trim()
+  // 1 行目の先頭の空白は porcelain の桁（` M`）なので残す。後ろの空白と改行だけを落とす
+  return !t || MAIN_CHECKOUT_CLEAN.test(t) ? null : v.replace(/^\n+/, '').trimEnd()
+}
+
+// メインのチェックアウトに差分が見つかった段階（#1229）。投げて、その Issue の流れを止める（runIssue の呼び元が受け止めて、結果に載せる）
+class MainCheckoutChanged extends Error {
+  constructor(label, changes) {
+    super(`段階 ${label} の終わりに、ユーザーのメインのチェックアウトの追跡ファイルに、段階の始めになかった差分が見つかった（#1229）`)
+    this.stage = label.split(':')[0]
+    this.changes = changes
+  }
+  get question() {
+    return `${this.message}。段階の失敗として止めた。自動では戻していない（人の作業中の変更かもしれないため）。差分を確かめて、エージェントの書き込みなら戻してほしい（\`git -C <ルート> status\`・\`git restore\`）。原因の候補: PowerShell から .NET の API（\`[IO.File]::WriteAllText\` など）に相対パスを渡した（相対パスはメインのチェックアウトで解かれる）。worktree には直しが残っているので、確かめてから resume で続けられる。\n差分（段階の終わりの \`git status --porcelain --untracked-files=no\` の、始めになかった行）:\n${this.changes}`
+  }
+}
+// 見つかった差分の記録（バッチの最後の結果の mainCheckoutAlerts に載せる）。JS はシングルスレッドなので、並列の鎖から push してよい
+const mainCheckoutAlerts = []
+function guardMainCheckout(r, label) {
+  const changes = dirtyMainCheckout(r)
+  if (!changes) return
+  const e = new MainCheckoutChanged(label, changes)
+  mainCheckoutAlerts.push({ ...stallTarget(label), stage: e.stage, label, changes })
+  log(`段階 ${label}: メインのチェックアウトの追跡ファイルに差分が見つかった。この段階の失敗として止める（戻さない）: ${changes.split('\n')[0]}`)
+  throw e
+}
+
 // gradleStillRunning=false と申告しながら、理由の文が「Gradle がまだ終わっていない」を示す回を拾う（#904。PR #889 の実例:
 // 「最初の ./gradlew build は、maven.neoforged.net の名前解決の失敗…で落ちたので、同じ内容でやり直した（merge-build-2）。
 // やり直しは返す時点で :core:test を実行中で、終了コードを読めていない。…build が落ちたわけではないが、スキーマに「未完了」がないため needs_human で返す」）。
@@ -371,7 +426,10 @@ async function callAgent(prompt, opts) {
 }
 async function stepWithEntry(prompt, opts) {
   const r = await callAgent(prompt, opts)
-  if (r != null) return { r, entry: null }
+  if (r != null) {
+    guardMainCheckout(r, opts.label)
+    return { r, entry: null }
+  }
   const entry = { ...stallTarget(opts.label), stage: opts.label.split(':')[0], label: opts.label, retried: false, recovered: false }
   stalls.push(entry)
   log(`段階 ${opts.label} が結果を返さなかった`)
@@ -494,7 +552,7 @@ const PLAN_REVIEW_SCHEMA = {
 
 // 実装の段階（#1144 からはコードを書く側だけ）。implemented: コミットまで済んだ（push と PR は次の段階）。
 // pr_opened は決まりに反して PR まで作った回で、そのときも通しの確認の段階を通す
-const IMPLEMENT_SCHEMA = withGradlePending({
+const IMPLEMENT_SCHEMA = withMainCheckoutGuard(withGradlePending({
   type: 'object',
   properties: {
     status: { type: 'string', enum: ['implemented', 'pr_opened', 'blocked', 'already_done'] },
@@ -513,7 +571,7 @@ const IMPLEMENT_SCHEMA = withGradlePending({
     baseRef: { type: ['string', 'null'], description: 'PR の base のブランチ（`gh pr view --json baseRefName`）。ふつうは main' },
   },
   required: ['status', 'pr', 'branch', 'worktree', 'publicApiChanged', 'touchesConcurrency', 'summary', 'openQuestions'],
-})
+}))
 
 // 通しの確認と PR 作りの段階（#1144）。コードは直さない。落ちたら、落ちた内容を failure に書いて返し、スクリプトが実装に戻す
 const IMPLEMENT_CHECK_SCHEMA = withGradlePending({
@@ -606,7 +664,7 @@ const VERDICT_SCHEMA = {
   required: ['confirmed', 'notes'],
 }
 
-const FIX_SCHEMA = withGradlePending({
+const FIX_SCHEMA = withMainCheckoutGuard(withGradlePending({
   type: 'object',
   properties: {
     pushed: { type: 'boolean' },
@@ -619,10 +677,10 @@ const FIX_SCHEMA = withGradlePending({
     summary: { type: 'string' },
   },
   required: ['pushed', 'summary'],
-})
+}))
 
 // main の取り込み（CI の段階の衝突）の結果。取り込むものがなかった・字面で解けない・build が直せない、を分ける（#855）
-const MERGE_MAIN_SCHEMA = withGradlePending({
+const MERGE_MAIN_SCHEMA = withMainCheckoutGuard(withGradlePending({
   type: 'object',
   properties: {
     outcome: { type: 'string', enum: ['merged', 'up_to_date', 'conflict', 'build_failed'] },
@@ -630,7 +688,7 @@ const MERGE_MAIN_SCHEMA = withGradlePending({
     summary: { type: 'string' },
   },
   required: ['outcome', 'pushed', 'summary'],
-})
+}))
 
 // マージの段階は手元で Gradle を動かさない（#985）ので、Gradle の終わり・過負荷・起動の失敗の項目はない
 const MERGE_SCHEMA = {
@@ -1073,6 +1131,8 @@ ${failure}
 6. PR のタイトルを prTitle に入れ（${PR_TITLE_RULE}）、本文をリポジトリのルートの \`${bodyFile}\`（worktree の外）に書いて、その絶対パスを prBodyFile に入れる。本文の書き方は SKILL の手順 4 に従う（\`Closes #${info.number}\`、「概要」に実装中に決めた細かい設計（設計メモ）、テスト）。${attempt ? '戻された回は、前の回の本文を、直したことに合わせて書き直す。' : ''}
 7. 仮素材（テクスチャ・モデル・GUI 画像）を追加したら、#250 の「仮素材の一覧」に追記する。
 
+${MAIN_CHECKOUT_RULES}
+
 ${IMPLEMENT_LOCAL_CHECKS}
 
 ${gradleRules(info.number, logStage)}
@@ -1212,6 +1272,7 @@ ${waitNote}` : ''}
 2. 衝突が字面の解消で済む（両方の変更を残せば済む、など）なら解いてコミットする。ロジックの判断が要るなら \`git merge --abort\` で戻し、push せず outcome=conflict・pushed=false で、summary に衝突したファイルと、判断が要る理由を書く。
 3. 取り込んだ結果で \`./gradlew build\` を通す（GameTest は push の後の CI が回すので、ここでは回さない。マージの段階も手元では回さない。#985）。build が落ちたら、取り込みで壊れた分を直す。直せなければ push せず outcome=build_failed・pushed=false で、summary に理由を書く。
 4. 通ったら push して outcome=merged・pushed=true で返す。
+${MAIN_CHECKOUT_RULES}
 ${gradleRules(info.number, `conflict${n}${waitNote ? '-wait' : ''}`)}
 ${nonBuildRule(`取り込んだあとの PR の差分（\`git diff --name-only origin/${base}...HEAD\`。取り込んだ ${base} の分は入らない）と、衝突を解いた変更。`)}`,
     { label: `conflict${waitNote ? '-wait' : ''}:${impl.pr}#${n}`, phase: 'CI', schema: MERGE_MAIN_SCHEMA, ...M.fixFirst },
@@ -1270,6 +1331,7 @@ async function untilGreen(info, impl, tag) {
       note => step(
         `${REPO} の PR #${impl.pr}（ブランチ ${impl.branch}、worktree ${impl.worktree}）の CI が失敗した。原因を調べ、PR の変更が原因なら worktree の中で直し、下の「手元の確認」を通してから、コミットして push する（通しの確認は push の後の CI が行う。不安定なテストのときの扱いは下に書く）。落ちたものを手元で再現するための \`./gradlew\`（落ちたテストの \`--tests\`、落ちたバージョンの \`runGameTestServer\`・\`runJarGameTestServer\` など）は、手元の確認とは別に回してよい（不安定なテストかの判断に要る）。${note ? `
 ${note}` : ''}
+${MAIN_CHECKOUT_RULES}
 ${FIX_LOCAL_CHECKS}
 ${gradleRules(info.number, `ci-fix${i}${note ? '-wait' : ''}`)}
 失敗したチェック: ${failing}
@@ -2218,6 +2280,7 @@ async function runIssueLocked(info) {
         note => step(
           `${REPO} の PR #${impl.pr}（ブランチ ${impl.branch}、worktree ${impl.worktree}）に、実装のエージェントが確認事項を残した。人に聞く前の確かめ（別のモデル）が、人を待たずに進められると判断し、次の進め方を示した。これに従う。${note ? `\n${note}` : ''}
 コードを変える必要があれば worktree の中で直し、下の「手元の確認」を通してからコミットして push する（通しの確認は push の後の CI が行う）。変える必要がなければ push しない（Gradle も起動しない）。
+${MAIN_CHECKOUT_RULES}
 ${FIX_LOCAL_CHECKS}
 ${gradleRules(info.number, note ? 'resolve-wait' : 'resolve')}
 どちらの場合も、PR 本文の「確認してほしいこと」を、確かめた結果と結論（決めたこととその根拠）に書き換える（\`gh pr edit ${impl.pr} --body-file <ファイル>\`）。
@@ -2276,6 +2339,7 @@ ${e.guidance}`,
         note => step(
           `${REPO} の PR #${impl.pr}（ブランチ ${impl.branch}、worktree ${impl.worktree}）へのレビュー指摘を直す。worktree の中で修正し、下の「手元の確認」を通してから、コミットして push する（通しの確認は push の後の CI が行う）。${note ? `\n${note}` : ''}
 Issue にし忘れた別の問題は、コードを直す代わりに新しい Issue にして適切な Epic のサブ Issue にし（AGENTS.md の手順）、PR 本文に番号を書く。
+${MAIN_CHECKOUT_RULES}
 ${FIX_LOCAL_CHECKS}
 ${gradleRules(info.number, `fix${round}${note ? '-wait' : ''}`)}
 ${unpushedReportStep(impl.branch)}
@@ -2449,7 +2513,10 @@ const results = await parallel(infos.map(info => async () => {
   try {
     r = await runIssue(info)
   } catch (e) {
-    r = { issue: info.number, status: 'failed', reason: String(e) }
+    // メインのチェックアウトの書き換え（#1229）は、段階の失敗として止め、question で人に知らせる（戻さない）
+    r = e instanceof MainCheckoutChanged
+      ? { issue: info.number, status: 'failed', pr: issuePr.get(info.number) ?? null, reason: e.message, question: e.question, mainCheckoutDirty: e.changes, stage: e.stage }
+      : { issue: info.number, status: 'failed', reason: String(e) }
   }
   // 結果を返さなかった段階（#953）。PR の番号しか分からない段階（取り込み・マージなど）も、PR で結び付ける
   r = { ...r, stalledStages: stalls.filter(x => x.issue === info.number || (r.pr != null && x.pr === r.pr)) }
@@ -2467,5 +2534,7 @@ return {
   skipped: (selected?.issues ?? []).filter(i => i.blockedReason),
   // 結果を返さなかった段階（#953）。retried: 1 回だけ呼び直したか、recovered: 呼び直しで結果が返ったか
   stalled: stalls,
+  // ユーザーのメインのチェックアウトに、段階の始めになかった差分が見つかった段階（#1229）。各 Issue の結果にも question として載る
+  mainCheckoutAlerts,
   ...(FABLE ? { comparison: comparisons } : {}),
 }
