@@ -1,0 +1,39 @@
+# find(1)
+
+## NAME
+
+find - walk a directory tree and list matching paths
+
+## SYNOPSIS
+
+    find [path...] [-name pat] [-type f|d|l|c] [-maxdepth n] [-print|-print0]
+
+## DESCRIPTION
+
+Walks each path (default `.`) and writes every path that matches all the tests, one per line. A parent is written before its contents; the entries of a directory come in the order the directory returns them (pipe to `sort` for a fixed order). Symbolic links are not followed, not even one given as a path.
+
+The arguments from the first one that starts with `-` on are the tests. Unlike other commands, `find` takes them as a single dash followed by a word, as in POSIX. Each test needs its value as the next argument.
+
+## TESTS
+
+- `-name pat`: the name (the last part of the path) matches the glob pattern: `*` (any characters), `?` (one character), `[abc]` `[a-z]` `[!abc]` (a set), `\` (the next character as it is). A name that starts with `.` also matches `*`. Several `-name` tests must all match.
+- `-type t`: the kind is `f` (file), `d` (directory), `l` (symbolic link) or `c` (device). Given at most once.
+- `-maxdepth n`: do not go more than n levels below the given paths (the paths themselves are level 0). Given at most once.
+- `-print`: write one path per line (the default).
+- `-print0`: end each path with a NUL byte instead of a newline, for `xargs -0`.
+
+Quote a pattern so that the shell does not expand it: `find / -name '*.lua'`.
+
+## EXIT STATUS
+
+0 if every path could be walked, 1 if some path or directory could not be read or the tree is deeper than 32 levels, 2 for a wrong test.
+
+## EXAMPLES
+
+    find /home -type f -name '*.lua'
+    find . -maxdepth 1 -type d
+    find . -name '*.tmp' -print0 | xargs -0 rm
+
+## SEE ALSO
+
+stat(1), ls(1), xargs(1), sh(1)
