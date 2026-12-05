@@ -14,7 +14,7 @@ init is started first when the computer boots (pid 1). It reads `/home/etc/initt
 
 Without either file, init starts `/bin/sh` only.
 
-If `/home/etc/inittab` cannot be used, init writes one warning line and starts from `/etc/inittab` instead, so a broken setting never leaves the computer unable to start. It cannot be used when it cannot be read, has an error in it, has no `shell` and no `respawn` entry, none of its `shell` and `respawn` programs can be started, or they all exit within a second. Fix or remove the file from the shell that starts.
+If `/home/etc/inittab` cannot be used, init writes one warning line and starts from `/etc/inittab` instead, so a broken setting never leaves the computer unable to start. It cannot be used when it cannot be read, has an error in it, has no `shell` and no `respawn` entry, none of its `shell` and `respawn` programs can be started, or they all exit within 10 seconds. Fix or remove the file from the shell that starts.
 
 Programs get `PATH=/bin:/sbin:/home/bin`, `HOME=/` and, when the computer knows it, `LANG` set to the language of the player who turned it on. `env` lines in the inittab override them.
 

@@ -61,8 +61,8 @@ shell PATH [ARGS...]  コンソールのシェル（1 つだけ）。前景で�
   - `shell` も `respawn` もない（`no shell or respawn entry`。動かすものがない）
   - 起こした `shell`・`respawn` が 1 つも動かない（プログラムがない、など。`nothing could be started`。起こした `daemon` は止める）。
     これだけは、起こしてみないと分からないので、最初の待ちの前（と、あとで `shell`・`respawn` が起こせなくなったとき）に見る。1 回だけ
-  - 起こした `shell`・`respawn` が全部、1 秒未満（起こし直しの間隔の `MIN_UPTIME`）で終わった（`shell /bin/true` など。`everything exited at once`）。
-    1 つでも 1 秒以上動いてから終わったもの・動き続けているものがあれば救出しない。シェルは入力を待つので、1 秒未満で終わるのは普通の使い方ではない
+  - 起こした `shell`・`respawn` が全部、10 秒未満（`RESCUE_UPTIME`。子の読み込みが終わって spawn が返ってから数える）で終わった（`shell /bin/true` など。`everything exited at once`）。
+    1 つでも 10 秒以上動いてから終わったもの・動き続けているものがあれば救出しない。シェルは入力を待つので、すぐ終わるのは普通の使い方ではない。起こし直しの間隔の `MIN_UPTIME`（1 秒）より長くとるのは、負荷の高いサーバーで子の起動・終わりが 1 秒を超えても `shell /bin/true` を取りこぼさないため（壁時計に頼るので、余裕を大きくとる）
 - 救出のあとは `/etc/inittab` の項目だけで動く（救出は 1 回。`/etc/inittab` の誤りは、これまでどおりの警告と既定）。
 - 確かめ方: `InitTest`（利用者の設定が先・なければ黙って `/etc/inittab`・上の各救出・env を捨てる・既定の `PATH`）。
 

@@ -2,7 +2,7 @@
 //!
 //! 1. `/home/etc/inittab`（利用者の設定。HDD。#1186）があればそれを、なければ `/etc/inittab` を読む（それもなければ既定。
 //!    書式は下と docs/adr/0100-sbin-init.md）。利用者の設定が読めない・書式の誤りがある・`shell` も `respawn` もない・
-//!    起こした `shell`・`respawn` が 1 つも動かない（起こせない）か、全部が 1 秒未満で終わったときは、警告を 1 行書いて
+//!    起こした `shell`・`respawn` が 1 つも動かない（起こせない）か、全部が 10 秒未満で終わったときは、警告を 1 行書いて
 //!    `/etc/inittab` で起こし直す（救出）
 //! 2. `run` の行を書いた順に、1つずつ終わるまで待って動かす（起動時の準備）
 //! 3. `daemon`・`respawn` の行を後ろで起こす（標準入力は渡さない。出力はコンソール）
@@ -51,6 +51,9 @@ const MAX_ENV = 32;
 /// これより短い間に終わった子は、起こし直す前に [RESPAWN_DELAY_NS] おく（すぐ落ちる子で回り続けないため）
 const MIN_UPTIME_NS: u64 = 1_000_000_000;
 const RESPAWN_DELAY_NS: u64 = 1_000_000_000;
+/// 利用者の設定の救出（[needsRescue]）で「すぐ終わった」とみなす長さ。子の読み込みの後から数える。
+/// 負荷で子の起動・終わりが遅れても `shell /bin/true` のような設定を取りこぼさないよう、[MIN_UPTIME_NS] より長くとる（#1186）
+const RESCUE_UPTIME_NS: u64 = 10_000_000_000;
 
 const Kind = enum { run, daemon, respawn, shell };
 
@@ -59,12 +62,12 @@ const Entry = struct {
     /// argv（`argv[0]` は実行ファイルのパス）
     argv: []const []const u8,
     child: ?process.Child = null,
-    /// 起こした時刻（単調な時計）
+    /// 起こした時刻（単調な時計）。spawn が子の読み込み（とコンパイル）を終えて返った後の時刻
     started_ns: u64 = 0,
     /// 起こし直す時刻。null なら予定なし
     restart_at: ?u64 = null,
-    /// 最後の終わり方が [MIN_UPTIME_NS] より短かったか（利用者の設定の救出に使う。#1186）
-    quick_exit: bool = false,
+    /// 最後の終わり方が [RESCUE_UPTIME_NS] より短かったか（利用者の設定の救出に使う。#1186）
+    short_life: bool = false,
 };
 
 var conf_buf: [MAX_CONF]u8 = undefined;
@@ -96,9 +99,8 @@ fn startAll() void {
     for (entries[0..entries_len]) |*e| {
         if (e.kind == .run) runOnce(e);
     }
-    const now = monotonic();
     for (entries[0..entries_len]) |*e| {
-        if (e.kind != .run) start(e, now);
+        if (e.kind != .run) start(e);
     }
 }
 
@@ -180,13 +182,13 @@ fn hasKeeper(running: bool) bool {
 }
 
 /// 利用者の設定の救出が要るか。`shell`・`respawn` が 1 つも動いておらず、起こし直す予定のものも、
-/// 直前に 1 秒未満で終わったものだけのとき（`shell /bin/true` のような設定）。
-/// 1 秒以上動いてから終わったものが 1 つでもあれば、普通に終わっただけなので救出しない
+/// 直前に [RESCUE_UPTIME_NS]（10 秒）未満で終わったものだけのとき（`shell /bin/true` のような設定）。
+/// それ以上動いてから終わったものが 1 つでもあれば、普通に終わっただけなので救出しない
 fn needsRescue() bool {
     for (entries[0..entries_len]) |e| {
         if (e.kind != .shell and e.kind != .respawn) continue;
         if (e.child != null) return false;
-        if (e.restart_at != null and !e.quick_exit) return false;
+        if (e.restart_at != null and !e.short_life) return false;
     }
     return true;
 }
@@ -415,12 +417,13 @@ fn runOnce(e: *Entry) void {
 }
 
 /// `daemon`・`respawn`・`shell` の項目を起こす
-fn start(e: *Entry, now: u64) void {
+fn start(e: *Entry) void {
     e.restart_at = null;
     if (e.kind == .shell) resetTty();
     const child = spawn(e, e.kind != .shell) orelse return;
     e.child = child;
-    e.started_ns = now;
+    // spawn は子の読み込み（とコンパイル）を待ってから返るので、その後から数える（読み込みが遅くても、すぐ終わる子をすぐとみなす）
+    e.started_ns = monotonic();
     if (e.kind == .shell) setForeground(child.pid());
 }
 
@@ -455,7 +458,7 @@ fn supervise() u8 {
         }
         const now = monotonic();
         for (entries[0..entries_len]) |*e| {
-            if (e.restart_at) |at| if (at <= now) start(e, now);
+            if (e.restart_at) |at| if (at <= now) start(e);
         }
 
         var n: usize = 0;
@@ -511,8 +514,9 @@ fn reap(e: *Entry, now: u64) void {
     // マシンの停止・再起動で止められたときは起こし直さない
     if (status == .killed and status.killed == null) return;
     if (e.kind == .shell or e.kind == .respawn) {
-        e.quick_exit = now -| e.started_ns < MIN_UPTIME_NS;
-        e.restart_at = if (e.quick_exit) now + RESPAWN_DELAY_NS else now;
+        const uptime = now -| e.started_ns;
+        e.short_life = uptime < RESCUE_UPTIME_NS;
+        e.restart_at = if (uptime < MIN_UPTIME_NS) now + RESPAWN_DELAY_NS else now;
     }
 }
 

@@ -309,7 +309,7 @@ class InitTest {
     }
 
     @Test
-    fun `利用者のinittabのshellもrespawnも1秒未満で全部終わるなら、警告を1行書いてetc_inittabで起こし直す`() {
+    fun `利用者のinittabのshellもrespawnも10秒未満で全部終わるなら、警告を1行書いてetc_inittabで起こし直す`() {
         val cases = listOf(
             "env FOO=user\nshell /bin/initprobe user\n",
             "env FOO=user\nshell /bin/initprobe user 1\nrespawn /bin/initprobe again\n",
@@ -320,9 +320,12 @@ class InitTest {
                 dirs = userDirs,
             ) { l -> l.any { it.startsWith("sh ") } }
             assertEquals(1, lines.count { it.startsWith("init: /home/etc/inittab") }, lines.toString())
-            assertTrue("init: /home/etc/inittab: everything exited at once; using /etc/inittab" in lines, lines.toString())
-            // 利用者の設定のシェルは 1 回だけ起きて、救出のあとは env も残らない
-            assertEquals(1, lines.count { it.startsWith("user ") }, lines.toString())
+            val warning = lines.indexOf("init: /home/etc/inittab: everything exited at once; using /etc/inittab")
+            assertTrue(warning >= 0, lines.toString())
+            // 利用者の設定のシェルは救出の前に起き、救出のあとは起きず、env も残らない。
+            // 救出までに何回起き直したか（子の終わる早さ次第）は問わない
+            assertTrue(lines.subList(0, warning).any { it.startsWith("user ") }, lines.toString())
+            assertTrue(lines.subList(warning, lines.size).none { it.startsWith("user ") || it.startsWith("again ") }, lines.toString())
             assertTrue("sh fg=self stdin=tty mode=cooked FOO=(none) HOME=/home args=1 cwd=/home" in lines, lines.toString())
         }
     }
@@ -336,8 +339,13 @@ class InitTest {
                 "/home/etc/inittab" to "shell /bin/initprobe user\nrespawn /bin/initprobe loop forever\n".toByteArray(),
             ),
             dirs = userDirs,
-        ) { l -> l.any { it.startsWith("loop ") } && l.any { it.startsWith("user ") } }
+        ) { l ->
+            // シェルの 2 回目の行まで待つ: init がシェルの終わりを受け取り、救出の要否を決めたあとで起こし直したことになる。
+            // 誤って救出したら system の行が出るので、そこでも止めて下で落とす
+            l.any { it.startsWith("system ") } || (l.any { it.startsWith("loop ") } && l.count { it.startsWith("user ") } >= 2)
+        }
         assertTrue(lines.none { it.startsWith("init: ") || it.startsWith("system ") }, lines.toString())
+        assertTrue(lines.count { it.startsWith("user ") } >= 2, lines.toString())
     }
 
     @Test
