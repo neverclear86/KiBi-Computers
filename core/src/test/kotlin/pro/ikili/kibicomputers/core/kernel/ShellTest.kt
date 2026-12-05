@@ -72,8 +72,8 @@ class ShellTest {
     private fun root(m: Machine, files: Map<String, String>) {
         m.vfs.mount(VfsPath.ROOT, TestMemoryFileSystem(), readOnly = false, source = "test:root")
         for (d in listOf("/bin", "/tmp", "/home", "/home/sub")) m.vfs.createDirectory(VfsPath.parse(d))
-        for (name in listOf("sh", "echo", "true", "false", "kill")) m.put("/bin/$name", imageFile("/bin/$name"))
-        for (name in listOf("cat", "args", "envget", "exitwith", "errout", "hang", "nap", "rawdie")) m.put("/bin/$name", probe)
+        for (name in listOf("sh", "echo", "true", "false", "kill", "env", "xargs")) m.put("/bin/$name", imageFile("/bin/$name"))
+        for (name in listOf("cat", "args", "envget", "exitwith", "errout", "hang", "nap", "rawdie", "rawexit", "ttymode")) m.put("/bin/$name", probe)
         m.put("/bin/oom", oom)
         for ((path, text) in files) m.put(path, text.toByteArray())
     }
@@ -88,6 +88,7 @@ class ShellTest {
         files: Map<String, String> = emptyMap(),
         input: List<String> = emptyList(),
         ready: (Int, Machine) -> Boolean = { _, _ -> true },
+        program: String = "/bin/sh",
         after: (Harness, Machine) -> Unit = { _, _ -> },
     ): Result = timeout(limit) {
         Harness(execRuntime = EndiveRuntime()).use { h ->
@@ -95,7 +96,7 @@ class ShellTest {
             val m = h.machine(fuelPerTick = 10_000_000, host = host, memoryBytes = 16L * 1024 * 1024)
             root(m, files)
             val env = mapOf("PATH" to "/bin", "HOME" to "/home")
-            val pid = m.exec("/bin/sh", KernelDrivers.DEFAULT, SpawnOptions(args = listOf("sh") + args, env = env, cwd = "/", fds = SpawnOptions.ROOT_PREOPEN))
+            val pid = m.exec(program, KernelDrivers.DEFAULT, SpawnOptions(args = listOf(program.substringAfterLast('/')) + args, env = env, cwd = "/", fds = SpawnOptions.ROOT_PREOPEN))
             var next = 0
             var seen = 0
             eventuallyDescribe(150_000, { "終わらない: ${host.text()}" }) {
@@ -582,6 +583,48 @@ class ShellTest {
         assertTrue(r.raw.contains("sh: killed by SIGKILL (exit 137)\r\n"), r.raw)
         assertFalse(r.raw.contains("\r\r\n"), r.raw)
         assertTrue(r.console.contains("st 137\n"), r.console)
+    }
+
+    @Test
+    fun `会話的でないシェルは、raw にして殺された子の後、次のコマンドが cooked で読めるよう端末のモードを戻す`() {
+        // #1184（受け入れの S11）: スクリプト・-c・パイプラインの段・括弧・コマンド置換のどの道でも、rawdie の後の ttymode は cooked（1f）を見る。
+        // 会話的でない道では、sh の行編集（edit.zig）が読む前に戻すことがなく、誰も戻さなかった
+        val d = "${'$'}"
+        val cases = listOf(
+            "rawdie; echo st ${d}?; ttymode" to "st 137\nmode=1f\n",
+            "rawdie | cat; ttymode" to "mode=1f\n",
+            "(rawdie; true); ttymode" to "mode=1f\n",
+            "( rawdie ); ttymode" to "mode=1f\n",
+            "x=${d}(rawdie; echo out); ttymode" to "mode=1f\n",
+            "rawdie | cat | cat; ttymode" to "mode=1f\n",
+        )
+        for ((script, expected) in cases) {
+            val r = run(listOf("-c", script))
+            assertEquals(expected, r.console, script)
+        }
+        // スクリプトのファイル。途中の rawdie の後も、次の行は cooked で、最後まで cooked のまま
+        val r = run(listOf("/home/t.sh"), mapOf("/home/t.sh" to "rawdie\nttymode\nrawdie\nttymode\n"))
+        assertEquals("mode=1f\nmode=1f\n", r.console)
+    }
+
+    @Test
+    fun `会話的でないシェルは、子が raw にして普通に終わっても、次のコマンドの前にモードを戻す`() {
+        // 終わり方は問わない（正常・異常・殺された）。rawexit は raw にして 0 で終わる
+        val r = run(listOf("-c", "rawexit; ttymode; rawexit | cat; ttymode"))
+        assertEquals("mode=1f\nmode=1f\n", r.console)
+    }
+
+    @Test
+    fun `env が起こした子を raw にして殺されても、env の後に端末は元のモードに戻る`() {
+        // #1184: cli.run（env・xargs が使う、前面の子を起こして待つ共通の部品）が、起こす前のモードを戻す
+        var mode = -1
+        val r = run(
+            listOf("rawdie"),
+            program = "/bin/env",
+            after = { _, m -> mode = m.lock.withLockValue { m.consoleTtyLocked().mode.bits } },
+        )
+        assertEquals(137, r.exitCode, r.console)
+        assertEquals(0x1f, mode)
     }
 
     @Test
