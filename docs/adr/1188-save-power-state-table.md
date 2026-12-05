@@ -320,7 +320,7 @@ ADR の文もコードからずれている（例: ADR 0085 の冷えた起動�
 | マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
 | --- | --- | --- | --- | --- |
 | S01×E16, S02×E16, S04×E16〜S12×E16, S14×E16 | 今の ID（`currentIdentity`。W があれば予約の ID）のディレクトリを消す。続く `setRemoved` で外して閉じる（S05〜S07 は復元を取り消す） | —（ブロックごと消える） | しない | `CaseBlock.playerWillDestroy`・`onBlockExploded`、`CaseBlockEntity.deleteSaves`・`setRemoved` |
-| S03×E16 | ID が未確定なので消さない（**食い違い D3**）。claim の待ちを取り消す | — | しない | `CaseBlockEntity.deleteSaves` |
+| S03×E16 | 待ちを「確定したら消す待ち」に変える（#1223。D3 は解消）。確定して自分の ID（`KEPT`・`TAKEN_OVER`）ならディレクトリを消す。新しい ID（古い写し・重複・読めない・時間切れ）なら消さない（掃除が拾う） | — | しない | `CaseBlockEntity.deleteSaves`、`MachineSaveStore.deleteWhenClaimed` |
 
 ### E17 そのほかの `setRemoved`
 
@@ -493,7 +493,7 @@ ADR の文もコードからずれている（例: ADR 0085 の冷えた起動�
 | --- | --- | --- | --- | --- |
 | D1 | S04×E21（保存元なし） | ID がない・新しい ID の世代 0・書き込みの期限切れで冷えた起動にするとき、接続層は `ComputerCase.startRestore` で直に `boot` する。`ColdBootCause` の `NO_IDENTITY`・`NEW_ID`・`WRITES_PENDING` はどこからも出ず、`RestoreListener` も呼ばれない（数え口は `restoreFallbacks` でなく `restoresColdStart`） | ADR 0085 の表どおり、この 3 つも冷えた起動の理由として知らせ・ログ・数え口に出る | #1221（解消。E21 の「保存元なし」の行。数え口は `restoresColdStart` と `restoreFallbacks` の両方に入り、`Cold-booting ...` の行は DEBUG に下げて INFO は知らせの 1 行だけ） |
 | D2 | S04×E10、S04×E18 | `turnOff`・`partsChanged`（と `powerLost`）は `isRestorePending` を下ろすが、`RestoreQueue` から外さない。残った台は順番が来たとき何もしないが、その tick の `restoresPerTick` の枠を 1 つ使う | 印を下ろす経路は、列からも外す（`RestoreQueue.remove` の KDoc の「電源を切った」） | #1222（解消。電源ボタン・部品の変更の後に、印が下りていれば `ServerMachines.cancelRestore` で外す。`powerLost` は #128 で呼び手を足すときに同じ処理を通す） |
-| D3 | S03×E16 | claim の待ちの間に壊すと、ID が未確定（`currentIdentity` が `null`）なのでディレクトリを消さない（後で掃除が拾う） | プレイヤーの破壊・爆発は、そのケースのディレクトリを消す（ADR 0081） | #1223 |
+| D3 | S03×E16 | claim の待ちの間に壊すと、ID が未確定（`currentIdentity` が `null`）なのでディレクトリを消さない（後で掃除が拾う） | プレイヤーの破壊・爆発は、そのケースのディレクトリを消す（ADR 0081） | #1223（解消。`deleteSaves` は待ちを取り消さず、置き場の `deleteWhenClaimed` で「確定したら消す待ち」に変える。`pollDeferredClaims` が確定の順のまま判定し、`KEPT`・`TAKEN_OVER` なら索引から外して `delete`、それ以外は索引から外すだけ。後ろに並ぶ同じ ID の写しの判定より前に片付けるので、写しは重複にならない。生の ID だけでは消さない） |
 
 ## 比べた案
 

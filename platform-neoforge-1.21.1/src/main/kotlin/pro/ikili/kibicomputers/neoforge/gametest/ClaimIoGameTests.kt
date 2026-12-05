@@ -3,6 +3,7 @@ package pro.ikili.kibicomputers.neoforge.gametest
 import net.minecraft.core.BlockPos
 import net.minecraft.gametest.framework.GameTest
 import net.minecraft.gametest.framework.GameTestHelper
+import net.minecraft.world.level.GameType
 import net.minecraft.world.level.block.Blocks
 import net.neoforged.neoforge.gametest.GameTestHolder
 import net.neoforged.neoforge.gametest.PrefixGameTestTemplate
@@ -10,7 +11,9 @@ import pro.ikili.kibicomputers.core.KiBiComputers
 import pro.ikili.kibicomputers.core.computer.CaseTier
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import pro.ikili.kibicomputers.core.persist.ClaimResult
+import pro.ikili.kibicomputers.core.persist.MachineOwner
 import pro.ikili.kibicomputers.core.persist.MachineSaveStore
+import pro.ikili.kibicomputers.core.persist.OwnerRecord
 import pro.ikili.kibicomputers.neoforge.computer.CaseBlockEntity
 import pro.ikili.kibicomputers.neoforge.machine.ServerMachines
 import pro.ikili.kibicomputers.neoforge.machine.WorldMachineSaves
@@ -395,6 +398,71 @@ object ClaimIoGameTests {
             helper.assertTrue(store.index.ownerOf(removedId) == null, "the claim of a removed case should leave the index")
             helper.setBlock(COPIES[0], Blocks.AIR)
             helper.succeed()
+        }
+    }
+
+    /**
+     * claim が `owner.bin` の読みを待つ間にプレイヤーが壊した台（#1223。ADR 1188 の S03×E16）: 待ちは確定したら消す待ちになり、
+     * その ID が自分のもの（ここでは運んだ先の引き取り。`TAKEN_OVER`）に決まると、ディレクトリを消す。壊した台は索引に残らず、
+     * 同じ tick に置いた同じ ID の写しは、重複でなく、消した ID の持ち主として `KEPT` になる
+     */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = CLAIM_DECIDE_TIMEOUT_TICKS + 20)
+    fun breakingADeferredClaimDeletesTheSavesOnceOwned(helper: GameTestHelper) {
+        val store: MachineSaveStore = WorldMachineSaves.current ?: run {
+            helper.fail("no machine save store")
+            return
+        }
+        val id = UUID.randomUUID()
+        val dir = store.directoryOf(id)
+        // 前の位置（運ぶ前）の持ち主の owner.bin と世代。覚えていない ID にする（再起動の後と同じ）
+        OwnerRecord.write(dir.resolve(OwnerRecord.FILE_NAME), OwnerRecord(0, MachineOwner("minecraft:overworld", 0, -1000, 0)))
+        Files.write(dir.resolve("1.gen"), byteArrayOf(1))
+        store.forgetOwnerForTest(id)
+        val broken = place(helper, ORIGINAL, id)
+        var copy: CaseBlockEntity? = null
+        var wait: WallClockWait? = null
+        var phase = 0
+        helper.onEachTick {
+            when (phase) {
+                0 -> {
+                    if (!broken.isLoadedOnServer) return@onEachTick
+                    helper.assertTrue(broken.isClaimDeferred, "the claim should wait for owner.bin")
+                    val abs = helper.absolutePos(ORIGINAL)
+                    val state = helper.level.getBlockState(abs)
+                    state.block.playerWillDestroy(helper.level, abs, state, helper.makeMockPlayer(GameType.SURVIVAL))
+                    helper.setBlock(ORIGINAL, Blocks.AIR)
+                    helper.assertTrue(!broken.isClaimDeferred && !store.isClaimDeferred(broken), "the broken case should not wait as itself")
+                    helper.assertTrue(Files.exists(dir), "the directory should stay until the claim is decided")
+                    helper.assertTrue(store.seenThisSession(id), "the id should stay seen while the claim waits")
+                    // 同じ ID の写しは、壊した台の待ちの後ろに並ぶ
+                    copy = place(helper, COPIES[0], id)
+                    wait = claimDecideWait()
+                    phase = 1
+                }
+                1 -> {
+                    val c = copy!!
+                    val w = wait!!
+                    if (c.isClaimDeferred || Files.exists(dir)) {
+                        if (!w.pace()) {
+                            helper.fail(
+                                "the claim should be decided and the directory deleted (exists=${Files.exists(dir)}): " +
+                                    claimDecideDiagnostics(store, w, listOf(c), helper),
+                            )
+                        }
+                        return@onEachTick
+                    }
+                    phase = 2
+                    helper.assertTrue(
+                        c.lastClaim == ClaimResult.KEPT && c.identity?.id == id,
+                        "the copy should keep the deleted id, not be a duplicate: ${c.lastClaim}, ${c.identity}",
+                    )
+                    helper.assertTrue(store.index.ownerOf(id) == c.owner, "only the copy should be indexed: ${store.index.ownerOf(id)}")
+                    helper.assertTrue(broken.identity == null && broken.lastClaim == null, "the broken case should get nothing")
+                    helper.setBlock(COPIES[0], Blocks.AIR)
+                    helper.succeed()
+                }
+            }
         }
     }
 }
