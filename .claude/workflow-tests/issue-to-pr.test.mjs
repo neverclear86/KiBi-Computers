@@ -2998,3 +2998,39 @@ test('#1229 複数の Issue のうち 1 件の段階だけが差分を返した�
   assert.equal(r.result.mainCheckoutAlerts.length, 1)
   assert.equal(r.result.mainCheckoutAlerts[0].issue, 904)
 })
+
+test('#1229 マージの段階のプロンプトとスキーマにも、守りがある（main の取り込みで worktree のファイルを書く）', async () => {
+  const r = await run()
+  const p = r.promptOf('merge')
+  assert.match(p, /相対パスを渡さない/)
+  assert.match(p, /mainCheckoutDirty/)
+  assert.ok(r.schemaOf('merge').properties.mainCheckoutDirty)
+  assert.ok(!r.schemaOf('merge').required.includes('mainCheckoutDirty'))
+})
+
+test('#1229 マージの段階が差分を返したら、止めて人に知らせる。マージの段階の案内になる', async () => {
+  const r = await run({ merge: [{ ...MERGED, mainCheckoutDirty: DIRTY }] })
+  assert.equal(r.issue.status, 'failed')
+  assert.equal(r.issue.stage, 'merge')
+  assert.equal(r.issue.pr, PR)
+  assert.ok(r.issue.question.includes(DIRTY))
+  assert.match(r.issue.question, /マージの段階の返り値/)
+  assert.equal(r.result.mainCheckoutAlerts.length, 1)
+  assert.equal(r.result.mainCheckoutAlerts[0].stage, 'merge')
+})
+
+test('#1229 実装の段階が PR まで作って差分を返したら、結果に PR の番号を載せ、resume の案内を PR 付きにする', async () => {
+  const r = await run({ implement: [{ ...IMPL, mainCheckoutDirty: DIRTY }] })
+  assert.equal(r.issue.status, 'failed')
+  assert.equal(r.issue.pr, PR)
+  assert.match(r.issue.question, new RegExp(`PR #${PR} まで作っていた`))
+  assert.equal(r.result.mainCheckoutAlerts[0].openedPr, PR)
+})
+
+test('#1229 PR がない実装の段階の差分は、resume ではなく流し直しを案内する。検出の限界も書く', async () => {
+  const r = await run({ implement: [{ ...IMPL, status: 'implemented', pr: null, mainCheckoutDirty: DIRTY }] })
+  assert.equal(r.issue.pr, null)
+  assert.match(r.issue.question, /PR はまだない/)
+  assert.doesNotMatch(r.issue.question, /resume で続けられる/)
+  assert.match(r.issue.question, /並列に動くほかの流れ/)
+})

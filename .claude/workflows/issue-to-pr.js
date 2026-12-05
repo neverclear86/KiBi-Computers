@@ -185,13 +185,26 @@ function dirtyMainCheckout(r) {
 
 // メインのチェックアウトに差分が見つかった段階（#1229）。投げて、その Issue の流れを止める（runIssue の呼び元が受け止めて、結果に載せる）
 class MainCheckoutChanged extends Error {
-  constructor(label, changes) {
+  // pr: その段階の返り値が PR の番号を持っていたとき（実装の段階が決まりに反して PR まで作った回など）。まだ issuePr に登録される前に投げるので、ここで持つ
+  constructor(label, changes, pr = null) {
     super(`段階 ${label} の終わりに、ユーザーのメインのチェックアウトの追跡ファイルに、段階の始めになかった差分が見つかった（#1229）`)
     this.stage = label.split(':')[0]
     this.changes = changes
+    this.pr = Number.isInteger(pr) ? pr : null
   }
   get question() {
-    return `${this.message}。段階の失敗として止めた。自動では戻していない（人の作業中の変更かもしれないため）。差分を確かめて、エージェントの書き込みなら戻してほしい（\`git -C <ルート> status\`・\`git restore\`）。原因の候補: PowerShell から .NET の API（\`[IO.File]::WriteAllText\` など）に相対パスを渡した（相対パスはメインのチェックアウトで解かれる）。worktree には直しが残っているので、確かめてから resume で続けられる。\n差分（段階の終わりの \`git status --porcelain --untracked-files=no\` の、始めになかった行）:\n${this.changes}`
+    // 続け方は段階で違う。resume は PR を前提にするので、実装の段階（PR がまだない、または番号が登録される前）は別の案内にする
+    let next
+    if (this.stage === 'implement') {
+      next = this.pr != null
+        ? `実装の段階が PR #${this.pr} まで作っていた（決まりに反する）。worktree とブランチに実装が残っているので、差分を確かめてから、PR #${this.pr} を resume で CI から続けられる`
+        : 'PR はまだない。worktree とブランチに実装が残っているので、差分を確かめてから、この Issue をもう一度流す（PR を作る段階からやり直せるかは、worktree の状態を見て決める）'
+    } else if (this.stage === 'merge' || this.stage === 'stack-merge') {
+      next = 'マージの段階の返り値で見つかった。マージ・push が済んだかは PR の状態で確かめる（マージ済みなら何もしなくてよい。まだなら、差分を確かめてから resume で続けられる）'
+    } else {
+      next = 'worktree には直しが残っているので、確かめてから resume で続けられる'
+    }
+    return `${this.message}。段階の失敗として止めた。自動では戻していない（人の作業中の変更かもしれないため）。差分を確かめて、エージェントの書き込みなら戻してほしい（\`git -C <ルート> status\`・\`git restore\`）。原因の候補: PowerShell から .NET の API（\`[IO.File]::WriteAllText\` など）に相対パスを渡した（相対パスはメインのチェックアウトで解かれる）。ほかに、段階の途中で人が変えたファイルや、並列に動くほかの流れが書き換えたファイルも「始めになかった行」になる（検出の限界。下の差分がこの段階のエージェントの書き込みとは限らない）。${next}。\n差分（段階の終わりの \`git status --porcelain --untracked-files=no\` の、始めになかった行）:\n${this.changes}`
   }
 }
 // 見つかった差分の記録（バッチの最後の結果の mainCheckoutAlerts に載せる）。JS はシングルスレッドなので、並列の鎖から push してよい
@@ -199,8 +212,8 @@ const mainCheckoutAlerts = []
 function guardMainCheckout(r, label) {
   const changes = dirtyMainCheckout(r)
   if (!changes) return
-  const e = new MainCheckoutChanged(label, changes)
-  mainCheckoutAlerts.push({ ...stallTarget(label), stage: e.stage, label, changes })
+  const e = new MainCheckoutChanged(label, changes, r?.pr)
+  mainCheckoutAlerts.push({ ...stallTarget(label), stage: e.stage, label, changes, ...(e.pr != null ? { openedPr: e.pr } : {}) })
   log(`段階 ${label}: メインのチェックアウトの追跡ファイルに差分が見つかった。この段階の失敗として止める（戻さない）: ${changes.split('\n')[0]}`)
   throw e
 }
@@ -691,7 +704,7 @@ const MERGE_MAIN_SCHEMA = withMainCheckoutGuard(withGradlePending({
 }))
 
 // マージの段階は手元で Gradle を動かさない（#985）ので、Gradle の終わり・過負荷・起動の失敗の項目はない
-const MERGE_SCHEMA = {
+const MERGE_SCHEMA = withMainCheckoutGuard({
   type: 'object',
   properties: {
     status: { type: 'string', enum: ['merged', 'needs_human'] },
@@ -703,7 +716,7 @@ const MERGE_SCHEMA = {
     stackMergeOutcome: { type: ['string', 'null'], enum: ['merged', 'permission_denied', 'github_rejected', null], description: 'スタックのマージ（`gh stack merge`）の段階だけ: merged（全段が MERGED になった）、permission_denied（ツールの権限の判定で拒否された）、github_rejected（GitHub が断った、または全段が MERGED にならなかった）。手順 4 まで進まなかったら null' },
   },
   required: ['status', 'reason', 'failedStep'],
-}
+})
 
 // スタックの判定（#936）。読むだけの段階が返す。スタックでなければ stackNumber=null・members=[]
 const STACK_SCHEMA = {
@@ -1538,6 +1551,8 @@ function mergePrompt(info, impl, note) {
    CI の待ちには、下の「CI の待ちの上限」を当てる。待ちをあきらめたら、マージせず status=needs_human・failedStep=ci で、理由に「CI が終わる前に待ちの上限（または接続の失敗）で待つのをやめた」と、まだ終わっていないチェックと run の ID を書く（このスクリプトが別の段階で CI を確かめ直す）。
 4. マージの前に \`gh api repos/${REPO}/pulls/${impl.pr} --jq '{base: .base.ref, stack: .stack}'\` を確かめる。stack が null でないか、base が main でなければ（実装の後でスタックに積まれた、など。#936）、\`gh pr merge\` を実行せず status=needs_human・failedStep=merge で「スタックの PR になっている」と返す。続けて、もう 1 回 ${labelCheckStep(impl.pr, 'マージせず')}（手順 3 の CI の待ちの間に付いたもの）。${prTitleStep([impl.pr])}。そのうえで \`gh pr merge ${impl.pr} --squash --delete-branch --subject "<確かめたタイトル> (#${impl.pr})"\` でマージする（件名を固定する。#1168）。「base branch policy prohibits the merge」で断られたら、\`gh pr view ${impl.pr} --json mergeStateStatus,statusCheckRollup\` で理由を確かめ、CI の待ちが理由なら 3 からもう1回やり直す。2回目も断られたら status=needs_human・failedStep=merge で理由を返す。マージできたら status=merged・failedStep=null。
 
+${MAIN_CHECKOUT_RULES}
+
 ${ciWaitRules(impl.pr, 'マージせずに返す（手順 3）。')}`
 }
 
@@ -1896,6 +1911,8 @@ function stackMergePrompt(info, impl, note, plan) {
    - ツールの権限の判定で拒否された（コマンドが実行されなかった）ら、ほかの手段を試さず、status=needs_human・failedStep=merge・stackMergeOutcome=permission_denied で返す。reason には、確かめた事実（この木の先頭のコミット、各段の CI の run の ID と結果）を書く。
    - GitHub が断ったら（rebase が要る、チェックが終わっていない、など）、メッセージを確かめる。CI の待ちが理由なら 3 からもう 1 回だけやり直す。それ以外（rebase が要る、など）は、rebase も force push もせず、status=needs_human・failedStep=merge・stackMergeOutcome=github_rejected で、メッセージを理由に書く。
    - 通ったら、マージは非同期なので、全段（${prs}）の \`gh pr view <n> --json state,mergeCommit\` が MERGED になるまで、最大 10 分、\`gh pr checks ${impl.pr} --watch --interval 30\` を挟むなどで間を空けて取り直す。全段が MERGED なら status=merged・failedStep=null・stackMergeOutcome=merged。ならなければ status=needs_human・failedStep=merge・stackMergeOutcome=github_rejected で、各段の状態を理由に書く。
+
+${MAIN_CHECKOUT_RULES}
 
 ${ciWaitRules('<n>', 'マージせずに返す（手順 3）。')}
 
@@ -2515,7 +2532,7 @@ const results = await parallel(infos.map(info => async () => {
   } catch (e) {
     // メインのチェックアウトの書き換え（#1229）は、段階の失敗として止め、question で人に知らせる（戻さない）
     r = e instanceof MainCheckoutChanged
-      ? { issue: info.number, status: 'failed', pr: issuePr.get(info.number) ?? null, reason: e.message, question: e.question, mainCheckoutDirty: e.changes, stage: e.stage }
+      ? { issue: info.number, status: 'failed', pr: issuePr.get(info.number) ?? e.pr ?? null, reason: e.message, question: e.question, mainCheckoutDirty: e.changes, stage: e.stage }
       : { issue: info.number, status: 'failed', reason: String(e) }
   }
   // 結果を返さなかった段階（#953）。PR の番号しか分からない段階（取り込み・マージなど）も、PR で結び付ける
