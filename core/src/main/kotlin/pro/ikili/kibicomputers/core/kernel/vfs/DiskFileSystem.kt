@@ -34,8 +34,11 @@ import java.util.concurrent.TimeUnit
  *   管理用のファイルはない。外で直接編集したものは、すぐに見える
  * - 名前の規則は [DiskNames]（Windows で使えない名前は、どの OS でも `INVAL`。大文字小文字だけ違う名前は同じ名前）
  *   名前を引くときと一覧は同じ規則で選ぶ（大文字小文字だけ違う名前がホストに2つあれば、名前の順で先の見せるもの。[findChild]）
- * - シンボリックリンク・ジャンクションなど、普通のファイル・ディレクトリ以外のホストのものは、無いものとして扱う（一覧に出さない）。
- *   パスは根から1段ずつ確かめるので、途中にリンクを置かれてもディスクの外へは出ない
+ * - シンボリックリンク・ジャンクションなど、普通のファイル・ディレクトリ以外のホストのものは、無いものとして扱う（一覧に出さず、
+ *   たどらず、数えない。[isShown]）。Windows のジャンクションのほか、OneDrive などの reparse point のディレクトリも見せない（#1225）。
+ *   根（ディスクのディレクトリ自身）だけは対象外で、リンクをたどる（ADR 1199）。
+ *   パスは名前を引くときに根から1段ずつ確かめるので、その時点で途中にあるリンクからはディスクの外へ出ない。
+ *   一度引いた node の操作は、最後の段だけを確かめる（途中の段を後から外で差し替えた場合は ADR 1199 の対象外）
  * - node は、マウントのたびに 1（根）から、初めて見たときに割り当てる（使い回さない）。名前を変えても変わらない。
  *   外で消されたら `STALE`
  * - 容量: 普通のファイルの大きさの合計＋項目（根を除く）1つあたり [ENTRY_COST] バイト（[DiskQuota]）。マウントのときに木をたどって数え、
@@ -482,7 +485,10 @@ internal class DiskFileSystem private constructor(
         return p
     }
 
-    /** 属性（リンクをたどらない）。ない・普通のファイルとディレクトリ以外なら `null` */
+    /**
+     * 属性（リンクをたどらない）。ない・見せないもの（[isShown] でないもの）なら `null`。
+     * 根（[root]）だけは、ディレクトリなら見せる（根は `toRealPath` 済みで、OneDrive の下などの reparse point でもよい。#1225）
+     */
     private fun attrsOf(path: Path): BasicFileAttributes? {
         val attrs = try {
             Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
@@ -494,7 +500,7 @@ internal class DiskFileSystem private constructor(
             // 途中が普通のファイル（ENOTDIR）・名前として不正など
             return null
         }
-        return if (attrs.isRegularFile || attrs.isDirectory) attrs else null
+        return if (isVisible(attrs, isRoot = path == root)) attrs else null
     }
 
     private fun typeOf(attrs: BasicFileAttributes): FileType = if (attrs.isDirectory) FileType.DIRECTORY else FileType.REGULAR_FILE
@@ -616,7 +622,7 @@ internal class DiskFileSystem private constructor(
     }
 
     /**
-     * ディレクトリの中身のうち、見せるもの（使える名前の、普通のファイルとディレクトリ）を名前の順に。
+     * ディレクトリの中身のうち、見せるもの（使える名前の、普通のファイルとディレクトリ。[isShown]）を名前の順に。
      * 大文字小文字だけ違う名前が2つあれば（Linux のホストで外から置いたもの）、名前の順で先のものだけ
      */
     private fun listVisible(segments: List<String>): List<Pair<String, BasicFileAttributes>> = host {
@@ -915,6 +921,17 @@ internal class DiskFileSystem private constructor(
         const val ENTRY_COST: Long = 256
 
         /**
+         * 根より下の項目を見せるか（#1225）: 普通のファイルとディレクトリだけで、`isOther` のものは見せない。
+         * Windows のジャンクション（と OneDrive などのほかの reparse point のディレクトリ）は、リンクをたどらずに読むと
+         * `isDirectory` と `isOther` が両方真になるので、`isOther` で外す（reparse point のファイルは、もともと `isRegularFile` が偽）。
+         * 引くとき（[attrsOf]）と数え直し（[countHost]）が同じ判定を使う。ホストに依存しないテストのために companion に置く
+         */
+        fun isShown(attrs: BasicFileAttributes): Boolean = !attrs.isOther && (attrs.isRegularFile || attrs.isDirectory)
+
+        /** [isShown] に、根だけの例外（根は `toRealPath` 済みで、OneDrive の下などの reparse point でもディレクトリなら見せる）を足したもの */
+        fun isVisible(attrs: BasicFileAttributes, isRoot: Boolean): Boolean = isShown(attrs) || (isRoot && attrs.isDirectory)
+
+        /**
          * [root] をディスクとして開く（なければ作る）。木をたどって使用量を数えるので、カーネルロックの外・起動用のスレッドから呼ぶ。
          * 同じディレクトリの前の持ち主（ほかの [DiskFileSystem]）は、この時点で古い世代になり、その後の操作は `IO`。
          *
@@ -958,7 +975,8 @@ internal class DiskFileSystem private constructor(
 
     /**
      * 木をたどって使用量を数え直す（#607）。数えるのは一覧（[listVisible]）と同じ規則（[pickVisible]）で見せる項目だけで、
-     * 見せないもの（使えない名前、普通のファイル・ディレクトリ以外、大文字小文字だけ違う名前で隠れた側）の下はたどらない。
+     * 見せないもの（使えない名前、普通のファイル・ディレクトリ以外（ジャンクションなど [isShown] でないもの）、
+     * 大文字小文字だけ違う名前で隠れた側）の下はたどらない。
      *
      * 1ディレクトリずつ深さ1の [Files.walkFileTree] で名前と属性を集める。Windows のホストでは、ディレクトリの列挙で得た属性を
      * そのまま使うので、項目ごとに属性を読み直さない（[visibleEntries] の項目ごとの読み取りは、4,096 項目で約 20 倍遅かった）。
@@ -985,7 +1003,7 @@ internal class DiskFileSystem private constructor(
             val found = listWithAttrs(dir) ?: continue
             val children = pickVisible(ArrayList(found.keys)) { name ->
                 val attrs = found[name]
-                if (attrs != null && DiskNames.isValid(name) && (attrs.isRegularFile || attrs.isDirectory)) attrs else null
+                if (attrs != null && DiskNames.isValid(name) && isShown(attrs)) attrs else null
             }
             for ((name, attrs) in children) {
                 entries++

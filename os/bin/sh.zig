@@ -116,6 +116,8 @@ pub fn main() u8 {
         const fg = kibi.tty.getForeground(io.STDIN) catch 0;
         if (fg == 0) kibi.tty.setForeground(io.STDIN, process.selfPid()) catch {};
     }
+    // 会話的なら、`$HOME/.profile` を読む（#1186）。履歴のファイルの場所（`HISTFILE`）を変えられるよう、履歴を読む前に
+    if (state.interactive) builtins.runProfile();
     // 行の編集・補完・履歴（#102）は、標準入力と標準エラー出力が TTY のときだけ
     const edit = state.interactive and kibi.tty.isTty(io.STDIN) and kibi.tty.isTty(io.STDERR);
     if (edit) history.load();

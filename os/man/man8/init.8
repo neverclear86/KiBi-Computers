@@ -10,15 +10,18 @@ init - the first process
 
 ## DESCRIPTION
 
-init is started first when the computer boots (pid 1). It reads `/etc/inittab`, runs the `run` entries one by one, starts the `daemon` and `respawn` entries, and then starts the console shell in the foreground. A shell or `respawn` program that ends is started again.
+init is started first when the computer boots (pid 1). It reads `/home/etc/inittab` (your settings on the hard disk) if there is one, otherwise `/etc/inittab`. It runs the `run` entries one by one, starts the `daemon` and `respawn` entries, and then starts the console shell in the foreground. A shell or `respawn` program that ends is started again.
 
-Without `/etc/inittab`, init starts `/bin/sh` only.
+Without either file, init starts `/bin/sh` only.
 
-Programs get `PATH=/bin:/sbin`, `HOME=/` and, when the computer knows it, `LANG` set to the language of the player who turned it on. `env` lines in `/etc/inittab` override them.
+If `/home/etc/inittab` cannot be used, init writes one warning line and starts from `/etc/inittab` instead, so a broken setting never leaves the computer unable to start. It cannot be used when it cannot be read, has an error in it, has no `shell` and no `respawn` entry, none of its `shell` and `respawn` programs can be started, or they all exit within 10 seconds. Fix or remove the file from the shell that starts.
+
+Programs get `PATH=/bin:/sbin:/home/bin`, `HOME=/` and, when the computer knows it, `LANG` set to the language of the player who turned it on. `env` lines in the inittab override them.
 
 ## FILES
 
-- `/etc/inittab`: what to start at boot
+- `/home/etc/inittab`: your settings; used instead of `/etc/inittab` when it exists and works
+- `/etc/inittab`: what to start at boot (part of the standard OS; read-only)
 
 ## SEE ALSO
 

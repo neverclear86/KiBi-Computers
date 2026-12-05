@@ -626,6 +626,26 @@ fn dot(args: []const []const u8) Error!u8 {
     return state.status;
 }
 
+/// `$HOME/.profile` のパスを書く領域（会話的なシェルの起動時に 1 回だけ使う）
+var profile_buf: [fs.MAX_PATH]u8 = undefined;
+
+/// 会話的なシェルの起動時に、`$HOME/.profile` があれば `.` と同じように読んで動かす（#1186。`export LANG=...` などが効く）。
+/// `HOME` がない・ファイルがない（普通のファイルでない）ときは何もしない。終わったら `$?` を 0 に戻す
+pub fn runProfile() void {
+    const home = vars.get("HOME") orelse return;
+    if (home.len == 0) return;
+    const suffix = "/.profile";
+    var tmp: [fs.MAX_PATH]u8 = undefined;
+    if (home.len + suffix.len > tmp.len) return;
+    @memcpy(tmp[0..home.len], home);
+    @memcpy(tmp[home.len..][0..suffix.len], suffix);
+    const path = fs.absolute(&profile_buf, tmp[0 .. home.len + suffix.len]) catch return;
+    const st = fs.stat(path) catch return;
+    if (st.kind != .file) return;
+    _ = dot(&.{path}) catch |e| exec.handleTopError(e);
+    state.status = 0;
+}
+
 fn wait(args: []const []const u8) Error!u8 {
     var pids = mem.List(u32).init(&mem.ast);
     for (args) |a| {

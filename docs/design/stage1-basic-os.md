@@ -51,7 +51,7 @@ KiBi のコンピューターは、Minecraft の中のブロック（ケース�
 - コマンド 45　足りない小物あり（済） <!-- check: os-bin-commands=45 -->
 - vi・nano・man（済）
 - lua.wasm（済）
-- 利用者の設定　決定 8（なし）
+- 利用者の設定　決定 8（済。#1186）
 - ネット・パッケージ　#111 #112（なし）
 
 **ABI 層（土台の上の薄い層）**
@@ -149,7 +149,7 @@ KiBi のコンピューターは、Minecraft の中のブロック（ケース�
 
 - ケースは 3 ティア（BASIC・ADVANCED・SUPERIOR）。スロットは CPU・MEMORY・STORAGE・BOOT・EXPANSION で、前の 4 つがないと `MISSING_PARTS` で起動しない。BASIC の STORAGE は 1 スロット。部品は今、仮の `creative_*` だけ。
 - 起動の候補は「スロット順のディスク → `image:os`」で、`/sbin/init` のある最初のものが勝つ。起動部品は**デバイスにしない**。ケースでは「優先する起動ディスク」のデータだけを持つ（0099）。プログラムだけで起動するのは、ドローン・マイコン用。
-- 根が読み取り専用（`image:os`）なら、最初の HDD を `/home` にする仮の経路がある（0461）。
+- 根が読み取り専用（`image:os`）なら、最初の HDD を `/home` にする。これが既定の形で、利用者の設定は `/home` に置く（0461。#1186 で「仮」を外した）。
 - init の決まり（0049・0661・0635・0306）:
   - pid 1 で、argv は固定、cwd は `/`、環境は空か `LANG` 1 つ。
   - init が終わると、マシンは `STOPPED` になる。
@@ -407,7 +407,7 @@ KiBi のコンピューターは、Minecraft の中のブロック（ケース�
 - **sh**（0101・0102）:
   - POSIX sh の主要部分: パイプ・リダイレクト・ヒアドキュメント・制御構文・関数・`$(…)`・`$((…))`・`set -e` ほか・`#!`。
   - fork がないので、サブシェルは子の sh。
-  - 行編集は Emacs 風で、補完がある。履歴は `~/.sh_history`。起動のときに読む設定ファイル（`.profile`）は、ない。
+  - 行編集は Emacs 風で、補完がある。履歴は `~/.sh_history`。対話型で起動すると `$HOME/.profile` を読む（#1186）。
 - **コマンド 45 本**: <!-- check: os-bin-commands=45 -->
   - ファイル: `cat cp ls mkdir mv rm rmdir touch du head tail wc grep sort uniq tee basename dirname which` <!-- check: os-bin-command-names=cat,cp,ls,mkdir,mv,rm,rmdir,touch,du,head,tail,wc,grep,sort,uniq,tee,basename,dirname,which -->
   - シェルまわり: `echo true false env printenv xargs sleep seq yes date clear pwd kill` <!-- check: os-bin-command-names=echo,true,false,env,printenv,xargs,sleep,seq,yes,date,clear,pwd,kill -->
@@ -421,7 +421,7 @@ KiBi のコンピューターは、Minecraft の中のブロック（ケース�
 
 **足りないもの**
 
-- **利用者の設定の置き場**。→ 決定 8
+- **利用者の設定の置き場**。→ 決定 8（実装済み: `/home/etc/inittab`・`~/.profile`・`/home/bin`。ADR 0100・0101・0461 の追記）
 - **小物のコマンド**: `find`・`cut`・`tr`・`diff`・`less`・`stat`・`tail -f` など。ADR 0108 は、存在しない `cut` を例に出している。→ 決定 12
 - nano と vi が部品を**写しで**共有していて、直しが 2 か所に要る（#619・#623・#837）。
 - 次のことが書かれていない。→ 決定 12・決定 13
@@ -547,6 +547,7 @@ KiBi のコンピューターは、Minecraft の中のブロック（ケース�
 | **A 薄い形（推奨）** | ・OS の本体は、いつも同梱イメージ（読み取り専用・全マシン共有）。<br>・利用者の設定は HDD（`/home`）に置く。<br>・init は `/home/etc/inittab` があればそちらを読み、sh は `$HOME/.profile` を読む（userland だけの変更）。<br>・利用者のコマンドは `/home/bin` に置き、`PATH` に足す。 | ・容量の問題がない。<br>・MOD を更新すると OS も新しくなる。<br>・古いバイナリが残らない。<br>・壊しても、設定を消せば戻る。<br>・1,000 台はイメージの共有のまま。<br>・ABI も保存形式も変えない。 | ・OS の本体を書き換えられない（CC の `/rom` に近い）。<br>・OS を丸ごと差し替えたい人は、自分の `/sbin/init` を入れたディスクで起動する（今の起動の順でできる）。 |
 | B 全部を写す | `install` がイメージを HDD に写し、HDD を根にする（OpenComputers 型）。 | ・OS の全部を書き換えられる。 | ・ティア 1 の容量（#251 の仮の値）を見直す必要がある。<br>・`/sbin/init` を最後に書く工夫が要る。<br>・救出の手順（起動の候補の選び方）が要る。<br>・更新の手順（イメージを読み取り専用でつなぐ口）が要る。<br>・ABI の互換（#243）が、インストールの時点から縛られる。 |
 
+- **決定（2026-12-05、オーナー）: A。実装は #1186**（`/home/etc/inittab` を先に読み、使えなければ警告を 1 行書いて `/etc/inittab` で起こし直す。`$HOME/.profile`。既定の `PATH` は `/bin:/sbin:/home/bin`）。ADR は 0100・0101・0461 の追記。
 - 推奨は **A をステージ1に入れ、B（フロッピーからのインストール #107・#145）はステージ2 で、A の上に重ねるか決める**こと。
 - A は起動の順（0049・0099・0461）を変えない。0461 の「仮」は「既定の形」に書き換える。
 

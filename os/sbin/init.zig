@@ -1,6 +1,9 @@
 //! `/sbin/init`（#100）: 標準 OS の最初のプロセス（pid 1）。
 //!
-//! 1. `/etc/inittab` を読む（なければ既定。書式は下と docs/adr/0100-sbin-init.md）
+//! 1. `/home/etc/inittab`（利用者の設定。HDD。#1186）があればそれを、なければ `/etc/inittab` を読む（それもなければ既定。
+//!    書式は下と docs/adr/0100-sbin-init.md）。利用者の設定が読めない・書式の誤りがある・`shell` も `respawn` もない・
+//!    起こした `shell`・`respawn` が 1 つも動かない（起こせない）か、全部が 10 秒未満で終わったときは、警告を 1 行書いて
+//!    `/etc/inittab` で起こし直す（救出）
 //! 2. `run` の行を書いた順に、1つずつ終わるまで待って動かす（起動時の準備）
 //! 3. `daemon`・`respawn` の行を後ろで起こす（標準入力は渡さない。出力はコンソール）
 //! 4. コンソールの TTY を初期化して（cooked に戻す）、`shell` の行のシェルをログインなしで前景に起こす。
@@ -17,11 +20,12 @@
 //! shell /bin/sh arg...      # コンソールのシェル（1 つだけ）。終わったら起こし直す
 //! ```
 //!
-//! 子の既定の環境変数は `PATH=/bin:/sbin`・`HOME=/` と、カーネルが init に渡した `LANG`（電源を入れたプレイヤーの言語。
+//! 子の既定の環境変数は `PATH=/bin:/sbin:/home/bin`・`HOME=/` と、カーネルが init に渡した `LANG`（電源を入れたプレイヤーの言語。
 //! #661、ADR 0661）。init 自身の環境変数のうち、子に渡すのは `LANG` だけ（空なら渡さない）。inittab の `env` が後から勝つ。
 //!
 //! `env` はファイル全体を読んでから子を起こすので、書いた位置に関わらず全部の子に効く（同じ名前は後の行が勝つ）。
-//! inittab がない・読めないときは `shell /bin/sh` だけの既定で動く。inittab があって `shell` がなければ、シェルを起こさない。
+//! `/etc/inittab` がない・読めないときは `shell /bin/sh` だけの既定で動く。`/etc/inittab` があって `shell` がなければ、シェルを起こさない
+//! （利用者の `/home/etc/inittab` は、`shell` も `respawn` もなければ救出する）。
 //! 動かす子も起こし直す予定もなくなったら、init は終わる（マシンが止まる）。
 const kibi = @import("kibi");
 const io = kibi.io;
@@ -32,6 +36,8 @@ const wasi = kibi.wasi;
 
 /// 設定ファイルのパス
 const INITTAB = "/etc/inittab";
+/// 利用者の設定ファイルのパス（HDD の `/home`。あれば [INITTAB] より先に読む。#1186）
+const USER_INITTAB = "/home/etc/inittab";
 /// 既定のシェル
 const DEFAULT_SHELL = "/bin/sh";
 /// 設定ファイルの大きさの上限（バイト）
@@ -45,6 +51,9 @@ const MAX_ENV = 32;
 /// これより短い間に終わった子は、起こし直す前に [RESPAWN_DELAY_NS] おく（すぐ落ちる子で回り続けないため）
 const MIN_UPTIME_NS: u64 = 1_000_000_000;
 const RESPAWN_DELAY_NS: u64 = 1_000_000_000;
+/// 利用者の設定の救出（[needsRescue]）で「すぐ終わった」とみなす長さ。子の読み込みの後から数える。
+/// 負荷で子の起動・終わりが遅れても `shell /bin/true` のような設定を取りこぼさないよう、[MIN_UPTIME_NS] より長くとる（#1186）
+const RESCUE_UPTIME_NS: u64 = 10_000_000_000;
 
 const Kind = enum { run, daemon, respawn, shell };
 
@@ -53,10 +62,12 @@ const Entry = struct {
     /// argv（`argv[0]` は実行ファイルのパス）
     argv: []const []const u8,
     child: ?process.Child = null,
-    /// 起こした時刻（単調な時計）
+    /// 起こした時刻（単調な時計）。spawn が子の読み込み（とコンパイル）を終えて返った後の時刻
     started_ns: u64 = 0,
     /// 起こし直す時刻。null なら予定なし
     restart_at: ?u64 = null,
+    /// 最後の終わり方が [RESCUE_UPTIME_NS] より短かったか（利用者の設定の救出に使う。#1186）
+    short_life: bool = false,
 };
 
 var conf_buf: [MAX_CONF]u8 = undefined;
@@ -66,34 +77,82 @@ var entries: [MAX_ENTRIES]Entry = undefined;
 var entries_len: usize = 0;
 var env: [MAX_ENV]process.EnvEntry = undefined;
 var env_len: usize = 0;
+/// 利用者の設定（[USER_INITTAB]）で動いているか。動かせなければ [rescue] で [INITTAB] に切り替える
+var user_config = false;
+/// 利用者の設定を読んでいる間に見つけた、最初の書式の誤り（救出の警告に書く。空なら誤りはない）
+var user_warn_line: usize = 0;
+var user_warn_what: []const u8 = "";
 
 const default_shell_argv = [_][]const u8{DEFAULT_SHELL};
 
 pub fn main() u8 {
-    _ = setEnv("PATH", "/bin:/sbin");
+    setDefaultEnv();
+    // コンソールの TTY は再起動をまたいで残るので、前の起動のモードを戻す
+    resetTty();
+    loadConfig();
+    startAll();
+    return supervise();
+}
+
+/// `run` を順に動かし、ほかの項目を起こす
+fn startAll() void {
+    for (entries[0..entries_len]) |*e| {
+        if (e.kind == .run) runOnce(e);
+    }
+    for (entries[0..entries_len]) |*e| {
+        if (e.kind != .run) start(e);
+    }
+}
+
+fn setDefaultEnv() void {
+    env_len = 0;
+    _ = setEnv("PATH", kibi.cli.DEFAULT_PATH);
     _ = setEnv("HOME", "/");
     // カーネルが渡した OS の既定の言語（#661）。inittab の `env LANG=` が後から置き換える
     if (process.getenv("LANG")) |lang| {
         if (lang.len > 0) _ = setEnv("LANG", lang);
     }
-    // コンソールの TTY は再起動をまたいで残るので、前の起動のモードを戻す
-    resetTty();
-    loadConfig();
-
-    for (entries[0..entries_len]) |*e| {
-        if (e.kind == .run) runOnce(e);
-    }
-    const now = monotonic();
-    for (entries[0..entries_len]) |*e| {
-        if (e.kind != .run) start(e, now);
-    }
-    return supervise();
 }
 
 // ---- 設定 ----
 
+/// 利用者の設定があって動かせそうならそれを、そうでなければ `/etc/inittab` を読む
 fn loadConfig() void {
-    const n = readConfig() catch |e| {
+    if (!loadUserConfig()) loadSystemConfig();
+}
+
+/// 読んだ設定を捨てて、読む前に戻す（[rescue] と、利用者の設定を使わないとき）
+fn resetConfig() void {
+    entries_len = 0;
+    words_len = 0;
+    user_config = false;
+    setDefaultEnv();
+}
+
+/// 利用者の設定を読む。使えるなら true。なければ（`/home` が付いていない・ファイルがない）何も言わずに false。
+/// あっても読めない・書式の誤りがある・動かすもの（`shell`・`respawn`）がないときは、警告を 1 行書いて false（#1186）
+fn loadUserConfig() bool {
+    const n = readConfig(USER_INITTAB) catch |e| {
+        if (e != error.NOENT and e != error.NOTDIR) rescueWarn(0, kibi.errno.name(e));
+        return false;
+    };
+    user_warn_what = "";
+    user_config = true;
+    parse(conf_buf[0..n]);
+    if (user_warn_what.len > 0) {
+        rescueWarn(user_warn_line, user_warn_what);
+    } else if (!hasKeeper(false)) {
+        rescueWarn(0, "no shell or respawn entry");
+    } else {
+        return true;
+    }
+    resetConfig();
+    return false;
+}
+
+/// `/etc/inittab` を読む。なければ（読めなくても）`shell /bin/sh` だけの既定
+fn loadSystemConfig() void {
+    const n = readConfig(INITTAB) catch |e| {
         if (e != error.NOENT) {
             say3("init: ", INITTAB, ": ");
             say2(kibi.errno.name(e), "; using the default\n");
@@ -104,8 +163,54 @@ fn loadConfig() void {
     parse(conf_buf[0..n]);
 }
 
-fn readConfig() kibi.Error!usize {
-    const fd = try fs.open(INITTAB, .{});
+/// 利用者の設定を使えないと書く（1 行）。[line] が 0 でなければ、その行の誤り
+fn rescueWarn(line: usize, what: []const u8) void {
+    var b: [20]u8 = undefined;
+    say2("init: ", USER_INITTAB);
+    if (line > 0) say2(":", io.formatUnsigned(&b, line));
+    say3(": ", what, "; using ");
+    say2(INITTAB, "\n");
+}
+
+/// 動かすもの（`shell`・`respawn`）があるか。[running] なら、今動いている（か、起こし直す予定がある）ものだけ数える
+fn hasKeeper(running: bool) bool {
+    for (entries[0..entries_len]) |e| {
+        if (e.kind != .shell and e.kind != .respawn) continue;
+        if (!running or e.child != null or e.restart_at != null) return true;
+    }
+    return false;
+}
+
+/// 利用者の設定の救出が要るか。`shell`・`respawn` が 1 つも動いておらず、起こし直す予定のものも、
+/// 直前に [RESCUE_UPTIME_NS]（10 秒）未満で終わったものだけのとき（`shell /bin/true` のような設定）。
+/// それ以上動いてから終わったものが 1 つでもあれば、普通に終わっただけなので救出しない
+fn needsRescue() bool {
+    for (entries[0..entries_len]) |e| {
+        if (e.kind != .shell and e.kind != .respawn) continue;
+        if (e.child != null) return false;
+        if (e.restart_at != null and !e.short_life) return false;
+    }
+    return true;
+}
+
+/// 利用者の設定で起こした `shell`・`respawn` が 1 つも動かない（プログラムがない・全部がすぐ終わる、など）とき、
+/// 動いている子を止めて、`/etc/inittab` で起こし直す
+fn rescue(reason: []const u8) void {
+    for (entries[0..entries_len]) |*e| {
+        if (e.child) |c| {
+            c.kill(.kill) catch {};
+            c.release();
+            e.child = null;
+        }
+    }
+    rescueWarn(0, reason);
+    resetConfig();
+    loadSystemConfig();
+    startAll();
+}
+
+fn readConfig(path: []const u8) kibi.Error!usize {
+    const fd = try fs.open(path, .{});
     defer io.close(fd) catch {};
     const n = try io.readAll(fd, &conf_buf);
     if (n == conf_buf.len) {
@@ -312,12 +417,13 @@ fn runOnce(e: *Entry) void {
 }
 
 /// `daemon`・`respawn`・`shell` の項目を起こす
-fn start(e: *Entry, now: u64) void {
+fn start(e: *Entry) void {
     e.restart_at = null;
     if (e.kind == .shell) resetTty();
     const child = spawn(e, e.kind != .shell) orelse return;
     e.child = child;
-    e.started_ns = now;
+    // spawn は子の読み込み（とコンパイル）を待ってから返るので、その後から数える（読み込みが遅くても、すぐ終わる子をすぐとみなす）
+    e.started_ns = monotonic();
     if (e.kind == .shell) setForeground(child.pid());
 }
 
@@ -345,9 +451,14 @@ fn supervise() u8 {
     var subs: [MAX_ENTRIES + 1]wasi.Subscription = undefined;
     var events: [MAX_ENTRIES + 1]wasi.Event = undefined;
     while (true) {
+        // 利用者の設定の `shell`・`respawn` が 1 つも動かない（起こせない・全部がすぐ終わる）なら、
+        // `/etc/inittab` で起こし直す（1 回だけ）
+        if (user_config and needsRescue()) {
+            rescue(if (hasKeeper(true)) "everything exited at once" else "nothing could be started");
+        }
         const now = monotonic();
         for (entries[0..entries_len]) |*e| {
-            if (e.restart_at) |at| if (at <= now) start(e, now);
+            if (e.restart_at) |at| if (at <= now) start(e);
         }
 
         var n: usize = 0;
@@ -403,7 +514,9 @@ fn reap(e: *Entry, now: u64) void {
     // マシンの停止・再起動で止められたときは起こし直さない
     if (status == .killed and status.killed == null) return;
     if (e.kind == .shell or e.kind == .respawn) {
-        e.restart_at = if (now -| e.started_ns < MIN_UPTIME_NS) now + RESPAWN_DELAY_NS else now;
+        const uptime = now -| e.started_ns;
+        e.short_life = uptime < RESCUE_UPTIME_NS;
+        e.restart_at = if (uptime < MIN_UPTIME_NS) now + RESPAWN_DELAY_NS else now;
     }
 }
 
@@ -414,6 +527,14 @@ fn monotonic() u64 {
 }
 
 fn warn(line_no: usize, what: []const u8) void {
+    if (user_config) {
+        // 利用者の設定は、1 つでも誤りがあれば使わない。警告は救出の 1 行にまとめる（最初の誤りだけ）
+        if (user_warn_what.len == 0) {
+            user_warn_line = line_no;
+            user_warn_what = what;
+        }
+        return;
+    }
     var b: [20]u8 = undefined;
     say3("init: ", INITTAB, ":");
     say3(io.formatUnsigned(&b, line_no), ": ", what);

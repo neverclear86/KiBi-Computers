@@ -15,8 +15,12 @@
 #
 # Without this file, init starts "shell /bin/sh" only.
 # With this file but no "shell" line, no shell is started.
+#
+# This file is part of the standard OS and is read-only. init reads
+# /home/etc/inittab (on the hard disk) first if it exists; copy this file there
+# to change it. If that file is broken, init warns and uses this one.
 
-env PATH=/bin:/sbin
+env PATH=/bin:/sbin:/home/bin
 env HOME=/home
 # Language of manual pages (man(1)). Unset means the language of the player
 # who turned the computer on (English if unknown). To always use English:

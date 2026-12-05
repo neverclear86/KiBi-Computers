@@ -82,7 +82,7 @@ fn commands(prefix: []const u8) void {
     for (vars.allFuncs()) |f| {
         if (!f.dead and startsWith(f.name, prefix)) push("", f.name, false);
     }
-    const path = vars.get("PATH") orelse "/bin:/sbin";
+    const path = vars.get("PATH") orelse kibi.cli.DEFAULT_PATH;
     var rest = path;
     while (true) {
         const end = util.indexOf(rest, ':') orelse rest.len;
