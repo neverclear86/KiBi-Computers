@@ -351,6 +351,17 @@ class ComputerCaseTest {
         }
     }
 
+    /**
+     * 起動の終わり（`Machine.endBoot`）が積んだ知らせを、ケースに届ける。`endBoot` は同じロックの中で
+     * 起動中の印を下ろしてから知らせ（`BootFailed`）を積むので、`!isBooting` を見ただけでは、まだ積まれて
+     * いないか、積まれても配られていない。ロックを取り直して `endBoot` の区間が終わったのを待ち、
+     * その後の 1 tick で配る（列の 1 台目は必ず配られる）
+     */
+    private fun deliverBootEndNotifications(machine: Machine) {
+        machine.lock.withLock { }
+        manager.tick()
+    }
+
     @Test
     fun `電源の状態は表のとおりに変わり、変わったら知らせる`() {
         var changes = 0
@@ -1247,11 +1258,13 @@ class ComputerCaseTest {
             tickUntil("起動の取り消しで止まらない") { !machine.isBooting }
             assertEquals(MachineState.STOPPED, machine.state)
             // 取り消した起動は失敗の知らせを出さない（ADR 1188 の E14「`stop` で取り消した起動」）
+            deliverBootEndNotifications(machine)
             assertNull(case.error, "取り消した起動を失敗として知らせた")
             assertTrue(managerErrors.isEmpty(), "$managerErrors")
             assertTrue(machine.boot(BootConfig.builder().addBootDisk("disk-a").build()), "止まった後は起動を受け付ける")
             machine.stop()
             tickUntil("2 回目の起動の取り消しで止まらない") { !machine.isBooting }
+            deliverBootEndNotifications(machine)
             assertNull(case.error, "2 回目の取り消しを失敗として知らせた")
         } finally {
             hold.close()
