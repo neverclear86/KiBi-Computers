@@ -250,7 +250,6 @@ object KeyboardGameTests {
         val typist = helper.makeMockServerPlayerInLevel()
         typist.moveTo(Vec3.atCenterOf(abs.west()))
         val flood = KeyboardSessions.open(flooder, abs, null) ?: throw GameTestAssertException("flooder should open a session")
-        val typing = KeyboardSessions.open(typist, abs, null) ?: throw GameTestAssertException("typist should open a session")
         // 同じ tick に送りすぎると、上限を超えた分は捨てる
         val big = packet(KeyboardEvent.Paste("y".repeat(KeyboardEventCodec.MAX_TEXT_BYTES)))
         // 予算の大きさはコンフィグの値（run/config のファイルで変わる）なので、組み込みの既定ではなく今の予算から数を決める
@@ -258,13 +257,63 @@ object KeyboardGameTests {
         var accepted = 0
         repeat(sent) { if (KeyboardSessions.receive(flooder, KeyboardInputPayload(flood.id, big)) > 0) accepted++ }
         helper.assertTrue(accepted in 1 until sent, "budget should accept some and reject the rest but accepted $accepted of $sent")
+        // セッションは同時に1人だけ（#1200）なので、交代してから、別の人の入力が通ることを見る
+        KeyboardSessions.closeFromClient(flooder, flood.id)
+        val typing = KeyboardSessions.open(typist, abs, null) ?: throw GameTestAssertException("typist should open a session")
         helper.assertTrue(KeyboardSessions.receive(typist, KeyboardInputPayload(typing.id, big)) > 0, "another player's input should still be accepted")
+        KeyboardSessions.closeFromClient(typist, typing.id)
         // 開き直しても、使い切った分は戻らない
         val reopened = KeyboardSessions.open(flooder, abs, null) ?: throw GameTestAssertException("flooder should reopen")
         helper.assertTrue(reopened.id != flood.id, "reopening should make a new session")
         helper.assertTrue(KeyboardSessions.receive(flooder, KeyboardInputPayload(reopened.id, big)) == -1, "reopening should not refill the budget")
         KeyboardSessions.loggedOut(flooder)
         KeyboardSessions.loggedOut(typist)
+        helper.succeed()
+    }
+
+    /**
+     * 同じキーボードのセッションを持てるのは、同時に 1 人だけ（#1200）。後から開こうとした人は開けず、持ち主のセッションは
+     * そのまま続く。持ち主が閉じる・離れる・ログアウトすると、次の人が開ける。自分で開き直すのは妨げない。
+     */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY)
+    fun keyboardAllowsOnlyOneSessionAtATime(helper: GameTestHelper) {
+        helper.setBlock(POS, KiBiBlocks.KEYBOARD.get())
+        val keyboard = helper.getBlockEntity<KeyboardBlockEntity>(POS)
+        val received = ArrayList<Typed>()
+        listen(keyboard, received)
+        val abs = helper.absolutePos(POS)
+        val first = helper.makeMockServerPlayerInLevel()
+        first.moveTo(Vec3.atCenterOf(abs.east()))
+        val second = helper.makeMockServerPlayerInLevel()
+        second.moveTo(Vec3.atCenterOf(abs.west()))
+        val data = packet(KeyboardEvent.Text("x"))
+
+        val held = KeyboardSessions.open(first, abs, null) ?: throw GameTestAssertException("the first player should open a session")
+        helper.assertTrue(KeyboardSessions.open(second, abs, null) == null, "a second player should not open a session while the keyboard is in use")
+        helper.assertTrue(KeyboardSessions.sessionOf(second) == null, "the refused player should have no session")
+        helper.assertTrue(KeyboardSessions.sessionOf(first)?.id == held.id, "the holder's session should stay")
+        helper.assertTrue(KeyboardSessions.receive(first, KeyboardInputPayload(held.id, data)) == 1, "the holder's input should still be accepted")
+        // 持ち主が自分で開き直すのは妨げない（新しい番号になる）
+        val reopened = KeyboardSessions.open(first, abs, null) ?: throw GameTestAssertException("the holder should reopen")
+        helper.assertTrue(reopened.id != held.id, "reopening should make a new session")
+        helper.assertTrue(KeyboardSessions.open(second, abs, null) == null, "the keyboard should still be in use after the holder reopens")
+        // 持ち主が閉じたら、次の人が開ける
+        KeyboardSessions.closeFromClient(first, reopened.id)
+        val taken = KeyboardSessions.open(second, abs, null) ?: throw GameTestAssertException("the second player should open once the keyboard is free")
+        helper.assertTrue(KeyboardSessions.open(first, abs, null) == null, "the first player should now be refused")
+        // 持ち主が離れたら、tick が閉じる前でも次の人が開ける
+        second.moveTo(Vec3.atCenterOf(abs).add(0.0, 0.0, 30.0))
+        first.moveTo(Vec3.atCenterOf(abs.east()))
+        val again = KeyboardSessions.open(first, abs, null) ?: throw GameTestAssertException("a holder who moved away should not block the keyboard")
+        helper.assertTrue(KeyboardSessions.sessionOf(second) == null, "the departed holder's session should be closed")
+        helper.assertTrue(KeyboardSessions.receive(second, KeyboardInputPayload(taken.id, data)) == -1, "the departed holder's input should be rejected")
+        // ログアウトしたら、次の人が開ける
+        KeyboardSessions.loggedOut(first)
+        second.moveTo(Vec3.atCenterOf(abs.west()))
+        helper.assertTrue(KeyboardSessions.open(second, abs, null) != null, "the keyboard should be free after the holder logs out")
+        helper.assertTrue(KeyboardSessions.receive(first, KeyboardInputPayload(again.id, data)) == -1, "the logged-out holder's input should be rejected")
+        KeyboardSessions.loggedOut(second)
         helper.succeed()
     }
 

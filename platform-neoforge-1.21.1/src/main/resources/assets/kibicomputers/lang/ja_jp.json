@@ -30,6 +30,7 @@
   "gui.kibicomputers.keyboard.hint": "キーボードで入力中 - Shift+Esc でやめる",
   "gui.kibicomputers.keyboard.close": "閉じる",
   "gui.kibicomputers.keyboard.no_screen": "このキーボードにつながった画面がありません",
+  "gui.kibicomputers.keyboard.in_use": "このキーボードは %s が使用中です",
   "item.kibicomputers.creative_cpu": "クリエイティブCPU",
   "item.kibicomputers.creative_memory": "クリエイティブRAM",
   "item.kibicomputers.creative_storage": "クリエイティブディスク",
