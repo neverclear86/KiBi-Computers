@@ -8,7 +8,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.FileStat
 import pro.ikili.kibicomputers.core.kernel.vfs.FileType
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenFile
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
-import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
+import pro.ikili.kibicomputers.core.kernel.vfs.PathTarget
 import pro.ikili.kibicomputers.core.kernel.vfs.fsError
 import pro.ikili.kibicomputers.core.runtime.WasmMemory
 
@@ -187,18 +187,8 @@ internal class WasiP1Path(private val ctx: ProcessContext) {
 
     // ---- 中身 ----
 
-    /** 辿った先。[lastName] は文字列の最後の名前（`.`・`..` を見分けるため。正規化の前） */
-    private class Target(val path: VfsPath, val trailingSlash: Boolean, val lastName: String) {
-        val lastIsDot: Boolean get() = lastName == "." || lastName == ".."
-    }
-
-    /** 基点の fd [fd] から [text] を辿る（カーネルロックの中） */
-    private fun resolve(fd: Int, text: String): Target {
-        val dir = base(fd)
-        val path = VfsPath.resolveBeneath(dir.path, text)
-        val last = text.split('/').lastOrNull { it.isNotEmpty() } ?: ""
-        return Target(path, VfsPath.hasTrailingSlash(text), last)
-    }
+    /** 基点の fd [fd] から [text] を辿る（カーネルロックの中。辿り方は p2 と共有の [PathTarget.resolve]。#1216） */
+    private fun resolve(fd: Int, text: String): PathTarget = PathTarget.resolve(base(fd).path, text)
 
     /** 基点の fd。開いていなければ `BADF`、ディレクトリの `OpenFile` でなければ `NOTDIR` */
     private fun base(fd: Int): OpenFile {

@@ -728,7 +728,10 @@ public class MachineSaveStore @JvmOverloads constructor(
         val rawEpoch: Long,
         val self: MachineOwner,
         val since: Long,
-    )
+    ) {
+        /** 呼び手が壊された（[deleteWhenClaimed]）。確定しても返さず、自分の ID に決まればディレクトリを消す（#1223） */
+        var deleteWhenOwned: Boolean = false
+    }
 
     /** ID → 待っている claim（来た順。メインスレッドだけが触る）。ID の並びも入れた順（確定の順を決まったものにする） */
     private val deferredById = LinkedHashMap<UUID, ArrayDeque<DeferredEntry>>()
@@ -761,7 +764,7 @@ public class MachineSaveStore @JvmOverloads constructor(
     public var deferredClaims: Long = 0
         private set
 
-    /** 今待っている claim の数（数え口。#869） */
+    /** 今待っている claim の数（数え口。#869。壊された台の待ち（[deleteWhenClaimed]）は数えない） */
     public val waitingClaims: Int get() = deferredByKey.size
 
     /** 待ちにしてから確定するまでの時間の最大（ナノ秒。数え口。#869） */
@@ -829,6 +832,23 @@ public class MachineSaveStore @JvmOverloads constructor(
     }
 
     /**
+     * [key] の待ちを、確定したら消す待ちに変える（#1223。プレイヤーの破壊・爆発で、claim が `owner.bin` の読みを待つ間に壊されたとき。
+     * ADR 1188 の S03×E16）。生の ID だけでは持ち主が分からない（運んだ先や写しのものかもしれない）ので、その場では消さない。
+     * 待ちは同じ ID の並びに残したまま（来た順の確定と、[seenThisSession] の「見た ID」はそのまま）鍵の表から外すので、後の
+     * [cancelDeferredClaim]・[isClaimDeferred]・[waitingClaims] には出ない。確定したら [pollDeferredClaims] が返さずに片付ける:
+     * `KEPT`・`TAKEN_OVER`（その ID が自分のもの）なら索引から外して [delete]（`TAKEN_OVER` の `owner.bin` の書き込みの後に走る。FIFO）、
+     * 新しい UUID（古い写し・重複・読めない・時間切れ）なら索引から外すだけで消さない（残りは掃除が拾う。ADR 0564）。
+     * 置き場が閉じれば待ちごと失われる（同じく掃除が拾う）。待ちがなければ何もしない。メインスレッドだけが呼ぶ
+     *
+     * @return 待ちがあった
+     */
+    public fun deleteWhenClaimed(key: Any): Boolean {
+        val (_, entry) = deferredByKey.remove(key) ?: return false
+        entry.deleteWhenOwned = true
+        return true
+    }
+
+    /**
      * テスト用（#869。GameTest が読みの要る claim を作る）: [id] の覚えている `owner.bin` を忘れ、開いたときに根にあった ID として扱う
      * （再起動の後と同じく、次の claim は `owner.bin` の読みを要する）。索引・登録・列の仕事には触らない
      */
@@ -863,7 +883,8 @@ public class MachineSaveStore @JvmOverloads constructor(
      * 待っている claim のうち、読みの結果がそろったものを確定して返す（#869。メインスレッドで毎 tick、[pollCompleted] の後に呼ぶ）。
      * 確定は ID ごとに来た順で、そのたびに [claim] と同じ判定（索引の重複・覚えている `owner.bin` を含む）をやり直す。
      * 待ちにしてから [claimWaitMillis] を過ぎた claim は、読みを待たずに新しい UUID にする（`NEW_ID_UNREADABLE`、warn）。
-     * 返したものは待ちから外れている（索引にも入っている）ので、呼び手はその場で受け取る。待ちがなければ何もしない
+     * 返したものは待ちから外れている（索引にも入っている）ので、呼び手はその場で受け取る。壊された台の待ち（[deleteWhenClaimed]）は
+     * 返さず、ここで片付ける（#1223）。待ちがなければ何もしない
      */
     public fun pollDeferredClaims(): List<DeferredClaim> {
         // 読み手が止める前に死んでいたら、その頼みを下の ensureOwnerRead で頼み直す（#960）
@@ -889,9 +910,14 @@ public class MachineSaveStore @JvmOverloads constructor(
                     ?: timedOut(id, entry, start, waitLimit)
                     ?: break
                 queue.removeFirst()
-                deferredByKey.remove(entry.key)
                 maxDeferredClaimNanos = maxOf(maxDeferredClaimNanos, System.nanoTime() - entry.since)
-                out += DeferredClaim(entry.key, claim)
+                if (entry.deleteWhenOwned) {
+                    // 後ろの待ちの判定より前に片付ける（索引に残すと、後ろの写しが重複になる）
+                    settleDeleted(entry, claim)
+                } else {
+                    deferredByKey.remove(entry.key)
+                    out += DeferredClaim(entry.key, claim)
+                }
             }
             if (queue.isEmpty()) {
                 ids.remove()
@@ -915,6 +941,25 @@ public class MachineSaveStore @JvmOverloads constructor(
         deferredClaimTimeouts++
         return fresh(entry.self, ClaimResult.NEW_ID_UNREADABLE, "owner.bin of $id was not read within $claimWaitMillis ms")
     }
+
+    /**
+     * 壊された台の待ち（[deleteWhenClaimed]）が [claim] に確定した: 索引から外し、その ID が自分のもの（`KEPT`・`TAKEN_OVER`）なら
+     * ディレクトリを消す（#1223）。新しい UUID に決まったときは消さない（元の ID の持ち主は分からないまま。新しい UUID はまだ
+     * ディレクトリがない）
+     */
+    private fun settleDeleted(entry: DeferredEntry, claim: Claim) {
+        val identity = claim.identity ?: return
+        index.removeIfOwner(identity.id, entry.self)
+        if (claim.result == ClaimResult.KEPT || claim.result == ClaimResult.TAKEN_OVER) {
+            delete(identity.id)
+            deletedAfterDeferredClaim++
+        }
+        LOG.log(System.Logger.Level.DEBUG, "Settled the claim of a removed machine at ${entry.self} as $claim")
+    }
+
+    /** 壊された台の待ち（[deleteWhenClaimed]）が自分の ID に決まり、ディレクトリを消した回数（数え口。#1223） */
+    public var deletedAfterDeferredClaim: Long = 0
+        private set
 
     /**
      * 待っている [id] の claim が、今の判定で決まりうるか（読みの結果が来た・先読みの値がある・索引に入った・覚えた・消した）。
