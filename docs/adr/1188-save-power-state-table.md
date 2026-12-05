@@ -68,7 +68,7 @@ ADR の文もコードからずれている（例: ADR 0085 の冷えた起動�
 | S11 | ゲストが止めた | STOPPING か STOPPED で、起動中・復元の途中・再起動の途中でない（`poweroff`・init の終了）。ケースがまだ外していない | P → M |
 | S12 | CRASHED | `MachineState.CRASHED`。ケースがまだ外していない | P・B（L） |
 | S13 | 電力不足 | `status` NO_POWER（#128）。**空けておく行**（下の「空けておく行」） | — |
-| S14 | 休止（FULL でないチャンクで電源が入っている） | マシンなし。`status` OFF、`poweredOn` 真、`isRestorePending` 偽、claim の待ちでない。FULL でなくなった（E02。`ComputerCase.chunkUnloaded` が印と `status` だけを下ろし、`poweredOn` は変えない）ケースだけがなる。ブロックエンティティは残る。FULL に戻るまでマシンを作らない（E03 で S04 に入る）。#132 の「チャンクの外での休止」とは別物 | M |
+| S14 | 休止（FULL でないチャンクで電源が入っている） | マシンなし。`status` OFF、`poweredOn` 真、`isRestorePending` 偽、claim の待ちでない。入口は 2 つ: (a) FULL でなくなった（E02。`ComputerCase.chunkUnloaded` が印と `status` だけを下ろし、`poweredOn` は変えない）ケース、(b) claim の待ち（S03）が FULL でないチャンクで確定したケース（S03×E05・S03×E19。`offerRestoreAfterClaim` が `level.hasChunkAt` で偽を見て順番待ちに入れず、`poweredOn` 真・`status` OFF のまま残る）。どちらもブロックエンティティは残る。FULL に戻るまでマシンを作らない（E03 で S04 に入る）。#132 の「チャンクの外での休止」とは別物 | M |
 
 直交の印:
 
@@ -181,7 +181,7 @@ ADR の文もコードからずれている（例: ADR 0085 の冷えた起動�
 | S01×E04 | 新しく置いた・`PoweredOn` 偽のケース。claim（ID があれば）を通し、S01 のまま | NBT の値（偽） | しない | `CaseBlockEntity.onLoad`・`claimIdentity` |
 | S04×E04（読み込みの結果） | `PoweredOn` 真で、claim がその場で決まった（`KEPT`・`TAKEN_OVER`・`NEW_ID_*`）。順番待ちに積む | NBT の値（真） | しない | `ComputerCase.loadPoweredOn`・`beginRestore`、`ServerMachines.offerRestore` |
 | S03×E04（読み込みの結果） | claim が `owner.bin` の読みを待つ。`poweredOn` が真なら順番待ちの印（RUNNING の表示）だけ立て、列には積まない | NBT の値 | しない | `CaseBlockEntity.resolveClaim`（`claimOrDefer`） |
-| S05×E04〜S12×E04, S14×E04 | 起きない（読み込んだばかりのケースにマシンはない。S14 は E02 でできる台で、ブロックエンティティが残ったまま。動いている台が `/data merge` で ID を得たときの claim は E19） | — | — | — |
+| S05×E04〜S12×E04, S14×E04 | 起きない（読み込んだばかりのケースにマシンはない。S14 は E02 か、FULL でないチャンクでの claim の確定（S03×E05・S03×E19）でできる台で、どちらもブロックエンティティが残ったまま。動いている台が `/data merge` で ID を得たときの claim は E19） | — | — | — |
 
 ### E05 待っていた claim の確定
 
@@ -264,7 +264,7 @@ ADR の文もコードからずれている（例: ADR 0085 の冷えた起動�
 | S10×E11 | 重ねた求め。予定は変えず、借りも増やさない | — | — | `Machine.maybePostRebootLocked` |
 | S11×E11 | まれ（止まりかけのプロセスが割り込みの前に呼んだ）。受け付けて S10（STOPPED の知らせを受けても、`isRebootPending` なので外さない） | — | — | `Machine.reboot`、`ComputerCase.onMachineStateChanged` |
 | S12×E11 | 断る（CRASHED） | — | — | `Machine.reboot` |
-| S01×E11〜S08×E11 | 起きない（マシンがない、`quiesce` で止まっている（S05〜S07）、ゲストのプロセスがまだない（S08）） | — | — | — |
+| S01×E11〜S08×E11, S14×E11 | 起きない（マシンがない（S01〜S04・S14）、`quiesce` で止まっている（S05〜S07）、ゲストのプロセスがまだない（S08）） | — | — | — |
 
 ### E12 再起動の通知と、起動ループの待ちの期限
 
