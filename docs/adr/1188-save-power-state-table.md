@@ -250,7 +250,7 @@ ADR の文もコードからずれている（例: ADR 0085 の冷えた起動�
 | S01×E10, S02×E10 | `turnOn`: 部品がそろっていればマシンを作り、結線してから `boot` → S08。足りなければ S02（`MISSING_PARTS`）。マシンを作れなければ S02（`UNAVAILABLE`）。起動するプレイヤーの言語を覚える（#661） | 作れたら真、部品不足なら偽 | — | `ComputerCase.turnOn`・`load`、`CaseWiring.connect` |
 | S14×E10 | `status` が OFF なので S01 と同じ `turnOn`（復元はせず、新しく起動する → S08）。FULL でないチャンクのブロックは、ふつうはプレイヤーが触れない | 真のまま（部品不足なら偽） | — | `ComputerCase.turnOn` |
 | S03×E10 | 効かない（ID のないまま動かさない。#869） | — | — | `CaseBlockEntity.pressPowerButton` |
-| S04×E10 | `status` が RUNNING なので `turnOff`: 印を下ろして OFF | 偽 | — | `ComputerCase.turnOff`（**食い違い D2**: 列から外さない） |
+| S04×E10 | `status` が RUNNING なので `turnOff`: 印を下ろして OFF。印が下りたので列からも外す（#1222 で D2 を解消） | 偽 | — | `ComputerCase.turnOff`、`CaseBlockEntity.pressPowerButton`（`leaveRestoreQueueIfDropped` → `ServerMachines.cancelRestore`） |
 | S05×E10〜S10×E10 | `turnOff`: 外して閉じる（`stop` が起動・再起動・復元を取り消す）、結線を外す、OFF | 偽 | — | `ComputerCase.turnOff`、`MachineSlot.removed` |
 | S11×E10, S12×E10 | ケースがまだ外していなければ `status` は RUNNING なので `turnOff`（S12 も ERROR でなく OFF になる。後で届く知らせは外したマシンのもので捨てる） | 偽 | — | 同上、`ManagedHost`（`released`） |
 
@@ -338,7 +338,7 @@ ADR の文もコードからずれている（例: ADR 0085 の冷えた起動�
 | --- | --- | --- | --- | --- |
 | S01×E18, S02×E18, S14×E18, S03×E18（`status` が RUNNING でない。電源オフ・E02 の後） | 何もしない（足りない部品の表示も変えない） | — | — | `ComputerCase.partsChanged` |
 | S03×E18（電源あり。`status` RUNNING） | マシンがないので部品だけを見る。起動に要る部品が抜けたら `isRestorePending` を下ろし、`status` を ERROR（`MISSING_PARTS`）、`poweredOn` を偽にする。`isClaimDeferred` は立ったままなので **S03 のまま**（電源ボタンは claim が確定する E05 まで効かない）。E05 では `poweredOn` 偽なので順番待ちに入らず S02。S03 は列に積まれていないので、列から外す話（D2）は当たらない | 抜けたら偽 | — | `ComputerCase.partsChanged`、`CaseBlockEntity.pressPowerButton`（`isClaimDeferred`） |
-| S04×E18 | マシンがないので部品だけを見る。起動に要る部品が抜けたら印を下ろして S02（`MISSING_PARTS`）。ディスクは見ない（順番が来たときの用意で決まる） | 抜けたら偽 | — | `ComputerCase.partsChanged`（**食い違い D2**: 列から外さない） |
+| S04×E18 | マシンがないので部品だけを見る。起動に要る部品が抜けたら印を下ろして S02（`MISSING_PARTS`）にし、列からも外す（#1222 で D2 を解消）。部品がそろったままの変更では印も列もそのまま。ディスクは見ない（順番が来たときの用意で決まる） | 抜けたら偽 | — | `ComputerCase.partsChanged`、`CaseBlockEntity.onPartsChanged`（`leaveRestoreQueueIfDropped` → `ServerMachines.cancelRestore`） |
 | S05×E18〜S07×E18 | 復元が頼るディスクが抜けたら止める → S02（`MISSING_PARTS`、`STORAGE` を含む）。そのほかは予約に記録して続ける（ADR 0056） | 止めたら偽 | — | `Machine.disksChanged` |
 | S08×E18〜S10×E18 | 起動に要る部品・`/`・`/home` のディスク（起動の途中ならそれが頼るディスク）が抜けたら止めて S02（`MISSING_PARTS`）。そのほかのディスクは `/mnt` から外す・挿したら自動マウント。同じディスクの挿し直しでは止めない | 止めたら偽 | — | 同上、`ComputerCase.partsChanged` |
 | S11×E18, S12×E18 | ケースがまだ外していなければ同じ判定（止めると表示は `MISSING_PARTS`） | 止めたら偽 | — | 同上 |
@@ -376,7 +376,7 @@ ADR の文もコードからずれている（例: ADR 0085 の冷えた起動�
 | S04×E21（保存元なし: ID がない・新しい ID の世代 0・書き込みの期限切れ、または `restore` が断った） | マシンの復元の経路は通さず（`quiesce` を取らない）、`onReady` で結線 → `boot` → `finished`（COLD_BOOT。理由は `NO_IDENTITY`・`NEW_ID`・`WRITES_PENDING`、`restore` が断ったときは `RESTORE_FAILED`）→ S08。順は E24 にそろえ、`startRestore` の中から同期で知らせる。どれかが投げても後の手順は走らせる（#677。#1221 で D1 を解消） | 真 | — | `CaseBlockEntity.startRestore`（理由は `ColdBootCause.forColdStart`）、`ComputerCase.startRestore` |
 | S04×E21（部品が足りない） | S02（`MISSING_PARTS`） | 偽 | — | `ComputerCase.load` |
 | S04×E21（用意・マシンを作る処理が投げた） | 印を下ろして S02（`UNAVAILABLE`）。積み直さない（#785・#808） | —（真のまま） | — | `ComputerCase.abandonRestore`・`load`、`RestoreQueue.tick` |
-| 順番待ちでない台（S14 を含む）× E21 | 何もしない（**食い違い D2** で列に残った台もここ） | — | — | `CaseBlockEntity.startRestore`（`isRestorePending`） |
+| 順番待ちでない台（S14 を含む）× E21 | 何もしない（印を下ろす経路は列からも外す（#1222）ので、ふつうは来ない。守りとして残す） | — | — | `CaseBlockEntity.startRestore`（`isRestorePending`） |
 
 ### E22 復元の前段の成否
 
@@ -492,7 +492,7 @@ ADR の文もコードからずれている（例: ADR 0085 の冷えた起動�
 | ID | マス | 今の振る舞い | 表の想定 | Issue |
 | --- | --- | --- | --- | --- |
 | D1 | S04×E21（保存元なし） | ID がない・新しい ID の世代 0・書き込みの期限切れで冷えた起動にするとき、接続層は `ComputerCase.startRestore` で直に `boot` する。`ColdBootCause` の `NO_IDENTITY`・`NEW_ID`・`WRITES_PENDING` はどこからも出ず、`RestoreListener` も呼ばれない（数え口は `restoreFallbacks` でなく `restoresColdStart`） | ADR 0085 の表どおり、この 3 つも冷えた起動の理由として知らせ・ログ・数え口に出る | #1221（解消。E21 の「保存元なし」の行。数え口は `restoresColdStart` と `restoreFallbacks` の両方に入り、`Cold-booting ...` の行は DEBUG に下げて INFO は知らせの 1 行だけ） |
-| D2 | S04×E10、S04×E18 | `turnOff`・`partsChanged`（と `powerLost`）は `isRestorePending` を下ろすが、`RestoreQueue` から外さない。残った台は順番が来たとき何もしないが、その tick の `restoresPerTick` の枠を 1 つ使う | 印を下ろす経路は、列からも外す（`RestoreQueue.remove` の KDoc の「電源を切った」） | #1222 |
+| D2 | S04×E10、S04×E18 | `turnOff`・`partsChanged`（と `powerLost`）は `isRestorePending` を下ろすが、`RestoreQueue` から外さない。残った台は順番が来たとき何もしないが、その tick の `restoresPerTick` の枠を 1 つ使う | 印を下ろす経路は、列からも外す（`RestoreQueue.remove` の KDoc の「電源を切った」） | #1222（解消。電源ボタン・部品の変更の後に、印が下りていれば `ServerMachines.cancelRestore` で外す。`powerLost` は #128 で呼び手を足すときに同じ処理を通す） |
 | D3 | S03×E16 | claim の待ちの間に壊すと、ID が未確定（`currentIdentity` が `null`）なのでディレクトリを消さない（後で掃除が拾う） | プレイヤーの破壊・爆発は、そのケースのディレクトリを消す（ADR 0081） | #1223 |
 
 ## 比べた案
