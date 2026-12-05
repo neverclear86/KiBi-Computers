@@ -635,20 +635,23 @@ class ShellTest {
     }
 
     @Test
-    fun `前景がほかのプロセスにいるとき、後ろのジョブの中の sh や cli_run は端末のモードに触れない`() {
-        // #1184 のレビュー: 後ろのジョブ（`&`）の中の対話型でない sh・env・xargs が前面の子を起こして待ち終えたとき、前景のプログラム
-        // （nano など）が設定したモードを戻してはいけない。前景を自分にする fgother・fgraw で、前景が別のプロセスにいる状態にする
-        // （前景は終わった後もそのプロセスのまま。0 でも sh 自身でもない）
+    fun `前景を持たない sh や cli_run は、前景が待つ間に動かなければ戻し、ほかへ移ったら戻さない`() {
+        // #1184 のレビュー: 前景を自分にする fgother・fgraw で、前景が別のプロセスにいる状態にする（前景は終わった後もそのプロセスのまま。
+        // 0 でも sh 自身でもない）
         val cases = listOf(
-            // 起こす時点で前景がほかにいる（覚えない）: raw のまま、戻されない
-            "fgother; rawexit; ttymode" to "mode=00\n",
-            "fgother; rawexit | cat; ttymode" to "mode=00\n",
-            "fgother; (rawexit; true); ttymode" to "mode=00\n",
-            "fgother; x=${'$'}(rawexit; echo out); ttymode" to "mode=00\n",
-            "fgother; env rawexit; ttymode" to "mode=00\n",
-            "fgother; echo a | xargs rawexit; ttymode" to "mode=00\n",
-            // 待つ間に前景がほかに移った（覚えたが、戻さない）: 子が前景を取って raw にしたまま
+            // 前景がほかにいて、待つ間も動かない（`./s.sh | tee log` の途中の段・`./s.sh < file` のように、前景をもらっていない前面の
+            // スクリプト）: 子が raw にしたまま終わっても殺されても、戻す
+            "fgother; rawexit; ttymode" to "mode=1f\n",
+            "fgother; rawdie; ttymode" to "mode=1f\n",
+            "fgother; rawexit | cat; ttymode" to "mode=1f\n",
+            "fgother; (rawexit; true); ttymode" to "mode=1f\n",
+            "fgother; x=${'$'}(rawexit; echo out); ttymode" to "mode=1f\n",
+            "fgother; env rawexit; ttymode" to "mode=1f\n",
+            "fgother; echo a | xargs rawexit; ttymode" to "mode=1f\n",
+            // 待つ間に前景がほかに移った（後ろのジョブ（`&`）の中の sh・env・xargs が子を待つ間に、利用者が前景で nano などを
+            // 動かしたとき）: 前景のプログラムが設定したモードを戻さない。子が前景を取って raw にしたまま
             "fgraw; ttymode" to "mode=00\n",
+            "fgother; fgraw; ttymode" to "mode=00\n",
             "env fgraw; ttymode" to "mode=00\n",
             "echo a | xargs fgraw; ttymode" to "mode=00\n",
         )

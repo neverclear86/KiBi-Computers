@@ -494,33 +494,30 @@ fn ttyFd() ?io.Fd {
     return null;
 }
 
-/// 前面の子を起こす前の端末のモード（[saveTtyMode] で取り、子が終わったら [restoreTtyMode] で戻す。#1184、ADR 0798）
-pub const SavedTty = struct { fd: io.Fd, mode: tty.Mode };
+/// 前面の子を起こす前の端末のモード（[saveTtyMode] で取り、子が終わったら [restoreTtyMode] で戻す。#1184、ADR 0798）。
+/// [fg] は覚えた時点の端末の前景（0 は空き）
+pub const SavedTty = struct { fd: io.Fd, mode: tty.Mode, fg: u32 };
 
-/// 子を起こす前に、端末のモードを覚える（標準入力・標準エラー・標準出力のどれも TTY でなければ null）。
+/// 子を起こす前に、端末のモードと前景を覚える（標準入力・標準エラー・標準出力のどれも TTY でなければ null）。
 /// 起こしてから覚えると、子がもう変えた後のモードを覚えかねないので、起こす前に呼ぶ。
-/// **この TTY の前景が自分でも空きでもない（ほかのプロセスが前景にいる）ときは、覚えない（null）。** 後ろのジョブ（`&`）が前面の子を
-/// 起こしても、前景のプログラム（nano など）が設定したモードを、後ろの子が終わったときに書き換えないため（#1184 のレビュー）
+/// 前景が自分でなくても覚える。前景を持たない前面のスクリプト（`./s.sh | tee log` の途中の段。対話型の sh は動いている
+/// 最後の段にしか前景を渡さない）でも、raw にした子が殺されたら戻すため（#1184 のレビュー）
 pub fn saveTtyMode() ?SavedTty {
     const fd = ttyFd() orelse return null;
-    if (!ownsTty(fd)) return null;
     const mode = tty.getMode(fd) catch return null;
-    return .{ .fd = fd, .mode = mode };
-}
-
-/// この TTY の前景が自分か、前景がいない（0）か。前景がほかのプロセスなら、モードに触れてはいけない
-fn ownsTty(fd: io.Fd) bool {
-    const fg = tty.getForeground(fd) catch return false;
-    return fg == 0 or fg == process.selfPid();
+    const fg = tty.getForeground(fd) catch return null;
+    return .{ .fd = fd, .mode = mode, .fg = fg };
 }
 
 /// [saved] のモードに戻す（今のモードがもう同じなら何もしない。null なら何もしない）。
 /// 子が raw にしたまま終わった・殺された・落ちたときの後始末で、終わり方は問わない。
-/// カーネルは戻さない（ADR 0798。`set-mode` の意味を変えないため）ので、子を起こした側が戻す
+/// カーネルは戻さない（ADR 0798。`set-mode` の意味を変えないため）ので、子を起こした側が戻す。
+/// **待つ間に前景がほかのプロセスに移っていたら戻さない**（前景が覚えたときと同じか、自分か、空き（0）のときだけ戻す）。
+/// 後ろのジョブ（`&`）の中の sh・`cli.run` が子を待つ間に、利用者が前景で nano などを動かしたとき、そのモードを壊さないため
 pub fn restoreTtyMode(saved: ?SavedTty) void {
     const s = saved orelse return;
-    // 待つ間に前景がほかのプロセスに移っていたら（利用者が前景で別のプログラムを動かしたとき）、そのモードを壊さない
-    if (!ownsTty(s.fd)) return;
+    const fg = tty.getForeground(s.fd) catch return;
+    if (fg != s.fg and fg != 0 and fg != process.selfPid()) return;
     const now = tty.getMode(s.fd) catch return;
     if (@as(u8, @bitCast(now)) == @as(u8, @bitCast(s.mode))) return;
     tty.setMode(s.fd, s.mode) catch {};

@@ -1427,6 +1427,7 @@ const MAX_SUBS = MAX_STAGES + MAX_PENDING + 1;
 /// 前面の子を起こす前の端末のモード（#1184）。会話的でないシェル（スクリプト・`-c`・パイプラインの段・コマンド置換）だけが、
 /// 起こす前に覚え、子を待ち終えたら [kibi.cli.restoreTtyMode] で戻す。raw にしたプログラムが殺されても、次のコマンドは同じモードで読める。
 /// 会話的なシェルは、行を読む前に `edit.zig` が戻すので、ここでは何もしない（ADR 0102）。後ろのジョブ（`&`）は前面の子ではないので戻さない
+/// （後ろのジョブの中の sh は覚えて戻すが、待つ間に前景がほかへ移ったら戻さない。[kibi.cli.restoreTtyMode]）
 fn saveTty() ?kibi.cli.SavedTty {
     if (state.interactive) return null;
     return kibi.cli.saveTtyMode();
