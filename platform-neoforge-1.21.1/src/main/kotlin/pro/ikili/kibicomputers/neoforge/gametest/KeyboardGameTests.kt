@@ -3,6 +3,9 @@ package pro.ikili.kibicomputers.neoforge.gametest
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
 import net.minecraft.gametest.framework.GameTest
+import net.minecraft.network.chat.Component
+import net.minecraft.network.chat.contents.TranslatableContents
+import net.minecraft.server.level.ServerPlayer
 import net.minecraft.gametest.framework.GameTestAssertException
 import net.minecraft.gametest.framework.GameTestHelper
 import net.minecraft.world.InteractionHand
@@ -314,6 +317,61 @@ object KeyboardGameTests {
         helper.assertTrue(KeyboardSessions.open(second, abs, null) != null, "the keyboard should be free after the holder logs out")
         helper.assertTrue(KeyboardSessions.receive(first, KeyboardInputPayload(again.id, data)) == -1, "the logged-out holder's input should be rejected")
         KeyboardSessions.loggedOut(second)
+        helper.succeed()
+    }
+
+    /**
+     * 後から開こうとして断られた人には、使用中と持ち主の名前を知らせる（#1200）。知らせるのは断られた人だけで、
+     * 開けたとき・自分で開き直したときには出さない。文言のキーは、英語・日本語の両方の言語ファイルにある。
+     */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY)
+    fun keyboardTellsRefusedPlayerItIsInUse(helper: GameTestHelper) {
+        helper.setBlock(POS, KiBiBlocks.KEYBOARD.get())
+        val keyboard = helper.getBlockEntity<KeyboardBlockEntity>(POS)
+        listen(keyboard, ArrayList())
+        val abs = helper.absolutePos(POS)
+        val holder = helper.makeMockServerPlayerInLevel()
+        holder.moveTo(Vec3.atCenterOf(abs.east()))
+        val visitor = helper.makeMockServerPlayerInLevel()
+        visitor.moveTo(Vec3.atCenterOf(abs.west()))
+        val notices = ArrayList<Pair<ServerPlayer, Component>>()
+        val original = KeyboardSessions.inUseNotifier
+        KeyboardSessions.inUseNotifier = { player, message -> notices += player to message }
+        try {
+            KeyboardSessions.open(holder, abs, null) ?: throw GameTestAssertException("the holder should open a session")
+            helper.assertTrue(notices.isEmpty(), "opening a free keyboard should not notify but got $notices")
+            KeyboardSessions.open(holder, abs, null) ?: throw GameTestAssertException("the holder should reopen")
+            helper.assertTrue(notices.isEmpty(), "reopening one's own keyboard should not notify but got $notices")
+            helper.assertTrue(KeyboardSessions.open(visitor, abs, null) == null, "the visitor should be refused")
+            helper.assertTrue(notices.size == 1, "the refusal should notify once but got $notices")
+            val (to, message) = notices.single()
+            helper.assertTrue(to === visitor, "only the refused player should be notified")
+            val contents = message.contents as? TranslatableContents
+                ?: throw GameTestAssertException("the notice should be translatable but was ${message.contents}")
+            helper.assertTrue(contents.key == KeyboardSessions.IN_USE_KEY, "the notice key was ${contents.key}")
+            helper.assertTrue(
+                contents.args.toList() == listOf(holder.gameProfile.name),
+                "the notice should name the holder ${holder.gameProfile.name} but had ${contents.args.toList()}",
+            )
+            // 訳の文言が実際にある（キーのまま出さない）。名前の差し込み（%s）も含む
+            for (lang in listOf("en_us", "ja_jp")) {
+                val text = KeyboardSessions::class.java.getResourceAsStream("/assets/${KiBiComputers.MOD_ID}/lang/$lang.json")
+                    ?.use { String(it.readAllBytes(), Charsets.UTF_8) }
+                    ?: throw GameTestAssertException("$lang.json should exist")
+                val entry = Regex("\"${Regex.escape(KeyboardSessions.IN_USE_KEY)}\"\\s*:\\s*\"([^\"]*)\"").find(text)?.groupValues?.get(1)
+                helper.assertTrue(entry != null && "%s" in entry, "$lang.json should translate the in-use notice with the holder's name but had $entry")
+            }
+            // 持ち主が譲ると、断られていた人は通知なしで開ける
+            notices.clear()
+            KeyboardSessions.loggedOut(holder)
+            helper.assertTrue(KeyboardSessions.open(visitor, abs, null) != null, "the visitor should open once the keyboard is free")
+            helper.assertTrue(notices.isEmpty(), "opening a free keyboard should not notify but got $notices")
+        } finally {
+            KeyboardSessions.inUseNotifier = original
+            KeyboardSessions.loggedOut(holder)
+            KeyboardSessions.loggedOut(visitor)
+        }
         helper.succeed()
     }
 

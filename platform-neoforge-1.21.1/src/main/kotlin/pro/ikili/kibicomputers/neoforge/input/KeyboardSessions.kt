@@ -56,7 +56,15 @@ object KeyboardSessions {
     private var nextId = 1
 
     /** 他の人が使っているキーボードを開こうとしたときの、actionbar の文言（引数は使っている人の名前） */
-    private const val IN_USE_KEY = "gui.kibicomputers.keyboard.in_use"
+    internal const val IN_USE_KEY = "gui.kibicomputers.keyboard.in_use"
+
+    /**
+     * 使用中の通知を [player] に出す先（#1200）。既定は actionbar。GameTest の偽のプレイヤーは接続を持たないことがあり、
+     * actionbar に出した内容は見えないので、GameTest が差し替えて、拒否のとき通知が出たこととその中身を確かめる
+     */
+    internal var inUseNotifier: (ServerPlayer, Component) -> Unit = { player, message ->
+        if (player.connection != null) player.displayClientMessage(message, true)
+    }
 
     internal fun register() {
         NeoForge.EVENT_BUS.addListener<ServerTickEvent.Post> { tick() }
@@ -110,10 +118,7 @@ object KeyboardSessions {
             close(holder.player.uuid, notifyClient = true)
             return true
         }
-        // GameTest の偽のプレイヤーは、接続を持たないことがある
-        if (player.connection != null) {
-            player.displayClientMessage(Component.translatable(IN_USE_KEY, holder.player.gameProfile.name), true)
-        }
+        inUseNotifier(player, Component.translatable(IN_USE_KEY, holder.player.gameProfile.name))
         return false
     }
 
