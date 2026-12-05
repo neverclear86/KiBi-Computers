@@ -1,0 +1,35 @@
+# stat(1)
+
+## NAME
+
+stat - show the kind, size and modification time of files
+
+## SYNOPSIS
+
+    stat [-L] file...
+
+## DESCRIPTION
+
+Writes five lines for each file (with a blank line between files):
+
+      File: path
+      Type: file, directory, symbolic link, device or other
+      Size: size in bytes
+    Modify: YYYY-MM-DD HH:MM:SS UTC
+     Inode: number
+
+The labels are right-aligned to the width of `Modify:`, so each line starts with the spaces shown above.
+
+Files have no owner or permissions in KiBi, so there are none to show. By default a symbolic link is described itself.
+
+## OPTIONS
+
+- `-L`: describe what a symbolic link points to
+
+## EXIT STATUS
+
+0 if every file could be examined, 1 if some could not (the others are still written), 2 for a wrong option or no file.
+
+## SEE ALSO
+
+ls(1), find(1), du(1)

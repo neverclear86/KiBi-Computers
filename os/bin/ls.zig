@@ -211,22 +211,15 @@ fn printLong(dir: ?[]const u8, it: Item) void {
 /// 1970 年からのナノ秒を `YYYY-MM-DD HH:MM`（UTC）で書く
 fn writeTime(ns: u64) void {
     const t = kibi.time.civil(ns / 1_000_000_000);
-    two(t.year, 4);
+    cli.stdout.uintZero(t.year, 4);
     cli.stdout.byte('-');
-    two(t.month, 2);
+    cli.stdout.uintZero(t.month, 2);
     cli.stdout.byte('-');
-    two(t.day, 2);
+    cli.stdout.uintZero(t.day, 2);
     cli.stdout.byte(' ');
-    two(t.hour, 2);
+    cli.stdout.uintZero(t.hour, 2);
     cli.stdout.byte(':');
-    two(t.minute, 2);
-}
-
-/// [v] を [width] 桁（左を 0 で埋める）で書く
-fn two(v: u64, width: usize) void {
-    var i = cli.digits(v);
-    while (i < width) : (i += 1) cli.stdout.byte('0');
-    cli.stdout.uint(v, 0);
+    cli.stdout.uintZero(t.minute, 2);
 }
 
 fn sortItems() void {

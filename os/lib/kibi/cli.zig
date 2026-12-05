@@ -218,6 +218,13 @@ pub const Writer = struct {
         self.write(s);
     }
 
+    /// 符号なし整数を 10 進で、[width] 桁に満たなければ左を `0` で埋めて書く（日時の欄に使う）
+    pub fn uintZero(self: *Writer, v: u64, width: usize) void {
+        var i = digits(v);
+        while (i < width) : (i += 1) self.byte('0');
+        self.uint(v, 0);
+    }
+
     /// [used] が [width] に満たない分の空白を書く
     pub fn pad(self: *Writer, used: usize, width: usize) void {
         var i = used;
@@ -400,7 +407,8 @@ pub fn findProgram(buf: []u8, name: []const u8, search: []const u8) ?[]const u8 
     return null;
 }
 
-/// 子の終わり方を終了コードにする（シェルの `$?` と同じ。シグナルは 128 + 番号、クラッシュは 139）
+/// 子の終わり方を終了コードにする（シェルの `$?` と同じ。正常な終わりは下位 8 ビット、シグナルは 128 + 番号、
+/// クラッシュは 139。表は ADR 0046 の「追記（#1196）」と `docs/syscalls/*/kibi-process.md` の「終了コード」）
 pub fn exitCode(s: process.ExitStatus) u8 {
     return switch (s) {
         .exited => |c| @truncate(c),
@@ -411,6 +419,21 @@ pub fn exitCode(s: process.ExitStatus) u8 {
             .kill => 137,
         } else 137,
         .crashed => 139,
+    };
+}
+
+/// 異常な終わり方の短い説明（英語。対話型のシェルが 1 行で知らせる。#1196）。正常な終わりと、
+/// Ctrl+C（打った人が分かっているので知らせない）は null
+pub fn abnormalExitText(s: process.ExitStatus) ?[]const u8 {
+    return switch (s) {
+        .exited => null,
+        .killed => |sig| if (sig) |x| switch (x) {
+            .interrupt => null,
+            .quit => "quit by SIGQUIT",
+            .terminate => "terminated by SIGTERM",
+            .kill => "killed by SIGKILL",
+        } else "killed",
+        .crashed => "crashed",
     };
 }
 
