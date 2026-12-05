@@ -656,11 +656,19 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
 
     /**
      * プレイヤーの破壊・爆発: このマシンの保存データのディレクトリを消す（ほかの経路で消えたブロックのディレクトリは残る）。
-     * 書き込み中なら予約の ID を消す（消すのは書き込みの列の仕事で、書き込みの後に走る。#84 の規則 7）
+     * 書き込み中なら予約の ID を消す（消すのは書き込みの列の仕事で、書き込みの後に走る。#84 の規則 7）。
+     * claim が `owner.bin` の読みを待っている間（#869）は、待ちを「確定したら、自分の ID なら消す」待ちに変える（#1223）。生の ID だけでは
+     * 運んだ先や写しのものかもしれないので、その場では消さない。待ちの印を下ろすので、後の `setRemoved` は待ちを取り消さない
      */
     internal fun deleteSaves() {
-        val id = currentIdentity ?: return
-        WorldMachineSaves.current?.delete(id.id)
+        val store = WorldMachineSaves.current ?: return
+        val id = currentIdentity
+        if (id != null) {
+            store.delete(id.id)
+        } else if (isClaimDeferred) {
+            isClaimDeferred = false
+            store.deleteWhenClaimed(this)
+        }
     }
 
     /**
