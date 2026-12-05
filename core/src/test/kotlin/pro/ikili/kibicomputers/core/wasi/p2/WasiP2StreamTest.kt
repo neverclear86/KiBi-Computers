@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import org.junit.jupiter.api.io.TempDir
 import pro.ikili.kibicomputers.api.device.Device
 import pro.ikili.kibicomputers.api.device.DeviceMethods
 import pro.ikili.kibicomputers.core.device.DeviceHandle
@@ -30,6 +31,7 @@ import pro.ikili.kibicomputers.core.kernel.process.StepResult
 import pro.ikili.kibicomputers.core.kernel.rt
 import pro.ikili.kibicomputers.core.kernel.stateOf
 import pro.ikili.kibicomputers.core.kernel.time.TimerLimits
+import pro.ikili.kibicomputers.core.kernel.vfs.DiskFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
@@ -39,6 +41,8 @@ import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonType
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonValue
 import pro.ikili.kibicomputers.core.runtime.component.link.ComponentCall
+import pro.ikili.kibicomputers.core.wasi.p1.WasiP1Fd
+import java.nio.file.Path
 import java.time.Duration
 import java.util.concurrent.atomic.AtomicReference
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
@@ -649,6 +653,38 @@ class WasiP2StreamTest {
             m.stop()
         }
     }
+
+    @Test
+    fun `ホストのディスクのファイルのsyncとsync-dataは重い燃料を払い、ホストに書き出さないものは呼び出しの燃料だけ（#1226）`(@TempDir dir: Path) =
+        timeout(limit) {
+            Harness().use { h ->
+                val m = h.machine(fuelPerTick = 10_000_000)
+                val disk = DiskFileSystem.open(dir.resolve("disk"))
+                m.vfs.mount(VfsPath.ROOT, disk, readOnly = false, source = "test:disk")
+                m.vfs.createDirectory(VfsPath.parse("/mem"))
+                m.vfs.mount(VfsPath.parse("/mem"), TestMemoryFileSystem(), readOnly = false, source = "test:mem")
+                val input = pipe(m)
+                val output = pipe(m)
+                scenario(h, m, input.readEnd, output.writeEnd) { ctx ->
+                    val root = root(ctx)
+                    val diskFile = ok(openAt(ctx, root, "a.txt", open = arrayOf("create"), flags = arrayOf("read", "write")))!!
+                    val memFile = ok(openAt(ctx, root, "mem/b.txt", open = arrayOf("create"), flags = arrayOf("read", "write")))!!
+                    fun cost(fn: String, self: CanonValue): Long {
+                        val before = ctx.fuelHolder.fuel
+                        assertNull(ok(ctx.p2(ty, fn, self)))
+                        return before - ctx.fuelHolder.fuel
+                    }
+                    for (fn in listOf("[method]descriptor.sync", "[method]descriptor.sync-data")) {
+                        val mem = cost(fn, memFile)
+                        assertTrue(mem >= WasiP1Fd.CALL_FUEL && mem < WasiP1Fd.SYNC_FUEL, "$fn の /mem のファイル: $mem")
+                        assertEquals(mem, cost(fn, root), "$fn のディスクのディレクトリは、ホストに書き出さない")
+                        assertEquals(mem + WasiP1Fd.SYNC_FUEL, cost(fn, diskFile), "$fn のディスクのファイル")
+                    }
+                }
+                m.stop()
+                disk.retire()
+            }
+        }
 
     @Test
     fun `デバイスのfdのstreamは、readとblocking-write-and-flushがnosysで、check-writeはinval（ADR 0054の保つ形。#695）`() = timeout(limit) {

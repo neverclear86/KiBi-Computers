@@ -400,11 +400,8 @@ internal class Vfs(
         fs.setTimes(file.node, accessedNanos, modifiedNanos)
     }
 
-    /** 書き出す */
-    fun sync(file: OpenFile) {
-        if (file.mountId == 0) return
-        fsOf(file).sync(file.node)
-    }
+    /** 書き出す。ホストの記憶装置へ書き出したら `true`（[FileSystem.sync]） */
+    fun sync(file: OpenFile): Boolean = file.mountId != 0 && fsOf(file).sync(file.node)
 
     /**
      * ディレクトリの中身を名前の順に返す。ファイルシステムの中身に、マウントの位置へ向かう名前（ディレクトリ）を足す

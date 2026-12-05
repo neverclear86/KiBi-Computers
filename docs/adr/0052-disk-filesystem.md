@@ -132,6 +132,15 @@
 
 `NoSuchFileException` → `NOENT`、`FileAlreadyExistsException` → `EXIST`、`DirectoryNotEmptyException` → `NOTEMPTY`、`NotDirectoryException` → `NOTDIR`、`AccessDeniedException` → `ACCES`、書けないチャンネル → `ACCES`、ほかの `IOException` → `IO`。置き換えの規則（`ISDIR`・`NOTDIR`・`NOTEMPTY`、根は `BUSY`）は `TmpFileSystem` と同じで、ホストに渡す前に自分で確かめる
 
+### 追記（#1226）: sync の燃料
+
+- `fd_sync`・`fd_datasync`（p1）と `descriptor.sync`・`sync-data`（p2）は `Vfs.sync` → `DiskFileSystem.sync` → `FileChannel.force(true)`（ホストの fsync）で、ゲストの呼び出しのたびにその場で書き出す（この ADR の「書いたらその場で書く」のまま。遅らせる・まとめる・別のスレッドに移すことはしない）
+- fsync は普通の書き込み（ページキャッシュに吸われる）よりずっと重い（SSD で 0.2〜数 ms、HDD・Windows の `FlushFileBuffers` では数〜十数 ms。開発機の D: ドライブで約 19 ms。`docs/load-test.md`）。その間、プロセスのスレッドは実行の許可（`PermitPool`）とリースのロックを持ったままになる。呼び出しの燃料（100）だけでは、燃料の多い CPU で 1 tick に数万回呼べた
+- そこで、ホストへ書き出した sync には、呼び出しの燃料に加えて `WasiP1Fd.SYNC_FUEL`（250,000。仮の値。確定は #251）を引く。既定の CPU は 1 tick に約 2 ms 相当の 1,000,000 燃料（1 燃料はおよそ 2 ns）なので、250,000 は約 0.5 ms 相当で、SSD の fsync と同じ桁。既定の CPU で 1 tick に 4 回、最上位（4,000,000）で 16 回までになり、許可を持つ壁時計の時間が計算で持つ時間と同じ桁に収まる。燃料の借りは次の tick 以降へ持ち越す（ADR 0047）ので、1 スライスより大きくても壊れない
+- `FileSystem.sync` は書き出したかを返す（`DiskFileSystem` は普通のファイルで `true`。ディレクトリ・`/tmp`・同梱イメージは `false`）。WASI の層は `Vfs.sync` から戻った後（リースのロックを放した後）に、`true` のときだけ `ctx.chargeFuel` で引く。リースのロックの中でカーネルロックを取らない規則のまま。ゲストに見える結果（errno・戻り値）は変えない
+- **採らなかったもの: 前の sync の後に書いていなければ `force` を飛ばす間引き。** 書いてから sync するループ（1 バイト書く → sync）は縛れないので、燃料は重くするしかない。間引きを足すと、`DiskFileSystem` に「force してから書いていない node」の表を持ち、書く・大きさを変える・時刻を変える・開き直す・忘れるのすべての経路で外す必要がある。さらに Windows の読み取り専用のチャンネルの `force` は書き出さないことがあり（`FlushFileBuffers` が読み取り専用のハンドルで失敗する）、その経路で clean にすると後の sync を誤って飛ばす。燃料だけで回数は縛れるので、状態を足さない形にした（燃料は fsync をした回だけ引くので、同じファイルの続けての sync にも毎回かかる）
+- 頻度の上限（tick ごと・マシンごとの回数）は足さない（ADR 1199 の項目 6「燃料で払わせる」のまま）
+
 ## 起動ディスクとしての接続
 
 - `BootVolumeOpener.forDisks(disks, budget)`: `image:` の識別子は同梱イメージ、ほかは `MachineEnvironment.disks`（`DiskResolver`）が返すディレクトリを `DiskFileSystem` として開く（なければ作る）。起動の手順の既定はこれ。取り消しを見る形 `open(diskId, cancelled)` で呼ぶと、取り消された開き手は世代を進めずに `null` を返す（上の「排他とリース」。#588）。差し替えの口（テスト）は `open(diskId)` だけを実装すればよい（既定の `open(diskId, cancelled)` は取り消しを見ずに `open(diskId)` を呼ぶ）
