@@ -218,6 +218,13 @@ pub const Writer = struct {
         self.write(s);
     }
 
+    /// 符号なし整数を 10 進で、[width] 桁に満たなければ左を `0` で埋めて書く（日時の欄に使う）
+    pub fn uintZero(self: *Writer, v: u64, width: usize) void {
+        var i = digits(v);
+        while (i < width) : (i += 1) self.byte('0');
+        self.uint(v, 0);
+    }
+
     /// [used] が [width] に満たない分の空白を書く
     pub fn pad(self: *Writer, used: usize, width: usize) void {
         var i = used;

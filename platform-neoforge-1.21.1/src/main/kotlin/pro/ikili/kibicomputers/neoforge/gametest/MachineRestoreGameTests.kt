@@ -842,6 +842,11 @@ object MachineRestoreGameTests {
             helper.assertTrue(be.computer.machine != null, "the case should cold-boot: ${be.computer}")
         }.thenExecute {
             helper.assertTrue(be.lastRestoreSource == null, "a new id should cold-boot but was ${be.lastRestoreSource}")
+            // 保存元のない冷えた起動も、理由を付けて知らせる（#1221）
+            helper.assertTrue(
+                be.lastRestoreOutcome == RestoreOutcome.COLD_BOOT && be.lastColdBootCause == ColdBootCause.NEW_ID,
+                "a new id should report COLD_BOOT (NEW_ID) but was ${be.lastRestoreOutcome} (${be.lastColdBootCause})",
+            )
         }.thenWaitUntil { assertPrompt(helper, be) }.thenExecute {
             typeLine(helper, far.keyboard, WRITE_MARKER)
         }.thenWaitUntil { assertScreenShows(helper, be, MARKED) }.thenExecute {
@@ -973,6 +978,12 @@ object MachineRestoreGameTests {
             val after = RestoreStats.now()
             helper.assertTrue(after.writeTimeouts > before.writeTimeouts, "the write timeout should be counted")
             helper.assertTrue(after.coldStarts > before.coldStarts, "the cold boot should be counted")
+            // 保存元のない冷えた起動も、理由を付けて知らせ、冷えた起動の知らせとして数える（#1221）
+            helper.assertTrue(
+                be.lastRestoreOutcome == RestoreOutcome.COLD_BOOT && be.lastColdBootCause == ColdBootCause.WRITES_PENDING,
+                "a timed-out write should report COLD_BOOT (WRITES_PENDING) but was ${be.lastRestoreOutcome} (${be.lastColdBootCause})",
+            )
+            helper.assertTrue(after.fallbacks > before.fallbacks, "the cold boot should be reported as a fallback")
             val pending = be.pendingSave
             helper.assertTrue(pending != null, "the write should still be pending")
             ServerMachines.saveConfig = config
@@ -1034,6 +1045,11 @@ object MachineRestoreGameTests {
         ServerMachines.countRestoreFinished(RestoreOutcome.COLD_BOOT, ColdBootCause.RESTORE_FAILED)
         expect("fallback", before, before.copy(fallbacks = before.fallbacks + 1))
 
+        // 保存元のない冷えた起動の理由も同じ口に入る（#1221）
+        before = RestoreStats.now()
+        ServerMachines.countRestoreFinished(RestoreOutcome.COLD_BOOT, ColdBootCause.NO_IDENTITY)
+        expect("no identity", before, before.copy(fallbacks = before.fallbacks + 1))
+
         before = RestoreStats.now()
         ServerMachines.countRestoreFinished(RestoreOutcome.COLD_BOOT, ColdBootCause.MOD_VERSION)
         expect("version mismatch", before, before.copy(fallbacks = before.fallbacks + 1, versionMismatches = before.versionMismatches + 1))
@@ -1083,6 +1099,36 @@ object MachineRestoreGameTests {
             be.pressPowerButton()
             helper.setBlock(CASE, Blocks.AIR)
         }.thenSucceed()
+    }
+
+    /**
+     * ID のない台の冷えた起動（#1221）: 電源が入っていたのに ID がない台は、`startRestore` の中で `NO_IDENTITY` の冷えた起動として
+     * 同期で知らせる（`lastRestoreOutcome`・`lastColdBootCause`）。保存元は作らず、マシンは作ってつなぐ。
+     * 置いたばかりの台は ID を持たないので、`startRestore` を直に呼べば通る
+     */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY)
+    fun coldBootsWithoutIdentityReportsNoIdentity(helper: GameTestHelper) {
+        helper.setBlock(CASE, KiBiBlocks.CASES.getValue(CaseTier.BASIC).get().defaultBlockState())
+        val be = helper.getBlockEntity(CASE) as CaseBlockEntity
+        installRequired(be)
+        be.computer.loadPoweredOn(true)
+        helper.assertTrue(be.computer.beginRestore(), "a powered-on case should wait for a restore")
+        helper.assertTrue(be.currentIdentity == null, "a fresh case should have no identity but had ${be.currentIdentity}")
+        val before = RestoreStats.now()
+        be.startRestore(false)
+        val after = RestoreStats.now()
+        helper.assertTrue(be.lastRestoreSource == null, "no identity should not make a restore source but was ${be.lastRestoreSource}")
+        helper.assertTrue(
+            be.lastRestoreOutcome == RestoreOutcome.COLD_BOOT && be.lastColdBootCause == ColdBootCause.NO_IDENTITY,
+            "no identity should report COLD_BOOT (NO_IDENTITY) but was ${be.lastRestoreOutcome} (${be.lastColdBootCause})",
+        )
+        helper.assertTrue(after.fallbacks > before.fallbacks, "the cold boot should be counted as a fallback: before $before, after $after")
+        val machine = be.computer.machine
+        helper.assertTrue(machine != null && be.wiring.connectedMachine === machine, "the machine should be created and wired: ${be.computer}")
+        be.pressPowerButton()
+        helper.setBlock(CASE, Blocks.AIR)
+        helper.succeed()
     }
 
     /**

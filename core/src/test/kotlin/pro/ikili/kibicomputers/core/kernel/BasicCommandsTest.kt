@@ -62,6 +62,8 @@ class BasicCommandsTest {
         "lsdev", "devcall",
         // #110
         "access",
+        // #1191
+        "find", "stat",
     )
 
     private fun imageFile(path: String): ByteArray {
@@ -502,6 +504,206 @@ class BasicCommandsTest {
         assertEquals(
             "11\t/tmp/d/e\n22\t/tmp/d\n22\t/tmp/d\n11\t/tmp/d/e/b\n11\t/tmp/d/e\n1\t/tmp/d/a\nd\n0123456789\n\u001b[H\u001b[2Jafter\n",
             out,
+        )
+    }
+
+    @Test
+    fun `findは名前と種類と深さで絞り、NUL区切りでxargsに渡せる`() {
+        val out = sh(
+            """
+            cd /tmp
+            mkdir -p t/sub/deep u
+            touch t/a.lua t/b.txt t/.hid.lua t/sub/c.lua t/sub/deep/d.lua 'u/x y'
+            find t | sort
+            echo --
+            find t -name '*.lua' | sort
+            echo --
+            find t -type d | sort
+            echo --
+            find t -type f -name '[ab].*' | sort
+            echo --
+            find t -maxdepth 1 | sort
+            echo --
+            find t -maxdepth 0
+            find t/ -maxdepth 1 -type d | sort
+            echo --
+            find t -name sub -name 's*'
+            find t -name sub -name 'x*'
+            find t -name 'su\b' | cat
+            echo --
+            find u -type f -print0 | xargs -0 -n 1 echo
+            find t -name 'b*' -print | cat
+            find t/a.lua
+            find t/a.lua -type d
+            echo --
+            cd t/sub/deep; find | sort
+            cd /tmp
+            find /tmp/t -maxdepth 1 -name 'b*'
+            find /tmp | head -n 1
+            """,
+        )
+        val lines = listOf(
+            "t", "t/.hid.lua", "t/a.lua", "t/b.txt", "t/sub", "t/sub/c.lua", "t/sub/deep", "t/sub/deep/d.lua",
+            "--",
+            "t/.hid.lua", "t/a.lua", "t/sub/c.lua", "t/sub/deep/d.lua",
+            "--",
+            "t", "t/sub", "t/sub/deep",
+            "--",
+            "t/a.lua", "t/b.txt",
+            "--",
+            "t", "t/.hid.lua", "t/a.lua", "t/b.txt", "t/sub",
+            "--",
+            "t",
+            "t/", "t/sub",
+            "--",
+            "t/sub", "t/sub",
+            "--",
+            "u/x y",
+            "t/b.txt",
+            "t/a.lua",
+            "--",
+            ".", "./d.lua",
+            "/tmp/t/b.txt",
+            "/tmp",
+        )
+        assertEquals(lines.joinToString("\n") + "\n", out)
+    }
+
+    @Test
+    fun `findの誤りは知らせて、使い方の誤りは2、たどれなかったものは1で終わる`() {
+        assertOutput(
+            """
+            t/a.lua
+            find: nosuch: No such file or directory
+            1
+            find: unknown primary
+            usage: find [path...] [-name pat] [-type f|d|l|c] [-maxdepth n] [-print|-print0]
+            2
+            find: missing argument to a primary
+            usage: find [path...] [-name pat] [-type f|d|l|c] [-maxdepth n] [-print|-print0]
+            2
+            find: unknown type (use f, d, l or c)
+            usage: find [path...] [-name pat] [-type f|d|l|c] [-maxdepth n] [-print|-print0]
+            2
+            find: invalid -maxdepth
+            usage: find [path...] [-name pat] [-type f|d|l|c] [-maxdepth n] [-print|-print0]
+            2
+            find: -type given twice
+            usage: find [path...] [-name pat] [-type f|d|l|c] [-maxdepth n] [-print|-print0]
+            2
+            """,
+            """
+            cd /tmp
+            mkdir t; touch t/a.lua
+            find t nosuch -name a.lua 2>&1; echo ${'$'}?
+            find t -foo 2>&1; echo ${'$'}?
+            find t -name 2>&1; echo ${'$'}?
+            find t -type x 2>&1; echo ${'$'}?
+            find t -maxdepth -1 2>&1; echo ${'$'}?
+            find t -type f -type d 2>&1; echo ${'$'}?
+            """,
+        )
+    }
+
+    @Test
+    fun `findのtype cはデバイスだけを書き、ほかの種類には出ない`() {
+        assertOutput(
+            """
+            /dev/null
+            /dev/random
+            /dev/tty
+            /dev/urandom
+            /dev/zero
+            --
+            /dev
+            /dev/device
+            --
+            0
+            """,
+            """
+            find /dev -type c | sort
+            echo --
+            find /dev -type d | sort
+            echo --
+            find /dev -type f | wc -l
+            """,
+        )
+    }
+
+    /** `tree.MAX_DEPTH`（32）段まで。指したパスを 0 として、深さ 32 のディレクトリを開く手前で `LOOP` */
+    @Test
+    fun `findは木がMAX_DEPTHより深いとLOOPを知らせて1で終わる`() {
+        val within = "t/" + "a/".repeat(30) + "a" // t が深さ 0、いちばん下の a が深さ 31（開ける最後の段）
+        val beyond = "u/" + "a/".repeat(31) + "a" // いちばん下の a が深さ 32（開けない）
+        val out = sh(
+            """
+            cd /tmp
+            mkdir -p $within $beyond
+            find t >/tmp/o1 2>/tmp/e1; echo ${'$'}?
+            wc -l </tmp/o1
+            wc -c </tmp/e1
+            find u >/tmp/o2 2>/tmp/e2; echo ${'$'}?
+            wc -l </tmp/o2
+            cat /tmp/e2
+            find u -maxdepth 31 >/dev/null; echo ${'$'}?
+            find u -type d 2>/dev/null | tail -n 1
+            """,
+        ).lines()
+        // 31 段まで開けるので、t の下の a は 31 個。LOOP を知らせない
+        assertEquals(listOf("0", "32", "0", "1", "33"), out.take(5).map { it.trim() })
+        assertEquals(listOf("find: $beyond: Too many levels of symbolic links", "0", beyond, ""), out.drop(5))
+    }
+
+    @Test
+    fun `statは種類と大きさと時刻を書く`() {
+        val out = sh(
+            """
+            cd /tmp
+            echo 0123456789 >f
+            mkdir d
+            stat f
+            echo --
+            stat d f nosuch 2>&1; echo ${'$'}?
+            stat -L f | head -n 2
+            stat 2>&1; echo ${'$'}?
+            stat -x f 2>&1; echo ${'$'}?
+            """,
+        ).replace(Regex("Modify: \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2} UTC"), "Modify: T").replace(Regex("Inode: \\d+"), "Inode: N")
+            // ディレクトリの大きさはファイルシステムごとに違う
+            .replace(Regex("(Type: directory\n  Size: )\\d+"), "\$1S")
+        fun block(path: String, type: String, size: String) = listOf("  File: $path", "  Type: $type", "  Size: $size", "Modify: T", " Inode: N")
+        val expected = block("f", "file", "11") + "--" + block("d", "directory", "S") + "" + block("f", "file", "11") +
+            listOf("stat: nosuch: No such file or directory", "1", "  File: f", "  Type: file") +
+            listOf("stat: missing operand", "usage: stat [-L] file...", "2", "stat: unknown option -x", "usage: stat [-L] file...", "2")
+        assertEquals(expected.joinToString("\n") + "\n", out)
+    }
+
+    /**
+     * `stat` の `lstat`（既定）と `stat`（`-L`）の使い分けは、ゲストから見えるファイルシステムにシンボリックリンクがない
+     * （`DiskFileSystem` はホストのリンクを一覧に出さず、メモリの FS・`/dev` にも作る手段がない）ので、リンクそのものとリンク先では確かめられない。
+     * ここでは、リンクでないものにはどちらでも同じ結果になること（デバイス・ディレクトリを含む）を確かめる
+     */
+    @Test
+    fun `statはデバイスをdeviceと書き、Lの有無で変わらない`() {
+        assertOutput(
+            """
+              File: /dev/null
+              Type: device
+            --
+              File: /dev/null
+              Type: device
+            --
+              Type: directory
+              Type: directory
+            """,
+            """
+            stat /dev/null | head -n 2
+            echo --
+            stat -L /dev/null | head -n 2
+            echo --
+            stat /dev | head -n 2 | tail -n 1
+            stat -L /dev | head -n 2 | tail -n 1
+            """,
         )
     }
 
