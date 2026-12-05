@@ -694,6 +694,7 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
             config,
             environment,
         )
+        leaveRestoreQueueIfDropped()
         val machine = computer.machine
         if (machine == null) {
             wiring.disconnect()
@@ -759,6 +760,16 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
             wiring.disconnect()
             noticeMissingPartsOnScreens()
         }
+        leaveRestoreQueueIfDropped()
+    }
+
+    /**
+     * 順番待ちの印（[ComputerCase.isRestorePending]）が下りていたら、復元の列（[ServerMachines]）からも外す（#1222。ADR 1188 の
+     * 食い違い D2）。電源ボタン・部品の変更の後に呼ぶ。印が立ったまま（部品がそろったままの変更など）なら列に残す。
+     * #128 で [ComputerCase.powerLost] を呼ぶときも、その後にこれを通す
+     */
+    private fun leaveRestoreQueueIfDropped() {
+        if (!computer.isRestorePending) ServerMachines.cancelRestore(this)
     }
 
     override fun onChunkUnloaded() {

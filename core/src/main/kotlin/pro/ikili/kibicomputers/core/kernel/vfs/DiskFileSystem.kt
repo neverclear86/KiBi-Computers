@@ -325,9 +325,10 @@ internal class DiskFileSystem private constructor(
         host { view.setTimes(modifiedNanos?.let(::fileTime), accessedNanos?.let(::fileTime), null) }
     }
 
-    override fun sync(node: Long): Unit = io {
-        if (info(node).type != FileType.REGULAR_FILE) return@io
+    override fun sync(node: Long): Boolean = io {
+        if (info(node).type != FileType.REGULAR_FILE) return@io false
         withChannel(node, write = false) { ch -> ch.force(true) }
+        true
     }
 
     // ---- 開いたファイル ----

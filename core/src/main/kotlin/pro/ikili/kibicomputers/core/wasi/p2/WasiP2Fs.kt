@@ -121,14 +121,8 @@ internal object WasiP2Fs {
                 file(ctx, a[0])
                 null
             },
-            "[method]descriptor.sync-data" to fs { ctx, a ->
-                ctx.vfs.sync(openFile(ctx, a[0]))
-                null
-            },
-            "[method]descriptor.sync" to fs { ctx, a ->
-                ctx.vfs.sync(openFile(ctx, a[0]))
-                null
-            },
+            "[method]descriptor.sync-data" to fs { ctx, a -> sync(ctx, a[0]) },
+            "[method]descriptor.sync" to fs { ctx, a -> sync(ctx, a[0]) },
             "[method]descriptor.get-flags" to fs { ctx, a -> CanonValue.Flags(P2.entry<DescriptorEntry>(ctx, a[0]).flags) },
             "[method]descriptor.get-type" to fs { ctx, a ->
                 val e = P2.entry<DescriptorEntry>(ctx, a[0])
@@ -296,6 +290,15 @@ internal object WasiP2Fs {
     private fun openFile(ctx: ProcessContext, self: CanonValue): OpenFile = ctx.withKernelLock {
         val e = P2.entryLocked<DescriptorEntry>(ctx, self)
         ctx.kernel.objects[e.objectId] as? OpenFile ?: fsError(Errno.BADF)
+    }
+
+    /**
+     * `descriptor.sync`・`sync-data`。ホストの fsync をしたときだけ、p1 の `fd_sync` と同じ [WasiP1Fd.SYNC_FUEL] を引く。
+     * リースのロックを放した後（`Vfs.sync` から戻った後）に引く（#1226）
+     */
+    private fun sync(ctx: ProcessContext, self: CanonValue): CanonValue? {
+        if (ctx.vfs.sync(openFile(ctx, self))) ctx.chargeFuel(WasiP1Fd.SYNC_FUEL)
+        return null
     }
 
     /** descriptor [self] が指す普通のファイル（ディレクトリは `is-directory`） */
