@@ -30,6 +30,7 @@
   "gui.kibicomputers.keyboard.hint": "Typing on the keyboard - Shift+Esc to stop",
   "gui.kibicomputers.keyboard.close": "Close",
   "gui.kibicomputers.keyboard.no_screen": "No screen is connected to this keyboard",
+  "gui.kibicomputers.keyboard.in_use": "This keyboard is in use by %s",
   "item.kibicomputers.creative_cpu": "Creative CPU",
   "item.kibicomputers.creative_memory": "Creative RAM",
   "item.kibicomputers.creative_storage": "Creative Disk",
