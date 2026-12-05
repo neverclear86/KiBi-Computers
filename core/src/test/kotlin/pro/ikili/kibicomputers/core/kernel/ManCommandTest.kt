@@ -408,12 +408,19 @@ class ManCommandTest {
         }
     }
 
-    private fun pager(args: List<String>, env: Map<String, String> = emptyMap(), columns: Int = 50, rows: Int = 16, body: Pager.() -> Unit) = timeout(limit) {
+    private fun pager(
+        args: List<String>,
+        env: Map<String, String> = emptyMap(),
+        columns: Int = 50,
+        rows: Int = 16,
+        files: Map<String, String> = emptyMap(),
+        body: Pager.() -> Unit,
+    ) = timeout(limit) {
         Harness(execRuntime = EndiveRuntime()).use { h ->
             val host = ScreenHost(columns, rows)
             val m = h.machine(fuelPerTick = 10_000_000, host = host, memoryBytes = 16L * 1024 * 1024)
             if (columns != 80 || rows != 25) m.resizeConsole(columns, rows)
-            m.setUp(emptyMap())
+            m.setUp(files)
             val pid = m.exec(
                 "/bin/man",
                 KernelDrivers.DEFAULT,
@@ -448,6 +455,27 @@ class ManCommandTest {
         assertEquals(0, exitCode())
         assertFalse(host.terminal.alternateScreen)
         assertEquals(TtyMode.COOKED, ttyMode)
+    }
+
+    @Test
+    fun `manのページ送りでも、太字の切り替えをまたぐ語句を探せる`() {
+        val filler = { from: Int, to: Int -> (from..to).joinToString("\n\n") { "filler paragraph $it" } }
+        val page = "# sgr(1)\n\n## NAME\n\nsgr - test\n\n## DESCRIPTION\n\n" + filler(1, 20) +
+            "\n\nthe plain **bold** tail text and `code` end\n\n" + filler(21, 50) + "\n"
+        pager(listOf("sgr"), env = mapOf("MANPATH" to "/tmp/man"), files = mapOf("/tmp/man/man1/sgr.1" to page)) {
+            assertTrue(host.terminal.alternateScreen, screen())
+            // 語句の途中に SGR（太字の始まりと終わり）が入っている
+            keys("/plain bold tail\r")
+            assertTrue(rows[0].contains("plain bold tail"), screen())
+            // SGR の文字は数えないので、空白のない並びには合わない
+            keys("g/boldtail\r")
+            assertEquals("Pattern not found", rows[15], screen())
+            keys("g/tail text and code\r")
+            assertTrue(rows[0].contains("tail text and code"), screen())
+            keys("q")
+            assertTrue(finished)
+            assertEquals(0, exitCode())
+        }
     }
 
     @Test
