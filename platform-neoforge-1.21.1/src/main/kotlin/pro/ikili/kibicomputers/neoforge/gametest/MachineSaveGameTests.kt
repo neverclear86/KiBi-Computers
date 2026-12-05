@@ -969,6 +969,40 @@ object MachineSaveGameTests {
     }
 
     /**
+     * ADR 1188 の S08×E07〜S10×E07: 停止の手順で取り出し済みの台（`isCaptured`）のチャンクに、そのあと `ChunkEvent.Unload`
+     * （`saveForUnload(adopt = true)`）が来ると、チャンクの NBT が古い世代を指していれば、チャンクに未保存の印を付ける（もう一度
+     * 取り出しはしない）。上の `demotionOfACapturedMachineRaisesTheHolderFlag` と同じ枝の、アンロードの側
+     */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = 1200)
+    fun unloadAfterTheStopSaveMarksTheChunkOfACapturedMachine(helper: GameTestHelper) {
+        val be = placeRunning(helper, CASE)
+        val machine = be.computer.machine!!
+        helper.startSequence().thenWaitUntil {
+            helper.assertTrue(machine.state == MachineState.RUNNING && !machine.isBooting, "the machine should boot but was ${machine.state}")
+        }.thenExecute {
+            try {
+                helper.assertTrue(ServerMachines.saveForStop(listOf(be), keepQuiesced = true) == 1, "the stop should save the case")
+                helper.assertTrue(be.computer.isCaptured && be.computer.machine != null, "the case should be captured but was ${be.computer}")
+                val chunk = helper.level.getChunkAt(helper.absolutePos(CASE))
+                val id = be.identity!!
+                helper.assertTrue(
+                    WorldMachineSaves.current!!.chunkGeneration(id.id).let { !it.isPresent || it.asLong != id.generation },
+                    "the chunk mark should not follow the written generation yet",
+                )
+                chunk.isUnsaved = false
+                val writes = be.identity
+                ServerMachines.saveForUnload(chunk, listOf(be), adopt = true)
+                helper.assertTrue(chunk.isUnsaved, "the unload should mark the chunk unsaved")
+                helper.assertTrue(be.identity == writes && be.computer.isCaptured, "the unload should not capture it again: ${be.identity}")
+            } finally {
+                be.computer.endQuiesce()
+            }
+            helper.setBlock(CASE, Blocks.AIR)
+        }.thenSucceed()
+    }
+
+    /**
      * チャンクの holder が見えないケース（アンロード待ち。`visibleChunkMap` から消えて、アンロードの仕事がまだ走っていない）は、
      * `markChunkUnsaved` では印を付けられない。覚えておいて、続くアンロード（`saveForUnload`）がそのチャンクに `isUnsaved` を付ける（#653）
      */

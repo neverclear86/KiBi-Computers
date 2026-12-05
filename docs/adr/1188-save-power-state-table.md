@@ -512,7 +512,7 @@ ADR の文もコードからずれている（例: ADR 0085 の冷えた起動�
 | --- | --- |
 | S01×E01, S02×E01, S14×E01 | `ComputerCaseTest`「アンロード・破壊でマシンを外してOFFにする」、`ComputerCaseTest`「電源の状態は表のとおりに変わり、変わったら知らせる」（アンロードで `poweredOn` を変えない）、`AsyncSaveGameTests.unloadDuringWriteAdoptsTheReservation`（W の予約を NBT に載せる） |
 | S03×E01 | `ClaimIoGameTests.deferredClaimCaseIsInertAndUnloadCancelsIt` |
-| S04×E01 | `ClaimIoGameTests.claimDeferredWhileQueuedLeavesTheRestoreQueue`（列から外す `cancelRestore`）、`ComputerCaseTest`「FULLでないチャンクで休止した台は、電源ボタンで復元せずに新しく起動し、部品が足りなければ電源を切る」（印を下ろして OFF・`poweredOn` は真のまま。#1189） |
+| S04×E01 | `MachineRestoreGameTests.unloadWhileQueuedLeavesTheRestoreQueue`（`onChunkUnloaded` が列から外す `cancelRestore`。印を下ろして OFF・`poweredOn` は真のまま。#1189）、`ComputerCaseTest`「FULLでないチャンクで休止した台は、電源ボタンで復元せずに新しく起動し、部品が足りなければ電源を切る」（印を下ろして OFF・`poweredOn` は真のまま。#1189） |
 | S05×E01, S06×E01, S07×E01 | `ComputerCaseTest`「知らせが届く前に電源を切ったら、古いマシンにはつながない」（外すと取り消し、CANCELLED が 1 回）、`MachineRestoreTest`「後段の後も、知らせ（RESTORED）が返るまでは保存しない」（取り出さない） |
 | S08×E01 | `KilledOnSaveNoticeTest`「起動の途中・再起動の待ちの写しの冷えた起動では、initを殺した1行を出さない」（`BOOTING` で写す）、`RebootBackoffMachineTest`「起動の途中と、rebootを受け付けて止まり切る前は、保存を待つ価値がある」（`isSettlingForSave`） |
 | S09×E01 | `MachineSaveGameTests.chunkUnloadSavesTheMachine`、`AsyncSaveGameTests.unloadDuringWriteAdoptsTheReservation`、`KilledOnSaveNoticeTest`「写しの中で殺したブロッキング型の子は、戻すとKILLEDのゾンビで親に数えてあり、受け手の後にコンソールへ1行ずつ出る」 |
@@ -524,7 +524,7 @@ ADR の文もコードからずれている（例: ADR 0085 の冷えた起動�
 
 | マス | テスト |
 | --- | --- |
-| S01×E02, S02×E02, S14×E02 | テストなし（マシンも順番待ちもないので、`saveForDemotion` の取り出しにも `chunkDemoted` にも乗らない） |
+| S01×E02, S02×E02, S14×E02 | `MachineRestoreGameTests.demotionLeavesCasesWithoutAMachineOrARestoreWaitAlone`（マシンも順番待ちの印もない台は、`saveForDemotion` の `chunkDemoted` に乗らず、表示も電源の状態も変わらない。S01 は ERROR のまま、S02 は #808 の ERROR と `poweredOn` 真のまま、S14 は OFF のまま。#1189） |
 | S03×E02 | `MachineRestoreGameTests.deferredClaimWhileTheChunkLeavesFull`（確定しても FULL でなければ順番待ちに入れない → S14） |
 | S04×E02 | `MachineRestoreGameTests.demotedChunkDropsAPendingRestore` |
 | S05×E02〜S10×E02 | 代表は S09: `MachineSaveGameTests.demotedChunkSavesAndStopsTheMachine`、`demotedChunkIsMarkedUnsavedOnCompletion`（完了を受け取ってから載せる。規則 5）、`demotedChunkCompletionReachesDiskWhileInMemory`、`demotionOfACapturedMachineRaisesTheHolderFlag`（#761）。S05〜S08・S10 の取り出しの判定は E01 と同じ（上の行） |
@@ -546,7 +546,7 @@ ADR の文もコードからずれている（例: ADR 0085 の冷えた起動�
 
 | マス | テスト |
 | --- | --- |
-| S01×E04 | `MachineRestoreGameTests.poweredOffCaseIsNotRestored`、`CaseBlockGameTests.partsAreSavedButPowerIsNot` |
+| S01×E04 | `MachineRestoreGameTests.poweredOffCaseIsNotRestored`（`PoweredOn` 偽のタグを読み込んで claim を通し、OFF のまま。タグのない古いセーブデータも同じ） |
 | S04×E04 | `MachineRestoreGameTests.restoresARunningComputerOnLoad` |
 | S03×E04 | `ClaimIoGameTests.claimsThatNeedAReadWaitOffTheMainThread`、`ClaimIoGameTests.deferredClaimCaseIsInertAndUnloadCancelsIt`（電源ありは印だけで列に積まない） |
 | S05×E04〜S12×E04, S14×E04 | 起きない・テストなし（読み込んだばかりのケースにマシンはない） |
@@ -567,7 +567,7 @@ ADR の文もコードからずれている（例: ADR 0085 の冷えた起動�
 | --- | --- |
 | S01×E06, S02×E06, S14×E06 | `MachineSaveGameTests.flushingTheClaimMarksReachesTheDisk`、`flushingTheClaimMarksAChunkThatJustLeftFull`（#762 の `flushChangedLater`） |
 | S03×E06 | `ClaimIoGameTests.deferredClaimCaseIsInertAndUnloadCancelsIt`（どの方針でも取り出さない） |
-| S04×E06 | テストなし（マシンがないので `saveForStop` の取り出しに乗らない。NBT は E04 で読んだ値のまま。読み込み直しは `MachineRestoreGameTests.restoresARunningComputerOnLoad`） |
+| S04×E06 | `MachineRestoreGameTests.stopSaveLeavesAQueuedRestoreAlone`（マシンがないので `saveForStop` の取り出しに乗らず、列も印も ID もそのまま。#1189）。読み込み直しは `MachineRestoreGameTests.restoresARunningComputerOnLoad` |
 | S05×E06, S06×E06, S07×E06 | `MachineRestoreTest`「後段の後も、知らせ（RESTORED）が返るまでは保存しない」（`Machine.captureCopyAttempt` が `restoreTransient` で `Declined`） |
 | S08×E06, S10×E06 | E01 の S08・S10 の行と同じ判定（`BOOTING`・`REBOOT_PENDING` の写し）。停止の手順の待ちは `MachineSaveGameTests.stopSaveSettlesAMachineStoppedAfterCapture` |
 | S09×E06 | `MachineSaveGameTests.identityGenerationsAndMarks`（書き終わってから世代を進め、チャンクの保存で印）、`stopMarksAChunkThatJustLeftFull`（FULL でなければ `isUnsaved`。#653） |
@@ -578,8 +578,8 @@ ADR の文もコードからずれている（例: ADR 0085 の冷えた起動�
 
 | マス | テスト |
 | --- | --- |
-| S08×E07〜S10×E07（取り出し済み） | `MachineSaveGameTests.unloadMarksACaseWhoseChunkHolderWasGone`（`isCaptured` の台に `isUnsaved`）。代表は S09 |
-| S01×E07〜S07×E07, S11×E07, S12×E07, S14×E07 | E01 の各行のテスト（同じ経路） |
+| S08×E07〜S10×E07（取り出し済み） | `MachineSaveGameTests.unloadAfterTheStopSaveMarksTheChunkOfACapturedMachine`（`saveForUnload(adopt = true)` の `isCaptured` の枝。NBT が古い世代を指していればチャンクに `isUnsaved`、取り直さない。#1189）。代表は S09。同じ枝の FULL でなくなった側は `demotionOfACapturedMachineRaisesTheHolderFlag` |
+| S01×E07〜S07×E07, S11×E07, S12×E07, S14×E07 | E01 の各行のテスト（同じ経路）。アンロード待ちで holder が見えない台の印を、続くアンロードが付ける（#653）のは `MachineSaveGameTests.unloadMarksACaseWhoseChunkHolderWasGone`（マシンのない台に `markChunkUnsaved` で覚えさせた印） |
 
 ### E08 自動保存
 
@@ -587,7 +587,8 @@ GameTest のサーバーでは自動保存を切っているので、GameTest �
 
 | マス | テスト |
 | --- | --- |
-| S01×E08〜S04×E08, S14×E08 | テストなし（`autosaveTick` が周期に入れるのは `machine != null` の台だけ。マシンがないので写す経路がない） |
+| S01×E08, S02×E08, S04×E08, S14×E08 | `MachineRestoreGameTests.autosaveCycleTakesOnlyCasesWithAMachine`（`autosaveCandidates` は `machine != null` で復元の途中でない台だけ。マシンのない台は入らず、対照の動いている台は入る。#1189） |
+| S03×E08 | `ClaimIoGameTests.deferredClaimCaseIsInertAndUnloadCancelsIt`（待つ間の台は周期に入らない。#1189） |
 | S05×E08, S06×E08, S07×E08 | `AutosaveRotationTest`「READYのまま待っても写せない台（取り出しがDeclined）は書いたものとして数え、周期が終わる」、`MachineRestoreTest`「後段の後も、知らせ（RESTORED）が返るまでは保存しない」 |
 | S08×E08 | `AutosaveRotationTest`「4 tick経ってもREADYにならない台は飛ばされ、次の周期の先頭に来る。3 tick目にREADYになった台は書かれる」 |
 | S09×E08（READY） | `AutosaveRotationTest`「2回目から相当 - 1000台・回数1は64 tickで一巡し、飛ばす台はない」、`AutosaveCaptureTest`「写しが取れたらその回数を返し、取り直さない」 |
@@ -650,7 +651,7 @@ GameTest のサーバーでは自動保存を切っているので、GameTest �
 | S08×E14 | `ComputerCaseTest`「起動に失敗したらエラーにしてマシンを外し、電源ボタン1回でまた起動する」、「再起動の後に起動に失敗してもエラーにして外す」、「戻せずに冷えた起動をして失敗したらエラーにして外す」、`TestComputerGameTests.bootFailureShowsErrorAndDisconnectsWiring`、`BootGameTests.bootWithoutDiskFails` |
 | S08×E14（知らせの前に保存の経路） | `ComputerCaseTest`「起動に失敗したSTOPPEDの台は、知らせの前にそろえるとBOOT_FAILEDでなくOFFになる」 |
 | S08×E14（もう起動し直した） | `ComputerCaseTest`「古いマシンや動いているマシンの起動の失敗は無視する」 |
-| `stop` で取り消した起動 | `CompileWaitTest`「読み込みの後にinitを作れず起動に失敗したら、取り消しの登録は外れ、失敗は1回だけ知らせる」、`ComputerCaseTest`「起動を待たせる口で止めた台は、閉じなくてもstopで待ちが解けて止まる」 |
+| `stop` で取り消した起動（知らせは出ない） | `BootTest`「起動の途中のstopではinitを作らず、何も知らせない」（`host.failures` が空）、`CompileWaitTest`「起動の途中のstopで、initの読み込みを待たずに起動をやめる」、`ComputerCaseTest`「起動を待たせる口で止めた台は、閉じなくてもstopで待ちが解けて止まる」（ケースの `error` が空。#1189）。取り消しでなく失敗した起動は `CompileWaitTest`「読み込みの後にinitを作れず起動に失敗したら、取り消しの登録は外れ、失敗は1回だけ知らせる」 |
 | そのほかの状態 × E14 | 起きない・テストなし（起動中でない台には `BootSequence` がない） |
 
 ### E15 カーネルの不整合（CRASHED）
@@ -684,7 +685,7 @@ GameTest のサーバーでは自動保存を切っているので、GameTest �
 | S04×E18 | `MachineRestoreGameTests.removingARequiredPartWhileQueuedLeavesTheRestoreQueue`、`swappingAPartWhileQueuedKeepsTheRestoreQueue` |
 | S05×E18〜S07×E18 | `MachineRestoreBranchesTest`「復元の途中で予約の後に頼るディスクを抜くと止めるべきと答え、…」、「復元の途中で予約の前に頼るディスクを抜いても止めるべきと答え、…」 |
 | S08×E18〜S10×E18 | `ComputerCaseTest`「動いている間に必須の部品を抜くと止まる。拡張カードは止めない」、「動いている間に根のディスクを抜くと止まり、足りない部品はSTORAGE」、「根でないディスクを抜いても、ディスクを足しても止めない」、`DiskHotplugTest`「起動の途中に挿して根に選ばれたディスクを、initを作る前に抜くと止めるべきと答える」（S08）、`DiskHotplugTest`「再起動の待ちとゲストが止めた後に根以外を抜いても止めず、イベントも出さない」（S10） |
-| S11×E18, S12×E18 | `DiskHotplugTest`「再起動の待ちとゲストが止めた後に根以外を抜いても止めず、イベントも出さない」（S11）。部品の判定は S09 と同じ `ComputerCase.partsChanged` |
+| S11×E18, S12×E18 | `ComputerCaseTest`「止まった・CRASHEDの知らせが届く前に必須の部品を抜くと、MISSING_PARTSにして後の知らせは捨てる」（`partsChanged` が止める。S11 と S12。#1189）、`DiskHotplugTest`「再起動の待ちとゲストが止めた後に根以外を抜いても止めず、イベントも出さない」（S11 の `Machine.disksChanged` の戻り値） |
 
 ### E19 持ち主の変更（`owner.bin` の epoch）
 

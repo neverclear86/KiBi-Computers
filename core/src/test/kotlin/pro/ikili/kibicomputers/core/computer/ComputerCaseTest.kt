@@ -1037,6 +1037,41 @@ class ComputerCaseTest {
     }
 
     /**
+     * ADR 1188 の S11×E18・S12×E18: 止まった・CRASHED の知らせがケースに届く前は、表示が RUNNING のままなので、起動に要る部品を抜くと
+     * `partsChanged` は同じ判定を通る。マシンを外して `MISSING_PARTS`（足りない部品はそのまま）にし、電源を切る。
+     * 後で届く知らせは外したマシンのものなので捨てる（表示は ERROR のまま、CRASHED・OFF に変わらない）
+     */
+    @Test
+    fun `止まった・CRASHEDの知らせが届く前に必須の部品を抜くと、MISSING_PARTSにして後の知らせは捨てる`() {
+        for (crashed in listOf(false, true)) {
+            val case = ComputerCase<String>(CaseTier.BASIC, States())
+            val parts = withDisk(case.tier)
+            val machine = bootedCase(case, parts, "disk-a")
+            if (crashed) {
+                crash(machine)
+            } else {
+                machine.stop()
+                machine.awaitTerminationOrFail()
+                assertEquals(MachineState.STOPPED, machine.state)
+            }
+            assertEquals(ComputerStatus.RUNNING, case.status, "知らせの前（crashed=$crashed）")
+            assertTrue(case.poweredOn)
+            parts.installed.remove(case.tier.firstSlot(PartKind.CPU))
+            assertTrue(case.partsChanged(parts, snapshotOf("disk-a")), "crashed=$crashed")
+            assertEquals(ComputerStatus.ERROR, case.status)
+            assertEquals(ComputerError.MISSING_PARTS, case.error)
+            assertEquals(listOf(PartKind.CPU), case.missingParts)
+            assertFalse(case.poweredOn)
+            assertNull(case.machine)
+            assertNull(manager["a"])
+            repeat(5) { manager.tick() }
+            assertEquals(ComputerStatus.ERROR, case.status, "後の知らせで表示が変わった（crashed=$crashed）")
+            assertEquals(ComputerError.MISSING_PARTS, case.error)
+            assertEquals(listOf(PartKind.CPU), case.missingParts)
+        }
+    }
+
+    /**
      * ADR 1188 の S14×E10: FULL でないチャンクで休止した台（`chunkUnloaded` が印と表示だけを下ろし、`poweredOn` は真のまま）は、
      * 表示が OFF なので電源ボタンは `turnOn`。復元はせず、新しく起動する。部品が足りなければ S02 にして電源を切る
      */
@@ -1211,9 +1246,13 @@ class ComputerCaseTest {
             // 口は閉じていないが、取り消しで待ちが解け、init を作らずに起動を終える
             tickUntil("起動の取り消しで止まらない") { !machine.isBooting }
             assertEquals(MachineState.STOPPED, machine.state)
+            // 取り消した起動は失敗の知らせを出さない（ADR 1188 の E14「`stop` で取り消した起動」）
+            assertNull(case.error, "取り消した起動を失敗として知らせた")
+            assertTrue(managerErrors.isEmpty(), "$managerErrors")
             assertTrue(machine.boot(BootConfig.builder().addBootDisk("disk-a").build()), "止まった後は起動を受け付ける")
             machine.stop()
             tickUntil("2 回目の起動の取り消しで止まらない") { !machine.isBooting }
+            assertNull(case.error, "2 回目の取り消しを失敗として知らせた")
         } finally {
             hold.close()
         }
