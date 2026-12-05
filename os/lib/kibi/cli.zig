@@ -498,11 +498,20 @@ fn ttyFd() ?io.Fd {
 pub const SavedTty = struct { fd: io.Fd, mode: tty.Mode };
 
 /// 子を起こす前に、端末のモードを覚える（標準入力・標準エラー・標準出力のどれも TTY でなければ null）。
-/// 起こしてから覚えると、子がもう変えた後のモードを覚えかねないので、起こす前に呼ぶ
+/// 起こしてから覚えると、子がもう変えた後のモードを覚えかねないので、起こす前に呼ぶ。
+/// **この TTY の前景が自分でも空きでもない（ほかのプロセスが前景にいる）ときは、覚えない（null）。** 後ろのジョブ（`&`）が前面の子を
+/// 起こしても、前景のプログラム（nano など）が設定したモードを、後ろの子が終わったときに書き換えないため（#1184 のレビュー）
 pub fn saveTtyMode() ?SavedTty {
     const fd = ttyFd() orelse return null;
+    if (!ownsTty(fd)) return null;
     const mode = tty.getMode(fd) catch return null;
     return .{ .fd = fd, .mode = mode };
+}
+
+/// この TTY の前景が自分か、前景がいない（0）か。前景がほかのプロセスなら、モードに触れてはいけない
+fn ownsTty(fd: io.Fd) bool {
+    const fg = tty.getForeground(fd) catch return false;
+    return fg == 0 or fg == process.selfPid();
 }
 
 /// [saved] のモードに戻す（今のモードがもう同じなら何もしない。null なら何もしない）。
@@ -510,6 +519,8 @@ pub fn saveTtyMode() ?SavedTty {
 /// カーネルは戻さない（ADR 0798。`set-mode` の意味を変えないため）ので、子を起こした側が戻す
 pub fn restoreTtyMode(saved: ?SavedTty) void {
     const s = saved orelse return;
+    // 待つ間に前景がほかのプロセスに移っていたら（利用者が前景で別のプログラムを動かしたとき）、そのモードを壊さない
+    if (!ownsTty(s.fd)) return;
     const now = tty.getMode(s.fd) catch return;
     if (@as(u8, @bitCast(now)) == @as(u8, @bitCast(s.mode))) return;
     tty.setMode(s.fd, s.mode) catch {};

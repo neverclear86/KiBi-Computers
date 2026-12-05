@@ -73,7 +73,7 @@ class ShellTest {
         m.vfs.mount(VfsPath.ROOT, TestMemoryFileSystem(), readOnly = false, source = "test:root")
         for (d in listOf("/bin", "/tmp", "/home", "/home/sub")) m.vfs.createDirectory(VfsPath.parse(d))
         for (name in listOf("sh", "echo", "true", "false", "kill", "env", "xargs")) m.put("/bin/$name", imageFile("/bin/$name"))
-        for (name in listOf("cat", "args", "envget", "exitwith", "errout", "hang", "nap", "rawdie", "rawexit", "ttymode")) m.put("/bin/$name", probe)
+        for (name in listOf("cat", "args", "envget", "exitwith", "errout", "hang", "nap", "rawdie", "rawexit", "ttymode", "fgother", "fgraw")) m.put("/bin/$name", probe)
         m.put("/bin/oom", oom)
         for ((path, text) in files) m.put(path, text.toByteArray())
     }
@@ -625,6 +625,37 @@ class ShellTest {
         )
         assertEquals(137, r.exitCode, r.console)
         assertEquals(0x1f, mode)
+    }
+
+    @Test
+    fun `xargs が起こした子を raw にして殺されても、xargs の後に端末は元のモードに戻る`() {
+        // #1184: xargs ももう一方の cli.run の使い手。標準入力がパイプでも、標準エラーの TTY のモードを戻す
+        val r = run(listOf("-c", "echo a | xargs rawdie; ttymode"))
+        assertTrue(r.console.endsWith("mode=1f\n"), r.console)
+    }
+
+    @Test
+    fun `前景がほかのプロセスにいるとき、後ろのジョブの中の sh や cli_run は端末のモードに触れない`() {
+        // #1184 のレビュー: 後ろのジョブ（`&`）の中の対話型でない sh・env・xargs が前面の子を起こして待ち終えたとき、前景のプログラム
+        // （nano など）が設定したモードを戻してはいけない。前景を自分にする fgother・fgraw で、前景が別のプロセスにいる状態にする
+        // （前景は終わった後もそのプロセスのまま。0 でも sh 自身でもない）
+        val cases = listOf(
+            // 起こす時点で前景がほかにいる（覚えない）: raw のまま、戻されない
+            "fgother; rawexit; ttymode" to "mode=00\n",
+            "fgother; rawexit | cat; ttymode" to "mode=00\n",
+            "fgother; (rawexit; true); ttymode" to "mode=00\n",
+            "fgother; x=${'$'}(rawexit; echo out); ttymode" to "mode=00\n",
+            "fgother; env rawexit; ttymode" to "mode=00\n",
+            "fgother; echo a | xargs rawexit; ttymode" to "mode=00\n",
+            // 待つ間に前景がほかに移った（覚えたが、戻さない）: 子が前景を取って raw にしたまま
+            "fgraw; ttymode" to "mode=00\n",
+            "env fgraw; ttymode" to "mode=00\n",
+            "echo a | xargs fgraw; ttymode" to "mode=00\n",
+        )
+        for ((script, expected) in cases) {
+            val r = run(listOf("-c", script))
+            assertTrue(r.console.endsWith(expected), "$script: ${r.console}")
+        }
     }
 
     @Test
