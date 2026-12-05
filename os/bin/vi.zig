@@ -5,12 +5,14 @@
 //! ```
 //!
 //! 決めごと（コマンドの表・画面・上限・保存の手順・Esc の見分け方・今の制限）は docs/adr/0104-vi.md。ソースは `os/bin/vi/` に分けている:
-//! `buffer.zig`（テキスト）、`view.zig`（表示）、`state.zig`（状態）、`undo.zig`（元に戻す）。
+//! `view.zig`（画面の割り付け）、`state.zig`（vi だけの状態）、`undo.zig`（元に戻す）。テキスト（`edbuf`）・共通の状態（`edstate`）・
+//! 描く部品（`edscreen`）・保存と読み込み（`edfile`）・入力の待ち方（`edinput`）は、nano と共有する共通ライブラリ `os/lib/kibi/ed*.zig`（#1194）。
 //!
 //! 待っている間は標準入力の読み込み（待機点）か、標準入力と「保存から戻った」のキューの `poll_oneoff`（#87）で止まるだけにする（時計で起きない）。
 //! キーは読んだ分を全部処理してから、まとめて 1 回描く（貼り付けで 1 文字ごとに描かない）。
 const kibi = @import("kibi");
-const buffer = @import("vi/buffer.zig");
+const buffer = kibi.edbuf;
+const ed = kibi.edstate;
 const view = @import("vi/view.zig");
 const st = @import("vi/state.zig");
 const undo = @import("vi/undo.zig");
@@ -20,6 +22,7 @@ const fs = kibi.fs;
 const cli = kibi.cli;
 const tty = kibi.tty;
 const keys = kibi.keys;
+const edfile = kibi.edfile;
 const Key = keys.Key;
 
 const SYNOPSIS = "vi [+LINE | +] [FILE]";
@@ -70,40 +73,10 @@ var last_find: ?struct { kind: FindKind, bytes: [4]u8, len: usize } = null;
 
 // ---- 待つ ----
 
-/// 「保存から戻った」を受け取るキュー（#87。起動中ずっと開く。開けなければ null で、入力だけを待つ）
-var restored: ?kibi.events.Queue = null;
-
-fn closeRestored() void {
-    if (restored) |q| q.close();
-    restored = null;
-}
-
-/// 待ち・取り出しに失敗したキューを、閉じずに手放す（#87、ADR 0087）。不正なハンドルを drop するとトラップするので閉じない
-fn abandonRestored() void {
-    restored = null;
-}
-
-/// 読んだバイトが残っていなければ、入力か「保存から戻った」を待つ（#87、ADR 0087）。戻ったら、端末の設定（代替画面・折り返しなし）
-/// から出し直して全体を描き直し、また待つ
-fn awaitInput() void {
-    while (restored) |q| {
-        if (!reader.idle()) return;
-        const ready = kibi.events.waitInputOrQueue(io.STDIN, q) catch {
-            abandonRestored();
-            return;
-        };
-        if (ready.queue) {
-            const redraw = q.drainRestored() catch {
-                abandonRestored();
-                return;
-            };
-            if (redraw) {
-                view.enter();
-                view.render();
-            }
-        }
-        if (ready.input) return;
-    }
+/// 戻ったときの描き直し（端末の設定から出し直して全体を描く）
+fn redraw() void {
+    view.enter();
+    view.render();
 }
 
 /// 次のキー。読んだ分を処理し終えていたら、描いてから待つ。繰り返しの間は覚えたキーを返す
@@ -119,7 +92,7 @@ fn nextKey() ?Key {
     if (eof) return null;
     if (!reader.pending()) {
         view.render();
-        awaitInput();
+        kibi.edinput.waitInput(&reader, redraw);
     }
     const k = reader.next() orelse {
         eof = true;
@@ -176,48 +149,48 @@ fn countNl(s: []const u8) usize {
 /// カーソルを [pos] へ（行の番号は、今の位置から数える）。[center] なら画面の外のとき真ん中に置く
 fn setCursor(pos: usize, center: bool) void {
     const p = @min(pos, buffer.len);
-    if (p > st.cur) {
-        st.cur_line += buffer.newlinesIn(st.cur, p);
+    if (p > ed.cur) {
+        ed.cur_line += buffer.newlinesIn(ed.cur, p);
     } else {
-        st.cur_line -= buffer.newlinesIn(p, st.cur);
+        ed.cur_line -= buffer.newlinesIn(p, ed.cur);
     }
-    st.cur = p;
-    st.want_dirty = true;
+    ed.cur = p;
+    ed.want_dirty = true;
     st.want_end = false;
-    if (center) st.center = true;
+    if (center) ed.center = true;
 }
 
 /// 上下に動いたときのカーソル（目指す桁を変えない）
 fn setCursorVertical(pos: usize) void {
-    const want = st.want;
+    const want = ed.want;
     const end = st.want_end;
     setCursor(pos, false);
-    st.want = want;
+    ed.want = want;
     st.want_end = end;
-    st.want_dirty = false;
+    ed.want_dirty = false;
 }
 
 fn ensureWant() void {
-    if (st.want_dirty) {
-        st.want = view.columnOf(buffer.lineStart(st.cur), st.cur);
-        st.want_dirty = false;
+    if (ed.want_dirty) {
+        ed.want = view.columnOf(buffer.lineStart(ed.cur), ed.cur);
+        ed.want_dirty = false;
     }
 }
 
 /// normal のカーソルを、行の最後の文字より後ろに置かない（空の行では頭）。テキストの終わりの改行の後ろにも置かない
 fn clampNormal() void {
-    var p = st.cur;
+    var p = ed.cur;
     if (buffer.len > 0 and p >= buffer.len and buffer.at(buffer.len - 1) == '\n') p = buffer.len - 1;
     const s = buffer.lineStart(p);
     const e = buffer.lineEnd(p);
     if (p >= e and e > s) p = view.prevGlyph(s, e);
-    if (p != st.cur) {
-        const want = st.want;
-        const dirty = st.want_dirty;
+    if (p != ed.cur) {
+        const want = ed.want;
+        const dirty = ed.want_dirty;
         const end = st.want_end;
         setCursor(p, false);
-        st.want = want;
-        st.want_dirty = dirty;
+        ed.want = want;
+        ed.want_dirty = dirty;
         st.want_end = end;
     }
 }
@@ -245,9 +218,9 @@ fn lineFrom(start: usize, up: bool, n: usize) struct { start: usize, moved: usiz
 
 /// [idx] 行目（0 から）の頭
 fn lineStartOf(idx: usize) usize {
-    const here = buffer.lineStart(st.cur);
-    if (idx >= st.cur_line) return lineFrom(here, false, idx - st.cur_line).start;
-    return lineFrom(here, true, st.cur_line - idx).start;
+    const here = buffer.lineStart(ed.cur);
+    if (idx >= ed.cur_line) return lineFrom(here, false, idx - ed.cur_line).start;
+    return lineFrom(here, true, ed.cur_line - idx).start;
 }
 
 /// 位置 [p] の文字の頭（UTF-8 の続きのバイトなら前へ戻る）
@@ -344,9 +317,9 @@ fn readChar() ?Key {
 
 /// 今の行で [bytes] を探す（f・F・t・T）
 fn findChar(kind: FindKind, bytes: []const u8, n: usize, again: bool) ?usize {
-    const s = buffer.lineStart(st.cur);
-    const e = buffer.lineEnd(st.cur);
-    var p = st.cur;
+    const s = buffer.lineStart(ed.cur);
+    const e = buffer.lineEnd(ed.cur);
+    var p = ed.cur;
     var k: usize = 0;
     const forward = kind == .f or kind == .t;
     // 繰り返しの t・T は、すぐ隣の文字で止まったままにならないよう、1 文字先から探す
@@ -389,8 +362,8 @@ fn matchAt(i: usize, bytes: []const u8) bool {
 
 /// 対になる括弧（%）
 fn matchPair() ?usize {
-    const e = buffer.lineEnd(st.cur);
-    var i = st.cur;
+    const e = buffer.lineEnd(ed.cur);
+    var i = ed.cur;
     while (i < e) : (i += 1) {
         const c = buffer.at(i);
         if (c == '(' or c == ')' or c == '[' or c == ']' or c == '{' or c == '}') break;
@@ -427,14 +400,14 @@ fn matchPair() ?usize {
 
 /// 見えている本文の行の数
 fn visibleLines() usize {
-    return @min(view.textRows(), buffer.lineCount() -| st.top_line);
+    return @min(view.textRows(), buffer.lineCount() -| ed.top_line);
 }
 
 /// 動きのキー [k] の行き先。[op] は d・c・y の後（行の終わりまで動ける）。動けなければ null
 fn motion(k: Key, count: usize, op: bool) ?Motion {
     const n = @max(count, 1);
-    const s = buffer.lineStart(st.cur);
-    const e = buffer.lineEnd(st.cur);
+    const s = buffer.lineStart(ed.cur);
+    const e = buffer.lineEnd(ed.cur);
     switch (k.kind) {
         .left => return motion(textKey('h'), count, op),
         .right => return motion(textKey('l'), count, op),
@@ -455,26 +428,26 @@ fn motion(k: Key, count: usize, op: bool) ?Motion {
     const c = charOf(k) orelse return null;
     switch (c) {
         'h' => {
-            var p = st.cur;
+            var p = ed.cur;
             var i: usize = 0;
             while (i < n and p > s) : (i += 1) p = view.prevGlyph(s, p);
-            if (p == st.cur) return null;
+            if (p == ed.cur) return null;
             return .{ .pos = p };
         },
         'l', ' ' => {
-            var p = st.cur;
+            var p = ed.cur;
             var i: usize = 0;
             while (i < n and p < e) : (i += 1) p = view.nextGlyph(s, p);
             // normal では最後の文字の後ろへ出ない（d・c・y では行の終わりまで）
             if (!op and p >= e and e > s) p = view.prevGlyph(s, e);
-            if (p == st.cur and !(op and p < e)) return null;
+            if (p == ed.cur and !(op and p < e)) return null;
             return .{ .pos = p };
         },
         'j', 'k' => {
             const r = lineFrom(s, c == 'k', n);
             if (r.moved == 0) return null;
             ensureWant();
-            const col = if (st.want_end) ~@as(usize, 0) else st.want;
+            const col = if (st.want_end) ~@as(usize, 0) else ed.want;
             return .{ .pos = view.positionAt(r.start, col), .linewise = true, .vertical = true };
         },
         '+', '-' => {
@@ -492,7 +465,7 @@ fn motion(k: Key, count: usize, op: bool) ?Motion {
         },
         'w', 'W' => {
             const big = c == 'W';
-            var p = st.cur;
+            var p = ed.cur;
             var i: usize = 0;
             while (i < n) : (i += 1) {
                 const before = p;
@@ -503,21 +476,21 @@ fn motion(k: Key, count: usize, op: bool) ?Motion {
                     if (le > before and p > le) p = le;
                 }
             }
-            if (p == st.cur) return null;
+            if (p == ed.cur) return null;
             return .{ .pos = p };
         },
         'b', 'B' => {
-            var p = st.cur;
+            var p = ed.cur;
             var i: usize = 0;
             while (i < n) : (i += 1) p = wordBackward(p, c == 'B');
-            if (p == st.cur) return null;
+            if (p == ed.cur) return null;
             return .{ .pos = p };
         },
         'e', 'E' => {
-            var p = st.cur;
+            var p = ed.cur;
             var i: usize = 0;
             while (i < n) : (i += 1) p = wordEnd(p, c == 'E');
-            if (p == st.cur and !op) return null;
+            if (p == ed.cur and !op) return null;
             return .{ .pos = p, .inclusive = true };
         },
         'G' => {
@@ -537,7 +510,7 @@ fn motion(k: Key, count: usize, op: bool) ?Motion {
                 'L' => (vis - 1) -| (n - 1),
                 else => (vis - 1) / 2,
             };
-            const r = lineFrom(st.top, false, off);
+            const r = lineFrom(ed.top, false, off);
             return .{ .pos = firstNonBlank(r.start), .linewise = true };
         },
         'f', 'F', 't', 'T' => {
@@ -593,11 +566,11 @@ fn applyMotion(m: Motion) void {
     if (m.vertical) {
         setCursorVertical(m.pos);
     } else {
-        const before = st.cur_line;
+        const before = ed.cur_line;
         setCursor(m.pos, false);
         // 1 画面より遠くへ飛んだら、カーソルの行を真ん中に置く
-        const d = if (st.cur_line > before) st.cur_line - before else before - st.cur_line;
-        if (d >= view.textRows()) st.center = true;
+        const d = if (ed.cur_line > before) ed.cur_line - before else before - ed.cur_line;
+        if (d >= view.textRows()) ed.center = true;
         if (m.to_end) st.want_end = true;
     }
 }
@@ -605,7 +578,7 @@ fn applyMotion(m: Motion) void {
 // ---- 変える ----
 
 fn reportFull(e: buffer.Error) void {
-    st.setError(switch (e) {
+    ed.setError(switch (e) {
         error.TooBig => "The buffer is full (4 MiB)",
         error.OutOfMemory => "Not enough memory",
     });
@@ -613,13 +586,13 @@ fn reportFull(e: buffer.Error) void {
 
 /// 位置を、[pos] に [n] バイト（改行 [nl] 個）入ったぶんずらす
 fn shiftInserted(pos: usize, n: usize, nl: usize) void {
-    if (pos <= st.cur) {
-        st.cur += n;
-        st.cur_line += nl;
+    if (pos <= ed.cur) {
+        ed.cur += n;
+        ed.cur_line += nl;
     }
-    if (pos < st.top) {
-        st.top += n;
-        st.top_line += nl;
+    if (pos < ed.top) {
+        ed.top += n;
+        ed.top_line += nl;
     }
 }
 
@@ -632,8 +605,8 @@ fn edInsert(pos: usize, bytes: []const u8) bool {
     };
     undo.recordInsert(pos, bytes.len);
     shiftInserted(pos, bytes.len, countNl(bytes));
-    st.modified = true;
-    st.want_dirty = true;
+    ed.modified = true;
+    ed.want_dirty = true;
     return true;
 }
 
@@ -641,23 +614,23 @@ fn edInsert(pos: usize, bytes: []const u8) bool {
 fn edRemove(a: usize, b: usize) void {
     if (b <= a) return;
     undo.recordDelete(a, b);
-    if (st.cur >= b) {
-        st.cur_line -= buffer.newlinesIn(a, b);
-        st.cur -= b - a;
-    } else if (st.cur > a) {
-        st.cur_line -= buffer.newlinesIn(a, st.cur);
-        st.cur = a;
+    if (ed.cur >= b) {
+        ed.cur_line -= buffer.newlinesIn(a, b);
+        ed.cur -= b - a;
+    } else if (ed.cur > a) {
+        ed.cur_line -= buffer.newlinesIn(a, ed.cur);
+        ed.cur = a;
     }
-    if (st.top >= b) {
-        st.top_line -= buffer.newlinesIn(a, b);
-        st.top -= b - a;
-    } else if (st.top > a) {
-        st.top_line -= buffer.newlinesIn(a, st.top);
-        st.top = buffer.lineStart(a);
+    if (ed.top >= b) {
+        ed.top_line -= buffer.newlinesIn(a, b);
+        ed.top -= b - a;
+    } else if (ed.top > a) {
+        ed.top_line -= buffer.newlinesIn(a, ed.top);
+        ed.top = buffer.lineStart(a);
     }
     buffer.remove(a, b);
-    st.modified = true;
-    st.want_dirty = true;
+    ed.modified = true;
+    ed.want_dirty = true;
 }
 
 fn ensureReg(n: usize) bool {
@@ -673,7 +646,7 @@ fn ensureReg(n: usize) bool {
 fn yankRange(a: usize, b: usize, linewise: bool, add_nl: bool) bool {
     const n = b - a + @intFromBool(add_nl);
     if (n > reg_mem.len or !ensureReg(n)) {
-        st.setError("Not enough memory to yank");
+        ed.setError("Not enough memory to yank");
         return false;
     }
     _ = buffer.copy(a, reg_mem[0 .. b - a]);
@@ -699,14 +672,14 @@ const Op = enum { delete, change, yank };
 
 /// 演算子 [op] を、カーソルから動き [m] までに当てる
 fn operate(op: Op, m: Motion) void {
-    var a = @min(st.cur, m.pos);
-    var b = @max(st.cur, m.pos);
+    var a = @min(ed.cur, m.pos);
+    var b = @max(ed.cur, m.pos);
     if (m.linewise) {
         const r = lineRange(a, b);
         if (!yankRange(r.yank_a, r.yank_b, true, r.add_nl)) return;
         switch (op) {
             .yank => {
-                if (r.yank_a < buffer.lineStart(st.cur)) setCursor(r.yank_a, false);
+                if (r.yank_a < buffer.lineStart(ed.cur)) setCursor(r.yank_a, false);
             },
             .delete => {
                 edRemove(r.del_a, r.del_b);
@@ -762,14 +735,14 @@ fn operator(op: Op, opc: u8, count: usize) void {
     const n = @max(total, 1);
     if (isChar(k, opc)) {
         // dd・cc・yy: n 行
-        const r = lineFrom(buffer.lineStart(st.cur), false, n - 1);
+        const r = lineFrom(buffer.lineStart(ed.cur), false, n - 1);
         operate(op, .{ .pos = r.start, .linewise = true });
         return;
     }
     // cw は、語の上なら語の終わりまで（空白を含めない）
-    if (op == .change and (isChar(k, 'w') or isChar(k, 'W')) and st.cur < buffer.len and cls(buffer.at(st.cur), false) != 0) {
+    if (op == .change and (isChar(k, 'w') or isChar(k, 'W')) and ed.cur < buffer.len and cls(buffer.at(ed.cur), false) != 0) {
         const big = isChar(k, 'W');
-        var p = st.cur;
+        var p = ed.cur;
         var i: usize = 0;
         while (i < n) : (i += 1) {
             // 語の最後の文字に居るときは、その文字だけ（1 回目）
@@ -790,30 +763,30 @@ const InsertKind = enum { plain, open_below, open_above };
 fn insertMode(count: usize, kind: InsertKind) void {
     st.mode = .insert;
     defer st.mode = .normal;
-    const start = st.cur;
+    const start = ed.cur;
     var moved = false;
     while (nextKey()) |k| {
         if (isCancel(k)) break;
         switch (k.kind) {
-            .text => _ = edInsert(st.cur, k.slice()),
+            .text => _ = edInsert(ed.cur, k.slice()),
             .ctrl => switch (k.c) {
-                '\r', '\n' => _ = edInsert(st.cur, "\n"),
-                '\t' => _ = edInsert(st.cur, "\t"),
+                '\r', '\n' => _ = edInsert(ed.cur, "\n"),
+                '\t' => _ = edInsert(ed.cur, "\t"),
                 0x7f, 0x08 => {
-                    const s = buffer.lineStart(st.cur);
-                    if (st.cur > s) {
-                        edRemove(view.prevGlyph(s, st.cur), st.cur);
-                    } else if (st.cur > 0) {
-                        edRemove(st.cur - 1, st.cur);
+                    const s = buffer.lineStart(ed.cur);
+                    if (ed.cur > s) {
+                        edRemove(view.prevGlyph(s, ed.cur), ed.cur);
+                    } else if (ed.cur > 0) {
+                        edRemove(ed.cur - 1, ed.cur);
                     }
-                    if (st.cur < start) moved = true;
+                    if (ed.cur < start) moved = true;
                 },
                 else => {},
             },
             .delete => {
-                const s = buffer.lineStart(st.cur);
-                const e = buffer.lineEnd(st.cur);
-                if (st.cur < e) edRemove(st.cur, view.nextGlyph(s, st.cur)) else if (st.cur < buffer.len) edRemove(st.cur, st.cur + 1);
+                const s = buffer.lineStart(ed.cur);
+                const e = buffer.lineEnd(ed.cur);
+                if (ed.cur < e) edRemove(ed.cur, view.nextGlyph(s, ed.cur)) else if (ed.cur < buffer.len) edRemove(ed.cur, ed.cur + 1);
                 moved = true;
             },
             .left, .right, .up, .down, .home, .end, .page_up, .page_down => {
@@ -824,9 +797,9 @@ fn insertMode(count: usize, kind: InsertKind) void {
         }
     }
     // 回数: 打った分を、続けて [count] - 1 回入れる（途中で動いたら繰り返さない）
-    if (count > 1 and !moved and st.cur >= start) {
+    if (count > 1 and !moved and ed.cur >= start) {
         var a = start;
-        var b = st.cur;
+        var b = ed.cur;
         switch (kind) {
             .plain => {},
             .open_below => a -|= 1,
@@ -839,23 +812,23 @@ fn insertMode(count: usize, kind: InsertKind) void {
                 const total = n * times;
                 undo.recordInsert(b, total);
                 shiftInserted(b, total, buffer.newlinesIn(b, b + total));
-                st.modified = true;
+                ed.modified = true;
                 if (kind == .open_above) setCursor(b + total - 1, false);
             } else |e| reportFull(e);
         }
     }
     // Esc で 1 文字左へ（行の頭では動かない）
-    const s = buffer.lineStart(st.cur);
-    if (st.cur > s) setCursor(view.prevGlyph(s, st.cur), false);
+    const s = buffer.lineStart(ed.cur);
+    if (ed.cur > s) setCursor(view.prevGlyph(s, ed.cur), false);
 }
 
 /// 挿入の中のカーソルの移動（矢印など）
 fn insertMove(k: Key) void {
-    const s = buffer.lineStart(st.cur);
-    const e = buffer.lineEnd(st.cur);
+    const s = buffer.lineStart(ed.cur);
+    const e = buffer.lineEnd(ed.cur);
     switch (k.kind) {
-        .left => if (st.cur > s) setCursor(view.prevGlyph(s, st.cur), false),
-        .right => if (st.cur < e) setCursor(view.nextGlyph(s, st.cur), false),
+        .left => if (ed.cur > s) setCursor(view.prevGlyph(s, ed.cur), false),
+        .right => if (ed.cur < e) setCursor(view.nextGlyph(s, ed.cur), false),
         .home => setCursor(s, false),
         .end => setCursor(e, false),
         .up, .down, .page_up, .page_down => {
@@ -864,7 +837,7 @@ fn insertMove(k: Key) void {
             const r = lineFrom(s, up, n);
             if (r.moved == 0) return;
             ensureWant();
-            setCursorVertical(view.positionAt(r.start, st.want));
+            setCursorVertical(view.positionAt(r.start, ed.want));
         },
         else => {},
     }
@@ -873,7 +846,7 @@ fn insertMove(k: Key) void {
 /// p・P
 fn put(after: bool, count: usize) void {
     if (reg_len == 0) {
-        st.setError("Nothing in register");
+        ed.setError("Nothing in register");
         return;
     }
     const n = @max(count, 1);
@@ -881,10 +854,10 @@ fn put(after: bool, count: usize) void {
     buffer.reserve(total +| 1) catch |e| return reportFull(e);
     const reg = reg_mem[0..reg_len];
     if (reg_linewise) {
-        const s = buffer.lineStart(st.cur);
+        const s = buffer.lineStart(ed.cur);
         var at: usize = s;
         if (after) {
-            const e = buffer.lineEnd(st.cur);
+            const e = buffer.lineEnd(ed.cur);
             if (e < buffer.len) {
                 at = e + 1;
             } else {
@@ -902,10 +875,10 @@ fn put(after: bool, count: usize) void {
         setCursor(firstNonBlank(at), false);
         return;
     }
-    var at = st.cur;
+    var at = ed.cur;
     if (after) {
-        const s = buffer.lineStart(st.cur);
-        if (st.cur < buffer.lineEnd(st.cur)) at = view.nextGlyph(s, st.cur);
+        const s = buffer.lineStart(ed.cur);
+        if (ed.cur < buffer.lineEnd(ed.cur)) at = view.nextGlyph(s, ed.cur);
     }
     var i: usize = 0;
     while (i < n) : (i += 1) if (!edInsert(at + i * reg_len, reg)) break;
@@ -916,10 +889,10 @@ fn put(after: bool, count: usize) void {
 /// x・X（[before] なら X）
 fn deleteChars(before: bool, count: usize) void {
     const n = @max(count, 1);
-    const s = buffer.lineStart(st.cur);
-    const e = buffer.lineEnd(st.cur);
-    var a = st.cur;
-    var b = st.cur;
+    const s = buffer.lineStart(ed.cur);
+    const e = buffer.lineEnd(ed.cur);
+    var a = ed.cur;
+    var b = ed.cur;
     var i: usize = 0;
     if (before) {
         while (i < n and a > s) : (i += 1) a = view.prevGlyph(s, a);
@@ -945,13 +918,13 @@ fn replaceChars(count: usize) void {
         bytes = tmp.slice();
     } else return;
     const n = @max(count, 1);
-    const s = buffer.lineStart(st.cur);
-    const e = buffer.lineEnd(st.cur);
-    var b = st.cur;
+    const s = buffer.lineStart(ed.cur);
+    const e = buffer.lineEnd(ed.cur);
+    var b = ed.cur;
     var i: usize = 0;
     while (i < n and b < e) : (i += 1) b = view.nextGlyph(s, b);
     if (i < n) return;
-    const a = st.cur;
+    const a = ed.cur;
     if (bytes[0] == '\n') {
         // 改行は何文字置き換えても 1 つ
         edRemove(a, b);
@@ -971,7 +944,7 @@ fn joinLines(count: usize) void {
     var i: usize = 0;
     var at: ?usize = null;
     while (i < times) : (i += 1) {
-        const ls = buffer.lineStart(st.cur);
+        const ls = buffer.lineStart(ed.cur);
         const e = buffer.lineEnd(ls);
         if (e + 1 >= buffer.len) break;
         var j = e + 1;
@@ -988,9 +961,9 @@ fn joinLines(count: usize) void {
 /// ~
 fn toggleCase(count: usize) void {
     const n = @max(count, 1);
-    const s = buffer.lineStart(st.cur);
-    const e = buffer.lineEnd(st.cur);
-    var p = st.cur;
+    const s = buffer.lineStart(ed.cur);
+    const e = buffer.lineEnd(ed.cur);
+    var p = ed.cur;
     var i: usize = 0;
     while (i < n and p < e) : (i += 1) {
         const c = buffer.at(p);
@@ -1008,7 +981,7 @@ fn toggleCase(count: usize) void {
 
 fn applyUndo() bool {
     if (undo.undo_end == 0) {
-        st.setError("Already at oldest change");
+        ed.setError("Already at oldest change");
         return false;
     }
     // 戻すのに要る分を、先に取る（途中まで戻して止まらないように）。消した分を入れ、入れた分を取り除く順に足し引きして、途中でいちばん増えたところまで
@@ -1055,7 +1028,7 @@ fn applyUndo() bool {
 
 fn applyRedo() bool {
     if (undo.undo_end >= undo.log_end) {
-        st.setError("Already at newest change");
+        ed.setError("Already at newest change");
         return false;
     }
     const g = undo.recordAt(undo.undo_end);
@@ -1150,7 +1123,7 @@ fn searchPrompt(prefix: u8) bool {
     const input = readCmdline(prefix) orelse return false;
     // 切り詰めて探さない（文字や `\` の途中で切れて、別の語になるため）。`:s` と同じく断る
     if (input.len > search_buf.len) {
-        st.setError("Pattern is too long");
+        ed.setError("Pattern is too long");
         return false;
     }
     search_backward = prefix == '?';
@@ -1163,26 +1136,26 @@ fn searchPrompt(prefix: u8) bool {
 
 fn compileSearch() bool {
     if (search_len == 0) {
-        st.setError("No previous regular expression");
+        ed.setError("No previous regular expression");
         return false;
     }
     re.compile(search_buf[0..search_len], false, st.ignorecase) catch {
-        st.setError("Invalid pattern");
+        ed.setError("Invalid pattern");
         return false;
     };
     return true;
 }
 
 fn patternNotFound() void {
-    st.setError("Pattern not found: ");
-    st.msgAdd(search_buf[0..search_len]);
+    ed.setError("Pattern not found: ");
+    ed.msgAdd(search_buf[0..search_len]);
 }
 
 /// 前の語で探す（[reverse] なら逆の向き）。[n] 回目の一致の位置
 fn searchRepeat(reverse: bool, n: usize) ?usize {
     if (!compileSearch()) return null;
     const backward = search_backward != reverse;
-    var p = st.cur;
+    var p = ed.cur;
     var wrapped = false;
     var i: usize = 0;
     while (i < n) : (i += 1) {
@@ -1193,7 +1166,7 @@ fn searchRepeat(reverse: bool, n: usize) ?usize {
         p = r.pos;
         wrapped = wrapped or r.wrapped;
     }
-    if (wrapped) st.setError(if (backward) "search hit TOP, continuing at BOTTOM" else "search hit BOTTOM, continuing at TOP");
+    if (wrapped) ed.setError(if (backward) "search hit TOP, continuing at BOTTOM" else "search hit BOTTOM, continuing at TOP");
     return p;
 }
 
@@ -1263,128 +1236,31 @@ fn lastLineStart() usize {
 
 // ---- 保存 ----
 
-/// [path] を、置き換えずにそのまま書き換える（ADR 0105「保存」。追記 #837）。
-/// 切り詰めずに先頭から上書きし、書き終えてから新しい長さに切る。途中で失敗しても、ファイルは空にならない。
-/// [allow_grow] が false なら、開いたファイルが今のバッファより短いときは何も書かずに false を返す
-/// （書いたら true。書く途中で出たエラーは、短かったときと区別できるよう、そのままエラーで返す）。
-/// [allow_grow] が false のとき（一時ファイルに書けなかったときの代わり）は、ファイルがある前提なので作らない。
-/// `lstat` の後に消されていたら `NOENT` で返し、元のファイルがなかった所に空のファイルを残さない
-fn writeDirect(path: []const u8, allow_grow: bool) kibi.Error!bool {
-    const fd = try fs.open(path, .{ .read = false, .write = true, .create = allow_grow });
-    const wrote = overwrite(fd, allow_grow) catch |e| {
-        io.close(fd) catch {};
-        return e;
-    };
-    try io.close(fd);
-    return wrote;
-}
-
-fn overwrite(fd: io.Fd, allow_grow: bool) kibi.Error!bool {
-    // 大きさは lstat の値でなく、開いたもので確かめ直す（その間に縮められた・置き換えられた、リンクの先）
-    const old = (try fs.fstat(fd)).size;
-    const len: u64 = buffer.len;
-    if (len > old) {
-        if (!allow_grow) return false;
-        // 先に伸ばす（容量が足りなければ、上書きする前に断られる）
-        try fs.setSize(fd, len);
-    }
-    buffer.writeTo(fd) catch |e| {
-        // 伸ばした分（0 で埋まった後ろ）は残さず、元の長さに戻す（戻せなくても、もとのエラーを知らせる）
-        if (len > old) fs.setSize(fd, old) catch {};
-        return e;
-    };
-    if (len < old) try fs.setSize(fd, len);
-    return true;
-}
-
-/// 同じディレクトリの一時ファイルに書いてから、名前を変えて置き換える（nano と同じ手順。ADR 0105「保存」）
-fn writeReplace(path: []const u8) kibi.Error!void {
-    var abs_buf: [fs.MAX_PATH]u8 = undefined;
-    const abs = try fs.absolute(&abs_buf, path);
-    var tmp_buf: [fs.MAX_PATH]u8 = undefined;
-    const dir = cli.dirname(abs);
-    const base = cli.basename(abs);
-    var attempt: u8 = 0;
-    while (true) : (attempt += 1) {
-        // `<dir>/.<名前>.vi<n>`
-        var name_buf: [fs.MAX_PATH]u8 = undefined;
-        const suffix = ".vi";
-        const need = 1 + base.len + suffix.len + 1;
-        if (need > name_buf.len) return error.NAMETOOLONG;
-        name_buf[0] = '.';
-        @memcpy(name_buf[1..][0..base.len], base);
-        @memcpy(name_buf[1 + base.len ..][0..suffix.len], suffix);
-        name_buf[need - 1] = '0' + attempt;
-        const tmp = try cli.join(&tmp_buf, dir, name_buf[0..need]);
-        const fd = fs.open(tmp, .{ .read = false, .write = true, .create = true, .exclusive = true }) catch |e| {
-            if (e == error.EXIST and attempt < 9) continue;
-            return e;
-        };
-        buffer.writeTo(fd) catch |e| {
-            io.close(fd) catch {};
-            fs.unlink(tmp) catch {};
-            return e;
-        };
-        io.close(fd) catch |e| {
-            fs.unlink(tmp) catch {};
-            return e;
-        };
-        fs.rename(tmp, abs) catch |e| {
-            fs.unlink(tmp) catch {};
-            return e;
-        };
-        return;
-    }
-}
-
 /// `"名前" NL, NB` を知らせに足す
 fn msgFileInfo(path: []const u8) void {
-    st.msgAdd("\"");
-    st.msgAdd(path);
-    st.msgAdd("\" ");
-    st.msgNum(if (buffer.len == 0) 0 else buffer.lineCount());
-    st.msgAdd("L, ");
-    st.msgNum(buffer.len);
-    st.msgAdd("B");
+    ed.msgAdd("\"");
+    ed.msgAdd(path);
+    ed.msgAdd("\" ");
+    ed.msgNum(if (buffer.len == 0) 0 else buffer.lineCount());
+    ed.msgAdd("L, ");
+    ed.msgNum(buffer.len);
+    ed.msgAdd("B");
 }
 
 /// [path] に書く。書けたら true（書けなければ知らせを出し、バッファはそのまま）
 fn save(path: []const u8) bool {
-    var link = false;
-    var old_size: ?u64 = null;
-    if (fs.lstat(path)) |s| {
-        if (s.kind == .directory) return saveFailed(path, error.ISDIR);
-        link = s.kind == .symlink;
-        old_size = s.size;
-    } else |e| {
-        if (e != error.NOENT) return saveFailed(path, e);
-    }
-    if (link) {
-        // シンボリックリンクは置き換えると切れるので、リンクの先にそのまま書く
-        _ = writeDirect(path, true) catch |e| return saveFailed(path, e);
-    } else {
-        writeReplace(path) catch |e| {
-            // 一時ファイルの分の容量・名前がないとき、元より大きくならないなら上書きで書く
-            const fallback = (e == error.NOSPC or e == error.DQUOT or e == error.NAMETOOLONG) and
-                old_size != null and buffer.len <= old_size.?;
-            if (!fallback) return saveFailed(path, e);
-            // 開いたものが短くて何も書かなかったときだけ、一時ファイルで出たエラーを知らせる。
-            // 書く途中で出たエラー（`NOSPC` を含む）は、ファイルが書き換わっているので、そのまま知らせる
-            const wrote = writeDirect(path, false) catch |e2| return saveFailed(path, e2);
-            if (!wrote) return saveFailed(path, e);
-        };
-    }
-    st.clearMsg();
+    edfile.write(path, ".vi") catch |e| return saveFailed(path, e);
+    ed.clearMsg();
     msgFileInfo(path);
-    st.msgAdd(" written");
+    ed.msgAdd(" written");
     return true;
 }
 
 fn saveFailed(path: []const u8, e: kibi.Error) bool {
-    st.setError("Error writing ");
-    st.msgAdd(path);
-    st.msgAdd(": ");
-    st.msgAdd(kibi.errno.describe(e));
+    ed.setError("Error writing ");
+    ed.msgAdd(path);
+    ed.msgAdd(": ");
+    ed.msgAdd(kibi.errno.describe(e));
     return false;
 }
 
@@ -1395,62 +1271,25 @@ fn writeCommand(arg: []const u8, force: bool) bool {
     if (arg.len > 0) {
         @memcpy(path_buf[0..arg.len], arg);
         path = path_buf[0..arg.len];
-        if (!cli.eql(path, st.name()) and !force) {
+        if (!cli.eql(path, ed.name()) and !force) {
             if (fs.stat(path)) |_| {
-                st.setError("File exists (add ! to override)");
+                ed.setError("File exists (add ! to override)");
                 return false;
             } else |_| {}
         }
     } else {
-        if (st.name_len == 0) {
-            st.setError("No file name");
+        if (ed.name_len == 0) {
+            ed.setError("No file name");
             return false;
         }
-        @memcpy(path_buf[0..st.name_len], st.name());
-        path = path_buf[0..st.name_len];
+        @memcpy(path_buf[0..ed.name_len], ed.name());
+        path = path_buf[0..ed.name_len];
     }
     if (!save(path)) return false;
     // 名前のないバッファは、書いた名前にする。別の名前に書いたときは、今の名前のまま
-    if (st.name_len == 0) st.setName(path);
-    if (cli.eql(path, st.name())) st.modified = false;
+    if (ed.name_len == 0) ed.setName(path);
+    if (cli.eql(path, ed.name())) ed.modified = false;
     return true;
-}
-
-/// 入力が終わったとき、保存していない編集を `<名前>.save` に残す（nano と同じ）
-fn emergencySave() void {
-    if (!st.modified) return;
-    var buf: [fs.MAX_PATH]u8 = undefined;
-    const base: []const u8 = if (st.name_len > 0) st.name() else "vi";
-    const suffix = ".save";
-    if (base.len + suffix.len > buf.len) return;
-    @memcpy(buf[0..base.len], base);
-    @memcpy(buf[base.len..][0..suffix.len], suffix);
-    const stem = base.len + suffix.len;
-    var n: u32 = 0;
-    while (n <= 999) : (n += 1) {
-        var len = stem;
-        if (n > 0) {
-            var digits: [4]u8 = undefined;
-            var d: usize = digits.len;
-            var v = n;
-            while (v > 0) : (v /= 10) {
-                d -= 1;
-                digits[d] = '0' + @as(u8, @intCast(v % 10));
-            }
-            const dl = digits.len - d;
-            if (stem + 1 + dl > buf.len) return;
-            buf[stem] = '.';
-            @memcpy(buf[stem + 1 ..][0..dl], digits[d..]);
-            len = stem + 1 + dl;
-        }
-        const fd = fs.open(buf[0..len], .{ .read = false, .write = true, .create = true, .exclusive = true }) catch |e| {
-            if (e == error.EXIST) continue;
-            return;
-        };
-        defer io.close(fd) catch {};
-        buffer.writeTo(fd) catch {};
-        return;
-    }
 }
 
 // ---- ex のコマンド ----
@@ -1469,7 +1308,7 @@ fn parseAddress(s: []const u8, i: *usize) ?usize {
     const c = s[i.*];
     if (c == '.') {
         i.* += 1;
-        return st.cur_line;
+        return ed.cur_line;
     }
     if (c == '$') {
         i.* += 1;
@@ -1490,7 +1329,7 @@ fn exCommand(input: []const u8) void {
     while (s.len > 0 and s[0] == ':') s = trim(s[1..]);
     if (s.len == 0) return;
     var i: usize = 0;
-    var range: Range = .{ .first = st.cur_line, .last = st.cur_line, .given = false };
+    var range: Range = .{ .first = ed.cur_line, .last = ed.cur_line, .given = false };
     if (s[0] == '%') {
         range = .{ .first = 0, .last = buffer.lineCount() - 1, .given = true };
         i = 1;
@@ -1499,7 +1338,7 @@ fn exCommand(input: []const u8) void {
         if (i < s.len and s[i] == ',') {
             i += 1;
             const b = parseAddress(s, &i) orelse {
-                st.setError("Invalid range");
+                ed.setError("Invalid range");
                 return;
             };
             range.last = b;
@@ -1531,26 +1370,26 @@ fn exCommand(input: []const u8) void {
         return substitute(range, rest[j..]);
     }
     if (range.given and !(cli.eql(name, "d") or cli.eql(name, "delete"))) {
-        st.setError("No range allowed");
+        ed.setError("No range allowed");
         return;
     }
     if (cli.eql(name, "w") or cli.eql(name, "write")) {
         _ = writeCommand(arg, force);
     } else if (cli.eql(name, "wq") or cli.eql(name, "x") or cli.eql(name, "xit") or cli.eql(name, "exit")) {
         const always = name[0] == 'w';
-        if (always or st.modified or arg.len > 0) {
+        if (always or ed.modified or arg.len > 0) {
             if (!writeCommand(arg, force)) return;
         }
         quit = true;
     } else if (cli.eql(name, "q") or cli.eql(name, "quit")) {
-        if (st.modified and !force) {
-            st.setError("No write since last change (add ! to override)");
+        if (ed.modified and !force) {
+            ed.setError("No write since last change (add ! to override)");
             return;
         }
         quit = true;
     } else if (cli.eql(name, "e") or cli.eql(name, "edit")) {
         if (!force or arg.len > 0) {
-            st.setError("Only :e! (reload the file) is supported");
+            ed.setError("Only :e! (reload the file) is supported");
             return;
         }
         reload();
@@ -1563,21 +1402,21 @@ fn exCommand(input: []const u8) void {
     } else if (cli.eql(name, "set") or cli.eql(name, "se")) {
         setOption(arg);
     } else if (cli.eql(name, "help") or cli.eql(name, "h")) {
-        st.setMsg("Type :q to quit. See \"man vi\" for the commands");
+        ed.setMsg("Type :q to quit. See \"man vi\" for the commands");
     } else {
         notCommand(rest);
     }
 }
 
 fn notCommand(s: []const u8) void {
-    st.setError("Not an editor command: ");
-    st.msgAdd(s);
+    ed.setError("Not an editor command: ");
+    ed.msgAdd(s);
 }
 
 fn setOption(arg: []const u8) void {
     if (arg.len == 0) {
-        st.setMsg(if (st.number) "number" else "nonumber");
-        st.msgAdd(if (st.ignorecase) " ignorecase" else " noignorecase");
+        ed.setMsg(if (st.number) "number" else "nonumber");
+        ed.msgAdd(if (st.ignorecase) " ignorecase" else " noignorecase");
         return;
     }
     if (cli.eql(arg, "nu") or cli.eql(arg, "number")) {
@@ -1589,8 +1428,8 @@ fn setOption(arg: []const u8) void {
     } else if (cli.eql(arg, "noic") or cli.eql(arg, "noignorecase")) {
         st.ignorecase = false;
     } else {
-        st.setError("Unknown option: ");
-        st.msgAdd(arg);
+        ed.setError("Unknown option: ");
+        ed.msgAdd(arg);
         return;
     }
     view.invalidate();
@@ -1598,52 +1437,52 @@ fn setOption(arg: []const u8) void {
 
 /// `:e!`: ファイルを読み直す（変えたものを捨てる）
 fn reload() void {
-    if (st.name_len == 0) {
-        st.setError("No file name");
+    if (ed.name_len == 0) {
+        ed.setError("No file name");
         return;
     }
-    const path = st.name();
-    const line = st.cur_line;
+    const path = ed.name();
+    const line = ed.cur_line;
     if (fs.stat(path)) |s| {
         if (s.kind == .directory or s.size > buffer.MAX_LEN) {
-            st.setError("Cannot reload the file");
+            ed.setError("Cannot reload the file");
             return;
         }
         const fd = fs.open(path, .{}) catch |e| {
-            st.setError(kibi.errno.describe(e));
+            ed.setError(kibi.errno.describe(e));
             return;
         };
         defer io.close(fd) catch {};
         buffer.load(fd) catch {
-            st.setError("Cannot reload the file; the buffer is now empty");
+            ed.setError("Cannot reload the file; the buffer is now empty");
             resetPosition();
             undo.reset();
-            st.modified = true;
+            ed.modified = true;
             return;
         };
     } else |e| {
         // ないときだけ空の新しいファイルにする（起動と保存と同じ）。読めないときはバッファに触らない
         if (e != error.NOENT) {
-            st.setError(kibi.errno.describe(e));
+            ed.setError(kibi.errno.describe(e));
             return;
         }
         buffer.clear();
     }
     undo.reset();
     resetPosition();
-    st.modified = false;
+    ed.modified = false;
     setCursor(firstNonBlank(lineStartOf(@min(line, buffer.lineCount() - 1))), true);
-    st.clearMsg();
+    ed.clearMsg();
     msgFileInfo(path);
     view.invalidate();
 }
 
 fn resetPosition() void {
-    st.cur = 0;
-    st.cur_line = 0;
-    st.top = 0;
-    st.top_line = 0;
-    st.want_dirty = true;
+    ed.cur = 0;
+    ed.cur_line = 0;
+    ed.top = 0;
+    ed.top_line = 0;
+    ed.want_dirty = true;
 }
 
 /// 置き換えの文字列（`&` は一致したもの）
@@ -1652,12 +1491,12 @@ var rep_buf: [4096]u8 = undefined;
 /// `:s/語/置き換え/[g]`
 fn substitute(range: Range, spec: []const u8) void {
     if (spec.len == 0) {
-        st.setError("Only :s/pattern/replacement/[g] is supported");
+        ed.setError("Only :s/pattern/replacement/[g] is supported");
         return;
     }
     const delim = spec[0];
     if ((delim >= 'a' and delim <= 'z') or (delim >= 'A' and delim <= 'Z') or (delim >= '0' and delim <= '9') or delim == ' ' or delim == '\\') {
-        st.setError("Invalid delimiter");
+        ed.setError("Invalid delimiter");
         return;
     }
     // 語（`\` + 区切りは区切りの文字）
@@ -1678,7 +1517,7 @@ fn substitute(range: Range, spec: []const u8) void {
         pl += 1;
     }
     if (pl > pat_buf.len) {
-        st.setError("Pattern is too long");
+        ed.setError("Pattern is too long");
         return;
     }
     i += 1;
@@ -1693,7 +1532,7 @@ fn substitute(range: Range, spec: []const u8) void {
             'g' => global = true,
             ' ' => {},
             else => {
-                st.setError("Unsupported flag");
+                ed.setError("Unsupported flag");
                 return;
             },
         };
@@ -1739,7 +1578,7 @@ fn substitute(range: Range, spec: []const u8) void {
                 } else if (c == '&') {
                     const ml = mb - ma;
                     if (rl + ml > rep_buf.len) {
-                        st.setError("Replacement is too long");
+                        ed.setError("Replacement is too long");
                         aborted = true;
                         break :outer;
                     }
@@ -1748,7 +1587,7 @@ fn substitute(range: Range, spec: []const u8) void {
                     continue;
                 }
                 if (rl >= rep_buf.len) {
-                    st.setError("Replacement is too long");
+                    ed.setError("Replacement is too long");
                     aborted = true;
                     break :outer;
                 }
@@ -1788,18 +1627,18 @@ fn substitute(range: Range, spec: []const u8) void {
         ls = buffer.nextLine(end_start) orelse break;
     }
     if (subs == 0) {
-        if (st.msg_len == 0) patternNotFound();
+        if (ed.msg_len == 0) patternNotFound();
         return;
     }
     setCursor(firstNonBlank(buffer.lineStart(last_line_start)), true);
     // 途中でやめたときは、その理由の知らせを残す
     if (aborted) return;
     if (lines_changed > 1 or subs > 1) {
-        st.clearMsg();
-        st.msgNum(subs);
-        st.msgAdd(if (subs == 1) " substitution on " else " substitutions on ");
-        st.msgNum(lines_changed);
-        st.msgAdd(if (lines_changed == 1) " line" else " lines");
+        ed.clearMsg();
+        ed.msgNum(subs);
+        ed.msgAdd(if (subs == 1) " substitution on " else " substitutions on ");
+        ed.msgNum(lines_changed);
+        ed.msgAdd(if (lines_changed == 1) " line" else " lines");
     }
 }
 
@@ -1809,20 +1648,20 @@ fn substitute(range: Range, spec: []const u8) void {
 fn scrollLines(down: bool, n: usize) void {
     // 前のキーで動いたカーソルに、まず画面を合わせる（同じ入力の中で gg の後に Ctrl+F など）
     view.adjustTop();
-    const r = lineFrom(st.top, !down, n);
+    const r = lineFrom(ed.top, !down, n);
     if (down) {
         // 最後の行より後ろには送らない
-        st.top = r.start;
-        st.top_line += r.moved;
+        ed.top = r.start;
+        ed.top_line += r.moved;
     } else {
-        st.top = r.start;
-        st.top_line -= r.moved;
+        ed.top = r.start;
+        ed.top_line -= r.moved;
     }
     const tr = view.textRows();
-    if (st.cur_line < st.top_line) {
-        setCursor(firstNonBlank(st.top), false);
-    } else if (st.cur_line >= st.top_line + tr) {
-        setCursor(firstNonBlank(lineFrom(st.top, false, tr - 1).start), false);
+    if (ed.cur_line < ed.top_line) {
+        setCursor(firstNonBlank(ed.top), false);
+    } else if (ed.cur_line >= ed.top_line + tr) {
+        setCursor(firstNonBlank(lineFrom(ed.top, false, tr - 1).start), false);
     }
 }
 
@@ -1830,11 +1669,11 @@ fn scrollLines(down: bool, n: usize) void {
 fn scrollHalf(down: bool, count: usize) void {
     view.adjustTop();
     const n = if (count > 0) count else @max(1, view.textRows() / 2);
-    const r = lineFrom(buffer.lineStart(st.cur), !down, n);
+    const r = lineFrom(buffer.lineStart(ed.cur), !down, n);
     if (r.moved == 0) return;
-    const t = lineFrom(st.top, !down, r.moved);
-    st.top = t.start;
-    if (down) st.top_line += t.moved else st.top_line -= t.moved;
+    const t = lineFrom(ed.top, !down, r.moved);
+    ed.top = t.start;
+    if (down) ed.top_line += t.moved else ed.top_line -= t.moved;
     setCursor(firstNonBlank(r.start), false);
 }
 
@@ -1847,20 +1686,20 @@ fn scrollPage(down: bool, count: usize) void {
 // ---- normal ----
 
 fn showInfo() void {
-    st.clearMsg();
-    st.msgAdd("\"");
-    st.msgAdd(if (st.name_len > 0) st.name() else "[No Name]");
-    st.msgAdd("\"");
-    if (st.modified) st.msgAdd(" [Modified]");
+    ed.clearMsg();
+    ed.msgAdd("\"");
+    ed.msgAdd(if (ed.name_len > 0) ed.name() else "[No Name]");
+    ed.msgAdd("\"");
+    if (ed.modified) ed.msgAdd(" [Modified]");
     const lines = buffer.lineCount();
-    st.msgAdd(" line ");
-    st.msgNum(st.cur_line + 1);
-    st.msgAdd(" of ");
-    st.msgNum(lines);
-    st.msgAdd(" --");
-    st.msgNum((st.cur_line + 1) * 100 / lines);
-    st.msgAdd("%-- col ");
-    st.msgNum(view.columnOf(buffer.lineStart(st.cur), st.cur) + 1);
+    ed.msgAdd(" line ");
+    ed.msgNum(ed.cur_line + 1);
+    ed.msgAdd(" of ");
+    ed.msgNum(lines);
+    ed.msgAdd(" --");
+    ed.msgNum((ed.cur_line + 1) * 100 / lines);
+    ed.msgAdd("%-- col ");
+    ed.msgNum(view.columnOf(buffer.lineStart(ed.cur), ed.cur) + 1);
 }
 
 /// normal の 1 コマンド（数の後ろのキー [k] から）
@@ -1892,7 +1731,7 @@ fn command(k: Key, count: usize) void {
                 return;
             },
             0x03 => {
-                st.setMsg(if (st.modified) "Type :q! and press Enter to quit without saving" else "Type :q and press Enter to quit");
+                ed.setMsg(if (ed.modified) "Type :q! and press Enter to quit without saving" else "Type :q and press Enter to quit");
                 return;
             },
             else => {},
@@ -1902,10 +1741,10 @@ fn command(k: Key, count: usize) void {
     if (charOf(k)) |c| switch (c) {
         'i', 'a', 'I', 'A', 'o', 'O' => {
             change_cmd = true;
-            const s = buffer.lineStart(st.cur);
-            const e = buffer.lineEnd(st.cur);
+            const s = buffer.lineStart(ed.cur);
+            const e = buffer.lineEnd(ed.cur);
             switch (c) {
-                'a' => if (st.cur < e) setCursor(view.nextGlyph(s, st.cur), false),
+                'a' => if (ed.cur < e) setCursor(view.nextGlyph(s, ed.cur), false),
                 'A' => setCursor(e, false),
                 'I' => setCursor(firstNonBlank(s), false),
                 'o' => {
@@ -1929,35 +1768,35 @@ fn command(k: Key, count: usize) void {
         'D', 'C' => {
             change_cmd = true;
             const m = motion(textKey('$'), count, true) orelse return;
-            if (buffer.lineEnd(st.cur) == buffer.lineStart(st.cur)) {
+            if (buffer.lineEnd(ed.cur) == buffer.lineStart(ed.cur)) {
                 if (c == 'C') insertMode(1, .plain);
                 return;
             }
             return operate(if (c == 'D') .delete else .change, m);
         },
         'Y' => {
-            const r = lineFrom(buffer.lineStart(st.cur), false, n - 1);
-            const saved = st.cur;
+            const r = lineFrom(buffer.lineStart(ed.cur), false, n - 1);
+            const saved = ed.cur;
             operate(.yank, .{ .pos = r.start, .linewise = true });
             setCursor(saved, false);
             return;
         },
         's' => {
             change_cmd = true;
-            const s = buffer.lineStart(st.cur);
-            const e = buffer.lineEnd(st.cur);
-            var b = st.cur;
+            const s = buffer.lineStart(ed.cur);
+            const e = buffer.lineEnd(ed.cur);
+            var b = ed.cur;
             var i: usize = 0;
             while (i < n and b < e) : (i += 1) b = view.nextGlyph(s, b);
-            if (b > st.cur) {
-                if (!yankRange(st.cur, b, false, false)) return;
-                edRemove(st.cur, b);
+            if (b > ed.cur) {
+                if (!yankRange(ed.cur, b, false, false)) return;
+                edRemove(ed.cur, b);
             }
             return insertMode(1, .plain);
         },
         'S' => {
             change_cmd = true;
-            const r = lineFrom(buffer.lineStart(st.cur), false, n - 1);
+            const r = lineFrom(buffer.lineStart(ed.cur), false, n - 1);
             return operate(.change, .{ .pos = r.start, .linewise = true });
         },
         'x' => {
@@ -2010,7 +1849,7 @@ fn command(k: Key, count: usize) void {
 /// `.`: 前に変えたコマンドを、覚えたキーで繰り返す
 fn repeatLast(count: usize) void {
     if (dot_len == 0) {
-        st.setError("No previous command to repeat");
+        ed.setError("No previous command to repeat");
         return;
     }
     replaying = true;
@@ -2031,7 +1870,7 @@ fn normal(first: Key) void {
         count = count *| 10 +| d;
         k = nextKey() orelse return;
     }
-    undo.begin(st.cur);
+    undo.begin(ed.cur);
     tent[0] = k;
     tent_len = 1;
     tent_over = false;
@@ -2053,36 +1892,19 @@ fn normal(first: Key) void {
 // ---- 始まり ----
 
 fn openFile(path: []const u8) u8 {
-    const s = fs.stat(path) catch |e| {
-        if (e == error.NOENT) {
-            st.clearMsg();
-            st.msgAdd("\"");
-            st.msgAdd(path);
-            st.msgAdd("\" [New]");
-            return 0;
-        }
-        cli.warnErr(path, e);
-        return 1;
-    };
-    if (s.kind == .directory) {
-        cli.warnErr(path, error.ISDIR);
-        return 1;
+    switch (edfile.open(path)) {
+        .failed => return 1,
+        .new => {
+            ed.clearMsg();
+            ed.msgAdd("\"");
+            ed.msgAdd(path);
+            ed.msgAdd("\" [New]");
+        },
+        .loaded => {
+            ed.clearMsg();
+            msgFileInfo(path);
+        },
     }
-    const fd = fs.open(path, .{}) catch |e| {
-        cli.warnErr(path, e);
-        return 1;
-    };
-    defer io.close(fd) catch {};
-    buffer.load(fd) catch |e| {
-        switch (e) {
-            error.TooBig => cli.warn(path, "file is too large (the limit is 4 MiB)"),
-            error.OutOfMemory => cli.warn(path, "not enough memory to open the file"),
-            else => |x| cli.warnErr(path, x),
-        }
-        return 1;
-    };
-    st.clearMsg();
-    msgFileInfo(path);
     return 0;
 }
 
@@ -2118,7 +1940,7 @@ pub fn main() u8 {
     if (file) |path| {
         const r = openFile(path);
         if (r != 0) return r;
-        st.setName(path);
+        ed.setName(path);
     }
     if (start_line) |l| {
         const idx = @min(@max(l, 1), buffer.lineCount()) - 1;
@@ -2130,19 +1952,19 @@ pub fn main() u8 {
     defer tty.setMode(io.STDIN, saved) catch {};
     view.enter();
     defer view.leave();
-    restored = kibi.events.openRestored();
-    defer closeRestored();
+    kibi.edinput.open();
+    defer kibi.edinput.close();
 
     while (!quit) {
         const k = nextKey() orelse break;
-        st.clearMsg();
+        ed.clearMsg();
         normal(k);
         if (undo.lost) |m| {
-            st.setError(m);
+            ed.setError(m);
             undo.lost = null;
         }
         clampNormal();
     }
-    if (eof) emergencySave();
+    if (eof) edfile.emergencySave("vi");
     return 0;
 }

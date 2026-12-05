@@ -32,5 +32,11 @@ pub const mounts = @import("mounts.zig");
 pub const power = @import("power.zig");
 pub const access = @import("access.zig");
 pub const device = @import("device.zig");
+// nano と vi の共通部品（#1194）。使うプログラムごとに静的な状態を 1 つ持つ
+pub const edbuf = @import("edbuf.zig");
+pub const edstate = @import("edstate.zig");
+pub const edscreen = @import("edscreen.zig");
+pub const edfile = @import("edfile.zig");
+pub const edinput = @import("edinput.zig");
 
 pub const Error = errno.Error;
