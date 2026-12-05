@@ -1,6 +1,5 @@
 package pro.ikili.kibicomputers.core.wasi.p2
 
-import pro.ikili.kibicomputers.core.kernel.ResourceLimitException
 import pro.ikili.kibicomputers.core.kernel.fd.FdIo
 import pro.ikili.kibicomputers.core.kernel.fd.FdReadiness
 import pro.ikili.kibicomputers.core.kernel.fd.IoResult
@@ -8,6 +7,8 @@ import pro.ikili.kibicomputers.core.kernel.obj.HandleRights
 import pro.ikili.kibicomputers.core.kernel.process.AsyncWait
 import pro.ikili.kibicomputers.core.kernel.process.ComponentSuspend
 import pro.ikili.kibicomputers.core.kernel.process.ProcessContext
+import pro.ikili.kibicomputers.core.kernel.process.WaitStep
+import pro.ikili.kibicomputers.core.kernel.process.awaitTimed
 import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenFile
@@ -33,11 +34,11 @@ import pro.ikili.kibicomputers.core.wasi.p1.WasiP1Poll
  *   とおり。`write` は許可量以内なので、待つのは同じパイプへ書く別の書き手がいるときだけ）
  * - 書き込みは受け付けたらすぐ下へ書く（`flush` は何もしない）。パイプが一部しか受けなければ、全部書くまで待って書く
  *   （`FdIo.writeBlocking` と同じ。待つのは BLOCKING のプロセスのスレッドで `ctx.block`）
- * - `poll`: 空のリストはトラップ、上限は p1 の `poll_oneoff` と同じ [WasiP1Poll.MAX_SUBSCRIPTIONS]。待ち方は p1 と同じ
- *   （そろったかを見る → まだなら key を集め、時計があれば一時的なタイマーを 1 つ開いて `ctx.block` → 見直す。ADR 0329）
+ * - `poll`: 空のリストはトラップ、上限は p1 の `poll_oneoff` と同じ [WasiP1Poll.MAX_SUBSCRIPTIONS]。待つ輪は p1 と共有の
+ *   [awaitTimed]（#1216。そろったかを見る → まだなら key を集め、時計があれば一時的なタイマーを 1 つ開いて `ctx.block` → 見直す。ADR 0329）
  *
  * 待機点（#757。ADR 0757）: 待ちうる関数（[WaitingBody]）は、巻き戻せるとき（[ComponentSuspend.canUnwind]）は `ctx.block` の代わりに
- * 巻き戻して待つ（p1 の `poll_oneoff` と同じ形: 時計の一時的なタイマーは閉じずに [AsyncWait] に引き継ぎ、巻き直したら期限を合わせ直す）。
+ * 巻き戻して待つ（p1 の `poll_oneoff` と共有の [awaitTimed]: 時計の一時的なタイマーは閉じずに [AsyncWait] に引き継ぎ、巻き直したら期限を合わせ直す）。
  * 巻き戻すときは、結果の resource を作らず、ゲストに見える状態も変えない（巻き直しで、同じ引数のまま最初からやり直す）。
  * ただし、パイプへの書き込みは一部まで書いてから待つことがあるので、書き終えた数（[StreamEntry.writeProgress]）と、`splice` で
  * 読んだバイト（[StreamEntry.pendingSplice]）を出力の stream に持ち、巻き直したらその続きから書く（重ねて書かない・読んだ分を失わない）。
@@ -467,11 +468,11 @@ internal object WasiP2Io {
         P2.childLocked(ctx, parent, PollableEntry.Object(parent, WaitCondition.READABLE))
     }
 
-    /** [timed] は、まだ期限の来ていない時計の pollable の添字 */
-    private class Evaluation(val ready: List<Int>, val keys: List<WaitKey>, val deadline: Long?, val timed: List<Int>)
-
-    /** 全部の pollable を 1 回判定する（待たない） */
-    private fun evaluate(ctx: ProcessContext, reps: List<Int>): Evaluation {
+    /**
+     * 全部の pollable を 1 回判定する（待たない）。そろった添字があれば [WaitStep.Ready]。まだなら、タイマーを動かせないときの
+     * 代わりの値に、まだ期限の来ていない時計の pollable の添字を持たせる（[await]）
+     */
+    private fun evaluate(ctx: ProcessContext, reps: List<Int>): WaitStep<List<Int>> {
         ctx.chargeFuel(POLLABLE_FUEL * reps.size)
         val now = ctx.monotonicNanos()
         return ctx.withKernelLock {
@@ -508,11 +509,11 @@ internal object WasiP2Io {
                     }
                 }
             }
-            Evaluation(ready, keys, deadline, timed)
+            if (ready.isNotEmpty()) WaitStep.Ready(ready) else WaitStep.Pending(keys, deadline, timed)
         }
     }
 
-    private fun readyOnce(ctx: ProcessContext, reps: List<Int>): Boolean = evaluate(ctx, reps).ready.isNotEmpty()
+    private fun readyOnce(ctx: ProcessContext, reps: List<Int>): Boolean = evaluate(ctx, reps) is WaitStep.Ready
 
     /**
      * どれかがそろうまで待ち、そろった添字を返す。一時的なタイマーは待つときにだけ開き、返るとき（例外のときも）に閉じる。
@@ -520,80 +521,15 @@ internal object WasiP2Io {
      * マシンの動いているタイマーが上限（`TimerLimits.MAX_ARMED_TIMERS`）でタイマーを動かせないときは、トラップにせず、期限の来ていない
      * 時計の pollable を早めにそろったものとして返す（ADR 0267）。p1 の `poll_oneoff` が同じ状況を一時的な不足（`AGAIN`）として返すのに
      * 当たる。p2 の `poll`・`block` にはエラーを返す道がないので、ほかのプロセスがタイマーを使い切っただけでプロセスを落とさないように、
-     * 早く起きたものとして扱う（ゲストは時計を読んで待ち直せる）
+     * 早く起きたものとして扱う（ゲストは時計を読んで待ち直せる）。
+     *
+     * 待つ輪は p1 と共有の [awaitTimed]（#1216）。巻き戻せるとき（#757）は、時計の一時的なタイマーを閉じずに [AsyncWait] に入れて
+     * 巻き戻し、`null` を返す（巻き直したら引き継いだタイマーの期限を合わせ直す）
      */
-    fun await(ctx: ProcessContext, wait: Waiter, reps: List<Int>): List<Int>? {
-        val inherited = wait.arrival?.wait?.timer
-        if (wait.canUnwind()) return awaitUnwinding(ctx, wait, reps, inherited)
-        // 巻き戻せないのに引き継いだタイマーがある（来ないはずだが、漏らさない）
-        inherited?.let { ctx.closeWaitTimer(it) }
-        var timer: WaitKey? = null
-        var timerDeadline = 0L
-        var timerStale = false
-        try {
-            while (true) {
-                val ev = evaluate(ctx, reps)
-                if (ev.ready.isNotEmpty()) return ev.ready
-                val keys = ArrayList<WaitKey>(ev.keys.size + 1)
-                keys += ev.keys
-                val deadline = ev.deadline
-                if (deadline != null) {
-                    val t = timer
-                    try {
-                        if (t == null) {
-                            timer = ctx.openWaitTimer(deadline)
-                        } else if (timerStale || deadline != timerDeadline) {
-                            ctx.resetWaitTimer(t, deadline)
-                        }
-                    } catch (_: ResourceLimitException) {
-                        return ev.timed
-                    }
-                    timerDeadline = deadline
-                    timerStale = false
-                    keys += timer!!
-                }
-                check(keys.isNotEmpty()) { "待つものがない" }
-                val woke = ctx.block(keys)
-                if (timer != null && timer in woke) timerStale = true
-            }
-        } finally {
-            timer?.let { ctx.closeWaitTimer(it) }
-        }
-    }
-
-    /**
-     * 巻き戻して待つ形の [await]（#757。p1 の `poll_oneoff` と同じ）。そろっていれば添字を返す（[timer] は閉じる）。
-     * まだなら巻き戻して `null`（時計の pollable があれば、[timer] を引き継ぐか開いて期限を合わせ、閉じずに [AsyncWait] に入れる）。
-     * [timer] は前に巻き戻したときのタイマー（なければ `null`）。タイマーを動かせないときは、[await] と同じく早めに返す
-     */
-    private fun awaitUnwinding(ctx: ProcessContext, wait: Waiter, reps: List<Int>, timer: WaitKey?): List<Int>? {
-        var open = timer
-        try {
-            val ev = evaluate(ctx, reps)
-            if (ev.ready.isNotEmpty()) return ev.ready
-            val keys = ArrayList<WaitKey>(ev.keys.size + 1)
-            keys += ev.keys
-            val deadline = ev.deadline
-            if (deadline != null) {
-                try {
-                    val t = open
-                    // 引き継いだタイマーは、鳴った後かもしれないので期限を合わせ直す
-                    if (t == null) open = ctx.openWaitTimer(deadline) else ctx.resetWaitTimer(t, deadline)
-                } catch (_: ResourceLimitException) {
-                    return ev.timed
-                }
-                keys += open!!
-            } else {
-                open?.let { ctx.closeWaitTimer(it) }
-                open = null
-            }
-            check(keys.isNotEmpty()) { "待つものがない" }
-            // p2 の期限は絶対時刻（PollableEntry.Deadline）なので、相対の期限の基準時刻は使わない
-            wait.unwind(keys, AsyncWait(open, 0L, null))
-            open = null
-            return null
-        } finally {
-            open?.let { ctx.closeWaitTimer(it) }
-        }
-    }
+    fun await(ctx: ProcessContext, wait: Waiter, reps: List<Int>): List<Int>? = ctx.awaitTimed(
+        wait.arrival?.wait?.timer,
+        wait.canUnwind(),
+        // p2 の期限は絶対時刻（PollableEntry.Deadline）なので、相対の期限の基準時刻は使わない
+        { keys, timer -> wait.unwind(keys, AsyncWait(timer, 0L, null)) },
+    ) { evaluate(ctx, reps) }
 }

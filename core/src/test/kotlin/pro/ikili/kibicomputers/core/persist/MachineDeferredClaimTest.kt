@@ -380,6 +380,96 @@ class MachineDeferredClaimTest {
     }
 
     @Test
+    fun `待つ間に壊した台は、確定してKEPTならディレクトリを消し、後ろの写しは重複でなく持ち主なしのKEPTになる`() {
+        val id = UUID.randomUUID()
+        writeOwner(id, OwnerRecord(0, at(0)))
+        val manual = ManualSaveExecutor()
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", manual)
+        val broken = Key("broken")
+        val copy = Key("copy")
+        assertNull(store.claimOrDefer(id.toString(), 0, 0, at(0), broken))
+        assertNull(store.claimOrDefer(id.toString(), 0, 0, at(1), copy))
+        assertTrue(store.deleteWhenClaimed(broken))
+        assertFalse(store.deleteWhenClaimed(broken), "2 回目は待ちがない")
+        assertFalse(store.isClaimDeferred(broken))
+        assertEquals(1, store.waitingClaims, "壊した台の待ちは数えない")
+        // 後の setRemoved の取り消しは当たらない（壊した台の待ちは残る）
+        store.cancelDeferredClaim(broken)
+        manual.runAll()
+        val done = store.pollDeferredClaims()
+        assertEquals(listOf(copy), done.map { it.key }, "壊した台は返さない")
+        assertEquals(ClaimResult.KEPT, done.single().claim.result, "消した ID なので、重複でなく owner.bin なしの KEPT")
+        assertEquals(id, done.single().claim.identity!!.id)
+        assertEquals(at(1), store.index.ownerOf(id))
+        assertEquals(1, store.deletedAfterDeferredClaim)
+        assertEquals(0, store.waitingClaims)
+        manual.runAll()
+        assertFalse(Files.exists(dir.resolve(id.toString())), "壊した台の ID のディレクトリを消す")
+        assertEquals(0, store.mainOwnerReads)
+    }
+
+    @Test
+    fun `待つ間に壊した台がTAKEN_OVERに決まれば、owner_binを書いてから消す`() {
+        val id = UUID.randomUUID()
+        writeOwner(id, OwnerRecord(0, at(0)))
+        Files.write(dir.resolve(id.toString()).resolve("1.gen"), byteArrayOf(1))
+        val manual = ManualSaveExecutor()
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", manual)
+        val broken = Key("broken")
+        assertFalse(store.seenThisSession(id), "待ちを出す前は見ていない ID")
+        assertNull(store.claimOrDefer(id.toString(), 0, 0, at(1), broken))
+        assertTrue(store.deleteWhenClaimed(broken))
+        // 壊した台の待ちだけが並びに残る場面: 同じ ID の写しの待ちはない。決まるまでは見た ID のまま（掃除しない）
+        assertFalse(store.isClaimDeferred(broken))
+        assertEquals(0, store.waitingClaims)
+        assertTrue(store.seenThisSession(id), "壊した台の待ちだけでも、確定するまでは見た ID のまま")
+        store.cancelDeferredClaim(broken)
+        assertTrue(store.seenThisSession(id), "後の取り消しは壊した台の待ちに当たらない")
+        manual.runAll()
+        assertTrue(store.pollDeferredClaims().isEmpty())
+        assertEquals(1, store.deletedAfterDeferredClaim)
+        assertNull(store.index.ownerOf(id), "索引に残さない")
+        manual.runAll()
+        assertFalse(Files.exists(dir.resolve(id.toString())))
+    }
+
+    @Test
+    fun `待つ間に壊した台が古い写し・重複・時間切れに決まれば、元のディレクトリは消さず、振った新しいIDも索引に残さない`() {
+        val stale = UUID.randomUUID()
+        val dup = UUID.randomUUID()
+        val slow = UUID.randomUUID()
+        writeOwner(stale, OwnerRecord(5, at(0)))
+        writeOwner(dup, OwnerRecord(0, at(0)))
+        writeOwner(slow, OwnerRecord(0, at(0)))
+        val manual = ManualSaveExecutor()
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", manual, claimWaitMillis = 60_000)
+        val keys = listOf(stale, dup).map { id -> Key(id.toString()).also { assertNull(store.claimOrDefer(id.toString(), 0, 0, at(1), it)) } }
+        keys.forEach { assertTrue(store.deleteWhenClaimed(it)) }
+        // dup は待つ間に別の台が読み込まれる
+        store.index.put(dup, at(2))
+        manual.runAll()
+        assertTrue(store.pollDeferredClaims().isEmpty())
+        assertEquals(at(2), store.index.ownerOf(dup), "ほかの台の索引は外さない")
+        assertEquals(1, store.index.size, "振った新しい ID は索引に残さない（残るのは dup のほかの台だけ）")
+        assertEquals(0, store.deletedAfterDeferredClaim)
+        manual.runAll()
+        assertEquals(OwnerRecord(5, at(0)), readOwner(stale))
+        assertEquals(OwnerRecord(0, at(0)), readOwner(dup))
+
+        // 時間切れ: 読みが走らないまま上限を過ぎる
+        val timed = MachineSaveStore(dir, MachineIdIndex(), "test", ManualSaveExecutor(), claimWaitMillis = 50)
+        val key = Key("slow")
+        assertNull(timed.claimOrDefer(slow.toString(), 0, 0, at(0), key))
+        assertTrue(timed.deleteWhenClaimed(key))
+        Thread.sleep(120)
+        assertTrue(timed.pollDeferredClaims().isEmpty())
+        assertEquals(1, timed.deferredClaimTimeouts)
+        assertEquals(0, timed.deletedAfterDeferredClaim)
+        assertEquals(0, timed.index.size)
+        assertEquals(OwnerRecord(0, at(0)), readOwner(slow))
+    }
+
+    @Test
     fun `書き込みのスレッドの読みがErrorで落ちても、待ちは読めなかったとして次のpollで決まる`() {
         val id = UUID.randomUUID()
         writeOwner(id, OwnerRecord(0, at(0)))

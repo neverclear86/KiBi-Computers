@@ -66,6 +66,8 @@ class BasicCommandsTest {
         "find", "stat",
         // #1193（`more` は `less` と同じファイル。動きは PagerCommandsTest）
         "less", "more",
+        // #1192
+        "cut", "tr", "diff",
     )
 
     private fun imageFile(path: String): ByteArray {
@@ -998,6 +1000,410 @@ class BasicCommandsTest {
             printf 'c\nb\na\n' >/tmp/s; sort -o /tmp/s /tmp/s; cat /tmp/s
             """,
             mapOf("/tmp/w" to words, "/tmp/k" to "a:3\nc:2\nb:1\n", "/tmp/f" to "2 c\n3 a\n1 b\n"),
+        )
+    }
+
+    @Test
+    fun `cutは文字の位置と欄の番号で行の一部を選ぶ`() {
+        assertOutput(
+            """
+            bcd
+            本語で
+            y
+            --
+            acef
+            日語す
+            x
+            --
+            ab
+            日本
+            xy
+            --
+            ae
+            日す
+            x
+            --
+            b
+            solo
+            x
+            --
+            a:c:d
+            solo
+            :
+            --
+            b
+            x
+            --
+            d
+            solo
+
+            --
+            b
+            本→語
+            b
+            --
+            c-
+            --
+            a:b:c
+            """,
+            """
+            cut -c 2-4 /tmp/w
+            echo --
+            cut -c 1,3,5- /tmp/w
+            echo --
+            cut -c -2 /tmp/w
+            echo --
+            cut -c 5,1 /tmp/w
+            echo --
+            cut -d: -f2 /tmp/f
+            echo --
+            cut -d: -f1,3- /tmp/f
+            echo --
+            cut -d : -f 2 -s /tmp/f
+            echo --
+            cut -d: -f4 /tmp/f
+            echo --
+            printf 'a\tb\tc\n' | cut -f 2
+            printf '日→本→語\n' | cut -d '→' -f 2,3
+            printf 'a:b' | cut -d: -f2
+            echo --
+            printf 'abc-\n' | cut -c 3-
+            echo --
+            cat /tmp/f | cut -d: -f1-3 - | head -n 1
+            """,
+            mapOf("/tmp/w" to "abcdef\n日本語です\nxy\n", "/tmp/f" to "a:b:c:d\nsolo\n:x:\n"),
+        )
+    }
+
+    @Test
+    fun `cutの誤りは知らせて、使い方の誤りは2、読めないファイルは1で終わる`() {
+        val usage = "usage: cut -c list | -f list [-d delim] [-s] [file...]"
+        assertOutput(
+            """
+            cut: you must specify a list of characters or fields
+            $usage
+            2
+            cut: fields and positions are numbered from 1
+            $usage
+            2
+            cut: invalid decreasing range
+            $usage
+            2
+            cut: only one type of list may be specified
+            $usage
+            2
+            cut: only one list may be specified
+            $usage
+            2
+            cut: only one list may be specified
+            $usage
+            2
+            cut: an input delimiter may be specified only when operating on fields
+            $usage
+            2
+            cut: the delimiter must be a single character
+            $usage
+            2
+            cut: invalid list
+            $usage
+            2
+            cut: option requires an argument -- f
+            $usage
+            2
+            cut: nosuch: No such file or directory
+            a:b:c:d
+            1
+            """,
+            """
+            cut 2>&1; echo ${'$'}?
+            cut -f 0 /tmp/f 2>&1; echo ${'$'}?
+            cut -f 3-1 /tmp/f 2>&1; echo ${'$'}?
+            cut -c 1 -f 1 /tmp/f 2>&1; echo ${'$'}?
+            cut -f 1 -f 3 /tmp/f 2>&1; echo ${'$'}?
+            cut -c 1 -c 3 /tmp/f 2>&1; echo ${'$'}?
+            cut -c 1 -d: /tmp/f 2>&1; echo ${'$'}?
+            cut -f 1 -d ab /tmp/f 2>&1; echo ${'$'}?
+            cut -f x /tmp/f 2>&1; echo ${'$'}?
+            cut -f 2>&1; echo ${'$'}?
+            cut -d: -f1-4 nosuch /tmp/f 2>&1; echo ${'$'}?
+            """,
+            mapOf("/tmp/f" to "a:b:c:d\n"),
+        )
+    }
+
+    @Test
+    fun `trは文字を置き換え、消し、まとめる`() {
+        assertOutput(
+            """
+            ifmmp
+            HELLO
+            HELLO
+            a b c |
+            he wrd
+            abcdd
+            aabb cc
+            xy
+            abc
+            ab
+            xyyy
+            a_b
+            x
+            a
+            b
+            abc
+            あいう
+            あう
+            あい
+            acc
+            faaa
+            5000
+            """,
+            """
+            echo hello | tr a-y b-z
+            echo hello | tr 'a-z' 'A-Z'
+            echo hello | tr '[:lower:]' '[:upper:]'
+            printf 'a b\nc\n' | tr '\n' ' '; echo '|'
+            echo 'hello world' | tr -d lo
+            echo aabbccdd | tr -s abc
+            echo 'aabb  cc' | tr -s ' '
+            echo aaabbb | tr -s ab xy
+            echo abc123 | tr -d '[:digit:]'
+            echo aa1aabb | tr -ds 1 ab
+            echo abcd | tr abcd xy
+            echo a-b | tr - _
+            echo A | tr '\101' x
+            echo 'a b' | tr ' ' '\n'
+            echo あいう | tr あいう abc
+            echo abc | tr abc あいう
+            echo あいう | tr -d い
+            echo ああいい | tr -s あい
+            echo あいう | tr あ-う a-c
+            seq 5000 | tr 0-9 a-j | tail -n 1
+            yes あ | head -n 5000 | tr あ い | grep -c '^い${'$'}'
+            """,
+        )
+    }
+
+    @Test
+    fun `trは不正なUTF-8のバイトをそのまま通し、誤りは知らせて2で終わる`() {
+        val usage = "usage: tr [-ds] set1 [set2]"
+        assertOutput(
+            """
+            4
+            4
+            5
+            2
+            2
+            2
+            axx
+            4
+            xxxx
+            xx
+            tr: \200-a: range-endpoints are in reverse order
+            2
+            tr: é-\377: range-endpoints are of different kinds
+            2
+            tr: missing operand
+            $usage
+            2
+            tr: missing operand after the first set
+            $usage
+            2
+            tr: extra operand (only one set is used with -d)
+            $usage
+            2
+            tr: z-a: range-endpoints are in reverse order
+            2
+            tr: [:foo:]: invalid character class
+            2
+            tr: when not deleting, set2 must not be empty
+            2
+            """,
+            """
+            printf 'a\377b\n' | tr a x | wc -c
+            printf 'a\377\303\277\n' | tr -d '\377' | wc -c
+            printf 'a\377\303\277\n' | tr -d '\303\277' | wc -c
+            printf 'a\377\n' | tr -d '\377' | wc -c
+            echo a | tr a '\377' | wc -c
+            printf '\377\377\377\n' | tr -s '\377' | wc -c
+            printf 'a\200\377\n' | tr '\200-\377' x
+            printf 'a\303\277\n' | tr '\377' x | wc -c
+            printf 'a\377b\n' | tr '\000-\377' x; echo
+            printf 'b\377\n' | tr 'a-\377' x
+            tr '\200-a' x 2>&1; echo ${'$'}?
+            tr 'é-\377' x 2>&1; echo ${'$'}?
+            tr 2>&1; echo ${'$'}?
+            tr a 2>&1; echo ${'$'}?
+            tr -d a b 2>&1; echo ${'$'}?
+            tr z-a x 2>&1; echo ${'$'}?
+            tr '[:foo:]' x 2>&1; echo ${'$'}?
+            tr a '' 2>&1; echo ${'$'}?
+            """,
+        )
+    }
+
+    @Test
+    fun `diffは通常の形と統一形で行の違いを書く`() {
+        val a = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n"
+        val b = "a\nc\nd\nE\nf\ng\nh\ni\ni2\nj\n"
+        assertOutput(
+            """
+            2d1
+            < b
+            5c4
+            < e
+            ---
+            > E
+            9a9
+            > i2
+            1
+            --- /tmp/a
+            +++ /tmp/b
+            @@ -1,10 +1,10 @@
+             a
+            -b
+             c
+             d
+            -e
+            +E
+             f
+             g
+             h
+             i
+            +i2
+             j
+            --- /tmp/a
+            +++ /tmp/b
+            @@ -2 +1,0 @@
+            -b
+            @@ -5 +4 @@
+            -e
+            +E
+            @@ -9,0 +9 @@
+            +i2
+            0
+            2d1
+            """,
+            """
+            diff /tmp/a /tmp/b; echo ${'$'}?
+            diff -u /tmp/a /tmp/b
+            diff -U 0 /tmp/a /tmp/b
+            diff /tmp/a /tmp/a; echo ${'$'}?
+            cat /tmp/b | diff /tmp/a - | head -n 1
+            """,
+            mapOf("/tmp/a" to a, "/tmp/b" to b),
+        )
+    }
+
+    @Test
+    fun `diffは空のファイルと改行のない最後の行と文脈の分かれ方を扱う`() {
+        assertOutput(
+            """
+            0a1,2
+            > x
+            > y
+            --
+            @@ -0,0 +1,2 @@
+            +x
+            +y
+            --
+            2c2
+            < y
+            \ No newline at end of file
+            ---
+            > y
+            --
+            @@ -1,2 +1,2 @@
+             x
+            -y
+            \ No newline at end of file
+            +y
+            --
+            @@ -2,3 +2,3 @@
+             2
+            -3
+            +three
+             4
+            @@ -9,3 +9,3 @@
+             9
+            -10
+            +ten
+             11
+            """,
+            """
+            cd /tmp
+            : > e
+            diff e n2
+            echo --
+            diff -u e n2 | tail -n 3
+            echo --
+            diff n1 n2
+            echo --
+            diff -u n1 n2 | tail -n 5
+            echo --
+            diff -U 1 m1 m2 | tail -n +3
+            """,
+            mapOf(
+                "/tmp/n1" to "x\ny",
+                "/tmp/n2" to "x\ny\n",
+                "/tmp/m1" to (1..12).joinToString("\n", postfix = "\n"),
+                "/tmp/m2" to (1..12).joinToString("\n", postfix = "\n").replace("\n3\n", "\nthree\n").replace("\n10\n", "\nten\n"),
+            ),
+        )
+    }
+
+    @Test
+    fun `diffは違いが多くても最短の差を書き、多すぎれば間を全部入れ替える`() {
+        assertOutput(
+            """
+            1500d1499
+            < 1500
+            40
+            40
+            1,1000c1,1000
+            2002
+            """,
+            """
+            cd /tmp
+            seq 3000 > p; seq 3000 | grep -v '^1500${'$'}' > q
+            diff p q
+            seq 400 > p2; grep -v '5${'$'}' p2 > q2; grep -v '3${'$'}' p2 > r2
+            diff q2 r2 | grep -c '^<'
+            diff q2 r2 | grep -c '^>'
+            seq 1 1000 > s1; seq 1001 2000 > s2
+            diff s1 s2 | head -n 1
+            diff s1 s2 | wc -l
+            """,
+        )
+    }
+
+    @Test
+    fun `diffの誤りは知らせて2で終わる`() {
+        val usage = "usage: diff [-u | -U lines] file1 file2"
+        assertOutput(
+            """
+            diff: nosuch: No such file or directory
+            2
+            diff: missing operand
+            $usage
+            2
+            diff: extra operand
+            $usage
+            2
+            diff: only one of the files can be standard input
+            $usage
+            2
+            diff: /tmp: Is a directory
+            2
+            """,
+            """
+            diff /tmp/a nosuch 2>&1; echo ${'$'}?
+            diff /tmp/a 2>&1; echo ${'$'}?
+            diff /tmp/a /tmp/a /tmp/a 2>&1; echo ${'$'}?
+            diff - - 2>&1; echo ${'$'}?
+            diff /tmp /tmp/a 2>&1; echo ${'$'}?
+            """,
+            mapOf("/tmp/a" to "x\n"),
         )
     }
 

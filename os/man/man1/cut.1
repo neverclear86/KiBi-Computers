@@ -1,0 +1,38 @@
+# cut(1)
+
+## NAME
+
+cut - select parts of each line
+
+## SYNOPSIS
+
+    cut -c list | -f list [-d delim] [-s] [file...]
+
+## DESCRIPTION
+
+Writes the selected characters (`-c`) or fields (`-f`) of each line of the files (or the standard input; `-` is the standard input). Characters are UTF-8 characters; a byte that is not valid UTF-8 counts as one character.
+
+A list is made of numbers and ranges separated by commas: `N` (one), `N-M` (from N to M), `N-` (from N to the end), `-M` (from the start to M). Counting starts at 1. The selected parts are written in the order of the input, once each, however the list is ordered or overlaps. At most 32 ranges. Give one list only: `-c` or `-f` twice is an error (write `-f 1,3`, not `-f 1 -f 3`).
+
+A line is at most 64 KiB; a longer line is cut and the rest is handled as another line.
+
+## OPTIONS
+
+- `-c list`: select characters by position
+- `-f list`: select fields. A line without the delimiter is written as it is
+- `-d delim`: the field delimiter, one character (UTF-8 allowed). The default is TAB
+- `-s`: with `-f`, do not write the lines that have no delimiter
+
+## EXIT STATUS
+
+0 on success, 1 if a file could not be read, 2 for a wrong usage.
+
+## EXAMPLES
+
+    cut -d: -f1 /etc/inittab
+    cut -c 1-8 /home/notes
+    lsdev | cut -d' ' -f2
+
+## SEE ALSO
+
+tr(1), grep(1), sort(1)

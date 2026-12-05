@@ -61,9 +61,22 @@ p1 と p2・p3 で見え方の違うものを見つけたら、次のどれか�
 
 - 直すべき振る舞いの差が 1 つあった: ファイル以外の descriptor（`open-at` で開いた `/dev/tty`・`/dev/device/<address>`）への `sync`・`set-size`・`set-times`・`advise`・`read`・`write` は、p1 が `INVAL`・`NOTSUP`・`SPIPE` を返すのに、p2 はどれも `bad-descriptor` になる（`WasiP2Errors.TABLE` で写せば `invalid`・`unsupported`・`invalid-seek` になるので、`d-errno-narrowing` では説明できない）。ADR の方針では p2 を p1 にそろえる差で、このタスクは文書とテストだけなので、表に `d-nonfile-ops`（未実装）として載せ、#1220 で直す。
 - 仕様で決まる差のうち、見落としていたものを表に足した: ディレクトリの読み出しで、p1 の `fd_readdir` は `.`・`..` を足し、p2 の `read-directory-entry` は返さない（`d-readdir-dot`）。`kibi:*` 以外の `wasi:*` の resource を作る関数が、表の満杯でエラーを返さずトラップになる差も、仕様ではなくホストの選択として載せた（`d-resource-full-wasi`）。
-- 同じ操作のロジックを 2 か所に持っているものが 2 つあった（一時的なタイマーを開いて待つ輪と、基点からパスを辿る `resolve`）。今は差がないが、片方だけ直すと後追いが起きるので、表に「実装が 2 つ」として載せ、#1216 で 1 つにする。
+- 同じ操作のロジックを 2 か所に持っているものが 2 つあった（一時的なタイマーを開いて待つ輪と、基点からパスを辿る `resolve`）。今は差がないが、片方だけ直すと後追いが起きるので、表に「実装が 2 つ」として載せ、#1216 で 1 つにする（下の「追記（#1216）」で 1 つにした）。
 - p1 の側を変えるべき差（ABI に当たるもの）はなかった。
 
 ## 状態・負荷
 
 文書とテストだけで、コードの振る舞い・ABI・保存形式・公開 API は変えない。状態も I/O も足さないので、1,000 台規模の負荷には響かない。
+
+## 追記（#1216）
+
+「調べて見つけたもの」の 2 つの「実装が 2 つ」を 1 つにした。差の表の `d-impl-wait-loop`・`d-impl-path-resolve` は「直した」に移した（ID は変えない）。「同じカーネルの関数」の例に、次の 2 行が加わる。
+
+| 操作 | 共有している関数 | p1 | p2 |
+| --- | --- | --- | --- |
+| 一時的なタイマーを開いて待つ輪 | `kernel/process` の `awaitTimed`（判定の結果は `WaitStep`） | `poll_oneoff` | `poll`・`block` など、待ちうる関数 |
+| 基点からパスを辿る | `kernel/vfs` の `PathTarget.resolve` | `path_*` | `open-at` など |
+
+- 待つ輪: 層が渡すのは、判定（`WasiP1Poll.evaluate`・`WasiP2Io` の `evaluate`。燃料と結果の形は層のもの）、巻き戻せるか、巻き戻すときの `AsyncWait` の作り方（p1 は相対の期限の基準時刻を入れて保存する。p2 は入れない）、タイマーを動かせないときの代わりの値（`WaitStep.Pending.ifTimerUnavailable`）。p1 は値を渡さず、`ResourceLimitException` を `pollOneoff` で受けて `AGAIN` にする。p2 は期限の来ていない時計の pollable の添字を渡す（`d-timer-exhausted`。ADR 0267）。p1 の `P1Wait.NONE`（1 回だけ判定して、まだなら `AGAIN`。タイマーは開かない）は p1 の層に残した。
+- パス: 基点の取り方とそのエラー（p1 の `BADF`・`NOTDIR`、p2 の descriptor の検査と `mutate-directory` の確認）は層に残し、共有するのは基点の `VfsPath` と文字列からの辿り方だけ（ロックを持たない）。
+- 振る舞い（errno・検査の順・燃料・判定の回数・保存の中身）は変えていない。巻き戻せない待ち方で前のタイマーを引き継いだとき（来ないはずの場合）は、p1 も p2 と同じく待つ前に閉じる（前は p1 だけ、返るときに閉じていた）。
