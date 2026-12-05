@@ -64,6 +64,8 @@ class BasicCommandsTest {
         "access",
         // #1191
         "find", "stat",
+        // #1193（`more` は `less` と同じファイル。動きは PagerCommandsTest）
+        "less", "more",
         // #1192
         "cut", "tr", "diff",
     )

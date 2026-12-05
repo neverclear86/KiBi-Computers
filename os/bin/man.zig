@@ -5,7 +5,7 @@
 //! - 言語は `-L`、なければ `LC_ALL` > `LC_MESSAGES` > `LANG`。`ja_JP.UTF-8` なら `ja_JP.UTF-8` → `ja_JP` → `ja` → 既定（英語）の順に探す。
 //!   `C`・`POSIX`・空・未設定は英語。その言語のページがなければ英語を出す
 //! - 節を書かなければ 1 → 8 → 3 → 5 → 7 の順に探す（3 は Lua の API。#94）
-//! - 標準入力と標準出力がどちらも TTY なら、ページを送りながら見せる（`man/pager.zig`）。ほかは全部を書いて終わる（TTY でなければ
+//! - 標準入力と標準出力がどちらも TTY なら、ページを送りながら見せる（`kibi.pager`）。ほかは全部を書いて終わる（TTY でなければ
 //!   SGR を書かず、幅は 80）
 //! - 幅は `MANWIDTH`（20〜1024）があればそれ、なければ画面の幅（TTY でなければ 80）
 //! - `-k`: 各ページの NAME の節（最初の `##` の節の最初の行）に語を含むものを `名前(節) - 説明` で書く（大小を区別しない）
@@ -17,7 +17,6 @@ const io = kibi.io;
 const fs = kibi.fs;
 const tty = kibi.tty;
 const render = @import("man/render.zig");
-const pager = @import("man/pager.zig");
 
 const SYNOPSIS = "man [-L lang] [section] name... | man -k keyword...";
 
@@ -81,7 +80,7 @@ pub fn main() u8 {
     if (kibi.process.getenv("MANWIDTH")) |v| fixed_width = io.parseUnsigned(v);
     layout(size.columns);
     if (term_out and tty.isTty(io.STDIN) and render.line_count + 1 > size.rows) {
-        pager.run(layout, .{ .count = lineCount, .get = render.line }, size);
+        kibi.pager.run(layout, .{ .count = lineCount, .get = render.line }, size, .{});
     } else {
         var i: usize = 0;
         while (i < render.line_count) : (i += 1) {
