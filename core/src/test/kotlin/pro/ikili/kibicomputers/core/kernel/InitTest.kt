@@ -174,6 +174,22 @@ class InitTest {
     }
 
     @Test
+    fun `イメージのinittabで起きた子の環境にTERMがあり、利用者のinittabがenvを書かなければ渡さない（#1201）`() {
+        val tab = imageFile("/etc/inittab").toString(Charsets.UTF_8)
+        assertTrue(tab.lines().contains("env TERM=xterm-256color"), tab)
+        // イメージの inittab の env は、シェル（shell）にも run にも同じに渡る。run の子で見る
+        val withProbe = (tab + "\nrun /bin/initprobe tm term\n").toByteArray()
+        val lines = boot(
+            mapOf("/bin/initprobe" to probe, "/bin/sh" to probe, "/etc/inittab" to withProbe),
+            dirs = listOf("/home"),
+        ) { l -> l.any { it.startsWith("sh ") } }
+        assertTrue(lines.any { it.startsWith("tm ") && it.endsWith(" TERM=xterm-256color") }, lines.toString())
+        // init の既定には TERM を入れない（カーネルが渡す環境は変えない。#1201）
+        val none = boot(mapOf("/bin/initprobe" to probe, inittab("run /bin/initprobe none term"))) { l -> l.any { it.startsWith("none ") } }
+        assertTrue(none.any { it.startsWith("none ") && it.endsWith(" TERM=(none)") }, none.toString())
+    }
+
+    @Test
     fun `シェルはHOMEのディレクトリで始まり、HOMEがディレクトリでなければルートで始まる。ほかの子はルートで始まる`() {
         val home = boot(
             mapOf("/bin/initprobe" to probe, inittab("env HOME=/home/me\nrun /bin/initprobe setup\nshell /bin/initprobe shell")),

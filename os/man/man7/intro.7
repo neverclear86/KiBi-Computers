@@ -20,6 +20,12 @@ Start with `ls /bin` to see the commands, and `man name` to read about one. `man
 - `/dev`: devices (`null`, `zero`, `random`, `urandom`, `tty`; attached devices are `/dev/device/<address>`)
 - `/usr/share/man`: manual pages
 
+## CHARACTERS AND TERMINAL
+
+- Characters are UTF-8 only. Files, standard input and output, environment variables, command arguments and the screen are all UTF-8; there is no switch to another character encoding. A byte that is not valid UTF-8 is shown as U+FFFD on the screen. `LANG` (such as `ja_JP.UTF-8`) only selects the language; it does not change the character encoding
+- The terminal type is `TERM=xterm-256color`, in fact a subset of it (`/etc/inittab` sets it; see inittab(5)). The number of colors depends on the screen tier
+- The standard environment variables are `PATH`, `HOME`, `LANG` and `TERM` (`LANG` is the language of the player who turned the computer on)
+
 ## NOTES
 
 Manual pages are small Markdown files under `/usr/share/man/[LANG/]manN/name.N`. A translation is added by creating a language directory such as `/usr/share/man/fr`; pages without a translation fall back to English.

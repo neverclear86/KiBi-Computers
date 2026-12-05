@@ -27,6 +27,8 @@ init は `/home/etc/inittab` があればそれを、なければ `/etc/inittab`
 
 `env` がなければ、プログラムには `PATH=/bin:/sbin:/home/bin` と `HOME=/` を渡します。`/etc/inittab` は `HOME=/home` にしています。`~` をハードディスクに置くため、写しにもこの行を残してください。自分のコマンドは `/home/bin` に置きます。
 
+`/etc/inittab` は `TERM=xterm-256color` も渡します。コンソールの種類で、`docs/terminal.md` のとおり xterm-256color の一部に当たります（色の数は画面のティアで変わります）。これも写しに残してください。`env` を書いた `/home/etc/inittab` に `TERM` がなければ、プログラムに `TERM` は渡りません。
+
 ## 例
 
 `LANG` の既定は、電源を入れたプレイヤーの言語です。誰が電源を入れても、マニュアルのページを日本語で見る:

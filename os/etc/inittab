@@ -22,6 +22,9 @@
 
 env PATH=/bin:/sbin:/home/bin
 env HOME=/home
+# The kind of the console, for programs that draw on it: a subset of
+# xterm-256color (docs/terminal.md). Characters are always UTF-8 (intro(7)).
+env TERM=xterm-256color
 # Language of manual pages (man(1)). Unset means the language of the player
 # who turned the computer on (English if unknown). To always use English:
 # env LANG=C
