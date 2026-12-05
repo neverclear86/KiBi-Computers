@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
+import org.junit.jupiter.api.io.TempDir
 import pro.ikili.kibicomputers.core.device.DeviceHandle
 import pro.ikili.kibicomputers.core.kernel.Harness
 import pro.ikili.kibicomputers.core.kernel.Machine
@@ -22,6 +23,7 @@ import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
 import pro.ikili.kibicomputers.core.kernel.process.StepResult
 import pro.ikili.kibicomputers.core.kernel.stateOf
+import pro.ikili.kibicomputers.core.kernel.vfs.DiskFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
@@ -31,6 +33,7 @@ import pro.ikili.kibicomputers.core.runtime.FakeModule
 import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
 import pro.ikili.kibicomputers.core.runtime.WasmMemory
 import pro.ikili.kibicomputers.core.runtime.WasmValueType
+import java.nio.file.Path
 import java.time.Duration
 import java.util.Collections
 import java.util.concurrent.TimeUnit
@@ -314,6 +317,49 @@ class WasiP1FdTest {
             }
         }
     }
+
+    @Test
+    fun `ホストのディスクのファイルのfd_syncとfd_datasyncは重い燃料を払い、ホストに書き出さないものは呼び出しの燃料だけ（#1226）`(@TempDir dir: Path) =
+        timeout(limit) {
+            Harness().use { h ->
+                val m = h.machine(fuelPerTick = 4_000_000)
+                val disk = DiskFileSystem.open(dir.resolve("disk"))
+                val ids = run {
+                    m.vfs.mount(VfsPath.ROOT, disk, readOnly = false, source = "test:disk")
+                    m.vfs.createDirectory(VfsPath.parse("/data"))
+                    m.vfs.createDirectory(VfsPath.parse("/mem"))
+                    m.vfs.mount(VfsPath.parse("/mem"), TestMemoryFileSystem(), readOnly = false, source = "test:mem")
+                    val diskFile = m.vfs.open(VfsPath.parse("/data/a.txt"), OpenOptions(read = true, write = true, create = true))
+                    m.vfs.write(diskFile, "hello".toByteArray(), 0, 5)
+                    val diskDir = m.vfs.open(VfsPath.parse("/data"), OpenOptions(read = true))
+                    val memFile = m.vfs.open(VfsPath.parse("/mem/b.txt"), OpenOptions(read = true, write = true, create = true))
+                    listOf(diskFile, diskDir, memFile).map { f -> m.lock.withLockValue { m.kernel.objects.add(f) } }
+                }
+                val module = forwarding("fd_sync", "fd_datasync")
+                val opts = SpawnOptions(
+                    stdio = StdioSpec.CLOSED,
+                    fds = mapOf(
+                        3 to StdioSource.Object(ids[0], HandleRights.ALL),
+                        4 to StdioSource.Object(ids[1], HandleRights.ALL),
+                        5 to StdioSource.Object(ids[2], HandleRights.ALL),
+                    ),
+                )
+                runToEnd(h, m, module, opts) { ctx, _, call ->
+                    fun cost(name: String, fd: Int): Long {
+                        val before = ctx.fuelHolder.fuel
+                        assertEquals(0, call(name, fd.toLong()))
+                        return before - ctx.fuelHolder.fuel
+                    }
+                    for (name in listOf("fd_sync", "fd_datasync")) {
+                        val memFile = cost(name, 5)
+                        assertTrue(memFile >= WasiP1Fd.CALL_FUEL && memFile < WasiP1Fd.SYNC_FUEL, "$name の /mem のファイル: $memFile")
+                        assertEquals(memFile, cost(name, 4), "$name のディスクのディレクトリは、ホストに書き出さない")
+                        assertEquals(memFile + WasiP1Fd.SYNC_FUEL, cost(name, 3), "$name のディスクのファイル")
+                    }
+                }
+                disk.retire()
+            }
+        }
 
     private companion object {
         val I32 = WasmValueType.I32

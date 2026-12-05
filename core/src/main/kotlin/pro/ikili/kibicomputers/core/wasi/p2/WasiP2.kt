@@ -51,7 +51,8 @@ internal object WasiP2Versions {
  * - 状態を持たない。計画（`ComponentPlan`）は `ProgramCache` で全マシンが共有するので、関数の本体は多数のプロセスのスレッドから
  *   同時に呼ばれる。プロセスの状態は `KernelLinkEnv.ctx` から引き、実体はプロセスの [HostResourceTable] に置く。
  *   出すインターフェースはマシンの構成で変えない（リンクは読み込みのときに 1 回だけ）
- * - 燃料は、呼び出しごとに p1 と同じ [WasiP1Fd.CALL_FUEL]、大きな量には [WasiP1Fd.BYTES_PER_FUEL] ごとに 1（仮。確定は #251）
+ * - 燃料は、呼び出しごとに p1 と同じ [WasiP1Fd.CALL_FUEL]、大きな量には [WasiP1Fd.BYTES_PER_FUEL] ごとに 1、
+ *   ホストへ書き出した `descriptor.sync`・`sync-data` には加えて [WasiP1Fd.SYNC_FUEL]（仮。確定は #251。#1226）
  */
 internal object WasiP2Host : ComponentHost {
     private class Built(val interfaces: Map<String, HostInterface>, val wit: Map<String, WitInterface>, val resources: Map<Int, HostResource>)

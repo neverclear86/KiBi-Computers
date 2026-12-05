@@ -145,7 +145,8 @@ internal class TestMemoryFileSystem(override val readOnly: Boolean = false) : Fi
     }
 
     @Synchronized
-    override fun sync(node: Long) {
+    override fun sync(node: Long): Boolean {
         syncCount++
+        return false
     }
 }

@@ -28,7 +28,8 @@ import pro.ikili.kibicomputers.core.runtime.WasmMemory
  *   やり直しはもう一度読むだけ。`fd_write` は1バイトも書けないときだけ巻き戻し、少しでも書けたらその数を返す（p1 では一部だけ書いてよく、
  *   wasi-libc は残りを書き直す。途中まで書いた分の状態を持たずに済む）。インスタンスを作っている途中は巻き戻せないので `ctx.block` で待つ。
  *   fd に `NONBLOCK`（[HandleEntry.flags] に p1 の `fdflags` のビットで持つ）があるか、[wait] が [P1Wait.NONE] なら `AGAIN`
- * - 燃料: 呼び出しごとに [CALL_FUEL]、読み書きしたバイト [BYTES_PER_FUEL] ごとに 1（仮の値。確定は #251）
+ * - 燃料: 呼び出しごとに [CALL_FUEL]、読み書きしたバイト [BYTES_PER_FUEL] ごとに 1、ホストへ書き出した `fd_sync`・`fd_datasync` には
+ *   加えて [SYNC_FUEL]（仮の値。確定は #251。#1226）
  */
 internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wait, private val suspend: WasiP1Suspend) {
     /** 1回の読み書きの待ち方 */
@@ -279,7 +280,8 @@ internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wai
     fun sync(fd: Int): Int {
         unlocked(fd) { _, obj ->
             if (obj !is OpenFile) fsError(Errno.INVAL)
-            ctx.vfs.sync(obj)
+            // ホストの fsync をしたときだけ重い燃料を引く。リースのロックを放した後（Vfs.sync から戻った後）に引く（#1226）
+            if (ctx.vfs.sync(obj)) ctx.chargeFuel(SYNC_FUEL)
         }
         return 0
     }
@@ -512,6 +514,16 @@ internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wai
 
         /** 燃料 1 あたりの読み書きのバイト数（仮の値。確定は #251） */
         const val BYTES_PER_FUEL: Long = 64
+
+        /**
+         * ホストの記憶装置へ書き出した sync（`fd_sync`・`fd_datasync`、p2 の `descriptor.sync`・`sync-data`）に、
+         * [CALL_FUEL] に加えて引く燃料（仮の値。確定は #251。#1226）。
+         *
+         * 既定の CPU は 1 tick に約 2 ms 相当の 1,000,000 燃料（1 燃料はおよそ 2 ns）なので、250,000 は約 0.5 ms 相当で、
+         * SSD の fsync（0.2〜数 ms）と同じ桁にした。既定の CPU で 1 tick に 4 回、最上位（4,000,000）で 16 回までになる。
+         * ホストへ書き出さないもの（`/tmp`・同梱イメージ・ディレクトリ）には引かない（ADR 1199 の項目 6）
+         */
+        const val SYNC_FUEL: Long = 250_000
 
         private fun putI64(b: ByteArray, at: Int, v: Long) = P1.putI64(b, at, v)
 

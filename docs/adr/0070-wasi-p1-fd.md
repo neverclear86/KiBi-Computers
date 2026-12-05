@@ -28,7 +28,7 @@
 | `fd_filestat_set_times` | `Vfs.setTimes`（`FileSystem.setTimes` を足した。既定は `NOTSUP`）。`*_NOW` はマシンの実時間。`ATIM` と `ATIM_NOW`（`MTIM` も）を一緒に使うと `INVAL` |
 | `fd_advise` | 確かめるだけ（中身には効かない）。ストリームは `SPIPE` |
 | `fd_allocate` | `offset + len` まで大きさを広げる（縮めない） |
-| `fd_sync`・`fd_datasync` | `Vfs.sync`。ストリームは `INVAL` |
+| `fd_sync`・`fd_datasync` | `Vfs.sync`。ストリームは `INVAL`。ホストへ書き出した（fsync をした）ときは、呼び出しの燃料に加えて `SYNC_FUEL` を引く（#1226。ADR 0052 の「追記（#1226）」） |
 | `fd_readdir` | `.`・`..` の後に `Vfs.readDirectory`（名前の順）。cookie は並びの番号で、dirent の `d_next` は番号 + 1。入りきらない最後の dirent は途中で切る（`bufused == buf_len`。wasi-libc はバッファを広げて読み直す） |
 | `fd_prestat_get`・`fd_prestat_dir_name` | ディレクトリの fd を preopen として答える（下の「preopen」） |
 
