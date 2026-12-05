@@ -11,8 +11,11 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /** ホストのディレクトリのディスク（#52。ADR 0052） */
@@ -28,9 +31,31 @@ class DiskFileSystemTest {
         budget: HostFileBudget = HostFileBudget(8, 16, AtomicInteger()),
     ): DiskFileSystem = DiskFileSystem.open(dir.resolve(name), quota, budget = budget).also { opened += it }
 
+    /** テストで作ったジャンクション。`@TempDir` の後始末がジャンクションの先へ潜らないよう、先にリンクだけを消す */
+    private val junctions = ArrayList<Path>()
+
     @AfterEach
     fun closeAll() {
         for (fs in opened) fs.retire()
+        // ジャンクションの削除（RemoveDirectory）はリンクだけを消し、先は消さない
+        for (j in junctions.asReversed()) Files.deleteIfExists(j)
+    }
+
+    /**
+     * Windows のジャンクション [link] → [target] を作る（#1225。`mklink /J` は管理者権限が要らない）。
+     * 作れないホスト（Windows 以外など）では飛ばす。[target] は `@TempDir` の中にする
+     */
+    private fun junction(link: Path, target: Path) {
+        val made = System.getProperty("os.name").startsWith("Windows") && runCatching {
+            val proc = ProcessBuilder("cmd", "/c", "mklink", "/J", link.toString(), target.toString())
+                .redirectErrorStream(true)
+                .start()
+            proc.inputStream.readAllBytes()
+            proc.waitFor(30, TimeUnit.SECONDS) && proc.exitValue() == 0
+        }.getOrDefault(false)
+        if (made) junctions.add(link)
+        val attrs = if (made) Files.readAttributes(link, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS) else null
+        assumeTrue(attrs != null && attrs.isDirectory && attrs.isOther, "ジャンクションを作れるホストだけ")
     }
 
     private fun p(s: String) = VfsPath.parse(s)
@@ -202,6 +227,84 @@ class DiskFileSystemTest {
         assertTrue(fs.readDirectory(DiskFileSystem.ROOT_NODE).isEmpty())
         errno(Errno.NOENT) { fs.stat(p("/link")) }
         errno(Errno.NOENT) { fs.stat(p("/link/secret")) }
+    }
+
+    @Test
+    fun `ジャンクションは見せず、辿って外へ出られない（#1225）`() {
+        val outside = Files.createDirectories(dir.resolve("outside"))
+        Files.writeString(outside.resolve("secret"), "s")
+        val d = Files.createDirectories(dir.resolve("disk"))
+        junction(d.resolve("j"), outside)
+        val fs = disk()
+        assertTrue(fs.readDirectory(DiskFileSystem.ROOT_NODE).isEmpty())
+        errno(Errno.NOENT) { fs.stat(p("/j")) }
+        errno(Errno.NOENT) { fs.stat(p("/j/secret")) }
+        errno(Errno.NOENT) { fs.createFile(p("/j/x")) }
+        errno(Errno.NOENT) { fs.createDirectory(p("/j/y")) }
+        assertEquals(listOf("secret"), Files.list(outside).use { s -> s.map { it.fileName.toString() }.toList() })
+    }
+
+    @Test
+    fun `マウントのときの数え直しは、ジャンクションの先を数えない（#1225）`() {
+        val outside = Files.createDirectories(dir.resolve("outside"))
+        Files.write(outside.resolve("secret"), ByteArray(500))
+        val d = Files.createDirectories(dir.resolve("disk"))
+        Files.write(d.resolve("ok"), ByteArray(10))
+        junction(d.resolve("j"), outside)
+        val fs = disk()
+        assertEquals(1, fs.usedEntries)
+        assertEquals(10 + DiskFileSystem.ENTRY_COST, fs.usedBytes)
+        assertEquals(visibleUsage(fs), fs.usedEntries to fs.usedBytes)
+    }
+
+    @Test
+    fun `祖先を指すジャンクションがあっても、数え直しは潜り続けない（#1225）`() {
+        val d = Files.createDirectories(dir.resolve("disk"))
+        Files.write(d.resolve("ok"), ByteArray(10))
+        val sub = Files.createDirectories(d.resolve("sub"))
+        junction(sub.resolve("loop"), d)
+        val fs = disk()
+        assertEquals(2, fs.usedEntries)
+        assertEquals(listOf("ok", "sub"), fs.readDirectory(DiskFileSystem.ROOT_NODE).map { it.name }.sorted())
+        assertTrue(fs.readDirectory(fs.stat(p("/sub")).node).isEmpty())
+        assertEquals(emptyList<String>(), fs.consistencyProblemsForTest())
+    }
+
+    @Test
+    fun `ジャンクションの名前への名前の変更は、それを消さずにEXIST（#1225）`() {
+        val outside = Files.createDirectories(dir.resolve("outside"))
+        val d = Files.createDirectories(dir.resolve("disk"))
+        junction(d.resolve("j"), outside)
+        val fs = disk()
+        val node = fs.writeAll("/f", "x")
+        errno(Errno.EXIST) { fs.rename(p("/f"), p("/j")) }
+        assertTrue(Files.readAttributes(d.resolve("j"), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).isOther)
+        assertEquals(node, fs.stat(p("/f")).node)
+        assertEquals(0L, Files.list(outside).use { it.count() })
+    }
+
+    @Test
+    fun `マウント中に外でディレクトリをジャンクションに置き換えたら、そのnodeはSTALE（#1225）`() {
+        val outside = Files.createDirectories(dir.resolve("outside"))
+        Files.writeString(outside.resolve("secret"), "s")
+        val fs = disk()
+        fs.createDirectory(p("/sub"))
+        val node = fs.stat(p("/sub")).node
+        Files.delete(dir.resolve("disk/sub"))
+        junction(dir.resolve("disk/sub"), outside)
+        errno(Errno.STALE) { fs.statNode(node) }
+        errno(Errno.STALE) { fs.readDirectory(node) }
+        errno(Errno.NOENT) { fs.stat(p("/sub/secret")) }
+    }
+
+    @Test
+    fun `ディスクのディレクトリ自身がジャンクションなら、たどって先をディスクにする（#1225。根は対象外）`() {
+        val real = Files.createDirectories(dir.resolve("real"))
+        Files.writeString(real.resolve("a"), "a")
+        junction(dir.resolve("disk"), real)
+        val fs = disk()
+        assertEquals(listOf("a"), fs.readDirectory(DiskFileSystem.ROOT_NODE).map { it.name })
+        assertEquals("a", fs.readAll(fs.stat(p("/a")).node))
     }
 
     @Test
