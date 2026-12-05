@@ -2,6 +2,7 @@ package pro.ikili.kibicomputers.neoforge.input
 
 import net.minecraft.core.BlockPos
 import net.minecraft.core.GlobalPos
+import net.minecraft.network.chat.Component
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.server.level.ServerPlayer
@@ -26,6 +27,8 @@ import java.util.UUID
  *   保留を昇格する）と、入力のたび・tick ごと（[isValid]）に見るので、つながっていない間に開いたセッションも、持ち主のあるケースに
  *   つながったら閉じる。つながっていないキーボードは誰でも開ける（入力の届く先がない）。キーボード自体は持ち主を持たない
  * - 入力のパケットは、そのプレイヤーの開いているセッションからだけ受け付ける（[receive]）。セッションは1人に1つ
+ * - 同じキーボードのセッションを持てるのは、同時に1人だけ（#1200、ADR 0326 の追記）。後から開こうとした人には、使用中と
+ *   actionbar に出して開かない。持ち主が続けられない状態なら（[isValid]）、閉じて譲る。画面は全員に同じものを送る（今のまま）
  * - 距離を外れた・キーボードが壊れた・別のディメンションに移った・ログアウトした、などで閉じる（tick ごとに見る。
  *   開いているセッションは GUI を開いている人の数だけなので、待っているだけのコンピューターには負荷がかからない）
  * - 閉じるときに、押したままのキーの離しを合成してキーボードに配る（イベント `key-released` になる。#326、ADR 0326）。
@@ -52,6 +55,17 @@ object KeyboardSessions {
 
     private var nextId = 1
 
+    /** 他の人が使っているキーボードを開こうとしたときの、actionbar の文言（引数は使っている人の名前） */
+    internal const val IN_USE_KEY = "gui.kibicomputers.keyboard.in_use"
+
+    /**
+     * 使用中の通知を [player] に出す先（#1200）。既定は actionbar。GameTest の偽のプレイヤーは接続を持たないことがあり、
+     * actionbar に出した内容は見えないので、GameTest が差し替えて、拒否のとき通知が出たこととその中身を確かめる
+     */
+    internal var inUseNotifier: (ServerPlayer, Component) -> Unit = { player, message ->
+        if (player.connection != null) player.displayClientMessage(message, true)
+    }
+
     internal fun register() {
         NeoForge.EVENT_BUS.addListener<ServerTickEvent.Post> { tick() }
         NeoForge.EVENT_BUS.addListener<PlayerEvent.PlayerLoggedOutEvent> { event ->
@@ -76,6 +90,7 @@ object KeyboardSessions {
         if (!level.isLoaded(keyboardPos) || !KeyboardInput.canReach(player, keyboardPos)) return null
         val keyboard = level.getBlockEntity(keyboardPos) as? KeyboardBlockEntity ?: return null
         if (keyboard.wiredTo?.mayUse(player, touch = true) == false) return null
+        if (!claimable(player, keyboard)) return null
         val tick = tickOf(player)
         val mine = budgets.getOrPut(player.uuid) { HashMap() }
         mine.values.removeIf { it.available(tick) >= it.capacity }
@@ -90,6 +105,21 @@ object KeyboardSessions {
         val shown = KeyboardInput.connectedScreen(keyboard) ?: screenPos
         send(player, KeyboardOpenPayload(session.id, keyboardPos, Optional.ofNullable(shown)))
         return session
+    }
+
+    /**
+     * [keyboard] のセッションを [player] が持てるか（#1200）。同じキーボードのセッションを持てるのは同時に 1 人だけ。
+     * 別の人が持っていて、続けられる（[isValid]）なら、[player] に使用中と知らせて false を返す。持ち主が続けられない状態
+     * （距離を外れた・権限を失った、など。tick が閉じる前）なら、閉じて譲る。[player] 自身のセッションは [open] の最初に閉じてある
+     */
+    private fun claimable(player: ServerPlayer, keyboard: KeyboardBlockEntity): Boolean {
+        val holder = sessions.values.firstOrNull { it.keyboard === keyboard } ?: return true
+        if (!isValid(holder)) {
+            close(holder.player.uuid, notifyClient = true)
+            return true
+        }
+        inUseNotifier(player, Component.translatable(IN_USE_KEY, holder.player.gameProfile.name))
+        return false
     }
 
     /**
