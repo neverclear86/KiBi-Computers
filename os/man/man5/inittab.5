@@ -13,7 +13,7 @@ inittab - what init starts at boot
 
 init reads `/home/etc/inittab` if it exists, otherwise `/etc/inittab`. `/etc/inittab` is part of the standard OS and cannot be changed; to change what starts, copy it to `/home/etc/inittab` (`mkdir -p /home/etc; cp /etc/inittab /home/etc/inittab`) and edit the copy. The change takes effect the next time the computer starts.
 
-If `/home/etc/inittab` cannot be read, has an error in any line, has neither a `shell` nor a `respawn` entry, or none of its `shell` and `respawn` programs can be started, init writes one warning line (`init: /home/etc/inittab: ...; using /etc/inittab`) and starts from `/etc/inittab`. Nothing from the broken file is kept.
+If `/home/etc/inittab` cannot be read, has an error in any line, has neither a `shell` nor a `respawn` entry, none of its `shell` and `respawn` programs can be started, or they all exit within a second (such as `shell /bin/true`), init writes one warning line (`init: /home/etc/inittab: ...; using /etc/inittab`) and starts from `/etc/inittab`. Nothing from the broken file is kept.
 
 One entry per line. Words are separated by spaces or tabs; there is no quoting. Lines starting with `#` and empty lines are ignored. A path must be absolute.
 

@@ -13,7 +13,7 @@ inittab - init が起動時に動かすもの
 
 init は `/home/etc/inittab` があればそれを、なければ `/etc/inittab` を読みます。`/etc/inittab` は標準 OS の一部で書き換えられません。起動するものを変えるときは、`/home/etc/inittab` に写して（`mkdir -p /home/etc; cp /etc/inittab /home/etc/inittab`）、写しを直します。次にコンピューターを起動したときから効きます。
 
-`/home/etc/inittab` が読めない・どこかの行に誤りがある・`shell` も `respawn` の項目もない・`shell` と `respawn` のプログラムが 1 つも起こせないときは、init は警告を 1 行（`init: /home/etc/inittab: ...; using /etc/inittab`）書いて、`/etc/inittab` で起こします。壊れたファイルの内容は何も残しません。
+`/home/etc/inittab` が読めない・どこかの行に誤りがある・`shell` も `respawn` の項目もない・`shell` と `respawn` のプログラムが 1 つも起こせない・全部が 1 秒未満で終わる（`shell /bin/true` など）ときは、init は警告を 1 行（`init: /home/etc/inittab: ...; using /etc/inittab`）書いて、`/etc/inittab` で起こします。壊れたファイルの内容は何も残しません。
 
 1 行に 1 項目を書きます。語は空白かタブで区切り、引用符は使えません。`#` で始まる行と空行は飛ばします。パスは絶対パスで書きます。
 

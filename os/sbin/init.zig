@@ -2,7 +2,8 @@
 //!
 //! 1. `/home/etc/inittab`（利用者の設定。HDD。#1186）があればそれを、なければ `/etc/inittab` を読む（それもなければ既定。
 //!    書式は下と docs/adr/0100-sbin-init.md）。利用者の設定が読めない・書式の誤りがある・`shell` も `respawn` もない・
-//!    起こした `shell`・`respawn` が 1 つも動かない（起こせない）ときは、警告を 1 行書いて `/etc/inittab` で起こし直す（救出）
+//!    起こした `shell`・`respawn` が 1 つも動かない（起こせない）か、全部が 1 秒未満で終わったときは、警告を 1 行書いて
+//!    `/etc/inittab` で起こし直す（救出）
 //! 2. `run` の行を書いた順に、1つずつ終わるまで待って動かす（起動時の準備）
 //! 3. `daemon`・`respawn` の行を後ろで起こす（標準入力は渡さない。出力はコンソール）
 //! 4. コンソールの TTY を初期化して（cooked に戻す）、`shell` の行のシェルをログインなしで前景に起こす。
@@ -62,6 +63,8 @@ const Entry = struct {
     started_ns: u64 = 0,
     /// 起こし直す時刻。null なら予定なし
     restart_at: ?u64 = null,
+    /// 最後の終わり方が [MIN_UPTIME_NS] より短かったか（利用者の設定の救出に使う。#1186）
+    quick_exit: bool = false,
 };
 
 var conf_buf: [MAX_CONF]u8 = undefined;
@@ -176,9 +179,21 @@ fn hasKeeper(running: bool) bool {
     return false;
 }
 
-/// 利用者の設定で起こした `shell`・`respawn` が 1 つも動かない（プログラムがない、など）とき、
+/// 利用者の設定の救出が要るか。`shell`・`respawn` が 1 つも動いておらず、起こし直す予定のものも、
+/// 直前に 1 秒未満で終わったものだけのとき（`shell /bin/true` のような設定）。
+/// 1 秒以上動いてから終わったものが 1 つでもあれば、普通に終わっただけなので救出しない
+fn needsRescue() bool {
+    for (entries[0..entries_len]) |e| {
+        if (e.kind != .shell and e.kind != .respawn) continue;
+        if (e.child != null) return false;
+        if (e.restart_at != null and !e.quick_exit) return false;
+    }
+    return true;
+}
+
+/// 利用者の設定で起こした `shell`・`respawn` が 1 つも動かない（プログラムがない・全部がすぐ終わる、など）とき、
 /// 動いている子を止めて、`/etc/inittab` で起こし直す
-fn rescue() void {
+fn rescue(reason: []const u8) void {
     for (entries[0..entries_len]) |*e| {
         if (e.child) |c| {
             c.kill(.kill) catch {};
@@ -186,7 +201,7 @@ fn rescue() void {
             e.child = null;
         }
     }
-    rescueWarn(0, "nothing could be started");
+    rescueWarn(0, reason);
     resetConfig();
     loadSystemConfig();
     startAll();
@@ -433,8 +448,11 @@ fn supervise() u8 {
     var subs: [MAX_ENTRIES + 1]wasi.Subscription = undefined;
     var events: [MAX_ENTRIES + 1]wasi.Event = undefined;
     while (true) {
-        // 利用者の設定の `shell`・`respawn` が 1 つも動かない（起こせない）なら、`/etc/inittab` で起こし直す（1 回だけ）
-        if (user_config and !hasKeeper(true)) rescue();
+        // 利用者の設定の `shell`・`respawn` が 1 つも動かない（起こせない・全部がすぐ終わる）なら、
+        // `/etc/inittab` で起こし直す（1 回だけ）
+        if (user_config and needsRescue()) {
+            rescue(if (hasKeeper(true)) "everything exited at once" else "nothing could be started");
+        }
         const now = monotonic();
         for (entries[0..entries_len]) |*e| {
             if (e.restart_at) |at| if (at <= now) start(e, now);
@@ -493,7 +511,8 @@ fn reap(e: *Entry, now: u64) void {
     // マシンの停止・再起動で止められたときは起こし直さない
     if (status == .killed and status.killed == null) return;
     if (e.kind == .shell or e.kind == .respawn) {
-        e.restart_at = if (now -| e.started_ns < MIN_UPTIME_NS) now + RESPAWN_DELAY_NS else now;
+        e.quick_exit = now -| e.started_ns < MIN_UPTIME_NS;
+        e.restart_at = if (e.quick_exit) now + RESPAWN_DELAY_NS else now;
     }
 }
 
