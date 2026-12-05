@@ -2848,7 +2848,7 @@ public class Machine private constructor(
                 crashCause = crash
                 // 理由は画面にも書く（#1197）。細部（原因の例外）はサーバーのログに出るので、ここは短い英語の1行にする。
                 // 状態の知らせ（ケースがマシンを外す）より前に積むので、外される前に画面に届く
-                writeConsoleLine(CRASH_NOTICE)
+                writeConsoleLineForced(CRASH_NOTICE)
                 setStateLocked(MachineState.CRASHED, crash)
             }
         } else if (stateValue == MachineState.RUNNING) {
@@ -3995,6 +3995,15 @@ public class Machine private constructor(
         writeConsole((line + "\n").toByteArray(Charsets.UTF_8))
     }
 
+    /**
+     * 止まる理由の1行を、配っていない分の上限（[MachineConfig.maxPendingConsoleBytes]）に関わらず積む（#1197）。
+     * 上限を超えて出力している台が CRASHED になっても、理由を捨てないため。1台につき1回・短い1行だけなので、上限を超えるのはその分だけ
+     */
+    private fun writeConsoleLineForced(line: String) {
+        val bytes = "$line\n".toByteArray(Charsets.UTF_8)
+        postConsole(nlToCrNl(bytes, 0, bytes.size), force = true)
+    }
+
     private fun setStateLocked(state: MachineState, cause: Throwable?) {
         if (stateValue == state) return
         stateValue = state
@@ -4022,12 +4031,13 @@ public class Machine private constructor(
     }
 
     /** LF を CR LF にした [bytes] を通知の列に積む（上限を超える分は捨てる） */
-    private fun postConsole(bytes: ByteArray): Boolean = lock.withLockValue {
+    private fun postConsole(bytes: ByteArray, force: Boolean = false): Boolean = lock.withLockValue {
         val length = bytes.size
         var accepted: Int
         while (true) {
             val pending = pendingConsoleBytes.get()
-            accepted = (config.maxPendingConsoleBytes - pending).coerceIn(0, length.toLong()).toInt()
+            // force は上限を見ない（writeConsoleLineForced）
+            accepted = if (force) length else (config.maxPendingConsoleBytes - pending).coerceIn(0, length.toLong()).toInt()
             if (accepted == 0 || pendingConsoleBytes.compareAndSet(pending, pending + accepted)) break
         }
         if (accepted < length) droppedConsoleBytes.addAndGet((length - accepted).toLong())

@@ -237,10 +237,16 @@ class ComputerCaseTest {
         DiskSnapshot.of(ids.associateWith { ResolvedDisk(dir.resolve(it), 1L shl 20, 64) })
 
     /** ディスク [ids] を挿して電源を入れ、init（kibi-power-wasi の hold）を disk-a から起動して動くまで待つ */
-    private fun bootedCase(case: ComputerCase<String>, parts: InstalledParts, vararg ids: String, mode: String = "hold"): Machine {
+    private fun bootedCase(
+        case: ComputerCase<String>,
+        parts: InstalledParts,
+        vararg ids: String,
+        mode: String = "hold",
+        machineConfig: MachineConfig = config,
+    ): Machine {
         powerInitDisk("disk-a", mode)
         val env = MachineEnvironment.builder().disks(snapshotOf(*ids)).build()
-        assertEquals(ComputerStatus.RUNNING, case.turnOn(manager, "a", parts, true, config, env))
+        assertEquals(ComputerStatus.RUNNING, case.turnOn(manager, "a", parts, true, machineConfig, env))
         val machine = case.machine!!
         assertTrue(machine.boot(BootConfig.builder().addBootDisk("disk-a").build()))
         if (mode == "hold") tickUntil("起動しない") { machine.state == MachineState.RUNNING && !machine.isBooting }
@@ -642,6 +648,31 @@ class ComputerCaseTest {
         tickUntil("マシンが外れない: ${case.status}") { case.status == ComputerStatus.ERROR }
         assertEquals(ComputerError.CRASHED, case.error)
         assertNull(case.machine)
+    }
+
+    @Test
+    fun `知らせの前にそろえて外す台も、外す前に画面へ理由が届く`() {
+        val events = Consoles()
+        val case = ComputerCase<String>(CaseTier.BASIC, events)
+        val machine = bootedCase(case, withDisk(case.tier), "disk-a")
+        crash(machine)
+        // tick を回さずにそろえる（アンロード・サーバーの停止の経路）。外した後は届かないので、外す前に届いていなければならない
+        assertTrue(case.settleStoppedMachine())
+        assertNull(case.machine)
+        assertTrue(events.text.contains("kibi: kernel panic"), "画面に理由が出ない: ${events.text}")
+    }
+
+    @Test
+    fun `配っていない出力が上限に達していても、CRASHEDの理由は捨てない`() {
+        val events = Consoles()
+        val case = ComputerCase<String>(CaseTier.BASIC, events)
+        val tiny = config.toBuilder().maxPendingConsoleBytes(1).build()
+        val machine = bootedCase(case, withDisk(case.tier), "disk-a", machineConfig = tiny)
+        // 上限まで詰める（超える分は捨てられる）
+        machine.writeConsoleLine("x".repeat(100))
+        crash(machine)
+        assertTrue(case.settleStoppedMachine())
+        assertTrue(events.text.contains("kibi: kernel panic"), "上限で理由が捨てられた: ${events.text}")
     }
 
     @Test
