@@ -26,9 +26,14 @@ Built-in commands: `:` `.` `eval` `exec` `exit` `export` `readonly` `return` `se
 
 ## ENVIRONMENT
 
-- `PATH`: where commands are looked up (default `/bin:/sbin`)
+- `PATH`: where commands are looked up (default `/bin:/sbin:/home/bin`; put your own commands in `/home/bin`)
 - `HOME`: the directory for `cd` without an argument
 - `PWD`: the working directory
+
+## FILES
+
+- `~/.profile`: read when the shell starts interactively, as if by `. ~/.profile`; for example `export LANG=C`. A missing file is fine, and an error in it does not stop the shell. It is not read by `sh -c` or by scripts.
+- `~/.sh_history`: the command history (`HISTFILE`)
 
 ## SEE ALSO
 

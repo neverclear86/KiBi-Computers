@@ -16,7 +16,7 @@
 ## inittab の書式
 
 ```
-env NAME=VALUE        子に渡す環境変数を足す・置き換える（既定は PATH=/bin:/sbin、HOME=/）
+env NAME=VALUE        子に渡す環境変数を足す・置き換える（既定は PATH=/bin:/sbin:/home/bin、HOME=/）
 run PATH [ARGS...]    起動時に、書いた順に 1 つずつ、終わるまで待って動かす
 daemon PATH [ARGS...] 後ろで 1 回起こす
 respawn PATH [ARGS...] 後ろで起こし、終わったら起こし直す
@@ -40,7 +40,7 @@ shell PATH [ARGS...]  コンソールのシェル（1 つだけ）。前景で�
 | `respawn` | なし（閉じる） | コンソール | ならない | 起こし直す |
 | `shell` | コンソール | コンソール | その子 | 起こし直す |
 
-- 子の cwd は `/`。ただし `shell` の子（ログインシェル）は `HOME`（絶対パスのディレクトリでなければ `/`。起こすたびに見る。#486）、環境変数は `env` の行と既定（`PATH=/bin:/sbin`・`HOME=/`。カーネルが init に `LANG` を渡したら、それも既定に入れる。#661、ADR 0661。init 自身の環境変数のうち子に渡すのは `LANG` だけで、空なら渡さない。`env LANG=` の行が後から勝つ）。根の preopen（fd 3）は渡す（`kibi` の既定）
+- 子の cwd は `/`。ただし `shell` の子（ログインシェル）は `HOME`（絶対パスのディレクトリでなければ `/`。起こすたびに見る。#486）、環境変数は `env` の行と既定（`PATH=/bin:/sbin:/home/bin`・`HOME=/`。カーネルが init に `LANG` を渡したら、それも既定に入れる。#661、ADR 0661。init 自身の環境変数のうち子に渡すのは `LANG` だけで、空なら渡さない。`env LANG=` の行が後から勝つ）。根の preopen（fd 3）は渡す（`kibi` の既定）
 - TTY の初期化: `run`・`shell` を起こす前と、`shell` が終わった後に、コンソールを cooked（`tty.Mode.cooked`）に戻し、前景を 0 にする。前のシェルが raw のまま落ちても、次のシェルは cooked で始まる。起動のたびにも行う（コンソールの TTY は再起動をまたいで残る。ADR 0049）
 - 前景は子を作ってから設定するので、子の最初の一瞬は前景でないことがある（シェルは前景を確かめてから待てばよい）
 - 起こし直し: 起こしてから 1 秒未満で終わった子は、1 秒おいてから起こし直す（すぐ落ちる子で回り続けないため。仮の値）。待つ間は `poll_oneoff` の時計で待つ（待機点）
@@ -50,6 +50,21 @@ shell PATH [ARGS...]  コンソールのシェル（1 つだけ）。前景で�
 - 動いている子も起こし直す予定もなくなったら、`init: nothing left to run` を書いて 0 で終わる（カーネルがマシンを止め、`kibi: init exited with code 0` を書く）
 
 メッセージは英語の固定の 1 行で、標準エラー出力（コンソール）に書く（カーネルのメッセージ ADR 0049 に合わせた）。
+
+## 追記（#1186）: 利用者の設定 `/home/etc/inittab` と救出
+
+- init は `/home/etc/inittab`（HDD の `/home`）があればそれを、なければ（`NOENT`・`NOTDIR`）`/etc/inittab` を読む。書式と上限は同じ。
+  利用者の設定の `env` の既定は init の既定（`HOME=/`）で、`/etc/inittab` の `env HOME=/home` は引き継がない（書き足す）。
+- **救出**: 利用者の設定が次のどれかなら、`init: /home/etc/inittab[:<行>]: <理由>; using /etc/inittab` を **1 行**書いて、環境変数も項目も捨てて `/etc/inittab` で（それもなければ既定で）起こし直す。
+  - 読めない（`FBIG` を含む errno の名前が理由）
+  - 書式の誤りが 1 つでもある（最初の誤りの行と理由。通常の警告は書かない）
+  - `shell` も `respawn` もない（`no shell or respawn entry`。動かすものがない）
+  - 起こした `shell`・`respawn` が 1 つも動かない（プログラムがない、など。`nothing could be started`。起こした `daemon` は止める）。
+    これだけは、起こしてみないと分からないので、最初の待ちの前（と、あとで `shell`・`respawn` が起こせなくなったとき）に見る。1 回だけ
+  - 起こした `shell`・`respawn` が全部、10 秒未満（`RESCUE_UPTIME`。子の読み込みが終わって spawn が返ってから数える）で終わった（`shell /bin/true` など。`everything exited at once`）。
+    1 つでも 10 秒以上動いてから終わったもの・動き続けているものがあれば救出しない。シェルは入力を待つので、すぐ終わるのは普通の使い方ではない。起こし直しの間隔の `MIN_UPTIME`（1 秒）より長くとるのは、負荷の高いサーバーで子の起動・終わりが 1 秒を超えても `shell /bin/true` を取りこぼさないため（壁時計に頼るので、余裕を大きくとる）
+- 救出のあとは `/etc/inittab` の項目だけで動く（救出は 1 回。`/etc/inittab` の誤りは、これまでどおりの警告と既定）。
+- 確かめ方: `InitTest`（利用者の設定が先・なければ黙って `/etc/inittab`・上の各救出・env を捨てる・既定の `PATH`）。
 
 ## 今の制限
 

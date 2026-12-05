@@ -601,7 +601,7 @@ pub fn findProgram(name: []const u8, buf: []u8) ?[]const u8 {
     if (util.indexOf(name, '/') != null) {
         return fs.absolute(buf, name) catch null;
     }
-    const path = vars.get("PATH") orelse "/bin:/sbin";
+    const path = vars.get("PATH") orelse kibi.cli.DEFAULT_PATH;
     var rest = path;
     while (true) {
         const end = util.indexOf(rest, ':') orelse rest.len;

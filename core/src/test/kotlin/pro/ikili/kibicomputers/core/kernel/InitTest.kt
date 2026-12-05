@@ -250,6 +250,133 @@ class InitTest {
     }
 
     @Test
+    fun `子の既定のPATHの最後に利用者のコマンドの置き場home_binがあり、同梱のinittabも同じ`() {
+        val given = boot(mapOf("/bin/initprobe" to probe, inittab("run /bin/initprobe dflt path"))) { l -> l.any { it.startsWith("dflt ") } }
+        assertTrue(given.any { it.endsWith(" PATH=/bin:/sbin:/home/bin") && it.startsWith("dflt ") }, given.toString())
+        assertTrue(imageFile("/etc/inittab").toString(Charsets.UTF_8).lines().contains("env PATH=/bin:/sbin:/home/bin"))
+    }
+
+    private val userDirs = listOf("/home", "/home/etc")
+
+    @Test
+    fun `home_etc_inittabがあれば、etc_inittabより先にそれを読む（S2）`() {
+        val lines = boot(
+            mapOf(
+                "/bin/initprobe" to probe,
+                "/etc/inittab" to "env FOO=system\nshell /bin/initprobe system\n".toByteArray(),
+                // forever: すぐ終わるシェルは救出される（下のテスト）ので、動き続けさせる
+                "/home/etc/inittab" to "env FOO=user\nshell /bin/initprobe user forever\n".toByteArray(),
+            ),
+            dirs = userDirs,
+        ) { l -> l.any { it.startsWith("user ") } }
+        assertTrue("user fg=self stdin=tty mode=cooked FOO=user HOME=/ args=3 cwd=/" in lines, lines.toString())
+        assertTrue(lines.none { it.startsWith("system ") || it.startsWith("init: ") }, lines.toString())
+    }
+
+    @Test
+    fun `home_etc_inittabがなければ、home_etcのディレクトリがなくても何も言わずにetc_inittabで起きる`() {
+        val tab = "shell /bin/initprobe system\n".toByteArray()
+        for (dirs in listOf(emptyList(), listOf("/home"), userDirs)) {
+            val lines = boot(mapOf("/bin/initprobe" to probe, "/etc/inittab" to tab), dirs = dirs) { l -> l.any { it.startsWith("system ") } }
+            assertTrue(lines.none { it.startsWith("init: ") }, "$dirs: $lines")
+        }
+    }
+
+    @Test
+    fun `利用者のinittabが使えなければ、警告を1行だけ書いて、環境変数も捨ててetc_inittabで起こし直す`() {
+        // 使えない理由ごとに、1 行の警告（その理由） → /etc/inittab の shell（/bin/sh）が起きる
+        val cases = listOf(
+            // 書式の誤り（最初の誤りの行を書く。env も捨てる）
+            "env FOO=user\nshell /bin/initprobe user\nbogus x\n" to "init: /home/etc/inittab:3: unknown entry; using /etc/inittab",
+            // shell も respawn もない（何も動かさない）
+            "env FOO=user\nrun /bin/initprobe user\ndaemon /bin/initprobe user forever\n" to
+                "init: /home/etc/inittab: no shell or respawn entry; using /etc/inittab",
+            // 起こせない（プログラムがない）。先に起こした daemon は止める
+            "env FOO=user\ndaemon /bin/initprobe d forever\nshell /bin/missing\n" to
+                "init: /home/etc/inittab: nothing could be started; using /etc/inittab",
+        )
+        for ((text, warning) in cases) {
+            val lines = boot(
+                mapOf("/bin/initprobe" to probe, "/bin/sh" to probe, "/etc/inittab" to imageFile("/etc/inittab"), "/home/etc/inittab" to text.toByteArray()),
+                dirs = userDirs,
+            ) { l -> l.any { it.startsWith("sh ") } }
+            assertEquals(1, lines.count { it.startsWith("init: /home/etc/inittab") }, lines.toString())
+            assertTrue(warning in lines, lines.toString())
+            // 利用者の env（FOO=user）は残らない。/etc/inittab の HOME=/home
+            assertTrue("sh fg=self stdin=tty mode=cooked FOO=(none) HOME=/home args=1 cwd=/home" in lines, lines.toString())
+            assertTrue(lines.none { it.startsWith("user ") }, lines.toString())
+        }
+    }
+
+    @Test
+    fun `利用者のinittabのshellもrespawnも10秒未満で全部終わるなら、警告を1行書いてetc_inittabで起こし直す`() {
+        val cases = listOf(
+            "env FOO=user\nshell /bin/initprobe user\n",
+            "env FOO=user\nshell /bin/initprobe user 1\nrespawn /bin/initprobe again\n",
+        )
+        for (text in cases) {
+            val lines = boot(
+                mapOf("/bin/initprobe" to probe, "/bin/sh" to probe, "/etc/inittab" to imageFile("/etc/inittab"), "/home/etc/inittab" to text.toByteArray()),
+                dirs = userDirs,
+            ) { l -> l.any { it.startsWith("sh ") } }
+            assertEquals(1, lines.count { it.startsWith("init: /home/etc/inittab") }, lines.toString())
+            val warning = lines.indexOf("init: /home/etc/inittab: everything exited at once; using /etc/inittab")
+            assertTrue(warning >= 0, lines.toString())
+            // 利用者の設定のシェルは救出の前に起き、救出のあとは起きず、env も残らない。
+            // 救出までに何回起き直したか（子の終わる早さ次第）は問わない
+            assertTrue(lines.subList(0, warning).any { it.startsWith("user ") }, lines.toString())
+            assertTrue(lines.subList(warning, lines.size).none { it.startsWith("user ") || it.startsWith("again ") }, lines.toString())
+            assertTrue("sh fg=self stdin=tty mode=cooked FOO=(none) HOME=/home args=1 cwd=/home" in lines, lines.toString())
+        }
+    }
+
+    @Test
+    fun `利用者のinittabの動き続けるrespawnがあれば、シェルがすぐ終わっても救出しない`() {
+        val lines = boot(
+            mapOf(
+                "/bin/initprobe" to probe,
+                "/etc/inittab" to "shell /bin/initprobe system\n".toByteArray(),
+                "/home/etc/inittab" to "shell /bin/initprobe user\nrespawn /bin/initprobe loop forever\n".toByteArray(),
+            ),
+            dirs = userDirs,
+        ) { l ->
+            // シェルの 2 回目の行まで待つ: init がシェルの終わりを受け取り、救出の要否を決めたあとで起こし直したことになる。
+            // 誤って救出したら system の行が出るので、そこでも止めて下で落とす
+            l.any { it.startsWith("system ") } || (l.any { it.startsWith("loop ") } && l.count { it.startsWith("user ") } >= 2)
+        }
+        assertTrue(lines.none { it.startsWith("init: ") || it.startsWith("system ") }, lines.toString())
+        assertTrue(lines.count { it.startsWith("user ") } >= 2, lines.toString())
+    }
+
+    @Test
+    fun `利用者のinittabが読めない（ディレクトリ）か大きすぎるときも、警告を1行書いてetc_inittabで起きる（S3）`() {
+        val big = "# " + "x".repeat(MAX_CONF) + "\nshell /bin/initprobe big\n"
+        val cases = listOf(
+            mapOf<String, ByteArray>() to userDirs + "/home/etc/inittab",
+            mapOf("/home/etc/inittab" to big.toByteArray()) to userDirs,
+        )
+        for ((files, dirs) in cases) {
+            val lines = boot(
+                files + mapOf("/bin/initprobe" to probe, "/bin/sh" to probe, "/etc/inittab" to "shell /bin/sh\n".toByteArray()),
+                dirs = dirs,
+            ) { l -> l.any { it.startsWith("sh ") } }
+            val warnings = lines.filter { it.startsWith("init: /home/etc/inittab: ") }
+            assertEquals(1, warnings.size, lines.toString())
+            assertTrue(warnings[0].endsWith("; using /etc/inittab"), lines.toString())
+            assertTrue(lines.none { it.startsWith("big ") }, lines.toString())
+        }
+    }
+
+    @Test
+    fun `利用者のinittabのshellを持たないrespawnだけでも動かす子があれば、救出しない`() {
+        val lines = boot(
+            mapOf("/bin/initprobe" to probe, "/etc/inittab" to "shell /bin/initprobe system\n".toByteArray(), "/home/etc/inittab" to "respawn /bin/initprobe loop forever\n".toByteArray()),
+            dirs = userDirs,
+        ) { l -> l.any { it.startsWith("loop ") } }
+        assertTrue(lines.none { it.startsWith("init: ") || it.startsWith("system ") }, lines.toString())
+    }
+
+    @Test
     fun `動かす子がなくなったらinitは終わり、マシンが止まる`() {
         val lines = boot(mapOf("/bin/initprobe" to probe, inittab("run /bin/initprobe only"))) { l ->
             l.any { it.startsWith("kibi: init exited") }

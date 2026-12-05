@@ -6,9 +6,14 @@ inittab - what init starts at boot
 
 ## SYNOPSIS
 
+    /home/etc/inittab
     /etc/inittab
 
 ## DESCRIPTION
+
+init reads `/home/etc/inittab` if it exists, otherwise `/etc/inittab`. `/etc/inittab` is part of the standard OS and cannot be changed; to change what starts, copy it to `/home/etc/inittab` (`mkdir -p /home/etc; cp /etc/inittab /home/etc/inittab`) and edit the copy. The change takes effect the next time the computer starts.
+
+If `/home/etc/inittab` cannot be read, has an error in any line, has neither a `shell` nor a `respawn` entry, none of its `shell` and `respawn` programs can be started, or they all exit within 10 seconds (such as `shell /bin/true`), init writes one warning line (`init: /home/etc/inittab: ...; using /etc/inittab`) and starts from `/etc/inittab`. Nothing from the broken file is kept.
 
 One entry per line. Words are separated by spaces or tabs; there is no quoting. Lines starting with `#` and empty lines are ignored. A path must be absolute.
 
@@ -20,6 +25,8 @@ One entry per line. Words are separated by spaces or tabs; there is no quoting. 
 - `respawn PATH [ARGS...]`: start in the background and restart it when it ends
 - `shell PATH [ARGS...]`: the console shell (only one)
 
+Without `env`, programs get `PATH=/bin:/sbin:/home/bin` and `HOME=/`. `/etc/inittab` sets `HOME=/home`; keep that line in your copy so that `~` is on the hard disk. Put your own commands in `/home/bin`.
+
 ## EXAMPLES
 
 `LANG` defaults to the language of the player who turned the computer on. Show manual pages in Japanese regardless:
@@ -30,6 +37,8 @@ Always show English:
 
     env LANG=C
 
+(`sh` also reads `~/.profile`, so `export LANG=C` there works too.)
+
 ## SEE ALSO
 
-init(8), man(1)
+init(8), sh(1), man(1)
