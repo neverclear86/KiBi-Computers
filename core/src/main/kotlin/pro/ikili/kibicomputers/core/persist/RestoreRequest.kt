@@ -57,8 +57,11 @@ public enum class RestoreOutcome {
     RESTORED,
 
     /**
-     * 戻せなかった（カーネルの表は空のまま）。マシンは「冷えた起動待ち」で、[Machine.coldBootAfterRestore] で
-     * [RestoreRequest.bootConfig] の起動を始める
+     * 戻せなかった（カーネルの表は空のまま）。[Machine.restore] の経路で戻せなかったときは、マシンは「冷えた起動待ち」で、
+     * [Machine.coldBootAfterRestore] で [RestoreRequest.bootConfig] の起動を始める。保存元のない冷えた起動と、
+     * [Machine.restore] が受け付けなかったとき（#1221）は、冷えた起動待ちを立てずに、
+     * [pro.ikili.kibicomputers.core.computer.ComputerCase.startRestore] が `boot` を受け付けさせた後でこれを知らせる
+     * （[Machine.coldBootAfterRestore] は `false` を返すだけ）
      */
     COLD_BOOT,
 
@@ -111,7 +114,11 @@ public enum class ColdBootCause {
     /** RAM が足りない（区画・テーブル・`/tmp`。プロセス・マシン・サーバー全体の RAM の勘定が確保を断った） */
     NO_MEMORY,
 
-    /** そのほかの失敗（インスタンスを作り直せない（状態が合わない・start 関数を持つ・リンクできない）、内部の例外） */
+    /**
+     * そのほかの失敗（インスタンスを作り直せない（状態が合わない・start 関数を持つ・リンクできない）、内部の例外）。
+     * [Machine.restore] が復元を受け付けなかった（スケジューラが閉じた・マシンがもう動いているなど）ときも、
+     * [pro.ikili.kibicomputers.core.computer.ComputerCase.startRestore] がこの理由で知らせる（#1221）
+     */
     RESTORE_FAILED,
 
     /**

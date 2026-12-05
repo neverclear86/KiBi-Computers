@@ -288,6 +288,12 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
     }
 
     /**
+     * [startRestore] が保存元のあるマシンの [Machine.restore] を呼ぶ直前に呼ぶ（テスト用。#1221）。
+     * 受け付けられない状況（マシンを閉じるなど）を決まった順で作り、`RESTORE_FAILED` の知らせを確かめる。普段は `null`
+     */
+    internal var beforeRestoreRequest: ((Machine) -> Unit)? = null
+
+    /**
      * 復元を始める（#85、ADR 0085）。[beginRestore] で順番待ちでなければ何もしない。部品・電力・マシンを [turnOn] と同じに確かめて
      * マシンを作り、[source] があれば [Machine.restore] で戻す。終わったら（戻せた・冷えた起動にする）メインスレッドで、まだこのケースの
      * 今のマシンなら [onReady] を呼び（デバイスをつなぐ）、戻せたらまだ実行していないデバイスの呼び出しを回し直し、冷えた起動なら
@@ -350,9 +356,11 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
         }
         val cause = when {
             source == null -> coldStartCause
-            machine.restore(RestoreRequest(source, bootConfig, listener)) -> null
-            // 受け付けられなかった（スケジューラが閉じたときなど）
-            else -> ColdBootCause.RESTORE_FAILED
+            else -> {
+                beforeRestoreRequest?.invoke(machine)
+                // 受け付けられなかった（スケジューラが閉じたときなど）なら RESTORE_FAILED
+                if (machine.restore(RestoreRequest(source, bootConfig, listener))) null else ColdBootCause.RESTORE_FAILED
+            }
         }
         if (cause != null) {
             // 保存元のない冷えた起動（#1221）: 復元の経路（E24）と同じ順に onReady → 起動 → finished。どれかが投げても

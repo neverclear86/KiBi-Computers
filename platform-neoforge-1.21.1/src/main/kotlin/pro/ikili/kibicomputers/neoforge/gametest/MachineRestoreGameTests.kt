@@ -1102,6 +1102,36 @@ object MachineRestoreGameTests {
     }
 
     /**
+     * ID のない台の冷えた起動（#1221）: 電源が入っていたのに ID がない台は、`startRestore` の中で `NO_IDENTITY` の冷えた起動として
+     * 同期で知らせる（`lastRestoreOutcome`・`lastColdBootCause`）。保存元は作らず、マシンは作ってつなぐ。
+     * 置いたばかりの台は ID を持たないので、`startRestore` を直に呼べば通る
+     */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY)
+    fun coldBootsWithoutIdentityReportsNoIdentity(helper: GameTestHelper) {
+        helper.setBlock(CASE, KiBiBlocks.CASES.getValue(CaseTier.BASIC).get().defaultBlockState())
+        val be = helper.getBlockEntity(CASE) as CaseBlockEntity
+        installRequired(be)
+        be.computer.loadPoweredOn(true)
+        helper.assertTrue(be.computer.beginRestore(), "a powered-on case should wait for a restore")
+        helper.assertTrue(be.currentIdentity == null, "a fresh case should have no identity but had ${be.currentIdentity}")
+        val before = RestoreStats.now()
+        be.startRestore(false)
+        val after = RestoreStats.now()
+        helper.assertTrue(be.lastRestoreSource == null, "no identity should not make a restore source but was ${be.lastRestoreSource}")
+        helper.assertTrue(
+            be.lastRestoreOutcome == RestoreOutcome.COLD_BOOT && be.lastColdBootCause == ColdBootCause.NO_IDENTITY,
+            "no identity should report COLD_BOOT (NO_IDENTITY) but was ${be.lastRestoreOutcome} (${be.lastColdBootCause})",
+        )
+        helper.assertTrue(after.fallbacks > before.fallbacks, "the cold boot should be counted as a fallback: before $before, after $after")
+        val machine = be.computer.machine
+        helper.assertTrue(machine != null && be.wiring.connectedMachine === machine, "the machine should be created and wired: ${be.computer}")
+        be.pressPowerButton()
+        helper.setBlock(CASE, Blocks.AIR)
+        helper.succeed()
+    }
+
+    /**
      * 復元の用意が投げた台（#808）: `startRestore` の前の用意（設定・ディスク・保存元）が投げても、順番待ちのまま RUNNING と表示し続けず、
      * ERROR（UNAVAILABLE）にして順番待ちを抜ける。`PoweredOn` は残し（次の読み込みで復元し直す）、つなぎは外れ、例外は呼び手
      * （`RestoreQueue`）に返る。マシンは作らない

@@ -309,6 +309,51 @@ class ComputerCaseRestoreStepsTest {
         }
     }
 
+    @Test
+    fun `保存元があってもrestoreが断ったら、同期でonReady、起動、RESTORE_FAILEDのfinishedを1回だけ届ける`() = timeout(limit) {
+        val manager = newManager()
+        try {
+            val case = ComputerCase<String>(CaseTier.BASIC)
+            case.loadPoweredOn(true)
+            assertTrue(case.beginRestore())
+            val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+            val identity = store.assignNewId(owner)!!
+            val boot = BootConfig.builder().addBootDisk("none").build()
+            val taken = BootConfig.builder().addBootDisk("taken").build()
+            // restore の直前に別の起動を受け付けさせて、restore を断らせる（起動中のマシンは戻さない）
+            case.beforeRestoreRequest = { machine -> assertTrue(machine.boot(taken), "先の起動は受け付ける") }
+            val events = ArrayList<String>()
+            val finished = ArrayList<Pair<RestoreOutcome, ColdBootCause?>>()
+            val status = case.startRestore(
+                manager, "a", required(case.tier), true, config, MachineEnvironment.DEFAULT, boot,
+                RestoreSource(store, identity.id, 3), null,
+                RestoreReady {
+                    events += "ready"
+                },
+                RestoreListener { _, outcome, cause ->
+                    events += "finished"
+                    finished += outcome to cause
+                },
+            )
+            val machine = case.machine!!
+            // 同期で届く（tick しなくてよい）。onReady が先、知らせは 1 回だけ、理由は RESTORE_FAILED
+            assertEquals(listOf("ready", "finished"), events)
+            assertEquals(listOf(RestoreOutcome.COLD_BOOT to ColdBootCause.RESTORE_FAILED), finished)
+            assertEquals(ComputerStatus.RUNNING, status)
+            assertFalse(case.isRestorePending)
+            assertTrue(case.poweredOn)
+            // 先の起動のまま。冷えた起動待ちは立てない（coldBootAfterRestore は何もしない）
+            assertTrue(machine.lastBootConfig === taken, "restore が断ったので、あとの boot も先の起動を上書きしない")
+            assertFalse(machine.coldBootAfterRestore())
+            // もう tick しても、同じ知らせは届かない
+            repeat(5) { manager.tick() }
+            assertEquals(2, events.size)
+            case.turnOff()
+        } finally {
+            manager.shutdownInCleanup()
+        }
+    }
+
     private class TestDevice : Device {
         /** `d` を実行した回数 */
         val calls = AtomicInteger()
