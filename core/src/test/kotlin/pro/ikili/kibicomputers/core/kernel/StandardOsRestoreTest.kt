@@ -14,8 +14,12 @@ import pro.ikili.kibicomputers.core.kernel.boot.BootVolumeOpener
 import pro.ikili.kibicomputers.core.kernel.event.EventFilter
 import pro.ikili.kibicomputers.core.kernel.event.EventLimits
 import pro.ikili.kibicomputers.core.kernel.event.EventQueue
+import pro.ikili.kibicomputers.core.kernel.event.EventValue
+import pro.ikili.kibicomputers.core.kernel.event.KernelEvent
+import pro.ikili.kibicomputers.core.kernel.event.RestoreEvents
 import pro.ikili.kibicomputers.core.kernel.fd.FdTable
 import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
+import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
 import pro.ikili.kibicomputers.core.kernel.tty.Tty
@@ -24,10 +28,12 @@ import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
+import pro.ikili.kibicomputers.core.persist.FullSaveRule
 import pro.ikili.kibicomputers.core.persist.MachineIdIndex
 import pro.ikili.kibicomputers.core.persist.MachineIdentity
 import pro.ikili.kibicomputers.core.persist.MachineOwner
 import pro.ikili.kibicomputers.core.persist.MachineSaveStore
+import pro.ikili.kibicomputers.core.persist.MachineSnapshotSource
 import pro.ikili.kibicomputers.core.persist.RestoreListener
 import pro.ikili.kibicomputers.core.persist.RestoreOutcome
 import pro.ikili.kibicomputers.core.persist.RestoreRequest
@@ -124,6 +130,22 @@ class StandardOsRestoreTest {
         files: Map<String, ByteArray> = emptyMap(),
         setup: (Machine, ScreenHost, Int) -> Unit,
     ): Pair<MachineIdentity, Int> {
+        val (m, host, pid) = start(h, program, args, files)
+        setup(m, host, pid)
+        settle(h, m, host, pid)
+        val identity = store.assignNewId(owner)!!
+        val written = store.write(identity, owner, m.captureSnapshot(CapturePolicy.SKIP_IF_TRANSIENT)!!).identity
+        m.close()
+        return written to pid
+    }
+
+    /** [program] を init として動かし、入力を待つところまで進める */
+    private fun start(
+        h: Harness,
+        program: String,
+        args: List<String> = emptyList(),
+        files: Map<String, ByteArray> = emptyMap(),
+    ): Triple<Machine, ScreenHost, Int> {
         h.scheduler.hooks.bootVolumes = BootVolumeOpener { id -> if (id == "root") BootVolume(TestMemoryFileSystem(), readOnly = false) else null }
         val host = ScreenHost()
         val m = h.machine(fuelPerTick = 10_000_000, host = host, memoryBytes = 16L * 1024 * 1024)
@@ -145,12 +167,7 @@ class StandardOsRestoreTest {
         )
         m.lock.withLockValue { m.kernel.initPid = pid }
         settle(h, m, host, pid)
-        setup(m, host, pid)
-        settle(h, m, host, pid)
-        val identity = store.assignNewId(owner)!!
-        val written = store.write(identity, owner, m.captureSnapshot(CapturePolicy.SKIP_IF_TRANSIENT)!!).identity
-        m.close()
-        return written to pid
+        return Triple(m, host, pid)
     }
 
     /**
@@ -294,6 +311,128 @@ class StandardOsRestoreTest {
 
     @Test
     fun `shはCSIのパラメーターの途中で区切った後で戻っても行を描き直し、次のキーも効く`() = restoredShellRedrawsAfterEscape("\u001b[1;")
+
+    /**
+     * `sh` で 3 行に折り返す行を打った（描き直しの `cur_row` が 2 の）まま、`sh` の子に保存できないブロッキング型の子を
+     * [blockers] 個作って書き、戻す。カーネルが先に書いた殺した子の知らせ（#86、ADR 0086）を `sh` の描き直しが消さず、
+     * その下にプロンプトと入力中の行を描き直し、続きの入力も効くことを確かめる（#832）。[blockers] が 0 なら、空の画面の
+     * 頭から描く
+     */
+    private fun restoredShellKeepsKilledNotice(blockers: Int) = timeout(limit) {
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            val word = "x".repeat(170)
+            val (m0, host0, pid) = start(h, "sh")
+            m0.offerConsoleInput("echo $word".toByteArray())
+            settle(h, m0, host0, pid)
+            assertEquals("$ echo " + "x".repeat(73), host0.row(0))
+            assertEquals("x".repeat(17), host0.row(2))
+            // 子は待機点に来ないので settle は使わない。写しは KilledOnSaveNoticeTest と同じく取れるまで回す
+            val gate = Gate(m0)
+            val children = List(blockers) {
+                m0.spawn(h.program(emptyModule()), gated(gate, kind = ProcessKind.BLOCKING), SpawnOptions(args = listOf("blocker")), pid)
+            }
+            h.tickUntilTrue("子が待たない") { children.all { m0.stateOf(it) == ProcessState.WAITING_EVENT } }
+            var source: MachineSnapshotSource? = null
+            eventually(10_000, "写しが取れない") {
+                source = m0.captureSnapshot(CapturePolicy.SKIP_IF_TRANSIENT, null, FullSaveRule(1.0))
+                source != null
+            }
+            val saved = store.write(store.assignNewId(owner)!!, owner, source!!).identity
+            gate.open()
+            m0.close()
+
+            val (m, host) = restore(h, store, saved)
+            val notices = children.map { "kibi: blocker (pid $it) was killed: could not be saved" }
+            val top = notices.size
+            eventuallyDescribe(60_000, { "描き直さない: ${host.screen()}" }) {
+                h.scheduler.tick()
+                Thread.sleep(1)
+                host.row(top + 2) == "x".repeat(17)
+            }
+            settle(h, m, host, pid)
+            val expected = notices + listOf("$ echo " + "x".repeat(73), "x".repeat(80), "x".repeat(17), "")
+            assertEquals(expected, (0 until expected.size).map { host.row(it) }, host.screen())
+            assertEquals(17 to top + 2, host.terminal.cursorX to host.terminal.cursorY, "カーソルは入力中の行の後ろ")
+            // 続きを打って実行する（殺した子のゾンビを、行の子と取り違えない）
+            m.offerConsoleInput("!\r".toByteArray())
+            eventuallyDescribe(60_000, { "答えない: ${host.screen()}" }) {
+                h.scheduler.tick()
+                Thread.sleep(1)
+                host.row(top + 5) == "x".repeat(10) + "!" && host.row(top + 6) == "$"
+            }
+            assertEquals(expected.take(top + 2), (0 until top + 2).map { host.row(it) }, host.screen())
+            assertEquals("x".repeat(80), host.row(top + 3))
+            assertEquals("x".repeat(80), host.row(top + 4))
+            m.close()
+        }
+    }
+
+    @Test
+    fun `shは戻ると、殺した子の知らせを消さずにその下へ折り返した行を描き直す`() = restoredShellKeepsKilledNotice(2)
+
+    @Test
+    fun `shは知らせのないとき、折り返した行を空の画面の頭から描き直す`() = restoredShellKeepsKilledNotice(0)
+
+    /**
+     * 動いている `sh` の `restored` のキューに、[withRestored] なら `restored` を、どちらでもあふれて捨てた分を入れ、描き直しの
+     * 分かれ方を確かめる（`drainRestoredKind` の `.restored` と `.dropped`。#832）。`sh` は 3 行に折り返した行を打っている
+     * （描き直しの `cur_row` が 2）。`restored` があれば今の位置の次の行の頭から描くので、同じ行がその下にもう一度出る。
+     * あふれた分だけなら、画面はそのままのことが多いので、相対の描き直しで同じ場所に描き、画面は変わらない
+     */
+    private fun shellRedrawsOnQueueSignal(withRestored: Boolean) = timeout(limit) {
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            val (m, host, pid) = start(h, "sh")
+            val line = "$ echo " + "x".repeat(73)
+            m.offerConsoleInput(("echo " + "x".repeat(170)).toByteArray())
+            settle(h, m, host, pid)
+            assertEquals(listOf(line, "x".repeat(80), "x".repeat(17), ""), (0..3).map { host.row(it) }, host.screen())
+            val before = host.bytes()
+            val queues = m.lock.withLockValue {
+                val table = FdTable(checkNotNull(m.kernel.processes[pid]), m.kernel.objects, m.wakeSink)
+                val qs = table.entries().keys.mapNotNull { table.objectOf(it) as? EventQueue }
+                assertEquals(1, qs.size, "sh がキューを開いて待っていない")
+                qs.forEach { it.drop(m.wakeSink) }
+                if (withRestored) {
+                    val values = listOf(EventValue.Integer(0), EventValue.Integer(0))
+                    m.kernel.events.post(KernelEvent(RestoreEvents.TYPE, RestoreEvents.SOURCE, values), m.kernel.objects, m.wakeSink)
+                }
+                qs
+            }
+            assertEquals(1, queues.size)
+            eventuallyDescribe(60_000, { "描き直さない: ${host.screen()}" }) {
+                h.scheduler.tick()
+                Thread.sleep(1)
+                host.bytes() > before
+            }
+            settle(h, m, host, pid)
+            if (withRestored) {
+                // 書いた行の次の行の頭から描き直す（行は下にもう一度出る。カーソルは書き直した行の後ろ）
+                val expected = listOf(line, "x".repeat(80), "x".repeat(17), line, "x".repeat(80), "x".repeat(17), "")
+                assertEquals(expected, (0..6).map { host.row(it) }, host.screen())
+                assertEquals(17 to 5, host.terminal.cursorX to host.terminal.cursorY)
+            } else {
+                // 相対の描き直し: 同じ場所に描くので、画面は変わらない
+                assertEquals(listOf(line, "x".repeat(80), "x".repeat(17), "", ""), (0..4).map { host.row(it) }, host.screen())
+                assertEquals(17 to 2, host.terminal.cursorX to host.terminal.cursorY)
+            }
+            // 続きの入力も効く
+            m.offerConsoleInput("!\r".toByteArray())
+            val top = if (withRestored) 3 else 0
+            eventuallyDescribe(60_000, { "答えない: ${host.screen()}" }) {
+                h.scheduler.tick()
+                Thread.sleep(1)
+                host.row(top + 5) == "x".repeat(10) + "!" && host.row(top + 6) == "$"
+            }
+            m.close()
+        }
+    }
+
+    @Test
+    fun `shはカーネルのrestoredがあれば、あふれた分があっても次の行の頭から描き直す`() = shellRedrawsOnQueueSignal(withRestored = true)
+
+    @Test
+    fun `shはあふれて捨てた分だけなら、同じ場所に相対で描き直す`() = shellRedrawsOnQueueSignal(withRestored = false)
 
     @Test
     fun `nanoは戻ると代替画面に入り直して全体を描き直す`() = timeout(limit) {
