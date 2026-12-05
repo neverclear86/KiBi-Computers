@@ -9,7 +9,9 @@ import java.util.EnumSet
 /**
  * プロセスの動き方。どちらを使うかは ABI 層が決める（#63・#72・#73）。
  * p1 のコマンド（`_start`）は、読み込み時の待機点への変換（#329、ADR 0316）をかけて `WAIT_POINT` で動かす。
- * 変換できない作りは `Machine.exec` が `NOEXEC` で断る（#367）。変換をかけずに読み込んだもの（テストの設定）だけが `BLOCKING`
+ * 変換できない作りは `Machine.exec` が `NOEXEC` で断る（#367）。変換をかけずに読み込んだもの（テストの設定）だけが `BLOCKING`。
+ * **`BLOCKING` はテスト専用（変換の比較用）**。本番でスレッドを持って待つのは待機点型の一部の燃料待ちと作っている途中の待ちだけで、
+ * その決まりは ADR 1182（#1182）
  */
 internal enum class ProcessKind {
     /**

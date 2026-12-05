@@ -56,7 +56,7 @@ object ConfigGameTests {
     fun ownerScopedEntriesAreNotExposed(helper: GameTestHelper) {
         helper.assertTrue(!KiBiConfigs.OWNER_GROUPS, "1.20.1 has no owner groups until #224")
         val scoped = KiBiConfig.ENTRIES.filter { it.ownerScoped }
-        helper.assertTrue(KiBiConfig.MAX_BLOCKING_PROCESSES_PER_OWNER in scoped, "the per-owner limits should be owner scoped")
+        helper.assertTrue(KiBiConfig.MAX_PENDING_LOADS_PER_OWNER in scoped, "the per-owner limits should be owner scoped")
         for (entry in scoped) {
             helper.assertTrue(KiBiConfigs.specValue(entry) == null, "$entry should not be in the 1.20.1 config")
         }
@@ -66,12 +66,7 @@ object ConfigGameTests {
         }
         val scheduler = KiBiConfigs.schedulerConfig(ModuleStore.NONE)
         helper.assertTrue(scheduler.maxConcurrentMachinesPerGroup == 0, "no per-group permit limit")
-        helper.assertTrue(scheduler.maxBlockingProcessesPerGroup == 0, "no per-group blocking limit")
         helper.assertTrue(scheduler.maxPendingLoadsPerGroup == 0, "no per-group load limit")
-        helper.assertTrue(
-            scheduler.maxBlockingProcesses == KiBiConfigs.server[KiBiConfig.MAX_BLOCKING_PROCESSES],
-            "the server-wide blocking limit still applies",
-        )
         val traffic = KiBiConfigs.screenSyncTraffic<Any>()
         helper.assertTrue(traffic.groupBytesPerSecond == 0, "no per-group screen traffic limit")
         helper.succeed()

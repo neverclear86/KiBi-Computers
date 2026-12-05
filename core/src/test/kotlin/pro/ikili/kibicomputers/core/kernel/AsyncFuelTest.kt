@@ -24,6 +24,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.ImageFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
+import pro.ikili.kibicomputers.core.persist.SaveReadiness
 import pro.ikili.kibicomputers.core.runtime.WasmBinary
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelCosts
@@ -51,11 +52,13 @@ class AsyncFuelTest {
     private fun resource(name: String): ByteArray =
         requireNotNull(javaClass.getResourceAsStream("/kibicomputers/wasm/$name")) { "$name がリソースにない" }.use { it.readBytes() }
 
-    private fun Machine.install() = run {
+    private fun Machine.install() = installBin("spin", resource("fuel-spin-wasi.wasm"))
+
+    /** 空のルートに `/bin/<name>` として [bytes] を置く */
+    private fun Machine.installBin(name: String, bytes: ByteArray) {
         vfs.mount(VfsPath.ROOT, TestMemoryFileSystem(), readOnly = false, source = "test:root")
         vfs.createDirectory(VfsPath.parse("/bin"))
-        val bytes = resource("fuel-spin-wasi.wasm")
-        val f = vfs.open(VfsPath.parse("/bin/spin"), OpenOptions(read = true, write = true, create = true, truncate = true))
+        val f = vfs.open(VfsPath.parse("/bin/$name"), OpenOptions(read = true, write = true, create = true, truncate = true))
         vfs.write(f, bytes, 0, bytes.size)
     }
 
@@ -1058,12 +1061,7 @@ class AsyncFuelTest {
         val bytes = fallbackModule(200_000)
         Harness(execRuntime = EndiveRuntime()).use { h ->
             val m = h.machine(fuelPerTick = 50_000)
-            run {
-                m.vfs.mount(VfsPath.ROOT, TestMemoryFileSystem(), readOnly = false, source = "test:root")
-                m.vfs.createDirectory(VfsPath.parse("/bin"))
-                val f = m.vfs.open(VfsPath.parse("/bin/fallback"), OpenOptions(read = true, write = true, create = true, truncate = true))
-                m.vfs.write(f, bytes, 0, bytes.size)
-            }
+            m.installBin("fallback", bytes)
             val unwinds0 = h.scheduler.fuelUnwinds.get()
             val blocking0 = h.scheduler.fuelBlockingWaits.get()
             val stdio = StdioSpec(StdioSource.Closed, StdioSource.Closed, StdioSource.Closed)
@@ -1095,6 +1093,60 @@ class AsyncFuelTest {
             assertEquals(ProcessState.EXITED, m.stateOf(pid), "${m.rt(pid).lastError}")
             assertTrue(waited, "燃料切れでスレッドを持って待っていない")
             assertEquals(unwinds0, h.scheduler.fuelUnwinds.get(), "段2なのに燃料切れで巻き戻した")
+        }
+    }
+
+    @Test
+    fun `#1182 段2の燃料待ちはブロッキング型の枠に数えず、枠が0でも動く`() = timeout(limit) {
+        // 本番の exec（既定の SchedulerInternals）は BLOCKING を作らない。段2の燃料待ちは待機点型がスレッドを持って待つもので、
+        // ブロッキング型の枠（1 台・全体・組ごと）には数えない（ADR 1182）。枠をすべて 0 にしても exec でき、燃料を待ち、枠の数は 0 のまま
+        val config = SchedulerConfig.builder().maxConcurrentMachines(4).maxBlockingProcesses(0).maxBlockingProcessesPerGroup(1).build()
+        Harness(config, execRuntime = EndiveRuntime()).use { h ->
+            val m = h.machine(fuelPerTick = 50_000, maxBlockingProcesses = 0)
+            m.installBin("fallback", fallbackModule(2_000_000))
+            val blocking0 = h.scheduler.fuelBlockingWaits.get()
+            val stdio = StdioSpec(StdioSource.Closed, StdioSource.Closed, StdioSource.Closed)
+            val pid = m.exec("/bin/fallback", KernelDrivers.DEFAULT, SpawnOptions(args = listOf("fallback"), stdio = stdio))
+            assertEquals(ProcessKind.WAIT_POINT, m.lock.withLockValue { m.kernel.processes[pid]!!.kind })
+            assertFalse(m.rt(pid).program.fuelYield, "段2に落ちていない")
+            h.scheduler.tick()
+            // この tick の燃料を使い切り、スレッドを持ったまま次の tick を待つ（tick は進めない）
+            eventually(60_000, "燃料切れでスレッドを持って待たない") {
+                m.stateOf(pid) == ProcessState.WAITING_FUEL && m.rt(pid).thread != null
+            }
+            assertTrue(h.scheduler.fuelBlockingWaits.get() > blocking0, "燃料待ちに数えていない")
+            assertEquals(0, h.scheduler.blockingProcesses, "ブロッキング型の枠に数えた")
+            assertEquals(0, h.scheduler.blockingOf(m.fairShareGroup), "組のブロッキング型の枠に数えた")
+            // 待機点にいないので、保存は待つ（待機点型なので TRANSIENT。止まらないので UNSAVEABLE にはしない）
+            assertFalse(m.isAtWaitPoint)
+            assertEquals(SaveReadiness.TRANSIENT, m.saveReadiness())
+            m.lock.withLockValue { m.killLocked(pid, KillSignal.KILL) }
+            eventually(60_000, "kill で終わらない") {
+                h.scheduler.tick()
+                m.stateOf(pid).isTerminal
+            }
+            assertEquals(ProcessState.KILLED, m.stateOf(pid))
+        }
+    }
+
+    @Test
+    fun `#1182 止まりうるimportを使わないp1も、既定のexecでは待機点型になる`() = timeout(limit) {
+        // #384 の道: 止まりうる関数がないモジュールは、本体を書き換えずに待機点型として読み込む（BLOCKING にはならない）
+        val b = WasmBinary()
+        b.memory(1)
+        b.exportFunc("_start", b.func(emptyList(), emptyList(), WasmBinary.code()))
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            val m = h.machine(fuelPerTick = 50_000, maxBlockingProcesses = 0)
+            m.installBin("nop", b.build())
+            val stdio = StdioSpec(StdioSource.Closed, StdioSource.Closed, StdioSource.Closed)
+            val pid = m.exec("/bin/nop", KernelDrivers.DEFAULT, SpawnOptions(args = listOf("nop"), stdio = stdio))
+            assertEquals(ProcessKind.WAIT_POINT, m.lock.withLockValue { m.kernel.processes[pid]!!.kind })
+            eventually(60_000, "終わらない") {
+                h.scheduler.tick()
+                m.stateOf(pid).isTerminal
+            }
+            assertEquals(ProcessState.EXITED, m.stateOf(pid), "${m.rt(pid).lastError}")
+            assertEquals(0, h.scheduler.blockingProcesses)
         }
     }
 
