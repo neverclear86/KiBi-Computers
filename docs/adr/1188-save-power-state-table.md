@@ -373,7 +373,7 @@ ADR の文もコードからずれている（例: ADR 0085 の冷えた起動�
 | --- | --- | --- | --- | --- |
 | S04×E21（その ID の書き込みが終わっていない） | 後回し。`restoreWriteWaitMillis`（仮 2 秒）を過ぎたら `writesTimedOut` で始める（下の行の冷えた起動。`WRITES_PENDING`） | — | — | `RestoreQueue.tick` |
 | S04×E21（保存元あり） | マシンを作り `Machine.restore` → S05 | 真 | — | `CaseBlockEntity.startRestore`、`ComputerCase.startRestore`、`Machine.restore` |
-| S04×E21（保存元なし: ID がない・新しい ID の世代 0・書き込みの期限切れ、または `restore` が断った） | `onReady` で結線してから `boot` → S08（冷えた起動。`NO_IDENTITY`・`NEW_ID`・`WRITES_PENDING` の場面。**食い違い D1**: 理由が知らせに出ない） | 真 | — | `ComputerCase.startRestore` |
+| S04×E21（保存元なし: ID がない・新しい ID の世代 0・書き込みの期限切れ、または `restore` が断った） | マシンの復元の経路は通さず（`quiesce` を取らない）、`onReady` で結線 → `boot` → `finished`（COLD_BOOT。理由は `NO_IDENTITY`・`NEW_ID`・`WRITES_PENDING`、`restore` が断ったときは `RESTORE_FAILED`）→ S08。順は E24 にそろえ、`startRestore` の中から同期で知らせる。どれかが投げても後の手順は走らせる（#677。#1221 で D1 を解消） | 真 | — | `CaseBlockEntity.startRestore`（理由は `ColdBootCause.forColdStart`）、`ComputerCase.startRestore` |
 | S04×E21（部品が足りない） | S02（`MISSING_PARTS`） | 偽 | — | `ComputerCase.load` |
 | S04×E21（用意・マシンを作る処理が投げた） | 印を下ろして S02（`UNAVAILABLE`）。積み直さない（#785・#808） | —（真のまま） | — | `ComputerCase.abandonRestore`・`load`、`RestoreQueue.tick` |
 | 順番待ちでない台（S14 を含む）× E21 | 何もしない（印を下ろす経路は列からも外す（#1222）ので、ふつうは来ない。守りとして残す） | — | — | `CaseBlockEntity.startRestore`（`isRestorePending`） |
@@ -393,9 +393,9 @@ ADR の文もコードからずれている（例: ADR 0085 の冷えた起動�
 
 | 理由 | 場面 | 出す場所 |
 | --- | --- | --- |
-| `NO_IDENTITY` | 電源は入っていたが ID がない | E21（D1: 今は値を出さない） |
-| `NEW_ID` | claim が新しい ID を振った直後 | E21（D1） |
-| `WRITES_PENDING` | その ID の書き込みが期限までに終わらない | E21（D1） |
+| `NO_IDENTITY` | 電源は入っていたが ID がない（ID を確かめる置き場がないときも） | E21（`ColdBootCause.forColdStart`。#1221） |
+| `NEW_ID` | claim が新しい ID を振った直後 | E21（同上） |
+| `WRITES_PENDING` | その ID の書き込みが期限までに終わらない | E21（同上） |
 | `NO_GENERATION` | 戻せる世代がない（規則 9） | `MachineRestore` |
 | `MOD_VERSION` | MOD の版が違う（ADR 0088。要約のログ） | `MachineRestore` |
 | `KILLED_SECTION` | `KILLED` 節の理由が 0 以外（`BOOTING`・`REBOOT_PENDING`・`INIT_KILLED`） | `MachineRestore` |
@@ -406,7 +406,7 @@ ADR の文もコードからずれている（例: ADR 0085 の冷えた起動�
 | `NO_LIVE_INIT` | init が終わっている・表にない | `MachineRestore` |
 | `MOUNT` | 根・`/home`・イメージが開けない、`/tmp` の節がない | `MachineRestore` |
 | `NO_MEMORY` | RAM の勘定が断った | `MachineRestore` |
-| `RESTORE_FAILED` | そのほか（インスタンスを作り直せない・内部の例外・読み込みが混み続けた） | `MachineRestore` |
+| `RESTORE_FAILED` | そのほか（インスタンスを作り直せない・内部の例外・読み込みが混み続けた）。E21 で `restore` が断ったとき（スケジューラが閉じたなど）も | `MachineRestore`、E21（`ComputerCase.startRestore`。#1221） |
 | `OVER_LIMIT` | 設定・部品で上限（プロセスの数・RAM）を下げた後で、保存データが収まらない（#719。要約のログ） | `MachineRestore` |
 
 ### E23 復元の後段の成否
@@ -491,7 +491,7 @@ ADR の文もコードからずれている（例: ADR 0085 の冷えた起動�
 
 | ID | マス | 今の振る舞い | 表の想定 | Issue |
 | --- | --- | --- | --- | --- |
-| D1 | S04×E21（保存元なし） | ID がない・新しい ID の世代 0・書き込みの期限切れで冷えた起動にするとき、接続層は `ComputerCase.startRestore` で直に `boot` する。`ColdBootCause` の `NO_IDENTITY`・`NEW_ID`・`WRITES_PENDING` はどこからも出ず、`RestoreListener` も呼ばれない（数え口は `restoreFallbacks` でなく `restoresColdStart`） | ADR 0085 の表どおり、この 3 つも冷えた起動の理由として知らせ・ログ・数え口に出る | #1221 |
+| D1 | S04×E21（保存元なし） | ID がない・新しい ID の世代 0・書き込みの期限切れで冷えた起動にするとき、接続層は `ComputerCase.startRestore` で直に `boot` する。`ColdBootCause` の `NO_IDENTITY`・`NEW_ID`・`WRITES_PENDING` はどこからも出ず、`RestoreListener` も呼ばれない（数え口は `restoreFallbacks` でなく `restoresColdStart`） | ADR 0085 の表どおり、この 3 つも冷えた起動の理由として知らせ・ログ・数え口に出る | #1221（解消。E21 の「保存元なし」の行。数え口は `restoresColdStart` と `restoreFallbacks` の両方に入り、`Cold-booting ...` の行は DEBUG に下げて INFO は知らせの 1 行だけ） |
 | D2 | S04×E10、S04×E18 | `turnOff`・`partsChanged`（と `powerLost`）は `isRestorePending` を下ろすが、`RestoreQueue` から外さない。残った台は順番が来たとき何もしないが、その tick の `restoresPerTick` の枠を 1 つ使う | 印を下ろす経路は、列からも外す（`RestoreQueue.remove` の KDoc の「電源を切った」） | #1222（解消。電源ボタン・部品の変更の後に、印が下りていれば `ServerMachines.cancelRestore` で外す。`powerLost` は #128 で呼び手を足すときに同じ処理を通す） |
 | D3 | S03×E16 | claim の待ちの間に壊すと、ID が未確定（`currentIdentity` が `null`）なのでディレクトリを消さない（後で掃除が拾う） | プレイヤーの破壊・爆発は、そのケースのディレクトリを消す（ADR 0081） | #1223 |
 

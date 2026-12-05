@@ -252,7 +252,10 @@ object ServerMachines {
         /** 保存した世代から戻せた数 */
         var restored: Long = 0
 
-        /** 戻せずに冷えた起動にした数 */
+        /**
+         * 冷えた起動の知らせ（[RestoreOutcome.COLD_BOOT]）の数。戻せずに冷えた起動にした台と、最初から冷えた起動にした台
+         * （[restoresColdStart]。ID がない・新しい ID・書き込みが終わらない。#1221）の両方を含む
+         */
         var restoreFallbacks: Long = 0
 
         /** [restoreFallbacks] のうち、保存データを書いた MOD のバージョンが今のものと違ったもの（#88） */

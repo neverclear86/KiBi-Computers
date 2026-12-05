@@ -161,8 +161,11 @@ internal interface FileSystem {
      */
     fun usage(): FsUsage? = null
 
-    /** [node] の中身を記憶装置へ書き出す（既定は何もしない） */
-    fun sync(node: Long) {}
+    /**
+     * [node] の中身を記憶装置へ書き出す（既定は何もしない）。ホストの記憶装置へ書き出した（fsync をした）ら `true` を返す。
+     * 呼び出し側（WASI の層）は、`true` のときだけ fsync に見合う重い燃料を引く（#1226、ADR 1199 の項目 6）
+     */
+    fun sync(node: Long): Boolean = false
 
     /**
      * [Vfs.unmount] で外された（既定は何もしない）。メモリ上のファイルシステム（`/tmp`）は、ここで中身を捨てて RAM を返す。

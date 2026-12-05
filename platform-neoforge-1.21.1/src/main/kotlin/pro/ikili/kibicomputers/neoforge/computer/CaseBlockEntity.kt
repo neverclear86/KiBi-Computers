@@ -40,6 +40,7 @@ import pro.ikili.kibicomputers.core.persist.CaptureAttempt
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import pro.ikili.kibicomputers.core.persist.Claim
 import pro.ikili.kibicomputers.core.persist.ClaimResult
+import pro.ikili.kibicomputers.core.persist.ColdBootCause
 import pro.ikili.kibicomputers.core.persist.MachineIdentity
 import pro.ikili.kibicomputers.core.persist.MachineOwner
 import pro.ikili.kibicomputers.core.persist.MachineSaveStore
@@ -354,10 +355,15 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
         private set
 
     /**
-     * 最後に始めた復元の知らせ（テスト・#708 用）。始めた時点で `null` に戻す。知らせが来ないとき（冷えた起動を直接始めた・
-     * `restore()` が受け付けなかった）も `null` のまま。前の復元の遅れた知らせでは上書きしない
+     * 最後に始めた復元の知らせ（テスト・#708 用）。始めた時点で `null` に戻す。保存元がない冷えた起動・`restore()` が受け付け
+     * なかったときは、[startRestore] の中から同期で [RestoreOutcome.COLD_BOOT] が入る（#1221）。マシンを作れなかったときは
+     * `null` のまま。前の復元の遅れた知らせでは上書きしない
      */
     internal var lastRestoreOutcome: RestoreOutcome? = null
+        private set
+
+    /** 最後に始めた復元の知らせの、冷えた起動の理由（テスト・#1221 用。[lastRestoreOutcome] と同じ規則で記録する） */
+    internal var lastColdBootCause: ColdBootCause? = null
         private set
 
     /**
@@ -382,18 +388,22 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
             val store = WorldMachineSaves.current
             // 予約の世代を使う: FULL でなくなったときの取り出しは identity を進めず（規則 5）、完了を受け取る前に順番が来ることがある（#575）
             val id = currentIdentity
-            val source = when {
-                store == null || id == null -> null
-                writesTimedOut -> null
-                // 新しい ID は振った直後（世代 0）だけ冷えた起動にする。その後に書いた世代があれば戻す（FULL に戻ったときなど。#575）
-                lastClaim?.isNewId == true && id.generation == 0L -> null
-                else -> RestoreSource(store, id.id, id.generation)
-            }
+            // 新しい ID は振った直後（世代 0）だけ冷えた起動にする。その後に書いた世代があれば戻す（FULL に戻ったときなど。#575）
+            val coldStartCause = ColdBootCause.forColdStart(
+                hasStore = store != null,
+                hasIdentity = id != null,
+                writesTimedOut = writesTimedOut,
+                newIdUnwritten = lastClaim?.isNewId == true && id?.generation == 0L,
+            )
+            val source = if (coldStartCause == null && store != null && id != null) RestoreSource(store, id.id, id.generation) else null
             lastRestoreSource = source
             lastRestoreTimedOut = writesTimedOut
+            // 知らせは保存元がなければ computer.startRestore の中から同期で届くので、記録を戻すのはその前にする（#1221）
             lastRestoreOutcome = null
+            lastColdBootCause = null
             val serial = ++restoreStarts
-            if (source == null) LOGGER.info("Cold-booting the computer at {} (id={}, claim={}, writesTimedOut={})", blockPos, id, lastClaim, writesTimedOut)
+            // 理由は知らせ（ServerMachines.recordRestoreFinished）が INFO で出すので、ここは細部だけを DEBUG に出す（#1221。1 台 1 行に保つ）
+            if (source == null) LOGGER.debug("Cold-booting the computer at {} ({}; id={}, claim={}, writesTimedOut={})", blockPos, coldStartCause, id, lastClaim, writesTimedOut)
             ServerMachines.recordRestoreStart(source != null, writesTimedOut)
             computer.startRestore(
                 ServerMachines.current,
@@ -404,12 +414,13 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
                 environment,
                 boot,
                 source,
+                coldStartCause,
                 RestoreReady { machine ->
                     wiring.attach(level, blockPos, machine, speakerAddress)
                     logRestoreWiring(machine, source != null)
                 },
                 RestoreListener { _, outcome, cause ->
-                    noteRestoreOutcome(serial, outcome)
+                    noteRestoreOutcome(serial, outcome, cause)
                     ServerMachines.recordRestoreFinished(blockPos, outcome, cause)
                 },
             )
@@ -451,11 +462,14 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
     }
 
     /**
-     * [serial] 番目に始めた復元の知らせを [lastRestoreOutcome] に記録する（#708）。知らせは close の後も届くので、最後に始めた復元
-     * （[restoreStarts]）の知らせだけを記録し、取り消した前の復元の遅れた知らせでは上書きしない。GameTest が直接呼んで確かめる
+     * [serial] 番目に始めた復元の知らせを [lastRestoreOutcome]・[lastColdBootCause] に記録する（#708・#1221）。知らせは close の後も
+     * 届くので、最後に始めた復元（[restoreStarts]）の知らせだけを記録し、取り消した前の復元の遅れた知らせでは上書きしない。
+     * GameTest が直接呼んで確かめる
      */
-    internal fun noteRestoreOutcome(serial: Int, outcome: RestoreOutcome) {
-        if (serial == restoreStarts) lastRestoreOutcome = outcome
+    internal fun noteRestoreOutcome(serial: Int, outcome: RestoreOutcome, cause: ColdBootCause? = null) {
+        if (serial != restoreStarts) return
+        lastRestoreOutcome = outcome
+        lastColdBootCause = cause
     }
 
     /**
