@@ -1,0 +1,35 @@
+# diff(1)
+
+## NAME
+
+diff - compare two files line by line
+
+## SYNOPSIS
+
+    diff [-u | -U lines] file1 file2
+
+## DESCRIPTION
+
+Writes the lines that differ between file1 and file2 (`-` is the standard input, for one of them). It does not compare directories.
+
+The default form shows each change as `3c3` (lines changed), `5a6,7` (lines added after line 5) or `9d8` (lines deleted), followed by the lines of file1 (`< `) and file2 (`> `).
+
+The files are compared in memory: at most 256 KiB and 8,192 lines each. A line without the final newline is different from the same line with it, and is followed by `\ No newline at end of file`. When more than 512 lines differ, the whole differing middle part is shown as one change (correct, but not the shortest).
+
+## OPTIONS
+
+- `-u`: the unified form: `--- file1`, `+++ file2` (no times) and hunks `@@ -a,b +c,d @@` with 3 lines of context; `-` marks deleted lines and `+` added lines
+- `-U lines`: the unified form with that many lines of context
+
+## EXIT STATUS
+
+0 if the files are the same, 1 if they differ, 2 for a trouble (a file that cannot be read or is too large, a wrong usage).
+
+## EXAMPLES
+
+    diff /home/a.lua /home/b.lua
+    diff -u /etc/inittab /home/etc/inittab
+
+## SEE ALSO
+
+cat(1), sort(1), uniq(1)
