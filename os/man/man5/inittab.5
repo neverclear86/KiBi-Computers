@@ -27,6 +27,8 @@ One entry per line. Words are separated by spaces or tabs; there is no quoting. 
 
 Without `env`, programs get `PATH=/bin:/sbin:/home/bin` and `HOME=/`. `/etc/inittab` sets `HOME=/home`; keep that line in your copy so that `~` is on the hard disk. Put your own commands in `/home/bin`.
 
+`/etc/inittab` also sets `TERM=xterm-256color`: the kind of the console, a subset of xterm-256color (the number of colors depends on the screen tier). Keep that line in your copy too. If `/home/etc/inittab` has no `TERM`, programs get no `TERM`.
+
 ## EXAMPLES
 
 `LANG` defaults to the language of the player who turned the computer on. Show manual pages in Japanese regardless:

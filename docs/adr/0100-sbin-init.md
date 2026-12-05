@@ -70,7 +70,7 @@ shell PATH [ARGS...]  コンソールのシェル（1 つだけ）。前景で�
 
 - `/bin/sh` は #101 で入った（ADR 0101）
 - 停止・再起動のコマンド（#306）、ランレベル・サービスの依存順・ログのファイルは置かない（必要になったら足す）
-- 環境変数 `TERM` は既定で渡さない（端末の名前は docs/terminal.md。使うプログラムができたら inittab の既定に足す）
+- 環境変数 `TERM` は、init の既定では渡さない（カーネルが渡す環境も変えない）。同梱の `/etc/inittab` の `env TERM=xterm-256color` で入れる（#1201。ABI ではなく環境変数の追加。端末の名前は docs/terminal.md）。利用者の `/home/etc/inittab` は `HOME` と同じに、書き足さなければ `TERM` はない（`/etc/inittab` の写しから始めるのが安全）
 
 ## 確かめ方
 

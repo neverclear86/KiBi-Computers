@@ -108,6 +108,9 @@ pub const Taken = struct {
     dropped: u64,
 };
 
+/// [Queue.drainRestoredKind] の結果
+pub const Drained = enum { none, dropped, restored };
+
 pub const Queue = struct {
     handle: u32,
 
@@ -134,12 +137,18 @@ pub const Queue = struct {
 
     /// 空になるまで取り出す。カーネルの `restored` があったか、あふれて捨てた分があれば true（描き直す合図。#87）
     pub fn drainRestored(self: Queue) Error!bool {
-        var redraw = false;
+        return try self.drainRestoredKind() != .none;
+    }
+
+    /// 空になるまで取り出し、何があったかを返す。カーネルの `restored` があれば（あふれた分があっても）`.restored`、
+    /// あふれて捨てた分だけなら `.dropped`（捨てたものが `restored` だったかもしれない）、どちらもなければ `.none`（#832）
+    pub fn drainRestoredKind(self: Queue) Error!Drained {
+        var got: Drained = .none;
         while (true) {
             const t = try self.takeOne();
-            if (t.dropped > 0) redraw = true;
-            const e = t.event orelse return redraw;
-            if (e.isRestored()) redraw = true;
+            if (t.dropped > 0 and got == .none) got = .dropped;
+            const e = t.event orelse return got;
+            if (e.isRestored()) got = .restored;
         }
     }
 
