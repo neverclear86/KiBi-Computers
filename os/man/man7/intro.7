@@ -8,14 +8,21 @@ intro - introduction to the standard OS
 
 The standard OS of KiBi Computers is a small Unix-like system. Programs are WebAssembly modules; the commands in `/bin` are written in Zig, and `/bin/lua` runs Lua.
 
-Start with `ls /bin` to see the commands, and `man name` to read about one. `man -k word` searches the page summaries.
+## GETTING STARTED
+
+When the computer starts, init (init(8)) starts the shell sh(1) on the console. Type a command and press Enter.
+
+- `ls /bin` lists the commands. `man name` reads about one, and `man -k word` searches the page summaries.
+- Help is in the manual, not in the commands: they take no `--help`. A command that is used wrongly writes a one-line `usage:` and exits with 2. Read its page with `man`.
+- Edit files with `nano` or `vi`, and run Lua programs with `lua`. Devices attached to the computer are listed by `lsdev` and used with `devcall`.
+- To see or change who may use the computer in the game (the owner and the members), run `access`. It only sends a request; the owner approves it in the game. See access(1). Programs on the computer are not separated by user.
 
 ## FILES
 
-- `/bin`: commands
+- `/bin`: commands (all of them; `/sbin` holds only init)
 - `/sbin`: system programs (init)
 - `/etc`: the standard settings (read-only; copy a file under `/home` to change it)
-- `/home`: your files (on the hard disk). Your settings go here too: `/home/etc/inittab` (what starts at boot), `~/.profile` (read by `sh`), `/home/bin` (your own commands; it is in `PATH`)
+- `/home`: your files (on the hard disk). Your settings go here too: `/home/etc/inittab` (what starts at boot; inittab(5), init(8)), `~/.profile` (read by `sh`; sh(1)), `/home/bin` (your own commands; it is in `PATH`)
 - `/tmp`: temporary files in RAM
 - `/dev`: devices (`null`, `zero`, `random`, `urandom`, `tty`; attached devices are `/dev/device/<address>`)
 - `/usr/share/man`: manual pages
@@ -26,10 +33,14 @@ Start with `ls /bin` to see the commands, and `man name` to read about one. `man
 - The terminal type is `TERM=xterm-256color`, in fact a subset of it (`/etc/inittab` sets it; see inittab(5)). The number of colors depends on the screen tier
 - The standard environment variables are `PATH`, `HOME`, `LANG` and `TERM` (`LANG` is the language of the player who turned the computer on)
 
+## SAVING AND THE DISK
+
+Files on the hard disk (`/home`) are written as soon as a program writes them. The running programs and `/tmp` are saved separately, when the world saves, and the computer goes back to its last save when it stops without a clean save (a crash or a forced stop of the server). After that, a program that was saved earlier can see files on the disk that are newer than it expects. Nothing prevents this, so keep what matters in files on the disk, and check them after a crash.
+
 ## NOTES
 
 Manual pages are small Markdown files under `/usr/share/man/[LANG/]manN/name.N`. A translation is added by creating a language directory such as `/usr/share/man/fr`; pages without a translation fall back to English.
 
 ## SEE ALSO
 
-man(1), sh(1), kibi(7)
+man(1), sh(1), access(1), inittab(5), init(8), kibi(7)

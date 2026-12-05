@@ -138,6 +138,32 @@ class ManCommandTest {
     }
 
     @Test
+    fun `intro(7)の導線は、設定の置き場・access・保存の注意・manが一次を、日英で書き、関連項目のページが実在する（#1195）`() {
+        val required = listOf("/home/etc/inittab", "~/.profile", "/home/bin", "access", "--help", "/sbin")
+        for ((lang, headings) in listOf(
+            "" to Triple("GETTING STARTED", "SAVING AND THE DISK", "SEE ALSO"),
+            "ja/" to Triple("はじめに", "保存とディスク", "関連項目"),
+        )) {
+            val (start, saving, see) = headings
+            val text = String(imageFile("/usr/share/man/${lang}man7/intro.7"), Charsets.UTF_8).replace("\r\n", "\n")
+            val label = lang.ifEmpty { "en" }
+            for (word in required) assertTrue(word in text, "intro(7) [$label] に $word がない")
+            // 節ごとに確かめる（関連項目の access(1) や、ほかの節の語では満たされない）
+            fun section(name: String): String = text.substringAfter("## $name\n", "").substringBefore("\n## ")
+            assertTrue("`access`" in section(start), "intro(7) [$label] の「$start」の節に access の説明がない")
+            val savingText = section(saving)
+            assertTrue("/home" in savingText && "/tmp" in savingText, "intro(7) [$label] の「$saving」の節がない、または /home・/tmp の説明がない")
+            val seeAlso = text.substringAfter("## $see")
+            val refs = Regex("""(\w+)\((\d)\)""").findAll(seeAlso).map { it.groupValues[1] to it.groupValues[2] }.toList()
+            assertTrue(refs.size >= 5, "関連項目が $refs しかない")
+            for ((name, sec) in refs) {
+                val page = "/usr/share/man/${lang}man$sec/$name.$sec"
+                assertEquals(FileType.REGULAR_FILE, runCatching { image.stat(VfsPath.parse(page)).type }.getOrNull(), "関連項目の $name($sec) のページ $page がない")
+            }
+        }
+    }
+
+    @Test
     fun `パイプにはSGRなしで80桁に折って書き、言語はLANGの形からフォールバックする`() {
         val out = sh(
             """
