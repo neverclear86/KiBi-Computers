@@ -676,7 +676,7 @@ val osLibrarySources = fileTree(osLibrary) { include("**/*.zig") }
 // 可変長の結果を返す import（`kibi.events` の `take`・`process.listProcesses`・`mounts.listMounts`/`listDisks`・`kibi.device`）を使い、
 // `cabi_realloc`（`os/lib/kibi/canon.zig`）を export する必要があるプログラム。使うものを足したら、ここにも足す
 // （足し忘れると、読み込みで NOEXEC になる。`StandardOsRestoreTest` が import から検出する）
-val osReallocPrograms = mapOf("bin" to setOf("sh", "nano", "ps", "df", "mount", "man", "access", "lsdev", "devcall", "vi"))
+val osReallocPrograms = mapOf("bin" to setOf("sh", "nano", "ps", "df", "mount", "man", "access", "lsdev", "devcall", "vi", "less"))
 
 // `os/<dir>/` の `.zig` を1つずつ WASM にする（sourceSet が null ならリソースに入れない）
 fun osPrograms(dir: String, sourceSet: String?, resourceDir: String) = osDir.dir(dir).asFile
@@ -728,6 +728,14 @@ val zipOsImage = tasks.register<Zip>("zipOsImage") {
                 includeEmptyDirs = false
             }
         }
+    }
+    // `/bin/more` は `/bin/less` と同じファイル（#1193。`argv[0]` が `more` なら最後まで見せて閉じる）。イメージにシンボリックリンクはないので、写しを足す
+    // （中身が同じなので、ProgramCache のコンパイルは 1 回に共有される。#37）
+    val less = osImagePrograms.getValue("bin").single { it.first == "less" }.second
+    from(less.flatMap { it.outputDir }) {
+        include("less.wasm")
+        eachFile { path = "bin/more" }
+        includeEmptyDirs = false
     }
     // `/bin/lua` は C の Lua（compileLua。#91）の出力。Zig のプログラムではないので明示的に足す（#603。ADR 0098）
     with(luaBinary)

@@ -535,7 +535,7 @@ class StandardOsRestoreTest {
         }
         // 名前を並べた検査ではないが、取り違え（import がなくなった・増えた）に気づけるよう、今の集合も確かめる
         // /bin/lua は C の lua.wasm（#94 の peripheral・os が `cabi_realloc` を export する。osReallocPrograms ではない）
-        assertEquals(setOf("/bin/sh", "/bin/nano", "/bin/ps", "/bin/df", "/bin/mount", "/bin/man", "/bin/lua", "/bin/access", "/bin/lsdev", "/bin/devcall", "/bin/vi"), realloc)
+        assertEquals(setOf("/bin/sh", "/bin/nano", "/bin/ps", "/bin/df", "/bin/mount", "/bin/man", "/bin/lua", "/bin/access", "/bin/lsdev", "/bin/devcall", "/bin/vi", "/bin/less", "/bin/more"), realloc)
         assertTrue(checked > 2, "イメージのプログラムを見ていない")
     }
 }

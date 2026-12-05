@@ -1,0 +1,50 @@
+# less(1)
+
+## NAME
+
+less - view files one screen at a time
+
+## SYNOPSIS
+
+    less [file...]
+
+## DESCRIPTION
+
+Shows the files (or standard input) one screen at a time. When standard output is not a terminal, the input is written as it is, like `cat`. A text that fits on one screen is written without paging.
+
+The text is read in full and wrapped at the screen width (up to 512 KiB and 65,536 lines; the rest is dropped with a warning). Tabs are expanded, control characters are shown as `^X` and invalid UTF-8 is shown as U+FFFD. Several files are shown one after another as one text.
+
+When the text comes from a pipe, the keys are read from `/dev/tty`. If it cannot be opened, the text is written without paging.
+
+`more` is the same program. Started as `more`, it quits by itself when the last line has been shown, and leaves the last screen on the original screen.
+
+## KEYS
+
+- `space, f`: next screen (quits at the end)
+- `Enter, j, Down`: next line
+- `k, y, Up`: previous line
+- `b`: previous screen
+- `d, u`: half a screen down or up
+- `g, G`: first or last line
+- `/pattern`: search forward (Enter to search, Esc to cancel)
+- `?pattern`: search backward
+- `n, N`: repeat the search in the same or the opposite direction
+- `q, Ctrl+C`: quit
+
+A pattern without upper-case letters ignores case. An empty pattern repeats the previous one.
+
+## EXIT STATUS
+
+- `0`: success
+- `1`: a file could not be read
+- `2`: usage error
+
+## EXAMPLES
+
+Read a long listing:
+
+    ls -l /bin | less
+
+## SEE ALSO
+
+more(1), man(1), cat(1), tail(1)
