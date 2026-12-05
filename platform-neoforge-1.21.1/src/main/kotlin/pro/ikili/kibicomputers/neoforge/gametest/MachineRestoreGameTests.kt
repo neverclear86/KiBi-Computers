@@ -5,6 +5,7 @@ import net.minecraft.core.Direction
 import net.minecraft.gametest.framework.GameTest
 import net.minecraft.gametest.framework.GameTestHelper
 import net.minecraft.nbt.CompoundTag
+import net.minecraft.server.level.FullChunkStatus
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.Items
 import net.minecraft.world.level.block.Blocks
@@ -15,12 +16,14 @@ import pro.ikili.kibicomputers.core.KiBiComputers
 import pro.ikili.kibicomputers.core.computer.CaseTier
 import pro.ikili.kibicomputers.core.computer.ComputerError
 import pro.ikili.kibicomputers.core.computer.ComputerStatus
+import pro.ikili.kibicomputers.core.computer.InstalledParts
 import pro.ikili.kibicomputers.core.computer.PartKind
 import pro.ikili.kibicomputers.core.display.ScreenTier
 import pro.ikili.kibicomputers.core.display.TextBuffer
 import pro.ikili.kibicomputers.core.input.Key
 import pro.ikili.kibicomputers.core.input.KeyboardEvent
 import pro.ikili.kibicomputers.core.input.KeyboardEventCodec
+import pro.ikili.kibicomputers.core.kernel.MachineConfig
 import pro.ikili.kibicomputers.core.kernel.MachineState
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import pro.ikili.kibicomputers.core.persist.ClaimResult
@@ -30,6 +33,7 @@ import pro.ikili.kibicomputers.core.persist.RestoreOutcome
 import pro.ikili.kibicomputers.neoforge.computer.CaseBlockEntity
 import pro.ikili.kibicomputers.neoforge.display.ScreenBlock
 import pro.ikili.kibicomputers.neoforge.input.KeyboardBlockEntity
+import pro.ikili.kibicomputers.neoforge.machine.MachineKey
 import pro.ikili.kibicomputers.neoforge.machine.ServerMachines
 import pro.ikili.kibicomputers.neoforge.machine.WorldMachineSaves
 import pro.ikili.kibicomputers.neoforge.registry.KiBiBlocks
@@ -50,6 +54,11 @@ object MachineRestoreGameTests {
     private const val HELD_CLAIM_WAIT_MILLIS = 1_800_000L
 
     private val CASE = BlockPos(1, 1, 1)
+
+    /** 何も挿さっていない部品（`ComputerCase` を直に操作するテスト用） */
+    private val NO_PARTS = object : InstalledParts {
+        override fun isInstalled(slot: Int): Boolean = false
+    }
     private val SCREEN = BlockPos(1, 2, 1)
     private val KEYBOARD = BlockPos(1, 1, 2)
 
@@ -1222,6 +1231,177 @@ object MachineRestoreGameTests {
         helper.assertTrue(!be.computer.poweredOn, "the power state should be off")
     }
 
+    /**
+     * マス S04×E01（#1189）: 順番待ちの台のチャンクがアンロードされると（`onChunkUnloaded`）、列から外し、印を下ろして OFF にする。
+     * 外さないと、順番が来たときにアンロードされたチャンクの台が復元を始める。`poweredOn` は残す（次の読み込みで復元し直す。S14 と同じ見た目）
+     */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY)
+    fun unloadWhileQueuedLeavesTheRestoreQueue(helper: GameTestHelper) = withPendingCase(helper) { be ->
+        be.onChunkUnloaded()
+        helper.assertTrue(!ServerMachines.isRestoreQueued(be), "the unload should take the case out of the restore queue")
+        helper.assertTrue(!be.computer.isRestorePending, "the case should leave the restore wait")
+        helper.assertTrue(be.computer.status == ComputerStatus.OFF, "the case should be OFF but was ${be.computer}")
+        helper.assertTrue(be.computer.poweredOn, "the power state should be kept for the next load")
+        helper.assertTrue(be.computer.machine == null, "no machine should be created")
+    }
+
+    /**
+     * マス S04×E06（#1189）: 順番待ちの台は、サーバーの停止の手順（`saveForStop`）で取り出さない（マシンがない）。列にも順番待ちの印にも
+     * 触らず、NBT は読み込んだときの値のまま（電源が入っている）。次の読み込みで復元し直す
+     */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY)
+    fun stopSaveLeavesAQueuedRestoreAlone(helper: GameTestHelper) = withPendingCase(helper) { be ->
+        helper.assertTrue(ServerMachines.saveForStop(listOf(be), keepQuiesced = false) == 0, "a queued case has nothing to capture")
+        helper.assertTrue(ServerMachines.isRestoreQueued(be), "the stop save should not touch the restore queue")
+        helper.assertTrue(
+            be.computer.isRestorePending && be.computer.status == ComputerStatus.RUNNING && be.computer.poweredOn,
+            "the case should still wait for a restore: ${be.computer}",
+        )
+        helper.assertTrue(be.computer.machine == null && be.currentIdentity == null, "the stop save should create no machine or id: ${be.currentIdentity}")
+    }
+
+    /**
+     * マス S01×E08・S02×E08・S04×E08・S14×E08（#1189。S03 は `ClaimIoGameTests.deferredClaimCaseIsInertAndUnloadCancelsIt`）:
+     * 自動保存の周期（`autosaveTick` の `startCycle`）に入れる台は、マシンがあって復元の途中でない台だけ。マシンのない台（電源が
+     * 切れている・#808 のエラー・復元の順番待ち・FULL でなくなった台）は、写すものがないので入れない。対照に、動いている台（S09）は入る
+     */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY)
+    fun autosaveCycleTakesOnlyCasesWithAMachine(helper: GameTestHelper) {
+        val positions = listOf(BlockPos(0, 1, 0), BlockPos(1, 1, 0), BlockPos(2, 1, 0), BlockPos(0, 1, 1), BlockPos(1, 1, 1))
+        for (pos in positions) helper.setBlock(pos, KiBiBlocks.CASES.getValue(CaseTier.BASIC).get().defaultBlockState())
+        val cases = positions.map { helper.getBlockEntity(it) as CaseBlockEntity }
+        val (off, failed, queued, napping, running) = cases
+        for (be in cases) installRequired(be)
+        // onLoad（次の tick のブロックエンティティの処理）を待ってから。前に電源の状態を入れると、onLoad が順番待ちに入れて復元を始める
+        helper.startSequence().thenWaitUntil {
+            helper.assertTrue(cases.all { it.isLoadedOnServer }, "the cases should be loaded")
+        }.thenExecute {
+            try {
+                // S02: 復元の用意が投げて、電源の状態を残したまま ERROR（#808）
+                failed.computer.loadPoweredOn(true)
+                helper.assertTrue(failed.computer.beginRestore(), "a powered-on case should wait for a restore")
+                val boom = IllegalStateException("preparation failed (test)")
+                failed.restorePreparationHook = Runnable { throw boom }
+                try {
+                    failed.startRestore(false)
+                } catch (e: IllegalStateException) {
+                    helper.assertTrue(e === boom, "unexpected failure: $e")
+                } finally {
+                    failed.restorePreparationHook = null
+                }
+                // S04: 復元の順番待ち（列に積む。順番が来るのは次の tick 以降）
+                queued.computer.loadPoweredOn(true)
+                helper.assertTrue(queued.computer.beginRestore(), "a powered-on case should wait for a restore")
+                ServerMachines.offerRestore(queued)
+                // S14: FULL でなくなった（電源の状態は残り、表示は OFF）
+                napping.computer.loadPoweredOn(true)
+                helper.assertTrue(napping.computer.beginRestore(), "a powered-on case should wait for a restore")
+                napping.computer.chunkUnloaded()
+                // S09（対照）
+                helper.assertTrue(running.pressPowerButton() == ComputerStatus.RUNNING, "the control case should run: ${running.computer}")
+                helper.assertTrue(
+                    off.computer.machine == null && failed.computer.machine == null && queued.computer.machine == null && napping.computer.machine == null,
+                    "only the control case should have a machine",
+                )
+                val candidates = ServerMachines.autosaveCandidates()
+                helper.assertTrue(running in candidates, "a running case should join the autosave cycle: $candidates")
+                for ((name, be) in listOf("S01" to off, "S02" to failed, "S04" to queued, "S14" to napping)) {
+                    helper.assertTrue(be !in candidates, "a case without a machine ($name) should not join the autosave cycle")
+                }
+            } finally {
+                if (running.computer.status == ComputerStatus.RUNNING) running.pressPowerButton()
+                for (pos in positions) removeCaseWithoutDrops(helper.level, helper.absolutePos(pos))
+            }
+        }.thenSucceed()
+    }
+
+    /**
+     * マス S01×E02・S02×E02・S14×E02（#1189）: チャンクが FULL でなくなったとき、マシンも復元の順番待ちもない台は何も変わらない
+     * （`saveForDemotion` が `chunkDemoted` を呼ぶのは、順番待ちの印が立った台だけ）。電源が切れてエラーを出している台（S01）と、
+     * #808 のエラー（S02。電源の状態は残る）は表示がエラーのまま。`chunkDemoted` を通すと OFF に変わるので、通っていないことが分かる。
+     * FULL でなくなった台（S14）は OFF のまま。対照に、順番待ちの台（S04）は印が下りて OFF になる。
+     *
+     * 電源の状態が入った台は、チャンクが FULL になった知らせ（`restorePromoted`）が遅れて届くと、復元の順番待ちに入って始まってしまう。
+     * そこで、先にチャンクを FULL でなくしてから状態を作り、実際のアンロードの列を待たずに `saveForDemotion` を直に呼ぶ
+     * （FULL でないチャンクの台は、`restorePromoted` が見ない）。実際の FULL でなくなる経路は `demotedChunkDropsAPendingRestore`
+     */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = 400)
+    fun demotionLeavesCasesWithoutAMachineOrARestoreWaitAlone(helper: GameTestHelper) {
+        val level = helper.level
+        // だれも読み込んでいない離れたチャンク（#747）
+        val slot = FarChunks.allocate(helper, keeper = true)
+        val positions = listOf(slot.pos(2, 200, 2), slot.pos(6, 200, 2), slot.pos(10, 200, 2), slot.pos(14, 200, 2))
+        for (pos in positions) level.setBlock(pos, KiBiBlocks.CASES.getValue(CaseTier.BASIC).get().defaultBlockState(), 3)
+        val cases = positions.map { level.getBlockEntity(it) as CaseBlockEntity }
+        val (noPower, failed, napping, queued) = cases
+        for (be in cases.drop(1)) installRequired(be)
+        // onLoad（次の tick のブロックエンティティの処理）が済むのを待ってから、チャンクを FULL でなくす
+        helper.startSequence().thenWaitUntil {
+            helper.assertTrue(cases.all { it.isLoadedOnServer }, "the cases should be loaded")
+        }.thenExecute {
+            slot.setFull(false)
+        }.thenWaitUntil {
+            val holder = level.chunkSource.chunkMap.getVisibleChunkIfPresent(slot.chunk.toLong())
+            helper.assertTrue(holder != null && !holder.fullStatus.isOrAfter(FullChunkStatus.FULL), "the chunk should no longer be FULL")
+        }.thenIdle(5).thenExecute {
+            // 以下は ComputerCase だけを操作する（ケースの操作はブロックの周りを読んで、一時のチケットでチャンクを FULL に戻してしまう）
+            // S01: 部品が足りなくて電源が入らず、ERROR のまま（電源は切れている）
+            noPower.computer.turnOn(null, MachineKey.of(level, positions[0]), NO_PARTS, true, MachineConfig.DEFAULT)
+            // S02: 復元の用意が投げて、電源の状態を残したまま ERROR（#808。`startRestore` の用意が投げたときの `abandonRestore`）
+            failed.computer.loadPoweredOn(true)
+            helper.assertTrue(failed.computer.beginRestore(), "a powered-on case should wait for a restore")
+            helper.assertTrue(failed.computer.abandonRestore(), "the pending restore should be abandoned")
+            // S14: FULL でなくなった（電源の状態は残り、表示は OFF）
+            napping.computer.loadPoweredOn(true)
+            helper.assertTrue(napping.computer.beginRestore(), "a powered-on case should wait for a restore")
+            napping.computer.chunkUnloaded()
+            // S04（列には積まない）
+            queued.computer.loadPoweredOn(true)
+            helper.assertTrue(queued.computer.beginRestore(), "a powered-on case should wait for a restore")
+            helper.assertTrue(
+                noPower.computer.status == ComputerStatus.ERROR && noPower.computer.error == ComputerError.MISSING_PARTS && !noPower.computer.poweredOn,
+                "the case without parts should show the error: ${noPower.computer}",
+            )
+            helper.assertTrue(
+                failed.computer.status == ComputerStatus.ERROR && failed.computer.error == ComputerError.UNAVAILABLE && failed.computer.poweredOn,
+                "the failed case should keep its power state: ${failed.computer}",
+            )
+            helper.assertTrue(napping.computer.status == ComputerStatus.OFF && napping.computer.poweredOn, "the napping case should look off: ${napping.computer}")
+            // FULL でなくなったチャンクの処理（実際はアンロードの列から呼ばれる）
+            val holder = level.chunkSource.chunkMap.getVisibleChunkIfPresent(slot.chunk.toLong())
+            helper.assertTrue(holder != null && holder.latestChunk != null && !holder.fullStatus.isOrAfter(FullChunkStatus.FULL), "the chunk should stay in memory, not FULL")
+            ServerMachines.saveForDemotion(holder!!)
+            helper.assertTrue(
+                noPower.computer.status == ComputerStatus.ERROR && noPower.computer.error == ComputerError.MISSING_PARTS && !noPower.computer.poweredOn,
+                "the case without parts should stay in the error: ${noPower.computer}",
+            )
+            helper.assertTrue(
+                failed.computer.status == ComputerStatus.ERROR && failed.computer.error == ComputerError.UNAVAILABLE && failed.computer.poweredOn,
+                "the failed case should stay in the error with its power state: ${failed.computer}",
+            )
+            helper.assertTrue(
+                napping.computer.status == ComputerStatus.OFF && napping.computer.poweredOn && !napping.computer.isRestorePending,
+                "the napping case should stay off with its power state: ${napping.computer}",
+            )
+            helper.assertTrue(
+                !queued.computer.isRestorePending && queued.computer.status == ComputerStatus.OFF && queued.computer.poweredOn,
+                "the demotion should drop the pending restore: ${queued.computer}",
+            )
+            helper.assertTrue(cases.all { it.computer.machine == null }, "no case should have a machine")
+            // FULL に戻したときに、電源の入ったままの台が復元を始めないよう、電源を切ってから戻す
+            for (be in cases) be.computer.turnOff()
+            slot.setFull(true)
+        }.thenWaitUntil {
+            helper.assertTrue(level.isLoaded(positions[0]), "the chunk should be FULL again")
+        }.thenExecute {
+            for (pos in positions) removeCaseWithoutDrops(level, pos)
+            slot.release()
+        }.thenSucceed()
+    }
     /** 順番待ちの台の部品を変えても、起動に要る部品がそろったままなら、印も列もそのまま（列から外しすぎない） */
     @JvmStatic
     @GameTest(template = SmokeGameTests.EMPTY)

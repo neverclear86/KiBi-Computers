@@ -666,7 +666,7 @@ object ServerMachines {
         autosaveTicks++
         if (autosaveTicks % saveConfig.autosavePeriodTicks == 0L) {
             if (!rotation.isCycleDone) LOGGER.warn("Autosave of computers did not finish within {} ticks", saveConfig.autosavePeriodTicks)
-            rotation.startCycle(tracked.filter { it.computer.machine != null && !it.computer.isRestoring })
+            rotation.startCycle(autosaveCandidates())
             Stats.autosaveCycleStarts++
         }
         if (rotation.isCycleDone) return
@@ -678,6 +678,12 @@ object ServerMachines {
             Stats.autosaveCycleTicks += rotation.cycleTicks
         }
     }
+
+    /**
+     * 自動保存の周期に入れる台: マシンがあり、復元の途中でない台だけ（マシンのない台は写すものがなく、復元の途中の台は戻し終わるまで
+     * 保存しない）。GameTest が周期の入れ方を確かめるため `internal`（#1189）
+     */
+    internal fun autosaveCandidates(): List<CaseBlockEntity> = tracked.filter { it.computer.machine != null && !it.computer.isRestoring }
 
     /** 自動保存で台を止めて書く相手（#81）。GameTest が包んで使えるよう `internal`（#1035） */
     internal val autosaveTarget: AutosaveTarget<CaseBlockEntity> = object : AutosaveTarget<CaseBlockEntity> {
@@ -1056,9 +1062,11 @@ object ServerMachines {
      * FULL でなくなった [holder] のチャンクのケースを、アンロードと同じ手順（[saveForUnload]）で取り出して書き、マシンを外す。
      * FULL に戻っていた・チャンクがもうない・動いているケースがなければ何もしない
      *
+     * GameTest が直に呼ぶため `internal`（#1189）
+     *
      * @return 取り出す手順を回した（動いているケースがあった）
      */
-    private fun saveForDemotion(holder: ChunkHolder): Boolean {
+    internal fun saveForDemotion(holder: ChunkHolder): Boolean {
         if (holder.fullStatus.isOrAfter(FullChunkStatus.FULL)) return false
         val chunk = holder.latestChunk as? LevelChunk ?: return false
         val live = chunk.blockEntities.values.filterIsInstance<CaseBlockEntity>().filter { !it.isRemoved }
