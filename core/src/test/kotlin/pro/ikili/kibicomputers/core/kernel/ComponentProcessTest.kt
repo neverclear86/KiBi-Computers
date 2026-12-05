@@ -365,10 +365,17 @@ class ComponentProcessTest {
             val before = m.memoryAccount.usedBytes
             val finishes = recordFinishes(h, m)
             m.spawnTest(h.program(spinForever()), runDriver())
-            val yields0 = h.scheduler.fuelYields.get()
             val rt = m.spawnRt(startSpins, TestDriver(ProcessKind.BLOCKING) { StepResult.Exit(0) })
-            h.scheduler.tick()
-            eventually(30_000, "譲らない") { h.scheduler.fuelYields.get() - yields0 >= 3 }
+            // startSpins が燃料を使い切り、譲るか待つかしてから CPU を取り直した回数。1 つ目の start はすぐ終わるので、燃料を使い切るのは
+            // 2 つ目の start の無限ループの中だけで、数えれば「作る途中で譲った」ことになる。スケジューラ全体の fuelYields は
+            // spinForever の分と区別できない（tick が進むと独りでも許可を返して数える。ADR 0047）ので使わない。
+            // フックはプロセスのスレッドで呼ばれるので、数えるだけにする（投げると燃料切れの処理が壊れる）
+            val regrants = AtomicInteger()
+            h.scheduler.hooks.afterFuelExhaustedGrant = { mm, pid -> if (mm === m && pid == rt.pid) regrants.incrementAndGet() }
+            // tick を回しながら待つ。1 回の tick だけだと、負荷で startSpins の着手が遅れたときに spinForever が、ほかに待つ者がいない間に
+            // スライスを足し続けて tick の燃料を独りで使い切り、その後は何も進まずに止まる（#1206）。2 回取り直すのを待つのは、
+            // 1 回目の後も作る途中のまま回り続け、また譲っていることまで見るため
+            h.tickUntilTrue("作る途中で譲らない") { regrants.get() >= 2 }
             assertWrittenCounted(m, rt, before)
             assertEquals(KillResult.DELIVERED, m.lock.withLockValue { m.killLocked(rt.process.pid, KillSignal.TERMINATE) })
             h.tickUntilTrue("終わらない") { rt.process.state.isTerminal }
