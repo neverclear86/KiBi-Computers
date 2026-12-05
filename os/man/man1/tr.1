@@ -23,6 +23,7 @@ Reads the standard input and writes it with characters translated, deleted or sq
 - a character as it is; `a-z` (a range)
 - `[:lower:]` `[:upper:]` `[:alpha:]` `[:digit:]` `[:alnum:]` `[:xdigit:]` `[:space:]` `[:blank:]` `[:punct:]` (ASCII only)
 - `\n` `\t` `\r` `\a` `\b` `\f` `\v` `\\`, and `\` with one to three octal digits for a byte value up to 255. `\` before another character is that character (`\-`)
+- a range whose end is a raw byte (`\200` to `\377`) must start with an ASCII character or a raw byte. It is read as byte values: `a-\377` is the ASCII characters from `a` to `\177` and the raw bytes from `\200` to `\377`, and `\000-\377` is every byte. A range from a character above ASCII to a raw byte (`é-\377`) is an error.
 - a `-` at the start or the end is a character. A set has at most 64 ranges.
 
 To give a set that starts with `-`, put `--` before it.

@@ -1196,7 +1196,10 @@ class BasicCommandsTest {
             axx
             4
             xxxx
+            xx
             tr: \200-a: range-endpoints are in reverse order
+            2
+            tr: é-\377: range-endpoints are of different kinds
             2
             tr: missing operand
             $usage
@@ -1224,7 +1227,9 @@ class BasicCommandsTest {
             printf 'a\200\377\n' | tr '\200-\377' x
             printf 'a\303\277\n' | tr '\377' x | wc -c
             printf 'a\377b\n' | tr '\000-\377' x; echo
+            printf 'b\377\n' | tr 'a-\377' x
             tr '\200-a' x 2>&1; echo ${'$'}?
+            tr 'é-\377' x 2>&1; echo ${'$'}?
             tr 2>&1; echo ${'$'}?
             tr a 2>&1; echo ${'$'}?
             tr -d a b 2>&1; echo ${'$'}?
