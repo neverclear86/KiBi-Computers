@@ -138,6 +138,22 @@ class ManCommandTest {
     }
 
     @Test
+    fun `intro(7)の導線は、設定の置き場・access・保存の注意・manが一次を、日英で書き、関連項目のページが実在する（#1195）`() {
+        val required = listOf("/home/etc/inittab", "~/.profile", "/home/bin", "access", "--help", "/sbin")
+        for ((lang, see) in listOf("" to "SEE ALSO", "ja/" to "関連項目")) {
+            val text = String(imageFile("/usr/share/man/${lang}man7/intro.7"), Charsets.UTF_8)
+            for (word in required) assertTrue(word in text, "intro(7) [${lang.ifEmpty { "en" }}] に $word がない")
+            val seeAlso = text.substringAfter("## $see")
+            val refs = Regex("""(\w+)\((\d)\)""").findAll(seeAlso).map { it.groupValues[1] to it.groupValues[2] }.toList()
+            assertTrue(refs.size >= 5, "関連項目が $refs しかない")
+            for ((name, sec) in refs) {
+                val page = "/usr/share/man/${lang}man$sec/$name.$sec"
+                assertEquals(FileType.REGULAR_FILE, runCatching { image.stat(VfsPath.parse(page)).type }.getOrNull(), "関連項目の $name($sec) のページ $page がない")
+            }
+        }
+    }
+
+    @Test
     fun `パイプにはSGRなしで80桁に折って書き、言語はLANGの形からフォールバックする`() {
         val out = sh(
             """
