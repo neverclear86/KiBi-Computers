@@ -1007,6 +1007,66 @@ class ComputerCaseTest {
         assertNull(manager["a"])
     }
 
+    /**
+     * ADR 1188 の S11×E10・S12×E10: 止まった・CRASHED の知らせがケースに届く前は、表示が RUNNING のままなので、電源ボタンは `turnOff`。
+     * CRASHED でも ERROR でなく OFF になり、後で届く知らせは外したマシンのものなので捨てる
+     */
+    @Test
+    fun `止まった・CRASHEDの知らせが届く前に電源を切ると、どちらもOFFにして後の知らせは捨てる`() {
+        for (crashed in listOf(false, true)) {
+            val case = ComputerCase<String>(CaseTier.BASIC, States())
+            val parts = withDisk(case.tier)
+            val machine = bootedCase(case, parts, "disk-a")
+            if (crashed) {
+                crash(machine)
+            } else {
+                machine.stop()
+                machine.awaitTerminationOrFail()
+                assertEquals(MachineState.STOPPED, machine.state)
+            }
+            assertEquals(ComputerStatus.RUNNING, case.status, "知らせの前（crashed=$crashed）")
+            assertEquals(ComputerStatus.OFF, case.pressPowerButton(manager, "a", parts, true, config))
+            assertNull(case.error)
+            assertFalse(case.poweredOn)
+            assertNull(case.machine)
+            assertNull(manager["a"])
+            repeat(5) { manager.tick() }
+            assertEquals(ComputerStatus.OFF, case.status, "後の知らせで表示が変わった（crashed=$crashed）")
+            assertNull(case.error)
+        }
+    }
+
+    /**
+     * ADR 1188 の S14×E10: FULL でないチャンクで休止した台（`chunkUnloaded` が印と表示だけを下ろし、`poweredOn` は真のまま）は、
+     * 表示が OFF なので電源ボタンは `turnOn`。復元はせず、新しく起動する。部品が足りなければ S02 にして電源を切る
+     */
+    @Test
+    fun `FULLでないチャンクで休止した台は、電源ボタンで復元せずに新しく起動し、部品が足りなければ電源を切る`() {
+        val case = ComputerCase<String>(CaseTier.BASIC)
+        case.loadPoweredOn(true)
+        assertTrue(case.beginRestore())
+        // S04×E02 → S14
+        case.chunkUnloaded()
+        assertEquals(ComputerStatus.OFF, case.status)
+        assertTrue(case.poweredOn)
+        assertFalse(case.isRestorePending)
+        assertNull(case.machine)
+        assertEquals(ComputerStatus.RUNNING, case.pressPowerButton(manager, "a", required(case.tier), true, config))
+        val machine = case.machine!!
+        assertSame(machine, manager["a"])
+        assertFalse(case.isRestoring, "復元の経路は通らない")
+        assertFalse(case.isRestorePending)
+        assertTrue(case.poweredOn)
+        // 動いている台の E02 も S14 になる。部品が足りなければ電源を切る
+        case.chunkUnloaded()
+        assertNull(manager["a"])
+        assertTrue(case.poweredOn)
+        assertEquals(ComputerStatus.ERROR, case.pressPowerButton(manager, "a", Parts(), true, config))
+        assertEquals(ComputerError.MISSING_PARTS, case.error)
+        assertFalse(case.poweredOn)
+        assertNull(case.machine)
+    }
+
     @Test
     fun `止まったSTOPPEDの台は、知らせの前にそろえるとOFFにして電源を切る`() {
         val events = States()

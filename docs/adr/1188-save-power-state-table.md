@@ -3,7 +3,7 @@
 - 状態: 採用（ADR 0081 の「ライフサイクル」と、0085 の「電源の状態の変わり方」「2 つの印」を、この表に置き換える。0081・0085 の各節は経緯として残す）
 - Issue: #1188（task。Epic #80）。出どころは設計書 `docs/design/stage1-basic-os.md` の決定 10・原則 G10（2026-12-05 オーナー承認。#1181）。原則の節は決定 13
 - 前提: ADR 0030（状態保存の PoC）、0049（起動）、0081（待機点保存のライフサイクル）、0082（節の中身）、0084（書き込みのスレッド）、0085（復元）、0086（殺したプロセスの通知）、0087（復元のイベント）、0088（MOD の版の違い）、0124（内蔵ディスク）、0131（プレイヤーの権限）、0306（`kibi:power`）、0564（掃除）、0635（起動ループの抑止）、0719（マシンの上限のコンフィグ）
-- 後続: #1189（全マスのテスト）、#132（チャンクの外での休止）、#128（電力）、#133（チャンクローダー）、#224（1.20.1 への移植）、#269（p2 の保存）、#1221・#1222・#1223（下の「今の実装と食い違うマス」）
+- 後続: #1189（全マスのテスト。下の「テストの対応」）、#1248（その網羅の機械的な確かめ）、#132（チャンクの外での休止）、#128（電力）、#133（チャンクローダー）、#224（1.20.1 への移植）、#269（p2 の保存）、#1221・#1222・#1223（下の「今の実装と食い違うマス」）
 - 番号は Issue 番号にそろえている
 
 ## 背景
@@ -494,6 +494,279 @@ ADR の文もコードからずれている（例: ADR 0085 の冷えた起動�
 | D1 | S04×E21（保存元なし） | ID がない・新しい ID の世代 0・書き込みの期限切れで冷えた起動にするとき、接続層は `ComputerCase.startRestore` で直に `boot` する。`ColdBootCause` の `NO_IDENTITY`・`NEW_ID`・`WRITES_PENDING` はどこからも出ず、`RestoreListener` も呼ばれない（数え口は `restoreFallbacks` でなく `restoresColdStart`） | ADR 0085 の表どおり、この 3 つも冷えた起動の理由として知らせ・ログ・数え口に出る | #1221（解消。E21 の「保存元なし」の行。数え口は `restoresColdStart` と `restoreFallbacks` の両方に入り、`Cold-booting ...` の行は DEBUG に下げて INFO は知らせの 1 行だけ） |
 | D2 | S04×E10、S04×E18 | `turnOff`・`partsChanged`（と `powerLost`）は `isRestorePending` を下ろすが、`RestoreQueue` から外さない。残った台は順番が来たとき何もしないが、その tick の `restoresPerTick` の枠を 1 つ使う | 印を下ろす経路は、列からも外す（`RestoreQueue.remove` の KDoc の「電源を切った」） | #1222（解消。電源ボタン・部品の変更の後に、印が下りていれば `ServerMachines.cancelRestore` で外す。`powerLost` は #128 で呼び手を足すときに同じ処理を通す） |
 | D3 | S03×E16 | claim の待ちの間に壊すと、ID が未確定（`currentIdentity` が `null`）なのでディレクトリを消さない（後で掃除が拾う） | プレイヤーの破壊・爆発は、そのケースのディレクトリを消す（ADR 0081） | #1223（解消。`deleteSaves` は待ちを取り消さず、置き場の `deleteWhenClaimed` で「確定したら消す待ち」に変える。`pollDeferredClaims` が確定の順のまま判定し、`KEPT`・`TAKEN_OVER` なら索引から外して `delete`、それ以外は索引から外すだけ。後ろに並ぶ同じ ID の写しの判定より前に片付けるので、写しは重複にならない。生の ID だけでは消さない） |
+
+## テストの対応（#1189）
+
+表の行ごとに、振る舞いを確かめるテストを挙げる。決めたこと:
+
+- **行（とその枝）ごとに対応付ける。** マスの数だけテストを作らない。範囲の行（`S05×E02〜S10×E02` など）は、代表の状態を確かめるテストを挙げ、代表にした状態を書く。
+- **置き場は「実装の場所」で分ける**（決定 10）。`ComputerCase`・`Machine`・`AutosaveRotation`・`RestoreQueue`・`MachineSaveStore`・`SaveCleanup` が答えを出すものは core の単体テスト、`CaseBlockEntity`・`ServerMachines`・`CaseBlock`・`CaseWiring` が答えを出すものは GameTest（1.21.1 NeoForge の `platform-neoforge-1.21.1/src/main/kotlin/.../gametest/`）。
+- 書き方: core のテストは `クラス`「メソッド名」、GameTest は `クラス.メソッド`。**（#1189）** は、この Issue で足したテスト（足したテストの KDoc にもマスの ID を書いた）。
+- **「起きない」の行**: コードに守りがあるものは守りのテストを挙げる。構造上起きない（マシンがない台への `reboot` など）ものは「テストなし」と理由を書く。
+- **網羅の機械的な確かめ**（ADR の表の ID とこの節の ID の突き合わせ）は、この Issue では作らない。ADR をビルドの入力にし、ワークフローの「ビルドに入らないファイル」の一覧も直す必要があり、テストの追加とは別の変更になるため（#1248 に回した）。
+- 表と振る舞いの新しい食い違いは、この対応付けでは見つからなかった（D4 以降はない）。
+
+### E01 チャンクのアンロード
+
+| マス | テスト |
+| --- | --- |
+| S01×E01, S02×E01, S14×E01 | `ComputerCaseTest`「アンロード・破壊でマシンを外してOFFにする」、`ComputerCaseTest`「電源の状態は表のとおりに変わり、変わったら知らせる」（アンロードで `poweredOn` を変えない）、`AsyncSaveGameTests.unloadDuringWriteAdoptsTheReservation`（W の予約を NBT に載せる） |
+| S03×E01 | `ClaimIoGameTests.deferredClaimCaseIsInertAndUnloadCancelsIt` |
+| S04×E01 | `ClaimIoGameTests.claimDeferredWhileQueuedLeavesTheRestoreQueue`（列から外す `cancelRestore`）、`ComputerCaseTest`「FULLでないチャンクで休止した台は、電源ボタンで復元せずに新しく起動し、部品が足りなければ電源を切る」（印を下ろして OFF・`poweredOn` は真のまま。#1189） |
+| S05×E01, S06×E01, S07×E01 | `ComputerCaseTest`「知らせが届く前に電源を切ったら、古いマシンにはつながない」（外すと取り消し、CANCELLED が 1 回）、`MachineRestoreTest`「後段の後も、知らせ（RESTORED）が返るまでは保存しない」（取り出さない） |
+| S08×E01 | `KilledOnSaveNoticeTest`「起動の途中・再起動の待ちの写しの冷えた起動では、initを殺した1行を出さない」（`BOOTING` で写す）、`RebootBackoffMachineTest`「起動の途中と、rebootを受け付けて止まり切る前は、保存を待つ価値がある」（`isSettlingForSave`） |
+| S09×E01 | `MachineSaveGameTests.chunkUnloadSavesTheMachine`、`AsyncSaveGameTests.unloadDuringWriteAdoptsTheReservation`、`KilledOnSaveNoticeTest`「写しの中で殺したブロッキング型の子は、戻すとKILLEDのゾンビで親に数えてあり、受け手の後にコンソールへ1行ずつ出る」 |
+| S10×E01 | `BootTest`「再起動の求めを配る前の写しは、REBOOT_PENDINGの理由」、`TestComputerGameTests.deferredRebootIsNotWaitedForOnSave`（`rebootNotified` は待たない） |
+| S11×E01 | `MachineSaveGameTests.unloadSaveSettlesAStoppedMachine`、`MachineSaveGameTests.unloadSaveSettlesAMachineStoppedAfterCapture`（取り出しの後のそろえ）、`ComputerCaseTest`「止まったSTOPPEDの台は、知らせの前にそろえるとOFFにして電源を切る」 |
+| S12×E01 | `ComputerCaseTest`「CRASHEDの知らせの前にそろえると、エラーにして電源を切り、後の知らせで二重にならない」、`ComputerCaseTest`「写した後にCRASHEDになった台も、そろえると電源が切れる」（GameTest からは本物のマシンを CRASHED にできないので core で確かめる） |
+
+### E02 チャンクが FULL でなくなった
+
+| マス | テスト |
+| --- | --- |
+| S01×E02, S02×E02, S14×E02 | テストなし（マシンも順番待ちもないので、`saveForDemotion` の取り出しにも `chunkDemoted` にも乗らない） |
+| S03×E02 | `MachineRestoreGameTests.deferredClaimWhileTheChunkLeavesFull`（確定しても FULL でなければ順番待ちに入れない → S14） |
+| S04×E02 | `MachineRestoreGameTests.demotedChunkDropsAPendingRestore` |
+| S05×E02〜S10×E02 | 代表は S09: `MachineSaveGameTests.demotedChunkSavesAndStopsTheMachine`、`demotedChunkIsMarkedUnsavedOnCompletion`（完了を受け取ってから載せる。規則 5）、`demotedChunkCompletionReachesDiskWhileInMemory`、`demotionOfACapturedMachineRaisesTheHolderFlag`（#761）。S05〜S08・S10 の取り出しの判定は E01 と同じ（上の行） |
+| S11×E02, S12×E02 | `MachineSaveGameTests.demotedChunkSettlesAMachineStoppedAfterCapture`、`demotionSettleOfAStoppedMachineRaisesTheHolderFlag`（S11）。S12 のそろえは E01 の S12 の行 |
+
+### E03 チャンクが FULL に戻った
+
+| マス | テスト |
+| --- | --- |
+| S01×E03 | `ComputerCaseTest`「電源が入っていたら復元の順番待ちになり、IDがなければつないでから冷えた起動する」（電源が切れていれば `beginRestore` は偽） |
+| S02×E03 | `ComputerCaseLoadFailureTest`「復元でマシンを作る処理が投げたら順番待ちを抜けてエラーにし電源は残す」（#808 の台は次の `beginRestore` でまた順番待ち） |
+| S14×E03 | `MachineRestoreGameTests.restoresTheDemotionSaveWhenTheChunkIsFullAgain` |
+| S03×E03 | `MachineRestoreGameTests.deferredClaimWhileTheChunkLeavesFull` |
+| S04×E03 | `RestoreQueueTest`「積んだ順にtickごとの上限まで始め、重ねて積まない」 |
+| `onLoad` の前のケース | `MachineSaveGameTests.promotedChunkWaitsForOnLoadBeforeRestoring`、`MachineRestoreGameTests.restoresAPromotedChunkCaseAfterOnLoad` |
+| S05×E03〜S12×E03 | 起きない・テストなし（FULL でなくなったときに E02 が外している。E02 の行のテストが外すことを確かめる） |
+
+### E04 ケースの読み込み・設置
+
+| マス | テスト |
+| --- | --- |
+| S01×E04 | `MachineRestoreGameTests.poweredOffCaseIsNotRestored`、`CaseBlockGameTests.partsAreSavedButPowerIsNot` |
+| S04×E04 | `MachineRestoreGameTests.restoresARunningComputerOnLoad` |
+| S03×E04 | `ClaimIoGameTests.claimsThatNeedAReadWaitOffTheMainThread`、`ClaimIoGameTests.deferredClaimCaseIsInertAndUnloadCancelsIt`（電源ありは印だけで列に積まない） |
+| S05×E04〜S12×E04, S14×E04 | 起きない・テストなし（読み込んだばかりのケースにマシンはない） |
+
+### E05 待っていた claim の確定
+
+| マス | テスト |
+| --- | --- |
+| S03×E05 | `MachineRestoreGameTests.restoresACaseWhoseClaimWaitedForARead`（S04 へ）、`MachineRestoreGameTests.deferredClaimWhileTheChunkLeavesFull`（S14 へ）、`ClaimIoGameTests.pullingAPartWhileTheClaimWaitsKeepsTheWait`（`poweredOn` 偽 → S02。#1189）、`MachineDeferredClaimTest`「同じIDの写しは来た順に確定し、先の台がKEPT、後の台が重複になる」 |
+| 待ちでなくなった・消えた・アンロード済み | `ClaimIoGameTests.deferredClaimForACaseNoLongerWaitingIsDropped`、`MachineDeferredClaimTest`「取り消した待ちは確定せず、索引にも残らない」 |
+| S01×E05, S02×E05, S04×E05〜S12×E05, S14×E05 | 起きない（`onDeferredClaim` の守り。上の「待ちでなくなった」の行のテスト） |
+
+### E06 サーバーの停止
+
+停止の本物の入口（`onServerStopping`）はサーバーを止めるので、GameTest は `ServerMachines.saveForStop` を直に呼ぶ。
+
+| マス | テスト |
+| --- | --- |
+| S01×E06, S02×E06, S14×E06 | `MachineSaveGameTests.flushingTheClaimMarksReachesTheDisk`、`flushingTheClaimMarksAChunkThatJustLeftFull`（#762 の `flushChangedLater`） |
+| S03×E06 | `ClaimIoGameTests.deferredClaimCaseIsInertAndUnloadCancelsIt`（どの方針でも取り出さない） |
+| S04×E06 | テストなし（マシンがないので `saveForStop` の取り出しに乗らない。NBT は E04 で読んだ値のまま。読み込み直しは `MachineRestoreGameTests.restoresARunningComputerOnLoad`） |
+| S05×E06, S06×E06, S07×E06 | `MachineRestoreTest`「後段の後も、知らせ（RESTORED）が返るまでは保存しない」（`Machine.captureCopyAttempt` が `restoreTransient` で `Declined`） |
+| S08×E06, S10×E06 | E01 の S08・S10 の行と同じ判定（`BOOTING`・`REBOOT_PENDING` の写し）。停止の手順の待ちは `MachineSaveGameTests.stopSaveSettlesAMachineStoppedAfterCapture` |
+| S09×E06 | `MachineSaveGameTests.identityGenerationsAndMarks`（書き終わってから世代を進め、チャンクの保存で印）、`stopMarksAChunkThatJustLeftFull`（FULL でなければ `isUnsaved`。#653） |
+| S11×E06, S12×E06 | `MachineSaveGameTests.stopSaveSettlesAStoppedMachine`、`stopSaveSettlesAMachineStoppedAfterCapture`、`stopMarksAChunkThatJustLeftFullForAStoppedMachine`。S12 のそろえは E01 の S12 の行 |
+| 取り出しの後のアンロードの列 | `ChunkUnloadDrainGameTests.drainRunsMainThreadTasksBetweenRequeues`、`requeueingTaskLeavesQueueWhenDrainTimesOut` |
+
+### E07 停止の後に来る `ChunkEvent.Unload`
+
+| マス | テスト |
+| --- | --- |
+| S08×E07〜S10×E07（取り出し済み） | `MachineSaveGameTests.unloadMarksACaseWhoseChunkHolderWasGone`（`isCaptured` の台に `isUnsaved`）。代表は S09 |
+| S01×E07〜S07×E07, S11×E07, S12×E07, S14×E07 | E01 の各行のテスト（同じ経路） |
+
+### E08 自動保存
+
+GameTest のサーバーでは自動保存を切っているので、GameTest は自前の `AutosaveRotation` を回す。
+
+| マス | テスト |
+| --- | --- |
+| S01×E08〜S04×E08, S14×E08 | テストなし（`autosaveTick` が周期に入れるのは `machine != null` の台だけ。マシンがないので写す経路がない） |
+| S05×E08, S06×E08, S07×E08 | `AutosaveRotationTest`「READYのまま待っても写せない台（取り出しがDeclined）は書いたものとして数え、周期が終わる」、`MachineRestoreTest`「後段の後も、知らせ（RESTORED）が返るまでは保存しない」 |
+| S08×E08 | `AutosaveRotationTest`「4 tick経ってもREADYにならない台は飛ばされ、次の周期の先頭に来る。3 tick目にREADYになった台は書かれる」 |
+| S09×E08（READY） | `AutosaveRotationTest`「2回目から相当 - 1000台・回数1は64 tickで一巡し、飛ばす台はない」、`AutosaveCaptureTest`「写しが取れたらその回数を返し、取り直さない」 |
+| S09×E08（一瞬の TRANSIENT） | `MachineQuiesceTest`「自動保存の取り出しがstepの始めの一瞬に当たるとNOT_READYで、READYに戻れば写す」、`AutosaveRotationTest`「READYを見た後の取り出しの時に一瞬TRANSIENTだった台は、同じ周期の次のtickに書かれる」、「handleがREADYのまま窓に当たり続ける台は、2倍のautosaveQuiesceTicksまでに飛ばされ、周期は終わる」、`MachineSaveGameTests.autosaveRetriesACaseCaughtInATransientWindow` |
+| S09×E08（TRANSIENT・UNSAVEABLE） | `AutosaveRotationTest`「4 tick経ってもREADYにならない台は飛ばされ、…」（READY にならない台は飛ばす）、`MachineQuiesceTest`「stepの途中の待機点型はTRANSIENTで、SKIP_IF_TRANSIENTは写さない」。`MachineQuiesceTest`「待機点にいないブロッキング型はUNSAVEABLEで、自動保存の写しでも殺す」は本番の呼び手が通らない枝（決定 7）なので、このマスには当てない |
+| S10×E08 | `RebootBackoffMachineTest`「起動の途中と、rebootを受け付けて止まり切る前は、保存を待つ価値がある」（TRANSIENT のまま）と S08 の行（飛ばす） |
+| S11×E08 | `BootTest`「ゲストが止めた台は、ケースが外す前なら自動保存の方針でも写せる」（#1189） |
+| S12×E08 | `CaptureCrashedTest`「CRASHEDの台は、知らせを配る前でもどちらの方針でも写さない」 |
+
+### E09 書き込みの完了
+
+| マス | テスト |
+| --- | --- |
+| 全状態 × E09（W あり） | `AsyncSaveGameTests.identityAdvancesOnCompletion`、`overlappingReservationsCompleteInOrder`（大きい世代だけ採る）、`reassignedIdIsAdopted`（ID が違えば比べずに採る）、`MachineSaveGameTests.demotedChunkIsMarkedUnsavedOnCompletion`（FULL でなければ `isUnsaved`）、`MachineSaveStoreAsyncTest`「全体の書き込みの完了を受け取るまでは前の基準、失敗なら基準もcommittedも変わらない」 |
+| 壊したケース × E09 | `AsyncSaveGameTests.breakDuringWriteDeletesTheSaves` |
+
+### E10 電源ボタン
+
+| マス | テスト |
+| --- | --- |
+| S01×E10, S02×E10 | `ComputerCaseTest`「部品がそろえば電源でマシンが作られ、もう一度押すと止まる」、「部品が足りなければエラーで、マシンを作らない」、`ComputerCaseLoadFailureTest`「電源を入れてマシンを作る処理が投げたらエラーにして投げ直し電源は入れない」、`CaseBlockGameTests.powerButtonStartsAndStopsMachine`、`powerWithoutPartsShowsError`、`BootLanguageGameTests`（#661 の言語） |
+| S14×E10 | `ComputerCaseTest`「FULLでないチャンクで休止した台は、電源ボタンで復元せずに新しく起動し、部品が足りなければ電源を切る」（#1189） |
+| S03×E10 | `ClaimIoGameTests.deferredClaimCaseIsInertAndUnloadCancelsIt`、`ClaimIoGameTests.pullingAPartWhileTheClaimWaitsKeepsTheWait`（#1189） |
+| S04×E10 | `MachineRestoreGameTests.powerButtonWhileQueuedLeavesTheRestoreQueue`、`ComputerCaseTest`「復元の順番待ちの間に電源を切ると、始めない」 |
+| S05×E10〜S10×E10 | S05・S06: `ComputerCaseTest`「知らせが届く前に電源を切ったら、古いマシンにはつながない」、`MachineRestoreGameTests.turningOffWhileRestoringDoesNotWireTheOldMachine`。S07: `ComputerCaseRestoreStepsTest`「戻せたときにonReadyの中で電源を切ったら、外したマシンの呼び出しは配り直さず、finishedは呼ぶ」。S09: `CaseBlockGameTests.powerButtonStartsAndStopsMachine`。S08・S10 は `turnOff` が呼ぶ `stop`: `BootTest`「rebootの後にstopすると再起動しない」、`RebootBackoffMachineTest`「待つ間にstopすると再起動せず、借りも返す」 |
+| S11×E10, S12×E10 | `ComputerCaseTest`「止まった・CRASHEDの知らせが届く前に電源を切ると、どちらもOFFにして後の知らせは捨てる」（#1189） |
+
+### E11 `reboot` の求め
+
+| マス | テスト |
+| --- | --- |
+| S09×E11 | `BootTest`「rebootはすべて止まってからonRebootRequestedを1回呼び、既定の実装でもう一度起動する」、`WasiP1PowerTest`「rebootは受け付けたら戻らず、すべて止めてから起動し直す」、`RebootBackoffMachineTest`「動いたtick数だけ借りが減る」 |
+| S10×E11 | `RebootBackoffMachineTest`「待つ間に重ねてrebootしても、期限も借りも列の項目も起動し直す回数も変わらない」、「通知を積んだ後、配る前に重ねてrebootしても、借りも起動し直す回数も変わらない」 |
+| S11×E11 | `BootTest`「再起動の通知を積んで配る前も止まっていない扱いで、stopで取り消すと止まった扱い」（STOPPED の台が受け付ける）、`ComputerCaseTest`「再起動を待つ間はSTOPPEDが先に届いても電源を切らず、期限の後に同じマシンが起動し直す」 |
+| S12×E11 | `BootTest`「再起動の途中でもCRASHEDなら止まった扱い」（最後に `reboot` を断ることを確かめる。#1189） |
+| S01×E11〜S08×E11, S14×E11 | 起きない・テストなし（マシンがない・`quiesce` で止まっている・ゲストのプロセスがまだない）。一度も起動していない台が断ることは `BootTest`「rebootはすべて止まってから…」の先頭 |
+
+### E12 再起動の通知と、起動ループの待ちの期限
+
+| マス | テスト |
+| --- | --- |
+| S10×E12 | `RebootBackoffMachineTest`「繰り返す再起動は期限のtickまで遅らせ、期限のtickで1回だけ起動し直す」、`BootTest`「rebootはすべて止まってから…」、`MachineRestoreTest`「戻したマシンでもプロセスの再起動の求めを受け付け、戻した表を片付けて最後のBootConfigで起動し直す」 |
+| S10×E12（外した後） | `MachineManagerTest`「起動の失敗と再起動の求めを転送し、外した後は捨てる」 |
+| そのほかの状態 × E12 | `RebootBackoffMachineTest`「待つ間にstopすると再起動せず、借りも返す」、「待つ間にbootすると受け付け、古い期限では起動し直さない」 |
+
+### E13 init の終了・`poweroff`
+
+| マス | テスト |
+| --- | --- |
+| S09×E13 | `ComputerCaseTest`「initが自分で終わったら電源が切れて表示もOFFになる」、「ゲストがkibi_computer_powerで止めたら電源が切れる」 |
+| S11×E13（保存の経路が先） | `ComputerCaseTest`「止まったSTOPPEDの台は、知らせの前にそろえるとOFFにして電源を切る」、「ゲストが止めた直後のSTOPPINGの台も、そろえると写す前に電源を切る」 |
+| S10×E13 | `ComputerCaseTest`「ゲストがkibi_computer_powerで再起動しても電源は切れない」、「再起動を待つ間はSTOPPEDが先に届いても電源を切らず、…」 |
+| S05×E13〜S07×E13 | `MachineRestoreTest`「戻したプロセスは知らせが返るまで動かない」、`ComputerCaseTest`「復元の途中の台は、STOPPEDでもそろえても何もしない」 |
+| S01×E13〜S04×E13, S08×E13, S12×E13, S14×E13 | 起きない・テストなし（init が動いていない・CRASHED は抜けない） |
+
+### E14 起動の失敗
+
+| マス | テスト |
+| --- | --- |
+| S08×E14 | `ComputerCaseTest`「起動に失敗したらエラーにしてマシンを外し、電源ボタン1回でまた起動する」、「再起動の後に起動に失敗してもエラーにして外す」、「戻せずに冷えた起動をして失敗したらエラーにして外す」、`TestComputerGameTests.bootFailureShowsErrorAndDisconnectsWiring`、`BootGameTests.bootWithoutDiskFails` |
+| S08×E14（知らせの前に保存の経路） | `ComputerCaseTest`「起動に失敗したSTOPPEDの台は、知らせの前にそろえるとBOOT_FAILEDでなくOFFになる」 |
+| S08×E14（もう起動し直した） | `ComputerCaseTest`「古いマシンや動いているマシンの起動の失敗は無視する」 |
+| `stop` で取り消した起動 | `CompileWaitTest`「読み込みの後にinitを作れず起動に失敗したら、取り消しの登録は外れ、失敗は1回だけ知らせる」、`ComputerCaseTest`「起動を待たせる口で止めた台は、閉じなくてもstopで待ちが解けて止まる」 |
+| そのほかの状態 × E14 | 起きない・テストなし（起動中でない台には `BootSequence` がない） |
+
+### E15 カーネルの不整合（CRASHED）
+
+| マス | テスト |
+| --- | --- |
+| S05×E15 | `MachineRestoreTest`「表に入れる途中で失敗したらCRASHEDにし、知らせは送らず、作ったものを返す」 |
+| S07×E15〜S11×E15 | 代表は S09: `ComputerCaseTest`「マシンがCRASHEDになるとエラーにして外す」、「CRASHEDになると、画面に理由を書いてからマシンを外す」、「そろえずにCRASHEDの知らせが届いた台の原因も、マネージャーの出し先に1回だけ出る」、`TestComputerGameTests.crashedMachineDisconnectsWiring`。S10: `BootTest`「再起動の途中でもCRASHEDなら止まった扱い」、`RebootBackoffMachineTest`「rebootを受け付けて止まり切る前にCRASHEDになった台は、保存を待たず、写さない」 |
+| S12×E15（知らせの前に保存の経路） | `ComputerCaseTest`「CRASHEDの知らせの前にそろえると、…」、「CRASHEDでそろえた台の原因は、マネージャーの出し先に1回だけ出て、後の知らせで重ならない」 |
+| S01×E15〜S04×E15, S06×E15, S14×E15 | 起きない・テストなし（マシンがない・表が空） |
+
+### E16 プレイヤーがブロックを壊す・爆発
+
+| マス | テスト |
+| --- | --- |
+| S01×E16, S02×E16, S04×E16〜S12×E16, S14×E16 | `MachineSaveGameTests.identityGenerationsAndMarks`（プレイヤーの破壊）、`MachineSaveGameTests.explosionDeletesTheSaves`、`AsyncSaveGameTests.breakDuringWriteDeletesTheSaves`（W があれば予約の ID）、`PlayerAccessGameTests.strangersCannotBreakOwnedCases`・`ownedCasesSurviveExplosions`（ADR 0131）。代表は S09 |
+| S03×E16 | `ClaimIoGameTests.breakingADeferredClaimDeletesTheSavesOnceOwned`、`MachineDeferredClaimTest`「待つ間に壊した台は、確定してKEPTならディレクトリを消し、…」ほか 2 件 |
+
+### E17 そのほかの `setRemoved`
+
+| マス | テスト |
+| --- | --- |
+| 全状態 × E17 | `MachineSaveGameTests.identityGenerationsAndMarks`（`setRemoved` だけではディレクトリを消さない）、`MachineManagerGameTests.slotFollowsBlockEntityLifecycle`（外して閉じる）、`MachineManagerTest`「MachineSlotはアンロードと破壊を区別し、自分のマシンだけ外す」、`ComputerCaseTest`「アンロード・破壊でマシンを外してOFFにする」 |
+
+### E18 部品・ディスクを抜く・挿す
+
+| マス | テスト |
+| --- | --- |
+| S01×E18, S02×E18, S14×E18, S03×E18（電源オフ） | `ComputerCaseTest`「ゲストが止めた後は電源が切れていて、根のディスクを抜いても何も起きない」 |
+| S03×E18（電源あり） | `ClaimIoGameTests.pullingAPartWhileTheClaimWaitsKeepsTheWait`（#1189） |
+| S04×E18 | `MachineRestoreGameTests.removingARequiredPartWhileQueuedLeavesTheRestoreQueue`、`swappingAPartWhileQueuedKeepsTheRestoreQueue` |
+| S05×E18〜S07×E18 | `MachineRestoreBranchesTest`「復元の途中で予約の後に頼るディスクを抜くと止めるべきと答え、…」、「復元の途中で予約の前に頼るディスクを抜いても止めるべきと答え、…」 |
+| S08×E18〜S10×E18 | `ComputerCaseTest`「動いている間に必須の部品を抜くと止まる。拡張カードは止めない」、「動いている間に根のディスクを抜くと止まり、足りない部品はSTORAGE」、「根でないディスクを抜いても、ディスクを足しても止めない」、`DiskHotplugTest`「起動の途中に挿して根に選ばれたディスクを、initを作る前に抜くと止めるべきと答える」（S08）、`DiskHotplugTest`「再起動の待ちとゲストが止めた後に根以外を抜いても止めず、イベントも出さない」（S10） |
+| S11×E18, S12×E18 | `DiskHotplugTest`「再起動の待ちとゲストが止めた後に根以外を抜いても止めず、イベントも出さない」（S11）。部品の判定は S09 と同じ `ComputerCase.partsChanged` |
+
+### E19 持ち主の変更（`owner.bin` の epoch）
+
+| マス | テスト |
+| --- | --- |
+| 読み込み × `KEPT`・`TAKEN_OVER` | `MachineClaimTest`「アンロードした後に同じUUIDを別の位置で読み込むと引き取る」、「AからBへ運び、Aへ運び戻しても状態が残る」 |
+| 読み込み × `NEW_ID_*` | `MachineClaimTest`「同時に読み込まれた重複は、後から来た方が新しいUUID」、`ColdBootCauseTest`「新しいIDを振った直後なら NEW_ID」、`MachineSaveGameTests.identityGenerationsAndMarks`（写したタグ） |
+| S05×E19〜S12×E19 | `MachineRestoreGameTests.runningCaseClaimsAMergedIdSynchronously`。代表は S09 |
+| S01×E19, S02×E19, S04×E19, S14×E19 | `ClaimIoGameTests.claimDeferredWhileQueuedLeavesTheRestoreQueue`（S04 → S03）、`ClaimIoGameTests.pastedCopiesDoNotTouchTheDisk`（その場で決まる） |
+| S03×E19 | `ClaimIoGameTests.reclaimDuringTheWaitOffersTheSkippedRestore` |
+| `identity` のある台 × `/data merge` | `MachineSaveGameTests.identityGenerationsAndMarks` |
+| 書くとき × 持ち主・epoch が合わない | `MachineSaveStoreTest`「書く前の確かめ - owner_binの持ち主・epochが違えば元のディレクトリに書かず振り直す」、`MachineSaveStoreAsyncTest`「持ち主が合わないsubmitは新しいIDの世代1、続く予約は新しいIDの世代2」、`AsyncSaveGameTests.reassignedIdIsAdopted` |
+
+### E20 持ち主の変更（プレイヤーの権限）
+
+| マス | テスト |
+| --- | --- |
+| 全状態 × E20 | `PlayerAccessGameTests.machinesFollowTheOwnersFairShareGroup`、`accessIsSavedInTheBlockEntity`、`FairShareWiringTest`「待機点型のstepは、並んだときの組で許可を借り、持ち主が変わっても借りた組へ返す」 |
+
+### E21 復元の順番が来た
+
+| マス | テスト |
+| --- | --- |
+| S04×E21（書き込みが終わっていない） | `RestoreQueueTest`「書き込みの終わっていない台は後回しにし、期限を過ぎたら冷えた起動として始める」、`MachineRestoreGameTests.coldBootsWhenTheWriteDoesNotFinishInTime` |
+| S04×E21（保存元あり） | `MachineRestoreGameTests.restoresARunningComputerOnLoad`、`restoreFromSaveIsCounted` |
+| S04×E21（保存元なし） | `ComputerCaseTest`「電源が入っていたら復元の順番待ちになり、IDがなければつないでから冷えた起動する」、`ComputerCaseRestoreStepsTest`「保存元があってもrestoreが断ったら、同期でonReady、起動、RESTORE_FAILEDのfinishedを1回だけ届ける」、`ColdBootCauseTest`（4 件）、`MachineRestoreGameTests.coldBootsWithoutIdentityReportsNoIdentity`、`restoreStatsCountEachOutcome` |
+| S04×E21（部品が足りない） | `ComputerCaseTest`「復元で部品が足りなければエラーにして電源を切る」 |
+| S04×E21（用意・マシンを作る処理が投げた） | `ComputerCaseLoadFailureTest`「復元でマシンを作る処理が投げたら…」、「復元の前の用意が投げたら…」、`RestoreQueueTest`「1台が投げても残りの台を始め、投げた台は積み直さない」、`MachineRestoreGameTests.failedRestorePreparationLeavesAnErrorNotRunning` |
+| 順番待ちでない台 × E21 | `ComputerCaseTest`「復元の順番待ちの間に電源を切ると、始めない」、`ComputerCaseLoadFailureTest`「順番待ちでなければ復元をやめても表示を変えない」 |
+
+### E22 復元の前段の成否
+
+| マス | テスト |
+| --- | --- |
+| S05×E22（成功） | `MachineRestoreTest`「入力を待っていたp1のプロセスを戻し、続きの入力に答える」 |
+| S05×E22（失敗） | `MachineRestoreTest`「戻せる世代がなければ冷えた起動待ちになり、受け手が始める」、`MachineRestoreBranchesTest` の冷えた起動の各件（理由ごと）、`LimitLoweredRestoreTest`「RAMを下げて写しが収まらなければ、上限の理由で冷えた起動になる」（`OVER_LIMIT`）、`RestoreVersionTest`（`MOD_VERSION`） |
+| S05×E22（取り消し） | `MachineRestoreTest`「表に入れる前にstopすると取り消し、マシンは止まったまま」、`RestoreModuleWaitTest`「読み込みを待つ間にstopすると、読み込みを取り消してCANCELLEDが1回だけ届く」 |
+| S06×E22（配る前の取り消し） | `MachineRestoreTest`「冷えた起動待ちで知らせを配る前にstopすると、CANCELLEDが1回だけ届く」 |
+
+### E23 復元の後段の成否
+
+| マス | テスト |
+| --- | --- |
+| S05×E23（成功） | `MachineRestoreTest`「戻したプロセスは知らせが返るまで動かない」、`RestoreEventTest`「成功した復元で、実時間とゲーム内時間の飛びを1件ずつ届ける」 |
+| S05×E23（失敗） | `MachineRestoreTest`「表に入れる途中で失敗したらCRASHEDにし、…」、「採用済みの親と未採用の子が混ざる位置で後段が失敗しても、…」、`MachineRestoreBranchesTest`「表に入れた後に後段が失敗しても、…」 |
+| S05×E23（取り消し済み） | `MachineRestoreTest`「取り消した後のrestoreは断り、古い前段のものは返す」 |
+
+### E24 復元の終わりの知らせ
+
+| マス | テスト |
+| --- | --- |
+| S07×E24 | `ComputerCaseRestoreStepsTest`「戻せたときにonReadyが投げても、積んだ呼び出しを配り直してdetachedで終え、finishedを呼ぶ」、`MachineRestoreBranchesTest`「復元の後に、保存した表にない挿さっているディスクを自動でマウントしてdisk-insertedを出す」、`MachineRestoreGameTests.restoredShellRedrawsThePrompt` |
+| S06×E24 | `ComputerCaseTest`「戻せなければ知らせの後につないで冷えた起動する」、`KilledOnSaveNoticeTest`「initを写しの中で殺した写しは、冷えた起動の前に1行出し、…」 |
+| `onReady` が投げた | `ComputerCaseRestoreStepsTest`「冷えた起動でonReadyが投げても、…」、「onReadyとfinishedの両方が投げても、…」 |
+| 今のマシンでない・CANCELLED | `ComputerCaseTest`「知らせが届く前に電源を切ったら、古いマシンにはつながない」、`ComputerCaseRestoreStepsTest`「冷えた起動でonReadyの中で電源を切ったら、外したマシンは起動せず、finishedは呼ぶ」 |
+
+### E25 異常終了の後の起動（書きかけの世代）
+
+| マス | テスト |
+| --- | --- |
+| S04×E25（NBT の世代のファイルがある） | `MachineRestoreGameTests.restoresARunningComputerOnLoad` |
+| S04×E25（NBT の世代のファイルがない） | `MachineSaveStoreAsyncTest`「NBTの世代がないときは直下の世代に戻し、再起動の後の掃除でも残す」、`MachineRestoreGameTests.restoresTheReservedGenerationBeforeTheCompletionArrives` |
+| S04×E25（`owner.bin` を書く前に落ちた） | `MachineClaimTest`「引き取りのowner_binを書く前に落ちても、次の起動で引き取り直し、原本は古い写しになる」、「KEPTや新しいIDのowner_binを書く前に落ちても、次の起動でまたKEPTになる」 |
+| 全状態 × E25（残った `*.tmp`） | `MachineSaveStoreAsyncTest`「初めて書くディレクトリの残ったtmpを片付け、世代のファイルは消さない」、`MachineSaveStoreTest`「tmpが残っても世代として読まない」 |
+| S01×E25・S04×E25・S14×E25（`PoweredOn` が古い） | `MachineClaimTest`「引き取った後、チャンクの保存の前に落ちたとき（NBTのepochが古く持ち主が自分）はKEPTで直す」（チャンクの NBT が前の値のまま読まれる場面の代表）。`PoweredOn` そのものは E04 の行のテスト |
+| 全状態 × E25（ディスクの中身） | テストなし（原則（決定 13）の説明で、振る舞いを足さない） |
+
+### E26 掃除（ADR 0564）
+
+| マス | テスト |
+| --- | --- |
+| S01×E26〜S12×E26, S14×E26 | `SaveCleanupTest`「このサーバーで見たIDは問わずに残す」、`ClaimIoGameTests.breakingADeferredClaimDeletesTheSavesOnceOwned`（S03 の待つ間も見た ID） |
+| 読み込まれていない台 | `SaveCleanupTest`「指されていないディレクトリだけを消し、ある・判定できないものは残す」、「猶予の中のディレクトリは残す」、「安全の上限に当たれば1つも消さず、forceなら消す」、`SaveCleanupGameTests.cleanupDeletesOnlyUnreferencedDirectories` |
+
+### E27 デバイスのつなぎ替え
+
+| マス | テスト |
+| --- | --- |
+| S08×E27, S09×E27, S10×E27 | `DeviceWiringGameTests.screenChunkReloadReconnects`（S09）、`TestComputerGameTests.screenPlacedWhileRebootingIsReconnected`（S10）、`BootTest`「再起動の途中は止まっていない扱いで、…」・「initを作る区間の途中でも、ロックなしの読み手には止まって見えない」（S08。`isRunningBootingOrRebooting`） |
+| S05×E27, S06×E27, S07×E27 | `MachineRestoreGameTests.turningOffWhileRestoringDoesNotWireTheOldMachine`（結線は `onReady` までマシンにつながない）、`ComputerCaseTest`「電源が入っていたら復元の順番待ちになり、…」（`onReady` でつなぐ） |
+| S11×E27, S12×E27 | `TestComputerGameTests.replacingScreenDoesNotReconnectStoppedMachine`、`screenPlacedAfterCancelledRebootIsNotReconnected`、`BootTest`「再起動の通知を積んで配る前も止まっていない扱いで、…」（ゲストが止めた台は偽）、「再起動の途中でもCRASHEDなら止まった扱い」 |
+| S01×E27〜S04×E27, S14×E27 | `DeviceWiringGameTests.rewireSkipsWhenCaseHasNoMachine` |
 
 ## 比べた案
 
