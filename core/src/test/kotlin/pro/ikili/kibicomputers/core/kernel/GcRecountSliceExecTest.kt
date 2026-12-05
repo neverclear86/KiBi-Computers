@@ -232,6 +232,14 @@ class GcRecountSliceExecTest {
         rt.gcRecount != null && rt.thread == null && r.m.kernel.processes[r.pid]!!.state == ProcessState.RUNNABLE && r.m.isAtWaitPoint
     }
 
+    /**
+     * ヒープの上限に当たって、数えずに待ち点で待っている。gcRecount を置いた後、step のスレッドが外れる（rt.thread = null）までは
+     * 待ち点でない（その間の kill は割り込みを送るだけで、すぐには KILLED にならない）ので、外れるのも見る
+     */
+    private fun waitingOverLimit(r: Run): Boolean = r.m.lock.withLockValue {
+        r.m.runtimes[r.pid]?.let { it.gcRecount?.reserved == false && it.thread == null } == true
+    }
+
     private fun tickUntilParked(r: Run) {
         eventually(60_000, "区切りの途中で止まらない") {
             if (parked(r)) return@eventually true
@@ -332,8 +340,7 @@ class GcRecountSliceExecTest {
             eventually(60_000, "2 台目が上限で待たない") {
                 second.h.scheduler.tick()
                 Thread.sleep(1)
-                // gcRecount を置いた後、step のスレッドが外れる（rt.thread = null）までは待ち点でないので、外れるのも待つ
-                second.m.lock.withLockValue { second.m.runtimes[second.pid]?.let { it.gcRecount?.reserved == false && it.thread == null } == true }
+                waitingOverLimit(second)
             }
             assertTrue(h.scheduler.gcRecountDeferrals.get() > 0)
             assertEquals(1, h.scheduler.gcRecountHeap.waitingNow)
@@ -378,7 +385,7 @@ class GcRecountSliceExecTest {
             eventually(60_000, "2 台目が上限で待たない") {
                 second.h.scheduler.tick()
                 Thread.sleep(1)
-                second.m.lock.withLockValue { second.m.runtimes[second.pid]?.gcRecount?.reserved == false }
+                waitingOverLimit(second)
             }
             val walks = h.scheduler.gcRecountHeap.walksNow
             val reserved = h.scheduler.gcRecountHeap.reservedNow
@@ -408,9 +415,7 @@ class GcRecountSliceExecTest {
             eventually(60_000, "2 台目が上限で待たない") {
                 second.h.scheduler.tick()
                 Thread.sleep(1)
-                // gcRecount を置いた後、step のスレッドが外れる（rt.thread = null）までは待ち点でないので、外れるのも待つ
-                second.m.stateOf(second.pid).isTerminal ||
-                    second.m.lock.withLockValue { second.m.runtimes[second.pid]?.let { it.gcRecount?.reserved == false && it.thread == null } == true }
+                second.m.stateOf(second.pid).isTerminal || waitingOverLimit(second)
             }
             assertTrue(!second.m.stateOf(second.pid).isTerminal, "2 台目が上限で待たずに終わった")
             second.m.lock.withLockValue {
