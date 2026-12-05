@@ -36,7 +36,7 @@
 | キーボード | `kibicomputers:keyboard` | メソッドなし。入力は TTY へ。イベントは #326（追記: `key-pressed`・`key-released`。ADR 0326） | #65・#326 |
 | スピーカー（ケース） | `kibicomputers:speaker` | `beep(frequency, duration-ms) -> boolean`（直接。通知の列に積むだけ） | #65 |
 | GPU | `kibicomputers:gpu` | 描画の命令（直接。表示デバイスのロックを持って書く）。速さが要れば型付きの層 | #137・#141 |
-| ディスクドライブ | `kibicomputers:disk-drive` | 入っているメディアの情報（メインスレッド）。中身はディスクの FS（#56） | #56 |
+| ディスクドライブ | `kibicomputers:disk-drive` | 入っているメディアの情報（メインスレッド）。中身はディスクの FS（#56）。追記（#1187）: メディアはケースのスロットと同じ経路で表に入る（ADR 1187） | #56・#145 |
 | レッドストーン I/O | `kibicomputers:redstone-io` | 入力の読み・出力の設定（メインスレッド）。変化はイベント | #152 |
 | ネットワークカード | `kibicomputers:network-card` | 送信（直接で列に積む）、受信はイベント | #162 |
 | インターネットカード | `kibicomputers:internet-card` | 要求を積んで、終わりを Deferred で返す | #172 |
