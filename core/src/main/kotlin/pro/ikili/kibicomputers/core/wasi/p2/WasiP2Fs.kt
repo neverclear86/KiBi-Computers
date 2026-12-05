@@ -11,7 +11,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.FileType
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenFile
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
-import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
+import pro.ikili.kibicomputers.core.kernel.vfs.PathTarget
 import pro.ikili.kibicomputers.core.kernel.vfs.fsError
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonType
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonValue
@@ -314,25 +314,17 @@ internal object WasiP2Fs {
         return obj
     }
 
-    /** 辿った先（p1 の `WasiP1Path` と同じ形） */
-    private class Target(val path: VfsPath, val trailingSlash: Boolean, val lastName: String) {
-        val lastIsDot: Boolean get() = lastName == "." || lastName == ".."
-    }
-
-    /** 基点 [self] から [path] を辿る（基点の解決はカーネルロックの中） */
-    private fun resolve(ctx: ProcessContext, self: CanonValue, path: CanonValue): Target {
+    /** 基点 [self] から [path] を辿る（基点の解決はカーネルロックの中。辿り方は p1 と共有の [PathTarget.resolve]。#1216） */
+    private fun resolve(ctx: ProcessContext, self: CanonValue, path: CanonValue): PathTarget {
         val text = P2.str(path)
-        val dir = directory(ctx, self)
-        val resolved = VfsPath.resolveBeneath(dir.path, text)
-        val last = text.split('/').lastOrNull { it.isNotEmpty() } ?: ""
-        return Target(resolved, VfsPath.hasTrailingSlash(text), last)
+        return PathTarget.resolve(directory(ctx, self).path, text)
     }
 
     /**
      * [resolve] して、基点 [self] が `mutate-directory` を持つことを確かめる（なければ `read-only`。WIT の約束。
      * ディレクトリの中身を変える関数に使う）
      */
-    private fun resolveMutating(ctx: ProcessContext, self: CanonValue, path: CanonValue): Target {
+    private fun resolveMutating(ctx: ProcessContext, self: CanonValue, path: CanonValue): PathTarget {
         val target = resolve(ctx, self, path)
         if (P2.entry<DescriptorEntry>(ctx, self).flags and FLAG_MUTATE == 0) fsError(Errno.ROFS, "descriptor に mutate-directory がない")
         return target

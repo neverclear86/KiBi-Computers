@@ -6,6 +6,8 @@ import pro.ikili.kibicomputers.core.kernel.fd.FdIo
 import pro.ikili.kibicomputers.core.kernel.fd.FdReadiness
 import pro.ikili.kibicomputers.core.kernel.process.AsyncWait
 import pro.ikili.kibicomputers.core.kernel.process.ProcessContext
+import pro.ikili.kibicomputers.core.kernel.process.WaitStep
+import pro.ikili.kibicomputers.core.kernel.process.awaitTimed
 import pro.ikili.kibicomputers.core.kernel.time.saturatingAdd
 import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
@@ -24,6 +26,8 @@ import pro.ikili.kibicomputers.core.runtime.WasmMemory
  *   開いたまま巻き戻し、[AsyncWait] に「タイマーの key」と「相対の期限の基準にした時刻」を記録する。やり直しでは記録した基準時刻で期限を
  *   計算し（呼び直すたびに相対の期限が先に延びないように）、同じタイマーを引き継いで期限を合わせ直す。
  *   タイマーを閉じるのは、いつも `ctx.closeWaitTimer`（持ち主は `Process.waitTimers`）か、プロセスが終わるとき
+ * - 待つ輪（タイマーの開く・合わせ直す・閉じると、`ctx.block` か巻き戻し）は p2 と共有の [awaitTimed]（#1216）。この層が持つのは、
+ *   判定（[evaluate]）と、タイマーを動かせないときに `AGAIN` を返すこと（ADR 1183 の `d-timer-exhausted`）
  * - 燃料: 呼び出しごとの `WasiP1Fd.CALL_FUEL`（[WasiP1] の包みが引く）に加え、判定のたびに購読1つにつき [SUBSCRIPTION_FUEL]
  */
 internal class WasiP1Poll(
@@ -49,15 +53,6 @@ internal class WasiP1Poll(
     /** 結果の `event` 1つ */
     data class Event(val userdata: Long, val error: Int, val type: Int, val nbytes: Long = 0, val hangup: Boolean = false)
 
-    /** 1回の判定の結果 */
-    sealed interface Outcome {
-        /** そろった。[events] は `out` に書く順（購読の順） */
-        class Ready(val events: List<Event>) : Outcome
-
-        /** まだ。[keys] は fd の key、[deadlineNanos] は時計の購読のいちばん早い期限（なければ `null`） */
-        class Wait(val keys: List<WaitKey>, val deadlineNanos: Long?) : Outcome
-    }
-
     /** `poll_oneoff(in*, out*, nsubscriptions, nevents*)`。p1 の errno を返す */
     @Throws(ProcessKilledException::class)
     fun pollOneoff(memory: WasmMemory, inPtr: Int, outPtr: Int, count: Int, neventsPtr: Int): Int {
@@ -79,12 +74,21 @@ internal class WasiP1Poll(
             val bases = Bases(prior?.monotonicBase ?: ctx.monotonicNanos(), prior?.realtimeBase)
             val subscriptions = parse(raw, n.toInt(), bases) ?: return Errno.INVAL.code
             val events = try {
-                if (wait == P1Wait.UNWIND && suspend.canUnwind()) {
+                if (wait == P1Wait.NONE) {
+                    // 待たない: 1 回だけ判定し、そろっていなければ AGAIN（タイマーは開かない）
+                    when (val step = evaluate(subscriptions)) {
+                        is WaitStep.Ready -> step.value
+                        is WaitStep.Pending -> return Errno.AGAIN.code
+                    }
+                } else {
+                    // UNWIND でも巻き戻せないとき（インスタンスを作っている途中）は、BLOCK と同じく ctx.block で待つ
                     val timer = carried
                     carried = null
-                    awaitUnwinding(subscriptions, timer, bases) ?: return 0
-                } else {
-                    await(subscriptions) ?: return Errno.AGAIN.code
+                    ctx.awaitTimed(
+                        timer,
+                        wait == P1Wait.UNWIND && suspend.canUnwind(),
+                        { keys, t -> suspend.unwind(keys, AsyncWait(t, bases.monotonic, bases.realtime)) },
+                    ) { evaluate(subscriptions) } ?: return 0
                 }
             } catch (_: ResourceLimitException) {
                 // 一時的なタイマーを動かせない（マシンの動いているタイマーが上限）。一時的な資源の不足
@@ -156,85 +160,12 @@ internal class WasiP1Poll(
     }
 
     /**
-     * そろうまで判定を繰り返す。そろったイベントを返す。[P1Wait.NONE] で、そろっていなければ `null`。
-     * 一時的なタイマーは待つときにだけ作り、返るとき（例外のときも）に必ず閉じる
-     */
-    @Throws(ProcessKilledException::class, ResourceLimitException::class)
-    private fun await(subscriptions: List<Subscription>): List<Event>? {
-        var timer: WaitKey? = null
-        var timerDeadline = 0L
-        var timerStale = false
-        try {
-            while (true) {
-                when (val outcome = evaluate(subscriptions)) {
-                    is Outcome.Ready -> return outcome.events
-                    is Outcome.Wait -> {
-                        // UNWIND でも巻き戻せないとき（インスタンスを作っている途中）は、ここで待つ
-                        if (wait == P1Wait.NONE) return null
-                        val keys = ArrayList<WaitKey>(outcome.keys.size + 1)
-                        keys += outcome.keys
-                        val deadline = outcome.deadlineNanos
-                        if (deadline != null) {
-                            val t = timer
-                            if (t == null) {
-                                timer = ctx.openWaitTimer(deadline)
-                            } else if (timerStale || deadline != timerDeadline) {
-                                // 鳴ったのに期限が来ていない（時計が戻された、など）。まだの期限に合わせ直す
-                                ctx.resetWaitTimer(t, deadline)
-                            }
-                            timerDeadline = deadline
-                            timerStale = false
-                            keys += timer!!
-                        }
-                        val ready = ctx.block(keys)
-                        if (timer != null && timer in ready) timerStale = true
-                    }
-                }
-            }
-        } finally {
-            timer?.let { ctx.closeWaitTimer(it) }
-        }
-    }
-
-    /**
-     * 巻き戻して待つ形（[P1Wait.UNWIND]）の判定。そろっていればイベントを返す（[timer] は閉じる）。
-     * まだなら巻き戻して `null`（時計の購読があれば [timer] を引き継ぐか開いて期限を合わせ、閉じずに [AsyncWait] に入れる）。
-     * [timer] は前に巻き戻したときのタイマー（なければ `null`）
-     */
-    @Throws(ResourceLimitException::class)
-    private fun awaitUnwinding(subscriptions: List<Subscription>, timer: WaitKey?, bases: Bases): List<Event>? {
-        var open = timer
-        try {
-            when (val outcome = evaluate(subscriptions)) {
-                is Outcome.Ready -> return outcome.events
-                is Outcome.Wait -> {
-                    val keys = ArrayList<WaitKey>(outcome.keys.size + 1)
-                    keys += outcome.keys
-                    val deadline = outcome.deadlineNanos
-                    if (deadline != null) {
-                        val t = open
-                        // 引き継いだタイマーは、鳴った後かもしれないので期限を合わせ直す（鳴った回数も 0 に戻る）
-                        if (t == null) open = ctx.openWaitTimer(deadline) else ctx.resetWaitTimer(t, deadline)
-                        keys += open!!
-                    } else {
-                        open?.let { ctx.closeWaitTimer(it) }
-                        open = null
-                    }
-                    suspend.unwind(keys, AsyncWait(open, bases.monotonic, bases.realtime))
-                    open = null
-                    return null
-                }
-            }
-        } finally {
-            open?.let { ctx.closeWaitTimer(it) }
-        }
-    }
-
-    /**
-     * 全部の購読を1回判定する（待たない）。カーネルロックは自分で取る。そろった購読（エラーを含む）が1つでもあれば [Outcome.Ready]。
+     * 全部の購読を1回判定する（待たない）。カーネルロックは自分で取る。そろった購読（エラーを含む）が1つでもあれば [WaitStep.Ready]
+     * （イベントは `out` に書く順＝購読の順）。まだなら fd の key と、時計の購読のいちばん早い期限。
+     * タイマーを動かせないときの代わりの値は持たない（[pollOneoff] が [ResourceLimitException] を受けて `AGAIN`）。
      * 判定のたびに購読1つにつき [SUBSCRIPTION_FUEL] を引く
      */
-    fun evaluate(subscriptions: List<Subscription>): Outcome {
+    fun evaluate(subscriptions: List<Subscription>): WaitStep<List<Event>> {
         ctx.chargeFuel(SUBSCRIPTION_FUEL * subscriptions.size)
         val now = ctx.monotonicNanos()
         return ctx.withKernelLock {
@@ -264,7 +195,7 @@ internal class WasiP1Poll(
                 }
             }
             val ready = events
-            if (ready != null) Outcome.Ready(ready) else Outcome.Wait(keys, deadline)
+            if (ready != null) WaitStep.Ready(ready) else WaitStep.Pending(keys, deadline)
         }
     }
 
