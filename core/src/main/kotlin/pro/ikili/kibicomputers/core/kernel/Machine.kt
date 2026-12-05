@@ -862,7 +862,7 @@ public class Machine private constructor(
     private var coldBootPending = false
 
     /**
-     * 冷えた起動の前にコンソールに書く知らせ（#86、ADR 0086。init を写しの中で殺した写しから戻したときだけ）。
+     * 冷えた起動の前にコンソールに書く知らせ（#86、ADR 0086・#1197。冷えた起動の理由。init を写しの中で殺した写しは ADR 0086 の文言）。
      * [coldBootPending] と一緒に立て、一緒に下ろす（[coldBootAfterRestore] が書くか、取り消しで捨てる）。カーネルロックの中で触る
      */
     private var coldBootNotice: String? = null
@@ -1451,6 +1451,14 @@ public class Machine private constructor(
         return true
     }
 
+    /**
+     * 保存元がないままの冷えた起動（[pro.ikili.kibicomputers.core.computer.ComputerCase.startRestore]。#1221）の理由を、[boot] の前に
+     * コンソールに書く（#1197。保存元から戻せなかったときの冷えた起動は [restoreFellBack] が同じ文言を書く）。どのスレッドから呼んでもよい
+     */
+    public fun noteColdBoot(cause: ColdBootCause) {
+        writeConsoleLine(cause.consoleNotice)
+    }
+
     /** 復元の [quiesce] を閉じる（まだ閉じていなければ）。どのスレッドから呼んでもよい */
     private fun closeRestoreHandle() {
         val handle = lock.withLockValue { restoreHandle.also { restoreHandle = null } }
@@ -1580,7 +1588,8 @@ public class Machine private constructor(
         if (!restoringValue || restoreCancelled) return@withLockValue
         restoringValue = false
         coldBootPending = true
-        coldBootNotice = if (reason == ColdBootReason.INIT_KILLED) INIT_KILLED_NOTICE else null
+        // 理由は画面にも書く（#1197）。init を殺した写しは、より具体的な文言にする（ADR 0086）
+        coldBootNotice = if (reason == ColdBootReason.INIT_KILLED) INIT_KILLED_NOTICE else cause.consoleNotice
         // 前段が終わった: 取り消しの登録を外す（#587）
         restoreCancelSignal.complete(Unit)
         postRestoreFinishedLocked(RestoreOutcome.COLD_BOOT, cause)
@@ -2837,6 +2846,9 @@ public class Machine private constructor(
         if (crash != null) {
             if (crashCause == null) {
                 crashCause = crash
+                // 理由は画面にも書く（#1197）。細部（原因の例外）はサーバーのログに出るので、ここは短い英語の1行にする。
+                // 状態の知らせ（ケースがマシンを外す）より前に積むので、外される前に画面に届く
+                writeConsoleLine(CRASH_NOTICE)
                 setStateLocked(MachineState.CRASHED, crash)
             }
         } else if (stateValue == MachineState.RUNNING) {
@@ -4528,6 +4540,9 @@ public class Machine private constructor(
 
         /** init を写しの中で殺した写しから、冷えた起動にするときの知らせ（#86） */
         internal const val INIT_KILLED_NOTICE: String = "kibi: init could not be saved; starting fresh"
+
+        /** マシンが CRASHED になったときの画面の知らせ（#1197） */
+        internal const val CRASH_NOTICE: String = "kibi: kernel panic: the machine crashed (see the server log)"
 
         /** [describeProcesses] が1プロセスにつき出す待っている相手の最大の数 */
         private const val MAX_LOGGED_WAITS: Int = 8

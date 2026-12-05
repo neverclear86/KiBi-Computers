@@ -450,6 +450,8 @@ object TestComputerGameTests {
             helper.assertTrue(keyboard.owner == null, "the keyboard should be released")
             helper.assertTrue(case.wiring.connectedMachine == null, "the wiring should be disconnected")
             helper.assertTrue(case.wiring.bootFailure == BootFailure.NO_BOOT_DISK, "the failure should stay: ${case.wiring.bootFailure}")
+            // GUI にも、失敗の種類まで同期する（#1197）
+            helper.assertTrue(menu.bootFailure == BootFailure.NO_BOOT_DISK, "the GUI should know the failure: ${menu.bootFailure}")
             helper.assertTrue(text.any { it == "kibi: no bootable disk" }, "the failure line should stay on the screen: $text")
             if (!pressedAgain) {
                 // 1回押せば、新しいマシンで起動し直す（空振りしない）
@@ -464,6 +466,50 @@ object TestComputerGameTests {
             }
             helper.setBlock(CASE, Blocks.AIR)
         }
+    }
+
+    /**
+     * 部品が足りなくて電源を入れられないときは、理由をケースの GUI（[CaseMenu.missingParts]）と、隣の画面の両方に出す（#1197。S1）。
+     * マシンを作らないので、カーネルは書けない。ケースが隣の画面に直に書く
+     */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY)
+    fun missingPartsAreShownOnScreenAndInGui(helper: GameTestHelper) {
+        val (case, screen, _) = build(helper)
+        case.parts.setStackInSlot(case.tier.firstSlot(PartKind.CPU), ItemStack.EMPTY)
+        val player = helper.makeMockPlayer(GameType.SURVIVAL)
+        val menu = CaseMenu.server(0, player.inventory, case)
+        helper.assertTrue(menu.clickMenuButton(player, CaseMenu.POWER_BUTTON), "power button should be handled")
+        helper.assertTrue(menu.status == ComputerStatus.ERROR && menu.error == ComputerError.MISSING_PARTS, "GUI should show the error: ${menu.status} ${menu.error}")
+        helper.assertTrue(menu.missingParts == listOf(PartKind.CPU), "GUI should list the CPU: ${menu.missingParts}")
+        val text = lines(screen.text)
+        helper.assertTrue(text.any { it == "kibi: cannot start: missing CPU" }, "the screen should show the reason: $text")
+        helper.setBlock(CASE, Blocks.AIR)
+        helper.succeed()
+    }
+
+    /** 部品が足りないケースが、ほかのケースが使っている隣の画面には書かない（#1197） */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = BOOT_TIMEOUT_TICKS)
+    fun missingPartsDoNotWriteOnScreenUsedByAnotherCase(helper: GameTestHelper) {
+        val (running, screen, _) = build(helper)
+        helper.assertTrue(running.pressPowerButton() == ComputerStatus.RUNNING, "the first case should be running")
+        helper.assertTrue(running.wiring.connectedScreen === screen, "the first case should use the screen")
+        // 画面の反対側（上）のケース。画面の隣だが、画面はもう使われている
+        val other = BlockPos(1, 3, 1)
+        helper.setBlock(other, KiBiBlocks.CASES.getValue(CaseTier.BASIC).get())
+        val otherCase = helper.getBlockEntity<CaseBlockEntity>(other)
+        val player = helper.makeMockPlayer(GameType.SURVIVAL)
+        val menu = CaseMenu.server(0, player.inventory, otherCase)
+        helper.assertTrue(menu.clickMenuButton(player, CaseMenu.POWER_BUTTON), "power button should be handled")
+        helper.assertTrue(menu.error == ComputerError.MISSING_PARTS, "the second case should miss parts: ${menu.error}")
+        val text = lines(screen.text)
+        helper.assertTrue(text.none { it.contains("cannot start") }, "the used screen should be left alone: $text")
+        helper.assertTrue(running.wiring.connectedScreen === screen, "the first case should keep its screen")
+        running.pressPowerButton()
+        helper.setBlock(CASE, Blocks.AIR)
+        helper.setBlock(other, Blocks.AIR)
+        helper.succeed()
     }
 
     /**

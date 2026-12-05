@@ -117,6 +117,20 @@ public constructor(
         }
     }
 
+    /**
+     * マシンのない画面に、カーネルの文言と同じ形の知らせを1行足す（部品が足りずにマシンを作れなかったとき。#1197）。
+     * 行の途中にカーソルがあっても行頭から書くよう、前に改行を足す。[lock] を持たずに呼んでよい
+     */
+    public fun writeNotice(line: String) {
+        val bytes = "\r\n$line\r\n".toByteArray(Charsets.UTF_8)
+        lock.lock()
+        try {
+            terminal.write(bytes, 0, bytes.size)
+        } finally {
+            lock.unlock()
+        }
+    }
+
     override fun toString(): String = "DisplayDevice(${text.width}x${text.height}, $maxColors colors)"
 
     public companion object {

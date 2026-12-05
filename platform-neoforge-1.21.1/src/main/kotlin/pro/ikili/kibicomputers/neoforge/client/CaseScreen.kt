@@ -73,8 +73,9 @@ class CaseScreen(menu: CaseMenu, playerInventory: Inventory, title: Component) :
 
     override fun renderLabels(graphics: GuiGraphics, mouseX: Int, mouseY: Int) {
         super.renderLabels(graphics, mouseX, mouseY)
-        // 2行まで折り返す
-        val lines = font.split(statusText(), imageWidth - 19 - 8).take(2)
+        // 2行まで折り返す。冷えた起動で動いているときは、状態の次に理由の行を出す（#1197）
+        val width = imageWidth - 19 - 8
+        val lines = (font.split(statusText(), width) + (coldBootText()?.let { font.split(it, width) } ?: emptyList())).take(2)
         lines.forEachIndexed { i, line ->
             graphics.drawString(font, line, 19, CaseMenu.STATUS_Y + i * 9, statusTextColor(menu.status), false)
         }
@@ -91,10 +92,19 @@ class CaseScreen(menu: CaseMenu, playerInventory: Inventory, title: Component) :
                 Component.translatable("$PREFIX.error.missing_parts", joined)
             }
             ComputerError.CRASHED -> Component.translatable("$PREFIX.error.crashed")
-            ComputerError.BOOT_FAILED -> Component.translatable("$PREFIX.error.boot_failed")
+            ComputerError.BOOT_FAILED -> menu.bootFailure
+                ?.let { Component.translatable("$PREFIX.error.boot_failed.${it.name.lowercase()}") }
+                ?: Component.translatable("$PREFIX.error.boot_failed")
             ComputerError.UNAVAILABLE, null -> Component.translatable("$PREFIX.error.unavailable")
         }
         else -> Component.translatable(statusKey(menu.status))
+    }
+
+    /** 冷えた起動で動いているときの、理由の行（#1197）。動いていない・戻せたときは `null` */
+    private fun coldBootText(): Component? {
+        if (menu.status != ComputerStatus.RUNNING) return null
+        val cause = menu.coldBootCause ?: return null
+        return Component.translatable("$PREFIX.cold_boot", Component.translatable("$PREFIX.cold_boot.${cause.name.lowercase()}"))
     }
 
     private companion object {

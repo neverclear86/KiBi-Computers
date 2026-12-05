@@ -577,6 +577,83 @@ class ComputerCaseTest {
         }
     }
 
+    /** コンソールの出力を集める（ケースの events。画面に出る文言の確かめ用。#1197） */
+    private class Consoles : MachineHost {
+        val text = StringBuffer()
+
+        override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) = Unit
+
+        override fun onConsoleOutput(machine: Machine, bytes: ByteArray) {
+            text.append(String(bytes, Charsets.UTF_8))
+        }
+    }
+
+    @Test
+    fun `保存元のない冷えた起動は、理由をケースが覚え、画面にも書く`() {
+        val events = Consoles()
+        val case = ComputerCase<String>(CaseTier.BASIC, events)
+        case.loadPoweredOn(true)
+        case.beginRestore()
+        case.startRestore(manager, "a", required(case.tier), true, config, MachineEnvironment.DEFAULT, boot, null, ColdBootCause.NO_IDENTITY, RestoreReady { })
+        assertEquals(ColdBootCause.NO_IDENTITY, case.coldBootCause)
+        tickUntil("画面に理由が出ない: ${events.text}") { events.text.contains("kibi: cold boot: no saved state id") }
+        // 電源を切れば消える
+        case.turnOff()
+        assertNull(case.coldBootCause)
+    }
+
+    @Test
+    fun `戻せなかった冷えた起動の理由も、ケースが覚え、画面に書く`() {
+        powerInitDisk("disk-a", "hold")
+        val bootable = BootConfig.builder().addBootDisk("disk-a").build()
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val identity = store.assignNewId(MachineOwner("o", 0, 0, 0))!!
+        val events = Consoles()
+        val case = ComputerCase<String>(CaseTier.BASIC, events)
+        case.loadPoweredOn(true)
+        case.beginRestore()
+        val finished = ArrayList<ColdBootCause?>()
+        case.startRestore(
+            manager, "a", required(case.tier), true, config, MachineEnvironment.DEFAULT, bootable,
+            RestoreSource(store, identity.id, 3), null, RestoreReady { },
+            RestoreListener { _, _, cause -> finished += cause },
+        )
+        tickUntil("知らせが来ない") { finished.isNotEmpty() }
+        assertEquals(ColdBootCause.NO_GENERATION, case.coldBootCause)
+        tickUntil("画面に理由が出ない: ${events.text}") { events.text.contains("kibi: cold boot: no saved state") }
+    }
+
+    @Test
+    fun `冷えた起動の理由はすべて、画面に書く英語の文言を持つ`() {
+        for (cause in ColdBootCause.entries) {
+            assertTrue(cause.reason.isNotBlank(), "$cause")
+            assertEquals("kibi: cold boot: ${cause.reason}", cause.consoleNotice)
+        }
+        assertEquals(ColdBootCause.entries.size, ColdBootCause.entries.map { it.reason }.toSet().size, "理由の文言が重なっている")
+    }
+
+    @Test
+    fun `CRASHEDになると、画面に理由を書いてからマシンを外す`() {
+        val events = Consoles()
+        val case = ComputerCase<String>(CaseTier.BASIC, events)
+        val machine = bootedCase(case, withDisk(case.tier), "disk-a")
+        crash(machine)
+        tickUntil("画面に理由が出ない: ${events.text}") { events.text.contains("kibi: kernel panic") }
+        tickUntil("マシンが外れない: ${case.status}") { case.status == ComputerStatus.ERROR }
+        assertEquals(ComputerError.CRASHED, case.error)
+        assertNull(case.machine)
+    }
+
+    @Test
+    fun `部品が足りないときの画面の文言は、足りない部品を種類の順に並べる`() {
+        assertEquals("", ComputerCase.missingPartsNotice(emptyList()))
+        assertEquals("kibi: cannot start: missing CPU", ComputerCase.missingPartsNotice(listOf(PartKind.CPU)))
+        assertEquals(
+            "kibi: cannot start: missing CPU, RAM, storage, boot firmware",
+            ComputerCase.missingPartsNotice(CaseTier.BASIC.missingRequired(Parts())),
+        )
+    }
+
     /** 状態の変化を記録する（ケースの events） */
     private class States : MachineHost {
         val states: MutableList<MachineState> = Collections.synchronizedList(ArrayList())
@@ -620,6 +697,8 @@ class ComputerCaseTest {
         assertEquals(ComputerStatus.ERROR, case.status)
         assertEquals(ComputerError.BOOT_FAILED, case.error)
         assertTrue(case.missingParts.isEmpty())
+        // 失敗の種類を覚える（GUI が理由を出す。#1197）
+        assertEquals(BootFailure.NO_BOOT_DISK, case.bootFailure)
         assertFalse(case.poweredOn)
         assertNull(case.machine)
         assertNull(manager["a"])
@@ -630,6 +709,7 @@ class ComputerCaseTest {
         assertEquals(ComputerStatus.RUNNING, case.pressPowerButton(manager, "a", required(case.tier), true, config))
         assertTrue(case.poweredOn)
         assertNull(case.error)
+        assertNull(case.bootFailure)
         val next = case.machine!!
         assertTrue(next !== machine)
         assertSame(next, manager["a"])

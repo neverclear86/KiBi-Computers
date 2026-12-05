@@ -129,6 +129,17 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
     public var missingParts: List<PartKind> = emptyList()
         private set
 
+    /** [ComputerError.BOOT_FAILED] のときの失敗の種類（#1197。GUI が理由を出す）。ほかのときは `null` */
+    public var bootFailure: BootFailure? = null
+        private set
+
+    /**
+     * 保存元から戻せず（保存元がないのを含む）冷えた起動にした理由（#1197。GUI が理由を出す）。電源を入れ直す・止まる・エラーになるまで残る。
+     * 戻せた・普通に電源を入れたときは `null`。保存はしない（読み込み直したら、そのときの復元で決まる）
+     */
+    public var coldBootCause: ColdBootCause? = null
+        private set
+
     /** 動いているマシン。動いていなければ `null` */
     public val machine: Machine? get() = slot.machine
 
@@ -147,7 +158,7 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
         }
 
         override fun onBootFailed(machine: Machine, failure: BootFailure, detail: String) {
-            onMachineBootFailed(machine)
+            onMachineBootFailed(machine, failure)
             events?.onBootFailed(machine, failure, detail)
         }
 
@@ -339,6 +350,7 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
             val steps = RestoreSteps()
             // 知らせは close の後も届く: 今のマシンでなければ（電源を切った・アンロードした）何もしない（ADR 0085）
             if (m === slot.machine && outcome != RestoreOutcome.CANCELLED) {
+                if (outcome == RestoreOutcome.COLD_BOOT) coldBootCause = cause
                 steps.attempt { onReady.onReady(m) }
                 // onReady の中でケースがマシンを外したら、外したマシンは動かさない（外すと閉じるので、今は Machine の側でも
                 // 冷えた起動待ちが消え、プロセスも終わっている。閉じ方の細部に頼らず、ここでも確かめる）
@@ -366,7 +378,10 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
             // 保存元のない冷えた起動（#1221）: 復元の経路（E24）と同じ順に onReady → 起動 → finished。どれかが投げても
             // 後の手順は走らせ、例外は最後に呼び手へ投げ直す（#677）
             val steps = RestoreSteps()
+            coldBootCause = cause
             steps.attempt { onReady.onReady(machine) }
+            // 画面に理由を書いてから起動する（保存元から戻せなかったときは、Machine が同じ文言を書く。#1197）
+            steps.attempt { machine.noteColdBoot(cause) }
             steps.attempt { machine.boot(bootConfig) }
             steps.attempt { finished?.onRestoreFinished(machine, RestoreOutcome.COLD_BOOT, cause) }
             steps.rethrow()
@@ -561,11 +576,12 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
      * [ComputerError.BOOT_FAILED] にし、電源を切る。起動の失敗では状態の通知が出ない（ADR 0049）ので、ここで拾う。
      * 知らせが届くまでに同じマシンがもう起動し直していたら（動いている・起動の途中）、その起動を巻き込まない
      */
-    internal fun onMachineBootFailed(machine: Machine) {
+    internal fun onMachineBootFailed(machine: Machine, failure: BootFailure) {
         if (machine !== slot.machine || machine.isRunningOrBooting) return
         isRestorePending = false
         slot.removed()
         fail(ComputerError.BOOT_FAILED)
+        bootFailure = failure
         setPoweredOn(false)
     }
 
@@ -579,15 +595,42 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
         status = newStatus
         error = null
         missingParts = emptyList()
+        clearReasons()
     }
 
     private fun fail(reason: ComputerError, missing: List<PartKind> = emptyList()) {
         status = ComputerStatus.ERROR
         error = reason
         missingParts = missing
+        clearReasons()
+    }
+
+    /** 状態が変わったので、前の状態の理由（起動の失敗の種類・冷えた起動の理由。#1197）を捨てる。必要なら呼び手がこの後で入れ直す */
+    private fun clearReasons() {
+        bootFailure = null
+        coldBootCause = null
     }
 
     override fun toString(): String = "ComputerCase($tier, $status${error?.let { ", $it" } ?: ""})"
+
+    public companion object {
+        /**
+         * [ComputerError.MISSING_PARTS] で、マシンを作れずに画面へ書く1行（#1197。カーネルの文言と同じ英語）。
+         * マシンがあれば、カーネルが書く。足りない部品がなければ空の文字列
+         */
+        @JvmStatic
+        public fun missingPartsNotice(missing: List<PartKind>): String =
+            if (missing.isEmpty()) "" else "kibi: cannot start: missing ${missing.joinToString(", ") { it.consoleName }}"
+
+        private val PartKind.consoleName: String
+            get() = when (this) {
+                PartKind.CPU -> "CPU"
+                PartKind.MEMORY -> "RAM"
+                PartKind.STORAGE -> "storage"
+                PartKind.BOOT -> "boot firmware"
+                PartKind.EXPANSION -> "expansion card"
+            }
+    }
 }
 
 /** [ComputerCase.startRestore] の、マシンの用意ができた知らせ（デバイスをつなぐ。#85） */

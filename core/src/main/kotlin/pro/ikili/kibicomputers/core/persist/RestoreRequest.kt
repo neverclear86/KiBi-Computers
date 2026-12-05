@@ -74,59 +74,65 @@ public enum class RestoreOutcome {
 
 /** 冷えた起動にした理由（#85。ログ・数え口・テスト用） */
 @ApiStatus.Internal
-public enum class ColdBootCause {
+public enum class ColdBootCause(
+    /** 冷えた起動にしたとき画面に書く理由（英語。カーネルの文言は `LANG` の前に出るので翻訳しない。#1197）。[consoleNotice] の `kibi: cold boot: ` の後ろに続く */
+    public val reason: String,
+) {
     /** 電源は入っていたが ID がない（一度も取り出さずに落ちた・`owner.bin` が書けない） */
-    NO_IDENTITY,
+    NO_IDENTITY("no saved state id"),
 
     /** `claim` が新しい ID を振った（`NEW_ID_*`） */
-    NEW_ID,
+    NEW_ID("new machine id"),
 
     /** 期限を過ぎても、その ID の書き込みが終わらない */
-    WRITES_PENDING,
+    WRITES_PENDING("save not finished"),
 
     /** 戻せる世代がない（`restorableGeneration` が空） */
-    NO_GENERATION,
+    NO_GENERATION("no saved state"),
 
     /** 保存データを書いた MOD のバージョンが今のものと違う（差分の基準のものを含む。#88、ADR 0088） */
-    MOD_VERSION,
+    MOD_VERSION("mod version changed"),
 
     /** `KILLED` 節の理由が 0 以外（起動中・再起動の待ち・init を殺した写し） */
-    KILLED_SECTION,
+    KILLED_SECTION("saved while booting or without init"),
 
     /** 読めない・壊れている・`KILLED` 節が読めない・差分の基準がない・合わない */
-    UNREADABLE,
+    UNREADABLE("saved state unreadable"),
 
     /** モジュールが置き場にない */
-    MODULE_MISSING,
+    MODULE_MISSING("program missing"),
 
     /** 読み込み直したモジュールのハッシュが保存データと合わない・読み込めない */
-    MODULE_MISMATCH,
+    MODULE_MISMATCH("program changed"),
 
     /** 戻せないプロセス（ABI 層 0・p1 以外、入口と状態の組み合わせが表にない、BLOCKING のドライバー） */
-    UNSUPPORTED_PROCESS,
+    UNSUPPORTED_PROCESS("process cannot be restored"),
 
     /** init が終わっている・表にない */
-    NO_LIVE_INIT,
+    NO_LIVE_INIT("init was not running"),
 
     /** ディスク・イメージが開けない、`/tmp` の中身がない、知らないマウント */
-    MOUNT,
+    MOUNT("disk unavailable"),
 
     /** RAM が足りない（区画・テーブル・`/tmp`。プロセス・マシン・サーバー全体の RAM の勘定が確保を断った） */
-    NO_MEMORY,
+    NO_MEMORY("not enough RAM"),
 
     /**
      * そのほかの失敗（インスタンスを作り直せない（状態が合わない・start 関数を持つ・リンクできない）、内部の例外）。
      * [Machine.restore] が復元を受け付けなかった（スケジューラが閉じた・マシンがもう動いているなど）ときも、
      * [pro.ikili.kibicomputers.core.computer.ComputerCase.startRestore] がこの理由で知らせる（#1221）
      */
-    RESTORE_FAILED,
+    RESTORE_FAILED("restore failed"),
 
     /**
      * 保存データが今のマシンの上限（プロセスの数・RAM）に収まらない（#719）。コンフィグ・部品で上限を下げた後、
      * 下げる前に保存した台を戻したとき。壊れてはいない
      */
-    OVER_LIMIT,
+    OVER_LIMIT("saved state over the limits"),
     ;
+
+    /** 冷えた起動にしたとき画面に書く1行（#1197） */
+    public val consoleNotice: String get() = "kibi: cold boot: $reason"
 
     public companion object {
         /**
