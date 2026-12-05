@@ -8,6 +8,7 @@
 //! - `errout 文字列`: 標準エラー出力に書く
 //! - `hang`: 標準入力を読まずに、止められるまで待つ
 //! - `nap`: 標準入力を読まずに少し待ち、`napped` と書いて終わる（前景の子が自分で終わるのを確かめる）
+//! - `rawdie`: 端末を raw（改行を CR LF にしないモード）にして、自分に KILL を送って終わる（#1196）
 const kibi = @import("kibi");
 const io = kibi.io;
 const process = kibi.process;
@@ -58,6 +59,12 @@ pub fn main() u8 {
         kibi.time.sleep(100 * 1_000_000) catch return 103;
         io.out("napped\n");
         return 0;
+    }
+    if (eql(name, "rawdie")) {
+        kibi.tty.setMode(io.STDIN, kibi.tty.Mode.raw) catch return 104;
+        process.killPid(process.selfPid(), .kill) catch return 105;
+        kibi.time.sleep(60 * 1_000_000_000) catch return 103;
+        return 106;
     }
     return 102;
 }
