@@ -14,8 +14,8 @@ KiBi Computers の標準 OS は、小さな Unix 風のシステムです。プ�
 
 - `/bin`: コマンド
 - `/sbin`: システムのプログラム（init）
-- `/etc`: 設定
-- `/home`: 自分のファイル（ハードディスク）
+- `/etc`: 標準の設定（読み取り専用。変えるときは `/home` の下に写す）
+- `/home`: 自分のファイル（ハードディスク）。自分の設定もここに置きます: `/home/etc/inittab`（起動時に動かすもの）、`~/.profile`（`sh` が読む）、`/home/bin`（自分のコマンド。`PATH` に入っている）
 - `/tmp`: RAM の一時ファイル
 - `/dev`: デバイス（`null`・`zero`・`random`・`urandom`・`tty`、つないでいるデバイスは `/dev/device/<address>`）
 - `/usr/share/man`: マニュアルのページ

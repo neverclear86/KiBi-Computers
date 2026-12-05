@@ -6,9 +6,14 @@ inittab - init が起動時に動かすもの
 
 ## 書式
 
+    /home/etc/inittab
     /etc/inittab
 
 ## 説明
+
+init は `/home/etc/inittab` があればそれを、なければ `/etc/inittab` を読みます。`/etc/inittab` は標準 OS の一部で書き換えられません。起動するものを変えるときは、`/home/etc/inittab` に写して（`mkdir -p /home/etc; cp /etc/inittab /home/etc/inittab`）、写しを直します。次にコンピューターを起動したときから効きます。
+
+`/home/etc/inittab` が読めない・どこかの行に誤りがある・`shell` も `respawn` の項目もない・`shell` と `respawn` のプログラムが 1 つも起こせない・全部が 10 秒未満で終わる（`shell /bin/true` など）ときは、init は警告を 1 行（`init: /home/etc/inittab: ...; using /etc/inittab`）書いて、`/etc/inittab` で起こします。壊れたファイルの内容は何も残しません。
 
 1 行に 1 項目を書きます。語は空白かタブで区切り、引用符は使えません。`#` で始まる行と空行は飛ばします。パスは絶対パスで書きます。
 
@@ -20,6 +25,8 @@ inittab - init が起動時に動かすもの
 - `respawn PATH [ARGS...]`: 後ろで起こし、終わったら起こし直す
 - `shell PATH [ARGS...]`: コンソールのシェル（1 つだけ）
 
+`env` がなければ、プログラムには `PATH=/bin:/sbin:/home/bin` と `HOME=/` を渡します。`/etc/inittab` は `HOME=/home` にしています。`~` をハードディスクに置くため、写しにもこの行を残してください。自分のコマンドは `/home/bin` に置きます。
+
 ## 例
 
 `LANG` の既定は、電源を入れたプレイヤーの言語です。誰が電源を入れても、マニュアルのページを日本語で見る:
@@ -30,6 +37,8 @@ inittab - init が起動時に動かすもの
 
     env LANG=C
 
+（`sh` は `~/.profile` も読むので、そこに `export LANG=C` と書いても同じです。）
+
 ## 関連項目
 
-init(8), man(1)
+init(8), sh(1), man(1)

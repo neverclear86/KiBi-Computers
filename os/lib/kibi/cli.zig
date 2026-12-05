@@ -373,8 +373,8 @@ pub fn closeInput(fd: io.Fd) void {
 
 // ---- ほかのプログラムを動かす ----
 
-/// 既定の `PATH`（環境変数がないとき。シェルと同じ）
-pub const DEFAULT_PATH = "/bin:/sbin";
+/// 既定の `PATH`（環境変数がないとき。シェルと同じ。`/home/bin` は利用者のコマンドの置き場。#1186）
+pub const DEFAULT_PATH = "/bin:/sbin:/home/bin";
 
 /// [name] のプログラムを探して、絶対パスを [buf] に書く。`/` を含めばそのまま（cwd につなぐ）、
 /// 含まなければ [search]（`:` で区切ったディレクトリ。空の要素は `.`）から普通のファイルを探す。見つからなければ null

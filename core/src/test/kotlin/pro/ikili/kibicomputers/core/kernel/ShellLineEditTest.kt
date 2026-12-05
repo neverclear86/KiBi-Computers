@@ -307,6 +307,40 @@ class ShellLineEditTest {
     }
 
     @Test
+    fun `会話的なshは起動のときに HOME の dot profile を読み、exportした変数が効く（S2）`() {
+        val s = session(
+            listOf("echo \"lang=\$LANG st=\$?\"\r", "echo \"x=\$X\"\r", "exit\r"),
+            files = mapOf("/home/.profile" to "export LANG=ja_JP.UTF-8\nX=local\necho from-profile\nfalse\n"),
+        )
+        val t = s.text
+        assertTrue(t.lines().contains("from-profile"), t)
+        // .profile の最後が失敗でも、起動後の $? は 0。export した変数は子にも渡る
+        assertTrue(t.contains("\nlang=ja_JP.UTF-8 st=0\n"), t)
+        assertTrue(t.contains("\nx=local\n"), t)
+    }
+
+    @Test
+    fun `dot profileで履歴のファイルを変えられ、profileの誤りはシェルを止めない`() {
+        val s = session(
+            listOf("echo alive\r", "exit\r"),
+            files = mapOf("/home/.profile" to "export HISTFILE=/tmp/hist\nif then\n"),
+            read = listOf("/tmp/hist", "/home/.sh_history"),
+        )
+        assertTrue(s.text.contains("\nalive\n"), s.text)
+        assertEquals("echo alive\nexit\n", s.files["/tmp/hist"])
+        assertEquals("<none>", s.files["/home/.sh_history"])
+    }
+
+    @Test
+    fun `PATHがなければ既定の PATH に home_bin が入る`() {
+        val s = session(
+            listOf("unset PATH\r", "tool\r", "exit\r"),
+            files = mapOf("/home/bin/" to "", "/home/bin/tool" to "echo tool-from-home-bin\n"),
+        )
+        assertTrue(s.text.contains("\ntool-from-home-bin\n"), s.text)
+    }
+
+    @Test
     fun `Tabでコマンドとパスと変数を補う`() {
         val files = mapOf(
             "/tmp/alpha.txt" to "",

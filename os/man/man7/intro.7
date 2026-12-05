@@ -14,8 +14,8 @@ Start with `ls /bin` to see the commands, and `man name` to read about one. `man
 
 - `/bin`: commands
 - `/sbin`: system programs (init)
-- `/etc`: settings
-- `/home`: your files (on the hard disk)
+- `/etc`: the standard settings (read-only; copy a file under `/home` to change it)
+- `/home`: your files (on the hard disk). Your settings go here too: `/home/etc/inittab` (what starts at boot), `~/.profile` (read by `sh`), `/home/bin` (your own commands; it is in `PATH`)
 - `/tmp`: temporary files in RAM
 - `/dev`: devices (`null`, `zero`, `random`, `urandom`, `tty`; attached devices are `/dev/device/<address>`)
 - `/usr/share/man`: manual pages

@@ -211,6 +211,72 @@ object StandardOsGameTests {
     }
 
     /**
+     * 利用者の設定を `/home` に置く（#1186、設計書の S2・S3）: HDD に `/home/etc/inittab` と `~/.profile` を書いて電源を入れ直すと、
+     * 次の起動で効く（`env` の変数と `export` した変数）。`shell` の行のない `/home/etc/inittab` に書き換えて入れ直すと、
+     * 警告を 1 行出して `/etc/inittab` で起こし直し、シェルが起きる
+     */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = BOOT_TIMEOUT_TICKS)
+    fun userSettingsOnHomeTakeEffectAndBrokenInittabFallsBack(helper: GameTestHelper) {
+        val (case, screen, keyboard) = placeComputer(helper)
+        val home = homeDirectory(helper, case)
+        val warning = "init: /home/etc/inittab: no shell or respawn entry; using /etc/inittab"
+        var step = 0
+        var cycles = 0
+        fun powerCycle() {
+            case.pressPowerButton()
+            helper.assertTrue(case.computer.status == ComputerStatus.OFF, "case should turn off but was ${case.computer}")
+            helper.assertTrue(case.pressPowerButton() == ComputerStatus.RUNNING, "case should run again but was ${case.computer}")
+            cycles++
+        }
+        helper.succeedWhen {
+            val text = lines(screen.text)
+            helper.assertTrue(case.wiring.bootFailure == null, "boot should not fail but was ${case.wiring.bootFailure}: $text")
+            when (step) {
+                0 -> {
+                    helper.assertTrue(text.any { it == "$" }, "the shell prompt should be shown: $text")
+                    helper.assertTrue(text.none { it.startsWith("init: ") }, "no init warning without the user inittab: $text")
+                    Files.createDirectories(home.resolve("etc"))
+                    Files.writeString(home.resolve("etc/inittab"), "env PATH=/bin:/sbin:/home/bin\nenv HOME=/home\nenv FOO=custom\nshell /bin/sh\n")
+                    Files.writeString(home.resolve(".profile"), "export BAR=profile\n")
+                    powerCycle()
+                    step = 1
+                    helper.fail("wrote the settings and power cycled")
+                }
+                1 -> {
+                    helper.assertTrue(text.any { it == "$" }, "the shell prompt should be shown again: $text")
+                    helper.assertTrue(text.none { it.startsWith("init: ") }, "the user inittab should be used silently: $text")
+                    typeLine(helper, keyboard, "echo \"set=\$FOO,\$BAR\"")
+                    step = 2
+                    helper.fail("typed the first line")
+                }
+                2 -> {
+                    helper.assertTrue(text.any { it == "set=custom,profile" }, "the user inittab and ~/.profile should take effect: $text")
+                    // shell の行がない設定に書き換える
+                    Files.writeString(home.resolve("etc/inittab"), "env FOO=broken\nrun /bin/true\n")
+                    powerCycle()
+                    step = 3
+                    helper.fail("broke the inittab and power cycled")
+                }
+                3 -> {
+                    helper.assertTrue(text.any { it == warning }, "init should warn and use /etc/inittab: $text")
+                    helper.assertTrue(text.any { it == "$" }, "the shell should start from /etc/inittab: $text")
+                    typeLine(helper, keyboard, "echo \"set=\$FOO,\$BAR\"")
+                    step = 4
+                    helper.fail("typed the second line")
+                }
+                else -> {
+                    // 壊れた設定の FOO は残らず、~/.profile は /etc/inittab の HOME（/home）から読む
+                    helper.assertTrue(text.any { it == "set=,profile" }, "nothing of the broken inittab should remain: $text")
+                    helper.assertTrue(cycles == 2, "the computer should have been power cycled twice")
+                    case.pressPowerButton()
+                    helper.setBlock(CASE, Blocks.AIR)
+                }
+            }
+        }
+    }
+
+    /**
      * 標準 OS のイメージの `/bin/lua`（#603）: シェルの `printf` で `~/s.lua`（`#!/bin/lua` のスクリプト）を HDD に書き、
      * `lua ~/s.lua` と、シバンで `~/s.lua` を直接動かせる。
      */
