@@ -14,6 +14,9 @@ import pro.ikili.kibicomputers.core.kernel.boot.BootVolumeOpener
 import pro.ikili.kibicomputers.core.kernel.event.EventFilter
 import pro.ikili.kibicomputers.core.kernel.event.EventLimits
 import pro.ikili.kibicomputers.core.kernel.event.EventQueue
+import pro.ikili.kibicomputers.core.kernel.event.EventValue
+import pro.ikili.kibicomputers.core.kernel.event.KernelEvent
+import pro.ikili.kibicomputers.core.kernel.event.RestoreEvents
 import pro.ikili.kibicomputers.core.kernel.fd.FdTable
 import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
 import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
@@ -370,6 +373,66 @@ class StandardOsRestoreTest {
 
     @Test
     fun `shは知らせのないとき、折り返した行を空の画面の頭から描き直す`() = restoredShellKeepsKilledNotice(0)
+
+    /**
+     * 動いている `sh` の `restored` のキューに、[withRestored] なら `restored` を、どちらでもあふれて捨てた分を入れ、描き直しの
+     * 分かれ方を確かめる（`drainRestoredKind` の `.restored` と `.dropped`。#832）。`sh` は 3 行に折り返した行を打っている
+     * （描き直しの `cur_row` が 2）。`restored` があれば今の位置の次の行の頭から描くので、同じ行がその下にもう一度出る。
+     * あふれた分だけなら、画面はそのままのことが多いので、相対の描き直しで同じ場所に描き、画面は変わらない
+     */
+    private fun shellRedrawsOnQueueSignal(withRestored: Boolean) = timeout(limit) {
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            val (m, host, pid) = start(h, "sh")
+            val line = "$ echo " + "x".repeat(73)
+            m.offerConsoleInput(("echo " + "x".repeat(170)).toByteArray())
+            settle(h, m, host, pid)
+            assertEquals(listOf(line, "x".repeat(80), "x".repeat(17), ""), (0..3).map { host.row(it) }, host.screen())
+            val before = host.bytes()
+            val queues = m.lock.withLockValue {
+                val table = FdTable(checkNotNull(m.kernel.processes[pid]), m.kernel.objects, m.wakeSink)
+                val qs = table.entries().keys.mapNotNull { table.objectOf(it) as? EventQueue }
+                assertEquals(1, qs.size, "sh がキューを開いて待っていない")
+                qs.forEach { it.drop(m.wakeSink) }
+                if (withRestored) {
+                    val values = listOf(EventValue.Integer(0), EventValue.Integer(0))
+                    m.kernel.events.post(KernelEvent(RestoreEvents.TYPE, RestoreEvents.SOURCE, values), m.kernel.objects, m.wakeSink)
+                }
+                qs
+            }
+            assertEquals(1, queues.size)
+            eventuallyDescribe(60_000, { "描き直さない: ${host.screen()}" }) {
+                h.scheduler.tick()
+                Thread.sleep(1)
+                host.bytes() > before
+            }
+            settle(h, m, host, pid)
+            if (withRestored) {
+                // 書いた行の次の行の頭から描き直す（行は下にもう一度出る。カーソルは書き直した行の後ろ）
+                val expected = listOf(line, "x".repeat(80), "x".repeat(17), line, "x".repeat(80), "x".repeat(17), "")
+                assertEquals(expected, (0..6).map { host.row(it) }, host.screen())
+                assertEquals(17 to 5, host.terminal.cursorX to host.terminal.cursorY)
+            } else {
+                // 相対の描き直し: 同じ場所に描くので、画面は変わらない
+                assertEquals(listOf(line, "x".repeat(80), "x".repeat(17), "", ""), (0..4).map { host.row(it) }, host.screen())
+                assertEquals(17 to 2, host.terminal.cursorX to host.terminal.cursorY)
+            }
+            // 続きの入力も効く
+            m.offerConsoleInput("!\r".toByteArray())
+            val top = if (withRestored) 3 else 0
+            eventuallyDescribe(60_000, { "答えない: ${host.screen()}" }) {
+                h.scheduler.tick()
+                Thread.sleep(1)
+                host.row(top + 5) == "x".repeat(10) + "!" && host.row(top + 6) == "$"
+            }
+            m.close()
+        }
+    }
+
+    @Test
+    fun `shはカーネルのrestoredがあれば、あふれた分があっても次の行の頭から描き直す`() = shellRedrawsOnQueueSignal(withRestored = true)
+
+    @Test
+    fun `shはあふれて捨てた分だけなら、同じ場所に相対で描き直す`() = shellRedrawsOnQueueSignal(withRestored = false)
 
     @Test
     fun `nanoは戻ると代替画面に入り直して全体を描き直す`() = timeout(limit) {
