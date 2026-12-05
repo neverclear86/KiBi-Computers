@@ -824,7 +824,9 @@ fn abandonRestored() void {
 
 /// キーの境目で 1 バイト読む。読む前に、入力か「保存から戻った」を待ち、戻ったら行を描き直してまた待つ（#87、ADR 0087）。
 /// 戻した直後の画面は空のことが多い（表示のデバイスは保存しない。#630）ので、プロンプトと入力中の行を出し直す。
-/// 描き直しは [refresh] だけで行う（画面が残っていても、相対の描き直しなら崩れない）
+/// カーネルの `restored` なら、カーソルが前に描いた行の中にあるとは限らない（カーネルが TTY の外から、殺した子の知らせを
+/// 先に書いている。#86）ので、[cur_row] 行ぶん戻らずに、[freshLine] で今の位置の次の行の頭から描く（戻って消すと知らせが消える。
+/// #832）。あふれて捨てた分だけなら、画面はそのままのことが多いので、相対の [refresh] で描き直す
 fn readKeyByte() ?u8 {
     while (restored) |q| {
         const ready = kibi.events.waitInputOrQueue(IN, q) catch {
@@ -832,11 +834,18 @@ fn readKeyByte() ?u8 {
             break;
         };
         if (ready.queue) {
-            const redraw = q.drainRestored() catch {
+            const got = q.drainRestoredKind() catch {
                 abandonRestored();
                 break;
             };
-            if (redraw) refresh();
+            switch (got) {
+                .none => {},
+                .dropped => refresh(),
+                .restored => {
+                    freshLine();
+                    refresh();
+                },
+            }
         }
         if (ready.input) break;
     }
