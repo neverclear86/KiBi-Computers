@@ -6,14 +6,17 @@ tail - output the last part of files
 
 ## SYNOPSIS
 
-    tail [-n [+]lines] [file...]
+    tail [-f] [-n [+]lines] [file...]
 
 ## DESCRIPTION
 
-Writes the last 10 lines of each file (or standard input). With `+N`, writes from line N to the end. `-f` is not supported.
+Writes the last 10 lines of each file (or standard input). With `+N`, writes from line N to the end.
+
+With `-f`, keeps waiting after that and writes what is appended to a regular file (until Ctrl+C or until the output is closed). It checks the files once a second by a timer, so a waiting `tail -f` uses no fuel and no tick. If a file becomes shorter, `tail` says so and reads it again from the start. A pipe or a terminal is read to the end and is not followed. Up to 16 files can be followed.
 
 ## OPTIONS
 
+- `-f`: keep writing what is appended to the files
 - `-n lines`: number of lines (also `-lines`)
 
 ## EXIT STATUS
@@ -24,4 +27,4 @@ Writes the last 10 lines of each file (or standard input). With `+N`, writes fro
 
 ## SEE ALSO
 
-head(1)
+head(1), less(1)

@@ -32,7 +32,7 @@
 5. **WASM の対応は「成果物」と「機能」の 2 軸で線を引く**（決定 2）。標準 OS と `lua.wasm` が使う機能（exnref を含む）と、C・Zig・Rust の素直な出力は必ず動かす。WasmGC などの「動かない」はステージ1から外す。型の安全と隔離に関わるものだけは、どのティアでも直す。
 
 - **95** ADR
-- **49** 標準 OS のプログラム（`/bin` のコマンド 47 本 + `/bin/lua` + `/sbin/init`） <!-- check: os-programs=49 --> <!-- check: os-bin-commands=47 -->
+- **54** 標準 OS のプログラム（`/bin` のコマンド 52 本 + `/bin/lua` + `/sbin/init`） <!-- check: os-programs=54 --> <!-- check: os-bin-commands=52 -->
 - **13** 決めること（うち人 3）
 - **16** 受け入れのシナリオ
 
@@ -48,7 +48,7 @@ KiBi のコンピューターは、Minecraft の中のブロック（ケース�
 
 - /sbin/init（済）
 - sh（済）
-- コマンド 47　足りない小物あり（済） <!-- check: os-bin-commands=47 -->
+- コマンド 52　足りない小物あり（済） <!-- check: os-bin-commands=52 -->
 - vi・nano・man（済）
 - lua.wasm（済）
 - 利用者の設定　決定 8（済。#1186）
@@ -408,11 +408,11 @@ KiBi のコンピューターは、Minecraft の中のブロック（ケース�
   - POSIX sh の主要部分: パイプ・リダイレクト・ヒアドキュメント・制御構文・関数・`$(…)`・`$((…))`・`set -e` ほか・`#!`。
   - fork がないので、サブシェルは子の sh。
   - 行編集は Emacs 風で、補完がある。履歴は `~/.sh_history`。対話型で起動すると `$HOME/.profile` を読む（#1186）。
-- **コマンド 47 本**: <!-- check: os-bin-commands=47 -->
-  - ファイル: `cat cp ls mkdir mv rm rmdir touch du head tail wc grep sort uniq tee basename dirname which find stat` <!-- check: os-bin-command-names=cat,cp,ls,mkdir,mv,rm,rmdir,touch,du,head,tail,wc,grep,sort,uniq,tee,basename,dirname,which,find,stat -->
+- **コマンド 52 本**: <!-- check: os-bin-commands=52 -->
+  - ファイル: `cat cp ls mkdir mv rm rmdir touch du head tail wc grep sort uniq tee basename dirname which find stat cut tr diff` <!-- check: os-bin-command-names=cat,cp,ls,mkdir,mv,rm,rmdir,touch,du,head,tail,wc,grep,sort,uniq,tee,basename,dirname,which,find,stat,cut,tr,diff -->
   - シェルまわり: `echo true false env printenv xargs sleep seq yes date clear pwd kill` <!-- check: os-bin-command-names=echo,true,false,env,printenv,xargs,sleep,seq,yes,date,clear,pwd,kill -->
   - システム: `ps df mount umount reboot shutdown` <!-- check: os-bin-command-names=ps,df,mount,umount,reboot,shutdown -->
-  - エディタとヘルプ: `vi nano man` <!-- check: os-bin-command-names=vi,nano,man -->
+  - エディタとヘルプ: `vi nano man less more` <!-- check: os-bin-command-names=vi,nano,man,less,more -->
   - デバイス: `lsdev devcall` <!-- check: os-bin-command-names=lsdev,devcall -->
   - そのほか: `access`、`sh` <!-- check: os-bin-command-names=access,sh -->
 
@@ -422,8 +422,8 @@ KiBi のコンピューターは、Minecraft の中のブロック（ケース�
 **足りないもの**
 
 - **利用者の設定の置き場**。→ 決定 8（実装済み: `/home/etc/inittab`・`~/.profile`・`/home/bin`。ADR 0100・0101・0461 の追記）
-- **小物のコマンド**: `cut`・`tr`・`diff`・`less`・`tail -f` など（`find`・`stat` は #1191 で足した）。ADR 0108 は、存在しない `cut` を例に出している。→ 決定 12
-- nano と vi が部品を**写しで**共有していて、直しが 2 か所に要る（#619・#623・#837）。
+- **小物のコマンド**: ステージ1の分は済み（`find`・`stat` は #1191、`cut`・`tr`・`diff` は #1192、`less`・`more`・`tail -f` は #1193 で足した。ADR 0108 が例に出す `cut` もこれで存在する）。→ 決定 12
+- **エディタの共通部品**: nano と vi が部品を写しで共有していて直しが 2 か所に要った問題（#619・#623・#837）は済み（#1194）。共通部品は `os/lib/kibi/ed*.zig`（`edbuf`・`edfile`・`edinput`・`edscreen`・`edstate`）にあり、nano と vi が同じものを使う。→ 決定 12
 - 次のことが書かれていない。→ 決定 12・決定 13
   - `/bin` と `/sbin` の分け方。
   - コマンドの足し方。
@@ -598,14 +598,14 @@ KiBi のコンピューターは、Minecraft の中のブロック（ケース�
   - `trap`・`alias`・`getopts` は、ステージ1に入れない。
   - 重い処理は Lua に任せる。
   - `$HOME/.profile` を読むことだけは足す（決定 8）。
-- **足すコマンド**（ステージ1）: `cut`・`tr`・`diff`・`less`（`more` を兼ねる）・`tail -f`（`find`・`stat` は #1191 で足し済み）。
+- **足すコマンド**（ステージ1）: `cut`・`tr`・`diff`・`less`（`more` を兼ねる）・`tail -f`（`find`・`stat` は #1191、`cut`・`tr`・`diff` は #1192、`less`・`more`・`tail -f` は #1193 で足し済み）。
   - 決定 8 の A なら、イメージは全マシン共有なので、ディスクの容量には効かない。
   - `sed`・`awk` は作らない（Lua で書ける）。
   - `ln` は、シンボリックリンクがないので作らない。
 - **置き場とヘルプ**:
   - コマンドは全部 `/bin` に置く（`/sbin` は init だけ）と決めて書く。
   - ヘルプは `man` が一次。`man intro` から、使い方・設定の置き場・ゲームの権限（`access`）へ導く。
-- **エディタ**: nano と vi の共通部品を、`os/lib/` の下のライブラリにする（静的に置く方針は保つ）。
+- **エディタ**: nano と vi の共通部品を、`os/lib/` の下のライブラリにする（静的に置く方針は保つ）。→ 済み（#1194。`os/lib/kibi/ed*.zig`）
 
 ### 決定 13　横断の決まり
 

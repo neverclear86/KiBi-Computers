@@ -7,7 +7,7 @@
 //!
 //! 1 件の形: `種類(1) 位置(4) 長さ(4) バイト列 大きさ(4)`。後ろの大きさで、後ろからもたどれる。
 const kibi = @import("kibi");
-const buffer = @import("buffer.zig");
+const buffer = kibi.edbuf;
 
 /// 記録の領域の大きさ（バイト。仮の値。テキストの上限と同じ）
 pub const CAP = buffer.MAX_LEN;

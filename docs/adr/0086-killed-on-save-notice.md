@@ -54,7 +54,7 @@ kibi: init could not be saved; starting fresh
 
 - 画面がつながっていない台（`primaryScreen == null`）では、`host.onConsoleOutput` に流れて失われる（ADR 0087 の描き直しと同じ）
 - `nano` などの代替画面のプログラムは、`restored` で全体を描き直すので、知らせが上書きされうる
-- 標準の `sh` でも、入力中の行が折り返した状態（`cur_row >= 1`）で保存された台では消える。`restored` を受けた `sh` の `refresh()`（`os/bin/sh/edit.zig`）は、`cur_row > 0` なら `cur_row` 行ぶん上に戻り、行頭から画面の終わりまで消す（CR と `ESC [ J`）ので、知らせの最後の `cur_row` 行（1行だけなら全部）が、戻した直後に消える。この場合はテストで確かめておらず、直すのは #832
+- （#832 で直した）標準の `sh` で、入力中の行が折り返した状態（`cur_row >= 1`）で保存された台では、`restored` を受けた `sh` の `refresh()`（`os/bin/sh/edit.zig`）が `cur_row` 行ぶん上に戻り、行頭から画面の終わりまで消す（CR と `ESC [ J`）ので、知らせの最後の `cur_row` 行（1行だけなら全部）が戻した直後に消えていた。今の `sh` は、カーネルの `restored` を受けたら上に戻らず、今の位置の次の行の頭から描き直す（ADR 0102 の「追記（#832）」。確かめ方は `core` の `StandardOsRestoreTest`）
 
 ## 確かめ方
 
