@@ -3,12 +3,17 @@ package pro.ikili.kibicomputers.neoforge.gametest
 import net.minecraft.core.BlockPos
 import net.minecraft.gametest.framework.GameTest
 import net.minecraft.gametest.framework.GameTestHelper
+import net.minecraft.world.item.ItemStack
+import net.minecraft.world.item.Items
 import net.minecraft.world.level.GameType
 import net.minecraft.world.level.block.Blocks
 import net.neoforged.neoforge.gametest.GameTestHolder
 import net.neoforged.neoforge.gametest.PrefixGameTestTemplate
 import pro.ikili.kibicomputers.core.KiBiComputers
 import pro.ikili.kibicomputers.core.computer.CaseTier
+import pro.ikili.kibicomputers.core.computer.ComputerError
+import pro.ikili.kibicomputers.core.computer.ComputerStatus
+import pro.ikili.kibicomputers.core.computer.PartKind
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import pro.ikili.kibicomputers.core.persist.ClaimResult
 import pro.ikili.kibicomputers.core.persist.MachineOwner
@@ -217,6 +222,8 @@ object ClaimIoGameTests {
                     )
                     helper.assertTrue(be.computer.isRestorePending, "a powered-on case shows the restore wait: ${be.computer}")
                     helper.assertTrue(!ServerMachines.isRestoreQueued(be), "a waiting case should not be offered to the restore queue")
+                    // S03×E08（ADR 1188）: マシンがないので、自動保存の周期に入れない
+                    helper.assertTrue(be !in ServerMachines.autosaveCandidates(), "a waiting case should not join the autosave cycle")
                     val status = be.computer.status
                     for (policy in CapturePolicy.entries) {
                         helper.assertTrue(be.captureAndSubmit(policy) == null, "a waiting case should not be captured ($policy)")
@@ -353,6 +360,84 @@ object ClaimIoGameTests {
                         "the case should join the restore queue after the claim is decided: ${be.computer}",
                     )
                     helper.setBlock(ORIGINAL, Blocks.AIR)
+                    helper.succeed()
+                }
+            }
+        }
+    }
+
+    /**
+     * ADR 1188 の S03×E18 → S03×E05: 電源の入っていた台が claim の待ちの間に起動に要る部品を抜かれると、印と `poweredOn` を下ろして
+     * ERROR（`MISSING_PARTS`）にするが、claim の待ちは続く（S03 のまま）。部品を戻して電源ボタンを押しても効かない
+     * （`pressPowerButton` の `isClaimDeferred` の守り。部品が足りないままだと、守りがなくても MISSING_PARTS で同じに見えるので、
+     * 戻してから押す）。確定しても `poweredOn` が偽なので
+     * 順番待ちに入らず、ERROR のまま（S02）
+     */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = CLAIM_DECIDE_TIMEOUT_TICKS, batch = "kibicomputers_claim_io")
+    fun pullingAPartWhileTheClaimWaitsKeepsTheWait(helper: GameTestHelper) {
+        val store: MachineSaveStore = WorldMachineSaves.current ?: run {
+            helper.fail("no machine save store")
+            return
+        }
+        val id = UUID.randomUUID()
+        store.forgetOwnerForTest(id)
+        // 部品を挿してから NBT を読ませる（読み込む前の電源は OFF なので、部品の変更は何もしない）
+        helper.setBlock(ORIGINAL, KiBiBlocks.CASES.getValue(CaseTier.BASIC).get())
+        val be = helper.getBlockEntity<CaseBlockEntity>(ORIGINAL)
+        for (kind in PartKind.entries.filter { it.required && it != PartKind.BOOT }) {
+            be.parts.setStackInSlot(be.tier.firstSlot(kind), ItemStack(Items.IRON_INGOT))
+        }
+        be.loadWithComponents(rawTag(helper, be, id.toString(), true), helper.level.registryAccess())
+        var phase = 0
+        var wait: WallClockWait? = null
+        helper.onEachTick {
+            when (phase) {
+                0 -> {
+                    if (!be.isLoadedOnServer) return@onEachTick
+                    helper.assertTrue(be.isClaimDeferred && be.computer.isRestorePending, "the claim should wait: ${be.computer}")
+                    helper.assertTrue(
+                        be.computer.status == ComputerStatus.RUNNING && be.computer.error == null &&
+                            be.computer.missingParts.isEmpty() && be.computer.poweredOn,
+                        "the parts should be complete: ${be.computer}",
+                    )
+                    be.parts.setStackInSlot(be.tier.firstSlot(PartKind.CPU), ItemStack.EMPTY)
+                    helper.assertTrue(
+                        be.computer.status == ComputerStatus.ERROR && be.computer.error == ComputerError.MISSING_PARTS,
+                        "pulling the CPU should show the missing parts: ${be.computer}",
+                    )
+                    helper.assertTrue(!be.computer.poweredOn && !be.computer.isRestorePending, "the power should be off: ${be.computer}")
+                    helper.assertTrue(be.isClaimDeferred, "the claim should keep waiting")
+                    // 部品を戻して、電源ボタンが起動できる形にしてから押す。待ちの守り（isClaimDeferred）がなければ、ここで turnOn が
+                    // 部品がそろったと見てマシンを作る（部品が足りないままでは、守りがなくても MISSING_PARTS になって見分けがつかない）
+                    be.parts.setStackInSlot(be.tier.firstSlot(PartKind.CPU), ItemStack(Items.IRON_INGOT))
+                    helper.assertTrue(
+                        be.computer.status == ComputerStatus.ERROR && be.computer.machine == null,
+                        "putting the part back should not start anything: ${be.computer}",
+                    )
+                    helper.assertTrue(be.pressPowerButton() == ComputerStatus.ERROR, "the power button should not work while the claim waits")
+                    helper.assertTrue(
+                        be.computer.machine == null && be.computer.status == ComputerStatus.ERROR && !be.computer.poweredOn,
+                        "the power button should create no machine: ${be.computer}",
+                    )
+                    helper.assertTrue(be.isClaimDeferred, "the claim should keep waiting")
+                    wait = claimDecideWait()
+                    phase = 1
+                }
+                1 -> {
+                    if (be.isClaimDeferred) {
+                        val w = wait!!
+                        if (!w.pace()) helper.fail("the waiting claim should be decided: ${claimDecideDiagnostics(store, w, listOf(be))}")
+                        return@onEachTick
+                    }
+                    phase = 2
+                    helper.assertTrue(be.lastClaim == ClaimResult.KEPT && be.identity?.id == id, "the case should keep its id: ${be.lastClaim}")
+                    helper.assertTrue(!ServerMachines.isRestoreQueued(be), "a powered-off case should not be queued: ${be.computer}")
+                    helper.assertTrue(
+                        be.computer.status == ComputerStatus.ERROR && be.computer.error == ComputerError.MISSING_PARTS && be.computer.machine == null,
+                        "the case should stay in the error: ${be.computer}",
+                    )
+                    removeCaseWithoutDrops(helper.level, helper.absolutePos(ORIGINAL))
                     helper.succeed()
                 }
             }

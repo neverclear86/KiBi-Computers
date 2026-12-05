@@ -637,6 +637,28 @@ class BootTest {
         tickFor(100)
         assertEquals(MachineState.CRASHED, m.state)
         assertFalse(m.isRunningBootingOrRebooting)
+        // ADR 1188 の S12×E11: CRASHED の台は reboot を断る（一度起動していても）。CRASHED の前に積んだ通知は配られうるので、その後と比べる
+        val reboots = host.reboots.get()
+        assertFalse(m.reboot())
+        tickFor(20)
+        assertEquals(reboots, host.reboots.get())
+        assertEquals(MachineState.CRASHED, m.state)
+    }
+
+    /**
+     * ADR 1188 の S11×E08: ゲスト（init）が止めた台は、ケースが知らせを受けて外すまで自動保存の周期に入りうる。
+     * プロセスがないので判定は READY で、自動保存の方針（SKIP_IF_TRANSIENT）でも写せる（CRASHED の S12 は `CaptureCrashedTest` が断る）
+     */
+    @Test
+    fun `ゲストが止めた台は、ケースが外す前なら自動保存の方針でも写せる`() = env {
+        disks.withInit("d", exe(exitingInit(0)))
+        assertTrue(m.boot(bootDisks("d")))
+        tickUntil { host.console.contains("init exited") && m.state == MachineState.STOPPED }
+        m.awaitTerminationOrFail()
+        assertFalse(m.isRebootPending)
+        assertEquals(pro.ikili.kibicomputers.core.persist.SaveReadiness.READY, m.saveReadiness())
+        val attempt = m.captureSnapshotAttempt(pro.ikili.kibicomputers.core.persist.CapturePolicy.SKIP_IF_TRANSIENT)
+        assertTrue(attempt is pro.ikili.kibicomputers.core.persist.CaptureAttempt.Captured, "写せなかった: $attempt")
     }
 
     @Test
