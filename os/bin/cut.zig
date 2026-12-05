@@ -4,7 +4,8 @@
 //! - `-f 範囲`: 区切りで分けた欄の番号で選ぶ。区切りのない行は、そのまま書く（`-s` なら書かない）
 //! - `-d 区切り`: `-f` の区切り（1 文字。UTF-8 でもよい。既定は TAB）
 //! - `-s`: `-f` で区切りのない行を書かない
-//! - 範囲は `N`・`N-M`・`N-`・`-M` を `,` でつないだもの（1 から数える）。書く順は入力の順で、重なっても 1 回だけ書く
+//! - 範囲は `N`・`N-M`・`N-`・`-M` を `,` でつないだもの（1 から数える）。書く順は入力の順で、重なっても 1 回だけ書く。
+//!   `-c`・`-f` は合わせて 1 回だけ（2 回目は誤り）
 //! - ファイルの `-` は標準入力で、なければ標準入力を読む。1 行は [LINE_MAX] バイトまで（長い行は切って別の行として扱う）
 const kibi = @import("kibi");
 const cli = kibi.cli;
@@ -43,6 +44,8 @@ pub fn main() u8 {
         'c', 'f' => {
             const want: Mode = if (c == 'c') .chars else .fields;
             if (mode != .none and mode != want) return cli.usage("only one type of list may be specified", SYNOPSIS);
+            // 同じ種類でも 2 回は誤り（黙って最後の 1 つだけが効くのを避ける。`-f 1,3` のように 1 つにまとめる）
+            if (mode != .none) return cli.usage("only one list may be specified", SYNOPSIS);
             mode = want;
             var msg = "option requires an argument -- ?".*;
             msg[msg.len - 1] = c;

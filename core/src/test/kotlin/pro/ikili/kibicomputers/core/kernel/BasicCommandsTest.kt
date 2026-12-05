@@ -1090,6 +1090,12 @@ class BasicCommandsTest {
             cut: only one type of list may be specified
             $usage
             2
+            cut: only one list may be specified
+            $usage
+            2
+            cut: only one list may be specified
+            $usage
+            2
             cut: an input delimiter may be specified only when operating on fields
             $usage
             2
@@ -1111,6 +1117,8 @@ class BasicCommandsTest {
             cut -f 0 /tmp/f 2>&1; echo ${'$'}?
             cut -f 3-1 /tmp/f 2>&1; echo ${'$'}?
             cut -c 1 -f 1 /tmp/f 2>&1; echo ${'$'}?
+            cut -f 1 -f 3 /tmp/f 2>&1; echo ${'$'}?
+            cut -c 1 -c 3 /tmp/f 2>&1; echo ${'$'}?
             cut -c 1 -d: /tmp/f 2>&1; echo ${'$'}?
             cut -f 1 -d ab /tmp/f 2>&1; echo ${'$'}?
             cut -f x /tmp/f 2>&1; echo ${'$'}?
@@ -1180,6 +1188,16 @@ class BasicCommandsTest {
         assertOutput(
             """
             4
+            4
+            5
+            2
+            2
+            2
+            axx
+            4
+            xxxx
+            tr: \200-a: range-endpoints are in reverse order
+            2
             tr: missing operand
             $usage
             2
@@ -1198,6 +1216,15 @@ class BasicCommandsTest {
             """,
             """
             printf 'a\377b\n' | tr a x | wc -c
+            printf 'a\377\303\277\n' | tr -d '\377' | wc -c
+            printf 'a\377\303\277\n' | tr -d '\303\277' | wc -c
+            printf 'a\377\n' | tr -d '\377' | wc -c
+            echo a | tr a '\377' | wc -c
+            printf '\377\377\377\n' | tr -s '\377' | wc -c
+            printf 'a\200\377\n' | tr '\200-\377' x
+            printf 'a\303\277\n' | tr '\377' x | wc -c
+            printf 'a\377b\n' | tr '\000-\377' x; echo
+            tr '\200-a' x 2>&1; echo ${'$'}?
             tr 2>&1; echo ${'$'}?
             tr a 2>&1; echo ${'$'}?
             tr -d a b 2>&1; echo ${'$'}?

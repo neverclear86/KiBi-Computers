@@ -1,6 +1,7 @@
 //! `tr [-s] 集合1 集合2` / `tr -d [-s] 集合1 [集合2]` / `tr -s 集合1`: 標準入力の文字を置き換える・消す・まとめる（#1192）。
 //!
-//! 文字は UTF-8（不正なバイトは、どの集合にも入らない 1 バイトとして、そのまま通す）。
+//! 文字は UTF-8。不正なバイト（0x80 以上）は、1 バイトで 1 つの文字として扱う（符号位置とは別物で、`\200`〜`\377` と書いた
+//! 集合にだけ入る。集合に入らなければ、そのまま通す）。`\303\277` は、`ÿ`（U+00FF）ではなく 2 つのバイトになる。
 //!
 //! - 置き換え: 集合1 の `n` 番目の文字を、集合2 の `n` 番目にする（集合2 が短ければ、最後の文字で埋める）。同じ文字が集合1 に
 //!   2 回あれば、先のものが勝つ
@@ -9,8 +10,9 @@
 //!   （`-d` と一緒に使うときは、消したあとの集合2）
 //!
 //! 集合の書き方: 文字そのもの、`a-z`（範囲）、`[:lower:]`・`[:upper:]`・`[:alpha:]`・`[:digit:]`・`[:alnum:]`・`[:xdigit:]`・
-//! `[:space:]`・`[:blank:]`・`[:punct:]`（ASCII だけ）、`\n \t \r \a \b \f \v \\`、`\` に続く 8 進数（1〜3 桁）。
-//! `-` は、先頭・末尾なら文字そのもの。集合は範囲 [MAX_RANGES] 個まで。
+//! `[:space:]`・`[:blank:]`・`[:punct:]`（ASCII だけ）、`\n \t \r \a \b \f \v \\`、`\` に続く 8 進数（1〜3 桁。バイトの値で、
+//! `\200` 以上は生のバイト）。`-` は、先頭・末尾なら文字そのもの。範囲の終わりが生のバイトなら、始まりは ASCII か生のバイト
+//! （`\000-\377`）。集合は範囲 [MAX_RANGES] 個まで。
 const kibi = @import("kibi");
 const cli = kibi.cli;
 const io = kibi.io;
@@ -21,6 +23,10 @@ const SYNOPSIS = "tr [-ds] set1 [set2]";
 const MAX_RANGES = 64;
 
 const Range = struct { lo: u21, hi: u21 };
+
+/// 生のバイト（UTF-8 として読めない 0x80 以上のバイト、または `\200`〜`\377`）を表す「文字」は、`RAW_BASE + バイト`
+/// （符号位置の上限 U+10FFFF より上なので、本物の文字とは重ならない）
+const RAW_BASE: u21 = 0x110000;
 
 /// 範囲の並びで表した文字の集合（並びの番号は、範囲を前から順に数える）
 const Set = struct {
@@ -130,8 +136,8 @@ fn run(w: *cli.Writer) bool {
                 emit(w, c, read_buf[i .. i + len], &last);
                 i += len;
             } else {
-                w.byte(read_buf[i]); // 不正なバイト。そのまま通す
-                last = null;
+                // 不正なバイトは、生のバイトという 1 文字
+                emit(w, RAW_BASE + read_buf[i], read_buf[i .. i + 1], &last);
                 i += 1;
             }
             if (w.failed) return true;
@@ -156,6 +162,8 @@ fn emit(w: *cli.Writer, cp: u21, original: []const u8, last: *?u21) void {
     }
     if (out == cp) {
         w.write(original);
+    } else if (out >= RAW_BASE) {
+        w.byte(@intCast(out - RAW_BASE));
     } else {
         var buf: [4]u8 = undefined;
         w.write(buf[0..encode(&buf, out)]);
@@ -224,7 +232,13 @@ fn parseSet(s: []const u8, set: *Set) bool {
             i += 1;
             const hi = readChar(s, &i) orelse return fail("invalid character", s);
             if (lo > hi) return fail("range-endpoints are in reverse order", s);
-            if (!set.add(lo, hi)) return fail("set is too long", s);
+            if (hi >= RAW_BASE and lo < RAW_BASE) {
+                // `\000-\377` のように、ASCII から生のバイトまで。バイトの値の範囲として読む
+                if (lo >= 0x80) return fail("range-endpoints are of different kinds", s);
+                if (!set.add(lo, 0x7f) or !set.add(RAW_BASE + 0x80, hi)) return fail("set is too long", s);
+            } else if (!set.add(lo, hi)) {
+                return fail("set is too long", s);
+            }
         } else if (!set.add(lo, lo)) {
             return fail("set is too long", s);
         }
@@ -248,7 +262,7 @@ fn readChar(s: []const u8, i: *usize) ?u21 {
             while (k < s.len and k < i.* + 4 and s[k] >= '0' and s[k] <= '7') : (k += 1) v = v * 8 + (s[k] - '0');
             if (v > 0xff) return null;
             i.* = k;
-            return v;
+            return if (v >= 0x80) RAW_BASE + v else v; // 0x80 以上は、符号位置ではなく生のバイト
         }
         if (e < 0x80) {
             i.* += 2;

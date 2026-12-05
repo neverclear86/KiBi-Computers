@@ -10,7 +10,7 @@ tr - translate, delete or squeeze characters
 
 ## DESCRIPTION
 
-Reads the standard input and writes it with characters translated, deleted or squeezed. Characters are UTF-8 characters; a byte that is not valid UTF-8 is passed through as it is.
+Reads the standard input and writes it with characters translated, deleted or squeezed. Characters are UTF-8 characters; a byte that is not valid UTF-8 is one character of its own (a raw byte, written `\200` to `\377` in a set) and is passed through as it is unless a set contains it. `\303\277` is two raw bytes, not the character U+00FF.
 
 - `tr set1 set2`: the n-th character of set1 becomes the n-th of set2. If set2 is shorter, its last character is repeated. If a character is twice in set1, the first one wins.
 - `tr -d set1`: delete the characters of set1.
