@@ -48,7 +48,7 @@ var typed: [64]u8 = undefined;
 var typed_len: usize = 0;
 var typed_forward = true;
 var prompting = false;
-/// 最後に合った行。[top] がそのときのままの間だけ、その行を反転して見せる
+/// 最後に合った行。[top] がそのときのままの間だけ、その行を反転して見せる。画面をずらしたら忘れる（同じ [top] に戻っても戻さない）
 var match_line: usize = 0;
 var match_top: usize = 0;
 var match_set = false;
@@ -227,9 +227,11 @@ fn contains(line: []const u8, pat: []const u8, fold: bool) bool {
     return false;
 }
 
-/// 最後の探しで合った行（画面の位置が、そのとき決めた [top] のままなら有効。ずらしたら外れる）
+/// 最後の探しで合った行（画面の位置が、そのとき決めた [top] のままなら有効。ずらしたら外れる）。
+/// ずれたのを見たら忘れるので、あとで同じ [top] に戻っても有効にならない
 fn matchValid() bool {
-    return match_set and match_top == top;
+    if (match_set and match_top != top) match_set = false;
+    return match_set;
 }
 
 /// 今のパターンで、前に合った行（なければ [top]）の次の行から [forward] の向きに探して、合った行を [top] にする。
@@ -402,5 +404,7 @@ fn loop(layout: Layout, lines: Lines, options: Options) bool {
             .end => top = last,
             else => {},
         }
+        // キーごとに確かめる（描かずに続けて読んだキーで、ずらして戻したときも忘れる）
+        _ = matchValid();
     }
 }

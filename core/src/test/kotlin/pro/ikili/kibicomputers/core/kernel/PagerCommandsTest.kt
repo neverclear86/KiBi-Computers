@@ -330,6 +330,17 @@ class PagerCommandsTest {
             // 画面をずらすと反転は外れる
             keys("k")
             assertEquals(host.colors(8), host.colors(6), screen())
+            // 同じ位置に戻しても反転は戻らず、次の n は合った行（line 58）でなく、いちばん上（line 52）の次から探す
+            keys("j")
+            assertEquals("line 52", rows[0])
+            assertEquals(host.colors(8), host.colors(6), screen())
+            keys("n")
+            assertEquals("line 52", rows[0])
+            assertTrue(host.colors(1) != host.colors(8), "line 53 が反転していない: ${screen()}")
+            assertEquals(host.colors(8), host.colors(6), screen())
+            // 描かずに続けて読んだキー（ずらして戻す）でも忘れる
+            keys("kj")
+            assertEquals(host.colors(8), host.colors(1), screen())
             keys("q")
             assertTrue(finished)
         }
