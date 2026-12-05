@@ -3019,6 +3019,23 @@ test('#1229 マージの段階が差分を返したら、止めて人に知ら�
   assert.equal(r.result.mainCheckoutAlerts[0].stage, 'merge')
 })
 
+for (const [stage, over] of [
+  ['merge-rerun', () => run({ merge: [CI_FAIL], 'merge-flaky': [FLAKY], 'merge-rerun': [{ ...MERGED, mainCheckoutDirty: DIRTY }] })],
+  ['stack-merge', () => run({ 'stack-detect': [STACK2], 'stack-check': [STACK2], 'stack-sync': STACK_SYNC_AT, 'stack-merge': [{ ...S_MERGED, mainCheckoutDirty: DIRTY }] })],
+  ['stack-merge-rerun', () => stackRun({ 'stack-merge-flaky': [S_FLAKY], 'stack-merge-rerun': [{ ...S_MERGED, mainCheckoutDirty: DIRTY }] })],
+]) {
+  test(`#1229 ${stage}（マージの段階の呼び直しなど）が差分を返したときも、マージの段階の案内になる`, async () => {
+    const r = await over()
+    assert.equal(r.issue.status, 'failed')
+    assert.equal(r.issue.stage, stage)
+    assert.ok(r.issue.question.includes(DIRTY))
+    assert.match(r.issue.question, /マージの段階の返り値/)
+    assert.match(r.issue.question, /PR の状態で確かめる/)
+    assert.equal(r.result.mainCheckoutAlerts.length, 1)
+    assert.equal(r.result.mainCheckoutAlerts[0].stage, stage)
+  })
+}
+
 test('#1229 実装の段階が PR まで作って差分を返したら、結果に PR の番号を載せ、resume の案内を PR 付きにする', async () => {
   const r = await run({ implement: [{ ...IMPL, mainCheckoutDirty: DIRTY }] })
   assert.equal(r.issue.status, 'failed')

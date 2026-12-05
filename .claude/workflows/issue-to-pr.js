@@ -183,6 +183,8 @@ function dirtyMainCheckout(r) {
   return !t || MAIN_CHECKOUT_CLEAN.test(t) ? null : v.replace(/^\n+/, '').trimEnd()
 }
 
+// マージの段階（mergeOnce が呼ぶもの。CI の回し直しの後の呼び直し merge-rerun・stack-merge-rerun も同じスキーマ・プロンプトで、マージ・push まで進む）
+const MERGE_STAGES = new Set(['merge', 'stack-merge', 'merge-rerun', 'stack-merge-rerun'])
 // メインのチェックアウトに差分が見つかった段階（#1229）。投げて、その Issue の流れを止める（runIssue の呼び元が受け止めて、結果に載せる）
 class MainCheckoutChanged extends Error {
   // pr: その段階の返り値が PR の番号を持っていたとき（実装の段階が決まりに反して PR まで作った回など）。まだ issuePr に登録される前に投げるので、ここで持つ
@@ -199,7 +201,7 @@ class MainCheckoutChanged extends Error {
       next = this.pr != null
         ? `実装の段階が PR #${this.pr} まで作っていた（決まりに反する）。worktree とブランチに実装が残っているので、差分を確かめてから、PR #${this.pr} を resume で CI から続けられる`
         : 'PR はまだない。worktree とブランチに実装が残っているので、差分を確かめてから、この Issue をもう一度流す（PR を作る段階からやり直せるかは、worktree の状態を見て決める）'
-    } else if (this.stage === 'merge' || this.stage === 'stack-merge') {
+    } else if (MERGE_STAGES.has(this.stage)) {
       next = 'マージの段階の返り値で見つかった。マージ・push が済んだかは PR の状態で確かめる（マージ済みなら何もしなくてよい。まだなら、差分を確かめてから resume で続けられる）'
     } else {
       next = 'worktree には直しが残っているので、確かめてから resume で続けられる'
