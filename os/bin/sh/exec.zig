@@ -180,6 +180,8 @@ noinline fn runSubshell(node: *Node) Error!void {
     const m = mem.mark();
     defer mem.release(m);
     const pm = pendingMark();
+    const saved = saveTty();
+    defer kibi.cli.restoreTtyMode(saved);
     const child = (try startNode(node, .{})) orelse {
         // 起こせなかった（コマンドがない・リダイレクトの誤り・括弧の中の展開の誤り）ときも、括弧が失敗したものとして `set -e` を見る
         finishPending(pm);
@@ -393,6 +395,8 @@ noinline fn runExternal(node: *Node, argv: []const []const u8, assigns: ?*parse.
         return;
     }
     const pm = pendingMark();
+    const saved = saveTty();
+    defer kibi.cli.restoreTtyMode(saved);
     var list = [_]?process.Child{spawnProgram(argv, env, &map)};
     map.afterSpawn(list[0] != null);
     map.cleanup();
@@ -1420,6 +1424,15 @@ const SINK_TAG: u64 = 1 << 32;
 const PENDING_TAG: u64 = 2 << 32;
 const MAX_SUBS = MAX_STAGES + MAX_PENDING + 1;
 
+/// 前面の子を起こす前の端末のモード（#1184）。会話的でないシェル（スクリプト・`-c`・パイプラインの段・コマンド置換）だけが、
+/// 起こす前に覚え、子を待ち終えたら [kibi.cli.restoreTtyMode] で戻す。raw にしたプログラムが殺されても、次のコマンドは同じモードで読める。
+/// 会話的なシェルは、行を読む前に `edit.zig` が戻すので、ここでは何もしない（ADR 0102）。後ろのジョブ（`&`）は前面の子ではないので戻さない
+/// （後ろのジョブの中の sh は覚えて戻すが、待つ間に前景がほかへ移ったら戻さない。[kibi.cli.restoreTtyMode]）
+fn saveTty() ?kibi.cli.SavedTty {
+    if (state.interactive) return null;
+    return kibi.cli.saveTtyMode();
+}
+
 /// 子がすべて終わるまで待ち、最後の子の終了コードを返す（ハンドルを閉じる）。
 /// 待つ間に、積んであるヒアドキュメントなどを少しずつ書き、[from] から後に積んだものは最後に片付ける。
 /// 標準入力が TTY で、このシェルが前景なら、子として起こした段のうち動いている最後のものを前景にする。
@@ -1505,6 +1518,8 @@ fn runPipeline(first: *Node, count: usize) Error!void {
         return;
     }
     const pm = pendingMark();
+    const saved = saveTty();
+    defer kibi.cli.restoreTtyMode(saved);
     var children: [MAX_STAGES]?process.Child = @splat(null);
     // シェルの中で動かす段（後で動かす。途中の段の出力は集めて、子を待つ間に書く）
     var deferred: [MAX_STAGES]?*Node = @splat(null);
@@ -1897,6 +1912,8 @@ pub fn capture(cmd: []const u8) Error![]u8 {
     };
     const base = Base{ .stdout = .{ .fd = pipe.write } };
     const pm = pendingMark();
+    const saved = saveTty();
+    defer kibi.cli.restoreTtyMode(saved);
     const child = blk: {
         if (count == 1 and only != null) {
             break :blk startNode(only.?, base) catch |e| {

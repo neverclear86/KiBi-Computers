@@ -9,6 +9,9 @@
 //! - `hang`: 標準入力を読まずに、止められるまで待つ
 //! - `nap`: 標準入力を読まずに少し待ち、`napped` と書いて終わる（前景の子が自分で終わるのを確かめる）
 //! - `rawdie`: 端末を raw（改行を CR LF にしないモード）にして、自分に KILL を送って終わる（#1196）
+//! - `rawexit`: 端末を raw にして、普通（0）に終わる（#1184）
+//! - `ttymode`: 標準入力の端末のモードを `mode=1f` の形で書く（#1184）
+//! - `fgother`・`fgraw`: 端末の前景を自分にして終わる（`fgraw` は raw にもする）。前景がほかのプロセスにいるときの試し（#1184）
 const kibi = @import("kibi");
 const io = kibi.io;
 const process = kibi.process;
@@ -60,13 +63,46 @@ pub fn main() u8 {
         io.out("napped\n");
         return 0;
     }
+    if (eql(name, "ttymode")) {
+        // 標準入力の端末のモードを 16 進で書く（cooked は 1f、raw は 00。#1184）
+        const m = kibi.tty.getMode(io.STDIN) catch return 107;
+        const b: u8 = @bitCast(m);
+        const hex = "0123456789abcdef";
+        io.out("mode=");
+        io.out(&[_]u8{ hex[b >> 4], hex[b & 15] });
+        io.out("\n");
+        return 0;
+    }
+    if (eql(name, "rawexit")) {
+        kibi.tty.setMode(term(), kibi.tty.Mode.raw) catch return 104;
+        return 0;
+    }
+    if (eql(name, "fgother")) {
+        // 端末の前景を自分にして終わる（呼んだ側から見ると、前景が別のプロセスに移ったのと同じ。#1184）
+        kibi.tty.setForeground(term(), process.selfPid()) catch return 108;
+        return 0;
+    }
+    if (eql(name, "fgraw")) {
+        // 端末の前景を自分にして、raw にして終わる（前景のプログラム（nano）が設定したモードの代わり。#1184）
+        kibi.tty.setForeground(term(), process.selfPid()) catch return 108;
+        kibi.tty.setMode(term(), kibi.tty.Mode.raw) catch return 104;
+        return 0;
+    }
     if (eql(name, "rawdie")) {
-        kibi.tty.setMode(io.STDIN, kibi.tty.Mode.raw) catch return 104;
+        kibi.tty.setMode(term(), kibi.tty.Mode.raw) catch return 104;
         process.killPid(process.selfPid(), .kill) catch return 105;
         kibi.time.sleep(60 * 1_000_000_000) catch return 103;
         return 106;
     }
     return 102;
+}
+
+/// 端末の fd（標準入力・標準エラー・標準出力のうち最初に TTY のもの。xargs の子は標準入力が閉じている）
+fn term() io.Fd {
+    for ([_]io.Fd{ io.STDIN, io.STDERR, io.STDOUT }) |fd| {
+        if (kibi.tty.isTty(fd)) return fd;
+    }
+    return io.STDIN;
 }
 
 var buf: [4096]u8 = undefined;
