@@ -108,7 +108,7 @@ ADR 0043・0044 と同じく、`pro.ikili.kibicomputers.api` には何も足さ�
 | --- | --- | --- |
 | 部品が足りない（マシンを作れない） | 接続層が隣の画面に `kibi: cannot start: missing <部品>, ...` を書く（`DisplayDevice.writeNotice`。ほかのケースが使っている画面には書かない） | `ComputerError.MISSING_PARTS` と足りない部品 |
 | 起動の失敗 | 上の表のとおり（カーネル） | `ComputerCase.bootFailure`（`BootFailure` の種類ごとの文言） |
-| CRASHED | `kibi: kernel panic: the machine crashed (see the server log)`（`Machine.stopLocked`。状態の知らせより先に積むので、ケースがマシンを外す前に画面へ届く。配っていない出力の上限（`maxPendingConsoleBytes`）に達していても捨てない。tick を待たずに外す `ComputerCase.settleStoppedMachine` も、外す前に積んだ通知を配る。原因の例外はサーバーのログに出る） | `ComputerError.CRASHED` |
+| CRASHED | `kibi: kernel panic: the machine crashed (see the server log)`（`Machine.stopLocked`。状態の知らせより先に積むので、ケースがマシンを外す前に画面へ届く。配っていない出力の上限（`maxPendingConsoleBytes`）に達していても捨てない。ケースは CRASHED でマシンを外す前に、積んだまま・画面が出力を止めている間（#357）に取っておいたままのコンソールの出力だけを配る（`Machine.deliverConsoleBeforeRelease`。tick で届く知らせでも、tick を待たずに外す `ComputerCase.settleStoppedMachine` でも同じ。デバイスの Callback・`BootFailed`・`RebootRequested` は配らず、外したマシンの通知のまま）。理由の1行は画面の tick の上限によらずに書き、画面が取っておいた古い出力は捨てる（`ScreenDevice.writeUrgent`）。原因の例外はサーバーのログに出る） | `ComputerError.CRASHED` |
 | 冷えた起動 | `kibi: cold boot: <理由>`（`ColdBootCause.consoleNotice`。保存元から戻せなかったときは `Machine.restoreFellBack` が、保存元がないときは `ComputerCase.startRestore` が `Machine.noteColdBoot` で、起動のメッセージより前に書く。init を写しの中で殺した写しは ADR 0086 の文言のまま） | `ComputerCase.coldBootCause`（動いている間、状態の次の行に理由を出す。欄に収まらない長い理由は末尾を省き、状態の欄を指すと吹き出しに全文を出す。保存しない） |
 
 GUI の値は `CaseMenu` の `ContainerData`（`DATA_BOOT_FAILURE`・`DATA_COLD_BOOT`。序数 + 1、0 は「なし」）で同期する。

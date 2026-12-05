@@ -11,6 +11,9 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
+import pro.ikili.kibicomputers.core.device.SCREEN_ADDRESS
+import pro.ikili.kibicomputers.core.device.ScreenDevice
+import pro.ikili.kibicomputers.core.display.TextBuffer
 import pro.ikili.kibicomputers.core.kernel.BootConfig
 import pro.ikili.kibicomputers.core.kernel.BootFailure
 import pro.ikili.kibicomputers.core.kernel.DiskSnapshot
@@ -673,6 +676,60 @@ class ComputerCaseTest {
         crash(machine)
         assertTrue(case.settleStoppedMachine())
         assertTrue(events.text.contains("kibi: kernel panic"), "上限で理由が捨てられた: ${events.text}")
+    }
+
+    private fun screenLines(text: TextBuffer): List<String> = (0 until text.height).map { y ->
+        val sb = StringBuilder()
+        for (x in 0 until text.width) sb.appendCodePoint(text.getCodePoint(x, y))
+        sb.toString().trimEnd()
+    }
+
+    /** 画面をつなぎ、tick の上限を超える量を書いて、画面がマシンの出力を止めている状態にする（#357） */
+    private fun heldScreen(machine: Machine): Pair<ScreenDevice, TextBuffer> {
+        val text = TextBuffer(80, 25)
+        val screen = ScreenDevice(text, 2)
+        screen.cellsPerTick = 100
+        machine.devices.attach(SCREEN_ADDRESS, screen)
+        screen.write(ByteArray(1500) { 'x'.code.toByte() })
+        assertTrue(machine.consoleOutputHeld, "画面が出力を止めていない")
+        return screen to text
+    }
+
+    @Test
+    fun `画面が出力を止めていても、知らせの前にそろえて外す台の理由は画面に出る`() {
+        val case = ComputerCase<String>(CaseTier.BASIC, Consoles())
+        val machine = bootedCase(case, withDisk(case.tier), "disk-a")
+        val (screen, text) = heldScreen(machine)
+        crash(machine)
+        // tick を回さずにそろえる（アンロード・サーバーの停止の経路）。止めている間に取っておいた理由も、外す前に画面へ書く
+        assertTrue(case.settleStoppedMachine())
+        assertNull(case.machine)
+        assertTrue(screenLines(text).any { it.startsWith("kibi: kernel panic") }, "画面に理由が出ない: ${screenLines(text)}")
+        // 取っておいた古い出力は捨て、止めるのもやめる
+        assertEquals(0, screen.backlogBytes)
+        assertFalse(machine.consoleOutputHeld)
+    }
+
+    @Test
+    fun `画面が出力を止めていても、tickで届くCRASHEDの理由は画面に出る`() {
+        val case = ComputerCase<String>(CaseTier.BASIC, Consoles())
+        val machine = bootedCase(case, withDisk(case.tier), "disk-a")
+        val (_, text) = heldScreen(machine)
+        crash(machine)
+        tickUntil("マシンが外れない: ${case.status}") { case.status == ComputerStatus.ERROR }
+        assertTrue(screenLines(text).any { it.startsWith("kibi: kernel panic") }, "画面に理由が出ない: ${screenLines(text)}")
+    }
+
+    @Test
+    fun `知らせの前にそろえて外すとき、コンソール以外の通知は配らない`() {
+        val case = ComputerCase<String>(CaseTier.BASIC, Consoles())
+        val machine = bootedCase(case, withDisk(case.tier), "disk-a")
+        val ran = AtomicInteger()
+        // デバイスの Callback（レッドストーン出力など）。外したマシンの通知は、そろえる経路では走らせない（#698）
+        machine.postHostCallback { ran.incrementAndGet() }
+        crash(machine)
+        assertTrue(case.settleStoppedMachine())
+        assertEquals(0, ran.get(), "そろえる経路でデバイスの Callback が走った")
     }
 
     @Test

@@ -512,8 +512,8 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
      * CRASHED の原因（カーネルの不整合の例外）は、外す前に [MachineManager] の [pro.ikili.kibicomputers.core.machine.MachineErrorListener]
      * に出す（[MachineSlot.reportCrash]）。後で知らせが届いても（tick が回るアンロード・FULL でなくなった経路）重ねて出さず、
      * 届かなくても（tick の回らないサーバーの停止）ここで出してあるので残る。
-     * CRASHED では、外す前に積んだままの通知（CRASHED の理由を書いた画面の知らせなど。#1197）を配る。外した後は画面につながらず、
-     * 知らせが届かないため。
+     * CRASHED では、外す前に積んだままのコンソールの出力（CRASHED の理由を書いた画面の知らせ。#1197）だけを配る
+     * （[onMachineStateChanged]。外した後は画面につながらず、届かないため。デバイスの Callback などほかの通知は配らない）。
      * 状態を読むだけなので軽い（[Machine.state] は volatile。STOPPED・STOPPING のときだけ再起動の待ちをロックで読む）。
      * 読む順番は [Machine.isRunningOrBooting] と同じで、起動中の印を先に、状態を後に読む（起動用のスレッドは、init を作るときに
      * `RUNNING` にしてから印を下ろすので、逆に読むと「止まっていて起動中でもない」に見えて、起動し終えたばかりの台の電源を切ってしまう）。
@@ -528,10 +528,8 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
             MachineState.CRASHED -> {
                 // 外すと一覧から消えるので、原因は先に出す（1台につき1回）
                 slot.reportCrash()
-                // 外すと画面がつながらなくなるので、積んだままの知らせ（画面に書く理由。#1197）を先に配る。
-                // CRASHED の知らせもここで届いてケースが外すので、まだ外れていないときだけ自分で伝える（二重にしない）
-                machine.deliverNotifications()
-                if (slot.machine === machine) host.onStateChanged(machine, MachineState.CRASHED, machine.crashCauseForHost)
+                // 画面に書く理由（#1197）は、外す前に onMachineStateChanged が配る
+                host.onStateChanged(machine, MachineState.CRASHED, machine.crashCauseForHost)
             }
             MachineState.STOPPED, MachineState.STOPPING -> {
                 // 復元の途中・冷えた起動待ちも STOPPED で、知らせを出さない。ここで電源を切ると復元を取り消してしまう。
@@ -567,6 +565,9 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
         if (machine !== slot.machine) return
         when (state) {
             MachineState.CRASHED -> {
+                // 外すと画面がつながらなくなるので、積んだまま・画面が止めている間に取っておいたままのコンソールの出力
+                // （止まる理由の1行。#1197）だけを先に配る。デバイスの Callback などほかの通知は配らない（外したマシンの通知のまま）
+                machine.deliverConsoleBeforeRelease()
                 slot.removed()
                 fail(ComputerError.CRASHED)
                 setPoweredOn(false)

@@ -3997,7 +3997,8 @@ public class Machine private constructor(
 
     /**
      * 止まる理由の1行を、配っていない分の上限（[MachineConfig.maxPendingConsoleBytes]）に関わらず積む（#1197）。
-     * 上限を超えて出力している台が CRASHED になっても、理由を捨てないため。1台につき1回・短い1行だけなので、上限を超えるのはその分だけ
+     * 上限を超えて出力している台が CRASHED になっても、理由を捨てないため。1台につき1回・短い1行だけなので、上限を超えるのはその分だけ。
+     * 画面にも、画面の tick の上限（#357）によらずに書く（[HostNotification.Console.urgent]。ケースがすぐマシンを外し、続きを書く tick がないため）
      */
     private fun writeConsoleLineForced(line: String) {
         val bytes = "$line\n".toByteArray(Charsets.UTF_8)
@@ -4045,7 +4046,7 @@ public class Machine private constructor(
             // 目印と列の位置を、TTY の印（markConsoleDirty。TTY に書くときにカーネルロックの中で積む）とそろえる
             val tty = kernel.consoleTtyId.let { if (it == 0) null else kernel.objects[it] as? Tty }
             val chunk = if (accepted == length) bytes else bytes.copyOf(accepted)
-            postNotification(HostNotification.Console(chunk, tty, tty?.outputWritten ?: 0L))
+            postNotification(HostNotification.Console(chunk, tty, tty?.outputWritten ?: 0L, urgent = force))
         }
         accepted == length
     }
@@ -4123,6 +4124,34 @@ public class Machine private constructor(
     }
 
     /**
+     * ケースが CRASHED のマシンを外す前に（#1197）、積んだまま・止めている間（[holdConsoleOutput]）に取っておいたままのコンソールの出力
+     * （止まる理由の1行を含む）だけを、止めているかによらず、書いた順に配る。外した後は画面につながらず、届かないため。
+     * ほかの通知（デバイスの Callback・BootFailed・RebootRequested・状態の知らせ）は配らずに列に残し、通知の列の印（[queuedForNotify]）
+     * も変えない（外したマシンの通知として、これまでどおりスケジューラーの通知の列と予算（#356）で扱う）。
+     * 止まる理由の1行は、画面の tick の上限（#357）によらずに書く（[HostNotification.Console.urgent]）。メインスレッドから呼ぶ
+     */
+    internal fun deliverConsoleBeforeRelease() {
+        val out = ConsoleCollector()
+        try {
+            deferredConsole?.let { deferred ->
+                deferredConsole = null
+                for (n in deferred) out.add(n)
+            }
+            // 列の中のコンソールの通知だけを、順を変えずに抜き出す（ほかの通知の前後は変えない）
+            val it = notifications.iterator()
+            while (it.hasNext()) {
+                val n = it.next()
+                if (n is HostNotification.Console || n === HostNotification.TtyOutput) {
+                    it.remove()
+                    out.add(n)
+                }
+            }
+        } finally {
+            out.flush()
+        }
+    }
+
+    /**
      * 1回の通知で配るコンソール出力を、書いた順にまとめる（メインスレッドだけで使う）。
      * TTY の印を見たら、TTY から取り出すのを、ほかの通知の前・終わり（全部）まで遅らせる。
      * カーネルのメッセージの前では、印を見たか・飛ばしたか、間にほかの通知が挟まったかによらず、書く先のロックを持ってから、
@@ -4174,17 +4203,23 @@ public class Machine private constructor(
                 ttyPending = true
                 return
             }
+            n as HostNotification.Console
+            // 止まる理由の1行（#1197）は、前の分を普通に配ってから、それだけを画面の上限によらずに書く
+            if (n.urgent) flush()
             // カーネルのメッセージはまれなので、書く先のロックを待ってよい。ロックを持ってから取り出す（プロセスのスレッドと二重に書かない）
             lockSink()
-            n as HostNotification.Console
             // メッセージより前に TTY に書いた分は、印を見ていなくても（飛ばした、ほかの通知の前の flush で見送ったなど）先に出す（#435）
             drainTtyBefore(n)?.let(::append)
             pendingConsoleBytes.addAndGet(-n.bytes.size.toLong())
             append(n.bytes)
+            if (n.urgent) flush(urgent = true)
         }
 
-        /** たまった分を [host] に渡す（TTY の残りも取り出す） */
-        fun flush() {
+        /**
+         * たまった分を [host] に渡す（TTY の残りも取り出す）。[urgent] なら、画面には tick の上限（#357）によらずに書く
+         * （[pro.ikili.kibicomputers.core.device.ScreenDevice.writeUrgent]。画面が取っておいた古い出力は捨てる）
+         */
+        fun flush(urgent: Boolean = false) {
             try {
                 if (ttyPending) {
                     ttyPending = false
@@ -4197,7 +4232,7 @@ public class Machine private constructor(
                 // 画面のデバイスをつないでいればそこへ（#65、ADR 0065）、なければ接続層へ
                 val screen = devices.primaryScreen
                 if (screen != null && screen.machine === this@Machine) {
-                    safely(HostFailureKind.SCREEN_WRITE) { screen.write(bytes) }
+                    safely(HostFailureKind.SCREEN_WRITE) { if (urgent) screen.writeUrgent(bytes) else screen.write(bytes) }
                 } else {
                     safely(HostFailureKind.CONSOLE_OUTPUT) { host.onConsoleOutput(this@Machine, bytes) }
                 }
@@ -4697,9 +4732,10 @@ private sealed class HostNotification {
 
     /**
      * カーネルのメッセージ。[tty] は書いたときのコンソールの TTY（なければ `null`）、[ttyMark] はそのときの
-     * [Tty.outputWritten]（TTY の出力との前後の目印。#381）
+     * [Tty.outputWritten]（TTY の出力との前後の目印。#381）。
+     * [urgent] は止まる理由の1行（[Machine.writeConsoleLineForced]。#1197）で、画面の tick の上限（#357）によらずに書く
      */
-    class Console(val bytes: ByteArray, val tty: Tty?, val ttyMark: Long) : HostNotification()
+    class Console(val bytes: ByteArray, val tty: Tty?, val ttyMark: Long, val urgent: Boolean = false) : HostNotification()
 
     /** コンソールの TTY に出力がたまった印（取り出すのは配るとき。列の中の位置が、書いた順の目印になる） */
     data object TtyOutput : HostNotification()
