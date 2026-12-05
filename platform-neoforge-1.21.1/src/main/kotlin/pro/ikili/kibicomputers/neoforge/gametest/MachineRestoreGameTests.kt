@@ -1124,4 +1124,67 @@ object MachineRestoreGameTests {
         helper.setBlock(CASE, Blocks.AIR)
         helper.succeed()
     }
+
+    // ---- 順番待ちの印を下ろす経路は、列からも外す（#1222。ADR 1188 の食い違い D2） ----
+
+    /**
+     * 置いたケースの onLoad（次の tick）を待ってから、電源の入っていた台として復元の順番待ち（S04）にして列に積み、同じコールバックで
+     * [body] を行って、部品の落とし物を残さずに消す（次の tick で列の台は始まるので、列から外れたかの確かめは tick をまたがない）
+     */
+    private fun withPendingCase(helper: GameTestHelper, body: (CaseBlockEntity) -> Unit) {
+        helper.setBlock(CASE, KiBiBlocks.CASES.getValue(CaseTier.BASIC).get().defaultBlockState())
+        val be = helper.getBlockEntity(CASE) as CaseBlockEntity
+        installRequired(be)
+        helper.runAfterDelay(1) {
+            try {
+                be.computer.loadPoweredOn(true)
+                helper.assertTrue(be.computer.beginRestore(), "a powered-on case should wait for a restore")
+                ServerMachines.offerRestore(be)
+                helper.assertTrue(ServerMachines.isRestoreQueued(be), "the case should be in the restore queue")
+                body(be)
+            } finally {
+                // 列に残った台を次の tick に起動させない（setRemoved が列から外す）
+                removeCaseWithoutDrops(helper.level, helper.absolutePos(CASE))
+            }
+            helper.succeed()
+        }
+    }
+
+    /** マス S04×E10: 順番待ちの台の電源ボタンは、印を下ろして OFF にし、列からも外す */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY)
+    fun powerButtonWhileQueuedLeavesTheRestoreQueue(helper: GameTestHelper) = withPendingCase(helper) { be ->
+        be.pressPowerButton()
+        helper.assertTrue(!ServerMachines.isRestoreQueued(be), "the power button should take the case out of the restore queue")
+        helper.assertTrue(!be.computer.isRestorePending, "the case should leave the restore wait")
+        helper.assertTrue(be.computer.status == ComputerStatus.OFF, "the case should be OFF but was ${be.computer}")
+        helper.assertTrue(!be.computer.poweredOn, "the power state should be off")
+        helper.assertTrue(be.computer.machine == null, "no machine should be created")
+    }
+
+    /** マス S04×E18: 順番待ちの台から起動に要る部品を抜くと、MISSING_PARTS にし、列からも外す */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY)
+    fun removingARequiredPartWhileQueuedLeavesTheRestoreQueue(helper: GameTestHelper) = withPendingCase(helper) { be ->
+        be.parts.setStackInSlot(be.tier.firstSlot(PartKind.CPU), ItemStack.EMPTY)
+        helper.assertTrue(!ServerMachines.isRestoreQueued(be), "removing the CPU should take the case out of the restore queue")
+        helper.assertTrue(!be.computer.isRestorePending, "the case should leave the restore wait")
+        helper.assertTrue(
+            be.computer.status == ComputerStatus.ERROR && be.computer.error == ComputerError.MISSING_PARTS,
+            "the case should show ERROR/MISSING_PARTS but was ${be.computer}",
+        )
+        helper.assertTrue(!be.computer.poweredOn, "the power state should be off")
+    }
+
+    /** 順番待ちの台の部品を変えても、起動に要る部品がそろったままなら、印も列もそのまま（列から外しすぎない） */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY)
+    fun swappingAPartWhileQueuedKeepsTheRestoreQueue(helper: GameTestHelper) = withPendingCase(helper) { be ->
+        be.parts.setStackInSlot(be.tier.firstSlot(PartKind.MEMORY), ItemStack(Items.IRON_INGOT))
+        helper.assertTrue(ServerMachines.isRestoreQueued(be), "the case should stay in the restore queue")
+        helper.assertTrue(
+            be.computer.isRestorePending && be.computer.status == ComputerStatus.RUNNING,
+            "the case should still wait for a restore: ${be.computer}",
+        )
+    }
 }

@@ -509,7 +509,7 @@ object ServerMachines {
         restoreQueue.offer(be, be.currentIdentity?.id, System.nanoTime())
     }
 
-    /** 復元の順番待ちから外す（アンロード・`setRemoved`・FULL でなくなった） */
+    /** 復元の順番待ちから外す（アンロード・`setRemoved`・FULL でなくなった・claim の待ち・電源ボタンや部品の抜き取りで印が下りた。#1222） */
     internal fun cancelRestore(be: CaseBlockEntity) {
         restoreQueue.remove(be)
     }
