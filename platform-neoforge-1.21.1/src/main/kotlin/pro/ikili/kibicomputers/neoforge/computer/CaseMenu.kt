@@ -15,6 +15,8 @@ import pro.ikili.kibicomputers.core.computer.CaseTier
 import pro.ikili.kibicomputers.core.computer.ComputerError
 import pro.ikili.kibicomputers.core.computer.ComputerStatus
 import pro.ikili.kibicomputers.core.computer.PartKind
+import pro.ikili.kibicomputers.core.kernel.BootFailure
+import pro.ikili.kibicomputers.core.persist.ColdBootCause
 import pro.ikili.kibicomputers.neoforge.registry.KiBiMenus
 
 /**
@@ -22,7 +24,7 @@ import pro.ikili.kibicomputers.neoforge.registry.KiBiMenus
  *
  * - 部品スロットは、種類（[PartKind]）ごとに縦の列に並べる。列の数は種類の数で、行の数はティアで変わる
  * - 電源ボタンは、メニューのボタン（[POWER_BUTTON]。バニラの `ServerboundContainerButtonClickPacket`）で送る
- * - 状態は [status]・[error]・[missingParts] で読む（クライアントでは、サーバーから同期した値）
+ * - 状態は [status]・[error]・[missingParts]・[bootFailure]・[coldBootCause] で読む（クライアントでは、サーバーから同期した値）
  */
 class CaseMenu private constructor(
     containerId: Int,
@@ -70,6 +72,14 @@ class CaseMenu private constructor(
             return PartKind.entries.filter { mask and (1 shl it.ordinal) != 0 }
         }
 
+    /** [ComputerError.BOOT_FAILED] のときの失敗の種類（#1197） */
+    val bootFailure: BootFailure?
+        get() = BootFailure.entries.getOrNull(data.get(DATA_BOOT_FAILURE) - 1)
+
+    /** 冷えた起動にした理由（#1197）。戻せた・普通に起動したなら `null` */
+    val coldBootCause: ColdBootCause?
+        get() = ColdBootCause.entries.getOrNull(data.get(DATA_COLD_BOOT) - 1)
+
     override fun clickMenuButton(player: Player, id: Int): Boolean {
         if (id != POWER_BUTTON) return false
         // 権限はサーバーで確かめる（#131。メンバーから外れた人の押下を受けない）
@@ -107,7 +117,9 @@ class CaseMenu private constructor(
         private const val DATA_STATUS = 0
         private const val DATA_ERROR = 1
         private const val DATA_MISSING = 2
-        private const val DATA_COUNT = 3
+        private const val DATA_BOOT_FAILURE = 3
+        private const val DATA_COLD_BOOT = 4
+        private const val DATA_COUNT = 5
 
         /** GUI の大きさ */
         const val IMAGE_WIDTH: Int = 176
@@ -155,6 +167,8 @@ class CaseMenu private constructor(
                     DATA_STATUS -> computer.status.ordinal
                     DATA_ERROR -> computer.error?.let { it.ordinal + 1 } ?: 0
                     DATA_MISSING -> computer.missingParts.fold(0) { mask, kind -> mask or (1 shl kind.ordinal) }
+                    DATA_BOOT_FAILURE -> computer.bootFailure?.let { it.ordinal + 1 } ?: 0
+                    DATA_COLD_BOOT -> computer.coldBootCause?.let { it.ordinal + 1 } ?: 0
                     else -> 0
                 }
             }

@@ -2,6 +2,7 @@ package pro.ikili.kibicomputers.neoforge.computer
 
 import com.mojang.logging.LogUtils
 import net.minecraft.core.BlockPos
+import net.minecraft.core.Direction
 import net.minecraft.core.HolderLookup
 import net.minecraft.nbt.CompoundTag
 import net.minecraft.nbt.Tag
@@ -21,6 +22,7 @@ import pro.ikili.kibicomputers.core.access.PlayerAccess
 import pro.ikili.kibicomputers.core.access.PlayerAccessRecord
 import pro.ikili.kibicomputers.core.computer.CaseTier
 import pro.ikili.kibicomputers.core.computer.ComputerCase
+import pro.ikili.kibicomputers.core.computer.ComputerError
 import pro.ikili.kibicomputers.core.computer.ComputerStatus
 import pro.ikili.kibicomputers.core.computer.MachineSpecs
 import pro.ikili.kibicomputers.core.config.KiBiConfig
@@ -51,6 +53,7 @@ import pro.ikili.kibicomputers.core.persist.RestoreSource
 import pro.ikili.kibicomputers.core.persist.SaveCompletion
 import pro.ikili.kibicomputers.core.persist.adoptsCompletion
 import pro.ikili.kibicomputers.core.persist.map
+import pro.ikili.kibicomputers.neoforge.display.ScreenBlockEntity
 import pro.ikili.kibicomputers.neoforge.machine.MachineKey
 import pro.ikili.kibicomputers.neoforge.machine.WorldMachineSaves
 import pro.ikili.kibicomputers.neoforge.machine.ServerMachines
@@ -426,7 +429,25 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
             )
         } finally {
             if (computer.isRestorePending) computer.abandonRestore()
-            if (computer.machine == null) wiring.disconnect()
+            if (computer.machine == null) {
+                wiring.disconnect()
+                noticeMissingPartsOnScreens()
+            }
+        }
+    }
+
+    /**
+     * 部品が足りずにマシンがない（[ComputerError.MISSING_PARTS]。電源を入れられなかった・動いている間に部品が抜けて止めた）とき、
+     * 理由を隣の画面にも書く（#1197。マシンがあれば、カーネルが同じ形の文言を書く）。ほかのケースが使っている画面には書かない。
+     * [wiring] を外した後に呼ぶ（外す前だと、この結線の画面が「使われている」ままになる）
+     */
+    private fun noticeMissingPartsOnScreens() {
+        if (computer.error != ComputerError.MISSING_PARTS || computer.machine != null) return
+        val level = level as? ServerLevel ?: return
+        val notice = ComputerCase.missingPartsNotice(computer.missingParts)
+        for (direction in Direction.entries) {
+            val screen = level.getBlockEntity(blockPos.relative(direction)) as? ScreenBlockEntity ?: continue
+            if (screen.wiredTo == null) screen.display.writeNotice(notice)
         }
     }
 
@@ -677,6 +698,7 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
         val machine = computer.machine
         if (machine == null) {
             wiring.disconnect()
+            noticeMissingPartsOnScreens()
         } else if (machine !== before) {
             wiring.connect(level, blockPos, machine, speakerAddress, boot)
         }
@@ -734,7 +756,10 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
         if (level.isClientSide) return
         // 動いている間だけ、今挿さっているディスクの表を作り直してマシンに渡す（#56。挿したディスクに識別子も付ける）
         val disks = if (computer.status == ComputerStatus.RUNNING) prepareDisks().snapshot else DiskSnapshot.EMPTY
-        if (computer.partsChanged(installedForBoot, disks)) wiring.disconnect()
+        if (computer.partsChanged(installedForBoot, disks)) {
+            wiring.disconnect()
+            noticeMissingPartsOnScreens()
+        }
         leaveRestoreQueueIfDropped()
     }
 

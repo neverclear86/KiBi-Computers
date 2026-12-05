@@ -319,6 +319,9 @@ class ComputerCaseRestoreStepsTest {
             val store = MachineSaveStore(dir, MachineIdIndex(), "test")
             val identity = store.assignNewId(owner)!!
             val boot = BootConfig.builder().addBootDisk("none").build()
+            // 先の起動は init を止めたままにするディスクで受け付けさせる。開けないディスクだと、起動が先に失敗して終わり
+            // （起動中でなくなり）、restore を断らずに受け付けることがある
+            holdInitDisk(manager, "taken")
             val taken = BootConfig.builder().addBootDisk("taken").build()
             // restore の直前に別の起動を受け付けさせて、restore を断らせる（起動中のマシンは戻さない）
             case.beforeRestoreRequest = { machine -> assertTrue(machine.boot(taken), "先の起動は受け付ける") }

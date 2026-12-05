@@ -11,6 +11,9 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
+import pro.ikili.kibicomputers.core.device.SCREEN_ADDRESS
+import pro.ikili.kibicomputers.core.device.ScreenDevice
+import pro.ikili.kibicomputers.core.display.TextBuffer
 import pro.ikili.kibicomputers.core.kernel.BootConfig
 import pro.ikili.kibicomputers.core.kernel.BootFailure
 import pro.ikili.kibicomputers.core.kernel.DiskSnapshot
@@ -237,10 +240,16 @@ class ComputerCaseTest {
         DiskSnapshot.of(ids.associateWith { ResolvedDisk(dir.resolve(it), 1L shl 20, 64) })
 
     /** ディスク [ids] を挿して電源を入れ、init（kibi-power-wasi の hold）を disk-a から起動して動くまで待つ */
-    private fun bootedCase(case: ComputerCase<String>, parts: InstalledParts, vararg ids: String, mode: String = "hold"): Machine {
+    private fun bootedCase(
+        case: ComputerCase<String>,
+        parts: InstalledParts,
+        vararg ids: String,
+        mode: String = "hold",
+        machineConfig: MachineConfig = config,
+    ): Machine {
         powerInitDisk("disk-a", mode)
         val env = MachineEnvironment.builder().disks(snapshotOf(*ids)).build()
-        assertEquals(ComputerStatus.RUNNING, case.turnOn(manager, "a", parts, true, config, env))
+        assertEquals(ComputerStatus.RUNNING, case.turnOn(manager, "a", parts, true, machineConfig, env))
         val machine = case.machine!!
         assertTrue(machine.boot(BootConfig.builder().addBootDisk("disk-a").build()))
         if (mode == "hold") tickUntil("起動しない") { machine.state == MachineState.RUNNING && !machine.isBooting }
@@ -577,6 +586,162 @@ class ComputerCaseTest {
         }
     }
 
+    /** コンソールの出力を集める（ケースの events。画面に出る文言の確かめ用。#1197） */
+    private class Consoles : MachineHost {
+        val text = StringBuffer()
+
+        override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) = Unit
+
+        override fun onConsoleOutput(machine: Machine, bytes: ByteArray) {
+            text.append(String(bytes, Charsets.UTF_8))
+        }
+    }
+
+    @Test
+    fun `保存元のない冷えた起動は、理由をケースが覚え、画面にも書く`() {
+        val events = Consoles()
+        val case = ComputerCase<String>(CaseTier.BASIC, events)
+        case.loadPoweredOn(true)
+        case.beginRestore()
+        case.startRestore(manager, "a", required(case.tier), true, config, MachineEnvironment.DEFAULT, boot, null, ColdBootCause.NO_IDENTITY, RestoreReady { })
+        assertEquals(ColdBootCause.NO_IDENTITY, case.coldBootCause)
+        tickUntil("画面に理由が出ない: ${events.text}") { events.text.contains("kibi: cold boot: no saved state id") }
+        // 電源を切れば消える
+        case.turnOff()
+        assertNull(case.coldBootCause)
+    }
+
+    @Test
+    fun `戻せなかった冷えた起動の理由も、ケースが覚え、画面に書く`() {
+        powerInitDisk("disk-a", "hold")
+        val bootable = BootConfig.builder().addBootDisk("disk-a").build()
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val identity = store.assignNewId(MachineOwner("o", 0, 0, 0))!!
+        val events = Consoles()
+        val case = ComputerCase<String>(CaseTier.BASIC, events)
+        case.loadPoweredOn(true)
+        case.beginRestore()
+        val finished = ArrayList<ColdBootCause?>()
+        case.startRestore(
+            manager, "a", required(case.tier), true, config, MachineEnvironment.DEFAULT, bootable,
+            RestoreSource(store, identity.id, 3), null, RestoreReady { },
+            RestoreListener { _, _, cause -> finished += cause },
+        )
+        tickUntil("知らせが来ない") { finished.isNotEmpty() }
+        assertEquals(ColdBootCause.NO_GENERATION, case.coldBootCause)
+        tickUntil("画面に理由が出ない: ${events.text}") { events.text.contains("kibi: cold boot: no saved state") }
+    }
+
+    @Test
+    fun `冷えた起動の理由はすべて、画面に書く英語の文言を持つ`() {
+        for (cause in ColdBootCause.entries) {
+            assertTrue(cause.reason.isNotBlank(), "$cause")
+            assertEquals("kibi: cold boot: ${cause.reason}", cause.consoleNotice)
+        }
+        assertEquals(ColdBootCause.entries.size, ColdBootCause.entries.map { it.reason }.toSet().size, "理由の文言が重なっている")
+    }
+
+    @Test
+    fun `CRASHEDになると、画面に理由を書いてからマシンを外す`() {
+        val events = Consoles()
+        val case = ComputerCase<String>(CaseTier.BASIC, events)
+        val machine = bootedCase(case, withDisk(case.tier), "disk-a")
+        crash(machine)
+        tickUntil("画面に理由が出ない: ${events.text}") { events.text.contains("kibi: kernel panic") }
+        tickUntil("マシンが外れない: ${case.status}") { case.status == ComputerStatus.ERROR }
+        assertEquals(ComputerError.CRASHED, case.error)
+        assertNull(case.machine)
+    }
+
+    @Test
+    fun `知らせの前にそろえて外す台も、外す前に画面へ理由が届く`() {
+        val events = Consoles()
+        val case = ComputerCase<String>(CaseTier.BASIC, events)
+        val machine = bootedCase(case, withDisk(case.tier), "disk-a")
+        crash(machine)
+        // tick を回さずにそろえる（アンロード・サーバーの停止の経路）。外した後は届かないので、外す前に届いていなければならない
+        assertTrue(case.settleStoppedMachine())
+        assertNull(case.machine)
+        assertTrue(events.text.contains("kibi: kernel panic"), "画面に理由が出ない: ${events.text}")
+    }
+
+    @Test
+    fun `配っていない出力が上限に達していても、CRASHEDの理由は捨てない`() {
+        val events = Consoles()
+        val case = ComputerCase<String>(CaseTier.BASIC, events)
+        val tiny = config.toBuilder().maxPendingConsoleBytes(1).build()
+        val machine = bootedCase(case, withDisk(case.tier), "disk-a", machineConfig = tiny)
+        // 上限まで詰める（超える分は捨てられる）
+        machine.writeConsoleLine("x".repeat(100))
+        crash(machine)
+        assertTrue(case.settleStoppedMachine())
+        assertTrue(events.text.contains("kibi: kernel panic"), "上限で理由が捨てられた: ${events.text}")
+    }
+
+    private fun screenLines(text: TextBuffer): List<String> = (0 until text.height).map { y ->
+        val sb = StringBuilder()
+        for (x in 0 until text.width) sb.appendCodePoint(text.getCodePoint(x, y))
+        sb.toString().trimEnd()
+    }
+
+    /** 画面をつなぎ、tick の上限を超える量を書いて、画面がマシンの出力を止めている状態にする（#357） */
+    private fun heldScreen(machine: Machine): Pair<ScreenDevice, TextBuffer> {
+        val text = TextBuffer(80, 25)
+        val screen = ScreenDevice(text, 2)
+        screen.cellsPerTick = 100
+        machine.devices.attach(SCREEN_ADDRESS, screen)
+        screen.write(ByteArray(1500) { 'x'.code.toByte() })
+        assertTrue(machine.consoleOutputHeld, "画面が出力を止めていない")
+        return screen to text
+    }
+
+    @Test
+    fun `画面が出力を止めていても、知らせの前にそろえて外す台の理由は画面に出る`() {
+        val case = ComputerCase<String>(CaseTier.BASIC, Consoles())
+        val machine = bootedCase(case, withDisk(case.tier), "disk-a")
+        val (screen, text) = heldScreen(machine)
+        crash(machine)
+        // tick を回さずにそろえる（アンロード・サーバーの停止の経路）。止めている間に取っておいた理由も、外す前に画面へ書く
+        assertTrue(case.settleStoppedMachine())
+        assertNull(case.machine)
+        assertTrue(screenLines(text).any { it.startsWith("kibi: kernel panic") }, "画面に理由が出ない: ${screenLines(text)}")
+        // 取っておいた古い出力は捨て、止めるのもやめる
+        assertEquals(0, screen.backlogBytes)
+        assertFalse(machine.consoleOutputHeld)
+    }
+
+    @Test
+    fun `画面が出力を止めていても、tickで届くCRASHEDの理由は画面に出る`() {
+        val case = ComputerCase<String>(CaseTier.BASIC, Consoles())
+        val machine = bootedCase(case, withDisk(case.tier), "disk-a")
+        val (_, text) = heldScreen(machine)
+        crash(machine)
+        tickUntil("マシンが外れない: ${case.status}") { case.status == ComputerStatus.ERROR }
+        assertTrue(screenLines(text).any { it.startsWith("kibi: kernel panic") }, "画面に理由が出ない: ${screenLines(text)}")
+    }
+
+    @Test
+    fun `知らせの前にそろえて外すとき、コンソール以外の通知は配らない`() {
+        val case = ComputerCase<String>(CaseTier.BASIC, Consoles())
+        val machine = bootedCase(case, withDisk(case.tier), "disk-a")
+        val ran = AtomicInteger()
+        // デバイスの Callback（レッドストーン出力など）。外したマシンの通知は、そろえる経路では走らせない（#698）
+        machine.postHostCallback { ran.incrementAndGet() }
+        crash(machine)
+        assertTrue(case.settleStoppedMachine())
+        assertEquals(0, ran.get(), "そろえる経路でデバイスの Callback が走った")
+    }
+
+    @Test
+    fun `部品が足りないときの画面の文言は、足りない部品を種類の順に並べる`() {
+        assertEquals("", ComputerCase.missingPartsNotice(emptyList()))
+        assertEquals("kibi: cannot start: missing CPU", ComputerCase.missingPartsNotice(listOf(PartKind.CPU)))
+        assertEquals(
+            "kibi: cannot start: missing CPU, RAM, storage, boot firmware",
+            ComputerCase.missingPartsNotice(CaseTier.BASIC.missingRequired(Parts())),
+        )
+    }
+
     /** 状態の変化を記録する（ケースの events） */
     private class States : MachineHost {
         val states: MutableList<MachineState> = Collections.synchronizedList(ArrayList())
@@ -620,6 +785,8 @@ class ComputerCaseTest {
         assertEquals(ComputerStatus.ERROR, case.status)
         assertEquals(ComputerError.BOOT_FAILED, case.error)
         assertTrue(case.missingParts.isEmpty())
+        // 失敗の種類を覚える（GUI が理由を出す。#1197）
+        assertEquals(BootFailure.NO_BOOT_DISK, case.bootFailure)
         assertFalse(case.poweredOn)
         assertNull(case.machine)
         assertNull(manager["a"])
@@ -630,6 +797,7 @@ class ComputerCaseTest {
         assertEquals(ComputerStatus.RUNNING, case.pressPowerButton(manager, "a", required(case.tier), true, config))
         assertTrue(case.poweredOn)
         assertNull(case.error)
+        assertNull(case.bootFailure)
         val next = case.machine!!
         assertTrue(next !== machine)
         assertSame(next, manager["a"])
