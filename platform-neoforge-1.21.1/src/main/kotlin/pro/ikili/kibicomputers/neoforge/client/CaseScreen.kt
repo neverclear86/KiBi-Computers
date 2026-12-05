@@ -4,6 +4,7 @@ import net.minecraft.client.gui.GuiGraphics
 import net.minecraft.client.gui.components.Button
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen
 import net.minecraft.network.chat.Component
+import net.minecraft.util.FormattedCharSequence
 import net.minecraft.world.entity.player.Inventory
 import pro.ikili.kibicomputers.core.KiBiComputers
 import pro.ikili.kibicomputers.core.computer.ComputerError
@@ -41,6 +42,14 @@ class CaseScreen(menu: CaseMenu, playerInventory: Inventory, title: Component) :
     }
 
     override fun renderTooltip(graphics: GuiGraphics, x: Int, y: Int) {
+        // 冷えた起動の理由が欄に収まらないときは、状態の欄を指すと全文を出す（#1197）
+        val cold = coldBootText()
+        if (cold != null && font.width(cold.string) > STATUS_WIDTH &&
+            x >= leftPos + 8 && x < leftPos + imageWidth - 8 && y >= topPos + CaseMenu.STATUS_Y && y < topPos + CaseMenu.STATUS_Y + 18
+        ) {
+            graphics.renderTooltip(font, font.split(cold, TOOLTIP_WIDTH), x, y)
+            return
+        }
         val slot = hoveredSlot
         if (menu.carried.isEmpty && slot != null && !slot.hasItem() && slot.index < menu.partSlotCount) {
             graphics.renderTooltip(font, partName(menu.tier.kindOf(slot.index)), x, y)
@@ -73,11 +82,27 @@ class CaseScreen(menu: CaseMenu, playerInventory: Inventory, title: Component) :
 
     override fun renderLabels(graphics: GuiGraphics, mouseX: Int, mouseY: Int) {
         super.renderLabels(graphics, mouseX, mouseY)
-        // 2行まで折り返す
-        val lines = font.split(statusText(), imageWidth - 19 - 8).take(2)
-        lines.forEachIndexed { i, line ->
-            graphics.drawString(font, line, 19, CaseMenu.STATUS_Y + i * 9, statusTextColor(menu.status), false)
+        val color = statusTextColor(menu.status)
+        val cold = coldBootText()
+        if (cold == null) {
+            // 2行まで折り返す
+            font.split(statusText(), STATUS_WIDTH).take(2).forEachIndexed { i, line ->
+                graphics.drawString(font, line, 19, CaseMenu.STATUS_Y + i * 9, color, false)
+            }
+            return
         }
+        // 冷えた起動で動いているときは、1行目に状態、2行目に理由を出す（#1197）。理由が長くて幅に収まらないときは、
+        // 2行目を「…」で切り、全文は状態の欄を指したときの吹き出しに出す（折り返すと理由の行が欄の外に出る）
+        val status = statusText()
+        graphics.drawString(font, font.split(status, STATUS_WIDTH).firstOrNull() ?: FormattedCharSequence.EMPTY, 19, CaseMenu.STATUS_Y, color, false)
+        graphics.drawString(font, fitToWidth(cold), 19, CaseMenu.STATUS_Y + 9, color, false)
+    }
+
+    /** [text] を幅 [STATUS_WIDTH] に収める。収まらなければ、末尾を「...」に替える */
+    private fun fitToWidth(text: Component): String {
+        val full = text.string
+        if (font.width(full) <= STATUS_WIDTH) return full
+        return font.plainSubstrByWidth(full, STATUS_WIDTH - font.width(ELLIPSIS)) + ELLIPSIS
     }
 
     /** 状態の行（エラーの理由・足りない部品を含む） */
@@ -91,15 +116,29 @@ class CaseScreen(menu: CaseMenu, playerInventory: Inventory, title: Component) :
                 Component.translatable("$PREFIX.error.missing_parts", joined)
             }
             ComputerError.CRASHED -> Component.translatable("$PREFIX.error.crashed")
-            ComputerError.BOOT_FAILED -> Component.translatable("$PREFIX.error.boot_failed")
+            ComputerError.BOOT_FAILED -> menu.bootFailure
+                ?.let { Component.translatable("$PREFIX.error.boot_failed.${it.name.lowercase()}") }
+                ?: Component.translatable("$PREFIX.error.boot_failed")
             ComputerError.UNAVAILABLE, null -> Component.translatable("$PREFIX.error.unavailable")
         }
         else -> Component.translatable(statusKey(menu.status))
     }
 
+    /** 冷えた起動で動いているときの、理由の行（#1197）。動いていない・戻せたときは `null` */
+    private fun coldBootText(): Component? {
+        if (menu.status != ComputerStatus.RUNNING) return null
+        val cause = menu.coldBootCause ?: return null
+        return Component.translatable("$PREFIX.cold_boot", Component.translatable("$PREFIX.cold_boot.${cause.name.lowercase()}"))
+    }
+
     private companion object {
         const val PREFIX = "gui.${KiBiComputers.MOD_ID}.case"
         const val POWER_KEY = "$PREFIX.power"
+
+        /** 状態の行の幅（ランプの右から右の余白まで） */
+        const val STATUS_WIDTH = CaseMenu.IMAGE_WIDTH - 19 - 8
+        const val TOOLTIP_WIDTH = 160
+        const val ELLIPSIS = "..."
 
         const val POWER_X = 124
         const val POWER_Y = 18

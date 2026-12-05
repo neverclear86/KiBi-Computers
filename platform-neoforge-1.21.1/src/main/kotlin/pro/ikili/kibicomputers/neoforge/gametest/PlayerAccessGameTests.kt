@@ -537,7 +537,8 @@ object PlayerAccessGameTests {
 
     /**
      * キーボード: 他人のケースにつながったキーボードは開けない。つながっていない間に開いたセッションは、持ち主のあるケースが電源を
-     * 入れてつないだら、次の入力で（ケースに届く前に捨てて）閉じるか、次の tick で閉じる。持ち主のセッションは続き、入力も届く
+     * 入れてつないだら、次の入力で（ケースに届く前に捨てて）閉じるか、次の tick で閉じる（tick の前なら、持ち主が開くときに譲らせる。#1200）。
+     * 持ち主のセッションは続き、入力も届く
      */
     @JvmStatic
     @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = 200)
@@ -552,22 +553,38 @@ object PlayerAccessGameTests {
         val keyboard = helper.absolutePos(KEYBOARD)
         for (p in listOf(alex, stranger, typist)) p.moveTo(Vec3.atCenterOf(keyboard.east()))
 
-        // つながっていない間は誰でも開ける
-        helper.assertTrue(KeyboardSessions.open(stranger, keyboard, null) != null, "an unwired keyboard should open for anyone")
+        val data = KeyboardEventCodec.encode(listOf(KeyboardEvent.Text("x"))).single()
+
+        // つながっていない間は誰でも開ける（同時に持てるのは 1 人だけ。#1200）。tick の前に届いた入力も、入力のたびの確かめで
+        // 捨て、セッションを閉じる
         val typing = KeyboardSessions.open(typist, keyboard, null) ?: throw GameTestAssertException("an unwired keyboard should open for anyone")
-        val owners = KeyboardSessions.open(alex, keyboard, null) ?: throw GameTestAssertException("the owner should open the keyboard")
         helper.assertTrue(be.pressPowerButton() == ComputerStatus.RUNNING, "case should run but was ${be.computer}")
         helper.assertTrue(be.wiring.connectedKeyboard != null, "the keyboard should be wired to the case")
-        // tick の前に届いた入力も、入力のたびの確かめで捨て、セッションを閉じる。持ち主の入力は届く
-        val data = KeyboardEventCodec.encode(listOf(KeyboardEvent.Text("x"))).single()
         helper.assertTrue(KeyboardSessions.receive(typist, KeyboardInputPayload(typing.id, data)) == -1, "input from a player who may not use the case should be rejected")
         helper.assertTrue(KeyboardSessions.sessionOf(typist) == null, "the rejected player's session should be closed")
+        helper.assertTrue(KeyboardSessions.open(stranger, keyboard, null) == null, "a keyboard wired to someone else's case should not open")
+        val owners = KeyboardSessions.open(alex, keyboard, null) ?: throw GameTestAssertException("the owner should open the keyboard")
         helper.assertTrue(KeyboardSessions.receive(alex, KeyboardInputPayload(owners.id, data)) == 1, "the owner's input should reach the case")
+        KeyboardSessions.closeFromClient(alex, owners.id)
+
+        // つながっていない間に開いたセッションは、持ち主のあるケースがつないだら、次の tick で閉じる
+        be.pressPowerButton()
+        helper.assertTrue(be.wiring.connectedKeyboard == null, "turning the case off should free the keyboard")
+        helper.assertTrue(KeyboardSessions.open(stranger, keyboard, null) != null, "an unwired keyboard should open for anyone")
+        be.pressPowerButton()
         KeyboardSessions.tick()
         helper.assertTrue(KeyboardSessions.sessionOf(stranger) == null, "the stranger's session should close once the keyboard is wired to an owned case")
-        helper.assertTrue(KeyboardSessions.sessionOf(alex) != null, "the owner's session should stay")
         helper.assertTrue(KeyboardSessions.open(stranger, keyboard, null) == null, "a keyboard wired to someone else's case should not open")
-        helper.assertTrue(KeyboardSessions.open(alex, keyboard, null) != null, "the owner should reopen the keyboard")
+        helper.assertTrue(KeyboardSessions.open(alex, keyboard, null) != null, "the owner should open the keyboard")
+        KeyboardSessions.closeFromClient(alex, KeyboardSessions.sessionOf(alex)!!.id)
+
+        // tick が閉じる前でも、使えなくなった持ち主は次の人に譲る
+        be.pressPowerButton()
+        helper.assertTrue(KeyboardSessions.open(stranger, keyboard, null) != null, "an unwired keyboard should open for anyone")
+        be.pressPowerButton()
+        helper.assertTrue(KeyboardSessions.open(alex, keyboard, null) != null, "the owner should open without waiting for the next tick")
+        helper.assertTrue(KeyboardSessions.sessionOf(stranger) == null, "the stranger's session should be closed")
+        KeyboardSessions.loggedOut(alex)
         be.pressPowerButton()
         helper.succeed()
     }

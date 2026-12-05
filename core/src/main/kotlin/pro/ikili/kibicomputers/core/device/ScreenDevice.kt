@@ -122,6 +122,19 @@ public class ScreenDevice(public val display: DisplayDevice) : Device {
         }
     }
 
+    /**
+     * 止まる理由の1行（CRASHED。#1197）を、この tick の上限（#357）によらずに書く。ケースがすぐマシンを外し、続きを書く tick がないため。
+     * 取っておいた古い出力は、外すときに上限の残りしか書けずに捨てる（#381）ので、先に捨てて理由を確実に出す（[droppedBytes] に数える）。
+     * 捨てた出力は行の途中で切れているので、そのときは改行してから書く。
+     * マシンの出力を止めていたら、止めるのをやめる。1台につき1回・短い行だけなので、上限を超えるのはその分だけ
+     */
+    internal fun writeUrgent(bytes: ByteArray): Unit = locked {
+        val cut = backlogEnd > backlogStart
+        discardOutput()
+        if (cut) terminal.write(CRLF, 0, CRLF.size)
+        terminal.write(bytes, 0, bytes.size)
+    }
+
     /** 処理しきれずに取っておいた出力のバイト数（#357）。マシンをつないでいて 0 より大きい間は、マシンの出力を止めている */
     public val backlogBytes: Int get() = backlogEnd - backlogStart
 
@@ -227,5 +240,7 @@ public class ScreenDevice(public val display: DisplayDevice) : Device {
         const val DEFAULT_CELLS_PER_TICK: Long = 160L * 50 * 8
 
         private val EMPTY = ByteArray(0)
+
+        private val CRLF = byteArrayOf('\r'.code.toByte(), '\n'.code.toByte())
     }
 }
