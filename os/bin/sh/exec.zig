@@ -86,17 +86,17 @@ pub fn out(s: []const u8) Error!bool {
 
 // ---- 終了コード ----
 
-fn statusOf(s: process.ExitStatus) u8 {
-    return switch (s) {
-        .exited => |c| @truncate(c),
-        .killed => |sig| if (sig) |x| switch (x) {
-            .interrupt => 130,
-            .quit => 131,
-            .terminate => 143,
-            .kill => 137,
-        } else 137,
-        .crashed => 139,
-    };
+const statusOf = kibi.cli.exitCode;
+
+/// 会話的なシェルで、前景の子が異常に終わったことを 1 行で知らせる（`sh: killed by SIGKILL (exit 137)`。#1196）。
+/// 理由（メモリ不足・トラップの種類）は ABI に乗らないので、カーネルがコンソールに書く行に任せる
+fn reportAbnormal(s: process.ExitStatus) void {
+    const text = kibi.cli.abnormalExitText(s) orelse return;
+    var b: [4]u8 = undefined;
+    // 子（エディターなど）が改行を CR LF にしない端末のモードのまま止まったら、行の頭に戻るよう CR も書く
+    // （モードはプロンプトを出すときに戻る）
+    const crnl = if (tty.getMode(io.STDIN)) |m| m.nl_to_crnl else |_| true;
+    util.complain(&.{ text, " (exit ", io.formatUnsigned(&b, statusOf(s)), ")", if (crnl) "" else "\r" });
 }
 
 fn checkErrexit() void {
@@ -1343,6 +1343,8 @@ const Watch = struct {
     fg_given: bool = false,
     /// 前景にした子の位置
     fg_idx: usize = 0,
+    /// 知らせる異常な終わり方（最後の段のもの。最後の段が異常でなければ、最初に異常で終わった段のもの。#1196）
+    abnormal: ?process.ExitStatus = null,
 
     /// まだ動いている子のうち最後のもの
     fn lastRunning(self: *const Watch) ?usize {
@@ -1382,6 +1384,7 @@ const Watch = struct {
             const s = st orelse continue;
             self.done[i] = true;
             if (i == last_idx) self.last_status = statusOf(s);
+            if (kibi.cli.abnormalExitText(s) != null and (i == last_idx or self.abnormal == null)) self.abnormal = s;
             if (s == .killed) {
                 if (s.killed) |sig| {
                     if (sig == .interrupt or sig == .quit) self.interrupted = true;
@@ -1474,6 +1477,8 @@ fn waitIo(children: []?process.Child, from: usize, sink: ?*Sink) Error!u8 {
     finishPending(from);
     if (w.fg_given) tty.setForeground(io.STDIN, process.selfPid()) catch {};
     if (failure) |e| return e;
+    // コマンド置換の子は、前景のコマンドではないので知らせない
+    if (state.interactive and sink == null) if (w.abnormal) |s| reportAbnormal(s);
     if (w.interrupted and w.fg_given and !state.interactive) {
         // Ctrl+C はシェルのスクリプトごと止める
         process.killPid(process.selfPid(), .interrupt) catch {};

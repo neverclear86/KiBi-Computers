@@ -83,6 +83,26 @@ interface process {
 - Only the parent reaps. Other processes that were given the fd do not
 - When the parent closes its last handle to a child, the child loses its parent (if it has already ended, it is reaped at once)
 
+### Exit codes
+
+When an `exit-status` is turned into a single integer from 0 to 255 (the shell's `$?`), the standard OS (`kibi.cli.exitCode`) maps it as follows (#1196, addendum to ADR 0046). Signals are 128 + number.
+
+| How it ended | `exit-status` | Exit code | Line from the standard OS's interactive `sh` |
+| --- | --- | --- | --- |
+| Ended normally (`proc_exit`, returning from `main`) | `exited(n)` | Low 8 bits of `n` (`exit(256)` is 0) | None |
+| `memory.grow` was refused and it exited with a nonzero code itself | `exited(n)` | Same as above | None (the kernel prints a line with the reason) |
+| Trap (`unreachable`, out-of-bounds access, and so on) | `crashed` | 139 | `sh: crashed (exit 139)` |
+| Out of memory (a write over the RAM limit, the instance cannot be created) | `crashed` | 139 | `sh: crashed (exit 139)` |
+| `interrupt` (Ctrl+C, number 2) | `killed(some(interrupt))` | 130 | None |
+| `quit` (Ctrl+\, number 3) | `killed(some(quit))` | 131 | `sh: quit by SIGQUIT (exit 131)` |
+| `kill` (number 9) | `killed(some(kill))` | 137 | `sh: killed by SIGKILL (exit 137)` |
+| `terminate` (number 15) | `killed(some(terminate))` | 143 | `sh: terminated by SIGTERM (exit 143)` |
+| The machine was stopped or restarted | `killed(none)` | 137 | `sh: killed (exit 137)` |
+
+- Fuel does not end a process. A process that has run out of fuel waits for the next refill and continues. Stop a computation that does not end with a signal (`kill`, `terminate`)
+- `crashed` carries no reason (a trap and running out of memory cannot be told apart). The reason is given by the line the kernel writes to the console, `kibi: <name> (pid <n>) crashed: <reason>`
+- The interactive `sh` prints the line only for foreground commands (simple commands, pipelines, subshells). For a pipeline it prints one line only: for the last stage if it ended abnormally, otherwise for the first stage that did. It prints nothing for background jobs (they get the `[n] Exit 143  cmd` notice), command substitutions, or a non-interactive `sh` (`sh -c`, scripts)
+
 ### Signals
 
 - Signals have no handlers; the only effects are "ignored" or "stop". `kill` cannot be ignored

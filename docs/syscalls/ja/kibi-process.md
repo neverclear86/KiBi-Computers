@@ -83,6 +83,26 @@ interface process {
 - 親だけが刈り取ります。fd を渡されたほかのプロセスは刈り取りません
 - 親が子のハンドルを最後の1つまで閉じると、子は親なしになります（終わっていれば、その場で刈り取られます）
 
+### 終了コード
+
+`exit-status` を 0〜255 の整数1つ（シェルの `$?`）にするときは、標準 OS（`kibi.cli.exitCode`）は次のように写します（#1196。ADR 0046 の追記）。シグナルは 128 + 番号です。
+
+| 終わり方 | `exit-status` | 終了コード | 標準 OS の会話的な `sh` の行 |
+| --- | --- | --- | --- |
+| 正常に終わった（`proc_exit`・`main` から戻る） | `exited(n)` | `n` の下位 8 ビット（`exit(256)` は 0） | なし |
+| `memory.grow` を断られ、自分で 0 以外で終わった | `exited(n)` | 同上 | なし（カーネルが理由を添えた行を出す） |
+| トラップ（`unreachable`・範囲外のアクセスなど） | `crashed` | 139 | `sh: crashed (exit 139)` |
+| メモリ不足（RAM の上限を超えた書き込み、インスタンスを作れない） | `crashed` | 139 | `sh: crashed (exit 139)` |
+| `interrupt`（Ctrl+C。番号 2） | `killed(some(interrupt))` | 130 | なし |
+| `quit`（Ctrl+\。番号 3） | `killed(some(quit))` | 131 | `sh: quit by SIGQUIT (exit 131)` |
+| `kill`（番号 9） | `killed(some(kill))` | 137 | `sh: killed by SIGKILL (exit 137)` |
+| `terminate`（番号 15） | `killed(some(terminate))` | 143 | `sh: terminated by SIGTERM (exit 143)` |
+| マシンの停止・再起動 | `killed(none)` | 137 | `sh: killed (exit 137)` |
+
+- 燃料ではプロセスは終わりません。燃料が尽きたプロセスは、次の補充を待って続きを動きます。止まらない計算は、シグナル（`kill`・`terminate`）で止めます
+- `crashed` は理由を持ちません（トラップとメモリ不足を区別できません）。理由は、カーネルがコンソールに書く `kibi: <名前> (pid <n>) crashed: <理由>` の行で知らせます
+- 会話的な `sh` が行を出すのは、前景のコマンド（単純なコマンド・パイプライン・サブシェル）だけです。パイプラインでは、最後の段が異常ならその段の、でなければ最初に異常で終わった段の 1 行だけを出します。後ろのジョブ（`[n] Exit 143  cmd` の知らせ）、コマンド置換、会話的でない `sh`（`sh -c`・スクリプト）は出しません
+
 ### シグナル
 
 - シグナルにハンドラーはなく、効き方は「無視」か「止める」だけです。`kill` は無視できません

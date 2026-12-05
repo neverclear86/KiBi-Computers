@@ -107,3 +107,22 @@ internal enum class KillResult { DELIVERED, IGNORED, ALREADY_EXITED, NOT_FOUND, 
 - シグナルをプロセスに届けて処理させる形: #63
 - 仮の値（親のないゾンビを刈り始める表の大きさ `maxProcesses` × 2）の確定: #251
 - 燃料の費用: 後で考える
+
+## 追記（#1196）: 終了コードへの写し方と、会話的なシェルの知らせ
+
+「0〜255 への切り詰め、整数1つへの写し方は ABI 層で決める」とした部分の決着。ABI（`kibi:process@0.1.0` の `exit-status`）は変えない。表は [docs/syscalls/ja/kibi-process.md](../syscalls/ja/kibi-process.md) の「終了コード」に置く（英語版も同じ）。
+
+- 写し方は標準 OS の `kibi.cli.exitCode` 1 か所にする（`sh` の `$?` もこれを使う。前は `sh` に同じ写し方の写しがあった）
+  - `EXITED`: 終了コードの下位 8 ビット（POSIX と同じ。32 ビットの値はカーネルにはそのまま残る）
+  - `KILLED`: 128 + シグナルの番号（`INTERRUPT` 2 → 130、`QUIT` 3 → 131、`KILL` 9 → 137、`TERMINATE` 15 → 143）。シグナルのない `KILLED`（`stop()`・再起動）は 137
+  - `CRASHED`: 139（SIGSEGV に当たる番号。トラップもメモリ不足も同じ）
+  - p2 の `wasi:cli/exit` は `exit(err)` → 1、`exit-with-code(n)` → `n` の下位 8 ビットのまま。`xargs` が子の `KILLED`・`CRASHED` を 125 にするのも POSIX どおりで変えない
+- 燃料ではプロセスは終わらない。カーネルはどのプロセスにも燃料切れの処理（`ProcessRunner.initRuntime` の `fuelHandler`）を付け、尽きたら補充を待たせる（`FUEL_EXHAUSTED` のトラップは処理のないときにしか起きない）。止まらない計算はシグナルで止める。燃料の上限で止める仕組みは作らない（作るならゲームバランスの話）
+- `CRASHED` の理由は ABI に乗らない（`crashed` に中身がなく、理由は保存もしない）。親に見えるのは「異常に終わった」と 139 だけで、理由（メモリ不足・トラップの種類・上限）はカーネルがコンソールに書く `kibi: <名前> (pid <n>) crashed: <理由>` の行（`Machine.onProcessFinishedLocked`）で知らせる。この行は消さない・変えない
+- 会話的な `sh` は、前景のコマンドの子が異常に終わったら、`sh: <終わり方> (exit <終了コード>)` を標準エラーに 1 行書く（文言は英語。`killed by SIGKILL`・`terminated by SIGTERM`・`quit by SIGQUIT`・`killed`・`crashed`）
+  - `INTERRUPT`（Ctrl+C）は書かない（打った人が分かっている。bash も同じ）
+  - パイプラインは 1 行だけ: 最後の段が異常ならその段、でなければ最初に異常で終わった段（Ctrl+C で残りの段を止めた連鎖で行が並ばない）
+  - 書かないもの: 後ろのジョブ（今の `[n] Exit 143  cmd` の知らせのまま）、コマンド置換、会話的でない `sh`（サブシェル `( )` の中の子は内側の `sh` が会話的でないので書かず、外の `sh` には `EXITED` に見える）
+  - 子が改行を CR LF にしない端末のモードのまま止まったときは、行の終わりに CR も書く（モードはプロンプトを出すときに戻る）
+  - `CRASHED` では、カーネルの行が先（終わったときにカーネルロックの中で書く）、`sh` の行が後になる
+- 理由を親に渡す口（`crash-reason` のような関数、`crashed` に理由を持たせる）は、ABI の変更なので今回は足さない

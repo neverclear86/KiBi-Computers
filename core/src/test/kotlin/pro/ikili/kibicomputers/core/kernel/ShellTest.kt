@@ -5,6 +5,8 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
+import pro.ikili.kibicomputers.core.kernel.process.KillResult
+import pro.ikili.kibicomputers.core.kernel.process.KillSignal
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.FileType
@@ -45,6 +47,12 @@ class ShellTest {
             .use { it.readBytes() }
     }
 
+    /** RAM の上限を超えて書くとトラップで落ちる、メモリ不足の試し（`oom write <KiB>`・`oom grow <終了コード>`。#1196） */
+    private val oom: ByteArray by lazy {
+        requireNotNull(javaClass.getResourceAsStream("/kibicomputers/wasm/oom-wasi.wasm")) { "oom-wasi.wasm がリソースにない" }
+            .use { it.readBytes() }
+    }
+
     private fun imageFile(path: String): ByteArray {
         val stat = image.stat(VfsPath.parse(path))
         val bytes = ByteArray(stat.size.toInt())
@@ -63,6 +71,7 @@ class ShellTest {
         for (d in listOf("/bin", "/tmp", "/home", "/home/sub")) m.vfs.createDirectory(VfsPath.parse(d))
         for (name in listOf("sh", "echo", "true", "false", "kill")) m.put("/bin/$name", imageFile("/bin/$name"))
         for (name in listOf("cat", "args", "envget", "exitwith", "errout", "hang", "nap")) m.put("/bin/$name", probe)
+        m.put("/bin/oom", oom)
         for ((path, text) in files) m.put(path, text.toByteArray())
     }
 
@@ -515,6 +524,103 @@ class ShellTest {
                 m.stateOf(pid).isTerminal
             }
             assertTrue(host.text().contains("after 130\n"), host.text())
+            // Ctrl+C で止めたことは、打った人が分かっているので知らせない（#1196）
+            assertFalse(host.text().contains("sh: "), host.text())
+        }
+    }
+
+    @Test
+    fun `会話的なシェルは、前景の子がシグナルで止まると理由と終了コードを1行で出す`() {
+        // #1196: 子が自分にシグナルを送るので、決まった順で起きる（時間に頼らない）
+        val d = "${'$'}"
+        val r = run(
+            emptyList(),
+            input = listOf(
+                "sh -c 'kill -s TERM ${d}${d}'; echo st ${d}?",
+                "sh -c 'kill -9 ${d}${d}'; echo st ${d}?",
+                "sh -c 'kill -s QUIT ${d}${d}'; echo st ${d}?",
+                // Ctrl+C と同じ INT は知らせない
+                "sh -c 'kill -s INT ${d}${d}'; echo st ${d}?",
+                // パイプラインは 1 行だけ: 最後の段が異常ならそれを、でなければ異常で終わった段を
+                "sh -c 'kill -9 ${d}${d}' | sh -c 'kill -s TERM ${d}${d}'; echo st ${d}?",
+                "sh -c 'kill -9 ${d}${d}' | cat; echo st ${d}?",
+                // 子のシェル（会話的でない）は知らせない。外のシェルには exited(137) に見えるので、外も知らせない
+                "sh -c \"sh -c 'kill -9 \\${d}\\${d}'; echo inner \\${d}?\"; echo st ${d}?",
+                // コマンド置換の子も知らせない
+                "x=${d}(sh -c 'kill -9 ${d}${d}'); echo st ${d}?",
+                "exit",
+            ),
+        )
+        val text = r.console
+        assertTrue(text.contains("\nsh: terminated by SIGTERM (exit 143)\nst 143\n"), text)
+        assertTrue(text.contains("\nsh: killed by SIGKILL (exit 137)\nst 137\n"), text)
+        assertTrue(text.contains("\nsh: quit by SIGQUIT (exit 131)\nst 131\n"), text)
+        assertTrue(text.contains("st 130\n"), text)
+        // パイプラインの 1 つ目（最後の段の TERM）は、上の単純なコマンドと同じ文言
+        assertEquals(2, Regex("\nsh: terminated by SIGTERM \\(exit 143\\)\nst 143\n").findAll(text).count(), text)
+        assertTrue(text.contains("\nsh: killed by SIGKILL (exit 137)\nst 0\n"), text)
+        assertTrue(text.contains("inner 137\n"), text)
+        // 知らせる行は、TERM・KILL・QUIT・パイプライン 2 つの 5 行だけ
+        assertEquals(5, Regex("(?m)^sh: ").findAll(text).count(), text)
+    }
+
+    @Test
+    fun `会話的なシェルは、メモリ不足で落ちた子をカーネルの理由の行の後に1行で知らせる`() {
+        // #1196: RAM（16 MiB）を超えて書くとトラップで落ちる（CRASHED）。理由はカーネルの行が、終わり方と終了コードは sh の行が出す
+        val d = "${'$'}"
+        val r = run(emptyList(), input = listOf("oom write 20480; echo st ${d}?", "oom grow 3; echo st ${d}?", "exit"))
+        val text = r.console
+        val kernel = Regex("""kibi: oom \(pid \d+\) crashed: out of memory""").find(text)
+        assertTrue(kernel != null, text)
+        val sh = text.indexOf("\nsh: crashed (exit 139)\nst 139\n")
+        assertTrue(sh > kernel!!.range.first, text)
+        // memory.grow を断られて自分で終わったものは、正常な終わり（EXITED）なので知らせない
+        assertTrue(text.contains("st 3\n"), text)
+        assertEquals(1, Regex("(?m)^sh: ").findAll(text).count(), text)
+    }
+
+    @Test
+    fun `燃料が尽きても子は終わらず、外から止めると会話的なシェルが1行で知らせる`() = timeout(limit) {
+        // #1196: 燃料が尽きた子は補充を待つだけで終わらない（止まらない計算は、別の道から kill で止める）
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            val host = ConsoleHost()
+            val perTick = 200_000L
+            val m = h.machine(fuelPerTick = perTick, host = host, memoryBytes = 16L * 1024 * 1024)
+            root(m, emptyMap())
+            val pid = m.exec("/bin/sh", KernelDrivers.DEFAULT, SpawnOptions(args = listOf("sh"), env = mapOf("PATH" to "/bin"), fds = SpawnOptions.ROOT_PREOPEN))
+            val spin = listOf("sh", "-c", "while :; do :; done")
+            fun spinPid(): Int? = m.lock.withLockValue {
+                m.kernel.processes.all().firstOrNull { it.args == spin && !it.state.isTerminal }?.pid
+            }
+            var step = 0
+            var fuelAtStart = 0L
+            eventuallyDescribe(150_000, { "終わらない: ${host.text()}" }) {
+                h.scheduler.tick()
+                Thread.sleep(1)
+                val text = host.text()
+                when {
+                    step == 0 && text.endsWith("$ ") -> {
+                        m.offerConsoleInput("sh -c 'while :; do :; done'; echo st ${'$'}?\n".toByteArray())
+                        step = 1
+                    }
+                    step == 1 && spinPid() != null -> {
+                        fuelAtStart = h.scheduler.fuelConsumedTotal
+                        step = 2
+                    }
+                    // 何 tick 分もの燃料を使い切っても、まだ動いている
+                    step == 2 && h.scheduler.fuelConsumedTotal - fuelAtStart > 20 * perTick -> {
+                        val p = requireNotNull(spinPid()) { "燃料が尽きて終わった: ${host.text()}" }
+                        m.lock.withLockValue { assertEquals(KillResult.DELIVERED, m.killLocked(p, KillSignal.KILL)) }
+                        step = 3
+                    }
+                    step == 3 && text.contains("st ") && text.endsWith("$ ") -> {
+                        m.offerConsoleInput("exit\n".toByteArray())
+                        step = 4
+                    }
+                }
+                m.stateOf(pid).isTerminal
+            }
+            assertTrue(host.text().contains("\nsh: killed by SIGKILL (exit 137)\nst 137\n"), host.text())
         }
     }
 
