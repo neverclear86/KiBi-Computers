@@ -31,7 +31,7 @@ When the text comes from a pipe, the keys are read from `/dev/tty`. If it cannot
 - `n, N`: repeat the search in the same or the opposite direction
 - `q, Ctrl+C`: quit
 
-A pattern without upper-case letters ignores case. An empty pattern repeats the previous one.
+A pattern without upper-case letters ignores case. An empty pattern repeats the previous one. The line that matched is shown in reverse video until the screen is scrolled (it stays marked even when it lies in the last screen and the top line does not move; `n` then goes on to the next match below it). Formatting such as bold text, which `man` uses, is not counted as characters in a match.
 
 ## EXIT STATUS
 

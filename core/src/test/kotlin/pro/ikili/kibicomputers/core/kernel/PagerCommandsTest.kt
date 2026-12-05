@@ -187,6 +187,9 @@ class PagerCommandsTest {
         }
 
         fun rows(): List<String> = synchronized(this) { (0 until terminal.buffer.height).map { row(it) } }
+
+        /** 行の先頭の桁の色（前景と背景。反転した行は、反転していない行と違う） */
+        fun colors(y: Int): Pair<Int, Int> = synchronized(this) { terminal.buffer.getForeground(0, y) to terminal.buffer.getBackground(0, y) }
     }
 
     private inner class Pager(val h: Harness, val m: Machine, val host: ScreenHost, val pid: Int) {
@@ -292,6 +295,44 @@ class PagerCommandsTest {
         assertFalse(host.terminal.alternateScreen)
         assertEquals(TtyMode.COOKED, ttyMode)
     }
+
+    @Test
+    fun `合った行が最後のページの中でも、nは次の一致へ進み、合った行を反転して見せ、終わりでは見つからないと出す`() =
+        pager("less", listOf("/tmp/f"), mapOf("/tmp/f" to lines(60))) {
+            // 9 行の画面で、最後のページは line 52 から。"line 5" は line 5・line 50〜59 に合う
+            keys("/line 5\r")
+            assertEquals("line 5", rows[0])
+            assertTrue(host.colors(0) != host.colors(8), "合った行が反転していない: ${screen()}")
+            assertEquals(host.colors(8), host.colors(5), screen())
+            keys("n")
+            assertEquals("line 50", rows[0])
+            keys("n")
+            assertEquals("line 51", rows[0])
+            keys("n")
+            assertEquals("line 52", rows[0])
+            assertTrue(host.colors(0) != host.colors(8), "合った行が反転していない: ${screen()}")
+            // ここから先は、いちばん上が動かない（最後のページ）。合った行だけが移る
+            for (k in 1..7) {
+                keys("n")
+                assertEquals("line 52", rows[0])
+                assertEquals("line ${52 + k}", rows[k])
+                assertTrue(host.colors(k) != host.colors(8), "line ${52 + k} が反転していない: ${screen()}")
+                assertEquals(host.colors(8), host.colors(k - 1), "前の行がまだ反転している: ${screen()}")
+            }
+            // line 59 が最後の一致。もう一度 n を押すと、動かずに知らせる
+            keys("n")
+            assertEquals("Pattern not found", rows[9], screen())
+            assertEquals("line 52", rows[0])
+            // 逆向きは、合った行から戻る
+            keys("N")
+            assertEquals("line 58", rows[6])
+            assertTrue(host.colors(6) != host.colors(8), screen())
+            // 画面をずらすと反転は外れる
+            keys("k")
+            assertEquals(host.colors(8), host.colors(6), screen())
+            keys("q")
+            assertTrue(finished)
+        }
 
     @Test
     fun `lessは幅で折り、タブ・制御文字を直して画面に出す`() = pager(

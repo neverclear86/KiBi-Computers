@@ -6,9 +6,10 @@
 //! キューの `poll_oneoff`（#87）で止まるだけ（時計で起きない）。戻ったら、代替画面に入り直して描き直す（ADR 0087）。
 //! 画面の大きさが変わっていたら、次に描くときに組み直す（幅が変われば折り直す）。
 //!
-//! 探す（`/` 前向き・`?` 後ろ向き・`n` 同じ向きでもう一度・`N` 逆向きでもう一度）は、描く行の文字列（SGR を含む）に
-//! 部分文字列として合うかで見る。パターンに大文字がなければ、ASCII の大小を区別しない（less の既定と同じ）。
-//! 合った行をいちばん上にする（最後のページを超えない）。
+//! 探す（`/` 前向き・`?` 後ろ向き・`n` 同じ向きでもう一度・`N` 逆向きでもう一度）は、描く行の文字列に部分文字列として
+//! 合うかで見る（SGR などの制御シーケンスは文字に数えないので、太字の切り替えをまたいだ語句にも合う）。パターンに大文字が
+//! なければ、ASCII の大小を区別しない（less の既定と同じ）。合った行をいちばん上にする（最後のページを超えない）。
+//! 合った行が最後のページの中で、いちばん上が動かなくても、その行は反転して見せ、次の探しはその行から続ける。
 const io = @import("io.zig");
 const tty = @import("tty.zig");
 const keys = @import("keys.zig");
@@ -47,6 +48,10 @@ var typed: [64]u8 = undefined;
 var typed_len: usize = 0;
 var typed_forward = true;
 var prompting = false;
+/// 最後に合った行。[top] がそのときのままの間だけ、その行を反転して見せる
+var match_line: usize = 0;
+var match_top: usize = 0;
+var match_set = false;
 /// 最後の行の案内の代わりに出す知らせ（次のキーで消える）
 var message: []const u8 = "";
 
@@ -98,14 +103,38 @@ fn drawStatus(lines: Lines) void {
     cli.stdout.flush();
 }
 
+/// 行を反転して書く（行の中の SGR のリセットのあとも反転に戻す）。探して合った行を見せるのに使う
+fn outReversed(line: []const u8) void {
+    out("\x1b[7m");
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < line.len) {
+        const e = skipEscape(line, i);
+        if (e == i) {
+            i += 1;
+            continue;
+        }
+        const seq = line[i..e];
+        i = e;
+        const reset = (seq.len == 3 and seq[2] == 'm') or (seq.len == 4 and seq[2] == '0' and seq[3] == 'm');
+        if (reset) {
+            out(line[start..i]);
+            out("\x1b[7m");
+            start = i;
+        }
+    }
+    out(line[start..]);
+}
+
 fn draw(lines: Lines) void {
     const n = lines.count();
     const page = pageRows();
     if (top > maxTop(lines)) top = maxTop(lines);
     out("\x1b[H\x1b[2J");
     var i: usize = 0;
+    const marked = matchValid();
     while (i < page and top + i < n) : (i += 1) {
-        out(lines.get(top + i));
+        if (marked and top + i == match_line) outReversed(lines.get(top + i)) else out(lines.get(top + i));
         out("\x1b[0m\n");
     }
     // 最後の行へ（本文が短くても同じ位置に案内を出す）
@@ -120,6 +149,7 @@ fn refreshSize(layout: Layout, lines: Lines) void {
     size = s;
     if (s.columns != old_cols) {
         const before = lines.count();
+        match_set = false; // 折り直すと行の番号が変わる
         layout(s.columns);
         const after = lines.count();
         if (before > 0) top = top * after / before;
@@ -155,23 +185,55 @@ fn hasUpper(s: []const u8) bool {
     return false;
 }
 
-/// [line] の中に [pat] があるか（[fold] なら ASCII の大小を区別しない）
+/// [line] の [i] が SGR などの制御シーケンス（`ESC [` … 終わりの文字）の頭なら、その次の位置。そうでなければ [i]
+fn skipEscape(line: []const u8, i: usize) usize {
+    if (i + 1 >= line.len or line[i] != 0x1b or line[i + 1] != '[') return i;
+    var j = i + 2;
+    while (j < line.len and line[j] >= 0x20 and line[j] <= 0x3f) j += 1;
+    if (j < line.len and line[j] >= 0x40 and line[j] <= 0x7e) return j + 1;
+    return i;
+}
+
+/// [line] の [start] から [pat] が続くか。制御シーケンスは飛ばして数える（語の途中の太字の切り替えをまたいで合う）
+fn matchAt(line: []const u8, start: usize, pat: []const u8, fold: bool) bool {
+    var j = start;
+    for (pat) |b| {
+        while (true) {
+            const e = skipEscape(line, j);
+            if (e == j) break;
+            j = e;
+        }
+        if (j >= line.len) return false;
+        const a = line[j];
+        if (if (fold) regex.lower(a) != regex.lower(b) else a != b) return false;
+        j += 1;
+    }
+    return true;
+}
+
+/// [line] の中に [pat] があるか（[fold] なら ASCII の大小を区別しない。制御シーケンスは文字に数えない）
 fn contains(line: []const u8, pat: []const u8, fold: bool) bool {
     if (pat.len == 0) return true;
-    if (line.len < pat.len) return false;
     var i: usize = 0;
-    while (i + pat.len <= line.len) : (i += 1) {
-        var k: usize = 0;
-        while (k < pat.len) : (k += 1) {
-            const a = line[i + k];
-            const b = pat[k];
-            if (if (fold) regex.lower(a) != regex.lower(b) else a != b) break;
-        } else return true;
+    while (i < line.len) {
+        const e = skipEscape(line, i);
+        if (e != i) {
+            i = e;
+            continue;
+        }
+        if (matchAt(line, i, pat, fold)) return true;
+        i += 1;
     }
     return false;
 }
 
-/// 今のパターンで、[top] の次の行から [forward] の向きに探して、合った行を [top] にする
+/// 最後の探しで合った行（画面の位置が、そのとき決めた [top] のままなら有効。ずらしたら外れる）
+fn matchValid() bool {
+    return match_set and match_top == top;
+}
+
+/// 今のパターンで、前に合った行（なければ [top]）の次の行から [forward] の向きに探して、合った行を [top] にする。
+/// 合った行が最後のページの中なら [top] は動かないが、次の探しは合った行から続ける（同じ行に止まらない）
 fn search(lines: Lines, forward: bool) void {
     if (pattern_len == 0) {
         message = "No previous search pattern";
@@ -180,9 +242,10 @@ fn search(lines: Lines, forward: bool) void {
     const pat = pattern[0..pattern_len];
     const fold = !hasUpper(pat);
     const n = lines.count();
+    const from = if (matchValid()) match_line else top;
     var found: ?usize = null;
     if (forward) {
-        var i = top + 1;
+        var i = from + 1;
         while (i < n) : (i += 1) {
             if (contains(lines.get(i), pat, fold)) {
                 found = i;
@@ -190,7 +253,7 @@ fn search(lines: Lines, forward: bool) void {
             }
         }
     } else {
-        var i = top;
+        var i = from;
         while (i > 0) {
             i -= 1;
             if (contains(lines.get(i), pat, fold)) {
@@ -201,6 +264,9 @@ fn search(lines: Lines, forward: bool) void {
     }
     if (found) |i| {
         top = @min(i, maxTop(lines));
+        match_line = i;
+        match_top = top;
+        match_set = true;
     } else {
         message = "Pattern not found";
     }
@@ -266,6 +332,7 @@ fn dumpPage(lines: Lines) void {
 pub fn run(layout: Layout, lines: Lines, initial: tty.Size, options: Options) void {
     size = initial;
     top = 0;
+    match_set = false;
     message = "";
     input_fd = options.input;
     reader = keys.Reader.init(options.input);
