@@ -1,0 +1,43 @@
+# tr(1)
+
+## NAME
+
+tr - translate, delete or squeeze characters
+
+## SYNOPSIS
+
+    tr [-ds] set1 [set2]
+
+## DESCRIPTION
+
+Reads the standard input and writes it with characters translated, deleted or squeezed. Characters are UTF-8 characters; a byte that is not valid UTF-8 is passed through as it is.
+
+- `tr set1 set2`: the n-th character of set1 becomes the n-th of set2. If set2 is shorter, its last character is repeated. If a character is twice in set1, the first one wins.
+- `tr -d set1`: delete the characters of set1.
+- `tr -s set1`: squeeze each run of the same character of set1 into one.
+- `tr -s set1 set2`: translate, then squeeze the characters of set2.
+- `tr -ds set1 set2`: delete the characters of set1, then squeeze the characters of set2.
+
+## SETS
+
+- a character as it is; `a-z` (a range)
+- `[:lower:]` `[:upper:]` `[:alpha:]` `[:digit:]` `[:alnum:]` `[:xdigit:]` `[:space:]` `[:blank:]` `[:punct:]` (ASCII only)
+- `\n` `\t` `\r` `\a` `\b` `\f` `\v` `\\`, and `\` with one to three octal digits for a byte value up to 255. `\` before another character is that character (`\-`)
+- a `-` at the start or the end is a character. A set has at most 64 ranges.
+
+To give a set that starts with `-`, put `--` before it.
+
+## EXIT STATUS
+
+0 on success, 1 if reading or writing failed, 2 for a wrong usage or set.
+
+## EXAMPLES
+
+    echo hello | tr a-z A-Z
+    tr -d '\r' < /home/dos.txt
+    tr -s ' ' < /home/notes
+    seq 3 | tr '\n' ,
+
+## SEE ALSO
+
+cut(1), grep(1), sort(1)
