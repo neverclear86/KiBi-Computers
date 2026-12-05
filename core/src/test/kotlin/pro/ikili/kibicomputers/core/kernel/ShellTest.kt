@@ -35,10 +35,13 @@ class ShellTest {
             synchronized(out) { out.write(bytes, 0, bytes.size) }
         }
 
-        fun text(): String = synchronized(out) { out.toString(Charsets.UTF_8).replace("\r\n", "\n") }
+        fun text(): String = rawText().replace("\r\n", "\n")
+
+        /** CR LF を直さない、端末に出たままの文字列 */
+        fun rawText(): String = synchronized(out) { out.toString(Charsets.UTF_8) }
     }
 
-    private class Result(val console: String, val exitCode: Int?)
+    private class Result(val console: String, val exitCode: Int?, val raw: String = "")
 
     private val image: ImageFileSystem by lazy { requireNotNull(ImageFileSystem.bundled("os")) { "os.zip がリソースにない" } }
 
@@ -70,7 +73,7 @@ class ShellTest {
         m.vfs.mount(VfsPath.ROOT, TestMemoryFileSystem(), readOnly = false, source = "test:root")
         for (d in listOf("/bin", "/tmp", "/home", "/home/sub")) m.vfs.createDirectory(VfsPath.parse(d))
         for (name in listOf("sh", "echo", "true", "false", "kill")) m.put("/bin/$name", imageFile("/bin/$name"))
-        for (name in listOf("cat", "args", "envget", "exitwith", "errout", "hang", "nap")) m.put("/bin/$name", probe)
+        for (name in listOf("cat", "args", "envget", "exitwith", "errout", "hang", "nap", "rawdie")) m.put("/bin/$name", probe)
         m.put("/bin/oom", oom)
         for ((path, text) in files) m.put(path, text.toByteArray())
     }
@@ -109,7 +112,7 @@ class ShellTest {
             assertEquals(ProcessState.EXITED, m.stateOf(pid), host.text())
             repeat(5) { h.scheduler.tick() }
             after(h, m)
-            Result(host.text(), exitCode)
+            Result(host.text(), exitCode, host.rawText())
         }
     }
 
@@ -544,8 +547,12 @@ class ShellTest {
                 // パイプラインは 1 行だけ: 最後の段が異常ならそれを、でなければ異常で終わった段を
                 "sh -c 'kill -9 ${d}${d}' | sh -c 'kill -s TERM ${d}${d}'; echo st ${d}?",
                 "sh -c 'kill -9 ${d}${d}' | cat; echo st ${d}?",
-                // 子のシェル（会話的でない）は知らせない。外のシェルには exited(137) に見えるので、外も知らせない
+                // 子のシェル（会話的でない）は知らせない。子のシェルの最後のコマンドは echo なので、外のシェルには exited(0) に見え、外も知らせない
                 "sh -c \"sh -c 'kill -9 \\${d}\\${d}'; echo inner \\${d}?\"; echo st ${d}?",
+                // 括弧の中が外のプログラム 1 つなら、括弧を外して直に起こすので、外のシェルが知らせる
+                "( sh -c 'kill -9 ${d}${d}' ); echo st ${d}?",
+                // 中が並びなら子のシェルで動く。中の子が落ちても、子のシェルは会話的でないので知らせず、外のシェルには exited(137) に見える
+                "( true; sh -c 'kill -s TERM ${d}${d}' ); echo st ${d}?",
                 // コマンド置換の子も知らせない
                 "x=${d}(sh -c 'kill -9 ${d}${d}'); echo st ${d}?",
                 "exit",
@@ -559,9 +566,22 @@ class ShellTest {
         // パイプラインの 1 つ目（最後の段の TERM）は、上の単純なコマンドと同じ文言
         assertEquals(2, Regex("\nsh: terminated by SIGTERM \\(exit 143\\)\nst 143\n").findAll(text).count(), text)
         assertTrue(text.contains("\nsh: killed by SIGKILL (exit 137)\nst 0\n"), text)
-        assertTrue(text.contains("inner 137\n"), text)
-        // 知らせる行は、TERM・KILL・QUIT・パイプライン 2 つの 5 行だけ
-        assertEquals(5, Regex("(?m)^sh: ").findAll(text).count(), text)
+        assertTrue(text.contains("inner 137\nst 0\n"), text)
+        // 括弧: 1 コマンドだけの括弧は知らせ、並びの括弧は知らせない（$? は 143 のまま）
+        assertEquals(2, Regex("\nsh: killed by SIGKILL \\(exit 137\\)\nst 137\n").findAll(text).count(), text)
+        assertEquals(3, Regex("\nst 143\n").findAll(text).count(), text)
+        // 知らせる行は、TERM・KILL・QUIT・パイプライン 2 つ・括弧 1 つの 6 行だけ
+        assertEquals(6, Regex("(?m)^sh: ").findAll(text).count(), text)
+    }
+
+    @Test
+    fun `子が改行を CR LF にしない端末のモードのまま止まっても、知らせの行は行頭に戻る`() {
+        // #1196: rawdie は端末を raw にして自分を KILL する。sh の行は CR を足して CR LF で終わる（足さないと LF だけになる）
+        val d = "${'$'}"
+        val r = run(emptyList(), input = listOf("rawdie; echo st ${d}?", "exit"))
+        assertTrue(r.raw.contains("sh: killed by SIGKILL (exit 137)\r\n"), r.raw)
+        assertFalse(r.raw.contains("\r\r\n"), r.raw)
+        assertTrue(r.console.contains("st 137\n"), r.console)
     }
 
     @Test

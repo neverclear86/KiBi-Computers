@@ -85,7 +85,7 @@ interface process {
 
 ### Exit codes
 
-When an `exit-status` is turned into a single integer from 0 to 255 (the shell's `$?`), the standard OS (`kibi.cli.exitCode`) maps it as follows (#1196, addendum to ADR 0046). Signals are 128 + number.
+When an `exit-status` is turned into a single integer from 0 to 255 (the shell's `$?`), the standard OS (`kibi.cli.exitCode`) maps it as follows (#1196, addendum to ADR 0046). Signals are 128 + number (the "number" in the table is the POSIX signal number, not the discriminant of the `signal` type described under "Signals" below, where `interrupt` = 0 and so on).
 
 | How it ended | `exit-status` | Exit code | Line from the standard OS's interactive `sh` |
 | --- | --- | --- | --- |
@@ -101,7 +101,7 @@ When an `exit-status` is turned into a single integer from 0 to 255 (the shell's
 
 - Fuel does not end a process. A process that has run out of fuel waits for the next refill and continues. Stop a computation that does not end with a signal (`kill`, `terminate`)
 - `crashed` carries no reason (a trap and running out of memory cannot be told apart). The reason is given by the line the kernel writes to the console, `kibi: <name> (pid <n>) crashed: <reason>`
-- The interactive `sh` prints the line only for foreground commands (simple commands, pipelines, subshells). For a pipeline it prints one line only: for the last stage if it ended abnormally, otherwise for the first stage that did. It prints nothing for background jobs (they get the `[n] Exit 143  cmd` notice), command substitutions, or a non-interactive `sh` (`sh -c`, scripts)
+- The interactive `sh` prints the line only for foreground commands (simple commands, pipelines). `( one-external-program )` is started directly with the parentheses removed, so a line is printed for that program. Inside a subshell that runs in a child `sh`, such as `( a; b )`, nothing is printed because the inner `sh` is not interactive, and the outer `sh` sees `exited(n)` with the inner exit code. For a pipeline it prints one line only: for the last stage if it ended abnormally, otherwise for the first stage that did. It prints nothing for background jobs (they get the `[n] Exit 143  cmd` notice), command substitutions, or a non-interactive `sh` (`sh -c`, scripts)
 
 ### Signals
 
