@@ -50,7 +50,6 @@ import pro.ikili.kibicomputers.core.persist.QuiesceHandle
 import pro.ikili.kibicomputers.core.persist.RestoreOutcome
 import pro.ikili.kibicomputers.core.persist.map
 import pro.ikili.kibicomputers.core.persist.RestoreQueue
-import pro.ikili.kibicomputers.core.persist.SaveReadiness
 import pro.ikili.kibicomputers.core.persist.WriteResult
 import pro.ikili.kibicomputers.core.util.CanonicalUuid
 import pro.ikili.kibicomputers.neoforge.computer.CaseBlockEntity
@@ -289,7 +288,7 @@ object ServerMachines {
         /** 自動保存で、取り出して書き込みに回すのにかかった時間の合計（ナノ秒。メインスレッド。#84 から書き込みは含まない） */
         var autosaveWriteNanos: Long = 0
 
-        /** 自動保存で、READY を見た後の取り出しの時に TRANSIENT で、次の tick に取り直した回数（#1035） */
+        /** 自動保存で、取り出せると見た後の取り出しの時に TRANSIENT で、次の tick に取り直した回数（#1035） */
         var autosaveTransientRetries: Long = 0
 
         /**
@@ -692,11 +691,11 @@ object ServerMachines {
 
     /**
      * [AutosaveTarget.writeIfReady] の中身。[capture] は1回の取り出し（写して書き込みに回したらその回数、写さなかったら断った理由。#1098）。
-     * 本番は `captureAndSubmitAttempt(SKIP_IF_TRANSIENT)`。GameTest が取り出しを差し替えて、READY を見た後の一瞬の TRANSIENT（#1020）に
+     * 本番は `captureAndSubmitAttempt(SKIP_IF_TRANSIENT)`。GameTest が取り出しを差し替えて、取り出せると見た後の一瞬の TRANSIENT（#1020）に
      * 当たった形を作るために分けている（#1035）
      */
     internal fun writeIfReady(machine: CaseBlockEntity, handle: QuiesceHandle, capture: AutosaveCapture.Capture): Int {
-        if (handle.readiness != SaveReadiness.READY) return AutosaveTarget.NOT_READY
+        if (!handle.readiness.isCapturable) return AutosaveTarget.NOT_READY
         // 書き込み待ちの上限（#84）: 台ごとに、取り出しの直前に見る。余地がなければ、この台と後ろの台は次の tick
         val store = WorldMachineSaves.current
         if (store != null && !store.hasCapacity) {
@@ -706,7 +705,7 @@ object ServerMachines {
         val start = System.nanoTime()
         return try {
             // NBT の世代は、書き終わった完了を受け取ったときに進めて setChanged する（規則 2）。
-            // 取り出しの時に TRANSIENT だった（READY を見た後の一瞬。#1020）なら NOT_READY で次の tick に取り直す（#1035）。
+            // 取り出しの時に TRANSIENT だった（取り出せると見た後の一瞬。#1020）なら NOT_READY で次の tick に取り直す（#1035）。
             // 断った理由は取り出しの結果で分け、handle は読み直さない（#1098）
             val writes = AutosaveCapture.writeOrNotReady(capture)
             if (writes == AutosaveTarget.NOT_READY) Stats.autosaveTransientRetries++

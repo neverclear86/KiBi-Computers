@@ -9,6 +9,7 @@ import net.minecraft.nbt.CompoundTag
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.level.block.Blocks
+import pro.ikili.kibicomputers.core.persist.AutosaveRotation
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import pro.ikili.kibicomputers.core.persist.MachineIdentity
 import pro.ikili.kibicomputers.core.persist.MachineSaveConfig
@@ -165,6 +166,21 @@ internal fun restoreSaveConfigWhenDone(helper: GameTestHelper, original: Machine
             override fun testFailed(info: GameTestInfo, runner: GameTestRunner) {
                 ServerMachines.saveConfig = original
             }
+
+            override fun testAddedForRerun(old: GameTestInfo, new: GameTestInfo, runner: GameTestRunner) {}
+        },
+    )
+}
+
+/** GameTest 用: テストが終わったとき（成功・失敗・タイムアウト）に、[rotation] が止めている台を放す（忘れると台が止まったまま残る） */
+internal fun clearRotationWhenDone(helper: GameTestHelper, rotation: AutosaveRotation<CaseBlockEntity>) {
+    helper.testInfo.addListener(
+        object : GameTestListener {
+            override fun testStructureLoaded(info: GameTestInfo) {}
+
+            override fun testPassed(info: GameTestInfo, runner: GameTestRunner) = rotation.clear()
+
+            override fun testFailed(info: GameTestInfo, runner: GameTestRunner) = rotation.clear()
 
             override fun testAddedForRerun(old: GameTestInfo, new: GameTestInfo, runner: GameTestRunner) {}
         },

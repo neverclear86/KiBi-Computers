@@ -576,7 +576,7 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
 
     /**
      * 動いているマシンの写しを取り、世代のファイルの書き込みを予約して書き込みのスレッドに回す（#81・#84）。マシンがない・取り出し済み・
-     * [policy] が [CapturePolicy.SKIP_IF_TRANSIENT] で TRANSIENT・復元の途中（終わりの知らせが返るまで）・冷えた起動待ち・CRASHED の台（#698）なら何もせず `null`（#589）。CRASHED の台の電源を切るのは呼び手（[ServerMachines] のアンロード・停止の経路）。ID がなければ置き場が振る（`owner.bin` も書き込みのスレッドで書く）。
+     * [policy] が [CapturePolicy.SKIP_IF_TRANSIENT] で TRANSIENT か init が保存できない（#1274）・復元の途中（終わりの知らせが返るまで）・冷えた起動待ち・CRASHED の台（#698）なら何もせず `null`（#589）。CRASHED の台の電源を切るのは呼び手（[ServerMachines] のアンロード・停止の経路）。ID がなければ置き場が振る（`owner.bin` も書き込みのスレッドで書く）。
      * 今の ID（[currentIdentity]）があれば、置き場の今の基準からの差分の世代にする（#83。基準が使えなければ全体を取り直す）。
      * [identity] は変えない（完了か [adoptPendingSave] で進む）。取り出しの時間は [ServerMachines.Stats] に数える（負荷試験用。#553）
      *
@@ -587,7 +587,7 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
     /**
      * [captureAndSubmit] と同じで、取り出さなかった理由を分けて返す（#1098。自動保存が使う）。[CaptureAttempt.Transient] は
      * [CapturePolicy.SKIP_IF_TRANSIENT] でカーネルの判定が TRANSIENT だったときだけ。claim の待ち（#869）・置き場がない・
-     * 持ち主がないは、待っても（この周期の中では）写せないので [CaptureAttempt.Declined]
+     * 持ち主がない・init が保存できない（#1274）は、待っても（この周期の中では）写せないので [CaptureAttempt.Declined]
      */
     internal fun captureAndSubmitAttempt(policy: CapturePolicy): CaptureAttempt<PendingSave> {
         // claim が待っている台は取り出さない（取り出すと置き場が新しい ID を振り、元の ID の状態を失う。#869）

@@ -145,14 +145,15 @@ class KernelStateCopyTest {
     }
 
     @Test
-    fun `initを写しの中で殺すと、冷えた起動の理由がINIT_KILLED`() = timeout(limit) {
+    fun `アンロードの方針でinitを写しの中で殺すと、冷えた起動の理由がINIT_KILLED`() = timeout(limit) {
         Harness().use { h ->
             val m = h.machine()
             val gate = Gate(m)
             val init = m.spawnTest(h.program(emptyModule()), gated(gate))
             h.tickUntilTrue { m.stateOf(init) == ProcessState.WAITING_EVENT }
             m.lock.withLockValue { m.kernel.initPid = init }
-            val copy = m.captureCopy(CapturePolicy.SKIP_IF_TRANSIENT)!!
+            // 自動保存の方針（SKIP_IF_TRANSIENT）は、init が保存できない台を写さない（#1274。MachineDeltaCaptureTest）
+            val copy = m.captureCopy(CapturePolicy.KILL_TRANSIENT)!!
             assertEquals(listOf(init), copy.killedPids)
             assertEquals(ColdBootReason.INIT_KILLED, copy.coldBootReason)
             assertEquals(0, copy.initPid)

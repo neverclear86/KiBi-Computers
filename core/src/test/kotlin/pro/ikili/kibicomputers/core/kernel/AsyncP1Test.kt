@@ -868,6 +868,11 @@ class AsyncP1Test {
                 m.stateOf(pid) == ProcessState.WAITING_EVENT && m.isAtWaitPoint
             }
             assertTrue(h.scheduler.dedicatedThreads.isEmpty(), "専用スレッドがある")
+            // 中身を取れないプロセスが init の台は、自動保存の方針では写さない（#1274）
+            val previousInit = m.lock.withLockValue { m.kernel.initPid.also { m.kernel.initPid = pid } }
+            val autosave = m.captureCopyAttempt(pro.ikili.kibicomputers.core.persist.CapturePolicy.SKIP_IF_TRANSIENT)
+            m.lock.withLockValue { m.kernel.initPid = previousInit }
+            assertEquals(killed, autosave === pro.ikili.kibicomputers.core.persist.CaptureAttempt.Declined, "$autosave")
             // 可変の v128 のグローバル・GC のオブジェクトを初期値に持つグローバルは取り出せない（ADR 0082）。写しは取れ、その中でだけプロセスを殺す
             val copy = m.captureCopy(pro.ikili.kibicomputers.core.persist.CapturePolicy.KILL_TRANSIENT)!!
             if (killed) {
