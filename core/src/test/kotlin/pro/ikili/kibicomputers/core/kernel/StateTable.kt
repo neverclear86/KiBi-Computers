@@ -85,6 +85,8 @@ internal class SavedStateRules(
     val fixed: Map<String, String> = emptyMap(),
     /** 写しの中で必ず別の型に変わる、戻した側に出てこない型 */
     val neverRestored: Map<String, String> = emptyMap(),
+    /** 復元がフィールドを 1 つずつ手で入れる型。2 通りの値は、本物のマシンの経路で一致したものだけを数える */
+    val installedByHand: Map<String, String> = emptyMap(),
 ) {
     companion object {
         val DEFAULT: SavedStateRules = SavedStateRules(
@@ -120,6 +122,13 @@ internal class SavedStateRules(
             ),
             neverRestored = mapOf(
                 "PendingDeviceCall\$State\$Running" to "写しで Done(failed(\"interrupted\")) になる（ADR 0082）",
+            ),
+            installedByHand = mapOf(
+                "KernelState" to "Machine.installRestoredLocked が直下を 1 つずつ入れる",
+                "ProcessTable" to "同じく ProcessTable.restore に 1 つずつ渡す",
+                "ObjectTable" to "同じく ObjectTable.restoreFrom が 1 つずつ移す",
+                "EventHub" to "同じく EventHub.restoreIndex で索引を入れ直す",
+                "MountTable" to "同じく MountTable.restore に 1 つずつ渡す",
             ),
         )
     }
@@ -332,29 +341,34 @@ internal object StateTable {
 
 /**
  * 往復で一致した値を、フィールドごとに集める（#1263）。書き忘れたフィールドは戻すといつも同じ値になるので、
- * 2 通りの値がどちらも一致したフィールドだけを「保存されている」と認める（既定値どうしの一致では、忘れたことが見えないため）
+ * 2 通りの値がどちらも一致したフィールドだけを「保存されている」と認める（既定値どうしの一致では、忘れたことが見えないため）。
+ * [SavedStateRules.installedByHand] の型は、書き出しの往復で一致しても復元の入れ忘れが見えないので、本物のマシンの経路の値だけを数える
  */
 internal class StateCoverage(private val rules: SavedStateRules = SavedStateRules.DEFAULT) {
     private val values = HashMap<String, MutableSet<StateNode>>()
 
+    /** [values] のうち、本物のマシンの経路で一致したもの */
+    private val machineValues = HashMap<String, MutableSet<StateNode>>()
+
     /** 往復で一致した型の名前 */
     val types: MutableSet<String> = HashSet()
 
-    /** 元と戻した側が同じことを確かめ、元の値を足す */
-    fun roundTripped(saved: StateNode, restored: StateNode, path: String) {
+    /** 元と戻した側が同じことを確かめ、元の値を足す。[throughMachine] は、本物のマシンの保存と復元を通した往復 */
+    fun roundTripped(saved: StateNode, restored: StateNode, path: String, throughMachine: Boolean = false) {
         assertSameState(saved, restored, path)
-        collect(saved)
+        collect(saved, throughMachine)
     }
 
-    private fun collect(node: StateNode) {
+    private fun collect(node: StateNode, throughMachine: Boolean) {
         when (node) {
             is StateNode.Leaf -> Unit
-            is StateNode.Items -> node.entries.values.forEach(::collect)
+            is StateNode.Items -> node.entries.values.forEach { collect(it, throughMachine) }
             is StateNode.Obj -> {
                 types += node.type
                 for ((key, value) in node.fields) {
                     values.getOrPut(key) { HashSet() } += value
-                    collect(value)
+                    if (throughMachine) machineValues.getOrPut(key) { HashSet() } += value
+                    collect(value, throughMachine)
                 }
             }
         }
@@ -369,15 +383,19 @@ internal class StateCoverage(private val rules: SavedStateRules = SavedStateRule
         val problems = ArrayList<String>()
         for (type in typeNames - types - rules.neverRestored.keys) problems += "$type: 往復した場面に一度も出ていない"
         for (name in names - rules.notSaved.keys) {
-            val seen = values[name].orEmpty().size
             if (name in rules.fixed) {
-                if (seen > 1) problems += "$name: 動いたので、SavedStateRules.fixed から外す"
-            } else if (seen < 2) {
-                problems += "$name: 往復で一致した値が $seen 通りしかない（2 通り要る。保存を忘れていても見えない）"
+                if (values[name].orEmpty().size > 1) problems += "$name: 動いたので、SavedStateRules.fixed から外す"
+                continue
+            }
+            val byHand = name.substringBeforeLast('.') in rules.installedByHand
+            val seen = (if (byHand) machineValues else values)[name].orEmpty().size
+            if (seen < 2) {
+                problems += "$name: 往復で一致した値が $seen 通りしかない（2 通り要る。保存を忘れていても見えない）" +
+                    if (byHand) "。復元が手で入れる型なので、本物のマシンの経路だけを数える" else ""
             }
         }
         for (name in rules.notSaved.keys + rules.fixed.keys - names) problems += "$name: SavedStateRules にあるのに、そのフィールドがない"
-        for (name in rules.neverRestored.keys - typeNames) problems += "$name: SavedStateRules にあるのに、その型がない"
+        for (name in rules.neverRestored.keys + rules.installedByHand.keys - typeNames) problems += "$name: SavedStateRules にあるのに、その型がない"
         return problems
     }
 }

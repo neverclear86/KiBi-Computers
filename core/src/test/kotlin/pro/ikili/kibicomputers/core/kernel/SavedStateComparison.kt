@@ -112,7 +112,7 @@ internal class SavedStateComparison(private val coverage: StateCoverage? = null)
     fun <T> restoring(h: Harness, identity: MachineIdentity, restore: () -> T): T {
         val saved = written[identity] ?: fail("世代 $identity の元の表がない")
         val hooks = h.scheduler.hooks
-        check(hooks.duringRestoreInstall == null && hooks.afterRestoreAdopt == null) { "フックがもう使われている" }
+        check(hooks.beforeRestoreInstall == null && hooks.duringRestoreInstall == null && hooks.afterRestoreAdopt == null) { "フックがもう使われている" }
         val parts = Collections.synchronizedMap(LinkedHashMap<String, StateNode>())
         val installs = AtomicInteger()
         val problem = AtomicReference<Throwable>()
@@ -146,7 +146,7 @@ internal class SavedStateComparison(private val coverage: StateCoverage? = null)
         problem.get()?.let { throw AssertionError("戻した側の表を取れない", it) }
         assertEquals(1, installs.get(), "戻した台は 1 つ")
         val restored = StateNode.Items(LinkedHashMap(parts), null)
-        if (coverage != null) coverage.roundTripped(saved.state, restored, "") else assertSameState(saved.state, restored, "")
+        if (coverage != null) coverage.roundTripped(saved.state, restored, "", throughMachine = true) else assertSameState(saved.state, restored, "")
         return result
     }
 

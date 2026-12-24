@@ -60,6 +60,21 @@ class StateTableTest {
     }
 
     @Test
+    fun `復元が手で入れる型のフィールドは、書き出しの往復で2通りそろっても、本物のマシンの経路の2通りを求める`() {
+        val byHand = SavedStateRules(installedByHand = mapOf("StateTableTest\$Sample" to "手で入れる", "Lost" to "消えた型"))
+        val coverage = StateCoverage(byHand)
+        fun add(sample: Sample, throughMachine: Boolean) = coverage.roundTripped(of(sample), of(sample), "sample", throughMachine)
+        add(Sample(kept = 1, forgotten = 1), throughMachine = false)
+        add(Sample(kept = 2, forgotten = 2), throughMachine = false)
+        add(Sample(kept = 1), throughMachine = true)
+        add(Sample(kept = 2), throughMachine = true)
+        val problems = coverage.problems(roots)
+        assertEquals(2, problems.size, "$problems")
+        assertTrue(problems[0].startsWith("StateTableTest\$Sample.forgotten: 往復で一致した値が 1 通りしかない"), problems[0])
+        assertTrue(problems[1].startsWith("Lost: "), problems[1])
+    }
+
+    @Test
     fun `中身が同じなら器の違いは差にならず、フィールドのないobjectの違いは型名で見える`() {
         val a = ByteStream(8)
         a.write("abcdef".toByteArray(), 0, 6, WakeSink.NONE)

@@ -109,7 +109,7 @@ class KernelStateRoundTripTest {
         assertTrue(problems.isEmpty(), "保存を確かめられていないフィールド・型:\n" + problems.joinToString("\n"))
     }
 
-    // ---- 本物のマシンの保存と復元（KernelState の直下は 1 つずつ手で入れるので、ここでしか見えない） ----
+    // ---- 本物のマシンの保存と復元（KernelState と 4 つの表の直下は 1 つずつ手で入れるので、入れ忘れはここでしか見えない） ----
 
     private fun throughMachines(coverage: StateCoverage) {
         val clock = ManualClock()
