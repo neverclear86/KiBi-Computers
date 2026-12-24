@@ -265,7 +265,7 @@ class ComputerCaseRestoreStepsTest {
             val finished = ArrayList<Pair<RestoreOutcome, ColdBootCause?>>()
             val e = assertThrows<IllegalStateException> {
                 case.startRestore(
-                    manager, "a", required(case.tier), true, config, MachineEnvironment.DEFAULT, boot, null, ColdBootCause.WRITES_PENDING,
+                    manager, "a", required(case.tier), true, config, MachineEnvironment.DEFAULT, boot, null, ColdBootCause.NEW_ID,
                     RestoreReady { throw IllegalStateException("つなぎのバグ") },
                     RestoreListener { _, outcome, cause -> finished += outcome to cause },
                 )
@@ -273,7 +273,7 @@ class ComputerCaseRestoreStepsTest {
             assertEquals("つなぎのバグ", e.message)
             val machine = case.machine!!
             assertTrue(machine.lastBootConfig === boot, "起動を受け付けた")
-            assertEquals(listOf(RestoreOutcome.COLD_BOOT to ColdBootCause.WRITES_PENDING), finished, "知らせも届いた（#1221）")
+            assertEquals(listOf(RestoreOutcome.COLD_BOOT to ColdBootCause.NEW_ID), finished, "知らせも届いた（#1221）")
             assertTrue(case.poweredOn)
             assertFalse(case.isRestorePending)
             case.turnOff()

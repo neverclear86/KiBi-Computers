@@ -19,56 +19,142 @@ import java.util.logging.LogRecord
 import java.util.logging.Logger
 
 /**
- * 復元の順番待ち（#85）: tick ごとの台数の上限、重ねて積まない、書き込みの終わっていない台の後回しと期限。
+ * 復元の順番待ち（#85）: tick ごとの台数の上限、重ねて積まない、書き込みの終わっていない台の後回し（期限はない）と長い待ちの WARNING（#1273）。
  * 始める処理が投げても残りの台を始め、ログは投げた場所ごとに間引く（#785）
  */
 class RestoreQueueTest {
     @TempDir
     lateinit var dir: Path
 
-    private val config = MachineSaveConfig(restoresPerTick = 2, restoreWriteWaitMillis = 100)
+    private val config = MachineSaveConfig(restoresPerTick = 2)
 
     @Test
     fun `積んだ順にtickごとの上限まで始め、重ねて積まない`() {
         val queue = RestoreQueue<String>()
         for (name in listOf("a", "b", "a", "c")) queue.offer(name, null, 0)
         assertEquals(3, queue.size)
-        val started = ArrayList<Pair<String, Boolean>>()
-        assertEquals(2, queue.tick(0, null, config) { t, timedOut -> started += t to timedOut })
-        assertEquals(listOf("a" to false, "b" to false), started)
+        val started = ArrayList<String>()
+        assertEquals(2, queue.tick(0, null, config) { started += it })
+        assertEquals(listOf("a", "b"), started)
         assertTrue(queue.remove("c"))
         assertFalse(queue.remove("c"))
-        assertEquals(0, queue.tick(0, null, config) { t, _ -> started += t to false })
+        assertEquals(0, queue.tick(0, null, config) { started += it })
         assertEquals(0, queue.size)
     }
 
-    @Test
-    fun `書き込みの終わっていない台は後回しにし、期限を過ぎたら冷えた起動として始める`() {
-        val executor = ManualSaveExecutor()
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test", executor)
-        val self = MachineOwner("o", 0, 0, 0)
-        val identity = store.assignNewId(self)!!
-        // 書き込みの仕事を溜めたままにして、その ID の書き込みを残す
+    private val self = MachineOwner("o", 0, 0, 0)
+
+    private fun seconds(n: Long): Long = TimeUnit.SECONDS.toNanos(n)
+
+    private fun newStore(executor: SaveExecutor) = MachineSaveStore(dir, MachineIdIndex(), "test", executor)
+
+    /** [identity] の世代の書き込みを [store] の列に積む（[fail] なら、走らせたときに投げる） */
+    private fun submit(store: MachineSaveStore, identity: MachineIdentity, fail: Boolean = false) {
         val source = object : MachineSnapshotSource {
             override val deltaBase: DeltaBase? get() = null
 
-            override fun build(id: UUID, generation: Long, modVersion: String): MachineSnapshot =
-                MachineSnapshot(id, generation, modVersion, listOf(SnapshotSection(SnapshotSection.KERNEL, 1, ByteArray(16))))
+            override fun build(id: UUID, generation: Long, modVersion: String): MachineSnapshot {
+                check(!fail) { "書けない" }
+                return MachineSnapshot(id, generation, modVersion, listOf(SnapshotSection(SnapshotSection.KERNEL, 1, ByteArray(16))))
+            }
 
             override fun committed(id: UUID, generation: Long) {}
         }
         store.captureAndSubmit(identity, self, { _, _ -> CaptureAttempt.Captured(source) }, null)
+    }
+
+    @Test
+    fun `書き込みの終わっていない台は何分たっても始めず、書き終わった次のtickに始める`() {
+        val executor = ManualSaveExecutor()
+        val store = newStore(executor)
+        val identity = store.assignNewId(self)!!
+        submit(store, identity)
         val queue = RestoreQueue<String>()
         queue.offer("busy", identity.id, 0)
         queue.offer("free", UUID.randomUUID(), 0)
-        val started = ArrayList<Pair<String, Boolean>>()
-        assertEquals(1, queue.tick(0, store, config) { t, timedOut -> started += t to timedOut })
-        assertEquals(listOf("free" to false), started)
-        assertEquals(0, queue.tick(TimeUnit.MILLISECONDS.toNanos(50), store, config) { t, timedOut -> started += t to timedOut })
-        assertEquals(1, queue.tick(TimeUnit.MILLISECONDS.toNanos(100), store, config) { t, timedOut -> started += t to timedOut })
-        assertEquals("busy" to true, started.last())
+        val started = ArrayList<String>()
+        // 待つ台があっても、後ろの台は始まる
+        assertEquals(1, queue.tick(0, store, config) { started += it })
+        assertEquals(listOf("free"), started)
+        for (s in listOf(2L, 60L, 3600L)) assertEquals(0, queue.tick(seconds(s), store, config) { started += it })
+        assertTrue("busy" in queue)
         executor.runAll()
-        assertTrue(store.awaitWrites(identity.id, 0))
+        assertEquals(1, queue.tick(seconds(3601), store, config) { started += it })
+        assertEquals(listOf("free", "busy"), started)
+    }
+
+    @Test
+    fun `書き込みが失敗しても断られても、待ちは終わる`() {
+        val executor = ManualSaveExecutor()
+        val store = newStore(executor)
+        val failing = store.assignNewId(self)!!
+        val refused = store.assignNewId(self)!!
+        submit(store, failing, fail = true)
+        val queue = RestoreQueue<String>()
+        queue.offer("failing", failing.id, 0)
+        val started = ArrayList<String>()
+        assertEquals(0, queue.tick(0, store, config) { started += it })
+        executor.runAll()
+        assertEquals(1, queue.tick(1, store, config) { started += it })
+        executor.closed = true
+        submit(store, refused)
+        queue.offer("refused", refused.id, 2)
+        assertEquals(1, queue.tick(2, store, config) { started += it })
+        assertEquals(listOf("failing", "refused"), started)
+    }
+
+    @Test
+    fun `書き込みを10秒より長く待つ台があれば、台数と最長の秒数と列の進みを1分に1本までWARNINGに出す`() {
+        Captured().use { log ->
+            val executor = ManualSaveExecutor()
+            val store = newStore(executor)
+            val ids = List(3) { store.assignNewId(self)!! }
+            for (id in ids) submit(store, id)
+            val queue = RestoreQueue<String>()
+            queue.offer("a", ids[0].id, 0)
+            queue.offer("b", ids[1].id, seconds(3))
+            queue.offer("c", ids[2].id, seconds(8))
+            fun tick(second: Long) = queue.tick(seconds(second), store, limit(1)) {}
+
+            tick(8)
+            tick(10)
+            assertEquals(0, log.waits().size, "10 秒ちょうどまでは出さない")
+            // 書き込みを待たない台は、始める枠（1台）を待っていても数えない
+            queue.offer("free1", null, 0)
+            queue.offer("free2", null, 0)
+            tick(11)
+            val first = log.waits().single().message
+            assertTrue(first.contains("3 台、最長 11 秒"), first)
+            assertTrue(first.contains("止まっている（待ち始めてから終わった仕事がない）"), first)
+            assertTrue(first.contains("残りの仕事 ${executor.size} 件"), first)
+
+            tick(70)
+            assertEquals(1, log.waits().size, "1 分に 1 本まで")
+            // a の書き込みが終わり、列が進んだ
+            while (!store.awaitRestorable(ids[0].id, 0)) executor.runNext()
+            tick(71)
+            assertFalse("a" in queue)
+            assertEquals(1, log.waits().size, "上限の台数を始めた tick は、後ろの待ちを見ない")
+            tick(72)
+            val second = log.waits().last().message
+            assertEquals(2, log.waits().size)
+            assertTrue(second.contains("2 台、最長 69 秒"), second)
+            assertTrue(second.contains("進んでいる（最後に仕事が終わってから 1 秒）"), second)
+
+            tick(131)
+            assertEquals(2, log.waits().size)
+            tick(132)
+            val third = log.waits().last().message
+            assertEquals(3, log.waits().size)
+            assertTrue(third.contains("止まっている（最後に仕事が終わってから 61 秒）"), third)
+
+            // clear の後は、間を待たずにまた出る
+            queue.clear()
+            queue.offer("b", ids[1].id, seconds(132))
+            tick(143)
+            assertEquals(4, log.waits().size)
+            executor.runAll()
+        }
     }
 
     @Test
@@ -85,9 +171,9 @@ class RestoreQueueTest {
         assertEquals(1, executor.size)
         val queue = RestoreQueue<String>()
         queue.offer("moved", identity.id, 0)
-        val started = ArrayList<Pair<String, Boolean>>()
-        assertEquals(1, queue.tick(0, store, config) { t, timedOut -> started += t to timedOut })
-        assertEquals(listOf("moved" to false), started, "冷えた起動にしない")
+        val started = ArrayList<String>()
+        assertEquals(1, queue.tick(0, store, config) { started += it })
+        assertEquals(listOf("moved"), started)
     }
 
     /** `kibicomputers.persist` のログを拾う（core のテストでは System.Logger が JUL に流れる。DEBUG は FINE） */
@@ -115,6 +201,10 @@ class RestoreQueueTest {
         fun of(level: Level): List<LogRecord> =
             records.toList().filter { it.level == level && it.message.startsWith("順番待ちの復元の開始") }
 
+        /** 書き込みの長い待ちの WARNING（#1273） */
+        fun waits(): List<LogRecord> =
+            records.toList().filter { it.level == Level.WARNING && it.message.startsWith("復元の順番待ち: ") }
+
         /** 投げた台数の WARNING（数の報告） */
         fun summaries(): List<LogRecord> =
             records.toList().filter { it.level == Level.WARNING && it.message.startsWith("順番待ちの復元: ") }
@@ -129,7 +219,7 @@ class RestoreQueueTest {
 
     private fun otherBoom(): Nothing = throw IllegalStateException("other")
 
-    private fun limit(perTick: Int) = MachineSaveConfig(restoresPerTick = perTick, restoreWriteWaitMillis = 100)
+    private fun limit(perTick: Int) = MachineSaveConfig(restoresPerTick = perTick)
 
     @Test
     fun `1台が投げても残りの台を始め、投げた台は積み直さない`() {
@@ -137,7 +227,7 @@ class RestoreQueueTest {
             val queue = RestoreQueue<String>()
             for (name in listOf("a", "b", "c", "d")) queue.offer(name, null, 0)
             val started = ArrayList<String>()
-            val starter = RestoreQueue.Starter<String> { t, _ ->
+            val starter = RestoreQueue.Starter<String> { t ->
                 if (t == "b") boom()
                 started += t
             }
@@ -162,13 +252,13 @@ class RestoreQueueTest {
             for (i in 0 until 100) queue.offer(i, null, 0)
             val many = limit(1000)
             // 同じラムダで呼ぶ: clear 以外では、投げた場所が変わらない
-            val sameSite = RestoreQueue.Starter<Int> { _, _ -> boom() }
+            val sameSite = RestoreQueue.Starter<Int> { boom() }
             assertEquals(100, queue.tick(0, null, many, sameSite))
             assertEquals(1, log.of(Level.WARNING).size)
             assertEquals(99, log.of(Level.FINE).size)
 
             queue.offer(100, null, 0)
-            queue.tick(0, null, many) { _, _ -> otherBoom() }
+            queue.tick(0, null, many) { otherBoom() }
             assertEquals(2, log.of(Level.WARNING).size)
             assertNotNull(log.of(Level.WARNING)[1].thrown)
 
@@ -210,7 +300,7 @@ class RestoreQueueTest {
     }
 
     /** 台ごとに別のスタック（スタックトレースを差し替える）で投げる */
-    private val perSiteThrower = RestoreQueue.Starter<Int> { i, _ ->
+    private val perSiteThrower = RestoreQueue.Starter<Int> { i ->
         val e = IllegalStateException("site $i")
         e.stackTrace = arrayOf(StackTraceElement("test.Site$i", "run", "Site.kt", i + 1))
         throw e
@@ -221,7 +311,7 @@ class RestoreQueueTest {
         Captured().use { log ->
             val queue = RestoreQueue<Int> { "case#$it" }
             for (i in 0 until 3) queue.offer(i, null, 0)
-            queue.tick(0, null, limit(1000)) { _, _ -> boom() }
+            queue.tick(0, null, limit(1000)) { boom() }
             val warning = log.of(Level.WARNING).single()
             assertTrue(warning.message.contains("case#0"), warning.message)
             val debug = log.of(Level.FINE)
@@ -231,7 +321,7 @@ class RestoreQueueTest {
         Captured().use { log ->
             val queue = RestoreQueue<Int> { throw IllegalStateException("describe") }
             queue.offer(7, null, 0)
-            assertEquals(1, queue.tick(0, null, limit(1000)) { _, _ -> boom() })
+            assertEquals(1, queue.tick(0, null, limit(1000)) { boom() })
             val warning = log.of(Level.WARNING).single()
             assertTrue(warning.message.contains("7"), warning.message)
         }
@@ -242,7 +332,7 @@ class RestoreQueueTest {
         Captured().use { log ->
             val queue = RestoreQueue<Int>()
             for (i in 0 until 1000) queue.offer(i, null, 0)
-            val starter = RestoreQueue.Starter<Int> { _, _ -> boom() }
+            val starter = RestoreQueue.Starter<Int> { boom() }
             val minute = TimeUnit.MINUTES.toNanos(1)
             // 1tick に 1 台ずつ（コンフィグの下限）: 最初の省いた台ですぐ1本、以後は1分経つまで出さない
             var now = 0L
@@ -295,7 +385,7 @@ class RestoreQueueTest {
             val nasty = object : RuntimeException() {
                 override fun toString(): String = throw IllegalStateException("toString")
             }
-            queue.tick(0, null, config) { _, _ -> throw nasty }
+            queue.tick(0, null, config) { throw nasty }
             val summary = log.summaries().single()
             assertTrue(summary.message.contains("書けなかったもの 2 台"), summary.message)
             assertFalse(summary.message.contains("繰り返し"), summary.message)
@@ -304,7 +394,7 @@ class RestoreQueueTest {
             // 1 台だけ投げたときは、詳しい WARNING が全部なので、数の WARNING は出ない
             val queue = RestoreQueue<Int>()
             queue.offer(1, null, 0)
-            queue.tick(0, null, config) { _, _ -> boom() }
+            queue.tick(0, null, config) { boom() }
             queue.clear()
             assertEquals(0, log.summaries().size)
         }
@@ -317,7 +407,7 @@ class RestoreQueueTest {
         val started = ArrayList<String>()
         val oom = OutOfMemoryError("test")
         val thrown = assertThrows(OutOfMemoryError::class.java) {
-            queue.tick(0, null, limit(3)) { t, _ ->
+            queue.tick(0, null, limit(3)) { t ->
                 if (t == "b") throw oom
                 started += t
             }
@@ -327,38 +417,30 @@ class RestoreQueueTest {
         assertFalse("a" in queue)
         assertFalse("b" in queue)
         assertTrue("c" in queue)
-        assertEquals(1, queue.tick(0, null, limit(3)) { t, _ -> started += t })
+        assertEquals(1, queue.tick(0, null, limit(3)) { started += it })
         assertEquals(listOf("a", "c"), started)
     }
 
     @Test
-    fun `致命的なエラーで戻した台は、書き込み待ちの期限が元の積んだ時刻から数えられる`() {
-        val executor = ManualSaveExecutor()
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test", executor)
-        val self = MachineOwner("o", 0, 0, 0)
-        val identity = store.assignNewId(self)!!
-        val source = object : MachineSnapshotSource {
-            override val deltaBase: DeltaBase? get() = null
-
-            override fun build(id: UUID, generation: Long, modVersion: String): MachineSnapshot =
-                MachineSnapshot(id, generation, modVersion, listOf(SnapshotSection(SnapshotSection.KERNEL, 1, ByteArray(16))))
-
-            override fun committed(id: UUID, generation: Long) {}
+    fun `致命的なエラーで戻した台は、書き込みの待ちが元の積んだ時刻から数えられる`() {
+        Captured().use { log ->
+            val executor = ManualSaveExecutor()
+            val store = newStore(executor)
+            val identity = store.assignNewId(self)!!
+            val queue = RestoreQueue<String>()
+            queue.offer("first", null, 0)
+            queue.offer("waiting", identity.id, 0)
+            // 書き込みはまだないので、2台とも始める枠に入る。投げる tick の時刻は、積んだ時刻（0）と違う値にする
+            assertThrows(OutOfMemoryError::class.java) {
+                queue.tick(seconds(5), store, config) { if (it == "first") throw OutOfMemoryError("test") }
+            }
+            assertTrue("waiting" in queue)
+            // 戻した後に書き込みを溜める: 待ちは元の積んだ時刻（0）から数える
+            submit(store, identity)
+            assertEquals(0, queue.tick(seconds(12), store, config) {})
+            assertTrue(log.waits().single().message.contains("1 台、最長 12 秒"), log.waits().single().message)
+            executor.runAll()
         }
-        val queue = RestoreQueue<String>()
-        queue.offer("first", null, 0)
-        queue.offer("waiting", identity.id, 0)
-        // 書き込みはまだないので、2台とも始める枠に入る。投げる tick の時刻は、積んだ時刻（0）と違う値にする
-        assertThrows(OutOfMemoryError::class.java) {
-            queue.tick(TimeUnit.MILLISECONDS.toNanos(10), store, config) { t, _ -> if (t == "first") throw OutOfMemoryError("test") }
-        }
-        assertTrue("waiting" in queue)
-        // 戻した後に書き込みを溜める: 期限は元の積んだ時刻（0）から数える
-        store.captureAndSubmit(identity, self, { _, _ -> CaptureAttempt.Captured(source) }, null)
-        val started = ArrayList<Pair<String, Boolean>>()
-        assertEquals(1, queue.tick(TimeUnit.MILLISECONDS.toNanos(100), store, config) { t, timedOut -> started += t to timedOut })
-        assertEquals(listOf("waiting" to true), started)
-        executor.runAll()
     }
 
     @Test
@@ -367,7 +449,7 @@ class RestoreQueueTest {
             val queue = RestoreQueue<String>()
             for (name in listOf("a", "b")) queue.offer(name, null, 0)
             val started = ArrayList<String>()
-            val count = queue.tick(0, null, config) { t, _ ->
+            val count = queue.tick(0, null, config) { t ->
                 if (t == "a") throw StackOverflowError()
                 started += t
             }
@@ -385,7 +467,7 @@ class RestoreQueueTest {
         val nasty = object : RuntimeException() {
             override fun toString(): String = throw IllegalStateException("toString")
         }
-        val count = queue.tick(0, null, config) { t, _ ->
+        val count = queue.tick(0, null, config) { t ->
             if (t == "a") throw nasty
             started += t
         }

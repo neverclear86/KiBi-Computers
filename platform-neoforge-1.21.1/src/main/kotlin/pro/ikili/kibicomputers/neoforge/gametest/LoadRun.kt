@@ -868,7 +868,6 @@ internal class ProductionAutosaveResult(
  * @property kept [done] のうち、アンロードされずに元のマシンのまま残った台（ケースのブロックエンティティが変わらず、復元も始めていない）
  * @property fromSave 復元を始めた台のうち、保存した世代から戻そうとした数（[ServerMachines.Stats.restoresFromSave]）
  * @property coldStart 復元を始めた台のうち、最初から冷えた起動にした数（[ServerMachines.Stats.restoresColdStart]）
- * @property writeTimeouts 書き込みが期限までに終わらず、冷えた起動にした数
  * @property restored 保存した世代から戻せた数
  * @property fallbacks 冷えた起動の知らせの数（戻せずに冷えた起動にした台と、最初から冷えた起動にした台の両方。#1221）
  * @property versionMismatches [fallbacks] のうち、MOD のバージョンが違ったもの
@@ -895,7 +894,6 @@ internal data class RestoreResult(
     val kept: Int,
     val fromSave: Long,
     val coldStart: Long,
-    val writeTimeouts: Long,
     val restored: Long,
     val fallbacks: Long,
     val versionMismatches: Long,
@@ -1101,12 +1099,12 @@ internal class LoadReport(
                     Locale.ROOT,
                     "- 強制読み込みを戻して全台が戻る（#582）: 戻るはずの台 %d、戻った台 %d（うち、アンロードされずに残った %d）%s。" +
                         "強制読み込みを戻す %.1f ms（1 tick の中。チャンクの読み込みを含む。ケースの onLoad は次の tick）、最初の tick %.1f ms、チャンクが全部読み込まれるまで %s、全台が復元を始めるまで %s、全台が戻るまで %s（%.1f s）。" +
-                        "復元を始めた台: 保存した世代から %d・最初から冷えた起動 %d（うち書き込み待ちの期限切れ %d）。" +
+                        "復元を始めた台: 保存した世代から %d・最初から冷えた起動 %d。" +
                         "知らせ: 戻せた %d・冷えた起動 %d（うち MOD のバージョン違い %d）。順番待ちの最大 %d 台、" +
                         "前段にいる台の最大 %d 台、KiBi-boot-* の最大 %d 本（上限 maxConcurrentMachines %d）、MSPT 平均 %.2f / p50 %.2f / p95 %.2f / 最大 %.2f ms（%d tick）\n",
                     it.expected, it.done, it.kept, if (it.timedOut) "、${RestoreResult.RESTORE_TIMEOUT_TICKS} tick で打ち切った" else "",
                     it.forceMillis, it.firstTickMillis, at(it.chunksTick), at(it.startedTick), at(it.doneTick), it.doneSeconds,
-                    it.fromSave, it.coldStart, it.writeTimeouts, it.restored, it.fallbacks, it.versionMismatches, it.maxQueue,
+                    it.fromSave, it.coldStart, it.restored, it.fallbacks, it.versionMismatches, it.maxQueue,
                     it.peakInFlight, it.peakBootThreads, it.maxConcurrentMachines, it.tick.avg, it.tick.p50, it.tick.p95, it.tick.max, it.tick.ticks,
                 ),
             )
@@ -2497,7 +2495,6 @@ internal class LoadRun(
             kept = restoreKept.count { it },
             fromSave = s.restoresFromSave,
             coldStart = s.restoresColdStart,
-            writeTimeouts = s.restoreWriteTimeouts,
             restored = s.restored,
             fallbacks = s.restoreFallbacks,
             versionMismatches = s.restoreVersionMismatches,
@@ -3066,8 +3063,6 @@ internal class LoadRun(
                 if (it.timedOut) {
                     LOGGER.warn("Only {} of {} computers came back within {} ticks: {}", it.done, it.expected, RestoreResult.RESTORE_TIMEOUT_TICKS, it)
                 }
-                // アンロードの段階は予約した書き込みを全部待ってから終わるので、書き込み待ちで冷えた起動にする台はないはず
-                if (it.writeTimeouts > 0) LOGGER.warn("{} computers cold-booted because their writes did not finish: {}", it.writeTimeouts, it)
             }
             LoadPhase.GC_CONTROL, LoadPhase.GC_CHURN, LoadPhase.GC_CHURN_FUEL, LoadPhase.GC_CHAIN, LoadPhase.GC_TABLES -> verifyGc(p)
             LoadPhase.OUTPUT, LoadPhase.WATCHED -> for (c in outputSet) {

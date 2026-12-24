@@ -413,14 +413,6 @@ public object KiBiConfig {
         "チャンクの読み込みで、1 tick に復元を始めるコンピューターの数の上限。",
     )
 
-    /** 復元の前に、その台の書き込みの終わりを待つ上限（ミリ秒） */
-    @JvmField
-    public val RESTORE_WRITE_WAIT_MILLIS: IntEntry = serverInt(
-        "save", "restoreWriteWaitMillis", 2000, 0, 600_000, ConfigApply.RELOAD,
-        "Maximum time a restore waits for a pending save of the same computer; after that it cold-boots, in milliseconds.",
-        "復元の前に、同じコンピューターの書き込みの終わりを待つ上限（ミリ秒）。超えたら冷えた起動にする。",
-    )
-
     // ---- screenSync: 画面の同期の送信量（#359、#352）。読み直しで効く ----
 
     /** プレイヤーごとの画面の同期の送信量の上限（バイト/秒） */
@@ -683,7 +675,6 @@ public object KiBiConfig {
         writerMaxPendingBytes = values[WRITER_MAX_PENDING_MIB] * MIB,
         writerFlushMillis = values[WRITER_FLUSH_MILLIS].toLong(),
         restoresPerTick = values[RESTORES_PER_TICK],
-        restoreWriteWaitMillis = values[RESTORE_WRITE_WAIT_MILLIS].toLong(),
     )
 
     /**

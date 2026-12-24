@@ -128,10 +128,10 @@ class DesignDocTest {
     @Test
     fun `1 行に印が複数あっても、印の値は印の数だけ文に出てこなければならない`() {
         // #1211 のレビュー: 印が 3 つの行で、MachineState が 6 つに増えて印だけ直すと、同じ行の「6 パッケージ」に当たって通っていた
-        val line = "・`MachineState` は 4 つ。<br>・冷えた起動の理由は 15 種。<br>・`kibi:*` は 6 パッケージ。<br>・#1029 の節"
+        val line = "・`MachineState` は 4 つ。<br>・冷えた起動の理由は 14 種。<br>・`kibi:*` は 6 パッケージ。<br>・#1029 の節"
         fun marksOf(vararg kv: Pair<String, String>) = kv.map { (k, v) -> Mark(k, v, 1, line) }
-        assertEquals(emptyList<String>(), lineMissing(marksOf("machine-states" to "4", "cold-boot-causes" to "15", "kibi-wit-packages" to "6")))
-        assertEquals(1, lineMissing(marksOf("machine-states" to "6", "cold-boot-causes" to "15", "kibi-wit-packages" to "6")).size)
+        assertEquals(emptyList<String>(), lineMissing(marksOf("machine-states" to "4", "cold-boot-causes" to "14", "kibi-wit-packages" to "6")))
+        assertEquals(1, lineMissing(marksOf("machine-states" to "6", "cold-boot-causes" to "14", "kibi-wit-packages" to "6")).size)
         assertEquals(1, lineMissing(marksOf("machine-states" to "4", "cold-boot-causes" to "6", "kibi-wit-packages" to "6")).size)
         // Issue の番号（`#1029`）は数として数えない
         assertEquals(1, lineMissing(marksOf("machine-states" to "1029")).size)

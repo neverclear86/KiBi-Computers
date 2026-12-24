@@ -243,18 +243,15 @@ object ServerMachines {
         /** 復元（#85）を始めた台のうち、保存した世代から戻そうとした数 */
         var restoresFromSave: Long = 0
 
-        /** 復元を始めた台のうち、最初から冷えた起動にした数（ID がない・新しい ID・書き込みが終わらない） */
+        /** 復元を始めた台のうち、最初から冷えた起動にした数（ID がない・新しい ID） */
         var restoresColdStart: Long = 0
-
-        /** 書き込みが期限までに終わらず、冷えた起動にした数 */
-        var restoreWriteTimeouts: Long = 0
 
         /** 保存した世代から戻せた数 */
         var restored: Long = 0
 
         /**
          * 冷えた起動の知らせ（[RestoreOutcome.COLD_BOOT]）の数。戻せずに冷えた起動にした台と、最初から冷えた起動にした台
-         * （[restoresColdStart]。ID がない・新しい ID・書き込みが終わらない。#1221）の両方を含む
+         * （[restoresColdStart]。ID がない・新しい ID。#1221）の両方を含む
          */
         var restoreFallbacks: Long = 0
 
@@ -399,7 +396,6 @@ object ServerMachines {
         fun reset() {
             restoresFromSave = 0
             restoresColdStart = 0
-            restoreWriteTimeouts = 0
             restored = 0
             restoreFallbacks = 0
             restoreVersionMismatches = 0
@@ -524,9 +520,8 @@ object ServerMachines {
     internal val pendingRestores: Int get() = restoreQueue.size
 
     /** 復元を始めた（[CaseBlockEntity.startRestore]）。数え口に入れる */
-    internal fun recordRestoreStart(fromSave: Boolean, writesTimedOut: Boolean) {
+    internal fun recordRestoreStart(fromSave: Boolean) {
         if (fromSave) Stats.restoresFromSave++ else Stats.restoresColdStart++
-        if (writesTimedOut) Stats.restoreWriteTimeouts++
     }
 
     /** 復元が終わった（メインスレッド）。数え口に入れ（[countRestoreFinished]）、冷えた起動にしたら理由をログに残す */
@@ -651,8 +646,8 @@ object ServerMachines {
         Stats.managerTickNanos += t2 - t1
         // 復元を始める（#85。tick ごとの台数の上限つき。書き込みの終わっていない台は後回し）
         if (manager != null) {
-            restoreQueue.tick(System.nanoTime(), WorldMachineSaves.current, saveConfig) { be, timedOut ->
-                if (!be.isRemoved) be.startRestore(timedOut)
+            restoreQueue.tick(System.nanoTime(), WorldMachineSaves.current, saveConfig) { be ->
+                if (!be.isRemoved) be.startRestore()
             }
         }
         unloadWaitedNanos = 0
