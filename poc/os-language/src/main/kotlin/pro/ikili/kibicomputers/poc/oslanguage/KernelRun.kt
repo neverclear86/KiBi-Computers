@@ -46,7 +46,7 @@ internal class KernelRun(asyncify: Boolean = true) : AutoCloseable {
     /** 終わったプロセスの結果。[kind] は待機点型（`WAIT_POINT`）か、[fuelYield] は燃料切れも待ち点にできたか */
     class Exited(val console: String, val state: ProcessState, val exitCode: Int?, val kind: ProcessKind, val fuelYield: Boolean)
 
-    /** 入力を待っているときの様子。RAM は書き換えた 4 KiB の区画（#407）、ROM はデータセグメントの区画（数えない） */
+    /** 入力を待っているときの様子。RAM は書き換えた 4 KiB の区画（#407）、ROM はデータセグメントで書いて、書き換えていない区画（#1265 から、これも RAM に数える） */
     class Waiting(
         val console: String,
         val kind: ProcessKind,

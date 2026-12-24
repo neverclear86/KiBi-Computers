@@ -176,14 +176,14 @@ public class MachineConfig private constructor(builder: Builder) {
     public val maxHostCallsPerTick: Int = builder.maxHostCallsPerTick
 
     /**
-     * コンピューター全体の RAM（バイト。#39）。全プロセスの線形メモリ（初めて書き込んだ 4 KiB の区画の数。#407）などの合計の上限で、
+     * コンピューター全体の RAM（バイト。#39）。全プロセスの線形メモリ（初期データと初めて書き込んだ 4 KiB の区画の数。#407・#1265）などの合計の上限で、
      * 64 KiB（1 ページ）単位に切り捨てて使う。
      * 仮: 32 MiB（RAM のアイテムで変わる。#123。wasi-libc の既定のスタックが 16 MiB なので、それより大きくしている）
      */
     public val memoryBytes: Long = builder.memoryBytes
 
     /**
-     * 1 プロセスの線形メモリ（書き込んだ区画。#407）の合計の上限（バイト。#39）。64 KiB 単位に切り捨てて使う。
+     * 1 プロセスの線形メモリ（初期データと書き込んだ区画。#407・#1265）の合計の上限（バイト。#39）。64 KiB 単位に切り捨てて使う。
      * 仮: [memoryBytes] と同じ（1つのプロセスが RAM をすべて使ってよい）
      */
     public val maxProcessMemoryBytes: Long = builder.maxProcessMemoryBytes ?: builder.memoryBytes

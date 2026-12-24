@@ -93,7 +93,7 @@ class MemoryLimitTest {
     }
 
     @Test
-    fun `データセグメントで書いた区画はROMで、書き換えるまで数えない`() = timeout(limit) {
+    fun `データセグメントで書いた区画も数え、書き換えても数え直さない`() = timeout(limit) {
         Harness().use { h ->
             val m = h.machine(memoryBytes = page)
             val usedBefore = AtomicLong(-1)
@@ -112,8 +112,9 @@ class MemoryLimitTest {
             )
             h.tickUntil("終わらない") { m.stateOf(pid).isTerminal }
             assertEquals(ProcessState.EXITED, m.stateOf(pid))
-            assertEquals(0L, usedBefore.get())
-            assertEquals(chunk.toLong(), usedAfter.get())
+            assertEquals(3L * chunk, usedBefore.get())
+            assertEquals(3L * chunk, usedAfter.get())
+            assertEquals(0L, m.memoryAccount.usedBytes, "終わったら返す")
         }
     }
 

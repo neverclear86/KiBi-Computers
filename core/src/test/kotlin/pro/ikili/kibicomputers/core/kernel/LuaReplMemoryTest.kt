@@ -79,7 +79,7 @@ class LuaReplMemoryTest {
             }
             val after = usedHeap()
 
-            // 確保した量 = 書き換えた区画（RAM に数える）と ROM の区画（#407。4 KiB 単位）
+            // 確保した量 = 書き換えた区画と ROM（初期データ）の区画（どちらも RAM に数える。#407・#1265。4 KiB 単位）
             var declared = 0L
             var committed = 0L
             var written = 0L
@@ -92,7 +92,7 @@ class LuaReplMemoryTest {
             val heapPerMachine = (after - before) / machines
             println(
                 "Lua REPL x $machines: 宣言 ${declared / machines / 1024} KiB/台, 確保 ${committed / machines / 1024} KiB/台, " +
-                    "RAM（書き換え） ${written / machines / 1024} KiB/台, ヒープ増分 ${heapPerMachine / 1024} KiB/台（合計 ${(after - before) / 1024 / 1024} MiB）",
+                    "うち書き換え ${written / machines / 1024} KiB/台, ヒープ増分 ${heapPerMachine / 1024} KiB/台（合計 ${(after - before) / 1024 / 1024} MiB）",
             )
             assertTrue(committed < declared, "確保 $committed / 宣言 $declared")
             // 以前（スタック 16 MiB を全部確保）は 1 台で 16 MiB を超えていた。64 KiB 単位の LazyMemory では 576 KiB 以上
