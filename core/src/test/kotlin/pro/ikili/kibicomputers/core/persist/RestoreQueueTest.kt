@@ -19,9 +19,8 @@ import java.util.logging.LogRecord
 import java.util.logging.Logger
 
 /**
- * 復元の順番待ち（#85）: tick ごとの台数の上限、重ねて積まない、書き込みの終わっていない台の後回し（期限はない）と長い待ちの WARNING（#1273）。
-（長い待ちの知らせは #1351）。
- * 始める処理が投げても残りの台を始め、ログは投げた場所ごとに間引く（#785）
+ * 復元の順番待ち（#85）: tick ごとの台数の上限、重ねて積まない、書き込みの終わっていない台の後回し（期限はない）と長い待ちの WARNING（#1273）、
+ * 長い待ちの知らせ（#1351）。始める処理が投げても残りの台を始め、ログは投げた場所ごとに間引く（#785）
  */
 class RestoreQueueTest {
     @TempDir
@@ -164,7 +163,7 @@ class RestoreQueueTest {
         val store = newStore(executor)
         val ids = List(2) { store.assignNewId(self)!! }
         val noticed = ArrayList<String>()
-        val queue = RestoreQueue<String>({ noticed += it })
+        val queue = RestoreQueue<String>({ noticed.add(it) })
         submit(store, ids[0])
         queue.offer("slow", ids[0].id, 0)
         fun tick(nanos: Long) = queue.tick(nanos, store, limit(1)) {}
@@ -209,6 +208,7 @@ class RestoreQueueTest {
             val queue = RestoreQueue<String>({
                 calls += it
                 if (it != "c") boom()
+                true
             })
             fun offerAll() = names.forEachIndexed { i, name -> queue.offer(name, ids[i].id, 0) }
             offerAll()
@@ -232,6 +232,37 @@ class RestoreQueueTest {
             assertEquals(3, queue.tick(seconds(5), store, limit(3)) { started += it })
             assertEquals(listOf("free") + names, started)
         }
+    }
+
+    @Test
+    fun `知らせる先がなかった台は、2秒より後にもう一度渡し、知らせられたら止める`() {
+        val executor = ManualSaveExecutor()
+        val store = newStore(executor)
+        val identity = store.assignNewId(self)!!
+        submit(store, identity)
+        var calls = 0
+        var delivered = false
+        val queue = RestoreQueue<String>({
+            calls++
+            delivered
+        })
+        queue.offer("a", identity.id, 0)
+        fun tick(nanos: Long) = queue.tick(nanos, store, config) {}
+
+        tick(seconds(3))
+        assertEquals(1, calls)
+        tick(seconds(4))
+        tick(seconds(5))
+        assertEquals(1, calls, "渡し直すまでの間は渡さない")
+        tick(seconds(5) + 1)
+        assertEquals(2, calls)
+
+        delivered = true
+        tick(seconds(8))
+        assertEquals(3, calls)
+        for (s in listOf(11L, 60L, 3600L)) tick(seconds(s))
+        assertEquals(3, calls, "知らせられたら渡さない")
+        executor.runAll()
     }
 
     @Test
@@ -259,6 +290,7 @@ class RestoreQueueTest {
         queue = RestoreQueue({
             noticed += it
             if (it == 0) queue.remove(1)
+            true
         })
         for (i in 0 until 100) queue.offer(i, identity.id, 0)
         queue.tick(seconds(3), store, config) {}

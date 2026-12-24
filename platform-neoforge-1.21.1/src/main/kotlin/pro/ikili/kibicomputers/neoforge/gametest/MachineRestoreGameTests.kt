@@ -4,11 +4,16 @@ import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
 import net.minecraft.gametest.framework.GameTest
 import net.minecraft.gametest.framework.GameTestHelper
+import net.minecraft.gametest.framework.GameTestInfo
+import net.minecraft.gametest.framework.GameTestListener
+import net.minecraft.gametest.framework.GameTestRunner
 import net.minecraft.gametest.framework.GameTestSequence
 import net.minecraft.nbt.CompoundTag
 import net.minecraft.server.level.FullChunkStatus
+import net.minecraft.server.level.TicketType
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.Items
+import net.minecraft.world.level.ChunkPos
 import net.minecraft.world.level.block.Blocks
 import net.neoforged.fml.ModList
 import net.neoforged.neoforge.gametest.GameTestHolder
@@ -1023,7 +1028,11 @@ object MachineRestoreGameTests {
     fun waitsForTheWriteAndRestoresTheReservedGeneration(helper: GameTestHelper) {
         val held = HeldRestore(helper)
         val be = held.be
-        held.hold().thenExecute {
+        // 知らせを書くのは順番待ちの tick なので、壁時計の余裕に頼らず、出るのを待つ。その後の数 tick で増えないことも見る
+        held.hold().thenWaitUntil {
+            val text = held.far.screen.text
+            helper.assertTrue(waitNotices(text) > 0, "the screen should show the notice: ${lines(text)}")
+        }.thenIdle(5).thenExecute {
             val text = held.far.screen.text
             helper.assertTrue(waitNotices(text) == 1, "the screen should show the notice once: ${lines(text)}")
             held.gate.close()
@@ -1084,11 +1093,65 @@ object MachineRestoreGameTests {
             helper.assertTrue(waitNotices(free.text) == 0, "a case that is not waiting should write nothing")
             waiting.computer.loadPoweredOn(true)
             helper.assertTrue(waiting.computer.beginRestore(), "a powered-on case should wait for a restore")
-            waiting.noticeWaitingForSave()
+            helper.assertTrue(waiting.noticeWaitingForSave(), "the notice should be delivered to the free screen")
             helper.assertTrue(waitNotices(free.text) == 1, "the free screen should show the notice: ${lines(free.text)}")
             helper.assertTrue(waitNotices(used.text) == 0, "the screen in use should be left alone: ${lines(used.text)}")
             running.pressPowerButton()
             for (pos in listOf(CASE, waitingPos)) removeCaseWithoutDrops(helper.level, helper.absolutePos(pos))
+        }.thenSucceed()
+    }
+
+    /** ケースのチャンクだけを FULL にするチケット（[waitNoticeDoesNotLoadTheNeighborChunk]） */
+    private val NOTICE_TICKET: TicketType<ChunkPos> =
+        TicketType.create("kibicomputers_save_notice_test", Comparator.comparingLong(ChunkPos::toLong))
+
+    /**
+     * 待っている知らせ（#1351）は、FULL でない隣のチャンクの画面には書かず、そのチャンクを読み込ませもしない。書けなかったことを返すので、
+     * 順番待ちが後でもう一度呼び、FULL になっていれば書く
+     */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = BOOT_TIMEOUT_TICKS)
+    fun waitNoticeDoesNotLoadTheNeighborChunk(helper: GameTestHelper) {
+        val level = helper.level
+        val cache = level.chunkSource
+        val chunk = FarChunks.reserve(helper)
+        // 距離 0 のチケット（段階 33）: ケースのチャンクは FULL で、隣は FULL でない
+        cache.addRegionTicket(NOTICE_TICKET, chunk, 0, chunk)
+        val release = { cache.removeRegionTicket(NOTICE_TICKET, chunk, 0, chunk) }
+        helper.testInfo.addListener(
+            object : GameTestListener {
+                override fun testStructureLoaded(info: GameTestInfo) {}
+
+                override fun testPassed(info: GameTestInfo, runner: GameTestRunner) = release()
+
+                override fun testFailed(info: GameTestInfo, runner: GameTestRunner) = release()
+
+                override fun testAddedForRerun(old: GameTestInfo, new: GameTestInfo, runner: GameTestRunner) {}
+            },
+        )
+        // ケースはチャンクの東の端、画面はその東（隣のチャンク）
+        val casePos = BlockPos(chunk.maxBlockX, 200, chunk.minBlockZ + 9)
+        val screenPos = casePos.east()
+        level.setBlock(casePos, KiBiBlocks.CASES.getValue(CaseTier.BASIC).get().defaultBlockState(), 3)
+        level.setBlock(screenPos, KiBiBlocks.SCREENS.getValue(ScreenTier.COLOR).get().defaultBlockState(), 3)
+        val be = level.getBlockEntity(casePos) as CaseBlockEntity
+        val screen = level.getBlockEntity(screenPos) as ScreenBlockEntity
+        installRequired(be)
+        // 置くための一時の読み込みが切れて、隣が FULL でなくなるのを待つ
+        helper.startSequence().thenWaitUntil {
+            helper.assertTrue(!level.isLoaded(screenPos), "the neighbor chunk should not be FULL")
+        }.thenExecute {
+            helper.assertTrue(level.isLoaded(casePos), "the case chunk should stay FULL")
+            be.computer.loadPoweredOn(true)
+            helper.assertTrue(be.computer.beginRestore(), "a powered-on case should wait for a restore")
+            helper.assertTrue(!be.noticeWaitingForSave(), "there should be no screen to write to")
+            helper.assertTrue(!level.isLoaded(screenPos), "the neighbor chunk should not be loaded by the notice")
+            helper.assertTrue(waitNotices(screen.text) == 0, "nothing should be written: ${lines(screen.text)}")
+            level.getChunk(screenPos)
+            helper.assertTrue(be.noticeWaitingForSave(), "the notice should be delivered once the neighbor is FULL")
+            helper.assertTrue(waitNotices(screen.text) == 1, "the screen should show the notice: ${lines(screen.text)}")
+            level.setBlock(screenPos, Blocks.AIR.defaultBlockState(), 3)
+            removeCaseWithoutDrops(level, casePos)
         }.thenSucceed()
     }
 

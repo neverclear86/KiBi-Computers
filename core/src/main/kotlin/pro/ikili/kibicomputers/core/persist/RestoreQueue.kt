@@ -15,8 +15,9 @@ import java.util.concurrent.TimeUnit
  * 書き込みの終わりは止まらずに確かめる（[MachineSaveStore.awaitRestorable] に 0 を渡す。`owner.bin` だけの書き込みは待たない。#585）ので、メインスレッドを止めない。
  * 書き込みを最も長く待つ台が [LONG_WAIT_NANOS] を超えたら、台数・最長の秒数・列が進んでいるかを WARNING に出す（[WAIT_WARNING_INTERVAL_NANOS] に1本まで）。
  *
- * 書き込みを [NOTICE_WAIT_NANOS] より長く待つ台は、[SlowWriteListener] に待ち 1 回につき 1 回だけ渡す（プレイヤーに待っていることを
- * 見せる口。#1351）。知らせは、始める順番・台数の枠に影響しない。
+ * 書き込みを [NOTICE_WAIT_NANOS] より長く待つ台は、[SlowWriteListener] に渡す（プレイヤーに待っていることを見せる口。#1351）。
+ * 知らせられたら待ち 1 回につき 1 回だけで、今は知らせる先がなければ、[NOTICE_RETRY_NANOS] より後にもう一度渡す。
+ * 知らせは、始める順番・台数の枠に影響しない。
  *
  * 始める処理（[Starter]。接続層）が投げても、ほかの台の開始は続ける（#785。ADR 0044 と同じ考え方）。投げた台は積み直さず、
  * 例外はログに出して捨てる。ログは列全体で、投げた場所ごとに最初の1回だけ WARNING とスタックトレースにし、同じ場所の繰り返しは
@@ -45,12 +46,18 @@ public class RestoreQueue<T : Any>(
 
     /** 書き込みの終わりを長く待つ台の知らせ（#1351） */
     public fun interface SlowWriteListener<T> {
-        /** [target] が書き込みの終わりを長く待っている（待ち 1 回につき 1 回。外して積み直したら、また 1 回） */
-        public fun onSlowWrite(target: T)
+        /**
+         * [target] が書き込みの終わりを長く待っている。知らせた（もう渡さなくてよい）なら `true`、今は知らせる先がないなら `false`
+         * （間を置いてもう一度渡す）。`true` を返すか投げた後は、外して積み直すまで渡さない
+         */
+        public fun onSlowWrite(target: T): Boolean
     }
 
     private class Entry(val id: UUID?, val since: Long) {
-        /** [slowWriteListener] に渡したか */
+        /** [slowWriteListener] に次に渡すのは、この時刻（[tick] の `nowNanos`）を過ぎてから */
+        var noticeAt = since + NOTICE_WAIT_NANOS
+
+        /** [slowWriteListener] に渡し終えたか */
         var noticed = false
     }
 
@@ -140,9 +147,8 @@ public class RestoreQueue<T : Any>(
         while (it.hasNext() && started < config.restoresPerTick) {
             val (target, entry) = it.next()
             if (store != null && isWriting(entry, store)) {
-                val waited = nowNanos - entry.since
-                longestWaitNanos = maxOf(longestWaitNanos, waited)
-                if (waited > NOTICE_WAIT_NANOS && !entry.noticed && slow.size < NOTICES_PER_TICK) slow += Found(target, entry)
+                longestWaitNanos = maxOf(longestWaitNanos, nowNanos - entry.since)
+                if (!entry.noticed && nowNanos - entry.noticeAt > 0 && slow.size < NOTICES_PER_TICK) slow += Found(target, entry)
                 continue
             }
             it.remove()
@@ -170,12 +176,12 @@ public class RestoreQueue<T : Any>(
             throw t
         }
         if (store != null && longestWaitNanos > LONG_WAIT_NANOS) reportLongWait(nowNanos, store)
-        noticeSlowWrites(slow)
+        noticeSlowWrites(nowNanos, slow)
         return started
     }
 
     /** [slow] の台を [slowWriteListener] に渡す。投げてもほかの台は続け、WARNING は [clear] までに 1 回だけ（致命的なエラーは投げる） */
-    private fun noticeSlowWrites(slow: List<Found<T>>) {
+    private fun noticeSlowWrites(nowNanos: Long, slow: List<Found<T>>) {
         val listener = slowWriteListener ?: return
         for (s in slow) {
             // 始める処理やほかの台の知らせが外した・積み直した
@@ -183,7 +189,10 @@ public class RestoreQueue<T : Any>(
             // 投げた台を tick ごとに繰り返さないように、先に印を立てる
             s.entry.noticed = true
             try {
-                listener.onSlowWrite(s.target)
+                if (!listener.onSlowWrite(s.target)) {
+                    s.entry.noticed = false
+                    s.entry.noticeAt = nowNanos + NOTICE_RETRY_NANOS
+                }
             } catch (t: Throwable) {
                 if (isFatal(t)) throw t
                 reportNoticeFailure(s.target, t)
@@ -393,7 +402,13 @@ public class RestoreQueue<T : Any>(
         /** 書き込みをこれより長く待つ台を知らせる（[noticeSlowWrites]。#1351） */
         private val NOTICE_WAIT_NANOS: Long = TimeUnit.SECONDS.toNanos(2)
 
-        /** 1 tick に知らせる台数の上限（多数の台がまとめて待つときに、画面への書き込みを 1 tick に集めない） */
+        /** 知らせる先がなかった台を、次に渡すまでの間 */
+        private val NOTICE_RETRY_NANOS: Long = TimeUnit.SECONDS.toNanos(2)
+
+        /**
+         * 1 tick に知らせる台数の上限（多数の台がまとめて待つときに、画面への書き込みを 1 tick に集めない）。渡し直す台もこの枠を使うが、
+         * [NOTICE_RETRY_NANOS] の間（20 TPS で 40 tick）に 2,560 台まで回るので、後ろの台も順が来る
+         */
         private const val NOTICES_PER_TICK = 64
 
         /** 数の WARNING の間（[reportFailureSummary]）。1分に1本まで */

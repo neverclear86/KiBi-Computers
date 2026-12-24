@@ -441,24 +441,31 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
     }
 
     /**
-     * 復元が、前の保存の書き込みの終わりを長く待っていることを隣の画面に書く（#1351。[ServerMachines] の順番待ちから、待ち 1 回につき
-     * 1 回）。待つ間は表示が RUNNING のまま画面が空なので、故障と思って電源を切ると状態を捨ててしまう。復元が終わって画面をつなぐと、
-     * 知らせは消える
+     * 復元が、前の保存の書き込みの終わりを長く待っていることを隣の画面に書く（#1351。[ServerMachines] の順番待ちから呼ぶ）。
+     * 待つ間は表示が RUNNING のまま画面が空なので、故障と思って電源を切ると状態を捨ててしまう。復元が終わって画面をつなぐと、知らせは消える。
+     * 順番を待っていて書ける画面がなければ `false`（順番待ちが間を置いてもう一度呼ぶ）
      */
-    internal fun noticeWaitingForSave() {
-        if (isRemoved || !computer.isRestorePending) return
-        writeNoticeOnFreeScreens(ComputerCase.WAITING_FOR_SAVE_NOTICE)
+    internal fun noticeWaitingForSave(): Boolean {
+        if (isRemoved || !computer.isRestorePending) return true
+        return writeNoticeOnFreeScreens(ComputerCase.WAITING_FOR_SAVE_NOTICE)
     }
 
-    /** 隣の、どのマシンにもつながっていない画面に [notice] を書く。隣のチャンクが FULL でなければ飛ばす（読み込ませない） */
-    private fun writeNoticeOnFreeScreens(notice: String) {
-        val level = level as? ServerLevel ?: return
+    /**
+     * 隣の、どのマシンにもつながっていない画面に [notice] を書く。隣のチャンクが FULL でなければ飛ばす（読み込ませない）。
+     * 1 枚でも書けば `true`
+     */
+    private fun writeNoticeOnFreeScreens(notice: String): Boolean {
+        val level = level as? ServerLevel ?: return false
+        var written = false
         for (direction in Direction.entries) {
             val pos = blockPos.relative(direction)
             if (!level.isLoaded(pos)) continue
             val screen = level.getBlockEntity(pos) as? ScreenBlockEntity ?: continue
-            if (screen.wiredTo == null) screen.display.writeNotice(notice)
+            if (screen.wiredTo != null) continue
+            screen.display.writeNotice(notice)
+            written = true
         }
+        return written
     }
 
     /**
