@@ -391,7 +391,10 @@ internal class MachineRestore(private val machine: Machine, private val request:
                 else -> throw cause
             }
         }
-        if (program != null) programs[key] = program
+        if (program != null) {
+            programs[key] = program
+            machine.reportFuelYieldRejection(program)
+        }
         advance()
         return true
     }

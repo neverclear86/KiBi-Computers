@@ -45,6 +45,7 @@ import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import pro.ikili.kibicomputers.core.kernel.wait.WaitSet
 import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
+import pro.ikili.kibicomputers.core.log.GuestLogLimiter
 import pro.ikili.kibicomputers.core.kernel.sched.MachineCpu
 import pro.ikili.kibicomputers.core.kernel.sched.RetainedCodeBudget
 import pro.ikili.kibicomputers.core.runtime.CostedHostFunction
@@ -244,8 +245,9 @@ internal class ProcessRunner(private val machine: Machine) {
         } finally {
             lock.unlock()
         }
-        LOG.log(System.Logger.Level.ERROR, message, rt.lastError)
-        releaseFailure?.let { LOG.log(System.Logger.Level.ERROR, "取り残された CPU を返せない（pid ${rt.pid}）", it) }
+        machine.reportGuestLog(GuestLogLimiter.Kind.LOCK_LEAK, rt.lastError ?: releaseFailure) {
+            "マシン ${machine.id} の$message" + (releaseFailure?.let { "。取り残された CPU を返せない: $it" } ?: "")
+        }
     }
 
     /**
@@ -2696,8 +2698,6 @@ internal class ProcessRunner(private val machine: Machine) {
         }
     }
 }
-
-private val LOG: System.Logger = System.getLogger("kibicomputers.kernel")
 
 private inline fun <T> java.util.concurrent.locks.ReentrantLock.withLockValue(block: () -> T): T {
     lock()

@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 
@@ -37,6 +38,15 @@ class ModuleStoreTest {
     fun `ハッシュの違うバイト列は書かない`() {
         val store = FileModuleStore(dir)
         assertThrows<IllegalArgumentException> { store.put(hash, "other".toByteArray()) }
+        assertFalse(store.contains(hash))
+    }
+
+    @Test
+    fun `書けなければIOExceptionを投げ、集合に入れない`() {
+        // 置き場の場所に普通のファイルがあるので、ディレクトリを作れない
+        val root = Files.writeString(dir.resolve("file"), "x")
+        val store = FileModuleStore(root)
+        repeat(2) { assertThrows<IOException> { store.put(hash, bytes) } }
         assertFalse(store.contains(hash))
     }
 

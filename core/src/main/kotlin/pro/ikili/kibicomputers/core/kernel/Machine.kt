@@ -89,6 +89,7 @@ import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import pro.ikili.kibicomputers.core.kernel.wait.WaitRegistry
 import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
+import pro.ikili.kibicomputers.core.log.GuestLogLimiter
 import pro.ikili.kibicomputers.core.machine.isFatal
 import pro.ikili.kibicomputers.core.kernel.process.BaseRef
 import pro.ikili.kibicomputers.core.kernel.process.MemoryBase
@@ -1181,6 +1182,25 @@ public class Machine private constructor(
         policy: CapturePolicy,
         deltaBase: DeltaBase? = null,
         fullSaveRule: FullSaveRule = FullSaveRule.DEFAULT,
+    ): CaptureAttempt<KernelStateCopy> {
+        // 写しの中で止めたプロセスのログは、カーネルロックを放してから、1 回の写しにつき 1 件にまとめて出す（#1198）
+        val unsaveable = ArrayList<String>()
+        val attempt = captureCopyAttempt(policy, deltaBase, fullSaveRule, unsaveable)
+        if (unsaveable.isNotEmpty()) {
+            reportGuestLog(GuestLogLimiter.Kind.UNSAVEABLE_PROCESS) {
+                val shown = unsaveable.joinToString("、", limit = LOGGED_UNSAVEABLE, truncated = "ほか ${unsaveable.size - LOGGED_UNSAVEABLE} 個")
+                "マシン $id のプロセス ${unsaveable.size} 個は保存できないので、保存データの中では止める: $shown"
+            }
+        }
+        return attempt
+    }
+
+    /** [captureCopyAttempt] の本体。保存できないので写しの中で止めたプロセスの pid と理由を [unsaveable] に足す（ログは出さない） */
+    private fun captureCopyAttempt(
+        policy: CapturePolicy,
+        deltaBase: DeltaBase?,
+        fullSaveRule: FullSaveRule,
+        unsaveable: MutableList<String>,
     ): CaptureAttempt<KernelStateCopy> = lock.withLockValue {
         // 復元の途中（知らせが返るまで）・冷えた起動待ちは写さない（表が空か、入れたばかりで、前の世代を残す。#85、#589）
         // CRASHED の台は写さない（#698）。ケースが知らせを受けて外すまでの間に呼ばれうる。CRASHED は抜けないので、ここで見れば足りる
@@ -1207,7 +1227,7 @@ public class Machine private constructor(
                     SaveReadiness.UNSAVEABLE -> copy.killInCopy(process.pid)
                     SaveReadiness.TRANSIENT -> if (policy == CapturePolicy.KILL_TRANSIENT) copy.killInCopy(process.pid)
                     SaveReadiness.READY -> captureBlockerLocked(process)?.let {
-                        LOG.log(System.Logger.Level.WARNING, "マシン $id の pid ${process.pid} は保存できないので、保存データの中では止める: $it")
+                        unsaveable += "pid ${process.pid}（$it）"
                         copy.killInCopy(process.pid)
                     }
                 }
@@ -1222,7 +1242,7 @@ public class Machine private constructor(
         copy.deltaBase = if (full) null else deltaBase
         copy.onCommitted = { c, id, generation -> commitCapture(c, id, generation) }
         // ② 理由が NONE のときだけ中身を取る（NONE でなければ、待機点にいないプロセスのインスタンスを読まない。#82 の 12.）
-        if (copy.coldBootReason == ColdBootReason.NONE) captureContentLocked(copy)
+        if (copy.coldBootReason == ColdBootReason.NONE) captureContentLocked(copy, unsaveable)
         // 写しの中で殺したプロセスは基準なし（古い基準を残さない。#83）
         for (pid in copy.killedPids) runtimes[pid]?.memoryBase = MemoryBase.None
         // ③ ②で init を殺して冷えた起動になったら、取った中身を捨てる。この写しで読み取り専用に戻したプロセスは基準なしに戻す
@@ -1314,9 +1334,9 @@ public class Machine private constructor(
 
     /**
      * 写しの中身を取る（#82 の 11. ②。カーネルロックの中）: 生きているプロセスのホスト側の処理の待ちを外し、ABI 層の写しを取り
-     * （取れなければ写しの中で殺す）、`/tmp` の写しと、開いたファイルの FS の中のパスを取る
+     * （取れなければ写しの中で殺し、pid と理由を [unsaveable] に足す）、`/tmp` の写しと、開いたファイルの FS の中のパスを取る
      */
-    private fun captureContentLocked(copy: KernelStateCopy) {
+    private fun captureContentLocked(copy: KernelStateCopy, unsaveable: MutableList<String>) {
         val live = kernel.processes.all().filter { copy.processes[it.pid]?.state?.isTerminal == false }.map { it.pid }
         for (pid in live) copy.dropHostWaitsInCopy(pid)
         for (pid in live) {
@@ -1336,18 +1356,19 @@ public class Machine private constructor(
                 instance.tracksChanges -> StateCaptureMode.FULL_AND_TRACK
                 else -> StateCaptureMode.FULL
             }
+            var failure: Exception? = null
             val payload = if (rt == null || driver == null) {
                 null
             } else {
                 try {
                     driver.capturePayload(rt, mode)
                 } catch (e: Exception) {
-                    LOG.log(System.Logger.Level.WARNING, "マシン $id の pid $pid の状態を取り出せない: $e")
+                    failure = e
                     null
                 }
             }
             if (payload == null || driver == null) {
-                LOG.log(System.Logger.Level.WARNING, "マシン $id の pid $pid は保存できないので、保存データの中では止める")
+                unsaveable += "pid $pid（状態を取り出せない${failure?.let { ": $it" } ?: ""}）"
                 copy.killInCopy(pid)
                 if (copy.coldBootReason != ColdBootReason.NONE) return
             } else {
@@ -2208,10 +2229,37 @@ public class Machine private constructor(
         val hash = program.moduleSource.originalHash
         try {
             store.put(hash, original)
-        } catch (e: RuntimeException) {
-            LOG.log(System.Logger.Level.WARNING, "モジュールを置き場に書けない: $e")
+        } catch (e: Exception) {
+            reportGuestLog(GuestLogLimiter.Kind.MODULE_STORE) {
+                "マシン $id が実行するモジュール ${program.moduleSource.originalHex} を置き場に書けない（このモジュールのプロセスは保存できない）: $e"
+            }
         }
     }
+
+    /**
+     * [program] が燃料切れを待ち点にできないもの（段2。[Program.fuelYieldRejection]）なら、段1を断った理由をログに出す（#396・#803）。
+     * 燃料待ちの間スレッドを持ち続ける（台数が多いとスレッドを使う）ので、運用の側から気付けるようにする。同じプログラムは
+     * サーバー全体で 1 回だけ（[MachineScheduler.fuelYieldRejected]）。読み込みは台をまたいで共有するので、読み込みの層でなく、
+     * 読み込んだものを使う側（`exec` と復元）が、カーネルロックの外で呼ぶ（#1198）
+     */
+    internal fun reportFuelYieldRejection(program: Program) {
+        val reason = program.fuelYieldRejection ?: return
+        if (!scheduler.fuelYieldRejected.add(program.hash)) return
+        reportGuestLog(GuestLogLimiter.Kind.FUEL_YIELD_REJECTED) {
+            if (program.component != null) {
+                "マシン $id の WASM コンポーネント ${program.hash} には燃料切れを待ち点にできない core モジュールがあるので、その中で燃料を待つ間はスレッドを持つ: $reason"
+            } else {
+                "マシン $id の WASM モジュール ${program.hash} は燃料切れを待ち点にできないので、燃料を待つ間スレッドを持つ（入力待ちだけを待ち点にした）: $reason"
+            }
+        }
+    }
+
+    /** この台のログの出どころ（詳しい行をもう出した種類を持つ。#1198。保存しない） */
+    private val guestLogSource = GuestLogLimiter.Source(id)
+
+    /** ゲストの操作がきっかけのログを、間引いて出す（#1198。[GuestLogLimiter]）。カーネルロックの外で呼ぶ */
+    internal fun reportGuestLog(kind: GuestLogLimiter.Kind, thrown: Throwable? = null, message: () -> String) =
+        scheduler.guestLogs.report(guestLogSource, kind, scheduler.now, thrown, message)
 
     /**
      * [exec] の後半（#358）: 終わった読み込み [pending] からドライバーとプロセスを作る。読み込みの失敗は errno にして投げる
@@ -2220,8 +2268,7 @@ public class Machine private constructor(
      */
     @Throws(FsException::class)
     internal fun finishExec(pending: PendingExec, asInit: Boolean = false): Int {
-        val program = loadedProgram(pending)
-        storeModule(program)
+        val program = usableProgram(pending)
         val driver = pending.drivers.create(program)
         return spawn(program, driver, pending.options.copy(args = pending.args), pending.parentPid, asInit)
     }
@@ -2229,10 +2276,16 @@ public class Machine private constructor(
     /** [finishExec] と同じだが、子のハンドルを親の fd 表に入れて返す（[spawnWithHandle]。#74） */
     @Throws(FsException::class)
     internal fun finishExecWithHandle(pending: PendingExec, place: HandlePlacement? = null): ProcessHandle {
-        val program = loadedProgram(pending)
-        storeModule(program)
+        val program = usableProgram(pending)
         val driver = pending.drivers.create(program)
         return spawnWithHandle(program, driver, pending.options.copy(args = pending.args), pending.parentPid, place)
+    }
+
+    /** [loadedProgram] に、プロセスを作る前にすること（燃料切れの断りのログと、置き場への書き込み）を足したもの */
+    @Throws(FsException::class)
+    private fun usableProgram(pending: PendingExec): Program = loadedProgram(pending).also {
+        reportFuelYieldRejection(it)
+        storeModule(it)
     }
 
     /**
@@ -3660,7 +3713,7 @@ public class Machine private constructor(
                 canMountLocked = { canMountClaimLocked(claim) },
             )
         } catch (e: RuntimeException) {
-            LOG.log(System.Logger.Level.WARNING, "マシン $id のディスク ${claim.diskId} を自動マウントできない: $e")
+            reportGuestLog(GuestLogLimiter.Kind.AUTO_MOUNT) { "マシン $id のディスク ${claim.diskId} を自動マウントできない: $e" }
             result = MntResult.FAILED
         } finally {
             lock.withLockValue {
@@ -4577,6 +4630,9 @@ public class Machine private constructor(
 
         /** 保存まわりの警告を出す口（#82） */
         private val LOG: System.Logger = System.getLogger("kibicomputers.machine")
+
+        /** 保存できないプロセスのログに並べる数（ほかは個数だけ） */
+        private const val LOGGED_UNSAVEABLE: Int = 4
 
         /** 親のないゾンビを刈り取り始める、表の大きさの `maxProcesses` に対する倍率（仮の値。確定は #251） */
         private const val ORPHAN_ZOMBIE_TABLE_FACTOR: Int = 2

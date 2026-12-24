@@ -66,8 +66,6 @@ internal class LoadedComponent(
  * 中の core モジュールの読み込みとリンクは `ComponentProgram`（#263）。
  */
 internal object ComponentLoader {
-    private val LOG: System.Logger = System.getLogger("kibicomputers.component")
-
     /**
      * [bytes] を読み込んで検証する。
      *
@@ -166,7 +164,7 @@ internal object ComponentLoader {
     private inline fun <T> validator(block: () -> T): T = try {
         block()
     } catch (e: LinkageError) {
-        LOG.log(System.Logger.Level.ERROR, "コンポーネントの検証器（wasm-tools）を動かせない（クラスの読み込み）", e)
+        ValidatorFailureLog.SHARED.report(ValidatorFailureLog.Phase.CLASS_LOADING, e)
         throw WasmLoadException("コンポーネントの検証器を動かせない（内部の失敗。クラスの読み込み）: $e", e)
     }
 }

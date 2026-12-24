@@ -1,5 +1,6 @@
 package pro.ikili.kibicomputers.core.runtime.component.link
 
+import pro.ikili.kibicomputers.core.log.RecentKeys
 import pro.ikili.kibicomputers.core.runtime.Instrumentation
 import pro.ikili.kibicomputers.core.runtime.InterpreterUse
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
@@ -99,7 +100,7 @@ internal class ComponentProgram private constructor(
          * カーネルが `LinkedComponent.requestUnwind` を通して全インスタンスの状態を同時に変える（#803。ADR 0757 の「燃料切れの待ち点」）。
          * 段1は止まりうる関数の判定を変えない（`kibi.fuel` は止まりうる import に入れない。[ComponentAsyncify] の結果をそのまま使う）ので、
          * 段1を断られたモジュールが混ざっても、待機点型（`WAIT_POINT`）で動けるかは変わらない。段2に落ちたモジュールがあれば、
-         * 段1を断った理由をログに出す（同じコンポーネントでは 1 回だけ。[FuelYieldRejectionLog]）。
+         * 段1を断った理由を [fuelYieldRejection] に残す（使う側の `Machine` がログに出す）。
          *
          * core モジュールは、コンポーネントの中の元のバイト列（を書き換えたもの）を Endive に渡す（書き換えの前に Endive のパーサーが
          * 元のバイト列を読んで検証する）。wasm-tools の検証は関数の本体を除いた写しにしか当てていない（#262）ので、本体の検証、
@@ -178,7 +179,6 @@ internal class ComponentProgram private constructor(
                 if (r.bytes != null) {
                     yielded = r.fuelYield
                     yieldRejection = r.fuelYieldRejection
-                    yieldRejection?.let { FuelYieldRejectionLog.report(loaded.sha256, it) }
                 }
                 r.bytes ?: injected
             } else {
@@ -277,58 +277,23 @@ internal class ComponentProgram private constructor(
 }
 
 /**
- * 同じコンポーネント（元のバイト列の SHA-256）につき 1 回だけ出すログ（[WaitPointRejectionLog]・[FuelYieldRejectionLog]）。
- * 読み込みは `ProgramCache` で共有するので普通は 1 回だが、キャッシュから外れて読み込み直したときにも出さないように、
- * 出したものを最近の [MAX_REMEMBERED] 個まで覚えておく（ログごとに別に覚える）。
- *
- * スレッド: どのスレッドから呼んでもよい（読み込みのスレッドから呼ぶ）。
- */
-internal abstract class ComponentOnceLog {
-    private val reported = object : LinkedHashMap<String, Unit>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Unit>?): Boolean = size > MAX_REMEMBERED
-    }
-
-    /** 出す文。[key] はコンポーネントの SHA-256 の 16 進 */
-    protected abstract fun message(key: String, reason: String): String
-
-    /** [sha256] のコンポーネントの理由 [reason] をログに出す。同じコンポーネントでもう出していれば出さずに `false` */
-    fun report(sha256: ByteArray, reason: String): Boolean {
-        val key = sha256.joinToString("") { "%02x".format(it.toInt() and 0xff) }
-        val first = synchronized(reported) { reported.put(key, Unit) == null }
-        if (first) LOG.log(System.Logger.Level.INFO, message(key, reason))
-        return first
-    }
-
-    companion object {
-        /** 覚えておくコンポーネントの数の上限（あふれたら、最も前に出したものから忘れる） */
-        const val MAX_REMEMBERED: Int = 1024
-
-        private val LOG: System.Logger = System.getLogger("kibicomputers.kernel")
-    }
-}
-
-/**
  * コンポーネントを待機点に変換できなかった（[ComponentProgram.waitPointRejection]）ときの、理由のログ（#757）。
  * `requireWaitPoints` で読む `exec` の道（#844）では断るので出さない。直接の読み込み（テストなど）の道だけで出る。
  *
  * 変換できなかったコンポーネントは `BLOCKING`（テスト専用。#1182）で動き、待つ間スレッドを持つ。スレッドはブロッキング型の枠
  * （`MachineConfig.maxBlockingProcesses`・`SchedulerConfig.maxBlockingProcesses`。ADR 0263）に数えられ、超えると子の `spawn` が `NFILE` になるので、
- * 原因（どの core モジュールの、どの関数か）を追えるように出す。同じコンポーネントでは 1 回だけ出す（[ComponentOnceLog]）
+ * 原因（どの core モジュールの、どの関数か）を追えるように出す。同じコンポーネント（元のバイト列の SHA-256）では 1 回だけ出す
  */
-internal object WaitPointRejectionLog : ComponentOnceLog() {
-    override fun message(key: String, reason: String): String =
-        "WASM コンポーネント $key は待機点に変換できないので、待つ間スレッドを持つ（スレッドを持つ待ちの枠に数える）: $reason"
-}
+internal object WaitPointRejectionLog {
+    private val LOG: System.Logger = System.getLogger("kibicomputers.kernel")
 
-/**
- * コンポーネントの core モジュールで燃料切れを待ち点にできなかった（段2に落ちた。[ComponentProgram.fuelYieldRejection]）ときの、
- * 理由のログ（#803。p1 の `pro.ikili.kibicomputers.core.kernel.process.FuelYieldRejectionLog` に当たる）。
- * [WaitPointRejectionLog]（`BLOCKING` に落ちた理由）とは別に出す。
- *
- * 段2に落ちたモジュールの中で燃料が尽きると、待機点型のプロセスでも燃料を待つ間スレッドを持つ（ブロッキング型の枠には数えない。
- * 決まりは ADR 1182）ので、運用の側から原因を追えるように出す。同じコンポーネントでは 1 回だけ出す（[ComponentOnceLog]）
- */
-internal object FuelYieldRejectionLog : ComponentOnceLog() {
-    override fun message(key: String, reason: String): String =
-        "WASM コンポーネント $key には燃料切れを待ち点にできない core モジュールがあるので、その中で燃料を待つ間はスレッドを持つ: $reason"
+    private val reported = RecentKeys<String>()
+
+    /** [sha256] のコンポーネントの理由 [reason] をログに出す。同じコンポーネントでもう出していれば出さずに `false` */
+    fun report(sha256: ByteArray, reason: String): Boolean {
+        val key = sha256.joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        if (!reported.add(key)) return false
+        LOG.log(System.Logger.Level.INFO, "WASM コンポーネント $key は待機点に変換できないので、待つ間スレッドを持つ（スレッドを持つ待ちの枠に数える）: $reason")
+        return true
+    }
 }

@@ -33,8 +33,10 @@ import java.util.concurrent.ConcurrentHashMap
 public interface ModuleStore {
     /**
      * 元のバイト列 [bytes]（SHA-256 が [sha256]）を置く。書けた、または既にあって中身を確かめられたら `true`（集合に入る）。
-     * 書けなければ `false`（ログに出す）。[bytes] のハッシュが [sha256] と違えば [IllegalArgumentException]
+     * 置き場がなければ `false`。書けなければ [IOException]（ログは、どの台のものかが分かる呼ぶ側が、間引いて出す。#1198）。
+     * [bytes] のハッシュが [sha256] と違えば [IllegalArgumentException]
      */
+    @Throws(IOException::class)
     public fun put(sha256: ByteArray, bytes: ByteArray): Boolean
 
     /** [sha256] のモジュールがあるか（メモリの集合だけを引く。ファイルを触らない） */
@@ -124,6 +126,7 @@ public class FileModuleStore(private val root: Path) : ModuleStore {
         }
     }
 
+    @Throws(IOException::class)
     override fun put(sha256: ByteArray, bytes: ByteArray): Boolean {
         val hex = ModuleStore.hex(sha256)
         // 使ったことを先に記す（掃除は「消す印 → touched を見る」の順。こちらは「touched → 消す印 → verified」の順に見る。#564）
@@ -142,9 +145,6 @@ public class FileModuleStore(private val root: Path) : ModuleStore {
                     interrupted = true
                 }
             }
-        } catch (e: IOException) {
-            LOG.log(System.Logger.Level.WARNING, "モジュール $hex を置き場 $root に書けない（このモジュールのプロセスは保存できない）: $e")
-            return false
         } finally {
             if (interrupted) Thread.currentThread().interrupt()
         }

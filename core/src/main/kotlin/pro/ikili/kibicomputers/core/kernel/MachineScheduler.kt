@@ -3,7 +3,10 @@ package pro.ikili.kibicomputers.core.kernel
 import org.jetbrains.annotations.ApiStatus
 import pro.ikili.kibicomputers.core.device.DeviceFailureLog
 import pro.ikili.kibicomputers.core.kernel.process.ProcessRuntime
+import pro.ikili.kibicomputers.core.log.GuestLogLimiter
+import pro.ikili.kibicomputers.core.log.RecentKeys
 import pro.ikili.kibicomputers.core.persist.ModuleStore
+import pro.ikili.kibicomputers.core.kernel.process.ModuleHash
 import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.kernel.process.PendingBytesLimits
 import pro.ikili.kibicomputers.core.kernel.process.ProgramCache
@@ -135,6 +138,12 @@ public class MachineScheduler private constructor(
 
     /** デバイスのメソッドの失敗（internal error）のログ。スケジューラ全体で間引く（#679） */
     internal val deviceFailureLog = DeviceFailureLog()
+
+    /** ゲストの操作がきっかけのログ。台ごとと、スケジューラ全体の上限で間引く（#1198） */
+    internal val guestLogs = GuestLogLimiter()
+
+    /** 燃料切れを待ち点にできないことを、もう知らせたプログラム（`Machine.reportFuelYieldRejection`） */
+    internal val fuelYieldRejected = RecentKeys<ModuleHash>()
 
     /** 期限の tick に起こすマシン（[wakeAtTick]。今はゲストの再起動の待ちだけ。#635）。期限の早い順。[wakeLock] の中で触る */
     private val wakeQueue = PriorityQueue<TickWake>(compareBy<TickWake> { it.tick }.thenBy { it.seq })
@@ -590,6 +599,8 @@ public class MachineScheduler private constructor(
         dispatcher.signal()
         // 間引いたデバイスの失敗の要約（時が来ていなければ AtomicLong を1回読むだけ。#679）
         deviceFailureLog.tick(now)
+        // 間引いたゲストのログの要約（時が来ていなければ volatile を1回読むだけ。#1198）
+        guestLogs.tick(now)
         // 許可を持ったままワーカーに渡せなかった step を渡し直し、続いていれば要約を出す（取り残しがなければ volatile などを読むだけ。#870）
         permits.tick(now)
         val batch = ArrayList<Machine>()
@@ -751,6 +762,7 @@ public class MachineScheduler private constructor(
         dispatcher.close()
         // 最後の要約の後に数えた、デバイスのメソッドの失敗の繰り返しを出す（#679）
         deviceFailureLog.flushPending()
+        guestLogs.flushPending()
         timerService.close()
         workers.shutdown()
         bootExecutor.shutdown()

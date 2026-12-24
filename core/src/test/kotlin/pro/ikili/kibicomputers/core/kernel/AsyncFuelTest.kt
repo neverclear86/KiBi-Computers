@@ -14,7 +14,6 @@ import pro.ikili.kibicomputers.core.kernel.io.ReadResult
 import pro.ikili.kibicomputers.core.kernel.obj.HandleRights
 import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
 import pro.ikili.kibicomputers.core.kernel.process.FUEL_OVERDRAFT_LIMIT
-import pro.ikili.kibicomputers.core.kernel.process.FuelYieldRejectionLog
 import pro.ikili.kibicomputers.core.kernel.process.KillSignal
 import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
@@ -25,6 +24,8 @@ import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.persist.SaveReadiness
+import pro.ikili.kibicomputers.core.log.GuestLogLimiter
+import pro.ikili.kibicomputers.core.log.LogRecorder
 import pro.ikili.kibicomputers.core.runtime.WasmBinary
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelCosts
@@ -1041,7 +1042,7 @@ class AsyncFuelTest {
      * その中の SIMD の命令の型を追えずに断られる。段2では、loop の中に待ち点がないので変換できる
      * （#425 の前は、引数を持つブロックで断られる形にしていた。今は引数を持つブロックは変換できる）
      */
-    private fun fallbackModule(n: Int): ByteArray {
+    private fun fallbackModule(n: Int, exportName: String? = null): ByteArray {
         val i32 = WasmBinary.I32
         val b = WasmBinary()
         val poll = b.importFunc("wasi_snapshot_preview1", "poll_oneoff", listOf(i32, i32, i32, i32), listOf(i32))
@@ -1052,7 +1053,9 @@ class AsyncFuelTest {
             0x02, 0x40, 0x03, 0x40, simd, 0x20, 0, 0x45, 0x0D, 1, 0x20, 0, 0x41, 1, 0x6B, 0x21, 0, 0x0C, 0, 0x0B, 0x0B, // 0 になるまで減らす loop
             0x41, 0, 0x04, 0x40, 0x41, 0, 0x41, 0, 0x41, 0, 0x41, 0, 0x10, poll, 0x1A, 0x0B, // (if (i32.const 0) (drop (call poll_oneoff ...)))
         )
-        b.exportFunc("_start", b.func(emptyList(), emptyList(), body, locals = listOf(i32)))
+        val start = b.func(emptyList(), emptyList(), body, locals = listOf(i32))
+        exportName?.let { b.exportFunc(it, start) }
+        b.exportFunc("_start", start)
         return b.build()
     }
 
@@ -1073,8 +1076,8 @@ class AsyncFuelTest {
             assertNotNull(program.fuelYieldRejection)
             val reason = program.fuelYieldRejection!!
             assertTrue(reason.contains("SIMD"), reason)
-            // 読み込んだときに、理由をもうログに出している（同じモジュールではもう出さない）
-            assertFalse(FuelYieldRejectionLog.report(program.hash, reason))
+            // exec のときに、理由をもうログに出している（同じモジュールではもう出さない）
+            assertFalse(h.scheduler.fuelYieldRejected.add(program.hash))
             // 最初の燃料をこの tick で渡し、使い切って待つところまで tick を進めずに待つ（tick が進むと、待たずに譲って済むことがある）。
             // 200 ms 待っても来なければ、燃料待ちで止まっているとして、1 回だけ tick を進める
             h.scheduler.tick()
@@ -1151,18 +1154,33 @@ class AsyncFuelTest {
     }
 
     @Test
-    fun `段1を断った理由のログは、同じモジュールで1回だけ出す`() {
-        val bytes = fallbackModule(123_457)
-        val hash = Program.loadMetered(EndiveRuntime(), bytes, waitImports = WasiP1.WAIT_IMPORTS).hash
-        // 1回目の読み込みで出した。読み込み直しても、もう出さない
-        assertFalse(FuelYieldRejectionLog.report(hash, "x"))
-        val again = Program.loadMetered(EndiveRuntime(), bytes, waitImports = WasiP1.WAIT_IMPORTS)
-        assertEquals(hash, again.hash)
-        assertFalse(FuelYieldRejectionLog.report(hash, "x"))
-        // 段1で変換できたモジュールは出さない
-        val yielded = Program.loadMetered(EndiveRuntime(), resource("fuel-spin-wasi.wasm"), waitImports = WasiP1.WAIT_IMPORTS)
-        assertTrue(yielded.fuelYield)
-        assertTrue(FuelYieldRejectionLog.report(yielded.hash, "テストから"))
+    fun `#1198 段1を断った理由のログは、中身を変えて何度execしても1台で1行だけで、残りは要約に数える`() = timeout(limit) {
+        LogRecorder.capture("kibicomputers.guest").use { log ->
+            Harness(execRuntime = EndiveRuntime()).use { h ->
+                val m = h.machine(fuelPerTick = 50_000)
+                m.installBin("fallback", resource("fuel-spin-wasi.wasm"))
+                val stdio = StdioSpec(StdioSource.Closed, StdioSource.Closed, StdioSource.Closed)
+                fun exec() = m.exec("/bin/fallback", KernelDrivers.DEFAULT, SpawnOptions(args = listOf("fallback"), stdio = stdio))
+                // 段1で変換できたモジュールは出さない
+                assertTrue(m.rt(exec()).program.fuelYield)
+                assertEquals(emptyList<String>(), log.messages())
+                // export の名前に改行と巨大な名前を入れても、1行で決まった長さに収まる
+                val hostile = "x\n[Server thread/INFO]: fake\n" + "y".repeat(20_000)
+                for (n in 1..5) {
+                    m.put("/bin/fallback", fallbackModule(n, hostile))
+                    // 同じモジュールの 2 回目は、要約にも数えない
+                    repeat(2) { exec() }
+                }
+                val first = log.messages().single()
+                assertTrue(first.contains("マシン ${m.id} の WASM モジュール"), first)
+                assertFalse(first.contains('\n'), first)
+                assertTrue(first.length < GuestLogLimiter.MAX_MESSAGE_CHARS + 100, "${first.length} 文字")
+                h.scheduler.guestLogs.flushPending()
+                val lines = log.messages()
+                assertEquals(2, lines.size, "$lines")
+                assertTrue(lines[1].contains("燃料切れを待ち点にできないプログラム 4 回"), lines[1])
+            }
+        }
     }
 
     @Test
