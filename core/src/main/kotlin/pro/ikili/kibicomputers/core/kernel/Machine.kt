@@ -1129,8 +1129,10 @@ public class Machine private constructor(
      * - 状態が [MachineState.CRASHED] なら、どちらの方針でも `null`（#698。壊れた台は保存しない。後段の失敗の不変条件の崩れた表
      *   （[endUnadoptedRestoredProcessesLocked]）も写さない）。断るときは取り出しの番号・差分の基準に触らない
      * - [CapturePolicy.SKIP_IF_TRANSIENT] で [SaveReadiness.TRANSIENT] なら `null`（自動保存は前の世代を残す）
-     * - そうでなければ必ず写しを返す。`UNSAVEABLE` のプロセス（[CapturePolicy.KILL_TRANSIENT] なら `TRANSIENT` のものも）は、
-     *   写しの中でだけ `SIGKILL` で殺し、殺した pid を記録する
+     * - [CapturePolicy.SKIP_IF_TRANSIENT] で init が `UNSAVEABLE` なら `null`（#1274。写しの中で init を殺すと、自動保存の周期ごとに
+     *   冷えた起動の世代を書くだけになる）。判定が READY でも中身を取れないと分かる init（[captureBlockerLocked]）も同じ
+     * - そうでなければ必ず写しを返す。`UNSAVEABLE` のプロセスと、中身を取れないプロセス（[CapturePolicy.KILL_TRANSIENT] なら
+     *   `TRANSIENT` のものも）は、写しの中でだけ `SIGKILL` で殺し、殺した pid を記録する
      * - マシン全体が TRANSIENT（起動中・再起動の待ち）で [CapturePolicy.KILL_TRANSIENT] なら、殺さずにそのまま写し、
      *   冷えた起動の理由（[ColdBootReason.REBOOT_PENDING]、なければ [ColdBootReason.BOOTING]）を立てる
      *
@@ -1150,7 +1152,8 @@ public class Machine private constructor(
 
     /**
      * [captureSnapshot] と同じ取り出しで、断った理由を分けて返す（#1098）。[CapturePolicy.SKIP_IF_TRANSIENT] でカーネルロックの中の判定が
-     * TRANSIENT だったときだけ [CaptureAttempt.Transient]（待てば写せる）。復元の途中・冷えた起動待ち・CRASHED は
+     * TRANSIENT だったときだけ [CaptureAttempt.Transient]（待てば写せる）。復元の途中・冷えた起動待ち・CRASHED・
+     * [CapturePolicy.SKIP_IF_TRANSIENT] で init が保存できない（UNSAVEABLE か、中身を取れないと分かる。#1274）は
      * [CaptureAttempt.Declined]（待っても写せない）。断った取り出しは何も変えない
      */
     @JvmOverloads
@@ -1183,9 +1186,11 @@ public class Machine private constructor(
         // CRASHED の台は写さない（#698）。ケースが知らせを受けて外すまでの間に呼ばれうる。CRASHED は抜けないので、ここで見れば足りる
         if (restoreTransient || stateValue == MachineState.CRASHED) return@withLockValue CaptureAttempt.Declined
         val wholeTransient = bootingValue || rebootRequested || rebootNotified
-        // 待てば写せる断りは、この判定の1か所だけ（#1098。ロックの外で判定を読み直して決めない）
-        if (policy == CapturePolicy.SKIP_IF_TRANSIENT && saveReadinessLocked() == SaveReadiness.TRANSIENT) {
-            return@withLockValue CaptureAttempt.Transient
+        if (policy == CapturePolicy.SKIP_IF_TRANSIENT) {
+            // 待てば写せる断りは、この判定の1か所だけ（#1098。ロックの外で判定を読み直して決めない）
+            if (saveReadinessLocked() == SaveReadiness.TRANSIENT) return@withLockValue CaptureAttempt.Transient
+            // 自動保存は、init が保存できない台を写さない（#1274）。待っても変わらないので Declined
+            if (isInitUnsaveableLocked()) return@withLockValue CaptureAttempt.Declined
         }
         val hostWaits = HashMap<Int, IntArray>()
         for ((pid, rt) in runtimes) if (rt.hostWaits.isNotEmpty()) hostWaits[pid] = rt.hostWaits.keys.toIntArray()
@@ -1195,19 +1200,23 @@ public class Machine private constructor(
         if (wholeTransient) {
             copy.markColdBoot(if (rebootRequested || rebootNotified) ColdBootReason.REBOOT_PENDING else ColdBootReason.BOOTING)
         } else {
-            // ① #81 の判定（静的に保存できないものを含む）で殺す
+            // ① #81 の判定（静的に保存できないものを含む）と、待機点でも中身を取れないと分かるもの（[captureBlockerLocked]）で殺す。
+            // 全体か差分かを決める前に、落とすプロセスをそろえる（#1274）
             for (process in kernel.processes.all()) {
                 when (processReadinessLocked(process)) {
                     SaveReadiness.UNSAVEABLE -> copy.killInCopy(process.pid)
                     SaveReadiness.TRANSIENT -> if (policy == CapturePolicy.KILL_TRANSIENT) copy.killInCopy(process.pid)
-                    SaveReadiness.READY -> {}
+                    SaveReadiness.READY -> captureBlockerLocked(process)?.let {
+                        LOG.log(System.Logger.Level.WARNING, "マシン $id の pid ${process.pid} は保存できないので、保存データの中では止める: $it")
+                        copy.killInCopy(process.pid)
+                    }
                 }
             }
         }
         // 全体か差分かを決める（#83）
         val token = ++captureToken
         val full = deltaBase == null ||
-            changedChunksLocked(BaseRef(deltaBase.id, deltaBase.generation)).let { fullSaveRule.isFull(it.changed, it.total, it.unbased) }
+            changedChunksLocked(BaseRef(deltaBase.id, deltaBase.generation), copy.killedPids).let { fullSaveRule.isFull(it.changed, it.total, it.unbased) }
         copy.token = token
         copy.fullSave = full
         copy.deltaBase = if (full) null else deltaBase
@@ -1228,18 +1237,39 @@ public class Machine private constructor(
         CaptureAttempt.Captured(copy)
     }
 
+    /** init がいて、待っても保存できない（[SaveReadiness.UNSAVEABLE] か、[captureBlockerLocked]）か */
+    private fun isInitUnsaveableLocked(): Boolean {
+        val init = kernel.processes[kernel.initPid] ?: return false
+        return when (processReadinessLocked(init)) {
+            SaveReadiness.UNSAVEABLE -> true
+            SaveReadiness.READY -> captureBlockerLocked(init) != null
+            SaveReadiness.TRANSIENT -> false
+        }
+    }
+
+    /**
+     * 判定が [SaveReadiness.READY] のプロセスでも、中身を取れないと状態を写さずに分かる理由
+     * （[SnapshotCapableDriver.captureBlocker]。GC の参照を持つ p1 など。#1274）。分からなければ `null`
+     */
+    private fun captureBlockerLocked(process: Process): String? {
+        if (process.state.isTerminal) return null
+        val rt = runtimes[process.pid] ?: return null
+        return (rt.driver as? SnapshotCapableDriver)?.captureBlocker(rt)
+    }
+
     /**
      * 差分の写しで書く量（#83、#668）: 生きているプロセスのうち、[ref] を基準にしているものは変わった区画、ほかは書き換えた区画すべてを
      * 「変わった量」、全プロセスの書き換えた区画を「全体の量」とする。区画を数えられないプロセスは毎回全体の形なので数えない。
      * 基準に入っていない（区画を数えられる）プロセスの書き換えた区画の合計は「基準なし」として別に持つ（下限は効かない。[FullSaveRule]）。
+     * [excluded]（この写しで落とすプロセス）は書かないので、どの量にも数えない（#1274。毎回基準なしになるので、数えると毎周期が全体になりうる）。
      * 区画の表をなめるのはプロセスごとに1回（[FullSaveRule] はこの合計だけで決める）
      */
-    private fun changedChunksLocked(ref: BaseRef): ChangedChunks {
+    private fun changedChunksLocked(ref: BaseRef, excluded: Collection<Int> = emptyList()): ChangedChunks {
         var changed = 0L
         var total = 0L
         var unbased = 0L
         for (rt in runtimes.values) {
-            if (rt.process.state.isTerminal) continue
+            if (rt.process.state.isTerminal || rt.process.pid in excluded) continue
             val instance = rt.instances.firstOrNull() ?: continue
             val counts = instance.memoryChunkCounts() ?: continue
             if (MemoryBase.matches(rt.memoryBase, ref, instance)) {

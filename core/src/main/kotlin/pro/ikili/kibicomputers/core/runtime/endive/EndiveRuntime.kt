@@ -1768,6 +1768,35 @@ private class EndiveWasmModule(
     val gcLayout: GcCosts.Layout by lazy { GcCosts.layout(module.typeSection()) }
 
     /**
+     * このモジュールのインスタンスの状態を取り出せない作りなら、その理由。取り出せるなら `null`（#82、#1274）。
+     * 保存の写しのたびに命令をなめないように、初めて読むときに 1 回だけ作る
+     */
+    val captureBlocker: String? by lazy { findCaptureBlocker() }
+
+    private fun findCaptureBlocker(): String? {
+        if (module.startSection().isPresent) return "start 関数を持つモジュールは、状態から作り直せない"
+        // グローバル・テーブルの import はランタイムが断る
+        if (module.importSection().count(ExternalType.GLOBAL) > 0) return "グローバルの import を持つモジュール"
+        // 可変のグローバル（モジュールが定義したもの）の、取り出せない型（可変の v128 など。#851）
+        module.globalSection().globals().forEachIndexed { i, g ->
+            if (g.mutabilityType() == MutabilityType.Var && valueType(g.valueType()) == WasmValueType.UNSUPPORTED) {
+                return "取り出せない型の可変のグローバル $i（${g.valueType()}）"
+            }
+        }
+        // GC のオブジェクト（struct・array）を初期値に持つグローバル・要素セグメントは、不変でも写せない。オブジェクトの中身（可変のフィールド）は
+        // 写さないので、戻すと `struct.set`・`array.set` で書いた値が初期値に戻ってしまう（#851。製品の経路（コンパイルあり）でも届く。#891）
+        EndiveRuntime.gcObjectInitializer(module)?.let { return "GC のオブジェクトを初期値に持つ$it" }
+        // テーブルは funcref だけ
+        if (module.importSection().count(ExternalType.TABLE) > 0) return "テーブルの import を持つモジュール"
+        val tables = module.tableSection()
+        for (t in 0 until tables.tableCount()) {
+            val elementType = tables.getTable(t).elementType()
+            if (elementType.isObjectRef()) return "取り出せない型のテーブル $t（$elementType）"
+        }
+        return null
+    }
+
+    /**
      * インスタンスを作るときに定数式（グローバルの初期値・アクティブの要素の式）が作る GC のオブジェクトのバイト数（#939。[GcCosts.estimate]）。
      * 作る前に数える。燃料を計測しないモジュール（テスト）は数えない（0）
      */
@@ -2486,25 +2515,21 @@ private class EndiveWasmInstance(override val module: EndiveWasmModule, private 
         return MemoryChunkCounts(written, changed)
     }
 
+    override fun captureBlocker(): String? = module.captureBlocker
+
     @Throws(WasmStateException::class)
     override fun captureState(mode: StateCaptureMode): WasmInstanceState {
         val inst = instance()
         val mod = module.module
-        if (mod.startSection().isPresent) throw WasmStateException("start 関数を持つモジュールは、状態から作り直せない")
+        // 取り出せない作りは、メモリの区画を写す前に断る（保存のたびに、捨てる区画を写さない）
+        module.captureBlocker?.let { throw WasmStateException(it) }
         if (mode != StateCaptureMode.FULL && !tracksChanges) throw WasmStateException("このメモリは変わった区画を追えない（$mode）")
-        // 可変のグローバル（モジュールが定義したもの。グローバルの import はランタイムが断る）。取り出せない型（可変の v128 など。#851）なら、
-        // メモリの区画を写す前に断る（保存のたびに、捨てる区画を写さない）
-        if (mod.importSection().count(ExternalType.GLOBAL) > 0) throw WasmStateException("グローバルの import を持つモジュール")
+        // 可変のグローバル（モジュールが定義したもの）
         val globals = ArrayList<WasmInstanceState.GlobalValue>()
         mod.globalSection().globals().forEachIndexed { i, g ->
             if (g.mutabilityType() != MutabilityType.Var) return@forEachIndexed
-            val type = valueType(g.valueType())
-            if (type == WasmValueType.UNSUPPORTED) throw WasmStateException("取り出せない型の可変のグローバル $i（${g.valueType()}）")
-            globals += WasmInstanceState.GlobalValue(i, type, inst.global(i).getValueLow())
+            globals += WasmInstanceState.GlobalValue(i, valueType(g.valueType()), inst.global(i).getValueLow())
         }
-        // GC のオブジェクト（struct・array）を初期値に持つグローバル・要素セグメントは、不変でも写せない。オブジェクトの中身（可変のフィールド）は
-        // 写さないので、戻すと `struct.set`・`array.set` で書いた値が初期値に戻ってしまう（#851。製品の経路（コンパイルあり）でも届く。#891）
-        EndiveRuntime.gcObjectInitializer(mod)?.let { throw WasmStateException("GC のオブジェクトを初期値に持つ$it") }
         // 線形メモリ（0 番）: 書き換えた区画だけ（CHANGED なら、最後の FULL_AND_TRACK から変わった区画だけ。#83）
         var pages = -1
         var indices = IntArray(0)
@@ -2537,11 +2562,9 @@ private class EndiveWasmInstance(override val module: EndiveWasmModule, private 
             }
         }
         // テーブル（funcref だけ。ほかのインスタンスの関数は指せない）
-        if (mod.importSection().count(ExternalType.TABLE) > 0) throw WasmStateException("テーブルの import を持つモジュール")
         val tables = ArrayList<WasmInstanceState.TableState>()
         for (t in 0 until mod.tableSection().tableCount()) {
             val table = inst.table(t)
-            if (table.elementType().isObjectRef()) throw WasmStateException("取り出せない型のテーブル $t（${table.elementType()}）")
             val refs = IntArray(table.size()) { j ->
                 val ref = table.ref(j)
                 val owner = table.instance(j)

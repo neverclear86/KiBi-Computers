@@ -67,6 +67,12 @@ internal interface SnapshotCapableDriver : ProcessDriver {
      * 写しは元と何も共有しない。既定は [captureAbi] の結果をそのまま包む（その場で符号化する）
      */
     fun capturePayload(rt: ProcessRuntime, mode: StateCaptureMode): AbiPayload? = captureAbi(rt, mode)?.let(AbiPayload::encoded)
+
+    /**
+     * カーネルロックの中、待機点で呼ばれる。[capturePayload] が取れないと、状態を写さずに分かる理由。分からなければ `null`（#1274）。
+     * 写しの中で落とすプロセスを、中身を取る前に決めるのに使う（差分の勘定と、init が保存できない台の判定）
+     */
+    fun captureBlocker(rt: ProcessRuntime): String? = null
 }
 
 /** step の結果 */

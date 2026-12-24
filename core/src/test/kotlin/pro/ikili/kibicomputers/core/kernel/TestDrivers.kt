@@ -63,6 +63,12 @@ internal class TestDriver(
 
     override fun captureAbi(rt: ProcessRuntime): ByteArray? = abiPayload
 
+    /** [captureBlocker] の値（`null` でなければ、中身を取る前に写しの中で殺される。#1274） */
+    @Volatile
+    var blocker: String? = null
+
+    override fun captureBlocker(rt: ProcessRuntime): String? = blocker
+
     /** [captureAbi] に来たインスタンスの状態の取り方（#83） */
     val modes: MutableList<StateCaptureMode> = java.util.concurrent.CopyOnWriteArrayList()
 

@@ -16,10 +16,10 @@ public interface AutosaveTarget<T> {
     public fun plannedWrites(machine: T): Int
 
     /**
-     * [handle] が [SaveReadiness.READY] なら取り出して書き込みに回し、書き込みの回数の見積もり（取り出さなかったら 0）を返す。
-     * [SaveReadiness.READY] でなければ [NOT_READY]。書いた・失敗した台は、この後 [AutosaveRotation] が `close` する。
-     * READY を見た後の取り出しの時に TRANSIENT だった（止めた後に起こされた待機点型の一瞬。#1020）ときも [NOT_READY] を返し、
-     * 次の tick に取り直させる（#1035・#1098。[AutosaveCapture]）。このときは返す時点で [handle] が READY でもよい（窓が閉じた後。
+     * [handle] が取り出せる（[SaveReadiness.isCapturable]。READY か UNSAVEABLE。#1274）なら取り出して書き込みに回し、書き込みの回数の
+     * 見積もり（取り出さなかったら 0）を返す。TRANSIENT なら [NOT_READY]。書いた・失敗した台は、この後 [AutosaveRotation] が `close` する。
+     * 取り出せると見た後の取り出しの時に TRANSIENT だった（止めた後に起こされた待機点型の一瞬。#1020）ときも [NOT_READY] を返し、
+     * 次の tick に取り直させる（#1035・#1098。[AutosaveCapture]）。このときは返す時点で [handle] が取り出せる判定でもよい（窓が閉じた後。
      * 電源を入れ直した直後で、[handle] が止めたときの台、取り出しが起動中の今の台を見ている場合も）。[AutosaveRotation] は
      * その台を延ばす tick に上限を付けて飛ばすので、周期は終わる。待っても写せない台は 0 を返す（書いたものとして数える）。
      *
@@ -29,7 +29,7 @@ public interface AutosaveTarget<T> {
     public fun writeIfReady(machine: T, handle: QuiesceHandle): Int
 
     public companion object {
-        /** [writeIfReady] の「READY でない」 */
+        /** [writeIfReady] の「待てば着く（TRANSIENT）ので、まだ取り出せない」 */
         public const val NOT_READY: Int = -1
 
         /** [writeIfReady] の「書き込み待ちのメモリの上限で、今は回せない」（#84） */
@@ -43,13 +43,14 @@ public interface AutosaveTarget<T> {
  * 全台を一度に止めず、tick ごとに書き込みに回す回数の予算 [MachineSaveConfig.autosaveWritesPerTick] で回す
  * （#84 から、書き込み（fsync）は書き込みのスレッドで行い、メインスレッドは取り出して回すだけ。ADR 0084）。毎 [tick]:
  *
- * 1. **書く**: 止めている台を止めた順に見て、[SaveReadiness.READY] のものを予算が尽きるまで書き込みに回す。予算の足りない READY の台は
- *    止めたまま次の tick に回す（飛ばさない）。後ろの台が先に書けるよう追い越すのは、前の台が READY でないときだけ。
+ * 1. **書く**: 止めている台を止めた順に見て、取り出せるもの（[SaveReadiness.isCapturable]。待てば着く TRANSIENT 以外。#1274）を
+ *    予算が尽きるまで書き込みに回す。予算の足りない取り出せる台は止めたまま次の tick に回す（飛ばさない）。
+ *    後ろの台が先に書けるよう追い越すのは、前の台が TRANSIENT のときだけ。
  *    書き込み待ちのメモリの上限で回せない台（[AutosaveTarget.NO_CAPACITY]）があれば、その台と後ろの台は予算を使わずに次の tick に回す
- * 2. **飛ばす**: 止めてから [MachineSaveConfig.autosaveQuiesceTicks] tick 経っても READY にならない台は `close` して飛ばし、
- *    次の周期の先頭に回す。ただし、その tick の書く段で、READY を見た後の取り出しの窓に当たって [AutosaveTarget.NOT_READY] を
+ * 2. **飛ばす**: 止めてから [MachineSaveConfig.autosaveQuiesceTicks] tick 経っても TRANSIENT のままの台は `close` して飛ばし、
+ *    次の周期の先頭に回す。ただし、その tick の書く段で、取り出せると見た後の取り出しの窓に当たって [AutosaveTarget.NOT_READY] を
  *    返した台は、飛ばさずに次の tick に取り直す（#1035。窓に当たるたびに1 tick、合計で [MachineSaveConfig.autosaveQuiesceTicks] tick まで）。
- *    延ばす tick を使い切った台は、READY に見えても（窓に当たり続ける台。#1098）飛ばす。1 台を止めておくのは最長で
+ *    延ばす tick を使い切った台は、取り出せるように見えても（窓に当たり続ける台。#1098）飛ばす。1 台を止めておくのは最長で
  *    2 × [MachineSaveConfig.autosaveQuiesceTicks] tick
  * 3. **止める**: 止めている台の書き込みの回数の合計が「予算 × autosaveQuiesceTicks」を超えないように、列から次の台を止める
  *
@@ -66,7 +67,7 @@ public class AutosaveRotation<T : Any>(config: MachineSaveConfig) {
     private class Quiesced(val handle: QuiesceHandle, val planned: Int) {
         var age: Int = 0
 
-        /** この tick に、READY を見た後の取り出しの窓に当たった（[AutosaveTarget.writeIfReady] が [AutosaveTarget.NOT_READY] を返した。#1035） */
+        /** この tick に、取り出せると見た後の取り出しの窓に当たった（[AutosaveTarget.writeIfReady] が [AutosaveTarget.NOT_READY] を返した。#1035） */
         var hitWindow: Boolean = false
 
         /** 窓に当たって、飛ばすのを延ばした tick の数 */
@@ -146,12 +147,12 @@ public class AutosaveRotation<T : Any>(config: MachineSaveConfig) {
         val iterator = quiesced.entries.iterator()
         while (iterator.hasNext()) {
             val (machine, q) = iterator.next()
-            if (q.handle.readiness != SaveReadiness.READY) continue
-            // READY の台は追い越さない（予算が尽きたら、後ろの台も次の tick）
+            if (!q.handle.readiness.isCapturable) continue
+            // 取り出せる台は追い越さない（予算が尽きたら、後ろの台も次の tick）
             if (budget <= 0) break
             val writes = target.writeIfReady(machine, q.handle)
             if (writes == AutosaveTarget.NOT_READY) {
-                // READY を見た後の窓に当たった（#1035）。この tick の飛ばす段で外さず、次の tick に取り直させる
+                // 取り出せると見た後の窓に当たった（#1035）。この tick の飛ばす段で外さず、次の tick に取り直させる
                 q.hitWindow = true
                 continue
             }
@@ -172,14 +173,14 @@ public class AutosaveRotation<T : Any>(config: MachineSaveConfig) {
             if (q.hitWindow) {
                 // 窓に当たった台は、待つ tick を使い切っていても、次の tick に1回取り直す（予算待ちで age が上限に達した台でも
                 // 同じ周期で書く。延ばすのは窓に当たるたびに1 tick で、合計が autosaveQuiesceTicks までなので、周期は有限）。
-                // 使い切ったら、handle が READY でも飛ばす（取り出しが TRANSIENT を返し続ける台。電源を入れ直した直後で、
+                // 使い切ったら、handle が取り出せる判定でも飛ばす（取り出しが TRANSIENT を返し続ける台。電源を入れ直した直後で、
                 // handle が止めたときの台を見ている場合など。#1098）
                 if (q.windowGraceTicks < config.autosaveQuiesceTicks) {
                     q.windowGraceTicks++
                     continue
                 }
-            } else if (q.handle.readiness == SaveReadiness.READY) {
-                // 予算待ちの READY の台は飛ばさない（次の tick に書く）
+            } else if (q.handle.readiness.isCapturable) {
+                // 予算待ちの取り出せる台は飛ばさない（次の tick に書く）
                 continue
             }
             q.handle.close()
