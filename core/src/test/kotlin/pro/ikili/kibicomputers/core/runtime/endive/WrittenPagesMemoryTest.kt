@@ -746,6 +746,27 @@ class WrittenPagesMemoryTest {
         assertEquals(0L, budget.used)
     }
 
+    /** [offset] 番地に [data] を書く能動データセグメント */
+    private fun activeData(offset: Int, data: ByteArray): ActiveDataSegment =
+        ActiveDataSegment(0, listOf(Instruction(0, OpCode.I32_CONST, longArrayOf(offset.toLong()))), data)
+
+    @Test
+    fun `import したメモリの同じ区画に2つ目のインスタンスがデータを置いても、1つ目のデータが残る`() {
+        // #1265: Endive は、メモリを import したインスタンスごとに initialize を呼ぶ（データがなくても空の並びで呼ぶ）
+        val m = WrittenPagesMemory(MemoryLimits(1, 1), Budget(Long.MAX_VALUE))
+        m.initialize(emptyInstance(), arrayOf(activeData(0, "A".toByteArray()), activeData(chunk, "C".toByteArray())))
+        assertEquals(2, m.romChunks)
+        m.initialize(emptyInstance(), arrayOf(activeData(16, "B".toByteArray()), activeData(2 * chunk, "D".toByteArray())))
+        assertEquals(3, m.romChunks, "既にある区画は数え直さず、新しい区画だけを足す")
+        m.initialize(emptyInstance(), emptyArray())
+        assertEquals(3, m.romChunks, "データのないインスタンスで 0 に戻さない")
+        for ((addr, c) in listOf(0 to 'A', 16 to 'B', chunk to 'C', 2 * chunk to 'D')) assertEquals(c, m.read(addr).toInt().toChar(), "番地 $addr")
+        // 後のインスタンスの 0 は、前のインスタンスのデータを消す（後のものが勝つ。#413 と同じ）
+        m.initialize(emptyInstance(), arrayOf(activeData(0, ByteArray(1))))
+        assertEquals(0, m.read(0).toInt())
+        assertEquals('B', m.read(16).toInt().toChar())
+        assertEquals(0 to 0, m.chunkCounts(), "初期データの区画は、保存する区画（書き換えた区画）に入らない")
+    }
     /** データセグメントの定数式（i32.const）を評価するためだけの、何もないモジュールのインスタンス */
     private fun emptyInstance(): Instance =
         Instance.builder(Parser.parse(byteArrayOf(0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00))).build()

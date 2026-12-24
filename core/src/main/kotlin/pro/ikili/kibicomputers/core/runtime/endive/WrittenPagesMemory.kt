@@ -198,6 +198,7 @@ internal class WrittenPagesMemory(
     override fun initialize(instance: Instance, dataSegments: Array<DataSegment>?, memoryIndex: Int) {
         this.dataSegments = dataSegments
         if (dataSegments == null) return
+        // import したメモリでは、データを持つ 2 つ目以降のインスタンスからも呼ばれる（#1265。数は足していく）
         val rom = HashMap<Int, ByteBuffer>()
         romWriting = rom
         try {
@@ -219,8 +220,12 @@ internal class WrittenPagesMemory(
         }
         // 書いた区画を読み取り専用にする（読み取り専用の複製はバイト順を引き継がないので、付け直す）
         val table = chunks
-        for ((index, buf) in rom) table[index] = buf.asReadOnlyBuffer().order(ByteOrder.LITTLE_ENDIAN)
-        romChunks = rom.size
+        for ((index, buf) in rom) {
+            val view = readOnlyView(buf)
+            val added = table[index] === ZERO_CHUNK
+            table[index] = view
+            if (added) romChunks++
+        }
     }
 
     override fun initPassiveSegment(segmentId: Int, dest: Int, offset: Int, size: Int) {
@@ -251,8 +256,9 @@ internal class WrittenPagesMemory(
         unpark(index)?.let { return it }
         val rom = romWriting
         if (rom != null) {
-            // インスタンスを作っている途中（データセグメント）: 数えない ROM の区画に書く
-            return rom.getOrPut(index) { newChunk() }
+            // インスタンスを作っている途中（データセグメント）: 数えない ROM の区画に書く。前のインスタンスが書いた ROM の区画
+            // （メモリを import したとき）なら、中身を写してから書く（#1265。写さないと前のデータが消える）
+            return rom.getOrPut(index) { newChunk().also { if (chunk !== ZERO_CHUNK) chunk.get(0, it.array(), 0, CHUNK_SIZE) } }
         }
         val counted = !released
         val reserved = counted && budget != null
