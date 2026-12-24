@@ -887,7 +887,7 @@ internal class SchedulerInternals(
      * `null` なら [SchedulerConfig.rebootBackoff]（コンフィグの値。#719）
      */
     val rebootBackoff: RebootBackoff? = null,
-    /** tick ごとの予算（#356）を測る時計（ナノ秒。テストで手で進めるものにする） */
+    /** tick ごとの予算（#356）と、復元の読み込みが混んでいる間の経過（#363）を測る時計（ナノ秒。テストで手で進めるものにする） */
     val nanoTime: () -> Long = System::nanoTime,
     /**
      * 実行ファイルの読み込み方の差し替え（#991。テストで、読み込んだ [Program] をスケジューラをまたいで使い回す）。

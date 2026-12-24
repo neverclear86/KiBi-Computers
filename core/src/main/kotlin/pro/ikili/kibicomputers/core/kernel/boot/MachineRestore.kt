@@ -159,7 +159,7 @@ internal class MachineRestore(private val machine: Machine, private val request:
     /** 読み込めなかったモジュール（[moduleKey] → 冷えた起動の理由）。使うプロセスがあれば 3. で冷えた起動にする */
     private val failures = HashMap<String, RestoreFallbackException>()
 
-    /** 今のモジュールが最初に混んでいた時刻（[System.nanoTime]）。混んでいなければ `null` */
+    /** 今のモジュールが最初に混んでいた時刻（`SchedulerInternals.nanoTime`）。混んでいなければ `null` */
     private var busySince: Long? = null
 
     /** 今のモジュールの読み込みで受け取った時間切れの数（#1214） */
@@ -357,7 +357,7 @@ internal class MachineRestore(private val machine: Machine, private val request:
             when (val cause = e.cause ?: e) {
                 is ProgramLoadBusyException -> {
                     // 読み込みの待ち行列が上限（#363）: 少し後にやり直す（冷えた起動には落とさない）
-                    val now = System.nanoTime()
+                    val now = machine.scheduler.options.nanoTime()
                     val since = busySince ?: now.also { busySince = it }
                     if (now - since > TimeUnit.MILLISECONDS.toNanos(BUSY_RETRY_MILLIS)) {
                         fallback(ColdBootCause.RESTORE_FAILED, "モジュールの読み込みが混んでいる: ${cause.message}", cause)

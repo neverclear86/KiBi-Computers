@@ -52,6 +52,7 @@ import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
@@ -87,6 +88,7 @@ class RestoreModuleWaitTest {
         runtime: WasmRuntime = EndiveRuntime(),
         failureTtlNanos: Long = ProgramCache.DEFAULT_FAILURE_TTL_NANOS,
         timers: TimerService? = null,
+        nanoTime: () -> Long = { 0L },
     ): Harness = Harness(
         SchedulerConfig.builder().maxConcurrentMachines(1).maxBlockingProcesses(64).compilerThreads(1)
             .apply { maxPendingLoadsPerGroup?.let { maxPendingLoadsPerGroup(it) } }
@@ -98,6 +100,7 @@ class RestoreModuleWaitTest {
         // 読み込みに時間がかかる間に stop や混雑を起こすテストと、読み込みの失敗・回数を見るテストなので、JVM の中の共有の表（#991）で読み込みを飛ばさない
         sharePrograms = false,
         programFailureTtlNanos = failureTtlNanos,
+        nanoTime = nanoTime,
     )
 
     /** 読み込みの時間切れ（#1214） */
@@ -757,6 +760,81 @@ class RestoreModuleWaitTest {
             assertNull(cause)
             assertEquals(1, runtime.loads.get(), "取り消した後に読み込みを頼んだ")
             assertNoCancelRegistration(m)
+        }
+    }
+
+    @Test
+    fun `時間切れのやり直しを待った時間は、混雑の上限に数えない（#1214）`() = timeout(limit) {
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val modules = MemoryModuleStore()
+        val saved = save(store, modules).single()
+        val runtime = FailingRuntime { n -> if (n == 1) timedOut() else null }
+        val timers = ManualTimerService(ManualClock())
+        // 混雑の経過を数える時計。混雑のやり直しのタイマー（timers）とは別に、手で進める
+        val busyClock = AtomicLong()
+        // 失敗を覚えないので、時間切れのやり直しは、実時間を待たずに読み込み直せる
+        restoringHarness(modules, runtime = runtime, failureTtlNanos = 0, timers = timers, nanoTime = busyClock::get).use { h ->
+            val gates = List(2) { CountDownLatch(1) }
+            try {
+                volumes(h)
+                val m = h.machine(fuelPerTick = 10_000_000)
+                val programs = h.scheduler.programs
+                val max = ProgramCache.DEFAULT_MAX_PENDING_PER_OWNER
+
+                // この台の読み込みを上限まで埋めて、復元の読み込みを混雑にする
+                fun fill(round: Int) {
+                    val started = CountDownLatch(1)
+                    repeat(max) { i ->
+                        programs.load(m.id, "held-$round-$i".toByteArray(), true, emptySet()) {
+                            started.countDown()
+                            gates[round].await()
+                            throw WasmLoadException("held")
+                        }
+                    }
+                    started.awaitOrFail()
+                }
+
+                fun parked(loads: Int) = eventually(60_000, "やり直しを待たない") {
+                    runtime.loads.get() == loads && timers.pending == 1 && h.scheduler.bootExecutor.activeCount == 0 && h.scheduler.bootExecutor.queue.isEmpty()
+                }
+
+                val finished = Finished()
+                fill(0)
+                assertTrue(m.restore(request(saved, store, finished)))
+                parked(loads = 0)
+
+                // 最初の混雑から 50 秒。空くと読み込みに進み、時間切れを受ける
+                busyClock.addAndGet(TimeUnit.SECONDS.toNanos(50))
+                gates[0].countDown()
+                eventually(10_000, "塞いだ読み込みが終わらない") { programs.pendingOf(m.id) == 0 }
+                assertTrue(timers.advanceToNextDue())
+                parked(loads = 1)
+
+                // 時間切れのやり直しがまた混雑。最初の混雑から 80 秒だが、数え直すので冷えた起動にしない
+                fill(1)
+                busyClock.addAndGet(TimeUnit.SECONDS.toNanos(30))
+                assertTrue(timers.advanceToNextDue())
+                eventually(60_000, "混雑のやり直しを待たない") {
+                    h.scheduler.tick()
+                    finished.outcomes.isNotEmpty() || (timers.pending == 1 && h.scheduler.bootExecutor.activeCount == 0 && h.scheduler.bootExecutor.queue.isEmpty())
+                }
+                assertTrue(finished.outcomes.isEmpty(), "時間切れの前の混雑から数えている: ${finished.outcomes}")
+                assertTrue(m.isRestoring)
+
+                gates[1].countDown()
+                eventually(10_000, "塞いだ読み込みが終わらない") { programs.pendingOf(m.id) == 0 }
+                assertTrue(timers.advanceToNextDue())
+                eventually(60_000, "復元が終わらない") {
+                    h.scheduler.tick()
+                    finished.outcomes.isNotEmpty()
+                }
+                val (_, outcome, cause) = finished.outcomes.single()
+                assertEquals(RestoreOutcome.RESTORED, outcome, cause.toString())
+                assertEquals(2, runtime.loads.get())
+                assertNoCancelRegistration(m)
+            } finally {
+                gates.forEach { it.countDown() }
+            }
         }
     }
 }
