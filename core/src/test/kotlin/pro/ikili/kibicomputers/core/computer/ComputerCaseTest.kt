@@ -1027,7 +1027,7 @@ class ComputerCaseTest {
     }
 
     /**
-     * ADR 1188 の S11×E10・S12×E10: 止まった・CRASHED の知らせがケースに届く前は、表示が RUNNING のままなので、電源ボタンは `turnOff`。
+     * 状態表の S11×E10・S12×E10: 止まった・CRASHED の知らせがケースに届く前は、表示が RUNNING のままなので、電源ボタンは `turnOff`。
      * CRASHED でも ERROR でなく OFF になり、後で届く知らせは外したマシンのものなので捨てる
      */
     @Test
@@ -1056,7 +1056,7 @@ class ComputerCaseTest {
     }
 
     /**
-     * ADR 1188 の S11×E18・S12×E18: 止まった・CRASHED の知らせがケースに届く前は、表示が RUNNING のままなので、起動に要る部品を抜くと
+     * 状態表の S11×E18・S12×E18: 止まった・CRASHED の知らせがケースに届く前は、表示が RUNNING のままなので、起動に要る部品を抜くと
      * `partsChanged` は同じ判定を通る。マシンを外して `MISSING_PARTS`（足りない部品はそのまま）にし、電源を切る。
      * 後で届く知らせは外したマシンのものなので捨てる（表示は ERROR のまま、CRASHED・OFF に変わらない）
      */
@@ -1091,7 +1091,7 @@ class ComputerCaseTest {
     }
 
     /**
-     * ADR 1188 の S14×E10: FULL でないチャンクで休止した台（`chunkUnloaded` が印と表示だけを下ろし、`poweredOn` は真のまま）は、
+     * 状態表の S14×E10: FULL でないチャンクで休止した台（`chunkUnloaded` が印と表示だけを下ろし、`poweredOn` は真のまま）は、
      * 表示が OFF なので電源ボタンは `turnOn`。復元はせず、新しく起動する。部品が足りなければ S02 にして電源を切る
      */
     @Test
@@ -1265,7 +1265,7 @@ class ComputerCaseTest {
             // 口は閉じていないが、取り消しで待ちが解け、init を作らずに起動を終える
             tickUntil("起動の取り消しで止まらない") { !machine.isBooting }
             assertEquals(MachineState.STOPPED, machine.state)
-            // 取り消した起動は失敗の知らせを出さない（ADR 1188 の E14「`stop` で取り消した起動」）
+            // 取り消した起動は失敗の知らせを出さない（状態表の E14「`stop` で取り消した起動」）
             deliverBootEndNotifications(machine)
             assertNull(case.error, "取り消した起動を失敗として知らせた")
             assertTrue(managerErrors.isEmpty(), "$managerErrors")

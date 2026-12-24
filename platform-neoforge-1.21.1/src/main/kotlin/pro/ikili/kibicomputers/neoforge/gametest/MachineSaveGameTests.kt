@@ -966,7 +966,7 @@ object MachineSaveGameTests {
     }
 
     /**
-     * ADR 1188 の S08×E07〜S10×E07: 停止の手順で取り出し済みの台（`isCaptured`）のチャンクに、そのあと `ChunkEvent.Unload`
+     * 状態表の S08×E07〜S10×E07: 停止の手順で取り出し済みの台（`isCaptured`）のチャンクに、そのあと `ChunkEvent.Unload`
      * （`saveForUnload(adopt = true)`）が来ると、チャンクの NBT が古い世代を指していれば、チャンクに未保存の印を付ける（もう一度
      * 取り出しはしない）。上の `demotionOfACapturedMachineRaisesTheHolderFlag` と同じ枝の、アンロードの側
      */
