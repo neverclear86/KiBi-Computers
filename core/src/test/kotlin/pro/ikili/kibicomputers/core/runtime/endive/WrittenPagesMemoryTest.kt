@@ -785,7 +785,7 @@ class WrittenPagesMemoryTest {
     }
 
     @Test
-    fun `初期データを書く途中で断られるか範囲外なら、その回に数えた分だけを返し、メモリは変わらない`() {
+    fun `初期データを書く途中で断られるか範囲外なら、その回に数えた分だけを返し、ゼロとROMの区画は変わらない`() {
         // import したメモリの releaseAll は作り手が閉じるまで来ないので、initialize の中で返す。前からある区画の分は残す
         for (existing in listOf(false, true)) {
             val before = table + if (existing) chunk.toLong() else 0L
@@ -818,6 +818,29 @@ class WrittenPagesMemoryTest {
                 m.releaseAll()
                 assertEquals(0L, budget.used)
             }
+        }
+    }
+
+    @Test
+    fun `初期データを書く途中で落ちると、書き換えた区画に直に書いた前のセグメントの分は残る`() {
+        // #1265・#1348: 書ける区画と parkWritten した区画には直に書く。捨てるのは、ゼロと ROM の区画に書いた分だけ
+        for (parked in listOf(false, true)) {
+            val budget = Budget(Long.MAX_VALUE)
+            val m = WrittenPagesMemory(MemoryLimits(1, 1), budget)
+            m.writeByte(0, 1)
+            if (parked) m.parkWritten()
+            val segments = arrayOf<DataSegment>(
+                activeData(16, "B".toByteArray()),
+                activeData(chunk, "C".toByteArray()),
+                activeData(page - 1, "DE".toByteArray()),
+            )
+            assertThrows<UninstantiableException> { m.initialize(emptyInstance(), segments) }
+            assertEquals('B', m.read(16).toInt().toChar(), "書き換えた区画（parked=$parked）")
+            assertEquals(0, m.read(chunk).toInt(), "ゼロの区画")
+            assertEquals(1 to 1, m.chunkCounts())
+            assertEquals(table + chunk, budget.used)
+            m.releaseAll()
+            assertEquals(0L, budget.used)
         }
     }
 
@@ -871,6 +894,7 @@ class WrittenPagesMemoryTest {
         m.releaseAll()
         assertEquals(0L, budget.used)
     }
+
     /** データセグメントの定数式（i32.const）を評価するためだけの、何もないモジュールのインスタンス */
     private fun emptyInstance(): Instance =
         Instance.builder(Parser.parse(byteArrayOf(0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00))).build()

@@ -51,7 +51,8 @@ import run.endive.runtime.Memory as EndiveMemory
  * 数える順番（数えてから確保）は変えない。勘定（[writtenChunks]・[tableBytes]）は確保がすべて済んでから足すので、失敗しても表と勘定は
  * 食い違わない。[commitRange] が途中で落ちたら、表に入れ終えた区画だけを数えに入れ、残りを返す（入れた区画は書ける区画のまま残る）。
  * [initialize] が途中で落ちたとき（後のセグメントが範囲外、RAM が足りない、など）も、表に入れていない数えた分を返す（#1265。
- * import したメモリの [releaseAll] は、作り手のインスタンスが閉じるまで来ないため）。
+ * import したメモリの [releaseAll] は、作り手のインスタンスが閉じるまで来ないため）。中身は、ゼロと ROM の区画に書いた分は
+ * 表に入れずに捨てるが、書き換えた区画（[parked] を含む）には直に書くので、落ちる前の分が残る（#1265 の前からの振る舞い。#1348）。
  * `chunkFactory` は数えた後の区画の確保の失敗をテストで差し込む口で、ふつうは渡さない（`tableFactory` は grow の表と [parked] の伸長にも使う）
  *
  * 変わった区画の追跡（#83、ADR 0083）: [parkWritten] は、書き換えた区画を同じ配列を指す読み取り専用の見え方に差し替え、
@@ -488,6 +489,7 @@ internal class WrittenPagesMemory(
         System.arraycopy(data, 0, chunk.array(), 0, CHUNK_SIZE)
         return true
     }
+
     /** 数えた分をすべて返す。以後は数えない（閉じたインスタンスのメモリ）。2回呼んでもよい */
     @Synchronized
     fun releaseAll() {
