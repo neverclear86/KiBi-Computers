@@ -1,6 +1,7 @@
 package pro.ikili.kibicomputers.core.runtime
 
 import pro.ikili.kibicomputers.core.runtime.asyncify.Asyncify
+import pro.ikili.kibicomputers.core.runtime.asyncify.AsyncifyDebug
 import pro.ikili.kibicomputers.core.runtime.asyncify.AsyncifyUnsupported
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelInjector
 
@@ -64,13 +65,28 @@ internal object Instrumentation {
         if (waitImports.isEmpty()) return Applied(metered.bytes, false, null)
         afterFuel(metered.bytes)
         return try {
-            val r = Asyncify.transform(metered.bytes, waitImports, YIELD_IMPORT, metered::originalFunc, fuelSites = metered.sites) { checkpoint(STAGE_ASYNCIFY) }
+            val r = transformStage1(metered, waitImports) { checkpoint(STAGE_ASYNCIFY) }
             Applied(r.bytes, true, null)
         } catch (e: AsyncifyUnsupported) {
             val r = Asyncify.transform(metered.bytes, waitImports, null, metered::originalFunc, fuelSites = metered.sites) { checkpoint(STAGE_ASYNCIFY) }
             Applied(r.bytes, false, e.message ?: "理由不明")
         }
     }
+
+    /**
+     * 段1（燃料切れも待ち点にする）の変換だけをかける。[debug]・[extraRoots]（[Asyncify.transform]）は、同じ手順の出力を変換の比較器で
+     * 確かめるためのテスト用（#1262）。本番は既定のまま
+     */
+    fun transformStage1(
+        metered: FuelInjector.Result,
+        waitImports: Set<String>,
+        debug: AsyncifyDebug = AsyncifyDebug.NONE,
+        extraRoots: ((definedIndex: Int) -> Boolean)? = null,
+        checkpoint: () -> Unit = {},
+    ): Asyncify.Result = Asyncify.transform(
+        metered.bytes, waitImports, YIELD_IMPORT, metered::originalFunc,
+        debug = debug, fuelSites = metered.sites, extraRoots = extraRoots, checkpoint = checkpoint,
+    )
 
     /** [applyDetailed] の書き換えた後の WASM だけを返す */
     @Throws(WasmLoadException::class)
