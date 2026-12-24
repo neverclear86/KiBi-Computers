@@ -84,11 +84,36 @@ class GcProposalsTest {
     }
 
     @Test
-    fun `関数の型だけのrecグループ・親が0個のsub・func、extern、exnの系統の参照・多値・bulk_memoryは通す`() {
+    fun `func・extern・exnの系統でも、nullを許さない参照型は、書かれた場所のどこでも断る`() {
+        val prefix = "WasmGC・型付き関数参照には対応していない: "
+        fun assertNonNull(fields: String, place: String) {
+            val e = assertThrows<WasmLoadException>(fields) { ModulePrescan.check(module(fields), ModuleLimits.DEFAULT, null) }
+            assertTrue(e.message!!.startsWith("$prefix$place: null を許さない参照の型 "), "$fields: ${e.message}")
+        }
+        for (heap in listOf("func", "extern", "exn", "nofunc", "noextern", "noexn")) {
+            assertNonNull("(func (param (ref $heap)))", "型 0 の関数の型")
+        }
+        for ((fields, place) in listOf(
+            "(func (result (ref func)) (unreachable))" to "型 0 の関数の型",
+            "(import \"a\" \"g\" (global (ref extern)))" to "import 0",
+            "(import \"a\" \"t\" (table 1 (ref func)))" to "import 0",
+            "(global (ref func) (ref.func %f)) (func %f)" to "グローバル 0",
+            "(func (local (ref exn)))" to "関数の本体 0",
+            "(func (drop (block (result (ref extern)) (unreachable))))" to "関数の本体 0",
+            "(func (drop (select (result (ref func)) (unreachable) (unreachable) (i32.const 0))))" to "関数の本体 0",
+        )) {
+            assertNonNull(fields, place)
+        }
+    }
+
+    @Test
+    fun `関数の型だけのrecグループ・親が0個のsub・func、extern、exnの系統のnullを許す参照・多値・bulk_memoryは通す`() {
         for (fields in listOf(
             "(rec (type (func)) (type (func (param i32) (result i32 i64))))",
             "(type (sub (func)))",
-            "(func (param (ref func) (ref null func) (ref extern) externref exnref (ref null exn) nullfuncref nullexternref nullexnref))",
+            "(func (param funcref (ref null func) (ref null extern) externref exnref (ref null exn) nullfuncref nullexternref nullexnref))",
+            // 要素のセグメントの型は null を許すかを見ない。関数の番号で並べる形は、parse の結果が (ref func) になる
+            "(table 1 funcref) (func %f) (elem (i32.const 0) func %f) (elem func %f) (elem declare func %f) (elem (ref func) (ref.func %f))",
             // ref.func の結果の型は (ref %f の型) だが、書かれた型には出ない
             "(type %t (func)) (elem declare func %f) (func %f (type %t)) (func (local funcref) (local.set 0 (ref.func %f)))",
             "(table 1 externref) (global funcref (ref.null func)) (global externref (ref.null extern)) (func (drop (ref.null exn)))",

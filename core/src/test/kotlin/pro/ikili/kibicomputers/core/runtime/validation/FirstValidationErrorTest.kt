@@ -72,7 +72,7 @@ class FirstValidationErrorTest {
     }
 
     @Test
-    fun `参照の型の食い違いと初期化していないローカルとブロックの高さの食い違いも断る`() {
+    fun `参照の型の食い違いとブロックの高さの食い違いも断る`() {
         val refMismatch = wat(
             """
             (module
@@ -83,16 +83,6 @@ class FirstValidationErrorTest {
         )
         assertTrue(rejects(refMismatch).message!!.contains("関数 0 の命令 2"))
         assertEndiveRejects(refMismatch)
-
-        val uninitialized = wat(
-            """
-            (module
-              (func (local %r (ref func))
-                ${"local.get %r drop ".repeat(100)}))
-            """,
-        )
-        assertTrue(rejects(uninitialized).message!!.contains("uninitialized local"))
-        assertEndiveRejects(uninitialized)
 
         val height = wat("(module (func ${"(block i32.const 1) ".repeat(100)}))")
         assertTrue(rejects(height).message!!.contains("mismatching stack height"))

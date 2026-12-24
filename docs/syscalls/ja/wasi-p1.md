@@ -78,7 +78,7 @@ KiBi Computers は WASI p1（モジュール名 `wasi_snapshot_preview1`）を�
 - `kibi:*` の import の誤り（出していない関数、型の違い、版の違い）と、`cabi_realloc` が要る関数を import するのに `cabi_realloc` を export していないもの（[kibi:* の共通の規則](./kibi-abi.md)）
 - 予約の名前: モジュール `kibi` の import（カーネルが燃料の計測と待機点への変換に使う空間）。古い名前 `kibi.memory_remaining`・`kibi.memory_commit` も含みます。export の `kibi_fuel`・`kibi_async_state` も予約です
 - 待機点に変換できない作り（[待ち方と保存](#待ち方と保存)）
-- WasmGC か型付き関数参照の提案を使うモジュール（struct・array の型、`(ref $t)` のような具体的な型への参照、`call_ref`、anyref など。Kotlin/Wasm や dart2wasm の出力）。止まりうる関数があるかどうかに関係なく断ります（[#1272](https://github.com/neverclear86/KiBi-Computers/issues/1272)）。funcref・externref・exnref、多値、bulk memory は使えます
+- WasmGC か型付き関数参照の提案を使うモジュール（struct・array の型、`(ref $t)` のような具体的な型への参照、`(ref func)` のような null を許さない参照型、`call_ref`、anyref など。Kotlin/Wasm や dart2wasm の出力）。止まりうる関数があるかどうかに関係なく断ります（[#1272](https://github.com/neverclear86/KiBi-Computers/issues/1272)）。funcref・externref・exnref、多値、bulk memory は使えます
 - 大きすぎるモジュール、関数やローカル変数などの数が多すぎるモジュール、読み込みに時間がかかりすぎるモジュール（上限は仮の値）
 
 実行ファイルが普通のファイルでなければ `ACCES`、大きすぎれば `FBIG` です。先頭が `#!` のファイルは、その行のインタプリタで実行します（argv は `[インタプリタ, (#! 行の引数), スクリプトの絶対パス, 元の argv[1..]]`）。

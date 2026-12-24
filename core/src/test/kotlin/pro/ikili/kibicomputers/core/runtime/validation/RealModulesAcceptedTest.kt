@@ -72,7 +72,7 @@ class RealModulesAcceptedTest {
     fun `wit-componentがアダプターで包んだコンポーネントの、shimとfixupを含むcoreモジュール`() {
         // 元のプログラム・アダプター・shim・fixup の 4 つ
         assertEquals(4, accepted("hello-wasi の p2", P2Testing.wrap("hello-wasi")))
-        accepted("アダプター", resource("/kibicomputers/wasi-adapter/wasi_snapshot_preview1.command.wasm"))
+        assertEquals(1, accepted("アダプター", resource("/kibicomputers/wasi-adapter/wasi_snapshot_preview1.command.wasm")))
     }
 
     @Test

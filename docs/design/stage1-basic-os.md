@@ -615,8 +615,8 @@ WASM の元のバイト列は、サーバーの中で 1 つの中身につき 1 
 
 **GC・型付き関数参照で断る形**（#1272。`ModulePrescan` と `GcProposals`）。p1 のモジュールにも、コンポーネントの中の core モジュールにも同じに当てる。`exec` は `NOEXEC` になり、理由に「WasmGC・型付き関数参照には対応していない」と、使っている場所が出る。設定で開ける道はない。
 
-- 断る: struct・array・親のある型、具体的な型への参照（`(ref $t)`）、`call_ref`・`return_call_ref`、`0xFB` で始まる命令、`ref.eq`・`ref.as_non_null`・`br_on_null`・`br_on_non_null`、any の系統の参照（anyref・eqref・i31ref・structref・arrayref・nullref）。届かないコードの中でも断る。
-- 通す: 関数の型だけの rec グループ、親が 0 個の `sub`、func・extern・exn の系統の参照（`(ref func)`・`(ref null exn)`・nullfuncref など）、`ref.func`。
+- 断る: struct・array・親のある型、具体的な型への参照（`(ref $t)`）、null を許さない参照型（`(ref func)`・`(ref extern)`・`(ref exn)` など）、`call_ref`・`return_call_ref`、`0xFB` で始まる命令、`ref.eq`・`ref.as_non_null`・`br_on_null`・`br_on_non_null`、any の系統の参照（anyref・eqref・i31ref・structref・arrayref・nullref）。届かないコードの中でも断る。
+- 通す: 関数の型だけの rec グループ、親が 0 個の `sub`、func・extern・exn の系統の null を許す参照（funcref・`(ref null exn)`・nullfuncref など）、`ref.func`、要素のセグメントの型が null を許さないこと（関数の番号で並べるセグメントは、仕様の上で `(ref func)` になる）。
 - 見るのは、書かれた型と命令の即値だけ。スタックの型は推論しない。
 - T1・T2 の実物が 1 つも当たらないことを、テスト（`RealModulesAcceptedTest`）で確かめる。
 
@@ -630,6 +630,7 @@ WASM の元のバイト列は、サーバーの中で 1 つの中身につき 1 
 
 **WASM の機能**（#1262）: 公式の仕様テストのうち T2 の範囲（`core/src/test/resources/wasm-spec/`。版はその README に固定）を、変換の比較器（テストの `TransformComparator`）で動かす。
 
+- 範囲の中にも、本番が読み込みで断る形を使うモジュールがある（`try_table.wast` の、具体的な型への参照を使うもの。#1272）。比較器は本番の構造の確認を通らないので、断られるモジュールの一覧と、ほかが断られないことは、テストの `WasmSpecRejectionTest` で確かめる。
 - すべての関数を止まりうる関数の起点にして段1 で変換し、燃料 1 などで密に巻き戻しても、仕様の期待値と、変換なしのインタプリタの両方に一致すること。段2 に落ちたもの・変換を断ったものは、合格に数えない。
 - 合わないものは「既知の差」の一覧（テストの `KnownDifferences`）に、理由と Issue を付けて挙げる。載っていない失敗と、載っているのに失敗しなくなったものの、どちらでも落とす。NaN のビットは、仕様が決めていない所では比べない。
 - 挿入か変換の出力を変えたら `Instrumentation.VERSION` を上げる。上げ忘れは `InstrumentationDeterminismTest` が落とす。

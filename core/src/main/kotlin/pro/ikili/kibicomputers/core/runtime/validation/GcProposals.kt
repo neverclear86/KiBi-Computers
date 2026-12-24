@@ -18,10 +18,11 @@ import run.endive.wasm.types.ValType.TypeIdxCode
  *
  * 型のセクションの struct・array・親のある型・具体的な型への参照は、[ModulePrescan] が型のセクションを読むときに断る（上限の理由に化けないように早く）。
  * ここの [findUse] は、Endive の検証なしの parse の結果から、残りの場所を見る。スタックの型は推論せず、書かれた型と即値だけを見る
- * （`ref.func` の結果の型は `(ref $t)` だが、即値は関数の番号だけなので通す）
+ * （`ref.func` の結果の型は `(ref $t)` だが、即値は関数の番号だけなので通す）。null を許さない参照型は、型付き関数参照の提案が足したものなので、
+ * func・extern・exn の系統でも、書かれていれば断る（要素のセグメントの型は除く）
  */
 internal object GcProposals {
-    /** GC の抽象のヒープの型（any の系統）。func・extern・exn の系統（nofunc などを含む）は断らない */
+    /** GC の抽象のヒープの型（any の系統）。func・extern・exn の系統（nofunc などを含む）の `ref.null` は断らない */
     private val GC_HEAP_TYPES: Set<Long> = listOf(
         TypeIdxCode.ANY, TypeIdxCode.EQ, TypeIdxCode.I31, TypeIdxCode.STRUCT, TypeIdxCode.ARRAY, TypeIdxCode.NONE,
     ).mapTo(HashSet()) { it.code().toLong() }
@@ -63,7 +64,9 @@ internal object GcProposals {
             (typeUse(g.valueType()) ?: scan(g.initInstructions()))?.let { return "グローバル $i: $it" }
         }
         for ((i, el) in module.elementSection().elements().withIndex()) {
-            val use = typeUse(el.type())
+            // 要素のセグメントの型は、null を許さないかを見ない。関数の番号で並べる形は、書かれていなくても Endive の parse の結果が (ref func) になる。
+            // 値が移る先の表・ローカルの型は、それぞれの場所で見る
+            val use = heapTypeUse(el.type())
                 ?: (el as? ActiveElement)?.let { scan(it.offset()) }
                 ?: el.initializers().firstNotNullOfOrNull(::scan)
             if (use != null) return "要素のセグメント $i: $use"
@@ -109,8 +112,12 @@ internal object GcProposals {
         return typeUse(type)
     }
 
+    /** 値の型 [type] の使い方。具体的な型と GC の型（[heapTypeUse]）のほかに、null を許さない参照型も断る */
+    private fun typeUse(type: ValType): String? =
+        heapTypeUse(type) ?: if (type.isReference && !type.isNullable) "null を許さない参照の型 $type" else null
+
     /** 具体的な型かは `typeIdx()` でなく `resolvedFunctionTypeId()` で見る（抽象の型の短い形は `typeIdx()` が 0 になりうる） */
-    private fun typeUse(type: ValType): String? = when {
+    private fun heapTypeUse(type: ValType): String? = when {
         type.resolvedFunctionTypeId() >= 0 -> "型 ${type.resolvedFunctionTypeId()} への参照"
         type.isGcReference -> "GC の参照の型 ${type.name()}"
         else -> null

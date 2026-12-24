@@ -6,10 +6,17 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertDoesNotThrow
 import org.junit.jupiter.api.assertThrows
 import pro.ikili.kibicomputers.core.kernel.process.Program
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.Instrumentation
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.component.ComponentLimits
 import pro.ikili.kibicomputers.core.runtime.component.ComponentLoader
+import pro.ikili.kibicomputers.core.runtime.component.canon.CanonType
+import pro.ikili.kibicomputers.core.runtime.component.link.ComponentHost
+import pro.ikili.kibicomputers.core.runtime.component.link.ComponentProgram
+import pro.ikili.kibicomputers.core.runtime.component.link.HostFunction
+import pro.ikili.kibicomputers.core.runtime.component.link.HostWait
+import pro.ikili.kibicomputers.core.runtime.component.link.LinkTesting
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
@@ -424,15 +431,81 @@ class TypeResolveWorkTest {
         assertEquals("止める", e.message)
     }
 
+    // 下の 2 つの形は、GC・型付き関数参照の断り（#1272）を通り、元のバイト列の見積もりが 0。`ref.func` の値が待ち点をまたぐと、変換が
+    // 具体的な型（`(ref null $f)`）の一時ローカルを足す（#1059）ので、変換の後でだけ増える。この手間を抑えるのは変換の後の確かめだけ
+
     @Test
-    fun `待機点への変換の後のバイト列でも数える`() {
-        // 待ち点（fd_read）をまたいで、具体的な型への参照と i32 を交互にスタックに積む。変換は、退避する値のためのローカルを型ごとの組で足す
-        val wasm = waitingModule()
-        val before = TypeResolveWork.estimate(wasm)
-        val transformed = Instrumentation.applyDetailed(wasm, WasiP1.WAIT_IMPORTS).bytes
-        val after = TypeResolveWork.estimate(transformed)
-        assertTrue(after > before, "変換の前 $before、後 $after")
-        assertResolveWork(assertThrows { TypeResolveWork.check(transformed, before, "待機点への変換の後") }, "待機点への変換の後")
+    fun `p1の読み込みは、待機点への変換の後のバイト列でも数える`() {
+        val wasm = wat(
+            """
+            (module
+              (type %f (func (param i32 i32 i32 i32 i32 i32 i32)))
+              (import "wasi_snapshot_preview1" "fd_read" (func %read (param i32 i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (table 1 funcref)
+              (elem declare func %g)
+              (func %g (type %f))
+              (func (export "_start")
+                (i32.const 0)
+                (ref.func %g)
+                (drop (call %read (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))
+                (table.set 0)))
+            """.trimIndent(),
+        )
+        assertEquals(0, TypeResolveWork.estimate(wasm))
+        val after = TypeResolveWork.estimate(Instrumentation.applyDetailed(wasm, WasiP1.WAIT_IMPORTS).bytes)
+        assertTrue(after > 0, "変換の後の見積もりが増えない")
+        val limits = ModuleLimits(maxTypeResolveWork = 0)
+        // 変換しない読み込みは、上限 0 で通る
+        assertDoesNotThrow { Program.loadMetered(runtime, wasm, limits) }
+        assertResolveWork(
+            assertThrows { Program.loadMetered(runtime, wasm, limits, WasiP1.WAIT_IMPORTS) },
+            "上限 0",
+            "燃料の計測コードの挿入と待機点への変換の後",
+        )
+        assertDoesNotThrow { Program.loadMetered(runtime, wasm, ModuleLimits(maxTypeResolveWork = after), WasiP1.WAIT_IMPORTS) }
+    }
+
+    @Test
+    fun `コンポーネントのcoreモジュールも、待機点への変換の後のバイト列で数える`() {
+        val host = ComponentHost.of(
+            LinkTesting.host("test:host/wait", "get" to HostFunction(LinkTesting.fn(emptyList(), CanonType.U32), HostCost.CALL, HostWait.UNWIND) { _, _ -> LinkTesting.u32(7) }),
+        )
+        val component = wat(
+            """
+            (component
+              (import "test:host/wait" (instance %h (export "get" (func (result u32)))))
+              (alias export %h "get" (func %get))
+              (core func %get_lower (canon lower (func %get)))
+              (core module %main
+                (type %f (func (param i32 i32 i32 i32 i32 i32 i32)))
+                (import "host" "get" (func %get (result i32)))
+                (table 1 funcref)
+                (elem declare func %g)
+                (func %g (type %f))
+                (func (export "run") (result i32)
+                  (i32.const 0) (ref.func %g) (drop (call %get)) (table.set 0)
+                  (i32.const 0)))
+              (core instance %hx (export "get" (func %get_lower)))
+              (core instance %m (instantiate %main (with "host" (instance %hx))))
+              (func (export "run") (result u32) (canon lift (core func %m "run"))))
+            """.trimIndent(),
+        )
+
+        fun load(work: Long, asyncify: Boolean) = ComponentProgram.load(
+            LinkTesting.runtime,
+            component,
+            host,
+            metered = true,
+            limits = ComponentLimits(moduleLimits = ModuleLimits(maxTypeResolveWork = work)),
+            policy = LinkTesting.ANY_IMPORT,
+            asyncify = asyncify,
+        )
+        // 変換しない読み込みは、上限 0 で通る
+        assertDoesNotThrow { load(0, asyncify = false) }
+        assertResolveWork(assertThrows { load(0, asyncify = true) }, "上限 0", "燃料の計測コードの挿入と待機点への変換の後")
+        val p = assertDoesNotThrow { load(ModuleLimits.DEFAULT.maxTypeResolveWork, asyncify = true) }
+        assertTrue(p.waitPoints, "${p.waitPointRejection}")
     }
 
     @Test

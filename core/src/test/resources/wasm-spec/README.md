@@ -7,8 +7,9 @@
 - `try_table-no-tail-call.wast`: `try_table.wast` から、末尾呼び出し（T2 の外で、変換が断る）を使う関数 2 つとその確かめだけを抜いた写し。書き換えたのはこれだけ。
 - ほか: タグ `wg-2.0`（コミット `fffc6e12fa454e475455a7b58d3b5dc343980c10`）の `test/core/`。
 
-`try_table.wast`・`try_table-no-tail-call.wast` の一部のモジュールは、タグの引数や戻り値に具体的な型への参照（`(ref $t)`）を使う。これは型付き関数参照の提案で、
+`try_table.wast`・`try_table-no-tail-call.wast` の一部のモジュールは、タグの引数に具体的な型への参照（`(ref $t)`）を使う。これは型付き関数参照の提案で、
 本番の `exec` は読み込みで断る（#1272）。比較器は `EndiveRuntime` を直に呼ぶので、ここでは動く。#1305 で型付き参照のコードを消すときに、外す候補。
+どのモジュールが断られ、ほかが断られないことは `WasmSpecRejectionTest` が確かめる（断られるものが変わったら、そのテストの一覧を直す）。
 
 入れていないもの:
 

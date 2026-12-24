@@ -119,7 +119,8 @@ internal object ModulePrescan {
         // 失敗して、いつもの理由で断る。重い検証は parse の後なので、そこには届かない。parse の中の型の解決の手間は、上の上限の中に収まる）
         val module = parseUnvalidated(bytes) ?: return
         deadline?.check("構造の確認")
-        // 型のセクションのほかで GC・型付き関数参照を使うものを断る（#1272）。どのモジュールにも当てる（下の早道には入れない）
+        // 型のセクションを読むときに断らなかった GC・型付き関数参照（ほかの場所の参照・命令と、null を許さない参照型）を断る（#1272）。
+        // どのモジュールにも当てる（下の早道には入れない）
         GcProposals.findUse(module, deadline)?.let(GcProposals::reject)
         deadline?.check("構造の確認")
         // 関数の型の確かめも比べも slack 以下なら、関数の型・比べの手間は 0 なので、命令を読まない（ふつうのモジュールの早道）。
