@@ -87,7 +87,7 @@ internal class PreparedRestore(
     fun discard() {
         for ((rt, instance) in runtimes) {
             closeQuietly(instance)
-            // 命令の列の勘定（#1164）。表に入れ終えたものも重ねて呼んでよい（1 回だけ返る）
+            // 使用中のプログラムの勘定（#1164）。表に入れ終えたものも重ねて呼んでよい（1 回だけ返る）
             rt.machine.runner.releaseRetainedCode(rt)
         }
         for (fs in fileSystems.values) retireQuietly(fs)
@@ -333,7 +333,7 @@ internal class MachineRestore(private val machine: Machine, private val request:
         val waitImports = Program.cacheWaitImports(bytes, source.waitImports.toSet())
         val host = KernelDrivers.COMPONENT_HOST
         val loader = machine.scheduler.options.programLoader ?: ProgramLoader(Program::loadExecutable)
-        // 復元は公平の組の読み込みの上限では断らない（断ると冷えた起動になり、動いていた状態を失う。#738）
+        // 復元は公平の組の読み込みの数と、待ちのバイト数（#1267）の上限では断らない（断ると冷えた起動になり、動いていた状態を失う。#738）
         return machine.scheduler.programs.load(machine.id, machine.fairShareGroup, false, bytes, source.metered, waitImports) { b ->
             loader.load(runtime, b, limits, source.metered, waitImports, host)
         }
@@ -630,7 +630,7 @@ internal class MachineRestore(private val machine: Machine, private val request:
 
         /** インスタンスを作り直せなかった理由（#576）: [rt] の RAM の勘定が確保を断っていたら NO_MEMORY、ほかは RESTORE_FAILED */
         internal fun restoreInstanceFailureCause(rt: ProcessRuntime): ColdBootCause =
-            if (rt.memory.refusedReservation || rt.retainedCodeRefused) ColdBootCause.NO_MEMORY else ColdBootCause.RESTORE_FAILED
+            if (rt.memory.refusedReservation) ColdBootCause.NO_MEMORY else ColdBootCause.RESTORE_FAILED
 
         /** 読み込みの待ち行列が混んでいるときに、やり直し続ける上限（仮の値） */
         private const val BUSY_RETRY_MILLIS: Long = 60_000

@@ -2086,6 +2086,7 @@ public class Machine private constructor(
      *   （プロセスからの呼び出しは、CPU と許可を返して待つ）。重いので、メインスレッドからは呼ばない
      * - 読み込みの待ち行列はマシンごとに分けて巡回する（#363）。このマシンの読み込み中・待ち行列にある読み込みが上限
      *   （[pro.ikili.kibicomputers.core.kernel.process.ProgramCache.DEFAULT_MAX_PENDING_PER_OWNER]）に達していたら `AGAIN`。
+     *   プロセスからの呼び出しは、待っている実行ファイルのバイト数が台・持ち主・サーバー全体の上限を超えるときも `AGAIN`（#1267）。
      *   待つのをやめたら（止められた・起動の取り消し）、ほかに待つ側がなく、まだ始まっていない読み込みは取り消す。
      *   ほかの台が相乗りしていても、このマシンの数からは外す（#383。始まっていない読み込みは相乗りした台の数に移る）。
      *   最近 WASM として読めなかったものは、読み込み直さずに `NOEXEC`
@@ -2178,24 +2179,23 @@ public class Machine private constructor(
         val waitImports = Program.cacheWaitImports(executable.bytes, if (scheduler.options.asyncifyExecutables) drivers.waitImports else emptySet())
         val host = KernelDrivers.COMPONENT_HOST
         val loader = scheduler.options.programLoader ?: ProgramLoader(Program::loadExecutable)
-        // 公平の組の読み込みの上限で断るのはゲストの exec だけ（init は parentPid = 0。起動の失敗にしない。#738）
+        // 公平の組の読み込みの数と、待ちのバイト数（#1267）の上限で断るのはゲストの exec だけ（init は parentPid = 0。起動の失敗にしない。#738）
         val future = scheduler.programs.load(id, fairShareGroup, parentPid != 0, executable.bytes, metered, waitImports) { bytes ->
             loader.load(runtime, bytes, limits, metered, waitImports, host)
         }
-        // 読み込みが終わったら、元のバイト列をモジュールの置き場に書く（#82。読み込みのスレッドで。メインスレッドでは書かない）
-        val original = executable.bytes
-        future.whenComplete { program, _ -> if (program != null) storeModule(program, original) }
-        return PendingExec(executable.path.toString(), executable.args, drivers, options, parentPid, future, original)
+        // 元のバイト列は待つ側に持たせない（読み込むまでは ProgramCache の読み込み 1 つが、読み込んだ後は Program が、1 個だけ持つ。#1267）
+        return PendingExec(executable.path.toString(), executable.args, drivers, options, parentPid, future)
     }
 
     /**
-     * [program] の元のバイト列 [original] をモジュールの置き場に書く（#82）。カーネルロックの外で呼ぶ。
+     * [program] の元のバイト列（[Program.sourceBytes]）をモジュールの置き場に書く（#82）。プロセスを作る前に、カーネルロックの外で呼ぶ
+     * （書く時機は #1285 で見直す）。コンポーネントは保存できないので書かない（#1267）。
      * [ModuleStore.contains] で飛ばさず、いつも [ModuleStore.put] を呼ぶ（#551）。`contains` は作るときの種（ファイル名だけ）でも
      * 真になるので、飛ばすと壊れた種のファイルを確かめる機会がなくなる。`put` は中身を確かめたものなら I/O をせずに戻る。
      * 書けなくても続ける（そのプロセスは保存できない）
      */
-    private fun storeModule(program: Program, original: ByteArray?) {
-        if (original == null) return
+    private fun storeModule(program: Program) {
+        val original = program.sourceBytes ?: return
         val store = scheduler.moduleStore
         val hash = program.moduleSource.originalHash
         try {
@@ -2213,7 +2213,7 @@ public class Machine private constructor(
     @Throws(FsException::class)
     internal fun finishExec(pending: PendingExec, asInit: Boolean = false): Int {
         val program = loadedProgram(pending)
-        storeModule(program, pending.originalBytes)
+        storeModule(program)
         val driver = pending.drivers.create(program)
         return spawn(program, driver, pending.options.copy(args = pending.args), pending.parentPid, asInit)
     }
@@ -2222,7 +2222,7 @@ public class Machine private constructor(
     @Throws(FsException::class)
     internal fun finishExecWithHandle(pending: PendingExec, place: HandlePlacement? = null): ProcessHandle {
         val program = loadedProgram(pending)
-        storeModule(program, pending.originalBytes)
+        storeModule(program)
         val driver = pending.drivers.create(program)
         return spawnWithHandle(program, driver, pending.options.copy(args = pending.args), pending.parentPid, place)
     }
@@ -2413,18 +2413,25 @@ public class Machine private constructor(
         }
         Shebang.parse(head, headLength)?.let { return ExecutableContent.Script(it) }
         if (size > MachineLimits.MAX_EXECUTABLE_BYTES) fsError(Errno.FBIG, "$path は大きすぎる（${size} バイト。上限 ${MachineLimits.MAX_EXECUTABLE_BYTES}）")
-        val out = ByteArrayOutputStream(maxOf(size.toInt(), headLength))
-        out.write(head, 0, headLength)
-        if (headLength == head.size) {
-            val buf = ByteArray(64 * 1024)
-            while (true) {
-                val n = vfs.read(file, buf, 0, buf.size)
+        if (headLength < head.size) return ExecutableContent.Binary(head.copyOf(headLength))
+        // stat の大きさの配列に直接読む（写しを作らない。#1267）。stat は開く前のものなので、読む間に伸び縮みしていれば合わせる
+        var bytes = head.copyOf(maxOf(size.toInt(), headLength))
+        var length = headLength
+        val probe = ByteArray(1)
+        while (true) {
+            if (length < bytes.size) {
+                val n = vfs.read(file, bytes, length, bytes.size - length)
                 if (n <= 0) break
-                out.write(buf, 0, n)
-                if (out.size() > MachineLimits.MAX_EXECUTABLE_BYTES) fsError(Errno.FBIG, "$path は大きすぎる（上限 ${MachineLimits.MAX_EXECUTABLE_BYTES}）")
+                length += n
+            } else {
+                // 配列が埋まった。まだ続きがあれば（読む間に伸びた・stat の大きさが 0 のファイル）伸ばす
+                if (vfs.read(file, probe, 0, 1) <= 0) break
+                if (length >= MachineLimits.MAX_EXECUTABLE_BYTES) fsError(Errno.FBIG, "$path は大きすぎる（上限 ${MachineLimits.MAX_EXECUTABLE_BYTES}）")
+                bytes = bytes.copyOf(minOf(maxOf(length * 2, 64 * 1024), MachineLimits.MAX_EXECUTABLE_BYTES))
+                bytes[length++] = probe[0]
             }
         }
-        return ExecutableContent.Binary(out.toByteArray())
+        return ExecutableContent.Binary(if (length == bytes.size) bytes else bytes.copyOf(length))
     }
 
     /** 割り当てる fd 1つ。表にあるオブジェクト（[Existing]）か、まだ表に足していないもの（[NewObject]） */

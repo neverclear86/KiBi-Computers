@@ -177,7 +177,8 @@ Checked in parameter order (`path` → `args` → `env` → `cwd` → `fds`); th
 | A NUL in an `args` or `env` string, or an `env` name that is empty or contains `=` | `invalid` |
 | An `fd` or a `parent` fd in `fds` of 2^31 or more | `bad-descriptor` |
 | The executable is missing, not a regular file, or not in a runnable form, or a shebang was followed more than 4 times | `no-entry`, `access`, `no-exec`, `loop`, and so on |
-| This machine's loads in progress and waiting loads are at the limit (provisional) | `again` |
+| The number of loads in progress and waiting is at the limit for this machine or for the same owner (provisional) | `again` |
+| The total size of the executables being loaded or waiting to load would go over the limit for this machine, for the same owner, or for the whole server (provisional) | `again` |
 | `cwd` missing or not a directory | `no-entry`, `not-directory` |
 | The parent's working directory changed while the executable was loading (when `cwd` or a preopen in `fds` is given) | `again` |
 | An `fd` in `fds` of 256 or more (only 0 to 2 and 3 to 255 can be given), or a `parent` fd that is not open | `bad-descriptor` |

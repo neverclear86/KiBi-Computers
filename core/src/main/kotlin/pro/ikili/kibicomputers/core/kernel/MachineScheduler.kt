@@ -5,6 +5,7 @@ import pro.ikili.kibicomputers.core.device.DeviceFailureLog
 import pro.ikili.kibicomputers.core.kernel.process.ProcessRuntime
 import pro.ikili.kibicomputers.core.persist.ModuleStore
 import pro.ikili.kibicomputers.core.kernel.process.Program
+import pro.ikili.kibicomputers.core.kernel.process.PendingBytesLimits
 import pro.ikili.kibicomputers.core.kernel.process.ProgramCache
 import pro.ikili.kibicomputers.core.kernel.sched.Dispatcher
 import pro.ikili.kibicomputers.core.kernel.sched.FairShareGroup
@@ -67,6 +68,9 @@ public class MachineScheduler private constructor(
 
         /** スタックトレースを出した、接続層の例外の場所を覚える数の上限（#674。仮の値） */
         internal const val HOST_FAILURE_TRACE_LIMIT = 64
+
+        /** 1 台が読み込みを待たせられる実行ファイルのバイト数の上限（仮: 32 MiB。確定は #251。#1267） */
+        internal const val MAX_PENDING_LOAD_BYTES_PER_MACHINE: Long = 32L * 1024 * 1024
 
         /** 内部の設定（テスト用の差し替え）を付けてスケジューラを作る。 */
         @JvmSynthetic
@@ -179,7 +183,18 @@ public class MachineScheduler private constructor(
         compilerExecutor,
         failureTtlNanos = options.programFailureTtlNanos,
         maxPendingPerGroup = config.maxPendingLoadsPerGroup.let { if (it == 0) Int.MAX_VALUE else it },
+        pendingBytesLimits = PendingBytesLimits(
+            owner = { hooks.pendingLoadBytesMachineLimit ?: MAX_PENDING_LOAD_BYTES_PER_MACHINE },
+            group = { if (config.ownerGroups) pendingLoadBytesLimit() / 2 else Long.MAX_VALUE },
+            total = ::pendingLoadBytesLimit,
+        ),
     )
+
+    /**
+     * 読み込みを待つ実行ファイルのバイト数の、サーバー全体の上限（#1267。仮: 最大ヒープの 1/8。確定は #251）。1 人の持ち主はその 1/2 まで。
+     * テストは [KernelTestHooks.pendingLoadBytesLimit]・[KernelTestHooks.pendingLoadBytesMachineLimit] で差し替える
+     */
+    private fun pendingLoadBytesLimit(): Long = hooks.pendingLoadBytesLimit ?: (Runtime.getRuntime().maxMemory() / 8)
 
     /**
      * サーバー全体の RAM の勘定（#362。上限は [SchedulerConfig.totalMemoryBytes]）。各マシンの勘定（[Machine.memoryAccount]）の親。
@@ -334,7 +349,8 @@ public class MachineScheduler private constructor(
     internal val gcRecountHeap = GcRecountHeapBudget(limit = { hooks.gcRecountHeapLimit ?: (Runtime.getRuntime().maxMemory() / 8) })
 
     /**
-     * 使われている間のプログラムが持ち続ける命令の列（`Program.retainedCodeBytes`。インタプリタで動く関数の本体）の、サーバー全体の上限（#1164）。
+     * 使われている間のプログラムが持ち続けるヒープ（`Program.heapWeight`。インタプリタで動く関数の命令の列と、元のバイト列）の、サーバー全体の上限
+     * （#1164・#1267）。init と復元は、数えるが断らない。
      * 既定は最大ヒープの 1/8（仮の値で、確定は #251）。プロセスの最初のインスタンスを作る前に数え、プロセスがマシンの表から外れるときに返す。
      * 1 台（持ち主）あたりの上限は、その 1/4（仮の値で、確定は #251）: 1 台が別々の重いプログラムでサーバー全体の枠を埋め、ほかの全台が
      * 重いプログラムを動かせなくなることを防ぐ。テストは [KernelTestHooks.retainedCodeLimit]・[KernelTestHooks.retainedCodeOwnerLimit] で差し替える
@@ -972,6 +988,12 @@ public class SchedulerConfig private constructor(builder: Builder) {
     public val maxPendingLoadsPerGroup: Int = builder.maxPendingLoadsPerGroup
 
     /**
+     * 公平の組（持ち主）を見分ける接続層か（#1267。コンフィグの項目ではない）。`false`（1.20.1。#897）なら全台が 1 つの組になるので、
+     * コンフィグの項目のない組ごとの上限（読み込みを待つバイト数）を掛けない
+     */
+    public val ownerGroups: Boolean = builder.ownerGroups
+
+    /**
      * 実行ファイルの読み込み（燃料の計測コードの挿入・パース・コンパイル）を行うスレッドの数（仮: 1。#37）。
      * 優先度を下げたスレッドで、仕事がなければ終わる
      */
@@ -1031,6 +1053,7 @@ public class SchedulerConfig private constructor(builder: Builder) {
         internal var maxBlockingProcessesPerGroup: Int = 64
         internal var guaranteedBlockingProcessesPerGroup: Int = 16
         internal var maxPendingLoadsPerGroup: Int = 64
+        internal var ownerGroups: Boolean = true
         internal var compilerThreads: Int = 1
         internal var programCacheEntries: Int = 32
         internal var programCacheBytes: Long = 32L * 1024 * 1024
@@ -1086,6 +1109,11 @@ public class SchedulerConfig private constructor(builder: Builder) {
         public fun maxPendingLoadsPerGroup(value: Int): Builder = apply {
             require(value >= 0) { "maxPendingLoadsPerGroup は 0 以上" }
             maxPendingLoadsPerGroup = value
+        }
+
+        /** 公平の組（持ち主）を見分ける接続層か（#1267） */
+        public fun ownerGroups(value: Boolean): Builder = apply {
+            ownerGroups = value
         }
 
         /** 実行ファイルを読み込むスレッドの数（1 以上） */

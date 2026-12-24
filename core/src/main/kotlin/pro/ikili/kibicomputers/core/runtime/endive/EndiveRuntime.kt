@@ -1572,6 +1572,16 @@ internal fun isCompiled(module: WasmModule): Boolean = (module as? EndiveWasmMod
 /** コンパイルした [module] のうち、インタプリタで動かす関数の番号（import を含めた番号。#424。テスト用） */
 internal fun interpretedFunctions(module: WasmModule): Set<Int> = (module as? EndiveWasmModule)?.interpretedFunctions ?: emptySet()
 
+/** [instance] の Endive のインスタンス（変換の比較器が、参照のグローバル・テーブルの中身を比べる。#1262。テスト用） */
+internal fun rawInstance(instance: WasmInstance): Instance = (instance as EndiveWasmInstance).rawInstance()
+
+/** 参照（externref など、Endive が Object で運ぶもの）を引数・結果に持つ export [name] も呼べる [WasmInstance.call]（#1262。テスト用） */
+internal fun callWithRefs(instance: WasmInstance, name: String, args: LongArray, refs: Array<Any?>): CallResult = try {
+    rawInstance(instance).export(name).applyWithRefs(args, refs)
+} catch (e: Throwable) {
+    rethrow(e)
+}
+
 /** テーブルの空の要素（Endive の `Value.REF_NULL_VALUE`） */
 private const val REF_NULL: Int = -1
 

@@ -67,6 +67,4 @@ internal class PendingExec internal constructor(
     val parentPid: Int,
     /** 読み込みの結果（呼び出しごとに別のもの。待つのをやめたら `cancel(false)`） */
     val future: CompletableFuture<Program>,
-    /** 実行ファイルの元のバイト列（モジュールの置き場に書く。#82） */
-    val originalBytes: ByteArray? = null,
 )

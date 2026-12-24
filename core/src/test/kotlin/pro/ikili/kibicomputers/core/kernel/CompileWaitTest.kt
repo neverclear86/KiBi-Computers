@@ -1,5 +1,6 @@
 package pro.ikili.kibicomputers.core.kernel
 
+import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -11,6 +12,7 @@ import pro.ikili.kibicomputers.core.kernel.process.KillSignal
 import pro.ikili.kibicomputers.core.kernel.process.ProcessDriverFactory
 import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
+import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.kernel.process.ProgramCache
 import pro.ikili.kibicomputers.core.kernel.process.StepResult
 import pro.ikili.kibicomputers.core.kernel.sched.FairShareGroup
@@ -367,6 +369,100 @@ class CompileWaitTest {
             machine.stop()
             machine.awaitTerminationOrFail()
         }
+    }
+
+    @Test
+    fun `同じ中身を待つ48プロセスで、元のバイト列はProgramの1個だけ`() = env {
+        // どのプロセスも、VFS から自分で読んだ写しを作ってから頼む（待つ間、その写しを持たない）
+        val programs = Collections.synchronizedList(ArrayList<Program>())
+        val recording = ProcessDriverFactory { p ->
+            programs += p
+            TestDriver(ProcessKind.BLOCKING) { StepResult.Exit(0) }
+        }
+        val m = h.machine(fuelPerTick = 1_000_000, maxProcesses = 128)
+        val bytes = exe()
+        m.mountRoot("/bin/x" to bytes)
+        val pids = List(48) {
+            val pending = AtomicReference<ExecWait>()
+            val driver = TestDriver(
+                ProcessKind.WAIT_POINT,
+                onResume = { ctx, _ ->
+                    ctx.finishExec(pending.get())
+                    StepResult.Exit(0)
+                },
+            ) { ctx ->
+                val w = ctx.beginExec("/bin/x", recording)
+                pending.set(w)
+                StepResult.Wait(listOf(w.key))
+            }
+            m.spawnTest(h.program(emptyModule()), driver)
+        }
+        tickUntil { pids.all { m.awaitingLoad(it) } }
+        // 読み込みは 1 件で、待ちのバイト数も 1 個分
+        assertEquals(1, h.scheduler.programs.loadingCount)
+        assertEquals(bytes.size.toLong(), h.scheduler.programs.pendingBytes)
+        gate.countDown()
+        tickUntil { pids.all { m.stateOf(it).isTerminal } }
+        assertEquals(48, programs.size)
+        assertArrayEquals(bytes, programs.first().sourceBytes)
+        assertTrue(programs.all { it.sourceBytes === programs.first().sourceBytes }, "元のバイト列が 1 個でない")
+        assertEquals(1L, h.scheduler.programs.loads.get())
+        assertEquals(0L, h.scheduler.programs.pendingBytes)
+        m.stop()
+        m.awaitTerminationOrFail()
+    }
+
+    @Test
+    fun `待ちのバイト数と使用中のプログラムの枠が埋まっていると、ゲストのexecはAGAINで、initは起動する`() = env {
+        val programs = h.scheduler.programs
+        val host = FailureHost()
+        val disk = initDisk(exe(exitingInit()))
+        h.scheduler.hooks.bootVolumes = BootVolumeOpener { id -> if (id == "d") BootVolume(disk, readOnly = false) else null }
+        h.scheduler.hooks.pendingLoadBytesLimit = 20
+        h.scheduler.hooks.retainedCodeLimit = 1
+        val filler = Any()
+        assertTrue(h.scheduler.retainedCode.tryAcquire(filler, 1_000))
+        // 他人の読み込みが全体の枠を使っている（空なら上限より大きくても 1 件は通る）
+        programs.load(Long.MIN_VALUE, "${Env.PREFIX}held".toByteArray() + ByteArray(100), true, emptySet()) {
+            gate.await()
+            throw WasmLoadException("held")
+        }
+        val held = programs.pendingBytes
+        assertTrue(held > 20)
+        val m = h.machine(fuelPerTick = 1_000_000)
+        m.mountRoot("/bin/x" to exe())
+        val out = AtomicReference<Any>()
+        // spawn したプロセスは「使用中」の枠で断られないよう、同梱の WASM のハッシュを借りる
+        val pid = m.spawnTest(bundledProgram(h), execer("/bin/x", out))
+        tickUntil { m.stateOf(pid).isTerminal }
+        assertEquals(Errno.AGAIN, (out.get() as FsException).errno)
+        assertEquals(held, programs.pendingBytes)
+        // init は、どちらの枠でも断らずに数える
+        val booting = h.machine(fuelPerTick = 1_000_000, host = host)
+        assertTrue(booting.boot(BootConfig.builder().bootDisks(listOf("d")).build()))
+        tickUntil("init の読み込みが数に入らない") { programs.pendingBytes > held }
+        h.scheduler.takeRetainedCodeMaxBytes()
+        gate.countDown()
+        tickUntil { !booting.isBooting }
+        repeat(5) { h.scheduler.tick() }
+        eventually(10_000, "init を使用中に数えない") {
+            h.scheduler.tick()
+            h.scheduler.takeRetainedCodeMaxBytes() > 1_000L
+        }
+        assertEquals(emptyList<Pair<BootFailure, String>>(), host.failures.toList(), "init を断って起動が失敗した")
+        assertEquals(0L, h.scheduler.retainedCodeRefusalCount)
+        eventually { programs.pendingBytes == 0L }
+        for (machine in listOf(m, booting)) {
+            machine.stop()
+            machine.awaitTerminationOrFail()
+        }
+    }
+
+    /** 同梱の WASM（重さ 0）として扱われる、何もしないプログラム */
+    private fun bundledProgram(h: Harness): Program {
+        val lua = requireNotNull(javaClass.getResourceAsStream("/kibicomputers/wasm/lua.wasm")) { "lua.wasm がない" }.use { it.readBytes() }
+        h.runtime.define(lua, emptyModule())
+        return Program.load(h.runtime, lua)
     }
 
     @Test

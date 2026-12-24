@@ -359,7 +359,7 @@ class RestoreModuleWaitTest {
     }
 
     @Test
-    fun `組の読み込みの上限に達していても、復元の読み込みは断らず、組の数に入れて待つ`() = timeout(limit) {
+    fun `組の読み込みの数とバイト数の上限に達していても、復元の読み込みは断らず、数に入れて待つ`() = timeout(limit) {
         val store = MachineSaveStore(dir, MachineIdIndex(), "test")
         val modules = MemoryModuleStore()
         val saved = save(store, modules).single()
@@ -379,12 +379,17 @@ class RestoreModuleWaitTest {
                 }
                 started.awaitOrFail("読み込み用のスレッドを塞げない")
                 assertEquals(1, programs.pendingOfGroup(group))
+                // 待ちのバイト数も、組と全体の上限を超えている（#1267）
+                h.scheduler.hooks.pendingLoadBytesLimit = 1
+                val held = programs.pendingBytes
+                assertTrue(held > 1)
 
                 val m = h.machine(fuelPerTick = 10_000_000, environment = MachineEnvironment.builder().fairnessKey(ownerId).build())
                 val finished = Finished()
                 assertTrue(m.restore(request(saved, store, finished)))
                 // 断らずに積む（断ると、やり直しの合間は数に入らず、いずれ冷えた起動に落ちる）
                 eventually(10_000, "復元の読み込みが組の数に入らない") { programs.pendingOfGroup(group) == 2 }
+                assertEquals(held + resource("prompt-wasi.wasm").size, programs.pendingBytes)
                 h.scheduler.tick()
                 assertTrue(m.isRestoring, "冷えた起動に落とさない")
                 assertTrue(finished.outcomes.isEmpty())
@@ -398,6 +403,7 @@ class RestoreModuleWaitTest {
                 assertEquals(RestoreOutcome.RESTORED, outcome, cause.toString())
                 assertEquals(MachineState.RUNNING, m.state)
                 eventually(10_000, "組の数が戻らない") { programs.pendingGroupCount == 0 }
+                assertEquals(0L, programs.pendingBytes)
                 assertNoCancelRegistration(m)
             } finally {
                 gate.countDown()
