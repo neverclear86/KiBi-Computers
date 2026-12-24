@@ -308,7 +308,7 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
      * 復元を始める（#85、ADR 0085）。[beginRestore] で順番待ちでなければ何もしない。部品・電力・マシンを [turnOn] と同じに確かめて
      * マシンを作り、[source] があれば [Machine.restore] で戻す。終わったら（戻せた・冷えた起動にする）メインスレッドで、まだこのケースの
      * 今のマシンなら [onReady] を呼び（デバイスをつなぐ）、戻せたらまだ実行していないデバイスの呼び出しを回し直し、冷えた起動なら
-     * [Machine.coldBootAfterRestore] を呼ぶ。[source] がない（ID がない・新しい ID・書き込みが終わらない）か、受け付けられなければ、
+     * [Machine.coldBootAfterRestore] を呼ぶ。[source] がない（ID がない・新しい ID）か、受け付けられなければ、
      * マシンの復元の経路は通さずに（`quiesce` も取らない）、[onReady] → [bootConfig] での起動 → `finished`
      * （[RestoreOutcome.COLD_BOOT]。理由は [coldStartCause]、受け付けられなければ [ColdBootCause.RESTORE_FAILED]）の順に、
      * この関数の中から同期で進める（#1221、ADR 1188 の S04×E21）。マシンを作れなければ（部品・電力・管理・作る処理が投げた）

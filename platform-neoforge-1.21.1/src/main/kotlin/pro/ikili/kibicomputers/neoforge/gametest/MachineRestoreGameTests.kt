@@ -4,6 +4,7 @@ import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
 import net.minecraft.gametest.framework.GameTest
 import net.minecraft.gametest.framework.GameTestHelper
+import net.minecraft.gametest.framework.GameTestSequence
 import net.minecraft.nbt.CompoundTag
 import net.minecraft.server.level.FullChunkStatus
 import net.minecraft.world.item.ItemStack
@@ -23,6 +24,7 @@ import pro.ikili.kibicomputers.core.display.TextBuffer
 import pro.ikili.kibicomputers.core.input.Key
 import pro.ikili.kibicomputers.core.input.KeyboardEvent
 import pro.ikili.kibicomputers.core.input.KeyboardEventCodec
+import pro.ikili.kibicomputers.core.kernel.Machine
 import pro.ikili.kibicomputers.core.kernel.MachineConfig
 import pro.ikili.kibicomputers.core.kernel.MachineState
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
@@ -713,11 +715,6 @@ object MachineRestoreGameTests {
         val be = level.getBlockEntity(pos) as CaseBlockEntity
         installRequired(be)
         helper.assertTrue(be.pressPowerButton() == ComputerStatus.RUNNING, "case should run but was ${be.computer}")
-        val config = ServerMachines.saveConfig
-        // 順番待ちが、書き込みの終わりを十分待つようにする（テストの間だけ）
-        ServerMachines.saveConfig = config.copy(restoreWriteWaitMillis = 60_000)
-        // 途中で落ちても、後のバッチに 60 秒の設定を残さない（#872）
-        restoreSaveConfigWhenDone(helper, config)
         var starts = 0
         var gate: WriterGate? = null
         // onLoad（追跡と索引）を待ってから、書き込みを積む
@@ -746,7 +743,6 @@ object MachineRestoreGameTests {
                 helper.assertTrue(be.computer.machine == null, "no machine should be created in a non-FULL chunk: ${be.computer}")
                 helper.assertTrue(be.computer.status == ComputerStatus.OFF, "the case should look off: ${be.computer}")
                 helper.assertTrue(be.computer.poweredOn, "the power state should be kept for the next load")
-                ServerMachines.saveConfig = config
                 // FULL に戻すと、tick の終わりに順番待ちに入る（書き込みは終わっているので、次の tick には始まりうる）
                 slot.setFull(true)
             }.thenWaitUntil {
@@ -815,6 +811,7 @@ object MachineRestoreGameTests {
     private const val WRITE_MARKER = "echo marker-575 > /tmp/m575 && echo marked-575"
     private const val MARKED = "marked-575"
     private const val MARKER = "marker-575"
+    private const val NO_MARKER = "no-marker-575"
 
     private fun assertScreenShows(helper: GameTestHelper, be: CaseBlockEntity, line: String) {
         val screen = be.wiring.connectedScreen
@@ -892,11 +889,8 @@ object MachineRestoreGameTests {
         val far = FarComputer(helper)
         val be = far.case
         helper.assertTrue(be.pressPowerButton() == ComputerStatus.RUNNING, "case should run but was ${be.computer}")
-        val config = ServerMachines.saveConfig
         var before: MachineIdentity? = null
         var gate: WriterGate? = null
-        // 途中で落ちても、後のバッチに変えた設定を残さない（#872）
-        restoreSaveConfigWhenDone(helper, config)
         helper.startSequence().thenWaitUntil { assertPrompt(helper, be) }.thenExecute {
             // 前の世代（印なし）を書いておく
             be.computer.prepareUnload()
@@ -909,8 +903,6 @@ object MachineRestoreGameTests {
             helper.assertTrue(before != null, "the save should assign an id")
             typeLine(helper, far.keyboard, WRITE_MARKER)
         }.thenWaitUntil { assertScreenShows(helper, be, MARKED) }.thenExecute {
-            // 順番待ちが書き込みの終わりを十分待つようにする（テストの間だけ）
-            ServerMachines.saveConfig = config.copy(restoreWriteWaitMillis = 60_000)
             gate = WriterGate(helper)
             far.setFull(false)
         }.thenWaitUntil {
@@ -936,86 +928,141 @@ object MachineRestoreGameTests {
                 reserved != null && reserved.generation > previous.generation,
                 "the reserved generation should be newer than $previous but was $reserved",
             )
-            be.startRestore(false)
+            be.startRestore()
             val source = be.lastRestoreSource
             helper.assertTrue(
                 source != null && source.id == reserved!!.id && source.generation == reserved.generation,
                 "the case should restore the reserved $reserved but was $source",
             )
-            ServerMachines.saveConfig = config
         }.thenWaitUntil { assertRestored(helper, be) }.thenExecute {
             typeLine(helper, far.keyboard, "cat /tmp/m575")
         }.thenWaitUntil { assertScreenShows(helper, be, MARKER) }.thenExecute { far.remove() }.thenSucceed()
     }
 
     /**
-     * 書き込みの期限切れ（#575、ADR 0084 の規則 9）: FULL に戻ったときに、その ID の書き込みが期限までに終わらなければ、冷えた起動にする。
-     * 遅れていた書き込みが後から終わると、`identity` はその世代に進む。書き込みのスレッドを tick をまたいで止めるので、専用のバッチにする
+     * 書き込みのスレッドを止めたままチャンクを FULL でなくして戻し、書き込みの終わりを待っている台（#1273）。
+     * `/tmp` に印を書いてから外すので、予約した世代から戻れば印が残り、新しく起動すれば消える
+     */
+    private class HeldRestore(private val helper: GameTestHelper) {
+        val far = FarComputer(helper)
+        val be: CaseBlockEntity get() = far.case
+        lateinit var gate: WriterGate
+            private set
+
+        /** 止めている書き込みが予約した世代 */
+        lateinit var reserved: MachineIdentity
+            private set
+
+        /** 待つ前の [CaseBlockEntity.restoreStarts] */
+        var starts = 0
+            private set
+        private lateinit var wait: WallClockWait
+
+        /** 順番待ちに入って [RESTORE_HELD_MILLIS] たつまで進める。続く手順は、まだ待っていることを確かめてから走る */
+        fun hold(): GameTestSequence {
+            helper.assertTrue(be.pressPowerButton() == ComputerStatus.RUNNING, "case should run but was ${be.computer}")
+            return helper.startSequence().thenWaitUntil { assertPrompt(helper, be) }.thenExecute {
+                typeLine(helper, far.keyboard, WRITE_MARKER)
+            }.thenWaitUntil { assertScreenShows(helper, be, MARKED) }.thenExecute {
+                gate = WriterGate(helper)
+                far.setFull(false)
+            }.thenWaitUntil {
+                far.assertDemoted(helper)
+                helper.assertTrue(be.pendingSave != null, "the demotion should reserve a generation")
+            }.thenExecute {
+                reserved = be.pendingSave!!.identity
+                starts = be.restoreStarts
+                far.setFull(true)
+            }.thenWaitUntil {
+                helper.assertTrue(ServerMachines.isRestoreQueued(be), "the case should wait for a restore: ${be.computer}")
+            }.thenExecute {
+                wait = WallClockWait(RESTORE_HELD_MILLIS, 50)
+            }.thenWaitUntil {
+                // GameTest のサーバーは tick の間で待たないので、壁時計で待つ
+                helper.assertTrue(!wait.pace(), "holding the write: $wait")
+            }.thenExecute {
+                helper.assertTrue(
+                    be.computer.isRestorePending && ServerMachines.isRestoreQueued(be),
+                    "the case should still wait for the write after $wait: ${be.computer}",
+                )
+                helper.assertTrue(
+                    be.computer.machine == null && be.restoreStarts == starts,
+                    "nothing should start before the write finishes: ${be.computer}, ${be.restoreStarts - starts} started",
+                )
+                helper.assertTrue(be.pendingSave?.identity == reserved, "the write should still be pending: ${be.pendingSave}")
+            }
+        }
+    }
+
+    /** 書き込みを止めたまま待たせる時間（壁時計。前にあった 2 秒の期限を超える長さ。#1273） */
+    private const val RESTORE_HELD_MILLIS = 2_500L
+
+    /**
+     * 書き込みの終わりの待ち（#1273、ADR 0084 の規則 9）: FULL に戻ったときに、その ID の書き込みが 2 秒を超えて終わらなくても冷えた起動にせず、
+     * 書き終わったら予約した世代から戻る（`/tmp` の印が残る）。書き込みのスレッドを tick をまたいで止めるので、専用のバッチにする
      */
     @JvmStatic
-    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = BOOT_TIMEOUT_TICKS, batch = "restore_write_timeout")
-    fun coldBootsWhenTheWriteDoesNotFinishInTime(helper: GameTestHelper) {
-        val far = FarComputer(helper)
-        val be = far.case
-        helper.assertTrue(be.pressPowerButton() == ComputerStatus.RUNNING, "case should run but was ${be.computer}")
-        val config = ServerMachines.saveConfig
-        var gate: WriterGate? = null
-        var starts = 0
-        // 途中で落ちても、後のバッチに期限 0 ms の設定を残さない（#872）
-        restoreSaveConfigWhenDone(helper, config)
-        var before = RestoreStats.now()
-        helper.startSequence().thenWaitUntil { assertPrompt(helper, be) }.thenExecute {
-            // 順番が来たら、書き込みを待たずに期限切れにする（テストの間だけ）
-            ServerMachines.saveConfig = config.copy(restoreWriteWaitMillis = 0)
-            starts = be.restoreStarts
-            before = RestoreStats.now()
-            gate = WriterGate(helper)
-            far.setFull(false)
-        }.thenWaitUntil {
-            far.assertDemoted(helper)
-            helper.assertTrue(be.pendingSave != null, "the demotion should reserve a generation")
-        }.thenExecute {
-            far.setFull(true)
-        }.thenWaitUntil {
-            helper.assertTrue(be.computer.machine != null, "the restore should start: ${be.computer}")
-        }.thenExecute {
-            helper.assertTrue(be.lastRestoreSource == null, "a timed-out write should cold-boot but was ${be.lastRestoreSource}")
-            // 共有の ServerMachines.Stats は並行するほかのテストでも動くので見ない（#708）。このケースの記録を見る
-            helper.assertTrue(be.restoreStarts > starts, "the restore should start from this case")
-            helper.assertTrue(be.lastRestoreTimedOut, "the restore should see the write timeout")
-            // このバッチは専用なので、数え口も見る（#708）。ほかの復元で増えても落ちないよう、増えたかだけを比べる
-            val after = RestoreStats.now()
-            helper.assertTrue(after.writeTimeouts > before.writeTimeouts, "the write timeout should be counted")
-            helper.assertTrue(after.coldStarts > before.coldStarts, "the cold boot should be counted")
-            // 保存元のない冷えた起動も、理由を付けて知らせ、冷えた起動の知らせとして数える（#1221）
+    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = BOOT_TIMEOUT_TICKS, batch = "restore_waits_for_write")
+    fun waitsForTheWriteAndRestoresTheReservedGeneration(helper: GameTestHelper) {
+        val held = HeldRestore(helper)
+        val be = held.be
+        held.hold().thenExecute { held.gate.close() }.thenWaitUntil { assertRestored(helper, be) }.thenExecute {
+            val source = be.lastRestoreSource
             helper.assertTrue(
-                be.lastRestoreOutcome == RestoreOutcome.COLD_BOOT && be.lastColdBootCause == ColdBootCause.WRITES_PENDING,
-                "a timed-out write should report COLD_BOOT (WRITES_PENDING) but was ${be.lastRestoreOutcome} (${be.lastColdBootCause})",
+                source != null && source.id == held.reserved.id && source.generation == held.reserved.generation,
+                "the case should restore the reserved ${held.reserved} but was $source",
             )
-            helper.assertTrue(after.fallbacks > before.fallbacks, "the cold boot should be reported as a fallback")
-            val pending = be.pendingSave
-            helper.assertTrue(pending != null, "the write should still be pending")
-            ServerMachines.saveConfig = config
-            gate!!.close()
-            gate = null
-            ServerMachines.drainSaves()
-            // 遅れていた書き込みの完了を受け取って、その世代に進む（ADR 0084 の「失う場面」と同じ形）
-            helper.assertTrue(be.pendingSave == null && be.identity == pending!!.identity, "the late write should be adopted: ${be.identity}")
-        }.thenWaitUntil { assertPrompt(helper, be) }.thenExecute { far.remove() }.thenSucceed()
+            helper.assertTrue(
+                be.restoreStarts == held.starts + 1 && be.lastRestoreOutcome == RestoreOutcome.RESTORED,
+                "the case should be restored once but was ${be.lastRestoreOutcome} (${be.lastColdBootCause}), ${be.restoreStarts - held.starts} started",
+            )
+            typeLine(helper, held.far.keyboard, "cat /tmp/m575")
+        }.thenWaitUntil { assertScreenShows(helper, be, MARKER) }.thenExecute { held.far.remove() }.thenSucceed()
+    }
+
+    /**
+     * 書き込みの終わりを待つ間に電源を切って入れると、待たずに新しく起動する（#1273）。遅れていた書き込みが後から終わっても、復元は始まらず、
+     * 起動した台がそのまま動く。書き込みのスレッドを tick をまたいで止めるので、専用のバッチにする
+     */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = BOOT_TIMEOUT_TICKS, batch = "restore_wait_power_cycle")
+    fun powerCyclingWhileWaitingForTheWriteBootsFresh(helper: GameTestHelper) {
+        val held = HeldRestore(helper)
+        val be = held.be
+        var fresh: Machine? = null
+        held.hold().thenExecute {
+            helper.assertTrue(be.pressPowerButton() == ComputerStatus.OFF, "the first press should turn the case off: ${be.computer}")
+            helper.assertTrue(!ServerMachines.isRestoreQueued(be), "turning off should leave the restore queue")
+            helper.assertTrue(be.pressPowerButton() == ComputerStatus.RUNNING, "the second press should boot the case: ${be.computer}")
+            fresh = be.computer.machine
+            helper.assertTrue(fresh != null && !fresh!!.isRestoring, "the case should boot without a restore: ${be.computer}")
+            held.gate.close()
+        }.thenWaitUntil {
+            helper.assertTrue(be.pendingSave == null, "the late write should complete")
+            assertPrompt(helper, be)
+        }.thenExecute {
+            typeLine(helper, held.far.keyboard, "cat /tmp/m575 || echo $NO_MARKER")
+        }.thenWaitUntil { assertScreenShows(helper, be, NO_MARKER) }.thenExecute {
+            helper.assertTrue(be.restoreStarts == held.starts, "no restore should start: ${be.restoreStarts - held.starts} started")
+            helper.assertTrue(
+                be.computer.machine === fresh && fresh!!.state == MachineState.RUNNING,
+                "the fresh machine should keep running: ${be.computer}",
+            )
+            held.far.remove()
+        }.thenSucceed()
     }
 
     /** [ServerMachines.Stats] の復元の数え口の、ある時点の値（#708） */
     private data class RestoreStats(
         val fromSave: Long,
         val coldStarts: Long,
-        val writeTimeouts: Long,
         val restored: Long,
         val fallbacks: Long,
         val versionMismatches: Long,
     ) {
         companion object {
             fun now() = with(ServerMachines.Stats) {
-                RestoreStats(restoresFromSave, restoresColdStart, restoreWriteTimeouts, restored, restoreFallbacks, restoreVersionMismatches)
+                RestoreStats(restoresFromSave, restoresColdStart, restored, restoreFallbacks, restoreVersionMismatches)
             }
         }
     }
@@ -1035,16 +1082,12 @@ object MachineRestoreGameTests {
         }
 
         var before = RestoreStats.now()
-        ServerMachines.recordRestoreStart(fromSave = true, writesTimedOut = false)
+        ServerMachines.recordRestoreStart(fromSave = true)
         expect("from save", before, before.copy(fromSave = before.fromSave + 1))
 
         before = RestoreStats.now()
-        ServerMachines.recordRestoreStart(fromSave = false, writesTimedOut = false)
+        ServerMachines.recordRestoreStart(fromSave = false)
         expect("cold start", before, before.copy(coldStarts = before.coldStarts + 1))
-
-        before = RestoreStats.now()
-        ServerMachines.recordRestoreStart(fromSave = false, writesTimedOut = true)
-        expect("write timeout", before, before.copy(coldStarts = before.coldStarts + 1, writeTimeouts = before.writeTimeouts + 1))
 
         before = RestoreStats.now()
         ServerMachines.countRestoreFinished(RestoreOutcome.RESTORED, null)
@@ -1125,7 +1168,7 @@ object MachineRestoreGameTests {
         helper.assertTrue(be.computer.beginRestore(), "a powered-on case should wait for a restore")
         helper.assertTrue(be.currentIdentity == null, "a fresh case should have no identity but had ${be.currentIdentity}")
         val before = RestoreStats.now()
-        be.startRestore(false)
+        be.startRestore()
         val after = RestoreStats.now()
         helper.assertTrue(be.lastRestoreSource == null, "no identity should not make a restore source but was ${be.lastRestoreSource}")
         helper.assertTrue(
@@ -1161,7 +1204,7 @@ object MachineRestoreGameTests {
         be.restorePreparationHook = Runnable { throw boom }
         var thrown: Throwable? = null
         try {
-            be.startRestore(false)
+            be.startRestore()
         } catch (e: IllegalStateException) {
             thrown = e
         } finally {
@@ -1286,7 +1329,7 @@ object MachineRestoreGameTests {
                 val boom = IllegalStateException("preparation failed (test)")
                 failed.restorePreparationHook = Runnable { throw boom }
                 try {
-                    failed.startRestore(false)
+                    failed.startRestore()
                 } catch (e: IllegalStateException) {
                     helper.assertTrue(e === boom, "unexpected failure: $e")
                 } finally {
