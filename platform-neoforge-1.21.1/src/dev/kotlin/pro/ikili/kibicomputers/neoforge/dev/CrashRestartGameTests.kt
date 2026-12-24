@@ -101,21 +101,21 @@ object CrashRestartGameTests {
         val first = ReadySave()
         val second = ReadySave()
         helper.startSequence()
-            .thenWaitUntil { paced(wait) { assertLine(helper, pos, "$") } }
+            .thenWaitUntil { paced(helper, wait) { assertLine(helper, pos, "$") } }
             .thenExecute { typeLine(helper, pos, COUNT_LINES) }
-            .thenWaitUntil { paced(wait) { assertLine(helper, pos, "ready") } }
+            .thenWaitUntil { paced(helper, wait) { assertLine(helper, pos, "ready") } }
             .thenExecute { typeLine(helper, pos, "a") }
-            .thenWaitUntil { paced(wait) { assertLine(helper, pos, "line 1: a") } }
-            .thenWaitUntil { paced(wait) { saveWhenReady(helper, case, first) } }
+            .thenWaitUntil { paced(helper, wait) { assertLine(helper, pos, "line 1: a") } }
+            .thenWaitUntil { paced(helper, wait) { saveWhenReady(helper, case, first) } }
             .thenExecute {
                 first.take(helper)
                 // 世代 N を指すチャンクの NBT を、ディスクまで書く（flush）
                 helper.level.server.saveAllChunks(true, true, true)
                 typeLine(helper, pos, "b")
             }
-            .thenWaitUntil { paced(wait) { assertLine(helper, pos, "line 2: b") } }
+            .thenWaitUntil { paced(helper, wait) { assertLine(helper, pos, "line 2: b") } }
             .thenExecute { haltBeforeNextGeneration(helper, case, marker, exitCode) }
-            .thenWaitUntil { paced(wait) { saveWhenReady(helper, case, second) } }
+            .thenWaitUntil { paced(helper, wait) { saveWhenReady(helper, case, second) } }
             .thenExecute { helper.fail("the process should have halted before renaming the next generation (writes=${second.writes})") }
     }
 
@@ -156,7 +156,7 @@ object CrashRestartGameTests {
         var expectedLine = ""
         helper.startSequence()
             .thenWaitUntil {
-                paced(wait) {
+                paced(helper, wait) {
                     val case = caseAt(helper, pos)
                     helper.assertTrue(
                         case.lastRestoreOutcome != null && case.computer.machine?.isRestoring == false,
@@ -183,7 +183,7 @@ object CrashRestartGameTests {
                     expectedLine = cause!!.consoleNotice
                 }
             }
-            .thenWaitUntil { paced(wait) { assertLine(helper, pos, expectedLine) } }
+            .thenWaitUntil { paced(helper, wait) { assertLine(helper, pos, expectedLine) } }
             .thenExecute { Files.writeString(pathProperty(RESTART_MARKER_PROPERTY), expectedLine) }
             .thenSucceed()
     }
@@ -211,12 +211,16 @@ object CrashRestartGameTests {
         helper.assertTrue(expected in lines, "the screen should show \"$expected\": $lines")
     }
 
-    /** [check] が落ちた tick は少し眠り、待ちを壁時計で数える */
-    private inline fun paced(wait: WallClockWait, check: () -> Unit) {
+    /**
+     * [check] が落ちた tick は少し眠り、待ちを壁時計で数える。上限を過ぎたらテストを落とす。
+     * `thenWaitUntil` は検査の例外を飲み込んで次の tick も回すので、投げるだけでは落ちない。
+     * 落としたあとも例外は投げて、後ろの段に進ませない
+     */
+    private inline fun paced(helper: GameTestHelper, wait: WallClockWait, check: () -> Unit) {
         try {
             check()
         } catch (e: GameTestAssertException) {
-            wait.pace()
+            if (!wait.pace()) helper.testInfo.fail(GameTestAssertException("waited $wait: ${e.message}"))
             throw e
         }
     }
