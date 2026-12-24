@@ -1,5 +1,6 @@
 package pro.ikili.kibicomputers.core.testing
 
+import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -23,11 +24,32 @@ class KnownDifferencesTest {
     }
 
     @Test
+    fun `失敗の文を決めた差は、別の所で落ちるようになったら落とす`() {
+        val pinned = KnownDifferences {
+            differ("名前だけ", null, listOf("a"))
+            differAt("場所まで", 76, mapOf("b" to "x.rs:46:18:"))
+        }
+        assertEquals(setOf("a"), pinned.unpinned)
+        assertNull(pinned.mismatch(mapOf("a" to "何でも", "b" to "panicked at x.rs:46:18: NOTSUP")))
+        val moved = pinned.mismatch(mapOf("a" to "何でも", "b" to "panicked at x.rs:40:5: INVAL"))!!
+        assertTrue(moved.contains("b: 期待する部分「x.rs:46:18:」がない: panicked at x.rs:40:5: INVAL"), moved)
+        val fixed = pinned.mismatch(mapOf("a" to "何でも"))!!
+        assertTrue(fixed.contains("b: 場所まで（#76）"), fixed)
+        assertThrows<IllegalArgumentException> { KnownDifferences { differAt("空の文", null, mapOf("a" to "")) } }
+    }
+
+    @Test
     fun `同じ名前を 2 回は挙げられない`() {
         assertThrows<IllegalArgumentException> {
             KnownDifferences {
                 differ("1", 1, listOf("a"))
                 differ("2", 2, listOf("a"))
+            }
+        }
+        assertThrows<IllegalArgumentException> {
+            KnownDifferences {
+                differ("1", 1, listOf("a"))
+                differAt("2", 2, mapOf("a" to "x"))
             }
         }
     }

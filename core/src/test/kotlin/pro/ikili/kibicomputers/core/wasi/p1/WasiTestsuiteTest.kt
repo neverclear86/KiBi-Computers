@@ -20,9 +20,14 @@ class WasiTestsuiteTest {
         count = 12,
         temp,
         KnownDifferences {
-            differ(
+            // 数の比べで落ちる（場所はテストのソース `src_input.ts` の行と列）。その後の値の比べは動かないので、値は WasiP1BasicTest が守る
+            differAt(
                 "環境変数に PWD を必ず足す（ADR 0332）", null,
-                listOf("environ_get-multiple-variables", "environ_sizes_get-multiple-variables", "environ_sizes_get-no-variables").map { "assemblyscript/$it" },
+                mapOf(
+                    "assemblyscript/environ_get-multiple-variables" to "src_input.ts(18:1)",
+                    "assemblyscript/environ_sizes_get-multiple-variables" to "src_input.ts(12:1)",
+                    "assemblyscript/environ_sizes_get-no-variables" to "src_input.ts(12:1)",
+                ),
             )
         },
     )
@@ -32,7 +37,15 @@ class WasiTestsuiteTest {
         "c",
         count = 14,
         temp,
-        KnownDifferences { differ("ソケットがなく、sock_* は NOSYS", 76, listOf("c/sock_shutdown-invalid_fd", "c/sock_shutdown-not_sock")) },
+        KnownDifferences {
+            differAt(
+                "ソケットがなく、sock_* は NOSYS", 76,
+                mapOf(
+                    "c/sock_shutdown-invalid_fd" to "sock_shutdown-invalid_fd.c: main: 10)",
+                    "c/sock_shutdown-not_sock" to "sock_shutdown-not_sock.c: main: 9)",
+                ),
+            )
+        },
     )
 
     @Test

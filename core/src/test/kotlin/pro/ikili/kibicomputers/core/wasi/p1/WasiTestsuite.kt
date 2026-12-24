@@ -83,8 +83,12 @@ internal object WasiTestsuite {
         )
     }
 
-    /** [language] のテストがちょうど [count] 本あり、通らないものが [known] とちょうど同じことを確かめる。[temp] は空のディレクトリ */
+    /**
+     * [language] のテストがちょうど [count] 本あり、通らないものが [known] とちょうど同じことを確かめる。[temp] は空のディレクトリ。
+     * 既知の差は、失敗の文まで決める（[KnownDifferences.Builder.differAt]）。名前だけだと、そのテストの別の崩れが隠れる
+     */
     fun check(language: String, count: Int, temp: Path, known: KnownDifferences) {
+        require(known.unpinned.isEmpty()) { "失敗の文を決めていない既知の差がある: ${known.unpinned}" }
         val cases = cases(language)
         // 取得や絞り込みの誤りで 0 本が緑にならないように、ちょうどの数で比べる
         assertEquals(count, cases.size, "$language のテストの数")

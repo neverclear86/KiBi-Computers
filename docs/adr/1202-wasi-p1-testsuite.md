@@ -14,7 +14,7 @@ p1 のテストは自作だけだった。実装とテストが同じ人の同�
 1. **公開の wasi-testsuite の p1 のビルド済み（AssemblyScript・C・Rust の 72 本）を、`:core:test` で必ず全部動かす。** 自作のテストは、テスト集の薄い所（`poll_oneoff` の誤りの返し方など）を補う。
 2. 版はコミットと SHA-256 で固定し（`gradle/wasi-testsuite.properties`）、Gradle が取得する。バイナリはリポジトリに入れない。
 3. 本番と同じ `Machine.exec` を通す（燃料の挿入・待機点への変換・読み込みの上限がかかる）。T2 の約束は「段1 の変換で動く」なので、`WasiP1Driver` を直に動かす形では確かめたことにならない。
-4. 通らないものは `KnownDifferences` に、テスト名・理由・決めた ADR か Issue を並べる。一覧にない失敗と、一覧にあるのに通ったものの、どちらでも落とす。テストを通すために、`PWD`・`sock_*` の errno・リンク・権利・preopen の動きは変えない。
+4. 通らないものは `KnownDifferences` に、テスト名・落ちる場所（失敗の文の一部）・理由・決めた ADR か Issue を並べる。一覧にない失敗、一覧にあるのに通ったもの、一覧と違う場所で落ちたものの、どれでも落とす。テストを通すために、`PWD`・`sock_*` の errno・リンク・権利・preopen の動きは変えない。
 5. ABI を 2 つ、テスト集に合わせる。
 
 | 操作 | 前 | 今 |
@@ -37,5 +37,6 @@ p1 のテストは自作だけだった。実装とテストが同じ人の同�
 ## 読むときの注意
 
 - `dangling_symlink`・`symlink_loop`・`fd_fdstat_set_rights` は、機能がないと途中で抜けて通る。通ったことは、対応していることを意味しない。
-- `truncation_rights` は、`TRUNC` の後の `fd_fdstat_set_rights` で落ちるので既知の差に残る。`TRUNC` の決まりを守るのは自作のテスト（`VfsTest`・`DiskFileSystemTest`・`WasiP1PathTest`・`WasiP2StreamTest`）。
-- 既知の差は名前だけで照合するので、別の理由の失敗に変わっても落ちない。
+- `truncation_rights` は、`TRUNC` の後の `fd_fdstat_set_rights` で落ちるので既知の差に残る。落ちる場所を決めているので、手前の `TRUNC` が崩れれば落ちる。`TRUNC` の細かい決まりを守るのは自作のテスト（`VfsTest`・`DiskFileSystemTest`・`WasiP1PathTest`・`WasiP2StreamTest`）。
+- 既知の差のテストは、落ちる場所より後が動かない（環境変数の 3 本は数の比べで落ちるので、値は見ない。値は `WasiP1BasicTest` が守る）。
+- 落ちる場所はテストのソースの行と列を含むので、版を上げたら直すことがある。
