@@ -99,7 +99,7 @@ public enum class ColdBootCause(
     /** モジュールが置き場にない */
     MODULE_MISSING("program missing"),
 
-    /** 読み込み直したモジュールのハッシュが保存データと合わない・読み込めない */
+    /** 読み込み直したモジュールのハッシュが保存データと合わない・読み込めない（時間切れのやり直しを使い切ったときも。#1214） */
     MODULE_MISMATCH("program changed"),
 
     /** 戻せないプロセス（ABI 層 0・p1 以外、入口と状態の組み合わせが表にない、BLOCKING のドライバー） */

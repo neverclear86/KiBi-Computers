@@ -35,6 +35,7 @@ import pro.ikili.kibicomputers.core.runtime.Instrumentation
 import pro.ikili.kibicomputers.core.runtime.WasmInstance
 import pro.ikili.kibicomputers.core.runtime.WasmLinkException
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
+import pro.ikili.kibicomputers.core.runtime.WasmLoadTimeoutException
 import java.io.IOException
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
@@ -120,7 +121,8 @@ internal class PreparedRestore(
  *    同じように版を比べてから）、[SnapshotDecoder.moduleSources] で p1 の層が参照するモジュールだけを読む（区画は展開しない）。
  * 2. 別々のモジュールを順に1つずつ、置き場の元のバイト列から同じ読み込み方で読み込む（ProgramCache でサーバー全体と共有）。
  *    読み込みが終わっていなければ、終わったときに続きを積み直して、スレッドを返す。混んでいたら（[ProgramLoadBusyException]）、
- *    少し後にタイマーで積み直す。待つ間に持つのは、読んだままの（圧縮のままの）写しと、読み込んだ [Program] だけ。
+ *    少し後にタイマーで積み直す。読み込みの時間の上限に当たったら（[WasmLoadTimeoutException]）、`ProgramCache` が失敗を忘れてから
+ *    [MAX_TIMEOUT_RETRIES] 回までやり直す（#1214）。待つ間に持つのは、読んだままの（圧縮のままの）写しと、読み込んだ [Program] だけ。
  * 3. [SnapshotDecoder] で復号・検査し（`SnapshotInspection` と同じ読み手）、プロセスごとに入口と状態の組み合わせを確かめ、
  *    ハッシュを照らし、マウントを開き直し（`/tmp` は `TMPFS` 節から）、開いたファイルの node をディスクに登録し（I/O なし）、
  *    インスタンスを作り直す。
@@ -131,7 +133,7 @@ internal class PreparedRestore(
  *
  * 後段（`Machine.completeRestore`。カーネルロックの中）: 表に入れて、実行時の部分（待ちの登録・燃料待ち・CPU の待ち行列）を作る。
  *
- * 取り消し（`stop()`・スケジューラの停止）は、待っている読み込みを取り消し（始まっていなければ読み込まない。#363）、
+ * 取り消し（`stop()`・スケジューラの停止）は、待っている読み込みを取り消し（始まっていなければ読み込まない。#363）、やり直しのタイマーを外し、
  * 積み直した続きの頭で黙って抜ける。段から段へは、起動用のスレッドへの積み直しか読み込みの完了で渡すので、欄は一度に1つのスレッドだけが触る
  */
 internal class MachineRestore(private val machine: Machine, private val request: RestoreRequest) {
@@ -157,20 +159,23 @@ internal class MachineRestore(private val machine: Machine, private val request:
     /** 読み込めなかったモジュール（[moduleKey] → 冷えた起動の理由）。使うプロセスがあれば 3. で冷えた起動にする */
     private val failures = HashMap<String, RestoreFallbackException>()
 
-    /** 今のモジュールが最初に混んでいた時刻（[System.nanoTime]）。混んでいなければ `null` */
+    /** 今のモジュールが最初に混んでいた時刻（`SchedulerInternals.nanoTime`）。混んでいなければ `null` */
     private var busySince: Long? = null
 
+    /** 今のモジュールの読み込みで受け取った時間切れの数（#1214） */
+    private var timeouts = 0
+
     /**
-     * 終わるのを待っている読み込み（取り消しの登録が見る）。登録はこの入れ物だけを持ち、[MachineRestore] を捕まえない（#587）:
+     * 終わるのを待っている読み込みか、やり直しまでの待ち（[retryAfter]）。取り消しの登録が見る。登録はこの入れ物だけを持ち、[MachineRestore] を捕まえない（#587）:
      * 信号を終え損ねても、[programs]・[stored]・[base] は回収される。入れ物は読み込みの完了（`loaded`）で空にするが、
      * 完了の後の積み直しが断られたとき（スケジューラが閉じた後）は、終わった読み込み（その [Program]）を持ったまま残る。
      * そのときは `close()` が呼ぶ `stop()`（`stopLocked`）が信号を終えるので、登録ごと外れる
      */
-    private val waiting = AtomicReference<CompletableFuture<Program>?>()
+    private val waiting = AtomicReference<CompletableFuture<*>?>()
 
     /** 最初の段（起動用のスレッドで1回呼ぶ） */
     fun run() {
-        // 取り消しの登録は復元1回につき1つ（stopLocked の中、カーネルロックの中から呼ばれる。読み込みを取り消すだけ）。
+        // 取り消しの登録は復元1回につき1つ（stopLocked の中、カーネルロックの中から呼ばれる。読み込みかタイマーを取り消すだけ）。
         // 信号は前段の終わり（completeRestore・restoreFellBack）でも終えるので、登録はそこで外れる（#587）
         val holder = waiting
         machine.restoreCancelSignal.whenComplete { _, _ -> holder.get()?.cancel(false) }
@@ -312,15 +317,13 @@ internal class MachineRestore(private val machine: Machine, private val request:
                 ColdBootCause.MODULE_MISMATCH,
                 "モジュール ${source.originalHex} の変換器の版 ${source.instrumentationVersion} と今の ${Instrumentation.VERSION} が違う",
             )
-            next++
-            busySince = null
+            advance()
             return null
         }
         val bytes = machine.scheduler.moduleStore.get(source.originalHash)
         if (bytes == null) {
             failures[moduleKey(source)] = RestoreFallbackException(ColdBootCause.MODULE_MISSING, "モジュール ${source.originalHex} が置き場にない")
-            next++
-            busySince = null
+            advance()
             return null
         }
         val runtime = machine.scheduler.options.runtime
@@ -338,7 +341,8 @@ internal class MachineRestore(private val machine: Machine, private val request:
 
     /**
      * 終わった読み込み [future]（[source] のもの）を受け取る（起動用のスレッドで）。次に進めるなら `true`。
-     * 混んでいたら、上限の内ならタイマーでやり直しを積んで `false`、上限を過ぎたら冷えた起動
+     * 混んでいたら、上限の内ならタイマーでやり直しを積んで `false`、上限を過ぎたら冷えた起動。
+     * 時間切れなら、回数の内ならタイマーでやり直しを積んで `false`、使い切ったら読み込めないモジュールとして覚える
      */
     private fun loaded(source: ModuleSource, future: CompletableFuture<Program>): Boolean {
         waiting.set(null)
@@ -352,16 +356,31 @@ internal class MachineRestore(private val machine: Machine, private val request:
         } catch (e: ExecutionException) {
             when (val cause = e.cause ?: e) {
                 is ProgramLoadBusyException -> {
-                    // 読み込みの待ち行列が上限（#363）: 少し後にやり直す（冷えた起動には落とさない）。タイマーのスレッドでは積むだけ
-                    val now = System.nanoTime()
+                    // 読み込みの待ち行列が上限（#363）: 少し後にやり直す（冷えた起動には落とさない）
+                    val now = machine.scheduler.options.nanoTime()
                     val since = busySince ?: now.also { busySince = it }
                     if (now - since > TimeUnit.MILLISECONDS.toNanos(BUSY_RETRY_MILLIS)) {
                         fallback(ColdBootCause.RESTORE_FAILED, "モジュールの読み込みが混んでいる: ${cause.message}", cause)
                     }
-                    machine.scheduler.timerService.schedule(TimeUnit.MILLISECONDS.toNanos(BUSY_SLEEP_MILLIS)) { resume { loadModules() } }
+                    retryAfter(TimeUnit.MILLISECONDS.toNanos(BUSY_SLEEP_MILLIS))
                     return false
                 }
                 is WasmLoadException -> {
+                    if (cause is WasmLoadTimeoutException && timeouts < MAX_TIMEOUT_RETRIES) {
+                        timeouts++
+                        // 待つ間は混んでいたのではないので、混雑の上限（BUSY_RETRY_MILLIS）に数えない
+                        busySince = null
+                        // 失敗は受け取る前に覚えられているので、受け取ってから覚える時間だけ待てば必ず忘れられていて、本当に読み込み直す
+                        val delay = machine.scheduler.programs.failureTtlNanos
+                        // 再起動の直後は多数の台が同じ失敗を受けるので、1台ごとは DEBUG（使い切ったら step が WARNING を出す）
+                        LOG.log(
+                            System.Logger.Level.DEBUG,
+                            "マシン ${request.source.id} のモジュール ${source.originalHex} の読み込みを ${delay / 1_000_000} ms 後にやり直す" +
+                                "（$timeouts/$MAX_TIMEOUT_RETRIES）: ${cause.message}",
+                        )
+                        retryAfter(delay)
+                        return false
+                    }
                     failures[key] = RestoreFallbackException(
                         ColdBootCause.MODULE_MISMATCH,
                         "モジュール ${source.originalHex} を読み込めない: ${cause.message}",
@@ -373,9 +392,34 @@ internal class MachineRestore(private val machine: Machine, private val request:
             }
         }
         if (program != null) programs[key] = program
+        advance()
+        return true
+    }
+
+    /** 次のモジュールに進む（混雑と時間切れは、モジュールごとに数える） */
+    private fun advance() {
         next++
         busySince = null
-        return true
+        timeouts = 0
+    }
+
+    /**
+     * [delayNanos] 後に [loadModules] からやり直す。待つ間はスレッドを持たない（タイマーのスレッドでは積むだけ）。
+     * 取り消されたら予定も外す（長い待ちのタイマーが、この前段の写しと [Program] を期限までつかまないように。#587・#1214）
+     */
+    private fun retryAfter(delayNanos: Long) {
+        val wait = CompletableFuture<Unit>()
+        // 予定より先に入れる（後だと、先に来た期限の続きが入れた次の読み込みを上書きしうる）
+        waiting.set(wait)
+        val timer = machine.scheduler.timerService.schedule(delayNanos) {
+            resume {
+                waiting.set(null)
+                loadModules()
+            }
+        }
+        wait.whenComplete { _, _ -> timer.cancel() }
+        // 登録より先に取り消されていたときのため（loadModules と同じ）
+        if (machine.isRestoreCancelled) wait.cancel(false)
     }
 
     /** 3.: 復号して確かめ、マウントとインスタンスを作り直す。失敗したら作ったものを返してから投げる */
@@ -593,6 +637,9 @@ internal class MachineRestore(private val machine: Machine, private val request:
 
         /** 読み込みのやり直しの間隔（タイマーで積み直す。#577） */
         private const val BUSY_SLEEP_MILLIS: Long = 20
+
+        /** 読み込みが時間の上限に当たったときに、モジュールごとにやり直す回数（#1214。仮の値。#251） */
+        internal const val MAX_TIMEOUT_RETRIES: Int = 2
 
         /** 同じ読み込み方のモジュールを1つにまとめるキー（元のハッシュ・計測・止まりうる import） */
         private fun moduleKey(source: ModuleSource): String = source.originalHex + "/" + source.metered + "/" + source.waitImports
