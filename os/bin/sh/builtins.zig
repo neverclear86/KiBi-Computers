@@ -562,6 +562,8 @@ fn eval(args: []const []const u8) Error!u8 {
         try o.appendSlice(a);
     }
     state.status = 0;
+    util.charge(.eval);
+    defer util.leave(.eval);
     try exec.runText(o.items, "eval", 1);
     return state.status;
 }
@@ -621,6 +623,8 @@ fn dot(args: []const []const u8) Error!u8 {
     state.dot_depth += 1;
     defer state.dot_depth -= 1;
     state.status = 0;
+    util.charge(.eval);
+    defer util.leave(.eval);
     try exec.runText(text[0..n], args[0], 1);
     if (state.flow == .return_) state.flow = .none;
     return state.status;

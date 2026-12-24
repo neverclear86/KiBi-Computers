@@ -105,9 +105,20 @@ fn checkErrexit() void {
 
 // ---- 入り口 ----
 
-pub fn run(node: *Node) Error!void {
+pub fn run(root: *Node) Error!void {
+    // 前で動かすコマンドが 1 つだけの並びは、再帰せずに中のコマンドを動かす（並びの分のホストのスタックを使わない。#1266）
+    var node = root;
+    while (node.kind == .list) {
+        const only = node.kind.list.first orelse break;
+        if (only.next != null or only.background) break;
+        node = only.node;
+    }
     // 入れ子（複合コマンド・eval・`.`）を深くしすぎてスタックが尽きる前に、今のコマンドをやめる（#514）
-    const frame: util.Frame = if (node.kind == .group) .group else .run;
+    const frame: util.Frame = switch (node.kind) {
+        .group, .if_, .loop => if (node.redirs != null) .redirected else .compound,
+        .for_, .case_ => if (node.redirs != null) .redirected else .for_case,
+        else => .run,
+    };
     if (!util.enter(frame)) {
         util.complain(&.{"too deeply nested"});
         return error.Abort;

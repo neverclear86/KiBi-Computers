@@ -16,32 +16,39 @@ pub const STACK_RESERVE = 32 * 1024;
 /// 入れ子で使ってよい、WASM を動かすホストのスレッドのスタックの見積もり（[Frame] の単位。約 4.5 MiB。#1266）。
 /// 線形メモリのスタックをほとんど使わない入れ子（`{ { { ...` など）でも、ホストのスタックは 1 段ごとに減り、尽きるとシェルごと落ちる
 /// （`call stack exhausted`）ので、その前に誤りにして止まる。ワーカーのスタックの既定（5 MiB。`scheduler.workerStackKiB`）に収まり、
-/// 100 段の関数の中に複合コマンドが 5 重にあっても届く大きさにする
+/// 中身が 1 コマンドずつの複合コマンドが 5 重にある関数が、100 段まで届く大きさにする（どの段にも 2 つ以上の並びがあると 90 段ほどで止まる）。
+/// C1 だけの JVM では 5 MiB の 9 割ほどまで使うので、値や再帰する道のコードを変えたら測り直す
 pub const HOST_STACK_BUDGET = 46_500;
 
 /// 再帰する所ごとの、1 段のホストのスタックの見積もり（約 100 バイト単位）。フレームがいちばん大きい JVM の設定（C1 だけ）で測って
-/// 決めた。既定の設定では、どの入れ子も 4 MiB までで止まる（値は設計書の 3.2 節、測るのは `WorkerStackMeasurementTest`）
+/// 決めた（値は設計書の 3.2 節、測るのは `WorkerStackMeasurementTest`）
 pub const Frame = enum(usize) {
     /// `test` の `!`・`(`
     test_expr = 10,
     /// 構文の読みのコマンド
-    parse = 20,
+    parse = 19,
+    /// コマンドを動かす（単純なコマンド・並び・`&&`・`!` など）
+    run = 20,
     /// 算術式の単項演算子
     unary = 21,
-    /// コマンドを動かす（複合コマンドは、中のコマンドの並びと合わせて 2 段）
-    run = 28,
     /// 算術式の代入・`?:`
     assign = 30,
-    /// `{ }` を動かす
-    group = 38,
     /// `$( )` の終わりを探す読み、パスの展開
     scan = 40,
+    /// `{ }`・`if`・`while` を動かす（中のコマンドが 2 つ以上の並びは、並びの [run] を別に数える）
+    compound = 49,
     /// 関数の呼び出し
     call = 50,
     /// `$` の終わりを探す読み（`${ }` と `"` の中を通る）
     dollar = 51,
+    /// `for`・`case` を動かす（[compound] より少し大きい）
+    for_case = 52,
+    /// リダイレクトの付いた複合コマンドを動かす
+    redirected = 55,
+    /// `eval`・`.`（組み込みを通って文字列を動かすまで。[charge] で数える）
+    eval = 95,
     /// 算術式の括弧（優先順位ごとの関数を通る）
-    paren = 150,
+    paren = 160,
     /// 語の展開
     expand = 200,
 };
@@ -53,8 +60,13 @@ var host_stack: usize = 0;
 pub fn enter(frame: Frame) bool {
     const cost = @intFromEnum(frame);
     if (host_stack + cost > HOST_STACK_BUDGET or kibi.stack.remaining() < STACK_RESERVE) return false;
-    host_stack += cost;
+    charge(frame);
     return true;
+}
+
+/// 確かめずに 1 段分を数える（抜けるときに [leave]）。この先の再帰が必ず [enter] を通り、超えていればそこで止まる所で使う
+pub fn charge(frame: Frame) void {
+    host_stack += @intFromEnum(frame);
 }
 
 pub fn leave(frame: Frame) void {

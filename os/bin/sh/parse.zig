@@ -111,7 +111,7 @@ pub const Tok = enum {
 
 pub const Token = struct { kind: Tok, text: []const u8, start: usize, end: usize };
 
-/// 入れ子の深さの上限。実際の限りはスタックの残り（[util.stackLow]）で決まり、これは念のための上限（#517）
+/// 入れ子の深さの上限。実際の限りはホストのスタックの見積もりと線形メモリのスタックの残り（[util.enter]）で決まり、これは念のための上限（#517）
 const MAX_DEPTH = 1000;
 
 pub const Parser = struct {
