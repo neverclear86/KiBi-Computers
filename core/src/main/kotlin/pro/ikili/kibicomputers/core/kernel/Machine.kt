@@ -56,6 +56,7 @@ import pro.ikili.kibicomputers.core.kernel.process.ProgramLoadBusyException
 import pro.ikili.kibicomputers.core.kernel.process.Shebang
 import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
 import pro.ikili.kibicomputers.core.kernel.sched.FairShareGroup
+import pro.ikili.kibicomputers.core.kernel.sched.ThreadHoldQuota
 import pro.ikili.kibicomputers.core.kernel.sched.KernelThread
 import pro.ikili.kibicomputers.core.kernel.sched.MachineCpu
 import pro.ikili.kibicomputers.core.kernel.time.ClockSnapshot
@@ -162,10 +163,10 @@ public class MachineConfig private constructor(builder: Builder) {
     public val maxProcesses: Int = builder.maxProcesses
 
     /**
-     * 1 台のブロッキング型プロセス（専用スレッドを 1 本使う。待機点に変換しない道で動かすもの。`exec` したコンポーネントは変換できなければ断るので、これには入らない（#844））の数の上限（8）。
-     * サーバー全体の枠（[SchedulerConfig.maxBlockingProcesses]）を少数の台で使い切らないためのもの。スレッドを持たない待ちは #757。
-     * **テストの道具**（#1182、ADR 1182）: 本番の `exec` はブロッキング型を作らず、段2の燃料待ちなど待機点型がスレッドを持って待つものは
-     * 数えない。コンフィグには出さない
+     * 1 台の、スレッドを持つ待ちの枠（#1266、ADR 1182 の追記。仮: 8。確定は #251）。巻き戻せないところ（葉の関数の長い計算、段2、
+     * 作っている途中など）で待つ待機点型のプロセスと、テスト専用のブロッキング型（#1182）を、合わせて数える。
+     * 枠を取れない待機点型のプロセスは終わる（`too many busy threads (machine limit 8)`）。ブロッキング型は作るときに断る。
+     * 入力やイベントをスレッドなしで待つものは数えない。コンフィグでは `machine.maxBusyThreads`
      */
     public val maxBlockingProcesses: Int = builder.maxBlockingProcesses
 
@@ -317,7 +318,7 @@ public class MachineConfig private constructor(builder: Builder) {
             maxProcesses = value
         }
 
-        /** 1 台のブロッキング型プロセスの数の上限（0 以上） */
+        /** 1 台の、スレッドを持つ待ちの枠（0 以上。#1266） */
         public fun maxBlockingProcesses(value: Int): Builder = apply {
             require(value >= 0) { "maxBlockingProcesses は 0 以上" }
             maxBlockingProcesses = value
@@ -1892,18 +1893,16 @@ public class Machine private constructor(
             val handlePlace = if (withHandle) place ?: FdPlacement(checkNotNull(parent), kernel.objects, wakeSink) else null
             handlePlace?.checkRoomLocked()
             val kind = driver.kind
-            // 1 台の枠を先に見る（サーバー全体の枠を少数の台で使い切らない）。終わっていないブロッキング型を数える
-            if (kind == ProcessKind.BLOCKING &&
-                kernel.processes.all().count { it.kind == ProcessKind.BLOCKING && !it.state.isTerminal } >= config.maxBlockingProcesses
-            ) {
-                throw ResourceLimitException("このコンピューターのブロッキング型のプロセスの数が上限（${config.maxBlockingProcesses}）")
+            // ブロッキング型は専用スレッドを持ち続けるので、スレッドを持つ待ちの枠（#1266）を作るときに取る。
+            // 取った組を控え、終わり・巻き戻しでその組へ返す
+            val reserved = if (kind == ProcessKind.BLOCKING) fairShareGroup else null
+            if (reserved != null) {
+                acquireThreadHoldLocked(reserved)?.let {
+                    throw ResourceLimitException("ブロッキング型のプロセスの数が上限（${it.stage.label} の上限 ${it.limit}）")
+                }
             }
-            // 次に持ち主ごと（公平の組。#738）、最後にサーバー全体。予約した組を控え、終わり・巻き戻しでその組へ返す
-            val blockingGroup = fairShareGroup
-            if (kind == ProcessKind.BLOCKING) scheduler.reserveBlocking(blockingGroup)
             // ここから引き返せない点（スレッドを動かす・待ち行列に積む）までに例外が出たら、足した分を巻き戻して投げ直す（#629）。
             // どこまで進んだかを覚えておき、進んだ分だけ戻す（rollbackSpawnLocked）。成功の道筋では何も作らない
-            val reserved = if (kind == ProcessKind.BLOCKING) blockingGroup else null
             val prevInitPid = kernel.initPid
             var process: Process? = null
             var handleRetained = false
@@ -1931,7 +1930,7 @@ public class Machine private constructor(
                     spawnStage(SpawnStage.HANDLE)
                 }
                 val r = ProcessRuntime(this, p, program, driver)
-                r.blockingGroup = blockingGroup
+                r.threadHoldGroup = reserved
                 runner.initRuntime(r)
                 spawnStage(SpawnStage.RUNTIME_INIT)
                 runtimes[pid] = r
@@ -2017,7 +2016,7 @@ public class Machine private constructor(
             if (process.objectId != 0) rollbackStep(cause) { kernel.objects.release(process.objectId, wakeSink) }
         }
         kernel.initPid = prevInitPid
-        if (reserved != null) scheduler.releaseBlocking(reserved)
+        if (reserved != null) releaseThreadHoldLocked(reserved)
         // awaitTermination で待っている側を起こす（状態は変えないので、checkAllDoneLocked は呼ばない）
         if (kernel.processes.liveCount() == 0 && registeredThreads == 0) terminated.signalAll()
     }
@@ -3141,6 +3140,23 @@ public class Machine private constructor(
         } finally {
             lock.unlock()
         }
+    }
+
+    /** この台が今取っている、スレッドを持つ待ちの枠の数（#1266）。カーネルロックの中で読み書きする */
+    internal var threadHolds: Int = 0
+        private set
+
+    /** スレッドを持つ待ちの枠（[MachineScheduler.threadHolds]）を組 [group] で 1 つ取る。取れなければ当たった段を返す。カーネルロックの中で呼ぶ */
+    internal fun acquireThreadHoldLocked(group: FairShareGroup): ThreadHoldQuota.Refusal? {
+        val refusal = scheduler.threadHolds.tryAcquire(group, threadHolds, config.maxBlockingProcesses)
+        if (refusal == null) threadHolds++
+        return refusal
+    }
+
+    /** [acquireThreadHoldLocked] で取った枠を、取った組 [group] へ返す。カーネルロックの中で呼ぶ */
+    internal fun releaseThreadHoldLocked(group: FairShareGroup) {
+        threadHolds--
+        scheduler.threadHolds.release(group)
     }
 
     internal fun threadRegisteredLocked() {
