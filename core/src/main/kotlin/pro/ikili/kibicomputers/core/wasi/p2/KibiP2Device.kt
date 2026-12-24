@@ -13,11 +13,11 @@ import pro.ikili.kibicomputers.core.kernel.process.ProcessContext
 import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.kernel.vfs.fsError
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonValue
-import pro.ikili.kibicomputers.core.runtime.component.link.HostFunctionBody
 import pro.ikili.kibicomputers.core.wasi.kibi.KibiDevice
 import pro.ikili.kibicomputers.core.wasi.kibi.KibiErrors
-import pro.ikili.kibicomputers.core.wasi.p2.KibiP2.body
+import pro.ikili.kibicomputers.core.wasi.p2.P2.body
 
 /**
  * `kibi:device/bus`・`kibi:device/bus-poll` の p2 の実装（#685。ADR 0685）。意味は p1 と同じ（ADR 0077）:
@@ -46,34 +46,34 @@ internal object KibiP2Device {
     private const val CALL_ERROR_BAD_ARGUMENTS = 3
     private const val CALL_ERROR_FAILED = 4
 
-    fun functions(t: WasiP2Types): Map<String, Map<String, HostFunctionBody>> {
+    fun functions(t: WasiP2Types): Map<String, Map<String, P2Function>> {
         val bus = mapOf(
-            "list-devices" to body { ctx, _ ->
+            "list-devices" to body(HostCost.CALL) { ctx, _ ->
                 val entries = ctx.listDevices()
-                ctx.chargeFuel(entries.size * KibiDevice.DEVICE_LIST_FUEL_PER_ENTRY)
+                ctx.hostWork.add(entries.size * KibiDevice.DEVICE_LIST_FUEL_PER_ENTRY)
                 CanonValue.Items(entries.map(::deviceInfo))
             },
-            "[static]device.open" to body { ctx, a ->
+            "[static]device.open" to body(HostCost.CALL) { ctx, a ->
                 callResult {
                     val address = P2.str(a[0])
                     if (address.toByteArray(Charsets.UTF_8).size != KibiDevice.ADDRESS_LENGTH) throw DeviceCallException(CallError.Detached)
                     CanonValue.Handle(ctx.openDevice(address, KibiP2.placement(ctx, DEVICE)))
                 }
             },
-            "[method]device.info" to body { ctx, a -> deviceInfo(ctx.deviceInfo(KibiP2.handle(ctx, a[0], DEVICE))) },
-            "[method]device.methods" to body { ctx, a ->
+            "[method]device.info" to body(HostCost.CALL) { ctx, a -> deviceInfo(ctx.deviceInfo(KibiP2.handle(ctx, a[0], DEVICE))) },
+            "[method]device.methods" to body(HostCost.CALL) { ctx, a ->
                 val list = ctx.deviceMethods(KibiP2.handle(ctx, a[0], DEVICE))
-                ctx.chargeFuel(list.size * KibiDevice.DEVICE_LIST_FUEL_PER_ENTRY)
+                ctx.hostWork.add(list.size * KibiDevice.DEVICE_LIST_FUEL_PER_ENTRY)
                 CanonValue.Items(list.map { CanonValue.Fields(listOf(CanonValue.str(it.name), CanonValue.Bool(it.mainThread))) })
             },
-            "[method]device.invoke" to WasiP2Io.waiting { ctx, w, a -> invoke(ctx, w, a) },
-            "[method]device.start" to body { ctx, a ->
+            "[method]device.invoke" to WasiP2Io.waiting(HostCost.CALL) { ctx, w, a -> invoke(ctx, w, a) },
+            "[method]device.start" to body(HostCost.CALL) { ctx, a ->
                 callResult {
                     val (method, args) = callArgs(a[1], a[2])
                     CanonValue.Handle(ctx.startDeviceCall(KibiP2.handle(ctx, a[0], DEVICE), method, args, KibiP2.placement(ctx, PENDING_CALL)))
                 }
             },
-            "[method]pending-call.take" to body { ctx, a ->
+            "[method]pending-call.take" to body(HostCost.CALL) { ctx, a ->
                 val result = try {
                     ctx.takeDeviceCall(KibiP2.handle(ctx, a[0], PENDING_CALL))
                 } catch (e: FsException) {
@@ -86,7 +86,7 @@ internal object KibiP2Device {
                 }
             },
         )
-        val busPoll = mapOf("subscribe" to body { ctx, a -> KibiP2.subscribe(ctx, a[0], PENDING_CALL) })
+        val busPoll = mapOf("subscribe" to body(HostCost.CALL) { ctx, a -> KibiP2.subscribe(ctx, a[0], PENDING_CALL) })
         return mapOf(TYPES to emptyMap(), BUS to bus, BUS_POLL to busPoll)
     }
 

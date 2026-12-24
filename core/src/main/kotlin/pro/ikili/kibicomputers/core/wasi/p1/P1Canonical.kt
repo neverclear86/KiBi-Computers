@@ -15,6 +15,8 @@ import pro.ikili.kibicomputers.core.kernel.tty.TtySizeInfo
 import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.kernel.vfs.fsError
+import pro.ikili.kibicomputers.core.runtime.HostFuel
+import pro.ikili.kibicomputers.core.runtime.HostWork
 import pro.ikili.kibicomputers.core.runtime.WasmMemory
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
@@ -65,6 +67,8 @@ import java.nio.charset.CodingErrorAction
  *
  * ゲストの引数の誤り（上限・UTF-8・範囲外）は [FsException]（`INVAL`・`FAULT`）で返し、呼んだ側が `error-code` にする。
  * 書き先（retptr）や `cabi_realloc` が返した場所の誤りは、書き先がないのでトラップ（Canonical ABI と同じ）。
+ * 引数の `list`・`string` を読む関数は、要素の数（[HostFuel.LIST_ELEMENT]）と中身のバイト数（[HostFuel.bytes]）の燃料を、読む前に
+ * [HostWork] に足す（#1268。上限を超えて読まずに断る分は足さない）。後の引数やハンドルの誤りで失敗しても、読んだ分は払う。
  * 引数の `list` の ptr が要素の align に揃っていないときもトラップ（Canonical ABI の lift と同じ。長さ 0 でも、その list のほかの検査より先に確かめる。#430）。
  * ただし list を複数取る関数（`spawn`）は引数の順に読むので、先に読む引数の誤り（error-code）が、あとの list の align のトラップより先に返ることがある（ADR 0073・0074）。
  */
@@ -202,10 +206,11 @@ internal object P1Canonical {
      * 確かめる順は ptr の align → len → 配列の範囲 → 各要素について（バイト数 → 範囲 → UTF-8）。ホストが読むのは最大で maxCount × (8 + maxBytes.last) バイト
      */
     @Throws(FsException::class)
-    fun liftStringList(memory: WasmMemory, ptr: Int, len: Int, maxCount: Int, maxBytes: IntRange): List<String> {
+    fun liftStringList(work: HostWork, memory: WasmMemory, ptr: Int, len: Int, maxCount: Int, maxBytes: IntRange): List<String> {
         checkListAlign(ptr, LIST_ELEMENT_ALIGN)
         val count = u32(len)
         if (count > maxCount) fsError(Errno.INVAL, "要素は $maxCount 個まで（$count）")
+        work.add(count * HostFuel.LIST_ELEMENT)
         if (!P1.inBounds(memory, ptr, count * 8)) fsError(Errno.FAULT, "list の範囲が線形メモリの外")
         if (count == 0L) return emptyList()
         val out = ArrayList<String>(count.toInt())
@@ -214,6 +219,7 @@ internal object P1Canonical {
             val sp = memory.readI32(base)
             val sl = u32(memory.readI32(base + 4))
             if (sl < maxBytes.first || sl > maxBytes.last) fsError(Errno.INVAL, "文字列は ${maxBytes.first}..${maxBytes.last} バイト（$sl）")
+            work.add(HostFuel.bytes(sl))
             if (!P1.inBounds(memory, sp, sl)) fsError(Errno.FAULT, "文字列の範囲が線形メモリの外")
             out += decodeUtf8(memory.read(sp, sl.toInt()))
         }
@@ -225,9 +231,10 @@ internal object P1Canonical {
      * 正しい UTF-8 でなければ `INVAL`
      */
     @Throws(FsException::class)
-    fun liftString(memory: WasmMemory, ptr: Int, len: Int, maxBytes: Int, tooLong: Errno): String {
+    fun liftString(work: HostWork, memory: WasmMemory, ptr: Int, len: Int, maxBytes: Int, tooLong: Errno): String {
         val n = u32(len)
         if (n > maxBytes) fsError(tooLong, "文字列は $maxBytes バイトまで（$n）")
+        work.add(HostFuel.bytes(n))
         if (!P1.inBounds(memory, ptr, n)) fsError(Errno.FAULT, "文字列の範囲が線形メモリの外")
         return decodeUtf8(memory.read(ptr, n.toInt()))
     }
@@ -249,10 +256,11 @@ internal object P1Canonical {
      * 要素の中身を読む前に [budget] から引き（足りなければ `TOOBIG`）、正しい UTF-8 でなければ `INVAL`
      */
     @Throws(FsException::class)
-    fun liftArgList(memory: WasmMemory, ptr: Int, len: Int, maxCount: Int, budget: ArgBudget): List<String> {
+    fun liftArgList(work: HostWork, memory: WasmMemory, ptr: Int, len: Int, maxCount: Int, budget: ArgBudget): List<String> {
         checkListAlign(ptr, LIST_ELEMENT_ALIGN)
         val count = u32(len)
         if (count > maxCount) fsError(Errno.TOOBIG, "引数は $maxCount 個まで（$count）")
+        work.add(count * HostFuel.LIST_ELEMENT)
         if (!P1.inBounds(memory, ptr, count * 8)) fsError(Errno.FAULT, "list の範囲が線形メモリの外")
         val out = ArrayList<String>(count.toInt())
         for (i in 0 until count.toInt()) {
@@ -260,6 +268,7 @@ internal object P1Canonical {
             val sp = memory.readI32(base)
             val sl = u32(memory.readI32(base + 4))
             budget.take(sl + 1)
+            work.add(HostFuel.bytes(sl))
             if (!P1.inBounds(memory, sp, sl)) fsError(Errno.FAULT, "文字列の範囲が線形メモリの外")
             out += decodeUtf8(memory.read(sp, sl.toInt()))
         }
@@ -271,10 +280,11 @@ internal object P1Canonical {
      * 配列・要素が範囲外なら `FAULT`、組の中身を読む前に [budget] から引き（足りなければ `TOOBIG`）、正しい UTF-8 でなければ `INVAL`
      */
     @Throws(FsException::class)
-    fun liftEnvList(memory: WasmMemory, ptr: Int, len: Int, maxCount: Int, budget: ArgBudget): List<Pair<String, String>> {
+    fun liftEnvList(work: HostWork, memory: WasmMemory, ptr: Int, len: Int, maxCount: Int, budget: ArgBudget): List<Pair<String, String>> {
         checkListAlign(ptr, LIST_ELEMENT_ALIGN)
         val count = u32(len)
         if (count > maxCount) fsError(Errno.TOOBIG, "環境変数は $maxCount 組まで（$count）")
+        work.add(count * HostFuel.LIST_ELEMENT)
         if (!P1.inBounds(memory, ptr, count * ENV_ENTRY_SIZE)) fsError(Errno.FAULT, "list の範囲が線形メモリの外")
         val out = ArrayList<Pair<String, String>>(count.toInt())
         for (i in 0 until count.toInt()) {
@@ -284,6 +294,7 @@ internal object P1Canonical {
             val vp = memory.readI32(base + 8)
             val vl = u32(memory.readI32(base + 12))
             budget.take(nl + 1 + vl + 1)
+            work.add(HostFuel.bytes(nl + vl))
             if (!P1.inBounds(memory, np, nl) || !P1.inBounds(memory, vp, vl)) fsError(Errno.FAULT, "文字列の範囲が線形メモリの外")
             out += decodeUtf8(memory.read(np, nl.toInt())) to decodeUtf8(memory.read(vp, vl.toInt()))
         }
@@ -295,10 +306,11 @@ internal object P1Canonical {
      * `fd-source` の判別子が 0（`parent`）・1（`closed`）でなければ `INVAL`。値は符号なしで広げる
      */
     @Throws(FsException::class)
-    fun liftFdAssigns(memory: WasmMemory, ptr: Int, len: Int, maxCount: Int): List<KibiProcess.FdAssign> {
+    fun liftFdAssigns(work: HostWork, memory: WasmMemory, ptr: Int, len: Int, maxCount: Int): List<KibiProcess.FdAssign> {
         checkListAlign(ptr, LIST_ELEMENT_ALIGN)
         val count = u32(len)
         if (count > maxCount) fsError(Errno.INVAL, "fds は $maxCount 個まで（$count）")
+        work.add(count * HostFuel.LIST_ELEMENT)
         if (!P1.inBounds(memory, ptr, count * FD_ASSIGN_SIZE)) fsError(Errno.FAULT, "list の範囲が線形メモリの外")
         val out = ArrayList<KibiProcess.FdAssign>(count.toInt())
         for (i in 0 until count.toInt()) {
@@ -567,10 +579,11 @@ internal object P1Canonical {
      * 上限の値と返すコードは `DeviceDispatcher.start` と同じ。ホストが読むのは最大で 32 × 16 + 64 KiB バイト
      */
     @Throws(FsException::class)
-    fun liftDeviceValues(memory: WasmMemory, ptr: Int, len: Int): List<DeviceValue> {
+    fun liftDeviceValues(work: HostWork, memory: WasmMemory, ptr: Int, len: Int): List<DeviceValue> {
         checkListAlign(ptr, DEVICE_VALUE_ALIGN)
         val count = u32(len)
         if (count > DeviceLimits.MAX_VALUES) fsError(Errno.TOOBIG, "引数は ${DeviceLimits.MAX_VALUES} 個まで（$count）")
+        work.add(count * HostFuel.LIST_ELEMENT)
         if (!P1.inBounds(memory, ptr, count * DEVICE_VALUE_SIZE)) fsError(Errno.FAULT, "list の範囲が線形メモリの外")
         val n = count.toInt()
         var payload = 0L
@@ -585,6 +598,7 @@ internal object P1Canonical {
         if (payload > DeviceLimits.MAX_PAYLOAD_BYTES) {
             fsError(Errno.TOOBIG, "text・bytes の合計は ${DeviceLimits.MAX_PAYLOAD_BYTES} バイトまで（$payload）")
         }
+        work.add(HostFuel.bytes(payload))
         val out = ArrayList<DeviceValue>(n)
         for (i in 0 until n) {
             val at = ptr + i * DEVICE_VALUE_SIZE

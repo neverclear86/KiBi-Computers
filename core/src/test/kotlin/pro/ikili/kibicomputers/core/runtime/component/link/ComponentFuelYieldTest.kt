@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.WasmFuelHandler
 import pro.ikili.kibicomputers.core.runtime.WasmInstance
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
@@ -26,7 +27,7 @@ import pro.ikili.kibicomputers.core.runtime.component.link.LinkTesting.u32
  */
 class ComponentFuelYieldTest {
     private val getHost: ComponentHost = ComponentHost.of(
-        host("test:host/wait", "get" to HostFunction(fn(emptyList(), CanonType.U32), HostWait.UNWIND) { _, _ -> u32(7) }),
+        host("test:host/wait", "get" to HostFunction(fn(emptyList(), CanonType.U32), HostCost.CALL, HostWait.UNWIND) { _, _ -> u32(7) }),
     )
 
     /** [simd] なら、main の loop に SIMD の命令を入れる（段1で loop が待ち点になり、型を追えずに断られる。p1 の `AsyncFuelTest` と同じ） */

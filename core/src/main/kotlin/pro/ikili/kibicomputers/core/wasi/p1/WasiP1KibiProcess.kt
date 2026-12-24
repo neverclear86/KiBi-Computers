@@ -11,6 +11,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.kernel.vfs.fsError
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
 import pro.ikili.kibicomputers.core.runtime.WasmInstance
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
@@ -50,8 +51,8 @@ import pro.ikili.kibicomputers.core.wasi.kibi.KibiProcess
  * 待っている間に止められたときは、カーネルの後始末（`ProcessRunner.finishLocked` が `HostCompletion` を閉じ、始まっていない読み込みを
  * 取り消す）に任せる。`finishExecWithHandle` を呼ばないので子は作られない。
  * 不正なハンドル（`pid`・`[resource-drop]`）はトラップ（結果に error-code がない。Component Model と同じ）。
- * 燃料（仮の値。確定は #251）: 呼び出しごとに [WasiP1Fd.CALL_FUEL]（巻き直して着いた `spawn` も1回と数える）。
- * `list-processes` は加えて件数 × [KibiProcess.PROCESS_LIST_FUEL_PER_ENTRY]。
+ * 燃料（仮の値。確定は #251）: 呼び出しごとの基本料金（[HostCost.CALL]。巻き直して着いた `spawn` も1回と数える）。
+ * `spawn`・`set-cwd` は加えて読んだ引数の要素の数とバイト数（[P1Canonical]）。`list-processes` は加えて件数 × [KibiProcess.PROCESS_LIST_FUEL_PER_ENTRY]。
  * `list-processes` は待たず、`cabi_realloc` の中からも呼べる。一覧はカーネルロックの中で写し、ロックを放してから `cabi_realloc` を呼ぶ
  * （`cabi_realloc` の中でほかのプロセスが変わっても、返すのは呼んだ時点の写し）。
  */
@@ -75,10 +76,11 @@ internal class WasiP1KibiProcess(
         pendingSpawn = null
     }
 
-    /** 関数1つ: 名前、型、`cabi_realloc` が要るか、止まりうるか、本体 */
+    /** 関数1つ: 名前、型、費用（#1268）、`cabi_realloc` が要るか、止まりうるか、本体 */
     private class Fn(
         val name: String,
         val type: WasmFunctionType,
+        val cost: HostCost,
         val needsRealloc: Boolean,
         val mayWait: Boolean,
         val body: WasiP1KibiProcess.(WasmInstance, LongArray) -> LongArray,
@@ -91,14 +93,13 @@ internal class WasiP1KibiProcess(
                 MODULE,
                 fn.name,
                 fn.type,
-                ctx.hostFunction { c, caller, args ->
+                ctx.hostFunction(fn.cost) { c, caller, args ->
                     if (fn.mayWait) {
                         // ホスト関数の中から呼んだゲスト（cabi_realloc）の中では、待ち方に依らず止まりうる import を呼べない（ADR 0073）
                         if (c.inGuestCall) throw WasmTrapException(WasmTrapKind.OTHER, "止まりうる import $MODULE.${fn.name} を cabi_realloc の中で呼んだ")
-                        // 巻き直して着いたなら、ここで NORMAL に戻す（燃料を引くより前。巻き直しも普通の呼び出しとして数える）
+                        // 巻き直して着いたなら、ここで NORMAL に戻す（ほかの処理より前。巻き直しも普通の呼び出しとして払う）
                         if (wait == P1Wait.UNWIND) suspend.enter(caller)
                     }
-                    c.chargeFuel(WasiP1Fd.CALL_FUEL)
                     try {
                         fn.body(this, caller, args)
                     } catch (e: WasmMemoryAccessException) {
@@ -165,13 +166,14 @@ internal class WasiP1KibiProcess(
     @Throws(FsException::class)
     private fun readRequest(memory: WasmMemory, a: LongArray): KibiProcess.Request {
         val budget = P1Canonical.ArgBudget()
-        val path = P1Canonical.liftString(memory, a[0].i(), a[1].i(), VfsPath.MAX_PATH_BYTES, Errno.NAMETOOLONG)
-        val args = P1Canonical.liftArgList(memory, a[2].i(), a[3].i(), KibiProcess.MAX_ARGS, budget)
+        val work = ctx.hostWork
+        val path = P1Canonical.liftString(work, memory, a[0].i(), a[1].i(), VfsPath.MAX_PATH_BYTES, Errno.NAMETOOLONG)
+        val args = P1Canonical.liftArgList(work, memory, a[2].i(), a[3].i(), KibiProcess.MAX_ARGS, budget)
         val envSome = P1Canonical.liftOptionDisc(a[4].i()) ?: fsError(Errno.INVAL, "option の判別子が不正（${a[4].i()}）")
-        val env = if (envSome) P1Canonical.liftEnvList(memory, a[5].i(), a[6].i(), KibiProcess.MAX_ENV, budget) else null
+        val env = if (envSome) P1Canonical.liftEnvList(work, memory, a[5].i(), a[6].i(), KibiProcess.MAX_ENV, budget) else null
         val cwdSome = P1Canonical.liftOptionDisc(a[7].i()) ?: fsError(Errno.INVAL, "option の判別子が不正（${a[7].i()}）")
-        val cwd = if (cwdSome) P1Canonical.liftString(memory, a[8].i(), a[9].i(), VfsPath.MAX_PATH_BYTES, Errno.NAMETOOLONG) else null
-        val fds = P1Canonical.liftFdAssigns(memory, a[10].i(), a[11].i(), KibiProcess.MAX_FDS)
+        val cwd = if (cwdSome) P1Canonical.liftString(work, memory, a[8].i(), a[9].i(), VfsPath.MAX_PATH_BYTES, Errno.NAMETOOLONG) else null
+        val fds = P1Canonical.liftFdAssigns(work, memory, a[10].i(), a[11].i(), KibiProcess.MAX_FDS)
         return KibiProcess.Request(path, args, env, cwd, fds)
     }
 
@@ -232,42 +234,42 @@ internal class WasiP1KibiProcess(
             WasmFunctionType.of(List(params) { I32 }, if (result) listOf(I32) else emptyList())
 
         private val FUNCTIONS: List<Fn> = listOf(
-            Fn("[static]process.spawn", type(13), needsRealloc = false, mayWait = true) { caller, a -> spawn(caller, a) },
-            Fn("[method]process.pid", type(1, result = true), needsRealloc = false, mayWait = false) { _, a ->
+            Fn("[static]process.spawn", type(13), HostCost.CALL, needsRealloc = false, mayWait = true) { caller, a -> spawn(caller, a) },
+            Fn("[method]process.pid", type(1, result = true), HostCost.CALL, needsRealloc = false, mayWait = false) { _, a ->
                 longArrayOf(handleOrTrap("[method]process.pid", a[0].i()) { KibiProcess.pid(ctx, a[0].i()) }.toLong())
             },
-            Fn("[method]process.status", type(2), needsRealloc = false, mayWait = false) { caller, a -> status(caller, a) },
-            Fn("[method]process.kill", type(3), needsRealloc = false, mayWait = false) { caller, a ->
+            Fn("[method]process.status", type(2), HostCost.CALL, needsRealloc = false, mayWait = false) { caller, a -> status(caller, a) },
+            Fn("[method]process.kill", type(3), HostCost.CALL, needsRealloc = false, mayWait = false) { caller, a ->
                 unit(caller, a[2].i()) { KibiProcess.kill(ctx, a[0].i(), KibiProcess.signalOf(a[1].i())) }
             },
-            Fn("[resource-drop]process", type(1), needsRealloc = false, mayWait = false) { _, a ->
+            Fn("[resource-drop]process", type(1), HostCost.CALL, needsRealloc = false, mayWait = false) { _, a ->
                 handleOrTrap("[resource-drop]process", a[0].i()) { drop(a[0].i()) }
                 NONE
             },
-            Fn("kill-pid", type(3), needsRealloc = false, mayWait = false) { caller, a ->
+            Fn("kill-pid", type(3), HostCost.CALL, needsRealloc = false, mayWait = false) { caller, a ->
                 unit(caller, a[2].i()) { KibiProcess.killPid(ctx, a[0].u32(), KibiProcess.signalOf(a[1].i())) }
             },
-            Fn("list-processes", type(1), needsRealloc = true, mayWait = false) { caller, a ->
+            Fn("list-processes", type(1), HostCost.CALL, needsRealloc = true, mayWait = false) { caller, a ->
                 val memory = WasiP1Kibi.memoryOf(caller)
                 val entries = KibiProcess.list(ctx)
                 P1Canonical.lowerProcessListResult(memory, WasiP1Kibi.realloc(ctx, caller), a[0].i(), entries)
                 NONE
             },
-            Fn("self-pid", type(0, result = true), needsRealloc = false, mayWait = false) { _, _ -> longArrayOf(ctx.pid.toLong()) },
-            Fn("parent-pid", type(0, result = true), needsRealloc = false, mayWait = false) { _, _ -> longArrayOf(ctx.parentPid.toLong()) },
-            Fn("set-signal-ignored", type(3), needsRealloc = false, mayWait = false) { caller, a ->
+            Fn("self-pid", type(0, result = true), HostCost.CALL, needsRealloc = false, mayWait = false) { _, _ -> longArrayOf(ctx.pid.toLong()) },
+            Fn("parent-pid", type(0, result = true), HostCost.CALL, needsRealloc = false, mayWait = false) { _, _ -> longArrayOf(ctx.parentPid.toLong()) },
+            Fn("set-signal-ignored", type(3), HostCost.CALL, needsRealloc = false, mayWait = false) { caller, a ->
                 // bool の lift: 0 以外は true（Canonical ABI）
                 unit(caller, a[2].i()) { KibiProcess.setSignalIgnored(ctx, KibiProcess.signalOf(a[0].i()), a[1].i() != 0) }
             },
-            Fn("get-cwd", type(1), needsRealloc = true, mayWait = false) { caller, a ->
+            Fn("get-cwd", type(1), HostCost.CALL, needsRealloc = true, mayWait = false) { caller, a ->
                 val memory = WasiP1Kibi.memoryOf(caller)
                 P1Canonical.lowerStringResult(memory, WasiP1Kibi.realloc(ctx, caller), a[0].i(), ctx.cwd.toString())
                 NONE
             },
-            Fn("set-cwd", type(3), needsRealloc = false, mayWait = false) { caller, a ->
+            Fn("set-cwd", type(3), HostCost.CALL, needsRealloc = false, mayWait = false) { caller, a ->
                 val memory = WasiP1Kibi.memoryOf(caller)
                 unit(caller, a[2].i()) {
-                    KibiProcess.setCwd(ctx, P1Canonical.liftString(memory, a[0].i(), a[1].i(), VfsPath.MAX_PATH_BYTES, Errno.NAMETOOLONG))
+                    KibiProcess.setCwd(ctx, P1Canonical.liftString(ctx.hostWork, memory, a[0].i(), a[1].i(), VfsPath.MAX_PATH_BYTES, Errno.NAMETOOLONG))
                 }
             },
         )

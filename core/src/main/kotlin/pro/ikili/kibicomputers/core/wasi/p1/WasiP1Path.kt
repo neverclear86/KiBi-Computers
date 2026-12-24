@@ -21,7 +21,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmMemory
  * - 末尾の `/` は「ディレクトリでなければ `NOTDIR`」
  * - `lookupflags` の `SYMLINK_FOLLOW` は受け取って無視する（シンボリックリンクはない。ADR 0051）。知らないビットは `INVAL`
  * - 基点の fd の解決はカーネルロックの中、VFS の操作はロックの外（#52。ADR 0052）
- * - 失敗は `FsException` の errno（[WasiP1.register] が errno にする）。燃料は呼び出しごとの `CALL_FUEL` だけ（仮。確定は #251）
+ * - 失敗は `FsException` の errno（[WasiP1.register] が errno にする）。燃料は基本料金だけ（仮。確定は #251。パスの深さの費用は #1280）
  */
 internal class WasiP1Path(private val ctx: ProcessContext) {
     /** `path_create_directory(fd, path, path_len)`。最後の名前が `.`・`..` なら `EXIST` */

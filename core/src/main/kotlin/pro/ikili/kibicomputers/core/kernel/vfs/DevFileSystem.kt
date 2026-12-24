@@ -41,7 +41,7 @@ internal interface DeviceDirectory {
  * - `device/`: つないでいるデバイスのディレクトリ。中身は address の名前のキャラクターデバイス（[devices] を読むたびに引く）。
  *   開くと、fd はこのファイルではなく、そのデバイスのハンドル（`DeviceHandle`）を指す（[special]。差し替えは `FdTable.openFile`）
  * - `null`: 読むと終わり（0 バイト）、書くと全部を捨てる
- * - `random`・`urandom`: 読むと乱数（[entropy]。`random_get` と同じ元。待たない）、書くと全部を捨てる
+ * - `random`・`urandom`: 読むと乱数（[entropy]。`random_get` と同じ元。待たない。1 回に [MAX_RANDOM_READ] バイトまでの部分の読み。#1268）、書くと全部を捨てる
  * - `tty`: そのプロセスの制御端末。開くと、fd は端末の `Tty` を指す（[special]）。ここを通して読み書きしたら `NXIO`
  * - `zero`: 読むと 0 のバイトで埋まる、書くと全部を捨てる
  *
@@ -115,8 +115,11 @@ internal class DevFileSystem(
             len
         }
         RANDOM_NODE, URANDOM_NODE -> {
-            fillRandom(dst, off, len)
-            len
+            // EntropySource.fill は配列全体を埋めるので、一時配列を通す
+            val part = ByteArray(minOf(len, MAX_RANDOM_READ))
+            entropy.fill(part)
+            part.copyInto(dst, off)
+            part.size
         }
         else -> fsError(Errno.NXIO, "/dev/tty・/dev/device は開いた fd から使う")
     }
@@ -176,21 +179,6 @@ internal class DevFileSystem(
         else -> if (isDeviceNode(node)) node else fsError(Errno.STALE)
     }
 
-    /** [dst] の [off] から [len] バイトを乱数で埋める（[EntropySource.fill] は配列全体を埋めるので、部分なら一時配列を使う） */
-    private fun fillRandom(dst: ByteArray, off: Int, len: Int) {
-        if (off == 0 && len == dst.size) {
-            entropy.fill(dst)
-            return
-        }
-        var done = 0
-        while (done < len) {
-            val chunk = ByteArray(minOf(len - done, RANDOM_CHUNK))
-            entropy.fill(chunk)
-            chunk.copyInto(dst, off + done)
-            done += chunk.size
-        }
-    }
-
     private fun byName(name: String): Long? = ENTRIES.firstOrNull { it.name == name }?.node
 
     private fun deviceStat(node: Long): FileStat = FileStat(node, FileType.CHARACTER_DEVICE)
@@ -223,8 +211,11 @@ internal class DevFileSystem(
         /** デバイスの node の印（ビット 62）。固定の番号はこれより小さい */
         private const val DEVICE_NODE_BIT: Long = 1L shl 62
 
-        /** 一時配列で乱数を埋める単位（`random_get` と同じ大きさ） */
-        private const val RANDOM_CHUNK: Int = 64 * 1024
+        /**
+         * `random`・`urandom` の 1 回の読みの上限（バイト。#1268）。VFS からは燃料を払えないので、読み書きのバイト数の燃料だけで済む量に抑える。
+         * Linux の `/dev/urandom` と同じく、256 バイトまでは途中で切れない
+         */
+        const val MAX_RANDOM_READ: Int = 256
 
         private val ROOT_STAT = FileStat(ROOT_NODE, FileType.DIRECTORY)
 

@@ -16,6 +16,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TmpFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.WasmBinary
 import pro.ikili.kibicomputers.core.runtime.WasmBinary.Companion.I32
 import pro.ikili.kibicomputers.core.runtime.WasmBinary.Companion.code
@@ -189,7 +190,7 @@ class TmpFileSystemStackExhaustionKernelTest {
                                 "env",
                                 "w",
                                 i32ToVoid,
-                                ctx.hostFunction { _, _, args ->
+                                ctx.hostFunction(HostCost.exactForTest(0)) { _, _, args ->
                                     body(m, round.op, args[0].toInt())
                                     LongArray(0)
                                 },

@@ -1,5 +1,6 @@
 package pro.ikili.kibicomputers.core.runtime.component.link
 
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.WasmMemory
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonFunction
@@ -56,9 +57,9 @@ internal class HostInterface(
     val fallback: HostFallback? = null,
 )
 
-/** [HostInterface.fallback]。[member] の、ゲストが宣言した型 [type] の関数の処理。出さないなら `null` */
+/** [HostInterface.fallback]。[member] の、ゲストが宣言した型 [type] の関数（型は [type] のまま）。出さないなら `null` */
 internal fun interface HostFallback {
-    fun function(member: String, type: CanonFunction): HostFunctionBody?
+    fun function(member: String, type: CanonFunction): HostFunction?
 }
 
 /**
@@ -86,9 +87,10 @@ internal fun interface HostResourceDrop {
 
 /**
  * ホストの関数 1 つ。[type] はホストの宣言した型（own・borrow はホストの resource の識別子を指す）。
+ * [cost] は 1 回の費用（#1268。必須。[HostCost.fromArgs] が受けるのは、canon lower の core の引数）。
  * [wait] は、その関数がプロセスを待たせうるか、待つときに巻き戻せるか（#757。待機点への変換に使う）
  */
-internal class HostFunction(val type: CanonFunction, val wait: HostWait = HostWait.NONE, val body: HostFunctionBody)
+internal class HostFunction(val type: CanonFunction, val cost: HostCost, val wait: HostWait = HostWait.NONE, val body: HostFunctionBody)
 
 /**
  * ホストの関数の待ち方（#757。ADR 0757）。コンポーネントを待機点型（`WAIT_POINT`）で動かせるかの判定と、

@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonType
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonValue
@@ -24,7 +25,7 @@ class ComponentDuplicateImportTest {
     private val doubleHost = ComponentHost.of(
         host(
             "test:host/math",
-            "double" to HostFunction(fn(listOf(CanonType.U32), CanonType.U32)) { _, args -> u32((args[0] as CanonValue.I32).value * 2) },
+            "double" to HostFunction(fn(listOf(CanonType.U32), CanonType.U32), HostCost.CALL) { _, args -> u32((args[0] as CanonValue.I32).value * 2) },
         ),
     )
 

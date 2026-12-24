@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
@@ -56,11 +57,11 @@ class ToolchainComponentTest {
                 CanonValue.Handle(nextRep++)
             }
             val declared = if (name.startsWith("wasi:cli/exit@")) {
-                mapOf("exit" to HostFunction(LinkTesting.fn(listOf(CanonType.Result(null, null)), null), body = stop))
+                mapOf("exit" to HostFunction(LinkTesting.fn(listOf(CanonType.Result(null, null)), null), HostCost.CALL, body = stop))
             } else {
                 emptyMap()
             }
-            return HostInterface(name, declared, fallback = { _, type -> if (type.result is CanonType.Own) give else stop })
+            return HostInterface(name, declared, fallback = { _, type -> HostFunction(type, HostCost.CALL, body = if (type.result is CanonType.Own) give else stop) })
         }
     }
 
@@ -86,8 +87,8 @@ class ToolchainComponentTest {
     @Test
     fun `ホストの関数の型が違えば読み込みの失敗`() {
         val wrong = ComponentHost { name ->
-            val f = HostFunction(LinkTesting.fn(listOf(CanonType.U32), null)) { _, _ -> null }
-            HostInterface(name, if (name.startsWith("wasi:cli/exit@")) mapOf("exit" to f) else emptyMap(), fallback = { _, _ -> HostFunctionBody { _, _ -> null } })
+            val f = HostFunction(LinkTesting.fn(listOf(CanonType.U32), null), HostCost.CALL) { _, _ -> null }
+            HostInterface(name, if (name.startsWith("wasi:cli/exit@")) mapOf("exit" to f) else emptyMap(), fallback = { _, type -> HostFunction(type, HostCost.CALL) { _, _ -> null } })
         }
         val e = assertThrows<WasmLoadException> { ComponentProgram.load(LinkTesting.runtime, component, wrong, metered = true) }
         assertTrue(e.message!!.contains("exit"), e.message)
