@@ -42,12 +42,12 @@ class FirstValidationErrorTest {
     }
 
     @Test
-    fun `写しの元のEndiveの版が1_2_0である`() {
-        // FirstErrorValidator は Endive 1.2.0 の Validator.java の写し。Endive を上げたら、新しい版から写し直し、KiBi の変更を当て直してから、ここを直す
+    fun `写しの元のEndiveの版が1_3_1である`() {
+        // FirstErrorValidator は Endive 1.3.1 の Validator.java の写し。Endive を上げたら、新しい版から写し直し、KiBi の変更を当て直してから、ここを直す
         val props = Properties()
         val stream = requireNotNull(Parser::class.java.getResourceAsStream("/META-INF/maven/run.endive/wasm/pom.properties")) { "Endive の pom.properties がない" }
         stream.use { props.load(it) }
-        assertEquals("1.2.0", props.getProperty("version"), "Endive を上げたら FirstErrorValidator を新しい Validator.java から写し直す")
+        assertEquals("1.3.1", props.getProperty("version"), "Endive を上げたら FirstErrorValidator を新しい Validator.java から写し直す")
     }
 
     @Test

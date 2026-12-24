@@ -1,12 +1,13 @@
 package pro.ikili.kibicomputers.core.runtime.endive
 
+import pro.ikili.kibicomputers.core.runtime.validation.CompileWork
 import run.endive.wasm.types.ExternalType
 import run.endive.wasm.types.Instruction
 import run.endive.wasm.types.OpCode
 import run.endive.wasm.WasmModule as EndiveModule
 
 /**
- * Endive 1.2.0 のコンパイラが作るクラスの定数プール（JVM の上限 65,535）の見積もり（#1136）。
+ * Endive 1.3.1 のコンパイラが作るクラスの定数プール（JVM の上限 65,535）の見積もり（#1136）。
  *
  * Endive は関数を [DEFAULT_GROUP_SIZE] 個ずつのクラス（`FuncGroup_<k>`）にまとめて作る。どれかのクラスの定数プールが溢れる
  * （ASM の `ClassTooLargeException`）と、組の大きさを半分にして、それまでに作った組を捨てて全部を作り直す（`Compiler.loadChunkedClass`。
@@ -25,7 +26,7 @@ import run.endive.wasm.WasmModule as EndiveModule
  * ことは使わない。それでも、この判定で回す関数は、ほぼメソッドの上限（65,535 バイト）も超えていて、#1136 の前にもコンパイルされて
  * いなかった: 定数の多い形は、定数 1 つに 3 バイト以上の JVM の命令が要る。呼び先の多い形
  * （多数の初期化関数を呼ぶ `__wasm_call_ctors`、自動生成のディスパッチャなど）は、溢れうるのが異なる呼び先が約 10,580 個以上の
- * ときで、Endive 1.2.0 は引数も戻り値もない呼び出しでも 1 つに 7 バイトを超える命令を出す（実物で、異なる関数を 8,000 個呼ぶ関数は
+ * ときで、Endive 1.3.1 は引数も戻り値もない呼び出しでも 1 つに 7 バイトを超える命令を出す（実物で、異なる関数を 8,000 個呼ぶ関数は
  * コンパイルでき、9,000 個呼ぶ関数はメソッドの上限で断られる。`ClassPoolWorkTest` が 10,580 個で確かめる）。
  * 初めからインタプリタに回す関数（SIMD を使う関数と [Plan.tooLarge]）は、Endive が本体を出さず、定数も出ないので、基本の枠だけを数える。
  * 本体のクラスが溢れうるなら、1 回のコンパイルで全体を 2 回作るものとして数える（[Plan.rebuilds]）。
@@ -48,21 +49,26 @@ import run.endive.wasm.WasmModule as EndiveModule
  * 小さい方 × [TYPE_ENTRIES]）を足したもの。
  * 同じ定数を使う関数どうしの重なりは数えない（多めに見積もる向き）。
  *
- * 本体のクラスの上界は、[MAIN_FIXED] + 関数の型の数 × [MAIN_TYPE_ENTRIES] + 関数の数 × [MAIN_FUNCTION_ENTRIES] + 組のクラスの数 ×
- * [MAIN_GROUP_ENTRIES]（`call_indirect_<型>` が呼ぶ `func_<n>` の参照は、関数ごとに 1 組でクラスの中で共有され、組のクラス 1 つにつき
- * Class とその名前が 1 組要る）。
+ * 本体のクラスの上界は、次の合計:
+ * - [MAIN_FIXED] + 関数の型の数 × [MAIN_TYPE_ENTRIES]
+ * - `call_indirect_<型>` が直に呼ぶ `func_<n>` の参照（関数ごとに 1 組で、クラスの中で共有される）: 直に呼ぶ型の一致の数の和と関数の数の
+ *   小さい方 × [MAIN_FUNCTION_ENTRIES]
+ * - 一致が多く、関数を直に呼ばずに apply クラスに分ける型ごとに、そのクラスの参照（[applyEntries]）
+ * - 組のクラスの数 × [MAIN_GROUP_ENTRIES]（`func_<n>` の参照が指す Class とその名前）
+ *
+ * 型ごとの一致の数は、照合の手間の見積もり（[CompileWork.dispatch]）で求めたものを使う。
  *
  * 見積もりの手間は命令の数に比例する（関数ごとに即値を [LongArray] に集めて並べ替える。配列は関数をまたいで使い回す）。
  *
  * Endive を上げたら、compiler の `loadChunkedClass`・`DEFAULT_MAX_FUNCTIONS_PER_CLASS`・`compileCallIndirectBridgeClasses`・
- * `useBridgeClasses`・`emitFunctionGroup`・`compileClass` と、`Emitters` の `lconst`・`iconst`・`fconst`・`dconst`・`ldc` を
+ * `useBridgeClasses`・`emitFunctionGroup`・`compileClass`・`compileCallIndirect`（`MAX_CALL_INDIRECT_METHODS`・`CALL_INDIRECT_BLOCK_SIZE`）と、`Emitters` の `lconst`・`iconst`・`fconst`・`dconst`・`ldc` を
  * grep し直し、ここの定数と ADR 0048 の一覧を直す（`ClassPoolWorkTest` が、組ごと・本体のクラスの見積もりを実物の定数プールと比べる）。
  */
 internal object ClassPoolWork {
     /** JVM のクラスの定数プールの枠の上限（ASM が `ClassTooLargeException` を投げる手前の最大） */
     const val POOL_LIMIT: Int = 65_535
 
-    /** Endive 1.2.0 の 1 クラスあたりの関数の数の既定（`Compiler.DEFAULT_MAX_FUNCTIONS_PER_CLASS`） */
+    /** Endive 1.3.1 の 1 クラスあたりの関数の数の既定（`Compiler.DEFAULT_MAX_FUNCTIONS_PER_CLASS`） */
     const val DEFAULT_GROUP_SIZE: Int = 12_288
 
     /** 関数の組のクラスごとの固定分（補助メソッド（`ShadedRefs` の約 185 個）の Methodref・NameAndType・名前・記述子など） */
@@ -85,6 +91,9 @@ internal object ClassPoolWork {
 
     /** 本体のクラスの、関数 1 つの枠（`call_indirect_<型>` が呼ぶ `func_<n>` の Methodref・NameAndType・名前。実物は約 3） */
     const val MAIN_FUNCTION_ENTRIES: Int = 3
+
+    /** 本体のクラスの、apply クラス 1 つの参照の枠（Methodref・Class・クラスの名前。`apply` の名前と記述子は [MAIN_TYPE_ENTRIES] に入る） */
+    const val MAIN_APPLY_ENTRIES: Int = 3
 
     /** 本体のクラスの、関数の組のクラス 1 つの枠（`func_<n>` の Methodref が指す Class とその名前） */
     const val MAIN_GROUP_ENTRIES: Int = 2
@@ -110,6 +119,7 @@ internal object ClassPoolWork {
         private val pool: LongArray,
         private val calls: LongArray,
         val tooLarge: Set<Int>,
+        private val dispatch: CompileWork.Dispatch,
     ) {
         /** 関数 [start] 以上 [end] 未満を 1 つの組にしたクラスの定数プールの上界 */
         fun groupTotal(start: Int, end: Int): Long {
@@ -132,17 +142,26 @@ internal object ClassPoolWork {
 
         /** 関数を [g] 個ずつの組にしたときの、本体のクラスの定数プールの上界 */
         fun mainTotal(g: Int): Long =
-            MAIN_FIXED.toLong() + types.toLong() * MAIN_TYPE_ENTRIES + functions.toLong() * MAIN_FUNCTION_ENTRIES +
-                groups(functions, g) * MAIN_GROUP_ENTRIES
+            MAIN_FIXED.toLong() + types.toLong() * MAIN_TYPE_ENTRIES + minOf(dispatch.direct, functions.toLong()) * MAIN_FUNCTION_ENTRIES +
+                dispatch.applied * applyEntries(functions.toLong()) + groups(functions, g) * MAIN_GROUP_ENTRIES
     }
+
+    /**
+     * 関数が [functions] 個のモジュールで、apply クラスに分けうる型 1 つの `call_indirect_<型>` が参照に使う枠の上界。一致の数は上界なので、
+     * 実際は分けずに [CompileWork.MAX_DIRECT_MATCHES] 個までを直に呼ぶこともある。その大きい方
+     */
+    fun applyEntries(functions: Long): Long = maxOf(
+        CompileWork.applyClasses(functions) * MAIN_APPLY_ENTRIES,
+        CompileWork.MAX_DIRECT_MATCHES * MAIN_FUNCTION_ENTRIES,
+    )
 
     private fun groups(functions: Int, g: Int): Long = (functions.toLong() + g - 1) / g
 
     /**
      * [module] の関数ごとの上界を数える。[interpreted] は初めからインタプリタに回す関数（import を含めた番号。SIMD を使う関数）で、
-     * 基本の枠だけを数える
+     * 基本の枠だけを数える。[dispatch] は、呼んだ側が求めた照合の見積もり（同じモジュール）
      */
-    fun analyze(module: EndiveModule, interpreted: Set<Int> = emptySet()): Analysis {
+    fun analyze(module: EndiveModule, interpreted: Set<Int> = emptySet(), dispatch: CompileWork.Dispatch = CompileWork.dispatch(module)): Analysis {
         val imported = module.importSection().count(ExternalType.FUNCTION)
         val bodies = module.codeSection().functionBodies()
         val n = imported + bodies.size
@@ -173,12 +192,12 @@ internal object ClassPoolWork {
             pool[i + 1] = pool[i] + own
             calls[i + 1] = calls[i] + callees
         }
-        return Analysis(n, types, pool, calls, tooLarge ?: emptySet())
+        return Analysis(n, types, pool, calls, tooLarge ?: emptySet(), dispatch)
     }
 
-    /** [module] をコンパイルするときの組の大きさと作り直しの回数を見積もる。[interpreted] は [analyze] と同じ */
-    fun plan(module: EndiveModule, interpreted: Set<Int> = emptySet()): Plan {
-        val analysis = analyze(module, interpreted)
+    /** [module] をコンパイルするときの組の大きさと作り直しの回数を見積もる。[interpreted]・[dispatch] は [analyze] と同じ */
+    fun plan(module: EndiveModule, interpreted: Set<Int> = emptySet(), dispatch: CompileWork.Dispatch = CompileWork.dispatch(module)): Plan {
+        val analysis = analyze(module, interpreted, dispatch)
         var g = DEFAULT_GROUP_SIZE
         // 溢れる関数は [Analysis.tooLarge] に除いてあるので、1 つずつの組（g = 1）には必ず収まる
         while (g > 1 && !analysis.fits(g)) g = g shr 1

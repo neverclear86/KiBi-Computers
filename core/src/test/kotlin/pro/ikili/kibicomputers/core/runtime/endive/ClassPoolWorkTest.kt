@@ -4,8 +4,12 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.runtime.Instrumentation
+import pro.ikili.kibicomputers.core.runtime.InterpreterReason
 import pro.ikili.kibicomputers.core.runtime.WasmBinary
+import pro.ikili.kibicomputers.core.runtime.validation.CompileWork
+import pro.ikili.kibicomputers.core.runtime.validation.ModuleLimits
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
 import run.endive.compiler.InterpreterFallback
 import run.endive.compiler.internal.ByteClassCollector
@@ -15,7 +19,7 @@ import run.endive.wasm.Parser
 /**
  * Endive のクラスの定数プールの見積もり（#1136。[ClassPoolWork]）。
  *
- * 実物の Endive 1.2.0 で、組の作り直し（`loadChunkedClass` の半減）と bridge への切り替えを数えて比べる。数えるために、テストでだけ
+ * 実物の Endive 1.3.1 で、組の作り直し（`loadChunkedClass` の半減）と bridge への切り替えを数えて比べる。数えるために、テストでだけ
  * Endive の内部の `Compiler` に、作ったクラスを覚える collector を渡す（本番のコードは内部の API を使わない）。時間では判定しない。
  */
 class ClassPoolWorkTest {
@@ -159,18 +163,45 @@ class ClassPoolWorkTest {
 
     @Test
     fun `型の多い大きなモジュールは、本体のクラスが溢れて bridge に切り替わることを見積もる`() {
-        // 関数 30,000 個を 60 の型に分ける（型ごとに 500 個。call_indirect の照合が本体のクラスに入る）
-        val bytes = WasmBinary().run {
-            repeat(30_000) { i ->
-                val k = i % 60
-                val params = List(k % 30) { WasmBinary.I32 }
-                if (k < 30) func(params, listOf(WasmBinary.I32), WasmBinary.code(0x41, 0)) else func(params, listOf(WasmBinary.I64), WasmBinary.code(0x42, 0))
-            }
-            build()
-        }
-        val (plan, emitted) = assertPlanHolds(bytes)
+        // 関数 30,000 個を 240 の型に分ける（型ごとに 125 個。call_indirect の照合が本体のクラスに入る）
+        val (plan, emitted) = assertPlanHolds(functionTypesModule(240, rec = false, perType = 125))
         assertEquals(2, plan.rebuilds)
         assertTrue(emitted.bridged)
+    }
+
+    @Test
+    fun `一致が128を超える型は、関数の参照を本体のクラスに置かず、applyクラスの参照を置く`() {
+        // 関数の数は上と同じ。型ごとに 500 個なので apply クラスに分かれ、本体のクラスは溢れない
+        val (few, fewEmitted) = assertPlanHolds(functionTypesModule(60, rec = false, perType = 500))
+        assertEquals(1, few.rebuilds)
+        assertFalse(fewEmitted.bridged)
+        // 関数 70,000 個 × 型 140 個。apply クラスは型ごとに 137 個で、その参照だけで本体のクラスがほぼ埋まる
+        val bytes = functionTypesModule(140, rec = false, perType = 500)
+        val (full, fullEmitted) = assertPlanHolds(bytes)
+        assertEquals(1, full.rebuilds)
+        assertTrue(fullEmitted.main > 140 * 137 * ClassPoolWork.MAIN_APPLY_ENTRIES, "${fullEmitted.main}")
+        assertFalse(fullEmitted.bridged)
+    }
+
+    @Test
+    fun `一致の多い型のapplyクラスの参照でbridgeクラスまで溢れる形は、コンパイルに入らず全体をインタプリタで動かす`() {
+        // 構造の同じ型 300 個（関数 130 個と一致）と、形の違う型の関数 38,870 個。apply クラスは型ごとに 77 個。
+        // Endive 1.3.1 は、bridge クラスを半分にして作り直すと同じ名前の apply クラスを 2 回定義し、LinkageError になる
+        // （名前で上書きする collector では見えない）ので、入る前に手間の上限で止まることを確かめる
+        val same = 300
+        val types = java.io.ByteArrayOutputStream()
+        types.write(WasmBinary.uleb(same + 1L))
+        repeat(same) { types.write(byteArrayOf(0x60, 0, 0)) }
+        types.write(byteArrayOf(0x60, 1, 0x7F, 0))
+        val functions = 39_000
+        val bytes = rawModule(types.toByteArray(), IntArray(functions) { if (it < 130) 0 else same }, List(functions) { byteArrayOf(0x00, 0x0B) })
+        val (plan, emitted) = assertPlanHolds(bytes)
+        assertEquals(2, plan.rebuilds)
+        assertTrue(emitted.pools.keys.count { "CallIndirectBridge_" in it } > 1, "bridge クラスが半分になっていない")
+        assertTrue(CompileWork.dispatch(Parser.parse(bytes)).work > ModuleLimits.DEFAULT.maxCompileWork)
+        val use = Program.load(EndiveRuntime(), bytes, ModuleLimits.DEFAULT).interpreterUse
+        assertEquals(setOf(InterpreterReason.WHOLE_MODULE), use?.reasons)
+        assertEquals(1, use?.wholeModules)
     }
 
     @Test
@@ -291,7 +322,7 @@ class ClassPoolWorkTest {
     @Test
     fun `定数の濃い関数で組が 1 になっても、関数ごとに組のクラスを作るところまでは小さくせず、本体のクラスの溢れを見積もる`() {
         // 異なる i64 の定数を 16,000 個ずつ持つ関数 2 つ（同じ組に入れない）と、小さい関数 13,300 個
-        val bytes = denseThenSmall(small = 13_300, perType = 1_000, heavyConsts = 16_000)
+        val bytes = denseThenSmall(small = 13_300, perType = 100, heavyConsts = 16_000)
         val module = Parser.parse(bytes)
         val plan = ClassPoolWork.plan(module)
         assertEquals(1, plan.fitSize)
@@ -352,8 +383,8 @@ class ClassPoolWorkTest {
         return rawModule(types.toByteArray(), funcs, bodies, table = true)
     }
 
-    /** 引数の並びが違う関数の型 [count] 個（rec なら 1 つの rec グループに入れる）と、それぞれの型を使う関数 */
-    private fun functionTypesModule(count: Int, rec: Boolean): ByteArray {
+    /** 引数の並びが違う関数の型 [count] 個（rec なら 1 つの rec グループに入れる）と、それぞれの型を使う関数 [perType] 個ずつ */
+    private fun functionTypesModule(count: Int, rec: Boolean, perType: Int = 1): ByteArray {
         val types = java.io.ByteArrayOutputStream()
         if (rec) {
             types.write(WasmBinary.uleb(1))
@@ -366,7 +397,7 @@ class ClassPoolWorkTest {
             repeat(14) { b -> types.write(if ((j shr b) and 1 == 0) 0x7F else 0x7E) }
             types.write(WasmBinary.uleb(0))
         }
-        return rawModule(types.toByteArray(), IntArray(count) { it }, List(count) { byteArrayOf(0x00, 0x0B) }, table = true)
+        return rawModule(types.toByteArray(), IntArray(count * perType) { it / perType }, List(count * perType) { byteArrayOf(0x00, 0x0B) }, table = true)
     }
 
     /** 空の struct の型を並べ、それぞれ別々の型の ref null のローカルを [perFunction] 個ずつ持つ関数 [functions] 個が、全部を ref.test する */

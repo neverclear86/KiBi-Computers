@@ -4,9 +4,11 @@ import pro.ikili.kibicomputers.core.runtime.WasmBinary
 import pro.ikili.kibicomputers.core.runtime.WasmBinary.Companion.I32
 import pro.ikili.kibicomputers.core.runtime.WasmBinary.Companion.code
 import pro.ikili.kibicomputers.core.runtime.WasmBinary.Companion.sleb
+import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 
 /**
- * 引数を持つブロックからの分岐の 4 つの形（#1262・#1271）。Endive 1.2.0 は、これを誤る（上流の #349）。
+ * 引数を持つブロックからの分岐の形（#1262・#1271）。Endive 1.2.0 は、分岐で余分な値を捨てる数を誤った（上流の #349。1.3.1 で直った）。
+ * 上流が見ていた 4 つの形（[ALL] の先頭）に、`br_table`・catch からの分岐と、下に別の値が残る形・引数と結果の両方を持つ形を足している。
  *
  * @property expected 仕様から手で求めた `f` の結果
  */
@@ -17,6 +19,13 @@ internal class MultiValueBranch(val name: String, val wasm: ByteArray, val args:
             val code = body(b)
             b.exportFunc("f", b.func(args.map { I32 }, listOf(I32), code, locals))
             return MultiValueBranch(name, b.build(), args, expected)
+        }
+
+        /** `%` を `$` に直した WAT の関数 `f`（tag `%t` は i32 を 1 つ運ぶ） */
+        private fun wat(name: String, args: List<Int>, expected: Int, body: String): MultiValueBranch {
+            val params = args.joinToString("") { "(param i32) " }
+            val wasm = WitTool.wat("(module (tag %t (param i32)) (func (export \"f\") $params(result i32) (local %y i32) $body))".replace('%', '$'))
+            return MultiValueBranch(name, wasm, args, expected)
         }
 
         /** 引数の i32 を 1 つ取り、[results] を返すブロックの型 */
@@ -42,6 +51,62 @@ internal class MultiValueBranch(val name: String, val wasm: ByteArray, val args:
                     0x21, 0, 0x1A, 0x20, 0, 0x0B, 0x6A,
                 )
             },
+        ) + listOf(0 to 7 + 5, 1 to 7).map { (to, expected) ->
+            // 引数つきの block を 2 つ重ね、内（0）か外（1）へ、98・99 を積んだまま飛ぶ。内へ飛んだときだけ、残りの 5 を足す
+            wat(
+                "block + br_table $to", listOf(to), expected,
+                """
+                i32.const 7 i32.const 1
+                (block %outer (param i32) drop i32.const 98 i32.const 1
+                  (block %inner (param i32) drop i32.const 99 (br_table %inner %outer (local.get 0)))
+                  drop (local.set %y (i32.const 5)))
+                (i32.add (local.get %y))
+                """,
+            )
+        } + listOf(0 to 100 + 55, 1 to 100 + 5).map { (taken, expected) ->
+            // 結果も持つ block。下の 100 を残し、55・66 を捨てて 5 を運ぶ。飛ばなければ 55 が残る
+            wat(
+                "結果つき block + br_if $taken", listOf(taken), expected,
+                """
+                i32.const 100 i32.const 5
+                (block %b (param i32) (result i32) local.set %y i32.const 55 i32.const 66 local.get %y (br_if %b (local.get 0)) drop drop)
+                i32.add
+                """,
+            )
+        } + listOf(0 to 100 + 5 * 2, 1 to 100 + 5 + 1).map { (then, expected) ->
+            // else の側だけが、55 を捨てて飛ぶ
+            wat(
+                "結果つき if else + br $then", listOf(then), expected,
+                """
+                i32.const 100 i32.const 5 local.get 0
+                (if %i (param i32) (result i32)
+                  (then i32.const 1 i32.add)
+                  (else local.set %y i32.const 55 (i32.mul (local.get %y) (i32.const 2)) br %i))
+                i32.add
+                """,
+            )
+        } + listOf(0 to 100 + 55, 1 to 100 + 5 + 1).map { (thrown, expected) ->
+            // catch が、try_table の下の 55 を捨て、tag の値を引数つきの block の外へ運ぶ。投げなければ 55 が残る
+            wat(
+                "結果つき block + catch $thrown", listOf(thrown), expected,
+                """
+                i32.const 100 i32.const 5
+                (block %b (param i32) (result i32) local.set %y i32.const 55
+                  (try_table (catch %t %b) (if (local.get 0) (then i32.const 66 (throw %t (i32.add (local.get %y) (local.get 0)))))))
+                i32.add
+                """,
+            )
+        } + wat(
+            // catch が、55 を捨てて引数つきの loop の先頭へ戻る（3 まで数える）
+            "結果つき loop + catch", emptyList(), 100 + 3,
+            """
+            i32.const 100 i32.const 0
+            (loop %l (param i32) (result i32) local.set %y i32.const 55
+              (try_table (catch %t %l)
+                (if (i32.lt_u (local.get %y) (i32.const 3)) (then i32.const 66 (throw %t (i32.add (local.get %y) (i32.const 1))))))
+              drop local.get %y)
+            i32.add
+            """,
         )
     }
 }
