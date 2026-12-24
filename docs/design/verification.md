@@ -20,6 +20,7 @@
 | 検査器 | 守ること | 空振りと壊れの確かめ |
 | --- | --- | --- |
 | `TransformComparator` と `WasmSpec*Test`（#1262） | 燃料の挿入と待機点への変換が、意味を変えない（下の「T2 の確かめ方」） | 一度も巻き戻さないファイルは落とす。`TransformComparatorTest` が、壊した変換を見つけることを確かめる |
+| `ComponentSpecTest`（#263・#265・#705） | Component Model の仕様テスト（wast）を、燃料の計測なしと計測ありの両方で動かし、リンカーの振る舞いが仕様からずれない | 通った数が、どちらも 250 以上であることを確かめる |
 | `InstrumentationDeterminismTest` | 挿入と変換の出力が、`Instrumentation.VERSION` を上げずに変わらない | 固定した出力の SHA-256 と比べる |
 | `WasiTestsuiteTest`・`WasiTestsuiteRustTest`（#1202） | WASI p1 の準拠（下の「T2 の確かめ方」） | テストの数を、ちょうどの数で比べる |
 | `RealModulesAcceptedTest`・`WasmSpecRejectionTest`（#1272） | T1・T2 の実物を読み込みで断らない。仕様テストで断るモジュールは一覧のとおり | 当てた core モジュールの数も確かめる |
