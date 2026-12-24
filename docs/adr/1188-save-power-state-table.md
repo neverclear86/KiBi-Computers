@@ -400,7 +400,7 @@ ADR の文もコードからずれている（例: ADR 0085 の冷えた起動�
 | `KILLED_SECTION` | `KILLED` 節の理由が 0 以外（`BOOTING`・`REBOOT_PENDING`・`INIT_KILLED`） | `MachineRestore` |
 | `UNREADABLE` | 読めない・壊れている・差分の基準がない | `MachineRestore` |
 | `MODULE_MISSING` | モジュールが置き場にない | `MachineRestore` |
-| `MODULE_MISMATCH` | モジュールのハッシュ・変換器の版が合わない | `MachineRestore` |
+| `MODULE_MISMATCH` | モジュールのハッシュ・変換器の版が合わない・読み込めない（時間切れは 2 回やり直し、使い切ったとき。#1214） | `MachineRestore` |
 | `UNSUPPORTED_PROCESS` | 戻せないプロセス（p1 でない層・入口と状態の組・BLOCKING のドライバー。p2 は #269） | `MachineRestore` |
 | `NO_LIVE_INIT` | init が終わっている・表にない | `MachineRestore` |
 | `MOUNT` | 根・`/home`・イメージが開けない、`/tmp` の節がない | `MachineRestore` |
@@ -721,7 +721,7 @@ GameTest のサーバーでは自動保存を切っているので、GameTest �
 | --- | --- |
 | S05×E22（成功） | `MachineRestoreTest`「入力を待っていたp1のプロセスを戻し、続きの入力に答える」 |
 | S05×E22（失敗） | `MachineRestoreTest`「戻せる世代がなければ冷えた起動待ちになり、受け手が始める」、`MachineRestoreBranchesTest` の冷えた起動の各件（理由ごと）、`LimitLoweredRestoreTest`「RAMを下げて写しが収まらなければ、上限の理由で冷えた起動になる」（`OVER_LIMIT`）、`RestoreVersionTest`（`MOD_VERSION`） |
-| S05×E22（取り消し） | `MachineRestoreTest`「表に入れる前にstopすると取り消し、マシンは止まったまま」、`RestoreModuleWaitTest`「読み込みを待つ間にstopすると、読み込みを取り消してCANCELLEDが1回だけ届く」 |
+| S05×E22（取り消し） | `MachineRestoreTest`「表に入れる前にstopすると取り消し、マシンは止まったまま」、`RestoreModuleWaitTest`「読み込みを待つ間にstopすると、読み込みを取り消してCANCELLEDが1回だけ届く」・「時間切れのやり直しを待つ間にstopすると、タイマーを外してCANCELLEDが1回だけ届く」 |
 | S06×E22（配る前の取り消し） | `MachineRestoreTest`「冷えた起動待ちで知らせを配る前にstopすると、CANCELLEDが1回だけ届く」 |
 
 ### E23 復元の後段の成否

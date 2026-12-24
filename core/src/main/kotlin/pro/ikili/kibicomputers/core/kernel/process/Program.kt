@@ -219,15 +219,16 @@ internal class Program private constructor(
         /**
          * [bytes] をそのまま [runtime] に読み込ませ、同じ bytes からハッシュを作る（読み込んだものと識別子がずれない）。
          *
-         * [limits] があれば、読み込む前に構造の上限を確かめ、時間の上限を守る（#40。[ModulePrescan]・[LoadDeadline]）
+         * [limits] があれば、読み込む前に構造の上限を確かめ、時間の上限を守る（#40。[ModulePrescan]・[LoadDeadline]）。
+         * 時間は [runtime] に渡す直前まで確かめ、渡した後は超えても結果を使う（#1214）
          */
         @Throws(WasmLoadException::class)
         fun load(runtime: WasmRuntime, bytes: ByteArray, limits: ModuleLimits? = null): Program {
             val copy = bytes.copyOf()
             val deadline = limits?.let { LoadDeadline(it.timeLimitNanos) }
             if (limits != null) ModulePrescan.check(copy, limits, deadline)
+            deadline?.check("パース・検証・コンパイルの前")
             val module = runtime.load(copy, deadline?.remainingNanos ?: Long.MAX_VALUE, limits?.maxCompileWork ?: Long.MAX_VALUE)
-            deadline?.check("パース・検証・コンパイル")
             val hash = ModuleHash.of(copy)
             val retained = module.retainedCodeBytes
             return Program(hash, module, ModuleSource(hash.bytes(), false, emptyList(), 0, false), cacheWeight = copy.size + retained, retainedCodeBytes = retained)
@@ -237,7 +238,8 @@ internal class Program private constructor(
          * [bytes] に燃料の計測コードを挿入してから（`FuelInjector`、#38）[runtime] に読み込ませる。識別子は挿入した後のバイト列から作る。
          * すでに計測の名前を使っている WASM などは [WasmLoadException] で断る。重いので、メインスレッドでは呼ばない。
          *
-         * [limits] があれば、挿入する前に構造の上限を確かめ、変換・挿入・パース・検証の全体で時間の上限を守る（#40）
+         * [limits] があれば、挿入する前に構造の上限を確かめ、変換・挿入の全体で時間の上限を守る（#40）。
+         * 時間は [runtime] に渡す直前まで確かめ、渡した後（パース・検証・コンパイル）は超えても結果を使う（#1214）
          *
          * [waitImports] が空でなければ、挿入の後に待機点への変換（`Asyncify`、#329）をかける。順番は
          * 「構造の上限の確認 → 燃料の計測コードの挿入 → 変換 → パースと検証」（理由は [Instrumentation]。#341）。変換できない作り（v128 のローカル、末尾呼び出しなど）は、
@@ -279,8 +281,8 @@ internal class Program private constructor(
                 // 今の挿入と変換は名前のセクションを捨てるので 0 だが、残すように変えても漏れないよう、同じ段で数える（#1128）
                 NameSectionWork.check(injected, limits.maxNameSectionWork, stage)
             }
+            deadline?.check("パース・検証・コンパイルの前")
             val module = runtime.load(injected, deadline?.remainingNanos ?: Long.MAX_VALUE, limits?.maxCompileWork ?: Long.MAX_VALUE)
-            deadline?.check("パース・検証・コンパイル")
             val hash = ModuleHash.of(injected)
             applied.fuelYieldRejection?.let { FuelYieldRejectionLog.report(hash, it) }
             val source = ModuleSource(ModuleSource.sha256(bytes), true, waitImports, Instrumentation.VERSION, applied.fuelYield)

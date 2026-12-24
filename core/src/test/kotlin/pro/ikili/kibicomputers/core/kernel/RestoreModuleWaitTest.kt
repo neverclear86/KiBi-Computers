@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.io.TempDir
 import pro.ikili.kibicomputers.core.kernel.boot.BootVolume
 import pro.ikili.kibicomputers.core.kernel.boot.BootVolumeOpener
+import pro.ikili.kibicomputers.core.kernel.boot.MachineRestore
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSource
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSpec
 import pro.ikili.kibicomputers.core.kernel.io.ByteStream
@@ -18,6 +19,9 @@ import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.kernel.process.ProgramCache
 import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
 import pro.ikili.kibicomputers.core.kernel.sched.FairShareGroup
+import pro.ikili.kibicomputers.core.kernel.time.ManualClock
+import pro.ikili.kibicomputers.core.kernel.time.ManualTimerService
+import pro.ikili.kibicomputers.core.kernel.time.TimerService
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
@@ -35,7 +39,11 @@ import pro.ikili.kibicomputers.core.persist.MachineSnapshotSource
 import pro.ikili.kibicomputers.core.persist.RestoreSource
 import pro.ikili.kibicomputers.core.persist.SnapshotSection
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
+import pro.ikili.kibicomputers.core.runtime.WasmModule
+import pro.ikili.kibicomputers.core.runtime.WasmModuleShape
+import pro.ikili.kibicomputers.core.runtime.WasmRuntime
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
+import pro.ikili.kibicomputers.core.runtime.validation.LoadDeadline
 import pro.ikili.kibicomputers.core.runtime.validation.ModuleLimits
 import java.nio.file.Path
 import java.time.Duration
@@ -43,6 +51,7 @@ import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
@@ -75,16 +84,56 @@ class RestoreModuleWaitTest {
         modules: MemoryModuleStore,
         moduleLimits: ModuleLimits = ModuleLimits.DEFAULT,
         maxPendingLoadsPerGroup: Int? = null,
+        runtime: WasmRuntime = EndiveRuntime(),
+        failureTtlNanos: Long = ProgramCache.DEFAULT_FAILURE_TTL_NANOS,
+        timers: TimerService? = null,
     ): Harness = Harness(
         SchedulerConfig.builder().maxConcurrentMachines(1).maxBlockingProcesses(64).compilerThreads(1)
             .apply { maxPendingLoadsPerGroup?.let { maxPendingLoadsPerGroup(it) } }
             .build(),
-        execRuntime = EndiveRuntime(),
+        execRuntime = runtime,
+        timers = timers,
         moduleLimits = moduleLimits,
         moduleStore = modules,
-        // 読み込みに時間がかかる間に stop や混雑を起こすテストなので、JVM の中の共有の表（#991）で読み込みを飛ばさない
+        // 読み込みに時間がかかる間に stop や混雑を起こすテストと、読み込みの失敗・回数を見るテストなので、JVM の中の共有の表（#991）で読み込みを飛ばさない
         sharePrograms = false,
+        programFailureTtlNanos = failureTtlNanos,
     )
+
+    /** 読み込みの時間切れ（#1214） */
+    private fun timedOut(): WasmLoadException = LoadDeadline(1).exceeded("テスト")
+
+    /** [failure]（何回目の読み込みか。1 から）が例外を返した回の読み込みを、その例外で断るランタイム */
+    private class FailingRuntime(private val failure: (Int) -> WasmLoadException?) : WasmRuntime {
+        private val inner = EndiveRuntime()
+        val loads = AtomicInteger()
+        override val name: String get() = inner.name
+
+        override fun load(bytes: ByteArray): WasmModule = load(bytes, Long.MAX_VALUE)
+
+        override fun load(bytes: ByteArray, timeLeftNanos: Long): WasmModule {
+            failure(loads.incrementAndGet())?.let { throw it }
+            return inner.load(bytes, timeLeftNanos)
+        }
+
+        override fun describe(bytes: ByteArray): WasmModuleShape = inner.describe(bytes)
+    }
+
+    /** 失敗を忘れるまで（＝やり直しの間隔）を短くする。本物のタイマーで回す */
+    private val shortTtl = TimeUnit.MILLISECONDS.toNanos(200)
+
+    /** 戻した init（`prompt`）が、続きの入力に答える */
+    private fun assertAnswers(h: Harness, m: Machine) {
+        fun stream(fd: Int) = m.kernel.objects[m.kernel.processes[m.kernel.initPid]!!.handles[fd]!!.objectId] as ByteStream
+        m.lock.withLockValue {
+            val line = "hello\n".toByteArray()
+            stream(0).write(line, 0, line.size, m.wakeSink)
+        }
+        eventually(60_000, "戻したプロセスが答えない") {
+            h.scheduler.tick()
+            m.lock.withLockValue { stream(1).availableBytes() }.toString(Charsets.UTF_8).contains("hello")
+        }
+    }
 
     /**
      * 別のスケジューラで `prompt` を init として動かし、入力を待ったところで書く（[count] 台）。
@@ -579,6 +628,135 @@ class RestoreModuleWaitTest {
             } finally {
                 gate.countDown()
             }
+        }
+    }
+
+    @Test
+    fun `読み込みが時間切れでも、失敗を忘れてからやり直して続きから動く`() = timeout(limit) {
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val modules = MemoryModuleStore()
+        val saved = save(store, modules).single()
+        for (failures in 1..MachineRestore.MAX_TIMEOUT_RETRIES) {
+            val runtime = FailingRuntime { n -> if (n <= failures) timedOut() else null }
+            restoringHarness(modules, runtime = runtime, failureTtlNanos = shortTtl).use { h ->
+                volumes(h)
+                val (m, finished) = restoreAndAwait(h, saved, store)
+                assertEquals(RestoreOutcome.RESTORED, finished.second, finished.third.toString())
+                assertEquals(failures + 1, runtime.loads.get(), "やり直しごとに 1 回だけ読み込み直す")
+                assertAnswers(h, m)
+                assertNoCancelRegistration(m)
+                m.close()
+            }
+        }
+    }
+
+    @Test
+    fun `時間切れのやり直しを使い切ったら冷えた起動にする`() = timeout(limit) {
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val modules = MemoryModuleStore()
+        val saved = save(store, modules).single()
+        val runtime = FailingRuntime { timedOut() }
+        restoringHarness(modules, runtime = runtime, failureTtlNanos = shortTtl).use { h ->
+            volumes(h)
+            val (m, finished) = restoreAndAwait(h, saved, store)
+            assertEquals(RestoreOutcome.COLD_BOOT, finished.second)
+            assertEquals(ColdBootCause.MODULE_MISMATCH, finished.third)
+            assertEquals(1 + MachineRestore.MAX_TIMEOUT_RETRIES, runtime.loads.get())
+            assertNoCancelRegistration(m)
+        }
+    }
+
+    @Test
+    fun `時間切れの回数はモジュールごとに数える`() = timeout(limit) {
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val modules = MemoryModuleStore()
+        val saved = save(store, modules, second = true).single()
+        // 読み込みの順は「1 つ目: 失敗 2 回・成功、2 つ目: 失敗 2 回・成功」。合わせて数えると、2 つ目の 1 回目で使い切る
+        val runtime = FailingRuntime { n -> if (n % 3 == 0) null else timedOut() }
+        restoringHarness(modules, runtime = runtime, failureTtlNanos = shortTtl).use { h ->
+            volumes(h)
+            val (m, finished) = restoreAndAwait(h, saved, store)
+            assertEquals(RestoreOutcome.RESTORED, finished.second, finished.third.toString())
+            assertEquals(6, runtime.loads.get())
+            m.close()
+        }
+    }
+
+    @Test
+    fun `時間切れ以外の読み込みの失敗はやり直さない`() = timeout(limit) {
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val modules = MemoryModuleStore()
+        val saved = save(store, modules).single()
+        val runtime = FailingRuntime { WasmLoadException("テスト: 読めない") }
+        restoringHarness(modules, runtime = runtime, failureTtlNanos = shortTtl).use { h ->
+            volumes(h)
+            val (_, finished) = restoreAndAwait(h, saved, store)
+            assertEquals(RestoreOutcome.COLD_BOOT, finished.second)
+            assertEquals(ColdBootCause.MODULE_MISMATCH, finished.third)
+            assertEquals(1, runtime.loads.get())
+        }
+    }
+
+    @Test
+    fun `多数の台が同じ時間切れを受けても、読み込み直しは1回で、全台が戻る`() = timeout(limit) {
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val modules = MemoryModuleStore()
+        val saved = save(store, modules, count = 3)
+        val runtime = FailingRuntime { n -> if (n == 1) timedOut() else null }
+        restoringHarness(modules, runtime = runtime, failureTtlNanos = shortTtl).use { h ->
+            val gate = CountDownLatch(1)
+            try {
+                volumes(h)
+                blockCompiler(h, gate)
+                val finished = Finished()
+                val restoring = saved.map { id -> h.machine(fuelPerTick = 10_000_000).also { assertTrue(it.restore(request(id, store, finished))) } }
+                // 3 台とも同じ読み込みに相乗りしてから進める
+                eventually(10_000, "復元が読み込みを待たない") { h.restoresParked(loading = 2) }
+                gate.countDown()
+                eventually(60_000, "復元が終わらない") {
+                    h.scheduler.tick()
+                    finished.outcomes.size == saved.size
+                }
+                assertTrue(finished.outcomes.all { it.second == RestoreOutcome.RESTORED }, finished.outcomes.toString())
+                assertEquals(2, runtime.loads.get(), "読み込みが台数分に増えた")
+                restoring.forEach { assertNoCancelRegistration(it) }
+            } finally {
+                gate.countDown()
+            }
+        }
+    }
+
+    @Test
+    fun `時間切れのやり直しを待つ間にstopすると、タイマーを外してCANCELLEDが1回だけ届く`() = timeout(limit) {
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val modules = MemoryModuleStore()
+        val saved = save(store, modules).single()
+        val runtime = FailingRuntime { n -> if (n == 1) timedOut() else null }
+        val timers = ManualTimerService(ManualClock())
+        restoringHarness(modules, runtime = runtime, timers = timers).use { h ->
+            volumes(h)
+            val m = h.machine(fuelPerTick = 10_000_000)
+            val finished = Finished()
+            assertTrue(m.restore(request(saved, store, finished)))
+            eventually(60_000, "やり直しを待たない") { timers.pending == 1 && h.restoresParked(loading = 0) }
+            assertEquals(ProgramCache.DEFAULT_FAILURE_TTL_NANOS, timers.nanosToNextDue(), "失敗を覚えている間だけ待つ")
+            h.scheduler.tick()
+            assertTrue(m.isRestoring, "やり直しを待つ間は冷えた起動に落とさない")
+
+            m.stop()
+            assertEquals(0, timers.pending, "取り消した後も、タイマーが前段の写しをつかんでいる")
+            eventually(10_000, "知らせが来ない") {
+                h.scheduler.tick()
+                finished.outcomes.isNotEmpty()
+            }
+            timers.advance(ProgramCache.DEFAULT_FAILURE_TTL_NANOS)
+            repeat(5) { h.scheduler.tick() }
+            val (machine, outcome, cause) = finished.outcomes.single()
+            assertTrue(machine === m)
+            assertEquals(RestoreOutcome.CANCELLED, outcome)
+            assertNull(cause)
+            assertEquals(1, runtime.loads.get(), "取り消した後に読み込みを頼んだ")
+            assertNoCancelRegistration(m)
         }
     }
 }

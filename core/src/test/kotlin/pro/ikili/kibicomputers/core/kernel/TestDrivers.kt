@@ -10,6 +10,7 @@ import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
 import pro.ikili.kibicomputers.core.kernel.process.ProcessRuntime
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.kernel.process.Program
+import pro.ikili.kibicomputers.core.kernel.process.ProgramCache
 import pro.ikili.kibicomputers.core.kernel.process.SnapshotCapableDriver
 import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
 import pro.ikili.kibicomputers.core.persist.ModuleStore
@@ -162,6 +163,8 @@ internal class Harness(
      * 期限より短く、後に続くテストを巻き込まないための余裕を残す）
      */
     private val firstCloseWaitMillis: Long = CLOSE_FIRST_WAIT_MILLIS,
+    /** 実行ファイルの読み込みの失敗を覚えておく時間（ナノ秒。#1214） */
+    programFailureTtlNanos: Long = ProgramCache.DEFAULT_FAILURE_TTL_NANOS,
 ) : AutoCloseable {
     val runtime = FakeWasmRuntime()
     val scheduler = MachineScheduler.create(
@@ -178,6 +181,7 @@ internal class Harness(
             rebootBackoff = rebootBackoff,
             nanoTime = nanoTime,
             programLoader = if (sharePrograms && SharedPrograms.shareable(schedulerConfig)) SharedPrograms.executableLoader else null,
+            programFailureTtlNanos = programFailureTtlNanos,
         ),
     )
     private var counter = 0

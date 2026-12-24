@@ -173,6 +173,7 @@ public class MachineScheduler private constructor(
         config.programCacheEntries,
         config.programCacheBytes,
         compilerExecutor,
+        failureTtlNanos = options.programFailureTtlNanos,
         maxPendingPerGroup = config.maxPendingLoadsPerGroup.let { if (it == 0) Int.MAX_VALUE else it },
     )
 
@@ -893,6 +894,8 @@ internal class SchedulerInternals(
      * `null` なら [Program.loadExecutable]（本番はいつも `null`）
      */
     val programLoader: ProgramLoader? = null,
+    /** 実行ファイルの読み込みの失敗を覚えておく時間（ナノ秒。[ProgramCache.failureTtlNanos]。テストで短くする） */
+    val programFailureTtlNanos: Long = ProgramCache.DEFAULT_FAILURE_TTL_NANOS,
 )
 
 /**
