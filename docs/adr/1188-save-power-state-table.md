@@ -373,7 +373,7 @@ ADR の文もコードからずれている（例: ADR 0085 の冷えた起動�
 
 | マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
 | --- | --- | --- | --- | --- |
-| S04×E21（その ID の書き込みが終わっていない） | 後回しにして S04 のまま。期限はなく、書き込みが成功・失敗・断りのどれで終わっても、次に順番が来たときに始める（書けなければ規則 9 で直下の世代。#1273）。10 秒を超えて待つ台があれば、台数・最長の秒数・列が進んでいるかを 1 分に 1 本まで WARN に出す | — | — | `RestoreQueue.tick` |
+| S04×E21（その ID の書き込みが終わっていない） | 後回しにして S04 のまま。期限はなく、書き込みが成功・失敗・断りのどれで終わっても、次に順番が来たときに始める（書けなければ規則 9 で直下の世代。#1273）。10 秒を超えて待つ台があれば、台数・最長の秒数・列が進んでいるかを 1 分に 1 本まで WARN に出す。2 秒を超えて待つ台は、隣の空いている画面に知らせを待ち 1 回につき 1 回書く（#1351） | — | — | `RestoreQueue.tick`、`CaseBlockEntity.noticeWaitingForSave` |
 | S04×E21（保存元あり） | マシンを作り `Machine.restore` → S05 | 真 | — | `CaseBlockEntity.startRestore`、`ComputerCase.startRestore`、`Machine.restore` |
 | S04×E21（保存元なし: ID がない・新しい ID の世代 0、または `restore` が断った） | マシンの復元の経路は通さず（`quiesce` を取らない）、`onReady` で結線 → `boot` → `finished`（COLD_BOOT。理由は `NO_IDENTITY`・`NEW_ID`、`restore` が断ったときは `RESTORE_FAILED`）→ S08。順は E24 にそろえ、`startRestore` の中から同期で知らせる。どれかが投げても後の手順は走らせる（#677。#1221 で D1 を解消） | 真 | — | `CaseBlockEntity.startRestore`（理由は `ColdBootCause.forColdStart`）、`ComputerCase.startRestore` |
 | S04×E21（部品が足りない） | S02（`MISSING_PARTS`） | 偽 | — | `ComputerCase.load` |
@@ -712,7 +712,7 @@ GameTest のサーバーでは自動保存を切っているので、GameTest �
 
 | マス | テスト |
 | --- | --- |
-| S04×E21（書き込みが終わっていない） | `RestoreQueueTest`「書き込みの終わっていない台は何分たっても始めず、書き終わった次のtickに始める」、「書き込みが失敗しても断られても、待ちは終わる」、「書き込みを10秒より長く待つ台があれば、台数と最長の秒数と列の進みを1分に1本までWARNINGに出す」、`MachineRestoreGameTests.waitsForTheWriteAndRestoresTheReservedGeneration`、`powerCyclingWhileWaitingForTheWriteBootsFresh` |
+| S04×E21（書き込みが終わっていない） | `RestoreQueueTest`「書き込みの終わっていない台は何分たっても始めず、書き終わった次のtickに始める」、「書き込みが失敗しても断られても、待ちは終わる」、「書き込みを10秒より長く待つ台があれば、台数と最長の秒数と列の進みを1分に1本までWARNINGに出す」、「書き込みを2秒より長く待つ台を、待ち1回につき1回だけ知らせる」、`MachineRestoreGameTests.waitsForTheWriteAndRestoresTheReservedGeneration`、`shortWaitForTheWriteShowsNoNotice`、`waitNoticeSkipsScreensOfOtherComputers`、`powerCyclingWhileWaitingForTheWriteBootsFresh` |
 | S04×E21（保存元あり） | `MachineRestoreGameTests.restoresARunningComputerOnLoad`、`restoreFromSaveIsCounted` |
 | S04×E21（保存元なし） | `ComputerCaseTest`「電源が入っていたら復元の順番待ちになり、IDがなければつないでから冷えた起動する」、`ComputerCaseRestoreStepsTest`「保存元があってもrestoreが断ったら、同期でonReady、起動、RESTORE_FAILEDのfinishedを1回だけ届ける」、`ColdBootCauseTest`（3 件）、`MachineRestoreGameTests.coldBootsWithoutIdentityReportsNoIdentity`、`restoreStatsCountEachOutcome` |
 | S04×E21（部品が足りない） | `ComputerCaseTest`「復元で部品が足りなければエラーにして電源を切る」 |

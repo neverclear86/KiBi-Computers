@@ -437,10 +437,26 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
      */
     private fun noticeMissingPartsOnScreens() {
         if (computer.error != ComputerError.MISSING_PARTS || computer.machine != null) return
+        writeNoticeOnFreeScreens(ComputerCase.missingPartsNotice(computer.missingParts))
+    }
+
+    /**
+     * 復元が、前の保存の書き込みの終わりを長く待っていることを隣の画面に書く（#1351。[ServerMachines] の順番待ちから、待ち 1 回につき
+     * 1 回）。待つ間は表示が RUNNING のまま画面が空なので、故障と思って電源を切ると状態を捨ててしまう。復元が終わって画面をつなぐと、
+     * 知らせは消える
+     */
+    internal fun noticeWaitingForSave() {
+        if (isRemoved || !computer.isRestorePending) return
+        writeNoticeOnFreeScreens(ComputerCase.WAITING_FOR_SAVE_NOTICE)
+    }
+
+    /** 隣の、どのマシンにもつながっていない画面に [notice] を書く。隣のチャンクが FULL でなければ飛ばす（読み込ませない） */
+    private fun writeNoticeOnFreeScreens(notice: String) {
         val level = level as? ServerLevel ?: return
-        val notice = ComputerCase.missingPartsNotice(computer.missingParts)
         for (direction in Direction.entries) {
-            val screen = level.getBlockEntity(blockPos.relative(direction)) as? ScreenBlockEntity ?: continue
+            val pos = blockPos.relative(direction)
+            if (!level.isLoaded(pos)) continue
+            val screen = level.getBlockEntity(pos) as? ScreenBlockEntity ?: continue
             if (screen.wiredTo == null) screen.display.writeNotice(notice)
         }
     }

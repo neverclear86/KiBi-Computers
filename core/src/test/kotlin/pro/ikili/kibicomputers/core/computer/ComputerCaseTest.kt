@@ -13,6 +13,7 @@ import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
 import pro.ikili.kibicomputers.core.device.SCREEN_ADDRESS
 import pro.ikili.kibicomputers.core.device.ScreenDevice
+import pro.ikili.kibicomputers.core.display.ScreenTier
 import pro.ikili.kibicomputers.core.display.TextBuffer
 import pro.ikili.kibicomputers.core.kernel.BootConfig
 import pro.ikili.kibicomputers.core.kernel.BootFailure
@@ -741,6 +742,13 @@ class ComputerCaseTest {
         crash(machine)
         assertTrue(case.settleStoppedMachine())
         assertEquals(0, ran.get(), "そろえる経路でデバイスの Callback が走った")
+    }
+
+    @Test
+    fun `保存の終わりを待つ知らせは、最も狭い画面で折り返さない`() {
+        val notice = ComputerCase.WAITING_FOR_SAVE_NOTICE
+        assertTrue(notice.all { it in ' '..'~' }, notice)
+        assertTrue(notice.length <= ScreenTier.entries.minOf { it.maxColumns }, notice)
     }
 
     @Test

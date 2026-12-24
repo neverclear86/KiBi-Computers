@@ -15,6 +15,9 @@ import java.util.concurrent.TimeUnit
  * 書き込みの終わりは止まらずに確かめる（[MachineSaveStore.awaitRestorable] に 0 を渡す。`owner.bin` だけの書き込みは待たない。#585）ので、メインスレッドを止めない。
  * 書き込みを最も長く待つ台が [LONG_WAIT_NANOS] を超えたら、台数・最長の秒数・列が進んでいるかを WARNING に出す（[WAIT_WARNING_INTERVAL_NANOS] に1本まで）。
  *
+ * 書き込みを [NOTICE_WAIT_NANOS] より長く待つ台は、[SlowWriteListener] に待ち 1 回につき 1 回だけ渡す（プレイヤーに待っていることを
+ * 見せる口。#1351）。知らせは、始める順番・台数の枠に影響しない。
+ *
  * 始める処理（[Starter]。接続層）が投げても、ほかの台の開始は続ける（#785。ADR 0044 と同じ考え方）。投げた台は積み直さず、
  * 例外はログに出して捨てる。ログは列全体で、投げた場所ごとに最初の1回だけ WARNING とスタックトレースにし、同じ場所の繰り返しは
  * DEBUG にする（1,000 台が同じ不具合で投げてもログを埋めない）。台を書いた WARNING を省いた台があれば、投げた台数と省いた内訳を数えた
@@ -26,19 +29,33 @@ import java.util.concurrent.TimeUnit
  * スレッド: メインスレッドだけで使う。
  *
  * @param T 積むもの（接続層のブロックエンティティ）
+ * @param slowWriteListener 書き込みを長く待つ台の知らせ先（なければ知らせない）
  * @param describe ログに出す台の書き方（位置・ディメンション・ID など。既定は `toString`）。投げたら `toString` に戻す
  */
 @ApiStatus.Internal
-public class RestoreQueue<T : Any>(private val describe: (T) -> String = { it.toString() }) {
+public class RestoreQueue<T : Any>(
+    private val slowWriteListener: SlowWriteListener<T>? = null,
+    private val describe: (T) -> String = { it.toString() },
+) {
     /** 始める（[tick] から） */
     public fun interface Starter<T> {
         /** [target] の復元を始める */
         public fun start(target: T)
     }
 
-    private class Entry(val id: UUID?, val since: Long)
+    /** 書き込みの終わりを長く待つ台の知らせ（#1351） */
+    public fun interface SlowWriteListener<T> {
+        /** [target] が書き込みの終わりを長く待っている（待ち 1 回につき 1 回。外して積み直したら、また 1 回） */
+        public fun onSlowWrite(target: T)
+    }
 
-    private class Ready<T>(val target: T, val entry: Entry)
+    private class Entry(val id: UUID?, val since: Long) {
+        /** [slowWriteListener] に渡したか */
+        var noticed = false
+    }
+
+    /** 列から見つけた台（この tick に始める・知らせる） */
+    private class Found<T>(val target: T, val entry: Entry)
 
     private val entries = LinkedHashMap<T, Entry>()
 
@@ -56,6 +73,9 @@ public class RestoreQueue<T : Any>(private val describe: (T) -> String = { it.to
 
     /** 最後に、書き込みの長い待ちの WARNING を出した時刻（[tick] の `nowNanos`）。まだ出していなければ `null`（[clear] で戻す） */
     private var lastWaitWarningNanos: Long? = null
+
+    /** [slowWriteListener] が投げたことを WARNING で知らせたか（[clear] で戻す） */
+    private var noticeFailureReported = false
 
     /** 最後に見た [MachineSaveStore.finishedCount]。まだ見ていなければ `null`（[clear] と、列が空になったときに戻す） */
     private var seenFinished: Long? = null
@@ -89,6 +109,7 @@ public class RestoreQueue<T : Any>(private val describe: (T) -> String = { it.to
         entries.clear()
         tracedSites.clear()
         traceLimitReported = false
+        noticeFailureReported = false
     }
 
     /**
@@ -97,6 +118,9 @@ public class RestoreQueue<T : Any>(private val describe: (T) -> String = { it.to
      *
      * [starter] が投げても、残りの台は始める。投げた台は列から外したまま積み直さない（例外はログに出して捨てる。#785）。
      * ただし JVM の致命的なエラー（[isFatal]）は、まだ始めていない台を列に戻してから投げる（積んだ時刻は元のまま）。
+     *
+     * 始めた後に、書き込みを長く待っている台を [slowWriteListener] に渡す（1 tick に [NOTICES_PER_TICK] 台まで。残りは次の tick。
+     * 見回りは上限の台数を始めた所で終わるので、その後ろの台も次の tick 以降になる）。
      *
      * @return 始めた台数（[starter] が投げた台も含む。その tick の上限の枠は使ったため）
      */
@@ -111,15 +135,18 @@ public class RestoreQueue<T : Any>(private val describe: (T) -> String = { it.to
         var started = 0
         var longestWaitNanos = 0L
         val it = entries.entries.iterator()
-        val ready = ArrayList<Ready<T>>()
+        val ready = ArrayList<Found<T>>()
+        val slow = ArrayList<Found<T>>()
         while (it.hasNext() && started < config.restoresPerTick) {
             val (target, entry) = it.next()
             if (store != null && isWriting(entry, store)) {
-                longestWaitNanos = maxOf(longestWaitNanos, nowNanos - entry.since)
+                val waited = nowNanos - entry.since
+                longestWaitNanos = maxOf(longestWaitNanos, waited)
+                if (waited > NOTICE_WAIT_NANOS && !entry.noticed && slow.size < NOTICES_PER_TICK) slow += Found(target, entry)
                 continue
             }
             it.remove()
-            ready += Ready(target, entry)
+            ready += Found(target, entry)
             started++
         }
         // 始める処理が積み直しても（同じ tick の中）、回っている列を壊さないように、外してから呼ぶ
@@ -143,7 +170,37 @@ public class RestoreQueue<T : Any>(private val describe: (T) -> String = { it.to
             throw t
         }
         if (store != null && longestWaitNanos > LONG_WAIT_NANOS) reportLongWait(nowNanos, store)
+        noticeSlowWrites(slow)
         return started
+    }
+
+    /** [slow] の台を [slowWriteListener] に渡す。投げてもほかの台は続け、WARNING は [clear] までに 1 回だけ（致命的なエラーは投げる） */
+    private fun noticeSlowWrites(slow: List<Found<T>>) {
+        val listener = slowWriteListener ?: return
+        for (s in slow) {
+            // 始める処理やほかの台の知らせが外した・積み直した
+            if (entries[s.target] !== s.entry) continue
+            // 投げた台を tick ごとに繰り返さないように、先に印を立てる
+            s.entry.noticed = true
+            try {
+                listener.onSlowWrite(s.target)
+            } catch (t: Throwable) {
+                if (isFatal(t)) throw t
+                reportNoticeFailure(s.target, t)
+            }
+        }
+    }
+
+    private fun reportNoticeFailure(target: T, t: Throwable) {
+        if (noticeFailureReported) return
+        noticeFailureReported = true
+        try {
+            val message = "書き込みの終わりを待つ台の知らせが例外を投げた（復元は続ける。以後の知らせの例外はログに出さない）: ${nameOf(target)}: $t"
+            LOG.log(System.Logger.Level.WARNING, message, t)
+        } catch (e: Throwable) {
+            // ログに出せない（例外の toString が投げたなど）: 捨てる
+            if (isFatal(e)) throw e
+        }
     }
 
     /** [entry] の ID の、復元を待たせる書き込みが残っているか（待たずに見る） */
@@ -332,6 +389,12 @@ public class RestoreQueue<T : Any>(private val describe: (T) -> String = { it.to
 
         /** 投げた場所のキーの種類（[hostFailureSite]） */
         private const val SITE_KIND = "restore-start"
+
+        /** 書き込みをこれより長く待つ台を知らせる（[noticeSlowWrites]。#1351） */
+        private val NOTICE_WAIT_NANOS: Long = TimeUnit.SECONDS.toNanos(2)
+
+        /** 1 tick に知らせる台数の上限（多数の台がまとめて待つときに、画面への書き込みを 1 tick に集めない） */
+        private const val NOTICES_PER_TICK = 64
 
         /** 数の WARNING の間（[reportFailureSummary]）。1分に1本まで */
         private val SUMMARY_INTERVAL_NANOS: Long = TimeUnit.MINUTES.toNanos(1)
