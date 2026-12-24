@@ -6,7 +6,7 @@ AIエージェント（Claude Code など）と人間の開発者向けの作業
 
 KiBi Computers（MOD ID `kibicomputers`）は、WebAssembly（[Endive](https://github.com/bytecodealliance/endive)。Chicory の後継）で動く、OpenComputers 寄りのコンピューター MOD。本体は Kotlin で書き、[Kotlin for Forge](https://github.com/thedarkcolour/KotlinForForge)（KFF）に依存する。
 
-- **仕様と作業の一次情報は GitHub Issues。** 企画書はリポジトリに入っていない。仕様で迷ったら、該当 Issue → 設計書（`docs/design/`）の節 → 親 Epic → `decision` ラベルの Issue の順に読む。設計書は今の仕様の索引で、仕様を変えたら設計書の節を直す（一次情報は Issue のまま。設計書の数と名前は `DesignDocTest` がコードと突き合わせる。#1181）。
+- **仕様と作業の一次情報は GitHub Issues。** 企画書はリポジトリに入っていない。仕様で迷ったら、該当 Issue → 設計書（`docs/design/`）の節 → 親 Epic → `decision` ラベルの Issue の順に読む。設計書は今の仕様を持ち（索引は `docs/design/README.md`）、仕様を変えたら設計書の節を直す（一次情報は Issue のまま。設計書の数と名前は `DesignDocTest` がコードと突き合わせる。#1181）。
 - 対応バージョン: Minecraft 1.21.1 / NeoForge（メイン）と 1.20.1 / Forge（#222 配下。今は雛形のみ）。
 - **WASI は p1・p2・p3 に対応し、Component Model も扱う**（#257、Epic #259）。カーネルの土台（fd・イベント待ち・stream）は1つにし、p1・p2・p3 はその上の薄い層にする。独自拡張は WIT（`kibi:*` パッケージ）で定義し、p1 向けには同じ機能を import としても出す。
 - **用語**: コンピューターにつながる周辺機器（画面、ディスクドライブ、レッドストーンI/O など）は「デバイス」（コードは `Device`）と呼ぶ（#271）。「コンポーネント」は WASM の Component Model のものだけを指す。
@@ -21,7 +21,7 @@ KiBi Computers（MOD ID `kibicomputers`）は、WebAssembly（[Endive](https://g
 | `platform-neoforge-1.21.1/` | 1.21.1 / NeoForge の接続層（ブロック、GUI、ネットワークなど）。Java 21 |
 | `platform-forge-1.20.1/` | 1.20.1 / Forge の接続層。Java 17。ModDevGradle の Legacy Forge プラグイン、KFF 4.x |
 | `os/` | 標準 OS のソース（Zig。#98、ADR 0098）。`lib/kibi/` が共通ライブラリ、`bin/`・`sbin/` の `.zig` が1つずつコマンドになる（大きなものは同じ名前のディレクトリにソースを分ける。例: `bin/sh/`）。`core` のビルドが同梱イメージ `os.zip`（`image:os`）にまとめる |
-| `docs/design/` | 設計書（今の仕様の索引。#1181）。数と名前は `DesignDocTest` がコードと突き合わせる |
+| `docs/design/` | 設計書。`README.md` が索引で、領域ごとの文書が今の仕様を持つ（#1181・#1281）。数と名前は `DesignDocTest` がコードと突き合わせる |
 | `dev-driver/` | 開発クライアントを外から操作する HTTP の口（MC 非依存の部分）。各接続層の `src/dev/` が MC 側の操作を実装する。開発環境でだけ読み込み、jar には入れない |
 | `build-logic/` | ビルド用の Gradle プラグイン（included build）。`kibicomputers.wasm` は C を `zig cc` で WASM にビルドし、ソースセットのリソースに入れる |
 | `gradle/libs.versions.toml` | 共通ライブラリのバージョン |
@@ -49,7 +49,7 @@ Windows では Git Bash から `./gradlew`、PowerShell から `.\gradlew.bat` �
 | サーバーを強制終了して開き直す通しの試験（#1264。GameTest のサーバーを 2 回起動する） | `./gradlew :platform-neoforge-1.21.1:runCrashRestartTestServer` |
 | 公開 API のダンプを今のコードに合わせて作り直す（#845） | `./gradlew updateKotlinAbi` |
 | 公開 API とダンプの食い違いの検査（`build` の `check` にも入っている） | `./gradlew checkKotlinAbi` |
-| ゲーム内の多数台の負荷試験（手順と結果は `docs/load-test.md`） | `./gradlew :platform-neoforge-1.21.1:runLoadTestServer -PloadTestCounts=1000` |
+| ゲーム内の多数台の負荷試験（手順と今の基準は `docs/load-test.md`） | `./gradlew :platform-neoforge-1.21.1:runLoadTestServer -PloadTestCounts=1000` |
 | 開発クライアント起動 | `./gradlew :platform-neoforge-1.21.1:runClient` |
 | データ生成（`src/generated/resources/` に出力） | `./gradlew :platform-neoforge-1.21.1:runData` |
 
@@ -81,7 +81,7 @@ Windows では Git Bash から `./gradlew`、PowerShell から `.\gradlew.bat` �
 
 番号と理由は `docs/design/foundation-review.md` の「設計の原則」の表のもの（#1261）。
 
-11. **今の決まりは `docs/design/` の領域ごとの文書だけに書く。** ADR は決定 1 つで閉じ、後から足すのは「今の決まりは docs/design/ のここ」という注記だけ。新しい決定は新しい ADR にする。測定の表は PR か Issue に置き、経緯を本文や KDoc に溜めない。基盤の改訂案の各項目や Issue の「文書を直す」も、設計書の自分の節を書き、ADR には注記を付ける意味とする。今 ADR にある表（0088 の追記の表、1188 の状態表）は、Q2（#1281）で設計書に移すまで、その場で直す。
+11. **今の決まりは `docs/design/` の領域ごとの文書だけに書く。** ADR は決定 1 つで閉じ、後から足すのは「今の決まりは docs/design/ のここ」という注記だけ。新しい決定は新しい ADR にする。測定の表は PR か Issue に置き、経緯を本文や KDoc に溜めない。基盤の改訂案の各項目や Issue の「文書を直す」も、設計書の自分の節を書き、ADR には注記を付ける意味とする。保存・復元・電源の状態表は `docs/design/persistence.md`（ADR 1188 から移した。#1281）。今 ADR にある 0088 の追記の表は、実行の領域の文書を作る PR で設計書に移すまで、その場で直す。
 12. **テストは数えた値で比べる。** 順が正しさを決めるテストは、待ち時間でなくフック（`KernelTestHooks` など）か状態で順を作る。
 13. **組み合わせで壊れる部品**（変換・保存・順番・カーネルの状態）は、組み合わせを機械で作る検査器を持つ。検査器には、一度も動かなかった入力を落とす下限と、わざと壊す確かめを付ける。
 14. **同じ根の後追いが 3 件目になったら、単独の直しを止め、根の設計を先に直す。** 根は固定の番号（`docs/design/roots.md`）で書き、番号のない後追いは流さない。サーバーを落とす・隔離や型の安全を破る・保存を壊すものは先に直してよいが、数には入れ、根の設計の Issue を同時に作る。数え方と数え直しは `roots.md` の「使い方」。

@@ -15,7 +15,7 @@
 
 ## 電源の状態（`PoweredOn`）の変わり方
 
-追記（#1188）: この節と「2 つの印」は、[ADR 1188](1188-save-power-state-table.md) の状態表（各表の PoweredOn の列）を正とする。ここは経緯として残す。
+追記（#1188）: この節と「2 つの印」は、[docs/design/persistence.md](../design/persistence.md) の状態表（各表の PoweredOn の列。#1281 で ADR 1188 から移した）を正とする。ここは経緯として残す。
 
 | 出来事 | `poweredOn` |
 | --- | --- |
@@ -119,7 +119,7 @@
 
 ## 2 つの印
 
-追記（#1188）: 印の組と状態は [ADR 1188](1188-save-power-state-table.md) の状態（S05〜S07）を正とする。
+追記（#1188）: 印の組と状態は [docs/design/persistence.md](../design/persistence.md) の状態（S05〜S07。#1281 で ADR 1188 から移した）を正とする。
 
 | 印 | 立つ | 下りる | 効き目 |
 | --- | --- | --- | --- |

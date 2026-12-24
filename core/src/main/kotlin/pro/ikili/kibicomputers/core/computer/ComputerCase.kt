@@ -311,7 +311,7 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
      * [Machine.coldBootAfterRestore] を呼ぶ。[source] がない（ID がない・新しい ID）か、受け付けられなければ、
      * マシンの復元の経路は通さずに（`quiesce` も取らない）、[onReady] → [bootConfig] での起動 → `finished`
      * （[RestoreOutcome.COLD_BOOT]。理由は [coldStartCause]、受け付けられなければ [ColdBootCause.RESTORE_FAILED]）の順に、
-     * この関数の中から同期で進める（#1221、ADR 1188 の S04×E21）。マシンを作れなければ（部品・電力・管理・作る処理が投げた）
+     * この関数の中から同期で進める（#1221、状態表の S04×E21）。マシンを作れなければ（部品・電力・管理・作る処理が投げた）
      * `finished` は呼ばない。
      *
      * [onReady] が投げても（接続層の不具合）、後の手順（回し直し・冷えた起動・同期の起動・`finished`）は必ず走らせる（#677）。

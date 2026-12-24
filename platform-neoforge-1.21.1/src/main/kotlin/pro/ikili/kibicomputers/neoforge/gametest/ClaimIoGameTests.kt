@@ -222,7 +222,7 @@ object ClaimIoGameTests {
                     )
                     helper.assertTrue(be.computer.isRestorePending, "a powered-on case shows the restore wait: ${be.computer}")
                     helper.assertTrue(!ServerMachines.isRestoreQueued(be), "a waiting case should not be offered to the restore queue")
-                    // S03×E08（ADR 1188）: マシンがないので、自動保存の周期に入れない
+                    // 状態表の S03×E08: マシンがないので、自動保存の周期に入れない
                     helper.assertTrue(be !in ServerMachines.autosaveCandidates(), "a waiting case should not join the autosave cycle")
                     val status = be.computer.status
                     for (policy in CapturePolicy.entries) {
@@ -367,7 +367,7 @@ object ClaimIoGameTests {
     }
 
     /**
-     * ADR 1188 の S03×E18 → S03×E05: 電源の入っていた台が claim の待ちの間に起動に要る部品を抜かれると、印と `poweredOn` を下ろして
+     * 状態表の S03×E18 → S03×E05: 電源の入っていた台が claim の待ちの間に起動に要る部品を抜かれると、印と `poweredOn` を下ろして
      * ERROR（`MISSING_PARTS`）にするが、claim の待ちは続く（S03 のまま）。部品を戻して電源ボタンを押しても効かない
      * （`pressPowerButton` の `isClaimDeferred` の守り。部品が足りないままだと、守りがなくても MISSING_PARTS で同じに見えるので、
      * 戻してから押す）。確定しても `poweredOn` が偽なので
@@ -487,7 +487,7 @@ object ClaimIoGameTests {
     }
 
     /**
-     * claim が `owner.bin` の読みを待つ間にプレイヤーが壊した台（#1223。ADR 1188 の S03×E16）: 待ちは確定したら消す待ちになり、
+     * claim が `owner.bin` の読みを待つ間にプレイヤーが壊した台（#1223。状態表の S03×E16）: 待ちは確定したら消す待ちになり、
      * その ID が自分のもの（ここでは運んだ先の引き取り。`TAKEN_OVER`）に決まると、ディレクトリを消す。壊した台は索引に残らず、
      * 同じ tick に置いた同じ ID の写しは、重複でなく、消した ID の持ち主として `KEPT` になる
      */

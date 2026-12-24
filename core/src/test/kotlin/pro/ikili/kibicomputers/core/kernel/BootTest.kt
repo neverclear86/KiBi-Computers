@@ -637,7 +637,7 @@ class BootTest {
         tickFor(100)
         assertEquals(MachineState.CRASHED, m.state)
         assertFalse(m.isRunningBootingOrRebooting)
-        // ADR 1188 の S12×E11: CRASHED の台は reboot を断る（一度起動していても）。CRASHED の前に積んだ通知は配られうるので、その後と比べる
+        // 状態表の S12×E11: CRASHED の台は reboot を断る（一度起動していても）。CRASHED の前に積んだ通知は配られうるので、その後と比べる
         val reboots = host.reboots.get()
         assertFalse(m.reboot())
         tickFor(20)
@@ -646,7 +646,7 @@ class BootTest {
     }
 
     /**
-     * ADR 1188 の S11×E08: ゲスト（init）が止めた台は、ケースが知らせを受けて外すまで自動保存の周期に入りうる。
+     * 状態表の S11×E08: ゲスト（init）が止めた台は、ケースが知らせを受けて外すまで自動保存の周期に入りうる。
      * プロセスがないので判定は READY で、自動保存の方針（SKIP_IF_TRANSIENT）でも写せる（CRASHED の S12 は `CaptureCrashedTest` が断る）
      */
     @Test

@@ -840,7 +840,7 @@ public class MachineSaveStore @JvmOverloads constructor(
 
     /**
      * [key] の待ちを、確定したら消す待ちに変える（#1223。プレイヤーの破壊・爆発で、claim が `owner.bin` の読みを待つ間に壊されたとき。
-     * ADR 1188 の S03×E16）。生の ID だけでは持ち主が分からない（運んだ先や写しのものかもしれない）ので、その場では消さない。
+     * 状態表の S03×E16）。生の ID だけでは持ち主が分からない（運んだ先や写しのものかもしれない）ので、その場では消さない。
      * 待ちは同じ ID の並びに残したまま（来た順の確定と、[seenThisSession] の「見た ID」はそのまま）鍵の表から外すので、後の
      * [cancelDeferredClaim]・[isClaimDeferred]・[waitingClaims] には出ない。確定したら [pollDeferredClaims] が返さずに片付ける:
      * `KEPT`・`TAKEN_OVER`（その ID が自分のもの）なら索引から外して [delete]（`TAKEN_OVER` の `owner.bin` の書き込みの後に走る。FIFO）、
