@@ -1,6 +1,6 @@
 //! 独自拡張 `kibi:computer/memory`（#408・#73）の包み（#98）。
 //!
-//! RAM は、初めて書き込んだ 4 KiB の区画の数で数える（#407）。
+//! RAM は、プログラムの初期データと、初めて書き込んだ 4 KiB の区画の数で数える（#407・#1265）。
 const raw = struct {
     extern "kibi:computer/memory@0.1.0" fn remaining() u64;
     extern "kibi:computer/memory@0.1.0" fn commit(ptr: u32, len: u32, keep: u64) i32;

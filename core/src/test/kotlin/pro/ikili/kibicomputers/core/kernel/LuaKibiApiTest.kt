@@ -1338,7 +1338,9 @@ class LuaKibiApiTest {
             end
             print(ok, err, big, dropped)
         """.trimIndent()
-        Run(script, memoryBytes = 512 * 1024L, manualTime = true).use { r ->
+        // 絞っている間の動きは RAM の大きさによらない。絞りを解いた後に残りの件を受け取れるだけの RAM にする（512 KiB では、初期データの
+        // 約 36 KiB も数える（#1265）と足りず、受け取る所で not enough memory になる）
+        Run(script, memoryBytes = 640 * 1024L, manualTime = true).use { r ->
             r.waitFor("ready\n")
             val text = DeviceValue.of("e".repeat(4000))
             repeat(40) { assertTrue(r.dev.context!!.postEvent("big", text)) }

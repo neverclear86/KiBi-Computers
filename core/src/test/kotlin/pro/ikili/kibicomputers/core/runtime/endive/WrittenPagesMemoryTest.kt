@@ -21,7 +21,9 @@ import run.endive.runtime.ByteBufferMemory
 import run.endive.runtime.Instance
 import run.endive.runtime.WasmRuntimeException
 import run.endive.wasm.Parser
+import run.endive.wasm.UninstantiableException
 import run.endive.wasm.types.ActiveDataSegment
+import run.endive.wasm.types.DataSegment
 import run.endive.wasm.types.Instruction
 import run.endive.wasm.types.MemoryLimits
 import run.endive.wasm.types.OpCode
@@ -114,7 +116,7 @@ class WrittenPagesMemoryTest {
     }
 
     @Test
-    fun `commitRangeはゼロとROMの区画を1回だけ数え、ROMの中身を残す`() {
+    fun `commitRangeはゼロの区画だけを数え、ROMの区画は中身を残して書き換えた区画に移す`() {
         val module = EndiveRuntime().load(TestModules.MEMORY)
         val budget = Budget(Long.MAX_VALUE)
         val config = WasmInstanceConfig.builder()
@@ -124,7 +126,13 @@ class WrittenPagesMemoryTest {
         module.instantiate(config).use { instance ->
             val memory = instance.memory!!
             assertEquals(1, romChunks(memory))
-            // ROM の区画（0 番）とゼロの区画（1 番）
+            assertEquals(chunk + table, budget.used)
+            // ROM の区画だけなら、新しく数える区画がないので keep を見ない
+            assertTrue(memory.commit(0, chunk, -1L))
+            assertEquals(0, romChunks(memory))
+            assertEquals(1, writtenChunks(memory))
+            assertEquals(chunk + table, budget.used)
+            // もう数えた区画（0 番）とゼロの区画（1 番）
             assertTrue(memory.commit(0, 2 * chunk, 0))
             assertEquals(2, writtenChunks(memory))
             assertEquals(2L * chunk + table, budget.used)
@@ -243,7 +251,7 @@ class WrittenPagesMemoryTest {
     }
 
     @Test
-    fun `データセグメントのページはROMで数えず、書くと中身を写して1回だけ数える`() {
+    fun `データセグメントの区画も1回だけ数え、書くと中身を写して使用量は変わらない`() {
         val module = EndiveRuntime().load(TestModules.MEMORY)
         val budget = Budget(Long.MAX_VALUE)
         val config = WasmInstanceConfig.builder()
@@ -254,10 +262,12 @@ class WrittenPagesMemoryTest {
             val memory = instance.memory!!
             assertEquals(1, romChunks(memory))
             assertEquals(0, writtenChunks(memory))
+            assertEquals(chunk + table, budget.used)
             assertEquals("hello", String(memory.read(16, 5)))
             memory.writeU8(100, 1)
             memory.writeU8(200, 2)
             assertEquals(1, writtenChunks(memory))
+            assertEquals(0, romChunks(memory), "書き換えた区画へ移る")
             assertEquals("hello", String(memory.read(16, 5)))
             assertEquals(chunk + table, budget.used)
         }
@@ -395,9 +405,9 @@ class WrittenPagesMemoryTest {
             val written = writtenChunks(memory)
             assertTrue(written in 1 until memory.pages * (page / chunk), "書き換え $written")
         }
-        // 64 KiB では足りない（lua.wasm はトラップで止まる。not enough memory で止まるのは #409）
+        // 初期データ（約 36 KiB。#1265）のほかに 64 KiB では足りない（lua.wasm はトラップで止まる。not enough memory で止まるのは #409）
         val small = TestWasiP1(listOf("lua", "-e", "local t = {} for i = 1, 100000 do t[i] = tostring(i) end"))
-        module.instantiate(small.config(module) { writtenMemoryLimit(1024, Budget(64L * 1024)) }).use { instance ->
+        module.instantiate(small.config(module) { writtenMemoryLimit(1024, Budget(96L * 1024)) }).use { instance ->
             val e = assertThrows<WasmTrapException> { instance.call("_start") }
             assertEquals(WasmTrapKind.OUT_OF_MEMORY, e.kind)
         }
@@ -677,8 +687,8 @@ class WrittenPagesMemoryTest {
     }
 
     @Test
-    fun `ROMの区画に初めて書く区画の確保でスタックが尽きたら、数えた分を返して区画はROMのまま`() {
-        // #1046: 数えた後の確保（commit の try の中。写しが始まる前）で StackOverflowError が入っても、勘定が残らない
+    fun `ROMの区画に初めて書く区画の確保でスタックが尽きても、勘定は変わらず区画はROMのまま`() {
+        // #1046・#1265: 確保（写しが始まる前）で StackOverflowError が入っても、ROM として数えた分だけが残る
         val budget = Budget(Long.MAX_VALUE)
         val failure = StackOverflowError("差し込んだ失敗")
         val chunks = FailAt(1, failure)
@@ -688,12 +698,13 @@ class WrittenPagesMemoryTest {
         m.initialize(emptyInstance(), arrayOf(segment))
         assertEquals(1, m.romChunks)
         assertEquals(0, chunks.calls)
-        assertEquals(table, budget.used)
+        assertEquals(table + chunk, budget.used)
         val e = assertThrows<StackOverflowError> { m.writeByte(100, 1) }
         assertSame(failure, e)
         assertEquals(1, chunks.calls)
-        // 数えた 4 KiB は返り、区画は読み取り専用の ROM のまま中身が残る
-        assertEquals(table, budget.used)
+        // 区画は読み取り専用の ROM のまま中身が残る
+        assertEquals(table + chunk, budget.used)
+        assertEquals(1, m.romChunks)
         assertEquals(0, m.writtenChunks)
         assertEquals(0 to 0, m.chunkCounts())
         assertEquals("hello", String(m.readBytes(16, 5)))
@@ -711,8 +722,8 @@ class WrittenPagesMemoryTest {
     }
 
     @Test
-    fun `ROMの区画に初めて書く写しが落ちたら、数えた分を返して区画はROMのまま`() {
-        // #1046: 確保は成功し、写し（commit の try の中）で例外が出ても、勘定が残らない。
+    fun `ROMの区画に初めて書く写しが落ちても、勘定は変わらず区画はROMのまま`() {
+        // #1046・#1265: 確保は成功し、写しで例外が出ても、ROM として数えた分だけが残る。
         // 確保した区画を読み取り専用にして返すと、写し先の array() が ReadOnlyBufferException を投げる（写しの前段で落ちる）
         val budget = Budget(Long.MAX_VALUE)
         var allocated = 0
@@ -732,7 +743,8 @@ class WrittenPagesMemoryTest {
         assertEquals(0, allocated)
         assertThrows<ReadOnlyBufferException> { m.writeByte(100, 1) }
         assertEquals(1, allocated, "確保までは進んだ（写しで落ちた）")
-        assertEquals(table, budget.used)
+        assertEquals(table + chunk, budget.used)
+        assertEquals(1, m.romChunks)
         assertEquals(0, m.writtenChunks)
         assertEquals(0 to 0, m.chunkCounts())
         assertEquals("hello", String(m.readBytes(16, 5)))
@@ -753,7 +765,8 @@ class WrittenPagesMemoryTest {
     @Test
     fun `import したメモリの同じ区画に2つ目のインスタンスがデータを置いても、1つ目のデータが残る`() {
         // #1265: Endive は、メモリを import したインスタンスごとに initialize を呼ぶ（データがなくても空の並びで呼ぶ）
-        val m = WrittenPagesMemory(MemoryLimits(1, 1), Budget(Long.MAX_VALUE))
+        val budget = Budget(Long.MAX_VALUE)
+        val m = WrittenPagesMemory(MemoryLimits(1, 1), budget)
         m.initialize(emptyInstance(), arrayOf(activeData(0, "A".toByteArray()), activeData(chunk, "C".toByteArray())))
         assertEquals(2, m.romChunks)
         m.initialize(emptyInstance(), arrayOf(activeData(16, "B".toByteArray()), activeData(2 * chunk, "D".toByteArray())))
@@ -766,6 +779,97 @@ class WrittenPagesMemoryTest {
         assertEquals(0, m.read(0).toInt())
         assertEquals('B', m.read(16).toInt().toChar())
         assertEquals(0 to 0, m.chunkCounts(), "初期データの区画は、保存する区画（書き換えた区画）に入らない")
+        assertEquals(table + 3L * chunk, budget.used, "同じ区画は 1 回だけ数える")
+        m.releaseAll()
+        assertEquals(0L, budget.used)
+    }
+
+    @Test
+    fun `初期データを書く途中で断られるか範囲外なら、その回に数えた分だけを返し、メモリは変わらない`() {
+        // import したメモリの releaseAll は作り手が閉じるまで来ないので、initialize の中で返す。前からある区画の分は残す
+        for (existing in listOf(false, true)) {
+            val before = table + if (existing) chunk.toLong() else 0L
+            // 0 番の区画（existing なら前からある）・1 番・2 番に書くデータ。3 番目の区画が入らない上限と、3 つ目が範囲外のデータ
+            val refused = Budget(table + 2L * chunk)
+            val outside = Budget(Long.MAX_VALUE)
+            for ((budget, lastOffset) in listOf(refused to 2 * chunk, outside to page - 1)) {
+                val m = WrittenPagesMemory(MemoryLimits(1, 1), budget)
+                if (existing) m.initialize(emptyInstance(), arrayOf(activeData(0, "A".toByteArray())))
+                assertEquals(before, budget.used)
+                val segments = arrayOf<DataSegment>(
+                    activeData(16, "B".toByteArray()),
+                    activeData(chunk, "C".toByteArray()),
+                    activeData(lastOffset, "DE".toByteArray()),
+                )
+                if (budget === refused) {
+                    val e = assertThrows<MemoryLimitFailure> { m.initialize(emptyInstance(), segments) }
+                    assertTrue("RAM が足りない" in e.message!!, e.message)
+                } else {
+                    assertThrows<UninstantiableException> { m.initialize(emptyInstance(), segments) }
+                }
+                assertEquals(before, budget.used)
+                assertEquals(if (existing) 1 else 0, m.romChunks)
+                assertEquals(if (existing) 'A'.code else 0, m.read(0).toInt())
+                assertEquals(0, m.read(16).toInt())
+                // その後の書き込みは、普通の書き込みとして数える
+                m.writeByte(chunk, 1)
+                assertEquals(1, m.writtenChunks)
+                assertEquals(before + chunk, budget.used)
+                m.releaseAll()
+                assertEquals(0L, budget.used)
+            }
+        }
+    }
+
+    @Test
+    fun `ゼロとROMの区画が混ざるcommitRangeが途中で落ちても、表と勘定が合う`() {
+        // 0・2 番が ROM、1・3 番がゼロ。failAt 個目の確保で落とす
+        for (failAt in 1..4) {
+            val budget = Budget(Long.MAX_VALUE)
+            val m = WrittenPagesMemory(MemoryLimits(1, 1), budget, chunkFactory = FailAt(failAt))
+            m.initialize(emptyInstance(), arrayOf(activeData(0, "A".toByteArray()), activeData(2 * chunk, "C".toByteArray())))
+            assertEquals(table + 2L * chunk, budget.used)
+            catchOutOfMemory { m.commitRange(0, 4 * chunk, 0) }
+            val installed = failAt - 1
+            assertEquals(installed, m.writtenChunks, "$failAt 個目")
+            assertEquals(2 - (installed + 1) / 2, m.romChunks, "$failAt 個目")
+            assertEquals(installed to installed, m.chunkCounts())
+            assertEquals(table + (m.romChunks + m.writtenChunks) * chunk, budget.used)
+            // し直すと、ゼロの区画の残りだけを数える
+            assertTrue(m.commitRange(0, 4 * chunk, 0))
+            assertEquals(4, m.writtenChunks)
+            assertEquals(0, m.romChunks)
+            assertEquals(table + 4L * chunk, budget.used)
+            assertEquals('A', m.read(0).toInt().toChar())
+            assertEquals('C', m.read(2 * chunk).toInt().toChar())
+            m.releaseAll()
+            assertEquals(0L, budget.used)
+        }
+    }
+
+    @Test
+    fun `restoreChunkはROMの区画を数えずに引き継ぎ、ゼロの区画の確保が落ちたら数えた分を返す`() {
+        val budget = Budget(table + 2L * chunk)
+        val chunks = FailAt(1)
+        val m = WrittenPagesMemory(MemoryLimits(1, 1), budget, chunkFactory = chunks)
+        m.initialize(emptyInstance(), arrayOf(activeData(0, "A".toByteArray())))
+        catchOutOfMemory { m.restoreChunk(1, ByteArray(chunk) { 7 }) }
+        assertEquals(table + chunk, budget.used)
+        assertEquals(0, m.writtenChunks)
+        assertTrue(m.restoreChunk(0, ByteArray(chunk) { 5 }))
+        assertEquals(table + chunk, budget.used)
+        assertEquals(0 to 1, m.romChunks to m.writtenChunks)
+        assertEquals(5, m.read(0).toInt())
+        assertTrue(m.restoreChunk(1, ByteArray(chunk) { 7 }))
+        assertFalse(m.restoreChunk(2, ByteArray(chunk) { 9 }), "上限")
+        // 書き換えた区画（parkWritten したものも）は、中身だけが変わる
+        m.parkWritten()
+        assertTrue(m.restoreChunk(1, ByteArray(chunk) { 8 }))
+        assertEquals(8, m.read(chunk).toInt())
+        assertEquals(2 to 1, m.chunkCounts())
+        assertEquals(table + 2L * chunk, budget.used)
+        m.releaseAll()
+        assertEquals(0L, budget.used)
     }
     /** データセグメントの定数式（i32.const）を評価するためだけの、何もないモジュールのインスタンス */
     private fun emptyInstance(): Instance =

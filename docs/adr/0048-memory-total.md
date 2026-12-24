@@ -15,7 +15,7 @@
 
 | 段 | 持ち主 | 上限 | 数えるもの |
 | --- | --- | --- | --- |
-| プロセス | `ProcessMemory`（プロセスのすべてのインスタンスで共有） | `MachineConfig.maxProcessMemoryBytes`（既定は RAM と同じ） | 線形メモリ（初めて書き込んだ 4 KiB の区画。#407）、テーブルの要素（#361）、GC のオブジェクト（struct・array。#939。下の「GC のオブジェクト」） |
+| プロセス | `ProcessMemory`（プロセスのすべてのインスタンスで共有） | `MachineConfig.maxProcessMemoryBytes`（既定は RAM と同じ） | 線形メモリ（初期データの 4 KiB の区画（#1265）と、初めて書き込んだ 4 KiB の区画（#407））、テーブルの要素（#361）、GC のオブジェクト（struct・array。#939。下の「GC のオブジェクト」） |
 | マシン（RAM） | `Machine.memoryAccount`（`MemoryAccount`） | `MachineConfig.memoryBytes`（RAM のパーツの合計。仮の値。#251） | マシンのすべてのプロセスの分と、`/tmp` の中身（ADR 0053） |
 | サーバー全体 | `MachineScheduler.memoryAccount`（`MemoryAccount`） | `SchedulerConfig.totalMemoryBytes`（既定はヒープの最大値の半分。仮。#251） | すべてのマシンの分 |
 
@@ -33,7 +33,7 @@
 | `table.grow` | -1 | 添えない（下の「決めないこと」） |
 | GC のオブジェクトを作る命令（`struct.new*`・`array.new*`。#939） | 作る前にトラップ（`OUT_OF_MEMORY`） | `crashed: out of memory (RAM limit 128 KiB)` |
 | `/tmp` への書き込み | `NOSPC`（書けた分があれば短い書き込み） | なし |
-| プロセスの生成（最初のインスタンス。テーブルの最初の要素、定数式が作る GC のオブジェクトなど） | 子が `CRASHED` | `crashed: cannot instantiate module (out of memory, RAM limit 128 KiB)` |
+| プロセスの生成（最初のインスタンス。初期データの区画（#1265）、テーブルの最初の要素、定数式が作る GC のオブジェクトなど） | 子が `CRASHED` | `crashed: cannot instantiate module (out of memory, RAM limit 128 KiB)` |
 | 実行中に作る 2 つ目以降のインスタンス（`ProcessContext.instantiate`） | `WasmLinkException`（ABI 層が扱える） | そのまま異常終了したら、生成と同じ文 |
 
 - `RAM limit` に書くのは、プロセスが数えられる上限（プロセスの上限とマシンの RAM のうち小さい方）
@@ -260,6 +260,13 @@ spawn（`kibi:process spawn`・`Machine.exec`）は、読み込み（コンパ�
     - 戻すとき（`restorePages`）: 増やしたページ数の分だけ数える（端の区画は写しから `restoreChunk` で数える）。生きている間の勘定と、戻した後の勘定は同じになる。断られたら戻せず `NO_MEMORY`。
     - 返すのは、区画の分と一緒にインスタンスを閉じるとき。区画の数（`writtenChunks`・`countedBytes`。保存・計測で使う）には混ぜない。
     - 数えないもの: 保存のために作る `parked` の表（保存の待機点で作り、そこでは断れない。保存できるのは p1 だけ）と、grow のときに古い表と新しい表が一瞬並ぶ分（一時的なもの）。テスト用のダミー（`FakeMemory`）は表を数えない。
+  - 追記（#1265）: プログラムの初期データ（能動データセグメントで書いた 4 KiB の区画。ROM の区画）も数える。#370 の「書き換えていない初期データは数えない」を、オーナーの回答（2026-12-24）で改めた。
+    - 理由: 区画はインスタンスごとに写すので、4 KiB ごとに 2 バイトを置いた約 80 KB の WASM が、勘定に載らないまま 1 プロセスで 64 MiB のヒープを取れた。
+    - 数え方: インスタンスを作るとき（`WrittenPagesMemory.initialize`）に、区画を作る前に 1 つずつ 3 段に数える。ゼロだけのデータは今までどおり区画を作らず、数えない。無料の枠、同じプログラムの間の共有、別の勘定は作らない。断られたら作れず（`WasmLinkException`）、`cannot instantiate module (out of memory, …)` と出る。途中で落ちたら（断られた、後のセグメントが範囲外、など）、その回に数えた分を返し、メモリには何も書かない（import したメモリは作り手のインスタンスが閉じるまで返らないので、ここで返す）。
+    - 初めて書いたとき: 書き込み・`commit`・復元（`restoreChunk`）は、ROM の区画なら数え直さず、`romChunks` から `writtenChunks` へ移す。使用量は変わらないので、上限いっぱいでも初期データの区画には書ける。`commit` は、範囲が初期データの区画だけなら「新しく数える区画がない」ので `keep` を見ずに `true`。
+    - 保存: 書く区画は今までどおり書き換えた区画（`writtenChunks`）だけで、形式は変わらない。復元は、インスタンスを作るときに初期データを数え、書き換えた区画がそれを引き継ぐので、保存の前と使用量が同じになる。前の数え方で上限の近くまで使っていた保存は、復元で `NO_MEMORY` になりうる（v0.1.0 の前なので、互換の処理は作らない）。
+    - 同じメモリに 2 つ以上のインスタンスがデータを置くとき（メモリの import）: 前のデータのある区画は中身を写してから書く（前は新しい区画に差し替えて、前のデータが消えていた）。その区画は数え直さない。
+    - 量（2026-12-24 に測った。`docs/load-test.md` の「#1265 の結果」）: 初期データのまま残る区画は、init と cat が 0、sh が 1（4 KiB）、Lua の REPL が 9（36 KiB）。
   - 追記（#753）: lift・lower の一時的な値（ホストの JVM ヒープ）は、RAM の 3 段には数えない。この勘定は解放しても減らない最高値なので、大きな呼び出し 1 回（最大 16 MiB）がプロセスの終わりまで RAM を引き、今は通る小さい RAM の呼び出しがメモリ不足になるため。代わりに、ホストが同時に持つ量を 1 段分に抑える（ADR 0264「予算」の追記）
 
 ### 追記（#1059）: 退避した参照を根にする

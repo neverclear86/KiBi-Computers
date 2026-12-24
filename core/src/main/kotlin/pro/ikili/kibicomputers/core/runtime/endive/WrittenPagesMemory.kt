@@ -20,15 +20,16 @@ import java.util.function.Supplier
 import run.endive.runtime.Memory as EndiveMemory
 
 /**
- * 初めて書き込んだ 4 KiB の区画の数で RAM を数える、共有しない線形メモリ（#407。#370 で決定）。
+ * 初期データの 4 KiB の区画と、初めて書き込んだ 4 KiB の区画の数で RAM を数える、共有しない線形メモリ（#407・#1265。#370 で決定）。
  *
  * [LazyMemory] と同じく、区画の表を引いて読み書きし、読み取り専用の区画への書き込みの例外で差し替える
  * （読み書きの速い道に分岐を足さない）。違いは、区画が 4 KiB であることと、区画が3種類あること。
  *
  * - ゼロの区画: すべてのメモリで共有する読み取り専用の 4 KiB（[ZERO_CHUNK]）。確保しない。
- * - ROM の区画: インスタンスを作るとき（能動データセグメント）に書いた中身。読み取り専用で、**数えない**。
- * - 書き換えた区画: 初めて書いたときに確保し（ROM なら中身を写す）、[budget] で 4 KiB を数える。
- *   断られたら [RamExhausted] でトラップにする。
+ * - ROM の区画（初期データ）: インスタンスを作るとき（能動データセグメント）に書いた中身。読み取り専用。作る前に [budget] で 4 KiB を
+ *   数え（#1265。#370 の「数えない」を改めた）、断られたら [MemoryLimitFailure]（インスタンスを作れない）。
+ * - 書き換えた区画: 初めて書いたときに確保する。ゼロの区画だったなら [budget] で 4 KiB を数え、断られたら [RamExhausted] で
+ *   トラップにする。ROM の区画だったなら中身を写し、数えた分を引き継ぐ（[romChunks] から [writtenChunks] に移す。使用量は変わらない）。
  *
  * 数えた分は、インスタンスを閉じるまで返さない（解放しても減らない。使った量の最高値になる）。閉じたら [releaseAll] でまとめて返す。
  *
@@ -49,6 +50,8 @@ import run.endive.runtime.Memory as EndiveMemory
  * 数えた後の確保が失敗したら（[OutOfMemoryError] など）、まだ使っていない数えた分を [budget] に返してから同じ例外を投げ直す（包まない）。
  * 数える順番（数えてから確保）は変えない。勘定（[writtenChunks]・[tableBytes]）は確保がすべて済んでから足すので、失敗しても表と勘定は
  * 食い違わない。[commitRange] が途中で落ちたら、表に入れ終えた区画だけを数えに入れ、残りを返す（入れた区画は書ける区画のまま残る）。
+ * [initialize] が途中で落ちたとき（後のセグメントが範囲外、RAM が足りない、など）も、表に入れていない数えた分を返す（#1265。
+ * import したメモリの [releaseAll] は、作り手のインスタンスが閉じるまで来ないため）。
  * `chunkFactory` は数えた後の区画の確保の失敗をテストで差し込む口で、ふつうは渡さない（`tableFactory` は grow の表と [parked] の伸長にも使う）
  *
  * 変わった区画の追跡（#83、ADR 0083）: [parkWritten] は、書き換えた区画を同じ配列を指す読み取り専用の見え方に差し替え、
@@ -99,15 +102,15 @@ internal class WrittenPagesMemory(
     @Volatile
     private var nPages: Int = limits.initialPages()
 
-    /** 書き換えた（数えた）4 KiB の区画の数 */
+    /** 書き換えた 4 KiB の区画の数（保存に書く区画と同じ） */
     @Volatile
     var writtenChunks: Int = 0
         private set
 
-    /** RAM として数えたバイト数（書き換えた区画の数 × 4 KiB） */
-    val countedBytes: Long get() = writtenChunks.toLong() * CHUNK_SIZE
+    /** RAM として数えた区画のバイト数（ROM の区画と書き換えた区画の数 × 4 KiB） */
+    val countedBytes: Long get() = (romChunks.toLong() + writtenChunks) * CHUNK_SIZE
 
-    /** ROM の区画（データセグメントで書いた 4 KiB）の数 */
+    /** ROM の区画（データセグメントで書いた 4 KiB）のうち、まだ書き換えていないものの数。RAM として数えている（#1265） */
     @Volatile
     var romChunks: Int = 0
         private set
@@ -117,6 +120,9 @@ internal class WrittenPagesMemory(
 
     /** インスタンスを作っている途中に、データセグメントを書き込む先（作り終えたら読み取り専用にする） */
     private var romWriting: HashMap<Int, ByteBuffer>? = null
+
+    /** [romWriting] の区画のうち、[budget] で数えて、まだ表に入れていないもの（[romChunks] に入っていないもの）の数 */
+    private var romReserved = 0
 
     private var dataSegments: Array<DataSegment>? = null
 
@@ -215,16 +221,22 @@ internal class WrittenPagesMemory(
                     else -> throw WasmEngineException("Data segment should be active or passive: $s")
                 }
             }
+            // 書いた区画を読み取り専用にして表に入れる。1 つ入れるごとに数を移す（途中で落ちたら、残りだけを返す）
+            val table = chunks
+            for ((index, buf) in rom) {
+                val view = readOnlyView(buf)
+                val added = table[index] === ZERO_CHUNK
+                table[index] = view
+                if (added) {
+                    romChunks++
+                    if (romReserved > 0) romReserved--
+                }
+            }
         } finally {
             romWriting = null
-        }
-        // 書いた区画を読み取り専用にする（読み取り専用の複製はバイト順を引き継がないので、付け直す）
-        val table = chunks
-        for ((index, buf) in rom) {
-            val view = readOnlyView(buf)
-            val added = table[index] === ZERO_CHUNK
-            table[index] = view
-            if (added) romChunks++
+            val rest = romReserved
+            romReserved = 0
+            if (rest > 0) budget!!.releaseBytes(rest.toLong() * CHUNK_SIZE)
         }
     }
 
@@ -254,32 +266,52 @@ internal class WrittenPagesMemory(
         if (!chunk.isReadOnly) return chunk
         // 全体保存の後に初めて書く区画: 数えずに元のバッファへ戻す（中身は同じ配列）
         unpark(index)?.let { return it }
+        // ゼロの区画だけを数える。ROM の区画は、作るときに数えてある（#1265）
+        val isRom = chunk !== ZERO_CHUNK
+        val reserved = !isRom && !released && budget != null
         val rom = romWriting
         if (rom != null) {
-            // インスタンスを作っている途中（データセグメント）: 数えない ROM の区画に書く。前のインスタンスが書いた ROM の区画
+            // インスタンスを作っている途中（データセグメント）: ROM の区画に書く。前のインスタンスが書いた ROM の区画
             // （メモリを import したとき）なら、中身を写してから書く（#1265。写さないと前のデータが消える）
-            return rom.getOrPut(index) { newChunk().also { if (chunk !== ZERO_CHUNK) chunk.get(0, it.array(), 0, CHUNK_SIZE) } }
+            rom[index]?.let { return it }
+            if (reserved && !budget!!.tryReserveBytes(CHUNK_SIZE.toLong())) {
+                throw MemoryLimitFailure("初期データの 4 KiB の区画（アドレス ${(index shl CHUNK_SHIFT).toUInt()}）を確保できない（RAM が足りない）")
+            }
+            if (reserved) romReserved++
+            return newChunk().also {
+                if (isRom) chunk.get(0, it.array(), 0, CHUNK_SIZE)
+                rom[index] = it
+            }
         }
-        val counted = !released
-        val reserved = counted && budget != null
         if (reserved && !budget!!.tryReserveBytes(CHUNK_SIZE.toLong())) {
             throw RamExhausted(index shl CHUNK_SHIFT)
         }
         val fresh = try {
-            countedChunk().also { if (chunk !== ZERO_CHUNK) chunk.get(0, it.array(), 0, CHUNK_SIZE) }
+            countedChunk().also { if (isRom) chunk.get(0, it.array(), 0, CHUNK_SIZE) }
         } catch (t: Throwable) {
             // 数えた後の確保の失敗（#1015）: 数えた分を返して投げ直す。表は元の読み取り専用の区画のまま
             if (reserved) budget!!.releaseBytes(CHUNK_SIZE.toLong())
             throw t
         }
-        table[index] = fresh
-        if (counted) writtenChunks++
+        install(index, fresh, isRom)
         return fresh
     }
 
     /**
-     * [address] から [length] バイト（どちらも符号なし 32 ビット）にかかる区画のうち、まだ数えていないもの（ゼロ・ROM の区画）を、
-     * 今のうちに書き換えた区画として数えて確保する（`kibi:computer/memory` の `commit`。#408）。ROM の区画は中身を写す。
+     * 確保が済んだ書ける区画 [fresh] を表に入れ、書き換えた区画として数に入れる。[wasRom] なら、数えた分を ROM の区画から引き継ぐ。
+     * 表と数が食い違わないよう、ここでは確保をしない。ロックの中で呼ぶ
+     */
+    private fun install(index: Int, fresh: ByteBuffer, wasRom: Boolean) {
+        chunks[index] = fresh
+        if (released) return
+        if (wasRom) romChunks--
+        writtenChunks++
+    }
+
+    /**
+     * [address] から [length] バイト（どちらも符号なし 32 ビット）にかかる区画のうち、まだ数えていないもの（ゼロの区画）を、
+     * 今のうちに書き換えた区画として数えて確保する（`kibi:computer/memory` の `commit`。#408）。ROM の区画は、作るときに数えてあるので、
+     * 数えずに中身を写して書き換えた区画にする（#1265）。
      *
      * 数える区画がなければ `true`（[keepBytes] を見ない）。数えた後の残りが [keepBytes]（符号なし 64 ビット）未満になるなら、
      * 何も数えず・確保せずに `false`（区画は読み取り専用のまま。後で書けば普通に数える）。
@@ -301,37 +333,33 @@ internal class WrittenPagesMemory(
         val first = (start ushr CHUNK_SHIFT).toInt()
         val last = ((start + len - 1) ushr CHUNK_SHIFT).toInt()
         val table = chunks
-        val park = parked
-        var fresh = 0
-        for (i in first..last) if (table[i]!!.isReadOnly && park?.get(i) == null) fresh++
-        val counted = !released
-        val reserved = fresh > 0 && counted && budget != null
-        if (reserved && !budget!!.tryReserveBytes(fresh.toLong() * CHUNK_SIZE, keepBytes)) return false
-        var installed = 0
+        // まだ数えていない（ゼロの）区画のうち、表に入れ終えていない数
+        var rest = 0
+        for (i in first..last) if (table[i] === ZERO_CHUNK) rest++
+        val reserved = rest > 0 && !released && budget != null
+        if (reserved && !budget!!.tryReserveBytes(rest.toLong() * CHUNK_SIZE, keepBytes)) return false
         try {
             for (i in first..last) {
                 val chunk = table[i]!!
                 if (!chunk.isReadOnly) continue
                 // もう数えた区画（parkWritten したもの）は、数えずに戻すだけ
                 if (unpark(i) != null) continue
+                val isRom = chunk !== ZERO_CHUNK
                 val copy = countedChunk()
-                if (chunk !== ZERO_CHUNK) chunk.get(0, copy.array(), 0, CHUNK_SIZE)
-                table[i] = copy
-                installed++
+                if (isRom) chunk.get(0, copy.array(), 0, CHUNK_SIZE)
+                install(i, copy, isRom)
+                if (!isRom) rest--
             }
         } catch (t: Throwable) {
-            // 数えた後の確保が途中で失敗した（#1015）: 入れ終えた区画だけを数えに入れ、残りを返して投げ直す
-            if (counted) writtenChunks += installed
-            val rest = fresh - installed
+            // 数えた後の確保が途中で失敗した（#1015）: 入れ終えた区画は数に入っている。残りを返して投げ直す
             if (reserved && rest > 0) budget!!.releaseBytes(rest.toLong() * CHUNK_SIZE)
             throw t
         }
-        if (counted) writtenChunks += fresh
         return true
     }
 
     /**
-     * 書き換えた区画（数えた区画と同じ）の番号（昇順）と中身の写し（#82）。[changedOnly] なら、最後の [parkWritten] から
+     * 書き換えた区画（[writtenChunks]。ROM の区画は含めない）の番号（昇順）と中身の写し（#82）。[changedOnly] なら、最後の [parkWritten] から
      * 変わった区画（書ける区画）だけ（#83）。待機点（WASM が動いていないとき）で呼ぶ。
      * [parked] の区画は、読み取り専用の見え方の `array()` が使えないので、元のバッファから写す
      */
@@ -443,28 +471,23 @@ internal class WrittenPagesMemory(
     }
 
     /**
-     * 区画 [index] を、中身 [data]（[CHUNK_SIZE] バイト）の書き換えた区画として戻す（#82）。RAM に 4 KiB を数え、
-     * 断られたら何もせずに `false`。範囲外なら [IllegalArgumentException]
+     * 区画 [index] を、中身 [data]（[CHUNK_SIZE] バイト）の書き換えた区画として戻す（#82）。ゼロの区画なら RAM に 4 KiB を数え、
+     * 断られたら何もせずに `false`。作るときに数えた ROM の区画なら、数えずに引き継ぐ（#1265。生きている間の勘定と合わせる）。
+     * 範囲外なら [IllegalArgumentException]
      */
     @Synchronized
     fun restoreChunk(index: Int, data: ByteArray): Boolean {
         require(data.size == CHUNK_SIZE) { "区画は $CHUNK_SIZE バイト" }
-        val table = chunks
-        require(index in table.indices) { "区画 $index はメモリの外" }
-        val current = table[index]!!
-        val wasParked = parked?.get(index) != null
-        if (current.isReadOnly && !wasParked) {
-            val counted = !released
-            if (counted && budget != null && !budget.tryReserveBytes(CHUNK_SIZE.toLong())) return false
-            if (counted) writtenChunks++
+        require(index in chunks.indices) { "区画 $index はメモリの外" }
+        // 書き込みと同じ道で、書ける区画にしてから中身を差し替える（数え方・引き継ぎ・失敗したときの返し方も同じ）
+        val chunk = try {
+            commit(index)
+        } catch (_: RamExhausted) {
+            return false
         }
-        if (wasParked) parked!![index] = null
-        val fresh = newChunk()
-        System.arraycopy(data, 0, fresh.array(), 0, CHUNK_SIZE)
-        table[index] = fresh
+        System.arraycopy(data, 0, chunk.array(), 0, CHUNK_SIZE)
         return true
     }
-
     /** 数えた分をすべて返す。以後は数えない（閉じたインスタンスのメモリ）。2回呼んでもよい */
     @Synchronized
     fun releaseAll() {

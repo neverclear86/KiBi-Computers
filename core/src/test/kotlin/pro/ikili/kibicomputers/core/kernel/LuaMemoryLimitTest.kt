@@ -95,7 +95,7 @@ class LuaMemoryLimitTest {
     @ParameterizedTest
     @MethodSource("largeNearLimit")
     fun `上限の近くで大きな確保をしてもトラップにならず、not enough memoryのエラーになる`(mib: Int, fill: Int) = timeout(limit) {
-        // 1 KiB の文字列を fill 個持って残りを減らし（RAM 512 KiB では約 130 個で尽きる）、アドレス空間（64 MiB）に収まる
+        // 1 KiB の文字列を fill 個持って残りを減らし（初期データの 36 KiB（#1265）を除いた RAM 512 KiB では約 130 個で尽きる）、アドレス空間（64 MiB）に収まる
         // mib MiB の string.rep を pcall で受ける。確保は memory.grow を通り、端の区画と区画の表（#753。1 MiB なら 32 ページ分の 4 KiB）が
         // keep なしで数えられて、残りが一度に落ちる。fill を細かく振って、grow の後の残りが「MIN + 表」の少し上・下になる場合を含める。
         // その後も小さな確保と GC を続け、空きリストに書く free（kibi_wasi.c の free_node）でトラップにならないことも見る。
@@ -110,7 +110,7 @@ class LuaMemoryLimitTest {
             io.write('caught ', tostring(not ok), ' ', tostring(err), '\n')
             os.exit(ok and 3 or 0)
         """.trimIndent()
-        val r = runLua(script, 512 * kib)
+        val r = runLua(script, (512 + 36) * kib)
         assertEquals(ProcessState.EXITED, r.state, r.console)
         when (r.exitCode) {
             0 -> assertTrue("caught true not enough memory\n" in r.console, r.console)
