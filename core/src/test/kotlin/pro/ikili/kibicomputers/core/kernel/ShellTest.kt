@@ -534,6 +534,88 @@ class ShellTest {
     }
 
     @Test
+    fun `会話的なシェルは、前面のコマンドがCtrl+Cで止まったら打った行の残りを捨てる`() = timeout(limit) {
+        // #1275: ループの次の周・`;` の後ろ・関数やパイプラインの残りを動かさず、Ctrl+C 1 回でプロンプトに戻る。
+        // `while sleep …` の形は、条件の失敗で抜けて直す前も 1 回で止まるので、使わない
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            val host = ConsoleHost()
+            val m = h.machine(fuelPerTick = 10_000_000, host = host, memoryBytes = 32L * 1024 * 1024)
+            root(m, emptyMap())
+            m.put("/bin/sleep", imageFile("/bin/sleep"))
+            val pid = m.exec("/bin/sh", KernelDrivers.DEFAULT, SpawnOptions(args = listOf("sh"), env = mapOf("PATH" to "/bin"), fds = SpawnOptions.ROOT_PREOPEN))
+            val d = "${'$'}"
+            fun live() = m.lock.withLockValue { m.kernel.processes.all().filter { !it.state.isTerminal }.map { it.pid to it.args } }
+            fun step(describe: () -> String, done: () -> Boolean) = eventuallyDescribe(150_000, describe) {
+                h.scheduler.tick()
+                Thread.sleep(1)
+                done()
+            }
+            fun awaitPrompt(seen: Int, line: String) = step({ "プロンプトに戻らない: $line / ${live()}\n${host.text()}" }) {
+                host.text().let { it.length > seen && it.endsWith("$ ") }
+            }
+
+            fun send(line: String) = m.offerConsoleInput("$line\n".toByteArray())
+
+            /** [line] を打ち、次のプロンプトまでに出た文字を返す */
+            fun type(line: String): String {
+                val seen = host.text().length
+                send(line)
+                awaitPrompt(seen, line)
+                return host.text().substring(seen)
+            }
+
+            /** 前面が [target]（引数を空白でつないだもの）になったのを確かめてから、[key] を 1 回だけ送る */
+            fun press(line: String, target: String, key: Byte) = step({ "$target が前面にならない: $line / ${live()}\n${host.text()}" }) {
+                m.lock.withLockValue {
+                    val fg = m.kernel.processes[m.consoleTtyLocked().foregroundPid]
+                    val ready = fg != null && !fg.state.isTerminal && fg.args.joinToString(" ") == target
+                    if (ready) m.offerConsoleInput(byteArrayOf(key))
+                    ready
+                }
+            }
+
+            fun interrupt(line: String, target: String, status: Int = 130, key: Byte = 3) {
+                val seen = host.text().length
+                send(line)
+                press(line, target, key)
+                awaitPrompt(seen, line)
+                assertEquals(listOf(pid), live().map { it.first }, "$line: ${live()}")
+                val out = type("echo st=$d?")
+                assertTrue(out.contains("st=$status\n"), "$line: $out")
+            }
+
+            step({ "プロンプトが出ない: ${host.text()}" }) { host.text().endsWith("$ ") }
+            // 打った行のエコーと区別できるよう、残りが出すはずの文字は引用符で分けて書く（出力は notyet）
+            val rest = "echo no\"tyet\""
+            interrupt("while true; do sleep 1000; done; $rest", "sleep 1000")
+            interrupt("for i in 1 2 3; do sleep 1000; $rest; done", "sleep 1000")
+            interrupt("sleep 1000; $rest", "sleep 1000")
+            interrupt("f() { while true; do sleep 1000; done; $rest; }; f; $rest", "sleep 1000")
+            interrupt("while true; do x=$d(sleep 1000); $rest; done", "sleep 1000")
+            interrupt("while true; do sleep 1000 | cat; $rest; done", "cat")
+            // 最後の段が先に 0 で終わり、前面がまだ動いている段に移っても同じ
+            interrupt("while true; do sleep 1000 | true; $rest; done", "sleep 1000")
+            // シェルの中で動かす段の展開、子で動かす段の展開の途中で止めても、ほかの段を残さない
+            interrupt("echo $d(sleep 1000) | cat; $rest", "sleep 1000")
+            interrupt("sleep 1000 | cat $d(sleep 1001); $rest", "sleep 1001")
+            // スクリプトは今までどおり丸ごと止まり、呼んだ行の残りも捨てる
+            interrupt("sh -c 'while true; do sleep 1000; done; $rest'; $rest", "sleep 1000")
+            // Ctrl+\ は 131
+            interrupt("while true; do sleep 1000; $rest; done", "sleep 1000", status = 131, key = 0x1c)
+            // `set -e` でも、会話的なシェルは終わらない
+            type("set -e")
+            interrupt("sleep 1000; $rest", "sleep 1000")
+            type("set +e")
+            assertFalse(host.text().contains("notyet"), host.text())
+            // `exec` は置き換えなので、止まっても今までどおりシェルが終わる
+            send("exec sleep 1000; $rest")
+            press("exec", "sleep 1000", 3)
+            step({ "シェルが終わらない: ${live()}\n${host.text()}" }) { m.stateOf(pid).isTerminal }
+            assertEquals(130, m.lock.withLockValue { m.kernel.processes[pid]!!.exitCode })
+        }
+    }
+
+    @Test
     fun `会話的なシェルは、前景の子がシグナルで止まると理由と終了コードを1行で出す`() {
         // #1196: 子が自分にシグナルを送るので、決まった順で起きる（時間に頼らない）
         val d = "${'$'}"
@@ -542,9 +624,12 @@ class ShellTest {
             input = listOf(
                 "sh -c 'kill -s TERM ${d}${d}'; echo st ${d}?",
                 "sh -c 'kill -9 ${d}${d}'; echo st ${d}?",
-                "sh -c 'kill -s QUIT ${d}${d}'; echo st ${d}?",
+                // QUIT と INT で止まった前面の子は打った行の残りを捨てる（#1275）ので、`$?` は次の行で見る
+                "sh -c 'kill -s QUIT ${d}${d}'",
+                "echo st ${d}?",
                 // Ctrl+C と同じ INT は知らせない
-                "sh -c 'kill -s INT ${d}${d}'; echo st ${d}?",
+                "sh -c 'kill -s INT ${d}${d}'",
+                "echo st ${d}?",
                 // パイプラインは 1 行だけ: 最後の段が異常ならそれを、でなければ異常で終わった段を
                 "sh -c 'kill -9 ${d}${d}' | sh -c 'kill -s TERM ${d}${d}'; echo st ${d}?",
                 "sh -c 'kill -9 ${d}${d}' | cat; echo st ${d}?",
@@ -562,7 +647,8 @@ class ShellTest {
         val text = r.console
         assertTrue(text.contains("\nsh: terminated by SIGTERM (exit 143)\nst 143\n"), text)
         assertTrue(text.contains("\nsh: killed by SIGKILL (exit 137)\nst 137\n"), text)
-        assertTrue(text.contains("\nsh: quit by SIGQUIT (exit 131)\nst 131\n"), text)
+        assertTrue(text.contains("\nsh: quit by SIGQUIT (exit 131)\n"), text)
+        assertTrue(text.contains("\nst 131\n"), text)
         assertTrue(text.contains("st 130\n"), text)
         // パイプラインの 1 つ目（最後の段の TERM）は、上の単純なコマンドと同じ文言
         assertEquals(2, Regex("\nsh: terminated by SIGTERM \\(exit 143\\)\nst 143\n").findAll(text).count(), text)
@@ -1325,12 +1411,13 @@ class ShellTest {
             assertTrue(text.contains("after 130\n"), text)
             assertTrue(text.contains("big 130\n"), text)
             assertTrue(text.contains("three 130\n"), text)
-            assertTrue(text.contains("moved 0\n"), text)
-            assertTrue(text.contains("waited 0\n"), text)
+            // 前景にした段が Ctrl+C で止まったら、最後の段が 0 で終わっていても 130（打った行の残りを捨てる。#1275）
+            assertTrue(text.contains("moved 130\n"), text)
+            assertTrue(text.contains("waited 130\n"), text)
             // nap は2回とも自分で終わっている（前景を移す経路を通った）
             assertEquals(2, Regex("napped\n").findAll(text).count(), text)
             assertTrue(text.contains("last\n"), text)
-            assertTrue(text.contains("second 0\n"), text)
+            assertTrue(text.contains("second 130\n"), text)
         }
     }
 

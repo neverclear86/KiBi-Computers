@@ -418,6 +418,7 @@ KiBi のコンピューターは、Minecraft の中のブロック（ケース�
   - POSIX sh の主要部分: パイプ・リダイレクト・ヒアドキュメント・制御構文・関数・`$(…)`・`$((…))`・`set -e` ほか・`#!`。
   - fork がないので、サブシェルは子の sh。
   - 行編集は Emacs 風で、補完がある。履歴は `~/.sh_history`。対話型で起動すると `$HOME/.profile` を読む（#1186）。
+  - 対話型では、前面の子が Ctrl+C・Ctrl+\\ で止まったら、打った行の残り（ループの次の周・`;` の後ろ・関数の残り）を捨てる。`$?` は 130・131（0101、#1275）。
 - **コマンド 52 本**: <!-- check: os-bin-commands=52 -->
   - ファイル: `cat cp ls mkdir mv rm rmdir touch du head tail wc grep sort uniq tee basename dirname which find stat cut tr diff` <!-- check: os-bin-command-names=cat,cp,ls,mkdir,mv,rm,rmdir,touch,du,head,tail,wc,grep,sort,uniq,tee,basename,dirname,which,find,stat,cut,tr,diff -->
   - シェルまわり: `echo true false env printenv xargs sleep seq yes date clear pwd kill` <!-- check: os-bin-command-names=echo,true,false,env,printenv,xargs,sleep,seq,yes,date,clear,pwd,kill -->
