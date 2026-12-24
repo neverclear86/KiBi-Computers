@@ -57,6 +57,9 @@ class StandardOsRestoreTest {
     private val limit = Duration.ofSeconds(180)
     private val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
 
+    /** 保存した台と戻した台の状態の突き合わせ（#1263） */
+    private val states = SavedStateComparison()
+
     private class ScreenHost(columns: Int = 80, rows: Int = 25) : MachineHost {
         private val out = ByteArrayOutputStream()
         val terminal = AnsiTerminal(TextBuffer(columns, rows), 256)
@@ -134,7 +137,9 @@ class StandardOsRestoreTest {
         setup(m, host, pid)
         settle(h, m, host, pid)
         val identity = store.assignNewId(owner)!!
-        val written = store.write(identity, owner, m.captureSnapshot(CapturePolicy.SKIP_IF_TRANSIENT)!!).identity
+        val captured = requireNotNull(states.capture(m)) { "待っている間は保存できる" }
+        val written = store.write(identity, owner, captured.source).identity
+        states.written(written, captured)
         m.close()
         return written to pid
     }
@@ -179,6 +184,8 @@ class StandardOsRestoreTest {
         h: Harness,
         store: MachineSaveStore,
         identity: MachineIdentity,
+        // 戻した状態を、保存した台と突き合わせる（[states]）
+        compareState: Boolean = true,
         // 受け手の中（プロセスが動き出す前）で呼ぶ。接続層が受け手でデバイスをつなぎ直すのと同じ（ADR 0067）
         onReady: ((Machine) -> Unit)? = null,
         pid: Int? = null,
@@ -198,12 +205,15 @@ class StandardOsRestoreTest {
             }
             outcomes += outcome
         }
-        assertTrue(m.restore(RestoreRequest(RestoreSource(store, identity.id, identity.generation), bootConfig(), listener)))
-        eventually(60_000, "復元が終わらない") {
-            h.scheduler.tick()
-            outcomes.isNotEmpty()
+        val run = {
+            assertTrue(m.restore(RestoreRequest(RestoreSource(store, identity.id, identity.generation), bootConfig(), listener)))
+            eventually(60_000, "復元が終わらない") {
+                h.scheduler.tick()
+                outcomes.isNotEmpty()
+            }
+            assertEquals(listOf(RestoreOutcome.RESTORED), outcomes.toList())
         }
-        assertEquals(listOf(RestoreOutcome.RESTORED), outcomes.toList())
+        if (compareState) states.restoring(h, identity, run) else run()
         return m to host
     }
 
@@ -342,7 +352,8 @@ class StandardOsRestoreTest {
             gate.open()
             m0.close()
 
-            val (m, host) = restore(h, store, saved)
+            // 写しの中で子を殺すので、戻した状態は元と正しく違う（突き合わせない）
+            val (m, host) = restore(h, store, saved, compareState = false)
             val notices = children.map { "kibi: blocker (pid $it) was killed: could not be saved" }
             val top = notices.size
             eventuallyDescribe(60_000, { "描き直さない: ${host.screen()}" }) {

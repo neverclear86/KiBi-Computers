@@ -7,7 +7,9 @@ const io = kibi.io;
 /// - `Syntax`: 構文の誤り（知らせは書いた）
 /// - `Incomplete`: 入力が途中で切れている（続きを読んでからもう一度読む）
 /// - `Abort`: 今のコマンドをやめる（展開の誤りなど。知らせは書いた）
-pub const Error = error{ OutOfMemory, Syntax, Incomplete, Abort };
+/// - `Interrupted`: 会話的なシェルで、前面の子が Ctrl+C・Ctrl+\ で止まった。打った行の残りをやめる（`$?` は 130・131 を入れてある。#1275）。
+///   `Abort` はパイプラインの段の中で飲み込むので、分ける
+pub const Error = error{ OutOfMemory, Syntax, Incomplete, Abort, Interrupted };
 
 /// 入れ子（関数の呼び出し・複合コマンド・構文の読み）を1段深くするときに、残っていてほしいスタック（バイト。#514）。
 /// 入れ子を深くしない処理（組み込み・外のプログラムを起こす・子を待つ・誤りを知らせる）が、この中に収まる大きさにする
