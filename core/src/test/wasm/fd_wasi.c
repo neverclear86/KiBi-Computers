@@ -81,12 +81,18 @@ int main(void) {
     CHECK(__wasi_fd_readdir(3, (uint8_t *)buf, 30, 0, &used) == 0 && used == 30);
     CHECK(fstat(3, &st) == 0 && S_ISDIR(st.st_mode));
 
-    // 番号の付け替え
-    CHECK(__wasi_fd_renumber(4, 10) == 0);
+    // 番号の付け替え: 閉じた番号へは移せず、元の fd はそのまま（#1202）
+    CHECK(__wasi_fd_renumber(4, 10) == __WASI_ERRNO_BADF);
+    CHECK(fstat(10, &st) == -1 && errno == EBADF);
+    CHECK(fstat(4, &st) == 0 && st.st_size == 11);
+    // 開いている fd へは移り、位置も一緒に移る（開いたばかりの to の位置は 0）
+    int to = open("/data/a.txt", O_RDONLY);
+    CHECK(to >= 0 && to != 4 && lseek(to, 0, SEEK_CUR) == 0);
+    CHECK(__wasi_fd_renumber(4, to) == 0);
     CHECK(fstat(4, &st) == -1 && errno == EBADF);
-    CHECK(fstat(10, &st) == 0 && st.st_size == 11);
-    CHECK(close(10) == 0);
-    CHECK(close(10) == -1 && errno == EBADF);
+    CHECK(fstat(to, &st) == 0 && st.st_size == 11 && lseek(to, 0, SEEK_CUR) == 11);
+    CHECK(close(to) == 0);
+    CHECK(close(to) == -1 && errno == EBADF);
 
     DIR *d = fdopendir(3);
     CHECK(d != NULL);

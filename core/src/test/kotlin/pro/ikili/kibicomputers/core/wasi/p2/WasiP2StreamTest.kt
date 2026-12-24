@@ -37,6 +37,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.kernel.withLockValue
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
+import pro.ikili.kibicomputers.core.runtime.HostFuel
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonType
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonValue
@@ -62,6 +63,19 @@ class WasiP2StreamTest {
         val f = checkNotNull(WasiP2Host.interfaces.getValue(iface).functions[fn]) { "$iface#$fn がない" }
         val env = object : KernelLinkEnv(this) {}
         return f.body.call(ComponentCall(component, env, iface, fn), args.toList())
+    }
+
+    /**
+     * [iface]#[fn] を core の引数 [core]・値 [args] で呼んだときに払う燃料（本体を直接呼ぶので、包みと同じ形でここで数える。#1268）と、結果。
+     * [arrived] なら、巻き直して着いた呼び出しにする
+     */
+    private fun ProcessContext.paid(iface: String, fn: String, core: List<Long>, vararg args: CanonValue, arrived: Boolean = false): Pair<Long, CanonValue?> {
+        hostWork.take()
+        val f = WasiP2Host.interfaces.getValue(iface).functions.getValue(fn)
+        val env = object : KernelLinkEnv(this) {}
+        if (arrived) env.suspend.onArrived()
+        val r = f.body.call(ComponentCall(component, env, iface, fn), args.toList())
+        return f.cost.of(core.toLongArray()) + hostWork.take() to r
     }
 
     private fun ProcessContext.drop(v: CanonValue) = P2.drop(this, (v as CanonValue.Handle).value)
@@ -670,13 +684,13 @@ class WasiP2StreamTest {
                     val diskFile = ok(openAt(ctx, root, "a.txt", open = arrayOf("create"), flags = arrayOf("read", "write")))!!
                     val memFile = ok(openAt(ctx, root, "mem/b.txt", open = arrayOf("create"), flags = arrayOf("read", "write")))!!
                     fun cost(fn: String, self: CanonValue): Long {
-                        val before = ctx.fuelHolder.fuel
-                        assertNull(ok(ctx.p2(ty, fn, self)))
-                        return before - ctx.fuelHolder.fuel
+                        val (fuel, r) = ctx.paid(ty, fn, emptyList(), self)
+                        assertNull(ok(r))
+                        return fuel
                     }
                     for (fn in listOf("[method]descriptor.sync", "[method]descriptor.sync-data")) {
                         val mem = cost(fn, memFile)
-                        assertTrue(mem >= WasiP1Fd.CALL_FUEL && mem < WasiP1Fd.SYNC_FUEL, "$fn の /mem のファイル: $mem")
+                        assertTrue(mem >= HostFuel.CALL && mem < WasiP1Fd.SYNC_FUEL, "$fn の /mem のファイル: $mem")
                         assertEquals(mem, cost(fn, root), "$fn のディスクのディレクトリは、ホストに書き出さない")
                         assertEquals(mem + WasiP1Fd.SYNC_FUEL, cost(fn, diskFile), "$fn のディスクのファイル")
                     }
@@ -685,6 +699,92 @@ class WasiP2StreamTest {
                 disk.retire()
             }
         }
+
+    @Test
+    fun `descriptorの読み書きは64KiBまでの部分で、できた量でなく頼まれた量を払う（#1268）`() = timeout(limit) {
+        Harness().use { h ->
+            val m = h.machine(fuelPerTick = 10_000_000)
+            m.vfs.mount(VfsPath.ROOT, TestMemoryFileSystem(), readOnly = false, source = "test:root")
+            val input = pipe(m)
+            val output = pipe(m)
+            val data = ByteArray(65_536 + 100) { (it * 31 + it / 251).toByte() }
+            scenario(h, m, input.readEnd, output.writeEnd) { ctx ->
+                val file = ok(openAt(ctx, root(ctx), "a.txt", open = arrayOf("create"), flags = arrayOf("read", "write")))!!
+                fun write(from: Int): Pair<Long, Long> {
+                    val (fuel, r) = ctx.paid(ty, "[method]descriptor.write", emptyList(), file, CanonValue.Bytes(data.copyOfRange(from, data.size)), CanonValue.I64(from.toLong()))
+                    return fuel to (ok(r) as CanonValue.I64).value
+                }
+                assertEquals(HostFuel.CALL + 4_096 to 65_536L, write(0))
+                assertEquals(HostFuel.CALL + 7 to 100L, write(65_536))
+                fun read(len: Long, at: Long): Pair<Long, ByteArray> {
+                    val (fuel, r) = ctx.paid(ty, "[method]descriptor.read", emptyList(), file, CanonValue.I64(len), CanonValue.I64(at))
+                    return fuel to ((ok(r) as CanonValue.Fields).fields[0] as CanonValue.Bytes).bytes
+                }
+                val (firstFuel, first) = read(-1, 0)
+                val (secondFuel, second) = read(1_600, 65_536)
+                assertTrue((first + second).contentEquals(data), "読み戻した中身が違う（${first.size} + ${second.size}）")
+                assertEquals(listOf(HostFuel.CALL + 4_096, HostFuel.CALL + 100), listOf(firstFuel, secondFuel))
+                // 終わりの後の読みも、頼んだ量
+                assertEquals(HostFuel.CALL + 100, read(1_600, 1_000_000).first)
+            }
+            m.stop()
+        }
+    }
+
+    @Test
+    fun `streamとspliceは頼まれた量を1回ずつ払い、巻き直しの続きの書きでは払わない（#1268）`() = timeout(limit) {
+        Harness().use { h ->
+            val m = h.machine(fuelPerTick = 10_000_000)
+            val input = pipe(m)
+            val output = pipe(m, capacity = 1024)
+            scenario(h, m, input.readEnd, output.writeEnd) { ctx ->
+                val inp = ctx.p2("wasi:cli/stdin", "get-stdin")!!
+                val out = ctx.p2("wasi:cli/stdout", "get-stdout")!!
+                fun fuel(fn: String, vararg args: CanonValue, arrived: Boolean = false): Long {
+                    val (fuel, r) = ctx.paid(streams, "[method]$fn", emptyList(), *args, arrived = arrived)
+                    ok(r)
+                    return fuel
+                }
+                // 空のパイプ: 何も読めなくても頼んだ量（64 KiB で切る）
+                assertEquals(HostFuel.CALL + 100, fuel("input-stream.read", inp, CanonValue.I64(1_600)))
+                assertEquals(HostFuel.CALL + 4_096, fuel("input-stream.skip", inp, CanonValue.I64(-1)))
+                assertEquals(HostFuel.CALL, fuel("input-stream.read", inp, CanonValue.I64(0)))
+
+                feed(m, input, ByteArray(160))
+                // 読み: 出力の許可量（1024）まで頼む → 64、書き: 読めた 160 → 10
+                assertEquals(HostFuel.CALL + 64 + 10, fuel("output-stream.splice", out, inp, CanonValue.I64(4_000)))
+                // 巻き戻したときに持った 32 バイトの続きを書くなら、読みも書きも払わない
+                ctx.withKernelLock { P2.entryLocked<StreamEntry>(ctx, out).pendingSplice = ByteArray(32) }
+                assertEquals(HostFuel.CALL, fuel("output-stream.splice", out, inp, CanonValue.I64(4_000), arrived = true))
+
+                ok(ctx.p2(streams, "[method]output-stream.check-write", out))
+                val data = CanonValue.Bytes(ByteArray(32))
+                assertEquals(HostFuel.CALL + 2, fuel("output-stream.write", out, data))
+                assertEquals(HostFuel.CALL, fuel("output-stream.write", out, data, arrived = true))
+                assertEquals(HostFuel.CALL + 2, fuel("output-stream.blocking-write-and-flush", out, data))
+                assertEquals(HostFuel.CALL, fuel("output-stream.blocking-write-and-flush", out, data, arrived = true))
+                // 0 の並びは、巻き直しでも確保し直すので払う
+                assertEquals(HostFuel.CALL + 2, fuel("output-stream.write-zeroes", out, CanonValue.I64(32)))
+                assertEquals(HostFuel.CALL + 2, fuel("output-stream.write-zeroes", out, CanonValue.I64(32), arrived = true))
+                assertEquals(HostFuel.CALL + 2, fuel("output-stream.blocking-write-zeroes-and-flush", out, CanonValue.I64(32)))
+            }
+            m.stop()
+        }
+    }
+
+    @Test
+    fun `乱数は長さの分を宣言し、上限を超えたら基本料金だけ（#1268）`() {
+        fun cost(iface: String, fn: String, vararg core: Long) = WasiP2Host.interfaces.getValue(iface).functions.getValue(fn).cost.of(core)
+        for ((iface, prefix) in listOf("wasi:random/random" to "get-random", "wasi:random/insecure" to "get-insecure-random")) {
+            assertEquals(listOf(0L, 1L, 1L shl 20, 0L, 0L), listOf(0L, 1L, 1L shl 20, (1L shl 20) + 1, -1L).map { cost(iface, "$prefix-bytes", it, 64) - HostFuel.CALL })
+            assertEquals(HostFuel.CALL + 8, cost(iface, "$prefix-u64"))
+        }
+        assertEquals(HostFuel.CALL + 16, cost("wasi:random/insecure-seed", "insecure-seed", 64))
+        // ほかの関数も、宣言にはどれも基本料金が入る
+        for (i in WasiP2Host.interfaces.values + KibiP2Host.interfaces.values) {
+            for ((name, f) in i.functions) assertTrue(f.cost.of(LongArray(16)) >= HostFuel.CALL, "${i.name}#$name")
+        }
+    }
 
     @Test
     fun `デバイスのfdのstreamは、readとblocking-write-and-flushがnosysで、check-writeはinval（ADR 0054の保つ形。#695）`() = timeout(limit) {
@@ -970,6 +1070,30 @@ class WasiP2StreamTest {
                 // ファイルの descriptor は read-directory できない
                 val file = ok(openAt(ctx, root(ctx), "a"))!!
                 assertEquals("not-directory", errName(ctx.p2(ty, "[method]descriptor.read-directory", file)))
+            }
+            m.stop()
+        }
+    }
+
+    @Test
+    fun `open-atのtruncateは、writeを求めなくても中身を空にし、読み取り専用のマウントではread-only（#1202）`() = timeout(limit) {
+        Harness().use { h ->
+            val m = h.machine(fuelPerTick = 10_000_000)
+            m.vfs.mount(VfsPath.ROOT, TestMemoryFileSystem(), readOnly = false, source = "test:root")
+            val ro = TestMemoryFileSystem()
+            ro.write(ro.createFile(VfsPath.parse("/f")), 0, "hello".toByteArray(), 0, 5)
+            m.vfs.mount(VfsPath.parse("/ro"), ro, readOnly = true, source = "test:ro")
+            val f = m.vfs.open(VfsPath.parse("/f"), OpenOptions(read = true, write = true, create = true))
+            m.vfs.write(f, "hello".toByteArray(), 0, 5)
+            val input = pipe(m)
+            val output = pipe(m)
+            scenario(h, m, input.readEnd, output.writeEnd) { ctx ->
+                val root = root(ctx)
+                val file = ok(openAt(ctx, root, "f", open = arrayOf("truncate")))!!
+                assertEquals(0L, m.vfs.stat(VfsPath.parse("/f")).size)
+                assertEquals("bad-descriptor", errName(ctx.p2(ty, "[method]descriptor.set-size", file, CanonValue.I64(3))), "開いた descriptor では書けない")
+                assertEquals("read-only", errName(openAt(ctx, root, "ro/f", open = arrayOf("truncate"))))
+                assertEquals(5L, m.vfs.stat(VfsPath.parse("/ro/f")).size)
             }
             m.stop()
         }

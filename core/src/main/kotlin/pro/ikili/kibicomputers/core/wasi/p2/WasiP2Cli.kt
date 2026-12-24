@@ -6,11 +6,12 @@ import pro.ikili.kibicomputers.core.kernel.fd.STDOUT
 import pro.ikili.kibicomputers.core.kernel.process.ProcessContext
 import pro.ikili.kibicomputers.core.kernel.tty.Tty
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
+import pro.ikili.kibicomputers.core.runtime.HostCost
+import pro.ikili.kibicomputers.core.runtime.HostFuel
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonType
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonValue
-import pro.ikili.kibicomputers.core.runtime.component.link.HostFunctionBody
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1Basic
-import pro.ikili.kibicomputers.core.wasi.p1.WasiP1Fd
+import pro.ikili.kibicomputers.core.wasi.p2.P2.body
 import java.util.concurrent.ThreadLocalRandom
 
 /**
@@ -30,32 +31,34 @@ import java.util.concurrent.ThreadLocalRandom
  */
 internal object WasiP2Cli {
     /** `get-random-bytes`・`get-insecure-random-bytes` の 1 回の上限（仮の値。確定は #251）。len どおりに返す関数なので、超えたらトラップ */
-    const val MAX_RANDOM_BYTES: Long = 1L shl 20
+    const val MAX_RANDOM_BYTES: Long = WasiP1Basic.MAX_RANDOM_BYTES
 
-    fun functions(t: WasiP2Types): Map<String, Map<String, HostFunctionBody>> {
-        fun body(f: (ProcessContext, List<CanonValue>) -> CanonValue?) = HostFunctionBody { call, args -> f(P2.ctx(call), args) }
+    fun functions(t: WasiP2Types): Map<String, Map<String, P2Function>> {
+        // 乱数の費用: 長さは core の 1 つ目の引数（u64）。上限を超えてトラップするなら基本料金だけ
+        val bytesCost = HostCost.fromArgs { a -> HostFuel.upTo(MAX_RANDOM_BYTES, a[0]) * HostFuel.RANDOM_BYTE }
+        val longCost = HostCost.fixed(Long.SIZE_BYTES * HostFuel.RANDOM_BYTE)
         val datetime = t["wasi:clocks/wall-clock"].type<CanonType.Record>("datetime")
         fun dt(nanos: Long): CanonValue = datetime.value(
             "seconds" to CanonValue.I64(Math.floorDiv(nanos, 1_000_000_000L)),
             "nanoseconds" to CanonValue.I32(Math.floorMod(nanos, 1_000_000_000L).toInt()),
         )
-        val stdio = { fd: Int, input: Boolean -> body { ctx, _ -> stdioStream(ctx, fd, input) } }
-        val terminal = { fd: Int, label: String -> body { ctx, _ -> terminal(ctx, fd, label) } }
+        val stdio = { fd: Int, input: Boolean -> body(HostCost.CALL) { ctx, _ -> stdioStream(ctx, fd, input) } }
+        val terminal = { fd: Int, label: String -> body(HostCost.CALL) { ctx, _ -> terminal(ctx, fd, label) } }
         return mapOf(
             "wasi:cli/environment" to mapOf(
-                "get-environment" to body { ctx, _ ->
+                "get-environment" to body(HostCost.CALL) { ctx, _ ->
                     // ロックの中で取るのは cwd だけ。ctx.env は作った後は変わらないので、並びはロックの外で組み立てる
                     val cwd = initialCwdPath(ctx)
                     CanonValue.Items(
                         WasiP1Basic.p1Environment(ctx.env, cwd).map { (k, v) -> CanonValue.Fields(listOf(CanonValue.str(k), CanonValue.str(v))) },
                     )
                 },
-                "get-arguments" to body { ctx, _ -> CanonValue.Items(ctx.args.map(CanonValue::str)) },
-                "initial-cwd" to body { ctx, _ -> CanonValue.some(CanonValue.str(initialCwd(ctx))) },
+                "get-arguments" to body(HostCost.CALL) { ctx, _ -> CanonValue.Items(ctx.args.map(CanonValue::str)) },
+                "initial-cwd" to body(HostCost.CALL) { ctx, _ -> CanonValue.some(CanonValue.str(initialCwd(ctx))) },
             ),
             "wasi:cli/exit" to mapOf(
-                "exit" to body { _, a -> throw WasiP2Exit(if ((a[0] as CanonValue.Case).index == 0) 0 else 1) },
-                "exit-with-code" to body { _, a -> throw WasiP2Exit((a[0] as CanonValue.I32).value and 0xff) },
+                "exit" to body(HostCost.CALL) { _, a -> throw WasiP2Exit(if ((a[0] as CanonValue.Case).index == 0) 0 else 1) },
+                "exit-with-code" to body(HostCost.CALL) { _, a -> throw WasiP2Exit((a[0] as CanonValue.I32).value and 0xff) },
             ),
             "wasi:cli/stdin" to mapOf("get-stdin" to stdio(STDIN, true)),
             "wasi:cli/stdout" to mapOf("get-stdout" to stdio(STDOUT, false)),
@@ -66,10 +69,10 @@ internal object WasiP2Cli {
             "wasi:cli/terminal-stdout" to mapOf("get-terminal-stdout" to terminal(STDOUT, "terminal-output")),
             "wasi:cli/terminal-stderr" to mapOf("get-terminal-stderr" to terminal(STDERR, "terminal-output")),
             "wasi:clocks/monotonic-clock" to mapOf(
-                "now" to body { ctx, _ -> CanonValue.I64(ctx.monotonicNanos()) },
-                "resolution" to body { _, _ -> CanonValue.I64(WasiP1Basic.CLOCK_RESOLUTION_NANOS) },
-                "subscribe-instant" to body { ctx, a -> WasiP2Io.deadline(ctx, P2.u64(a[0])) },
-                "subscribe-duration" to body { ctx, a ->
+                "now" to body(HostCost.CALL) { ctx, _ -> CanonValue.I64(ctx.monotonicNanos()) },
+                "resolution" to body(HostCost.CALL) { _, _ -> CanonValue.I64(WasiP1Basic.CLOCK_RESOLUTION_NANOS) },
+                "subscribe-instant" to body(HostCost.CALL) { ctx, a -> WasiP2Io.deadline(ctx, P2.u64(a[0])) },
+                "subscribe-duration" to body(HostCost.CALL) { ctx, a ->
                     val now = ctx.monotonicNanos()
                     val d = P2.u64(a[0])
                     // 飽和加算（u64 の大きな値は「来ない」）
@@ -77,19 +80,21 @@ internal object WasiP2Cli {
                 },
             ),
             "wasi:clocks/wall-clock" to mapOf(
-                "now" to body { ctx, _ -> dt(ctx.environment.clock.realtimeNanos()) },
-                "resolution" to body { _, _ -> dt(WasiP1Basic.CLOCK_RESOLUTION_NANOS) },
+                "now" to body(HostCost.CALL) { ctx, _ -> dt(ctx.environment.clock.realtimeNanos()) },
+                "resolution" to body(HostCost.CALL) { _, _ -> dt(WasiP1Basic.CLOCK_RESOLUTION_NANOS) },
             ),
             "wasi:random/random" to mapOf(
-                "get-random-bytes" to body { ctx, a -> CanonValue.Bytes(randomBytes(ctx, P2.u64(a[0]), secure = true)) },
-                "get-random-u64" to body { ctx, _ -> CanonValue.I64(randomLong(ctx)) },
+                "get-random-bytes" to body(bytesCost) { ctx, a -> CanonValue.Bytes(randomBytes(ctx, P2.u64(a[0]), secure = true)) },
+                "get-random-u64" to body(longCost) { ctx, _ -> CanonValue.I64(randomLong(ctx)) },
             ),
             "wasi:random/insecure" to mapOf(
-                "get-insecure-random-bytes" to body { ctx, a -> CanonValue.Bytes(randomBytes(ctx, P2.u64(a[0]), secure = false)) },
-                "get-insecure-random-u64" to body { _, _ -> CanonValue.I64(ThreadLocalRandom.current().nextLong()) },
+                "get-insecure-random-bytes" to body(bytesCost) { ctx, a -> CanonValue.Bytes(randomBytes(ctx, P2.u64(a[0]), secure = false)) },
+                "get-insecure-random-u64" to body(longCost) { _, _ -> CanonValue.I64(ThreadLocalRandom.current().nextLong()) },
             ),
             "wasi:random/insecure-seed" to mapOf(
-                "insecure-seed" to body { ctx, _ -> CanonValue.Fields(listOf(CanonValue.I64(randomLong(ctx)), CanonValue.I64(randomLong(ctx)))) },
+                "insecure-seed" to body(HostCost.fixed(2 * Long.SIZE_BYTES * HostFuel.RANDOM_BYTE)) { ctx, _ ->
+                    CanonValue.Fields(listOf(CanonValue.I64(randomLong(ctx)), CanonValue.I64(randomLong(ctx))))
+                },
             ),
         )
     }
@@ -128,7 +133,6 @@ internal object WasiP2Cli {
         if (len > MAX_RANDOM_BYTES) P2.trap("乱数のバイト数が上限（$MAX_RANDOM_BYTES）を超えた（$len）")
         val out = ByteArray(len.toInt())
         if (secure) ctx.environment.entropy.fill(out) else ThreadLocalRandom.current().nextBytes(out)
-        ctx.chargeFuel(len / WasiP1Fd.BYTES_PER_FUEL)
         return out
     }
 

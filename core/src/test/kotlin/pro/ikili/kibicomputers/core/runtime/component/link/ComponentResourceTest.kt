@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonLimits
@@ -37,9 +38,9 @@ class ComponentResourceTest {
             assertEquals("[resource-drop]thing", call.functionName)
             log.drops += rep
         }
-        val make = HostFunction(fn(listOf(CanonType.U32), CanonType.Own(7))) { _, a -> CanonValue.Handle((a[0] as CanonValue.I32).value) }
-        val peek = HostFunction(fn(listOf(CanonType.Borrow(7)), CanonType.U32)) { _, a -> log.peeks += repOf(a[0]); u32(repOf(a[0])) }
-        val take = HostFunction(fn(listOf(CanonType.Own(7)), CanonType.U32)) { _, a -> log.takes += repOf(a[0]); u32(repOf(a[0])) }
+        val make = HostFunction(fn(listOf(CanonType.U32), CanonType.Own(7)), HostCost.CALL) { _, a -> CanonValue.Handle((a[0] as CanonValue.I32).value) }
+        val peek = HostFunction(fn(listOf(CanonType.Borrow(7)), CanonType.U32), HostCost.CALL) { _, a -> log.peeks += repOf(a[0]); u32(repOf(a[0])) }
+        val take = HostFunction(fn(listOf(CanonType.Own(7)), CanonType.U32), HostCost.CALL) { _, a -> log.takes += repOf(a[0]); u32(repOf(a[0])) }
         return ComponentHost.of(
             host("test:host/res", "make" to make, "peek" to peek, "take" to take, resources = mapOf("thing" to thing)),
             host("test:host/res2", "peek" to peek, resources = mapOf("thing" to thing)),

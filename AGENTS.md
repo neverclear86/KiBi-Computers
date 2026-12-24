@@ -29,6 +29,7 @@ KiBi Computers（MOD ID `kibicomputers`）は、WebAssembly（[Endive](https://g
 | `gradle/zig.properties` | WASM のビルドに使う Zig のバージョンと、配布アーカイブの SHA-256 |
 | `gradle/moonbit.properties` | MoonBit（標準 OS の言語の PoC #32 で使う）の版と、配布アーカイブの SHA-256。MoonBit は CI か `-Pkibi.moonbit=true` のときだけビルドする |
 | `gradle/wasi-sdk.properties` | テストでネイティブの `wasm32-wasip2`・`wasm32-wasip3` のコンポーネントをビルドする wasi-sdk の版と、全 OS 分のアーカイブの SHA-256（#775）。取得したものは `~/.gradle/kibicomputers/wasi-sdk/` に置く |
+| `gradle/wasi-testsuite.properties` | core のテストで動かす WASI p1 の準拠テスト（公開の wasi-testsuite のビルド済み）のコミットと、アーカイブの SHA-256（#1202）。取得したものは `~/.gradle/kibicomputers/wasi-testsuite/` に置く |
 | `gradle/lua.properties` | `lua.wasm` にビルドする Lua のバージョンと、ソースの tar.gz の SHA-256 |
 | `platform-*/gradle.properties` | Minecraft・ローダー・KFF のバージョン |
 | `gradle.properties` | MOD ID、名前、バージョン、グループ |

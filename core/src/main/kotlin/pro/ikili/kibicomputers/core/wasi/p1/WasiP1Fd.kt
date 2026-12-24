@@ -15,6 +15,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.OpenFile
 import pro.ikili.kibicomputers.core.kernel.vfs.Vfs
 import pro.ikili.kibicomputers.core.kernel.vfs.Whence
 import pro.ikili.kibicomputers.core.kernel.vfs.fsError
+import pro.ikili.kibicomputers.core.runtime.HostFuel
 import pro.ikili.kibicomputers.core.runtime.WasmMemory
 
 /**
@@ -28,8 +29,10 @@ import pro.ikili.kibicomputers.core.runtime.WasmMemory
  *   やり直しはもう一度読むだけ。`fd_write` は1バイトも書けないときだけ巻き戻し、少しでも書けたらその数を返す（p1 では一部だけ書いてよく、
  *   wasi-libc は残りを書き直す。途中まで書いた分の状態を持たずに済む）。インスタンスを作っている途中は巻き戻せないので `ctx.block` で待つ。
  *   fd に `NONBLOCK`（[HandleEntry.flags] に p1 の `fdflags` のビットで持つ）があるか、[wait] が [P1Wait.NONE] なら `AGAIN`
- * - 燃料: 呼び出しごとに [CALL_FUEL]、読み書きしたバイト [BYTES_PER_FUEL] ごとに 1、ホストへ書き出した `fd_sync`・`fd_datasync` には
- *   加えて [SYNC_FUEL]（仮の値。確定は #251。#1226）
+ * - 燃料（#1268。仮の値で、確定は #251）: 基本料金と iovec の個数の分は登録の宣言（[WasiP1]）、読み書きの分は、読み書きできた量でなく
+ *   頼まれた量（[MAX_IO_BYTES] で切った合計）を、確保の前に `ctx.hostWork` に足す。終わり・`AGAIN`・エラーでも同じだけ払う。
+ *   巻き戻して待った呼び出しは、起きてやり直すたびに払う（バッファも確保し直すため。64 KiB で待つ読みは、1 回起きるごとに約 4,100）。
+ *   ホストへ書き出した `fd_sync`・`fd_datasync` には加えて [SYNC_FUEL]（#1226）
  */
 internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wait, private val suspend: WasiP1Suspend) {
     /** 1回の読み書きの待ち方 */
@@ -39,7 +42,7 @@ internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wai
 
     /** `fd_read(fd, iovs, iovs_len, nread*)` */
     fun read(memory: WasmMemory, fd: Int, iovs: Int, iovsLen: Int, nreadPtr: Int): Int {
-        val vec = IoVecs.load(memory, iovs, iovsLen) ?: return Errno.FAULT.code
+        val vec = ioVecs(memory, iovs, iovsLen) ?: return Errno.FAULT.code
         if (!P1.inBounds(memory, nreadPtr, 4)) return Errno.FAULT.code
         val buf = ByteArray(vec.total)
         val n = when (val r = readStream(fd, buf)) {
@@ -54,13 +57,12 @@ internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wai
         }
         vec.scatter(memory, buf, n)
         memory.writeI32(nreadPtr, n)
-        chargeBytes(n)
         return 0
     }
 
     /** `fd_write(fd, iovs, iovs_len, nwritten*)`。待つ fd なら、全部書くまで繰り返す */
     fun write(memory: WasmMemory, fd: Int, iovs: Int, iovsLen: Int, nwrittenPtr: Int): Int {
-        val vec = IoVecs.load(memory, iovs, iovsLen) ?: return Errno.FAULT.code
+        val vec = ioVecs(memory, iovs, iovsLen) ?: return Errno.FAULT.code
         if (!P1.inBounds(memory, nwrittenPtr, 4)) return Errno.FAULT.code
         val buf = vec.gather(memory)
         if (buf.isEmpty()) {
@@ -89,13 +91,12 @@ internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wai
             if (style == Style.NONE) break
         }
         memory.writeI32(nwrittenPtr, done)
-        chargeBytes(done)
         return 0
     }
 
     /** `fd_pread(fd, iovs, iovs_len, offset, nread*)`。位置は変えない */
     fun pread(memory: WasmMemory, fd: Int, iovs: Int, iovsLen: Int, offset: Long, nreadPtr: Int): Int {
-        val vec = IoVecs.load(memory, iovs, iovsLen) ?: return Errno.FAULT.code
+        val vec = ioVecs(memory, iovs, iovsLen) ?: return Errno.FAULT.code
         if (!P1.inBounds(memory, nreadPtr, 4)) return Errno.FAULT.code
         if (offset < 0) return Errno.INVAL.code
         val buf = ByteArray(vec.total)
@@ -105,13 +106,12 @@ internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wai
         }
         vec.scatter(memory, buf, n)
         memory.writeI32(nreadPtr, n)
-        chargeBytes(n)
         return 0
     }
 
     /** `fd_pwrite(fd, iovs, iovs_len, offset, nwritten*)`。位置は変えない（追記の fd でも [offset] に書く） */
     fun pwrite(memory: WasmMemory, fd: Int, iovs: Int, iovsLen: Int, offset: Long, nwrittenPtr: Int): Int {
-        val vec = IoVecs.load(memory, iovs, iovsLen) ?: return Errno.FAULT.code
+        val vec = ioVecs(memory, iovs, iovsLen) ?: return Errno.FAULT.code
         if (!P1.inBounds(memory, nwrittenPtr, 4)) return Errno.FAULT.code
         if (offset < 0) return Errno.INVAL.code
         val buf = vec.gather(memory)
@@ -120,7 +120,6 @@ internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wai
             ctx.vfs.pwrite(file(obj), offset, buf, 0, buf.size)
         }
         memory.writeI32(nwrittenPtr, n)
-        chargeBytes(n)
         return 0
     }
 
@@ -171,7 +170,7 @@ internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wai
     /** `fd_close(fd)` */
     fun close(fd: Int): Int = ctx.withKernelLock { errno { table().close(fd) } }
 
-    /** `fd_renumber(from, to)`。[to] が開いていなければ、そこへ移す（カーネルの `FdTable.renumber` と同じ） */
+    /** `fd_renumber(from, to)`。[to] が開いていなければ `BADF`（カーネルの `FdTable.renumber` と同じ。ADR 1202） */
     fun renumber(from: Int, to: Int): Int = ctx.withKernelLock { errno { table().renumber(from, to) } }
 
     // ---- 属性 ----
@@ -280,8 +279,7 @@ internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wai
     fun sync(fd: Int): Int {
         unlocked(fd) { _, obj ->
             if (obj !is OpenFile) fsError(Errno.INVAL)
-            // ホストの fsync をしたときだけ重い燃料を引く。リースのロックを放した後（Vfs.sync から戻った後）に引く（#1226）
-            if (ctx.vfs.sync(obj)) ctx.chargeFuel(SYNC_FUEL)
+            sync(ctx, obj)
         }
         return 0
     }
@@ -329,11 +327,12 @@ internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wai
                 out.write(name)
             }
         }
+        val used = minOf(out.size().toLong(), cap).toInt()
+        // 1 回の上限はない（部分で返すと、呼び手は一覧の終わりと読む）。列挙そのものの費用は #1280
+        ctx.hostWork.add(HostFuel.bytes(used))
         val bytes = out.toByteArray()
-        val used = minOf(bytes.size.toLong(), cap).toInt()
         memory.write(bufPtr, bytes, 0, used)
         memory.writeI32(bufusedPtr, used)
-        chargeBytes(used)
         return 0
     }
 
@@ -453,9 +452,9 @@ internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wai
         e.errno.code
     }
 
-    private fun chargeBytes(n: Int) {
-        if (n > 0) ctx.chargeFuel(n.toLong() / BYTES_PER_FUEL)
-    }
+    /** 並びを読み（[IoVecs.load]）、頼まれたバイト数の燃料を足す（読み書きのバッファの確保より前） */
+    private fun ioVecs(memory: WasmMemory, iovs: Int, iovsLen: Int): IoVecs? =
+        IoVecs.load(memory, iovs, iovsLen)?.also { ctx.hostWork.add(HostFuel.bytes(it.total)) }
 
     /** iovec の並び。範囲を確かめた後のもの */
     private class IoVecs(private val addrs: IntArray, private val lens: IntArray, val total: Int) {
@@ -482,9 +481,13 @@ internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wai
         }
 
         companion object {
-            /** 並びを読み、範囲を確かめる。範囲外なら `null`。合わせて [MAX_IO_BYTES] を超える分は切る */
+            /**
+             * 並びを読み、範囲を確かめる。範囲外なら `null`。合わせて [MAX_IO_BYTES] を超える分は切る。
+             * [MAX_IOVECS] 個を超えたら、番地を見ずに `INVAL`（`poll_oneoff` と同じ順）
+             */
             fun load(memory: WasmMemory, iovs: Int, iovsLen: Int): IoVecs? {
                 val count = P1.u32(iovsLen.toLong())
+                if (count > MAX_IOVECS) fsError(Errno.INVAL, "iovec は $MAX_IOVECS 個まで（$count）")
                 if (!P1.inBounds(memory, iovs, count * P1.IOVEC_SIZE)) return null
                 val addrs = ArrayList<Int>()
                 val lens = ArrayList<Int>()
@@ -507,23 +510,34 @@ internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wai
 
     companion object {
         /** 1回の読み書きの上限（バイト）。超える分は読み書きしない（POSIX と同じく、一部だけの読み書きになる） */
-        const val MAX_IO_BYTES: Long = 1L shl 20
+        const val MAX_IO_BYTES: Long = 64L * 1024
 
-        /** 呼び出し1回の燃料（仮の値。確定は #251） */
-        const val CALL_FUEL: Long = 100
-
-        /** 燃料 1 あたりの読み書きのバイト数（仮の値。確定は #251） */
-        const val BYTES_PER_FUEL: Long = 64
+        /** 1回の読み書きの iovec の個数の上限（Linux の `IOV_MAX` と同じ）。超えたら `INVAL` */
+        const val MAX_IOVECS: Long = 1024
 
         /**
          * ホストの記憶装置へ書き出した sync（`fd_sync`・`fd_datasync`、p2 の `descriptor.sync`・`sync-data`）に、
-         * [CALL_FUEL] に加えて引く燃料（仮の値。確定は #251。#1226）。
+         * 基本料金（[HostFuel.CALL]）に加えて払う燃料（仮の値。確定は #251。#1226）。
          *
          * 既定の CPU は 1 tick に約 2 ms 相当の 1,000,000 燃料（1 燃料はおよそ 2 ns）なので、250,000 は約 0.5 ms 相当で、
          * SSD の fsync（0.2〜数 ms）と同じ桁にした。既定の CPU で 1 tick に 4 回、最上位（4,000,000）で 16 回までになる。
          * ホストへ書き出さないもの（`/tmp`・同梱イメージ・ディレクトリ）には引かない（ADR 1199 の項目 6）
          */
         const val SYNC_FUEL: Long = 250_000
+
+        /**
+         * [file] を書き出し、ホストの fsync をしたときだけ [SYNC_FUEL] を足す（p1 の `fd_sync` と p2 の `descriptor.sync`。#1226）。
+         * fsync が失敗しても（`IO`）、ホストの仕事はしているので足す（#1268）
+         */
+        fun sync(ctx: ProcessContext, file: OpenFile) {
+            val synced = try {
+                ctx.vfs.sync(file)
+            } catch (e: FsException) {
+                if (e.errno == Errno.IO) ctx.hostWork.add(SYNC_FUEL)
+                throw e
+            }
+            if (synced) ctx.hostWork.add(SYNC_FUEL)
+        }
 
         private fun putI64(b: ByteArray, at: Int, v: Long) = P1.putI64(b, at, v)
 

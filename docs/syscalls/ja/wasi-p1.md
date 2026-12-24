@@ -41,7 +41,7 @@ KiBi Computers は WASI p1（モジュール名 `wasi_snapshot_preview1`）を�
 | `fd_pwrite` | 対応 | 位置を変えません。ストリームは `SPIPE` |
 | `fd_read` | 対応 | 止まりうる。[読み書き](#読み書き) |
 | `fd_readdir` | 対応 | [ディレクトリの読み出し](#ディレクトリの読み出し) |
-| `fd_renumber` | 対応 | 移す先は閉じていてもかまいません（範囲内なら） |
+| `fd_renumber` | 対応 | 移す先も開いている必要があります。閉じているか範囲外なら `BADF` で、何も変えません |
 | `fd_seek` | 対応 | ストリームは `SPIPE`、ディレクトリは `ISDIR`、知らない whence は `INVAL` |
 | `fd_sync` | 対応 | ストリームは `INVAL` |
 | `fd_tell` | 対応 | ストリームは `SPIPE` |
@@ -59,7 +59,7 @@ KiBi Computers は WASI p1（モジュール名 `wasi_snapshot_preview1`）を�
 | `poll_oneoff` | 対応 | 止まりうる。[poll_oneoff](#poll_oneoff) |
 | `proc_exit` | 対応 | モジュールの start 関数の中で呼ぶと、異常終了（crashed）になります |
 | `proc_raise` | `NOSYS` | p1 でも非推奨のため実装しません |
-| `random_get` | 対応 | マシンの環境の乱数の元で埋めます |
+| `random_get` | 対応 | マシンの環境の乱数の元で埋めます。1 回に 1 MiB までで、超えると何も書かずに `INVAL` です |
 | `sched_yield` | 対応 | すぐに 0 を返します。CPU の割り当ては燃料で決まるので、譲る効果はありません |
 | `sock_accept` | `NOSYS` | ソケットは未実装（[#76](https://github.com/neverclear86/KiBi-Computers/issues/76)） |
 | `sock_recv` | `NOSYS` | 同上 |
@@ -110,7 +110,9 @@ KiBi Computers は WASI p1（モジュール名 `wasi_snapshot_preview1`）を�
 
 ### 読み書き
 
-- `fd_read`・`fd_write` は、iovec をまとめて1回の読み書きにします。1回に扱うのは合わせて 1 MiB までで、それを超える分は一部だけの読み書きになります
+- `fd_read`・`fd_write` は、iovec をまとめて1回の読み書きにします。1回に扱うのは合わせて 64 KiB までで、それを超える分は一部だけの読み書きになります（`fd_pread`・`fd_pwrite` も同じ）。残りは、返った数だけ進めて繰り返してください（wasi-libc の stdio は自分で繰り返します）
+- iovec は1回に 1,024 個までです。超えると、番地を見ずに `INVAL` です
+- `/dev/random`・`/dev/urandom` の読みは、1回に 256 バイトまでの一部だけの読みです
 - 待つ fd では、読みは少しでも読めるまで、書きは書けるまで待ちます。ストリームへの書きは、少しでも書けたらその数を返すことがあります（一部だけの書き込み。wasi-libc は残りを書き直します）
 - `NONBLOCK` の fd で何もできなければ `AGAIN` です。**`NONBLOCK` は fd ごとの属性**で、POSIX と違い、複製した fd とは共有しません
 - 読みの終わり（EOF）は 0 バイトです
@@ -129,7 +131,7 @@ KiBi Computers は WASI p1（モジュール名 `wasi_snapshot_preview1`）を�
 - 基点の fd が開いていなければ `BADF`、ディレクトリでなければ `NOTDIR`
 - リンクはありません。`lookupflags` の `SYMLINK_FOLLOW` は受け取って無視し、知らないビットは `INVAL` です
 - 末尾の `/` は「ディレクトリでなければ `NOTDIR`」の意味です
-- `path_open`: `oflags` の `CREAT`・`DIRECTORY`・`EXCL`・`TRUNC` を使います。`rights_base` は `FD_READ`（読む）と `FD_WRITE`（書く）だけを見ます。`fdflags` の `APPEND`・`NONBLOCK` を使い、`DSYNC`・`RSYNC`・`SYNC` は `NOTSUP`、知らないビットは `INVAL`。fd の表が満杯なら、開く前に `MFILE`（`TRUNC` で中身を消してから失敗することはありません）
+- `path_open`: `oflags` の `CREAT`・`DIRECTORY`・`EXCL`・`TRUNC` を使います。`rights_base` は `FD_READ`（読む）と `FD_WRITE`（書く）だけを見ます。`TRUNC` は `FD_WRITE` がなくても中身を空にします（開いた fd では書けません。読み取り専用のマウントは `ROFS`）。`APPEND` に `FD_WRITE` がなければ `INVAL` です。`fdflags` の `APPEND`・`NONBLOCK` を使い、`DSYNC`・`RSYNC`・`SYNC` は `NOTSUP`、知らないビットは `INVAL`。fd の表が満杯なら、開く前に `MFILE`（`TRUNC` で中身を消してから失敗することはありません）
 
 ## poll_oneoff
 
@@ -192,4 +194,4 @@ p1 には作業ディレクトリ（cwd）を読み書きする関数があり�
 
 ## 燃料
 
-システムコールの呼び出しは、1回ごとに燃料を少し使います。読み書きしたバイト数、取り出したイベントの数、一覧の件数、ディスクのマウントなど、仕事の量に比例して加わる分もあります。量はすべて仮の値で、正式版の前に決めます（[#251](https://github.com/neverclear86/KiBi-Computers/issues/251)）。
+システムコールの呼び出しは、1回ごとに燃料を少し使います。読み書きしたバイト数、取り出したイベントの数、一覧の件数、ディスクのマウントなど、仕事の量に比例して加わる分もあります。読み書きの分は、読み書きできた数でなく**頼んだ数**（バッファの大きさと iovec の個数）で決まり、ファイルの終わり・`AGAIN`・エラーでも同じだけかかります。小さな読みを待つのに、大きなバッファを渡さないでください。`poll_oneoff` の購読と `kibi:*` の引数の文字列・list も、渡した数とバイト数に比例して加わります。重いシステムコールで燃料が足りなくなると、足りない分は借りになり、その後の計算かシステムコールの前に、補充を待ちます。異常終了しても、使った分はマシンの燃料から引きます。量はすべて仮の値で、正式版の前に決めます（[#251](https://github.com/neverclear86/KiBi-Computers/issues/251)）。

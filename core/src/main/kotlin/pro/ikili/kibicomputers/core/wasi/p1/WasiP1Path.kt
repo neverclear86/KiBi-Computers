@@ -21,7 +21,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmMemory
  * - 末尾の `/` は「ディレクトリでなければ `NOTDIR`」
  * - `lookupflags` の `SYMLINK_FOLLOW` は受け取って無視する（シンボリックリンクはない。ADR 0051）。知らないビットは `INVAL`
  * - 基点の fd の解決はカーネルロックの中、VFS の操作はロックの外（#52。ADR 0052）
- * - 失敗は `FsException` の errno（[WasiP1.register] が errno にする）。燃料は呼び出しごとの `CALL_FUEL` だけ（仮。確定は #251）
+ * - 失敗は `FsException` の errno（[WasiP1.register] が errno にする）。燃料は基本料金だけ（仮。確定は #251。パスの深さの費用は #1280）
  */
 internal class WasiP1Path(private val ctx: ProcessContext) {
     /** `path_create_directory(fd, path, path_len)`。最後の名前が `.`・`..` なら `EXIST` */
@@ -101,7 +101,7 @@ internal class WasiP1Path(private val ctx: ProcessContext) {
     /**
      * `path_open(fd, dirflags, path, path_len, oflags, rights_base, rights_inheriting, fdflags, fd*)`。
      *
-     * - `oflags` → `OpenOptions` の `create`・`directory`・`exclusive`・`truncate`
+     * - `oflags` → `OpenOptions` の `create`・`directory`・`exclusive`・`truncate`（`TRUNC` は `FD_WRITE` がなくても中身を空にする。ADR 1202）
      * - `rights_base` の `FD_READ` → 読む、`FD_WRITE` → 書く。ほかの権利と `rights_inheriting` は見ない（ADR 0070）
      * - `fdflags`: `APPEND` → 追記、`NONBLOCK` → fd のフラグ。`DSYNC`・`RSYNC`・`SYNC` は `NOTSUP`、知らないビットは `INVAL`
      * - fd 表が満杯なら、開く前に `MFILE`（`O_TRUNC` で中身を消してから失敗しないように）

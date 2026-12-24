@@ -27,6 +27,7 @@ import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import pro.ikili.kibicomputers.core.runtime.FakeModule
 import pro.ikili.kibicomputers.core.runtime.FakeInstance
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
 import pro.ikili.kibicomputers.core.runtime.WasmValueType
 import java.time.Duration
@@ -416,7 +417,7 @@ class StackExhaustionLockTest {
                         "env",
                         "g",
                         i64ToVoid,
-                        ctx.hostFunction { c, caller, args ->
+                        ctx.hostFunction(HostCost.exactForTest(0)) { c, caller, args ->
                             c.callGuest { recurse(FakeContext(caller as FakeInstance), pattern, args[0].toInt() + 1) }
                             LongArray(0)
                         },

@@ -3,6 +3,7 @@ package pro.ikili.kibicomputers.core.wasi.p1
 import pro.ikili.kibicomputers.core.kernel.process.ProcessContext
 import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
+import pro.ikili.kibicomputers.core.runtime.HostFuel
 import pro.ikili.kibicomputers.core.runtime.WasmMemory
 
 /**
@@ -62,6 +63,7 @@ internal class WasiP1Basic(private val ctx: ProcessContext) {
     private fun stringsGet(memory: WasmMemory, strings: List<ByteArray>, listPtr: Int, bufPtr: Int): Int {
         val total = bufSize(strings)
         if (!P1.inBounds(memory, listPtr, strings.size * 4L) || !P1.inBounds(memory, bufPtr, total)) return Errno.FAULT.code
+        ctx.hostWork.add(HostFuel.bytes(total))
         val buf = ByteArray(total.toInt())
         var at = 0
         strings.forEachIndexed { i, s ->
@@ -70,7 +72,6 @@ internal class WasiP1Basic(private val ctx: ProcessContext) {
             at += s.size + 1
         }
         memory.write(bufPtr, buf)
-        ctx.chargeFuel(total / WasiP1Fd.BYTES_PER_FUEL)
         return 0
     }
 
@@ -104,9 +105,13 @@ internal class WasiP1Basic(private val ctx: ProcessContext) {
 
     // ---- 乱数 ----
 
-    /** `random_get(buf*, buf_len)`。環境の乱数の元（`EntropySource`）で埋める */
+    /**
+     * `random_get(buf*, buf_len)`。環境の乱数の元（`EntropySource`）で埋める。部分では返せない関数なので、[MAX_RANDOM_BYTES] を超えたら
+     * 番地を見ずに `INVAL`。長さの分の燃料は登録の宣言が払う（[WasiP1]）
+     */
     fun randomGet(memory: WasmMemory, bufPtr: Int, length: Int): Int {
         val len = P1.u32(length.toLong())
+        if (len > MAX_RANDOM_BYTES) return Errno.INVAL.code
         if (!P1.inBounds(memory, bufPtr, len)) return Errno.FAULT.code
         val chunk = ByteArray(minOf(len, RANDOM_CHUNK.toLong()).toInt())
         var done = 0L
@@ -117,7 +122,6 @@ internal class WasiP1Basic(private val ctx: ProcessContext) {
             memory.write((P1.u32(bufPtr.toLong()) + done).toInt(), part, 0, n)
             done += n
         }
-        ctx.chargeFuel(len / WasiP1Fd.BYTES_PER_FUEL)
         return 0
     }
 
@@ -153,6 +157,9 @@ internal class WasiP1Basic(private val ctx: ProcessContext) {
 
         /** 時計の分解能（ナノ秒） */
         const val CLOCK_RESOLUTION_NANOS: Long = 1_000
+
+        /** 乱数の 1 回の上限（バイト。p1 の `random_get` と p2 の `get-*-random-bytes`。#1268） */
+        const val MAX_RANDOM_BYTES: Long = 1L shl 20
 
         /** `random_get` で一度に埋める大きさ */
         private const val RANDOM_CHUNK: Int = 64 * 1024

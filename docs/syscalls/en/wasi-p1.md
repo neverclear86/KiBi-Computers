@@ -41,7 +41,7 @@ KiBi Computers provides WASI p1 (module name `wasi_snapshot_preview1`) with the 
 | `fd_pwrite` | Yes | Does not move the position. Streams return `SPIPE` |
 | `fd_read` | Yes | May block. [Reading and writing](#reading-and-writing) |
 | `fd_readdir` | Yes | [Reading directories](#reading-directories) |
-| `fd_renumber` | Yes | The target may be closed (as long as it is in range) |
+| `fd_renumber` | Yes | The target must be open too. If it is closed or out of range, returns `BADF` and changes nothing |
 | `fd_seek` | Yes | Streams return `SPIPE`, directories `ISDIR`, an unknown whence `INVAL` |
 | `fd_sync` | Yes | Streams return `INVAL` |
 | `fd_tell` | Yes | Streams return `SPIPE` |
@@ -59,7 +59,7 @@ KiBi Computers provides WASI p1 (module name `wasi_snapshot_preview1`) with the 
 | `poll_oneoff` | Yes | May block. [poll_oneoff](#poll_oneoff) |
 | `proc_exit` | Yes | Calling it inside the module's start function makes the process end as crashed |
 | `proc_raise` | `NOSYS` | Deprecated even in p1, so it is not implemented |
-| `random_get` | Yes | Filled from the machine environment's entropy source |
+| `random_get` | Yes | Filled from the machine environment's entropy source. At most 1 MiB per call; more returns `INVAL` without writing anything |
 | `sched_yield` | Yes | Returns 0 at once. CPU time is assigned by fuel, so yielding has no effect |
 | `sock_accept` | `NOSYS` | Sockets are not implemented ([#76](https://github.com/neverclear86/KiBi-Computers/issues/76)) |
 | `sock_recv` | `NOSYS` | Same as above |
@@ -110,7 +110,9 @@ An executable that is not a regular file returns `ACCES`; one that is too large 
 
 ### Reading and writing
 
-- `fd_read` and `fd_write` combine the iovecs into one read or write. One call handles at most 1 MiB in total; anything beyond that is a partial read or write
+- `fd_read` and `fd_write` combine the iovecs into one read or write. One call handles at most 64 KiB in total; anything beyond that is a partial read or write (`fd_pread` and `fd_pwrite` too). Advance by the returned count and call again for the rest (wasi-libc's stdio does this for you)
+- One call takes at most 1,024 iovecs. More returns `INVAL` without looking at the addresses
+- Reading `/dev/random` or `/dev/urandom` is a partial read of at most 256 bytes per call
 - On a blocking fd, a read waits until at least some data is available, and a write waits until it can write. A write to a stream may return as soon as some bytes are written (a partial write; wasi-libc writes the rest again)
 - On a `NONBLOCK` fd, if nothing can be done, the call returns `AGAIN`. **`NONBLOCK` is a per-fd attribute**: unlike POSIX, it is not shared with duplicated fds
 - End of file is a 0-byte read
@@ -129,7 +131,7 @@ An executable that is not a regular file returns `ACCES`; one that is too large 
 - If the base fd is not open, `BADF`; if it is not a directory, `NOTDIR`
 - There are no links. The `SYMLINK_FOLLOW` bit of `lookupflags` is accepted and ignored; unknown bits return `INVAL`
 - A trailing `/` means "`NOTDIR` if it is not a directory"
-- `path_open`: `oflags` uses `CREAT`, `DIRECTORY`, `EXCL`, and `TRUNC`. `rights_base` is looked at only for `FD_READ` (read) and `FD_WRITE` (write). `fdflags` uses `APPEND` and `NONBLOCK`; `DSYNC`, `RSYNC`, and `SYNC` return `NOTSUP`, unknown bits `INVAL`. If the fd table is full, `MFILE` is returned before opening (so `TRUNC` never empties a file and then fails)
+- `path_open`: `oflags` uses `CREAT`, `DIRECTORY`, `EXCL`, and `TRUNC`. `rights_base` is looked at only for `FD_READ` (read) and `FD_WRITE` (write). `TRUNC` empties the file even without `FD_WRITE` (the opened fd still cannot write; a read-only mount returns `ROFS`). `APPEND` without `FD_WRITE` returns `INVAL`. `fdflags` uses `APPEND` and `NONBLOCK`; `DSYNC`, `RSYNC`, and `SYNC` return `NOTSUP`, unknown bits `INVAL`. If the fd table is full, `MFILE` is returned before opening (so `TRUNC` never empties a file and then fails)
 
 ## poll_oneoff
 
@@ -192,4 +194,4 @@ The functions that may block are the ones in the table of [Imports that may bloc
 
 ## Fuel
 
-Each system call uses a little fuel. Some calls use more in proportion to the work: bytes read or written, events taken, entries listed, mounting a disk, and so on. All amounts are provisional and will be set before the first release ([#251](https://github.com/neverclear86/KiBi-Computers/issues/251)).
+Each system call uses a little fuel. Some calls use more in proportion to the work: bytes read or written, events taken, entries listed, mounting a disk, and so on. For reads and writes, the amount depends on **what you ask for** (the buffer size and the number of iovecs), not on what was transferred: end of file, `AGAIN` and errors cost the same. Do not pass a large buffer to wait for a small read. Subscriptions of `poll_oneoff` and the strings and lists passed to `kibi:*` functions also cost in proportion to their count and size. When a heavy system call needs more fuel than you have, the rest becomes a debt: the process waits for a refill before it goes on computing or makes another system call. The fuel is taken from the machine even if the process then crashes. All amounts are provisional and will be set before the first release ([#251](https://github.com/neverclear86/KiBi-Computers/issues/251)).

@@ -79,8 +79,47 @@ class VfsTest {
         assertEquals(0, vfs.stat(p("/log")).size)
         vfs.setSize(f, 3)
         assertEquals(3, vfs.stat(f).size)
-        assertErrno(Errno.INVAL) { vfs.open(p("/log"), OpenOptions(truncate = true)) }
         assertErrno(Errno.INVAL) { vfs.open(p("/log"), OpenOptions(append = true)) }
+    }
+
+    @Test
+    fun `書く権利なしのO_TRUNCは中身を空にし、開いたファイルには書けない（#1202）`() {
+        val (vfs, _) = vfsWithRoot()
+        for (read in listOf(true, false)) {
+            vfs.writeText("/f", "hello")
+            val f = vfs.open(p("/f"), OpenOptions(read = read, truncate = true))
+            assertEquals(0, vfs.stat(p("/f")).size)
+            assertErrno(Errno.BADF) { vfs.write(f, ByteArray(1), 0, 1) }
+            assertErrno(Errno.BADF) { vfs.setSize(f, 3) }
+        }
+        // O_CREAT と一緒なら、あるファイルは空になり、ないファイルは作られる
+        val orCreate = OpenOptions(truncate = true, create = true)
+        vfs.writeText("/f", "hello")
+        vfs.open(p("/f"), orCreate)
+        assertEquals(0, vfs.stat(p("/f")).size)
+        val made = vfs.open(p("/new"), orCreate)
+        assertEquals(0, vfs.stat(p("/new")).size)
+        assertErrno(Errno.BADF) { vfs.write(made, ByteArray(1), 0, 1) }
+        // 追記は、一緒でも書く権利が要る。断ったら中身は残る
+        vfs.writeText("/f", "hello")
+        assertErrno(Errno.INVAL) { vfs.open(p("/f"), OpenOptions(truncate = true, append = true)) }
+        assertErrno(Errno.EXIST) { vfs.open(p("/f"), orCreate.copy(exclusive = true)) }
+        assertEquals("hello", vfs.readText("/f"))
+        vfs.createDirectory(p("/dir"))
+        assertErrno(Errno.ISDIR) { vfs.open(p("/dir"), OpenOptions(truncate = true)) }
+    }
+
+    @Test
+    fun `読み取り専用のマウントでは、書く権利なしのO_TRUNCもROFSで中身が残る（#1202）`() {
+        val (vfs, _) = vfsWithRoot()
+        // FS 自身は書けて、マウントだけが読み取り専用（FS の setSize は断らない）
+        val fs = TestMemoryFileSystem()
+        val node = fs.createFile(p("/f"))
+        fs.write(node, 0, "hello".toByteArray(), 0, 5)
+        vfs.mount(p("/ro"), fs, readOnly = true, source = "disk:ro")
+        assertErrno(Errno.ROFS) { vfs.open(p("/ro/f"), OpenOptions(truncate = true)) }
+        assertErrno(Errno.ROFS) { vfs.open(p("/ro/f"), OpenOptions(truncate = true, create = true)) }
+        assertEquals("hello", vfs.readText("/ro/f"))
     }
 
     @Test
