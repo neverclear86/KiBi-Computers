@@ -125,7 +125,7 @@ class ScreenDeviceDisplayTest {
             manager.tickUntil({ "出力が出ない: ${synchronized(written) { written.toString(Charsets.UTF_8) }}" }) {
                 synchronized(written) { written.toString(Charsets.UTF_8).contains("m100") }
             }
-            // プログラムの出力は、tick を回すスレッドでは書かない（キー入力のエコーは、入力したスレッドで書く）
+            // プログラムの出力は、tick を回すスレッドでは書かない（tick を回すスレッドが書くのは、キー入力のエコー。#1270）
             val fromTick = synchronized(writes) { writes.filter { it.first === Thread.currentThread() && it.second.contains("m5") } }
             assertTrue(fromTick.isEmpty(), "tick を回すスレッドで書いた出力: $fromTick")
         }

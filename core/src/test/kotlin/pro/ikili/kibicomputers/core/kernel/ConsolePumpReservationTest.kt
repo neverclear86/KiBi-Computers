@@ -131,7 +131,7 @@ internal class ConsolePumpReservationTest {
      * 尽きて終わった後に、予約が 0 に戻り、メインスレッドが TTY の出力を配る（表示が止まらない）。配るのは 2 つの道で確かめる:
      * - 尽きる前に TTY に積んだ [payload]: プロセスが終わったときのカーネルのメッセージ（`kibi: ... crashed: ...`）の前に、
      *   メインスレッドが目印までを取り出す（`drainTtyBefore`。予約を見ない）ので、予約が残っていても通る
-     * - 尽きて終わった後に TTY へ積んだ出力（キー入力のエコーなど、書き手のいない出力）: `drainStaleConsoleOutput` の道。
+     * - 尽きて終わった後に TTY へ積んだ出力（キー入力のエコーなど、書き手のいない出力）: `drainUnreservedConsoleOutput` の道。
      *   予約が残っていると、この道は TTY の出力を取り出さない（#419）ので、予約が戻ったかをここで見分けられる（#890 の症状）
      */
     private fun Rig.assertCrashedAndDrained(rt: ProcessRuntime) {
@@ -145,7 +145,7 @@ internal class ConsolePumpReservationTest {
         }
         assertEquals(0, sink.written.get(), "プロセスのスレッドが書いた（窓を突けていない）")
         assertEquals(MachineState.RUNNING, m.state)
-        // 書き手のいない出力は、メインスレッドが drainStaleConsoleOutput で配る
+        // 書き手のいない出力は、メインスレッドが drainUnreservedConsoleOutput で配る
         val echo = "echo890"
         assertEquals(echo.length, m.offerConsoleInput(echo.toByteArray()))
         eventually(10_000, "書き手のいない出力をメインスレッドが配らない（${outputAvailable()} バイト、配った分: ${host.console}）") {
@@ -269,7 +269,7 @@ internal class ConsolePumpReservationTest {
             r.m.consoleSink = null
             r.assertReleasedWhileAlive(underKernelLock = false) {
                 r.assertMainThreadDrains(String(payload, Charsets.UTF_8))
-                // 生きている間に画面をつなぐ。書き手のいない出力は drainStaleConsoleOutput が配る（予約が残っていると配らない）
+                // 生きている間に画面をつなぐ。書き手のいない出力は drainUnreservedConsoleOutput が配る（予約が残っていると配らない）
                 r.m.consoleSink = r.sink
                 val echo = "echo890-nosink"
                 assertEquals(echo.length, r.m.offerConsoleInput(echo.toByteArray()))
@@ -282,7 +282,7 @@ internal class ConsolePumpReservationTest {
     fun `カーネルロックを持ったまま流して書かずに戻っても、生きている間に予約は0に戻り、残りを配る`() = timeout(limit) {
         rig { r ->
             r.assertReleasedWhileAlive(underKernelLock = true) {
-                // 書く先があるので、メインスレッドは drainStaleConsoleOutput で取り出す（予約が残っていると取り出さない）
+                // 書く先があるので、メインスレッドは drainUnreservedConsoleOutput で取り出す（予約が残っていると取り出さない）
                 r.assertMainThreadDrains(String(payload, Charsets.UTF_8))
                 val echo = "echo890-locked"
                 assertEquals(echo.length, r.m.offerConsoleInput(echo.toByteArray()))

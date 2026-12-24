@@ -84,6 +84,21 @@ class TerminalScrollBudgetTest {
     }
 
     @Test
+    fun `折り返し続ける長い行でも、超えるのは1回の操作の分まで`() {
+        // 折り返しのたびに、前の行のスクロールを書いた直後に次のスクロールを溜める。溜めた分も上限に数える（#1270）
+        val input = "x".repeat(20_000).encodeToByteArray()
+        for (budget in listOf(1L, 100L, 8_100L, 8_200L, 16_400L, 64_000L)) {
+            val t = AnsiTerminal(TextBuffer(160, 50), 256)
+            t.write("\u001b[50;1H")
+            var offset = 0
+            while (offset < input.size) {
+                offset += t.write(input, offset, input.size - offset, budget)
+                assertTrue(t.cost <= budget + 160 * 50 + 160, "budget $budget: cost ${t.cost}")
+            }
+        }
+    }
+
+    @Test
     fun `1行送りの連打は上限で止まる`() {
         val t = AnsiTerminal(TextBuffer(160, 50), 256)
         // カーソルを最後の行に置き、LF のたびにスクロールさせる

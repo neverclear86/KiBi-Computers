@@ -99,7 +99,7 @@
 
 - tick ごとの処理・タイマー・状態を足さない。かかるのは打った分だけの `KernelEvent` の確保とカーネルロックの短い取得で、量は既存の `KeyboardInputBudget`（プレイヤーとキーボードの組ごと）とキューの上限で抑えられている
 - 1件の footprint は、押下がおよそ 359 + キー名のバイト数、離しがおよそ 328 + キー名のバイト数。マシン全体の上限（256 KiB）で約 700 件。越えたら既存の `dropped` で済む
-- `input` が呼ばれるのはサーバーのメインスレッドだけ。`Machine.postEvent` はカーネルロックを短く取るだけで、同じ `input` の中の `offerConsoleInput`・`pumpConsole` とはまとめない（ロックの順の新しい危険を作らない）
+- `input` が呼ばれるのはサーバーのメインスレッドだけ。`Machine.postEvent` はカーネルロックを短く取るだけで、同じ `input` の中の `offerConsoleInput` とはまとめない（ロックの順の新しい危険を作らない。前はこの後に `pumpConsole` も呼んでいたが、#1270 で消した。ADR 0355）
 - 保存形式・WIT の型は変えない（`KernelEvent` は汎用の型で保存される。`events.wit` は doc コメントだけ足した）
 
 ## 確かめ方
