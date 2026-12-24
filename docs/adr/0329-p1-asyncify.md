@@ -8,6 +8,7 @@
 - 追記（#1262）: 変換が意味を変えないことの確かめ方（比較器・仕様テスト・版の上げ忘れの検査）の今の決まりは `docs/design/stage1-basic-os.md` の決定 2「T2 の確かめ方」
 - 追記（#1271）: Endive を 1.3.1 に上げ、`none` の部分型の扱いが直ったので、下の「追記（#942）」の `valTypeMatches` は消した。今の決まりは `docs/design/stage1-basic-os.md` の 3.10 節
 - 追記（#1272）: WasmGC・型付き関数参照を使うモジュールは読み込みで断るので、下の追記のうち、GC の型と命令、具体的な型への参照と null を許さない参照型を書く形、`call_ref` は、`exec` からは届かない。参照の退避のうち、funcref・externref・exnref のローカルとスタックの値の退避（#1059 の `kibi.async_push_ref`、#1090 の `kibi.async_push_func`、#1092 の死んでいる参照を null にする、#1174 の `kibi.async_push_exn`）と、`ref.func` の値を待ち点をまたいで `(ref null $t)` の一時ローカルに移して `ref.as_non_null` で戻す形（#1059）は、今も `exec` から届く（型付き参照のコードを消すときは残す）。今の決まりは設計書（`docs/design/stage1-basic-os.md`）の決定 2
+- 追記（#1279）: 退避した値の上限を超えたときの文と、巻き戻し・巻き直しの費用（値の単価、入出力の待ちでも引くこと、1 回の上限）は改めた。今の決まりは設計書（`docs/design/stage1-basic-os.md`）の 3.2 節「中断と再開の費用」
 
 ## 決めたこと（要約）
 

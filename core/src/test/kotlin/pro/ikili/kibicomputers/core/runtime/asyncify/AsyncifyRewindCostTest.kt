@@ -136,6 +136,26 @@ class AsyncifyRewindCostTest {
     }
 
     @Test
+    fun `フレームごとに、止まった待ち点の番号と、関数の大きさで決まる待ち点1つの燃料を知らせる（#1279）`() {
+        for ((skipped, fuel) in listOf(0 to FuelCosts.ASYNC_SITE, 20 to FuelCosts.ASYNC_SITE, 400 to FuelCosts.ASYNC_SITE_HUGE)) {
+            val wasm = wat(
+                """
+                (module
+                  (import "w" "wait" (func %wait (result i32)))
+                  (func (export "run") (param %times i32) (result i32)
+                    (block %s (br_if %s (local.get %times)) ${"(drop (call %wait)) ".repeat(skipped)})
+                    (call %wait)))
+                """,
+            )
+            for ((name, rt) in runtimes) {
+                val (_, unwinds, stack) = runUnwinding(rt, wasm, times = 1)
+                assertEquals(1, unwinds, name)
+                assertEquals(listOf(skipped.toLong() to fuel), stack.sites, name)
+            }
+        }
+    }
+
+    @Test
     fun `燃料の挿入と変換を通した出力にも、比べの燃料のimportが入る`() {
         val wasm = twins(n = 500, k = 2)
         assertTrue("${WasmAsync.IMPORT_MODULE}.${WasmAsync.REWIND_COST}" in importNames(Instrumentation.apply(wasm, setOf("w.wait"))))

@@ -2,6 +2,7 @@ package pro.ikili.kibicomputers.core.runtime.asyncify
 
 import pro.ikili.kibicomputers.core.runtime.WasmAsync
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
+import pro.ikili.kibicomputers.core.runtime.fuel.FuelCosts
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelSites
 import pro.ikili.kibicomputers.core.runtime.fuel.TypeComparePlan
 import pro.ikili.kibicomputers.core.runtime.fuel.typeCompareFuel
@@ -92,13 +93,15 @@ internal enum class AsyncifyDebug {
  *   だけなので、古い値が使われることはない。
  *   巻き直しの後の専用の引数ローカルの中身に頼る変換（読む場所を足す、退避を省いて直接使う、など）を入れるときは、これを崩さないこと
  * - 結果が2つ以上のブロック型（`$body` と最後のランの `if`）は、型セクションに `[] -> [T…]` の型を足して、その番号で書く。
- *   足す型は `async_push`・`async_pop` の型の後に並ぶ（同じ型は1つにまとめる）。そのため、コードセクションを先に書き換えてから型セクションを書く
+ *   足す型は `async_push`・`async_pop`・`async_push_site` の型の後に並ぶ（同じ型は1つにまとめる）。そのため、コードセクションを先に書き換えてから型セクションを書く
  * - `call_indirect`・`call_ref` は、型が同じ（か宣言した部分型の）止まりうる関数のうち、参照が取られうるもの（要素セグメント・`ref.func`・export。#338）が
  *   あるときだけ止まりうる、と見る
  *
  * 足すもの（名前は [WasmAsync]。カーネルと変換したコードの間の取り決めで、プログラムには見せない）:
  * - import の関数 `kibi.async_push`（`(i64) -> ()`）・`kibi.async_pop`（`() -> (i64)`）。退避先はホスト（カーネル）で、
- *   線形メモリには書かない（モジュールのメモリの配置を変えない）。import の関数の最後に足すので、定義済みの関数の番号が2つずれる
+ *   線形メモリには書かない（モジュールのメモリの配置を変えない）。import の関数の最後に足す
+ * - import の関数 `kibi.async_push_site`（`(i64, i64) -> ()`。#1279）。フレームの最後の値（止まった待ち点の番号）を積み、巻き直しでその関数の
+ *   待ち点を 1 つ確かめる燃料（関数ごとの定数。[FunctionRewriter.siteFuel]）を知らせる。`async_pop` の後に並ぶので、定義済みの関数の番号は合わせて3つずれる
  * - 可変の i32 のグローバル（状態。0 = NORMAL、1 = UNWINDING、2 = REWINDING）。`kibi_async_state` という名前で export する
  *
  * 1つの関数が巻き戻しで積む値の並び: 退避するローカル（番号の小さい順。i32・f32・f64 は 64 ビットに広げる。
@@ -106,7 +109,7 @@ internal enum class AsyncifyDebug {
  * `kibi.async_push_ref` でホストの参照の並びに積む。#1059。exnref も同じ印を積み、参照そのものは `kibi.async_push_exn` で同じ参照の並びに積む（#1174）。
  * noexn（いつも null）は何も積まない。func の階層の参照は `kibi.async_push_func` に渡し、ホストが関数の番号
  * （null なら 0、そうでなければ番号 + 1）を 1 つ積む。#1090）、最後に「どの呼び出しで止まったか」の番号。内側の関数から順に積み、巻き直しは外側から順に取り出す。
- * `kibi.async_push_ref`・`kibi.async_pop_ref` の import は、参照を積むローカルがあるモジュールにだけ、`async_pop`（と `async_fuel`）の後に足す（定義済みの関数の番号がさらに 2 つずれる）。
+ * `kibi.async_push_ref`・`kibi.async_pop_ref` の import は、参照を積むローカルがあるモジュールにだけ、`async_push_site`（と `async_fuel`）の後に足す（定義済みの関数の番号がさらに 2 つずれる）。
  * `kibi.async_push_func`・`kibi.async_pop_func` の import も、関数の参照を積むローカルがあるモジュールにだけ、その後に足す（さらに 2 つずれる）。
  * 巻き直しの入口で具体的な型の参照のローカルを `ref.cast` で戻す比べは、燃料の挿入の後に入るので挿入では数えない（#1155）。関数ごとに、
  * 退避する具体的な型の参照のローカルの比べの燃料（段の数のうち slack を超えた分。`typeCompareFuel`）の和を定数にし、それが 0 でない関数は、
@@ -126,7 +129,7 @@ internal enum class AsyncifyDebug {
  * 燃料切れの待ち点化（#339。[transform] の `yieldImport`）: 止まりうる関数の中の `yieldImport`（燃料切れの `kibi.fuel`）の呼び出しも
  * 待ち点にし、呼び先を [WasmAsync.FUEL]（`kibi.async_fuel`）に書き換える。`yieldImport` は止まりうる関数の判定には使わない
  * （燃料の確かめはすべての関数にあるので、使うと全関数が変換されてしまう）。止まりうる関数でない関数の呼び出しはそのまま残す。
- * [WasmAsync.FUEL] の import は `async_pop` の後に足すので、そのとき定義済みの関数の番号は3つずれる。
+ * [WasmAsync.FUEL] の import は `async_push_site` の後に足すので、そのとき定義済みの関数の番号は4つずれる。
  *
  * 変換が足すコード（退避・復元・状態の確かめ）は、実行時には燃料を数えない（#341 と同じ。#339 で数える形を試したが、
  * かえって燃料 1 あたりの CPU 時間が増えたのでやめた。ADR 0329 の「燃料切れの待ち点化」）。代わりに、[transform] の `fuelSites`
@@ -137,7 +140,7 @@ internal enum class AsyncifyDebug {
  * 名前のカスタムセクションは捨てる（燃料の計測コードの挿入と同じ）。
  *
  * 止まりうる関数がないモジュール（止まりうる import を使わない）も、関数の本体は書き換えずに（番号の付け替えだけで）同じ形にする
- * （#384）。足すもの（import 2つと状態のグローバル）はそろうので、カーネルは待機点型（`WAIT_POINT`）として動かせ、専用のスレッドを使わない。
+ * （#384）。足すもの（import 3つと状態のグローバル）はそろうので、カーネルは待機点型（`WAIT_POINT`）として動かせ、専用のスレッドを使わない。
  * 止まりうる関数の中でしか使わない型の情報（型付きの参照型など）で断ることはしない。
  *
  * ない型・import・グローバル・export のセクションは、空のセクションとして扱う（足すものを入れる新しいセクションを作る）。
@@ -400,6 +403,9 @@ internal class PerSiteLiveness {
 
 private const val UNWINDING = 1
 private const val REWINDING = 2
+
+/** いつも足す import の型の数（`async_push`・`async_pop`・`async_push_site`） */
+private const val ADDED_TYPES = 3
 
 /**
  * 生存解析（#338）の大きさの上限: 解析の頂点の数（基本ブロックと、`try_table` の catch 先の節）× ローカル変数の 64 個の組の数。
@@ -739,6 +745,7 @@ private class Transformer(
 
     private val pushFunc: Int
     private val popFunc: Int
+    private val pushSiteFunc: Int
     private val stateGlobal: Int
 
     /** 燃料切れの import（`yieldImport`）の番号。なければ -1 */
@@ -750,7 +757,7 @@ private class Transformer(
     /** [yieldFunc] の型の番号（足す import に使う） */
     private val yieldType: Int
 
-    /** いつも足す import（`async_push`・`async_pop` と、あれば `async_fuel`）の数 */
+    /** いつも足す import（`async_push`・`async_pop`・`async_push_site` と、あれば `async_fuel`）の数 */
     private val baseShift: Int
 
     /** 定義済みの関数の番号のずれ（足す import の数。参照・関数の参照の退避の import を足すと決めたら、それぞれ 2 増える。[run]） */
@@ -870,8 +877,9 @@ private class Transformer(
         module.tagSection().ifPresent { tags -> tags.types().forEach { tagSigs += exactSig(it.typeIdx()) } }
         pushFunc = importedFuncs
         popFunc = importedFuncs + 1
-        asyncFuelFunc = if (yieldFunc >= 0) importedFuncs + 2 else -1
-        baseShift = if (yieldFunc >= 0) 3 else 2
+        pushSiteFunc = importedFuncs + 2
+        asyncFuelFunc = if (yieldFunc >= 0) importedFuncs + 3 else -1
+        baseShift = if (yieldFunc >= 0) 4 else 3
         shift = baseShift
         pushRefFunc = importedFuncs + baseShift
         stateGlobal = globalTypes.size
@@ -1175,11 +1183,12 @@ private class Transformer(
                 1 -> {
                     val n = count()
                     val body = Sink()
-                    body.leb(n + 2 + blockTypes.size)
+                    body.leb(n + ADDED_TYPES + blockTypes.size)
                     body.bytes(wasm, r.pos, s.end - r.pos)
-                    // (i64) -> () と () -> (i64)
+                    // (i64) -> () と () -> (i64) と (i64, i64) -> ()
                     body.u8(0x60); body.leb(1); body.u8(I64); body.leb(0)
                     body.u8(0x60); body.leb(0); body.leb(1); body.u8(I64)
+                    body.u8(0x60); body.leb(2); body.u8(I64); body.u8(I64); body.leb(0)
                     // 変換で足した、multi-value のブロック型
                     for (t in blockTypes) {
                         body.u8(0x60)
@@ -1197,6 +1206,7 @@ private class Transformer(
                     body.bytes(wasm, r.pos, s.end - r.pos)
                     body.name(WasmAsync.IMPORT_MODULE); body.name(WasmAsync.PUSH); body.u8(0); body.leb(newTypePush)
                     body.name(WasmAsync.IMPORT_MODULE); body.name(WasmAsync.POP); body.u8(0); body.leb(newTypePush + 1)
+                    body.name(WasmAsync.IMPORT_MODULE); body.name(WasmAsync.PUSH_SITE); body.u8(0); body.leb(newTypePush + 2)
                     if (asyncFuelFunc >= 0) {
                         body.name(WasmAsync.IMPORT_MODULE); body.name(WasmAsync.FUEL); body.u8(0); body.leb(yieldType)
                     }
@@ -1370,17 +1380,17 @@ private class Transformer(
     /** 型セクションの、変換の前からある型の数。足す型の番号はこの後に続く */
     private val typeBase = module.typeSection().subTypeCount()
 
-    /** 足す import（`async_push`・`async_pop`）の型の番号。`async_pop` は次の番号 */
+    /** 足す import（`async_push`・`async_pop`・`async_push_site`）の型の番号。この順に並ぶ（[ADDED_TYPES] 個） */
     private val newTypePush = typeBase
 
-    /** 変換で足す、複数の結果を持つブロック型（multi-value。#425）。`async_push`・`async_pop` の型の後に並ぶ */
+    /** 変換で足す、複数の結果を持つブロック型（multi-value。#425）。足す import の型の後に並ぶ */
     private val blockTypes = ArrayList<Sig>()
     private val blockTypeIndex = HashMap<Pair<List<Int>, List<Int>>, Int>()
 
     /** 引数が [params]・結果が [results] のブロック型の、型の番号（まだ足していなければ足す） */
     private fun blockTypeIdx(params: List<Int>, results: List<Int>): Int = blockTypeIndex.getOrPut(params to results) {
         blockTypes += Sig(params, results)
-        typeBase + 2 + blockTypes.size - 1
+        typeBase + ADDED_TYPES + blockTypes.size - 1
     }
 
     /** コードセクションの中身を書き換える。止まりうる関数は [FunctionRewriter] で、それ以外は番号の付け替えだけ */
@@ -1881,11 +1891,15 @@ private class Transformer(
                 }
                 out.u8(0x10); out.leb(pushFunc)
             }
-            out.u8(0x20); out.leb(kLocal); out.u8(0xAD); out.u8(0x10); out.leb(pushFunc)
+            out.u8(0x20); out.leb(kLocal); out.u8(0xAD); out.u8(0x42); out.sleb(siteFuel(out.size())); out.u8(0x10); out.leb(pushSiteFunc)
             dummies(out, sig.results)
             out.u8(0x0B)
             return siteCount to saved.size
         }
+
+        /** 巻き直しで待ち点 1 つを確かめる燃料（#1279）。[bodyBytes] は、書き換えた後の本体の大きさ */
+        private fun siteFuel(bodyBytes: Int): Long =
+            if (bodyBytes >= FuelCosts.ASYNC_HUGE_BODY_BYTES) FuelCosts.ASYNC_SITE_HUGE else FuelCosts.ASYNC_SITE
 
         /** [i] が、型を替えていない関数の null を許さない参照の引数か（ローカルの型が関数の型で決まり、null を入れられない。#1059・#1151） */
         private fun isNonNullParam(i: Int): Boolean = i < sig.params.size && !paramsRetyped && isNonNull(localTypes[i])

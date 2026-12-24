@@ -338,6 +338,7 @@ class AsyncP1Test {
             s.tickUntil("終わらない") { s.m.stateOf(s.pid).isTerminal }
             assertEquals(ProcessState.CRASHED, s.m.stateOf(s.pid))
             assertTrue(s.rt.lastError is AsyncStackOverflowException, "${s.rt.lastError}")
+            assertEquals("call stack too deep to suspend", s.rt.crashReason)
         }
     }
 

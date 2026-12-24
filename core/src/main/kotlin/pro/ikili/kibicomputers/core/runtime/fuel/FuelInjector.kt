@@ -35,10 +35,28 @@ internal object FuelCosts {
     const val MEMORY_GROW_PAGE_SHIFT: Int = 13
 
     /**
-     * 燃料切れで巻き戻して待つとき（#339）の、退避した値 1 つあたりの燃料（積む・取り出すの分）。
-     * 巻き戻した時点で、退避した値の数 × これを、マシンの燃料から引く
+     * 巻き戻して待つとき（燃料切れ #339、入出力の待ち #1279）の、退避した値 1 つあたりの燃料（積む・取り出すの分。約 30〜75 ns）。
+     * 巻き戻した時点で、[ASYNC_SITE] の分と合わせてマシンの燃料から引く。仮の値（確定は #251）
      */
-    const val ASYNC_VALUE: Long = 2
+    const val ASYNC_VALUE: Long = 8
+
+    /**
+     * 巻き直しで、止まった呼び出しに着くまでに確かめる待ち点 1 つあたりの燃料（#1279。約 10 ns）。変換が関数ごとに選んで埋める。
+     * 大きな関数（変換した後の本体が [ASYNC_HUGE_BODY_BYTES] 以上）は [ASYNC_SITE_HUGE]。仮の値（確定は #251）
+     */
+    const val ASYNC_SITE: Long = 2
+
+    /** [ASYNC_SITE] の、大きな関数の値（約 100〜280 ns。HotSpot は 8,000 バイトを超えるメソッドを JIT しないので、桁が変わる） */
+    const val ASYNC_SITE_HUGE: Long = 32
+
+    /** [ASYNC_SITE_HUGE] にする、変換した後の関数の本体の大きさ（WASM のバイト数） */
+    const val ASYNC_HUGE_BODY_BYTES: Int = 4_096
+
+    /**
+     * 1 回の巻き戻し・巻き直しの費用（燃料）の上限（#1279）。巻き直しは途中で止められないので、これを超える深さで待とうとしたプロセスは、
+     * 巻き直す前に終わらせる。燃料 1 は約 4〜9 ns なので 10 ms 台。仮の値（確定は #251）
+     */
+    const val ASYNC_MAX_COST: Long = 2_000_000
 
     /**
      * GC のオブジェクトを作る命令（`struct.new*`・`array.new*`）1 つの、命令そのものの 1 に足す分（#939）。

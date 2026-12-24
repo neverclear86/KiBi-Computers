@@ -481,6 +481,14 @@ public interface WasmAsyncStack {
     public fun pop(): Long
 
     /**
+     * 巻き戻しで退避した 1 つのフレームの最後の値として、止まった待ち点の番号 [site]（0 から）を積む（#1279）。取り出すのは [pop]。
+     * [siteFuel] は、巻き直しでこの関数の待ち点を 1 つ確かめる燃料（関数ごとの定数）。既定は積むだけ（燃料を数えない退避先）
+     */
+    public fun pushSite(site: Long, siteFuel: Long) {
+        push(site)
+    }
+
+    /**
      * null でない参照 [value]（GC のオブジェクトなど。#1059）を1つ積む。値（[push]）とは別の後入れ先出しの並び。上限を超えたら例外を投げる。
      * 既定は対応しない（例外）。参照の退避の import（[WasmAsync.PUSH_REF]・[WasmAsync.PUSH_EXN]。#1174）を持つモジュールだけが呼ぶ
      */
@@ -519,6 +527,16 @@ public object WasmAsync {
 
     /** 値を1つ取り出す import の名前。型は [POP_TYPE] */
     public const val POP: String = "async_pop"
+
+    /**
+     * フレームの最後の値（止まった待ち点の番号）を積む import の名前（#1279）。型は [PUSH_SITE_TYPE]。ランタイムは [WasmAsyncStack.pushSite] に
+     * つなぐ。[PUSH] と分けるのは、並びの中の番号を退避したローカルと見分けられず、巻き直しで飛ばす待ち点の手間を数えられないため
+     */
+    public const val PUSH_SITE: String = "async_push_site"
+
+    /** [PUSH_SITE] の型 `(i64 待ち点の番号, i64 待ち点 1 つの燃料) -> ()` */
+    @JvmField
+    public val PUSH_SITE_TYPE: WasmFunctionType = WasmFunctionType.of(listOf(WasmValueType.I64, WasmValueType.I64), emptyList())
 
     /** 状態（[WasmAsyncState] の順番）を入れる、可変の i32 のグローバルの export 名 */
     public const val STATE_EXPORT: String = "kibi_async_state"
@@ -586,5 +604,5 @@ public object WasmAsync {
 
     /** 予約した import の名前（プログラムが同じ名前を使っていたら、変換が断る） */
     @JvmField
-    public val RESERVED_IMPORTS: Set<String> = setOf(PUSH, POP, FUEL, PUSH_REF, POP_REF, PUSH_FUNC, POP_FUNC, REWIND_COST, PUSH_EXN, POP_EXN)
+    public val RESERVED_IMPORTS: Set<String> = setOf(PUSH, POP, PUSH_SITE, FUEL, PUSH_REF, POP_REF, PUSH_FUNC, POP_FUNC, REWIND_COST, PUSH_EXN, POP_EXN)
 }
