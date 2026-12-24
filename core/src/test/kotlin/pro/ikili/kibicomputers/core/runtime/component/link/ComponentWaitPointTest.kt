@@ -10,6 +10,7 @@ import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
 import pro.ikili.kibicomputers.core.kernel.process.Program
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.WasmModule
 import pro.ikili.kibicomputers.core.runtime.WasmModuleShape
@@ -35,7 +36,7 @@ class ComponentWaitPointTest {
         val host: ComponentHost = ComponentHost.of(
             host(
                 "test:host/wait",
-                "get" to HostFunction(fn(emptyList(), CanonType.U32), wait) { call, _ ->
+                "get" to HostFunction(fn(emptyList(), CanonType.U32), HostCost.CALL, wait) { call, _ ->
                     calls++
                     if (calls == 1 && call.component.canUnwind()) {
                         call.component.requestUnwind()
@@ -419,7 +420,7 @@ class ComponentWaitPointTest {
         val host = ComponentHost.of(
             host(
                 "test:host/wait",
-                "make" to HostFunction(fn(emptyList(), CanonType.Own(7)), HostWait.UNWIND) { call, _ ->
+                "make" to HostFunction(fn(emptyList(), CanonType.Own(7)), HostCost.CALL, HostWait.UNWIND) { call, _ ->
                     calls++
                     if (calls == 1) {
                         call.component.requestUnwind()

@@ -32,6 +32,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import pro.ikili.kibicomputers.core.kernel.withLockValue
+import pro.ikili.kibicomputers.core.runtime.HostFuel
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmModule
 import pro.ikili.kibicomputers.core.runtime.WasmRuntime
@@ -171,6 +172,26 @@ class WasiP1KibiProcessTest {
         assertLine("status2 exited 7", out)
         assertLine("pid-after 1", out)
         waitNoChildren()
+    }
+
+    @Test
+    fun `巻き戻して待ったspawnは、実行ファイルの読み取りの燃料を1回だけ払う（#1268）`() = timeout(Duration.ofSeconds(120)) {
+        val runtime = GatedRuntime(EndiveRuntime())
+        harness(Mode.UNWIND, runtime).use { h ->
+            val r = Run(h, h.machine(fuelPerTick = 10_000_000), Mode.UNWIND, listOf("run", "exit", "7"))
+            // 名前が空のカスタムセクションを足して大きくし、読み取りの分がほかの燃料より十分大きいようにする
+            val padding = ByteArray(4 shl 20)
+            val size = padding.size + 1
+            val header = byteArrayOf(0) + ByteArray(4) { i -> ((size ushr (7 * i) and 0x7f) or (if (i < 3) 0x80 else 0)).toByte() } + byteArrayOf(0)
+            val big = bytes + header + padding
+            val f = r.m.vfs.open(VfsPath.parse("/bin/kp"), OpenOptions(read = true, write = true, create = true, truncate = true))
+            r.m.vfs.write(f, big, 0, big.size)
+            r.waitUntil("子の読み込みを待たない") { r.state() == ProcessState.WAITING_EVENT && runtime.loads.get() == 1 }
+            runtime.gate.countDown()
+            assertLine("status1 exited 7", r.finish())
+            val read = HostFuel.bytes(big.size.toLong())
+            assertTrue(h.scheduler.fuelConsumedTotal in read until 2 * read, "使った燃料 ${h.scheduler.fuelConsumedTotal}、読み取り $read")
+        }
     }
 
     @ParameterizedTest

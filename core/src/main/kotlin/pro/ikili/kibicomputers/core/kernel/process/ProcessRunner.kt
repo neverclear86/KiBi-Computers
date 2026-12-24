@@ -47,6 +47,9 @@ import pro.ikili.kibicomputers.core.kernel.wait.WaitSet
 import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
 import pro.ikili.kibicomputers.core.kernel.sched.MachineCpu
 import pro.ikili.kibicomputers.core.kernel.sched.RetainedCodeBudget
+import pro.ikili.kibicomputers.core.runtime.CostedHostFunction
+import pro.ikili.kibicomputers.core.runtime.HostCost
+import pro.ikili.kibicomputers.core.runtime.HostWork
 import pro.ikili.kibicomputers.core.runtime.WasmAsyncStack
 import pro.ikili.kibicomputers.core.runtime.WasmAsyncState
 import pro.ikili.kibicomputers.core.runtime.endive.GcRecount
@@ -77,7 +80,8 @@ import java.util.concurrent.ExecutionException
  *
  * - CPU と許可の出し入れは、[ProcessRuntime.holdsCpu]・[ProcessRuntime.holdsPermit] の印で、持っているものだけを1回だけ返す
  * - ロックの順番は CPU → 許可 → カーネルロック
- * - 例外で抜けたときは燃料を書き戻さず、CPU を持っているときだけ遅延補充する
+ * - 例外で抜けたときは燃料を書き戻さず、CPU を持っているときだけ遅延補充する。ホスト関数の支払いで作った借り（[ProcessRuntime.hostDebt]）
+ *   だけはマシンに返す（#1268）
  */
 internal class ProcessRunner(private val machine: Machine) {
     private val scheduler get() = machine.scheduler
@@ -360,6 +364,8 @@ internal class ProcessRunner(private val machine: Machine) {
     private fun drive(rt: ProcessRuntime, first: StepResult) {
         var result = first
         while (true) {
+            // ふつうはもう 0（ホスト関数の出口で払い終えている）。ドライバーがホスト関数の外で足した分を、次の呼び出しに持ち越さない
+            rt.hostWork.take()
             when (val r = result) {
                 is StepResult.Exit -> {
                     exit(rt, r.code)
@@ -724,6 +730,7 @@ internal class ProcessRunner(private val machine: Machine) {
             enqueueFuelWaitLocked(rt, threadless = true, behindCpu = true)
             val unwindCost = stack.size.toLong() * FuelCosts.ASYNC_VALUE
             giveBackLocked(left - unwindCost - recountCost - rewindCost)
+            rt.hostDebt = 0 // 手持ちごと返した
             scheduler.fuelUnwindCost.addAndGet(unwindCost)
             if (recountCost > 0) scheduler.gcRecountFuel.addAndGet(recountCost)
             if (rewindCost > 0) scheduler.rewindCompareFuel.addAndGet(rewindCost)
@@ -993,6 +1000,7 @@ internal class ProcessRunner(private val machine: Machine) {
     /** CPU を返す口（block・awaitHost・Wait・Exit）: 今の holder のグローバルを読んで 0 にし、遅延補充してから書き戻す */
     private fun releaseFuelLocked(rt: ProcessRuntime) {
         rt.fuelOverdraft = false
+        rt.hostDebt = 0 // この下で手持ちごと返す
         if (!rt.process.unmetered) {
             val holder = rt.currentHolder ?: throw IllegalStateException("手持ちを持つインスタンスがない")
             val r = holder.fuel
@@ -1032,6 +1040,7 @@ internal class ProcessRunner(private val machine: Machine) {
         // 起こそうとした待機点型も、スレッドが付いている間は列で止まるので、数えるのは列の側
         if (machine.cpu.waiting > 0 || machine.hasFuelWaitersLocked() || machine.hasPendingSchedulesLocked()) return null
         account.giveBack(observed, remaining)
+        rt.hostDebt = 0 // 返した（[returnDebtLocked]）
         val grant = account.take(observed, machine.config.fuelSlice)
         check(grant > 0) { "書き戻した後の燃料が正なのに、スライスを渡せない" }
         // 前借りしていたら、ここで返した（巻き戻せるところを探さなくてよい）
@@ -1048,6 +1057,7 @@ internal class ProcessRunner(private val machine: Machine) {
     internal fun setHolderFuelLocked(rt: ProcessRuntime, grant: Long) {
         // 新しい手持ちを渡した: 前借りは終わっている（前借りの速い道の控えを残さない。#887）
         rt.fuelOverdraft = false
+        rt.hostDebt = 0
         if (rt.process.unmetered) return
         val holder = rt.currentHolder ?: throw IllegalStateException("手持ちを持つインスタンスがない")
         holder.fuel = grant
@@ -1098,7 +1108,8 @@ internal class ProcessRunner(private val machine: Machine) {
     }
 
     /**
-     * 燃料切れの処理（スレッドを持ったまま）。グローバルを読まない・書かない（残りは引数、新しい手持ちは戻り値）。
+     * 燃料切れの処理（スレッドを持ったまま）。グローバルを読まない・書かない（残りは引数、新しい手持ちは戻り値）。ホスト関数の入口
+     * （[awaitHostDebt]）からも呼ぶ。
      *
      * 譲る相手がいなければ、その場で次のスライスを足して続ける（[renewSliceLocked]）。
      * マシンの燃料が残っていれば（スライスを使い切っただけ。#47）、CPU を返して FIFO の後ろに並び直す。状態は変えない（燃料を待つのではない）。
@@ -1133,6 +1144,7 @@ internal class ProcessRunner(private val machine: Machine) {
             // CPU を持っている間は、最後に補充した tick が手持ちを渡した tick（FuelAccount）。giveBack で書き換わる前に読む
             val grantedTick = machine.fuelAccount.lastRefillTick
             giveBackLocked(remaining)
+            rt.hostDebt = 0 // 返した（[returnDebtLocked]）
             scheduler.deactivate(rt)
             val prev = rt.process.state
             if (yielding) {
@@ -1383,8 +1395,19 @@ internal class ProcessRunner(private val machine: Machine) {
                 if (metered) builder.fuel(0, rt.fuelHandler)
             }
 
-            override fun wrapHost(function: WasmHostFunction): WasmHostFunction =
-                ctx.hostFunction { _, caller, args -> function.call(caller, args) }
+            override fun wrapHost(cost: HostCost, function: WasmHostFunction): WasmHostFunction =
+                ctx.hostFunction(cost) { _, caller, args -> function.call(caller, args) }
+
+            override fun <T> payHost(cost: HostCost, args: LongArray, block: () -> T): T {
+                // 包み（hostFunction）を通らずに本体へ入る道。出口でロックを取るので、包みと同じ余裕を先に確かめる
+                StackHeadroom.ensure(StackHeadroom.HOST_CALL_FRAMES)
+                rt.hostWork.add(cost.of(args))
+                try {
+                    return block()
+                } finally {
+                    payHostWork(rt)
+                }
+            }
 
             override fun <T> callGuest(block: () -> T): T = ctx.callGuest(block)
 
@@ -1562,7 +1585,7 @@ internal class ProcessRunner(private val machine: Machine) {
     }
 
     /**
-     * 例外で抜けたとき: グローバルを読まず、マシンの燃料に何も書き戻さない。CPU を持っているときだけ遅延補充する。
+     * 例外で抜けたとき: グローバルを読まない。CPU を持っているときだけ遅延補充して、ホスト関数の支払いで作った借りを返す（[returnDebtLocked]）。
      * WASM のトラップも JVM の例外も、このプロセスだけを `CRASHED`（停止の印があれば `KILLED`）で終える（#41）
      */
     private fun exceptionExit(rt: ProcessRuntime, t: Throwable) {
@@ -1570,6 +1593,7 @@ internal class ProcessRunner(private val machine: Machine) {
         lock.lock()
         try {
             machine.fuelAccount.onException(now, rt.holdsCpu)
+            returnDebtLocked(rt)
             scheduler.deactivate(rt)
             rt.loading = null
             if (!rt.process.state.isTerminal) {
@@ -1582,6 +1606,21 @@ internal class ProcessRunner(private val machine: Machine) {
         }
         hooks.afterFinish?.invoke(machine, rt.pid)
         releasePermitAndCpu(rt, endOfStep = true)
+    }
+
+    /**
+     * 例外で抜けるプロセスの、まだ返していないホスト関数の支払いの借り（[ProcessRuntime.hostDebt]）をマシンの燃料に返す（#1268）。
+     * ホストの仕事の燃料（[payHostWork]）は手持ちから引くので、返さないと、重いホスト関数を呼んでから落ちるプロセスは、頼んだ量の一部しか
+     * 払わずに済む。
+     *
+     * グローバルは読まない（トラップは書き戻しを通らずに抜けるので、古い値のことがある）。支払いの後にゲストが使った分は、今までどおり
+     * 返さない。CPU を持たないプロセスは、手持ちを返している。カーネルロックの中で呼ぶ
+     */
+    private fun returnDebtLocked(rt: ProcessRuntime) {
+        val debt = rt.hostDebt
+        if (debt == 0L || !rt.holdsCpu) return
+        rt.hostDebt = 0
+        giveBackLocked(debt)
     }
 
     /**
@@ -1716,6 +1755,49 @@ internal class ProcessRunner(private val machine: Machine) {
         hooks.afterFinishLocked?.invoke(machine, rt)
     }
 
+    /**
+     * ホスト関数の仕事の燃料（[ProcessRuntime.hostWork]）を取り出して、今の手持ちから引く（#1268）。払うのはここだけで、ホスト関数の出口の
+     * `finally` から呼ぶ。例外を投げない（元の例外を隠さない）: 燃料を計測しない・もう止められた・手持ちを持つインスタンスがないときは、捨てる。
+     *
+     * ホスト関数は入れ子になる（`cabi_realloc` の中のゲストが別の import を呼ぶ）。内側の出口が外側の足した分も払うが、取り出して 0 に
+     * するので合計は合う
+     *
+     * 手持ちは負になってよい（借り）。借りが効くのは、ゲストが次に燃料を確かめるところ（関数の入口・loop の先頭）か、次のホスト関数の
+     * 入口（[awaitHostDebt]）
+     */
+    private fun payHostWork(rt: ProcessRuntime) {
+        val fuel = rt.hostWork.take()
+        if (fuel == 0L || rt.process.unmetered) return
+        lock.withLockValue {
+            if (!rt.killed) {
+                rt.currentHolder?.let {
+                    it.fuel -= fuel
+                    rt.hostDebt = minOf(it.fuel, 0)
+                }
+            }
+        }
+    }
+
+    /**
+     * 前の支払いの借りが前借りの上限（[FUEL_OVERDRAFT_LIMIT]）に届いたまま、燃料の確かめを通らずに次のホスト関数に来たら、本体を始める前に
+     * 燃料を待つ（#1268）。燃料を確かめるのは関数の入口と loop の先頭だけ（[pro.ikili.kibicomputers.core.runtime.fuel.FuelInjector]）なので、
+     * 1 つの関数にホスト関数の呼び出しをループなしで並べると、ここで止めないかぎり、借りを何も見ずに許可を持ったまま走り続ける。
+     * 確かめで借りを返していれば何もしない（大きな呼び出し 1 回の借りは、ふつうは次の確かめで返り、そこで巻き戻せればスレッドを持たずに待てる）。
+     *
+     * 巻き直しで着いた呼び出しは、前に受け付けた呼び出しの続きなので待たせない（借りは残り、次の呼び出しで見る）
+     */
+    private fun awaitHostDebt(rt: ProcessRuntime, instance: WasmInstance) {
+        if (rt.hostDebt > -FUEL_OVERDRAFT_LIMIT) return
+        val component = rt.component
+        val rewinding = component?.isRewinding
+            ?: (rt.program.component == null && rt.program.module.isAsyncified && instance === rt.firstInstance &&
+                instance.asyncState == WasmAsyncState.REWINDING)
+        if (rewinding) return
+        val remaining = instance.fuel
+        if (remaining > -FUEL_OVERDRAFT_LIMIT) return
+        instance.fuel = onFuelExhausted(rt, instance, remaining)
+    }
+
     // ---- ProcessContext ----
 
     /** プロセスごとの口。状態は持たない（一時的なタイマーの持ち主は [Process.waitTimers]。#329） */
@@ -1760,12 +1842,12 @@ internal class ProcessRunner(private val machine: Machine) {
         override fun exec(path: String, drivers: ProcessDriverFactory, options: SpawnOptions): Int {
             checkMayBlock("exec")
             // 読み込み（コンパイル）を待つ間は、CPU と許可を返す（#37。ADR 0029）
-            return machine.exec(path, drivers, options, rt.pid) { future -> awaitHost(future) }
+            return machine.exec(path, drivers, options, rt.pid, work = rt.hostWork) { future -> awaitHost(future) }
         }
 
         override fun beginExec(path: String, drivers: ProcessDriverFactory, options: SpawnOptions): ExecWait {
             checkThread()
-            val pending = machine.beginExec(path, drivers, options, rt.pid)
+            val pending = machine.beginExec(path, drivers, options, rt.pid, rt.hostWork)
             val wait = try {
                 watch(pending.future) { pending.future.cancel(false) }
             } catch (t: Throwable) {
@@ -1784,7 +1866,7 @@ internal class ProcessRunner(private val machine: Machine) {
 
         override fun execWithHandle(path: String, drivers: ProcessDriverFactory, options: SpawnOptions): ProcessHandle {
             checkMayBlock("exec")
-            return machine.execWithHandle(path, drivers, options, rt.pid, await = { future -> awaitHost(future) })
+            return machine.execWithHandle(path, drivers, options, rt.pid, rt.hostWork, { future -> awaitHost(future) })
         }
 
         override fun finishExecWithHandle(wait: ExecWait): ProcessHandle {
@@ -1819,7 +1901,7 @@ internal class ProcessRunner(private val machine: Machine) {
 
         override fun execWithHandle(path: String, drivers: ProcessDriverFactory, options: SpawnOptions, place: HandlePlacement): ProcessHandle {
             checkMayBlock("exec")
-            return machine.execWithHandle(path, drivers, options, rt.pid, { future -> awaitHost(future) }, place)
+            return machine.execWithHandle(path, drivers, options, rt.pid, rt.hostWork, { future -> awaitHost(future) }, place)
         }
 
         override fun processHandleStatus(handle: HandleEntry): ExitStatus? =
@@ -2038,14 +2120,26 @@ internal class ProcessRunner(private val machine: Machine) {
             check(Thread.currentThread() === rt.thread) { "プロセス ${rt.pid} のスレッドから呼ぶ" }
         }
 
-        override fun hostFunction(f: KernelHostFunction): WasmHostFunction = WasmHostFunction { caller, args ->
-            // ゲストのどの深さからでも入るので、ロックを取る前にスタックの余裕を確かめる（#828）
-            StackHeadroom.ensure(StackHeadroom.HOST_CALL_FRAMES)
-            lock.withLockValue {
-                if (rt.killed) throw ProcessKilledException()
-                verifyInstanceLocked(rt, caller)
+        override val hostWork: HostWork get() = rt.hostWork
+
+        override fun hostFunction(cost: HostCost, f: KernelHostFunction): WasmHostFunction = object : CostedHostFunction {
+            override val cost: HostCost = cost
+
+            override fun call(instance: WasmInstance, args: LongArray): LongArray {
+                // ゲストのどの深さからでも入るので、ロックを取る前にスタックの余裕を確かめる（#828）
+                StackHeadroom.ensure(StackHeadroom.HOST_CALL_FRAMES)
+                lock.withLockValue {
+                    if (rt.killed) throw ProcessKilledException()
+                    verifyInstanceLocked(rt, instance)
+                }
+                awaitHostDebt(rt, instance)
+                rt.hostWork.add(cost.of(args))
+                try {
+                    return f.call(this@Context, instance, args)
+                } finally {
+                    payHostWork(rt)
+                }
             }
-            f.call(this, caller, args)
         }
 
         override fun instantiate(module: WasmModule, configurer: InstanceConfigurer): WasmInstance {

@@ -202,7 +202,7 @@ internal class BootSequence(private val machine: Machine, private val config: Bo
             cwd = "/",
             fds = SpawnOptions.ROOT_PREOPEN,
         )
-        val pending = guarded { machine.beginExec(BootConfig.INIT_PATH, KernelDrivers.DEFAULT, options, parentPid = 0) } ?: return
+        val pending = guarded { machine.beginExec(BootConfig.INIT_PATH, KernelDrivers.DEFAULT, options, parentPid = 0, work = null) } ?: return
         machine.whenInitLoaded(pending) { finishInit(pending) }
     }
 

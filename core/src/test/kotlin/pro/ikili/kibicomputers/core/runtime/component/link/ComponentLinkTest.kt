@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
 import org.junit.jupiter.api.assertThrows
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.WasmInstance
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
@@ -38,7 +39,7 @@ class ComponentLinkTest {
     private val doubleHost = ComponentHost.of(
         host(
             "test:host/math",
-            "double" to HostFunction(fn(listOf(CanonType.U32), CanonType.U32)) { _, args -> u32((args[0] as CanonValue.I32).value * 2) },
+            "double" to HostFunction(fn(listOf(CanonType.U32), CanonType.U32), HostCost.CALL) { _, args -> u32((args[0] as CanonValue.I32).value * 2) },
         ),
     )
 
@@ -73,7 +74,7 @@ class ComponentLinkTest {
         val noFunc = ComponentHost.of(host("test:host/math"))
         assertTrue(assertThrows<WasmLoadException> { load(callsHost, noFunc) }.message!!.contains("double"))
         val wrongType = ComponentHost.of(
-            host("test:host/math", "double" to HostFunction(fn(listOf(CanonType.U64), CanonType.U32)) { _, _ -> u32(0) }),
+            host("test:host/math", "double" to HostFunction(fn(listOf(CanonType.U64), CanonType.U32), HostCost.CALL) { _, _ -> u32(0) }),
         )
         assertTrue(assertThrows<WasmLoadException> { load(callsHost, wrongType) }.message!!.contains("型が違う"))
     }
@@ -83,8 +84,8 @@ class ComponentLinkTest {
         val more = ComponentHost.of(
             host(
                 "test:host/math",
-                "double" to HostFunction(fn(listOf(CanonType.U32), CanonType.U32)) { _, args -> u32((args[0] as CanonValue.I32).value * 2) },
-                "other" to HostFunction(fn(emptyList(), null)) { _, _ -> null },
+                "double" to HostFunction(fn(listOf(CanonType.U32), CanonType.U32), HostCost.CALL) { _, args -> u32((args[0] as CanonValue.I32).value * 2) },
+                "other" to HostFunction(fn(emptyList(), null), HostCost.CALL) { _, _ -> null },
             ),
         )
         instantiate(load(callsHost, more)).use { c -> assertEquals(u32(7), c.call("run", args = listOf(u32(3)))) }
@@ -149,7 +150,7 @@ class ComponentLinkTest {
     private val greetHost = ComponentHost.of(
         host(
             "test:host/greet",
-            "greet" to HostFunction(fn(listOf(CanonType.Str), CanonType.Str)) { _, args ->
+            "greet" to HostFunction(fn(listOf(CanonType.Str), CanonType.Str), HostCost.CALL) { _, args ->
                 CanonValue.Str.of("hello, " + (args[0] as CanonValue.Str).value)
             },
         ),
@@ -199,7 +200,7 @@ class ComponentLinkTest {
     fun `reallocの中からimportを呼ぶとトラップし、以後は呼べない`() {
         val ping = ComponentHost.of(
             greetHost.interfaceOf("test:host/greet")!!,
-            host("test:host/ping", "ping" to HostFunction(fn(emptyList(), null)) { _, _ -> null }),
+            host("test:host/ping", "ping" to HostFunction(fn(emptyList(), null), HostCost.CALL) { _, _ -> null }),
         )
         val p = load(
             """
@@ -241,7 +242,7 @@ class ComponentLinkTest {
     fun `post-returnの中からimportを呼ぶとトラップし、ホストの関数は動かない`() {
         val pings = AtomicInteger()
         val ping = ComponentHost.of(
-            host("test:host/ping", "ping" to HostFunction(fn(emptyList(), null)) { _, _ -> pings.incrementAndGet().let { null } }),
+            host("test:host/ping", "ping" to HostFunction(fn(emptyList(), null), HostCost.CALL) { _, _ -> pings.incrementAndGet().let { null } }),
         )
         val p = load(
             """
@@ -539,7 +540,7 @@ class ComponentLinkTest {
     private fun reenteringHost(swallow: Boolean, rejected: MutableList<IllegalStateException>) = ComponentHost.of(
         host(
             "test:host/math",
-            "double" to HostFunction(fn(listOf(CanonType.U32), CanonType.U32)) { call, _ ->
+            "double" to HostFunction(fn(listOf(CanonType.U32), CanonType.U32), HostCost.CALL) { call, _ ->
                 try {
                     call.component.call(call.component.function("run")!!, listOf(u32(1)))
                 } catch (e: IllegalStateException) {
@@ -615,7 +616,7 @@ class ComponentLinkTest {
         val sinkHost = ComponentHost.of(
             host(
                 "test:host/sink",
-                "take" to HostFunction(fn(listOf(CanonType.Str), CanonType.U32)) { call, args ->
+                "take" to HostFunction(fn(listOf(CanonType.Str), CanonType.U32), HostCost.CALL) { call, args ->
                     heldAtHost.set(call.component.heldBytes.toInt())
                     u32((args[0] as CanonValue.Str).value.length)
                 },

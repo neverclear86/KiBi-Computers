@@ -8,10 +8,12 @@ import pro.ikili.kibicomputers.core.kernel.process.KernelLinkEnv
 import pro.ikili.kibicomputers.core.kernel.process.ProcessContext
 import pro.ikili.kibicomputers.core.kernel.process.ProcessObject
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
 import pro.ikili.kibicomputers.core.runtime.component.ComponentImportPolicy
 import pro.ikili.kibicomputers.core.runtime.component.InterfaceName
+import pro.ikili.kibicomputers.core.runtime.component.canon.CanonFunction
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonValue
 import pro.ikili.kibicomputers.core.runtime.component.link.ComponentCall
 import pro.ikili.kibicomputers.core.runtime.component.link.ComponentHost
@@ -51,7 +53,7 @@ internal object WasiP2Versions {
  * - 状態を持たない。計画（`ComponentPlan`）は `ProgramCache` で全マシンが共有するので、関数の本体は多数のプロセスのスレッドから
  *   同時に呼ばれる。プロセスの状態は `KernelLinkEnv.ctx` から引き、実体はプロセスの [HostResourceTable] に置く。
  *   出すインターフェースはマシンの構成で変えない（リンクは読み込みのときに 1 回だけ）
- * - 燃料は、呼び出しごとに p1 と同じ [WasiP1Fd.CALL_FUEL]、大きな量には [WasiP1Fd.BYTES_PER_FUEL] ごとに 1、
+ * - 燃料は、関数ごとに費用を宣言し（[P2Function]。#1268）、p1 と同じ基本料金と、頼まれた量の分（[pro.ikili.kibicomputers.core.runtime.HostFuel]）、
  *   ホストへ書き出した `descriptor.sync`・`sync-data` には加えて [WasiP1Fd.SYNC_FUEL]（仮。確定は #251。#1226）
  */
 internal object WasiP2Host : ComponentHost {
@@ -81,7 +83,7 @@ internal object WasiP2Host : ComponentHost {
         check(names.keys.all { it < HostResourceIds.WASI_END }) { "wasi:* の resource が多すぎる" }
         val resources = names.keys.associateWith { HostResource(it, DROP) }
         val t = WasiP2Types(wit)
-        val bodies = HashMap<String, Map<String, HostFunctionBody>>()
+        val bodies = HashMap<String, Map<String, P2Function>>()
         bodies.putAll(WasiP2Io.functions(t))
         bodies.putAll(WasiP2Cli.functions(t))
         bodies.putAll(WasiP2Fs.functions(t))
@@ -94,10 +96,7 @@ internal object WasiP2Host : ComponentHost {
             val missing = w.functions.keys - impl.keys
             val extra = impl.keys - w.functions.keys
             check(missing.isEmpty() && extra.isEmpty()) { "$key の実装が WIT と合わない（ない: $missing、余り: $extra）" }
-            val functions = w.functions.mapValues { (n, type) ->
-                val body = impl.getValue(n)
-                HostFunction(type, WasiP2Io.waitOf(body), P2.guard(body))
-            }
+            val functions = w.functions.mapValues { (n, type) -> impl.getValue(n).link(type) }
             out[key] = HostInterface("$key@${WasiP2Wit.BASE_VERSION}", functions, w.resources.mapValues { resources.getValue(it.value) })
         }
         check(bodies.isEmpty()) { "WIT にないインターフェースの実装: ${bodies.keys}" }
@@ -113,10 +112,19 @@ internal class WasiP2Types(private val wit: Map<String, WitInterface>) {
     operator fun get(iface: String): WitInterface = checkNotNull(wit[iface]) { "WIT に $iface がない" }
 }
 
+/** p2 のホストの関数の実装 1 つ: 1 回の費用（#1268。必須）と本体 */
+internal class P2Function(val cost: HostCost, val body: HostFunctionBody) {
+    /** WIT の型 [type] を付けて、リンクに渡す形にする。待ち方は本体から決める（[WasiP2Io.waitOf]。[P2.guard] で包む前の本体に当てる。#800） */
+    fun link(type: CanonFunction): HostFunction = HostFunction(type, cost, WasiP2Io.waitOf(body), P2.guard(body))
+}
+
 /** p2 の層の共通の部品 */
 internal object P2 {
-    /** 1 回の `read`・`skip`・`splice` の上限（少なく返してよい関数なので、ゲストの決める長さで先に確保しない） */
-    const val MAX_READ: Int = 64 * 1024
+    /**
+     * 1 回の `read`・`skip`・`splice`・`descriptor.write` の上限（p1 の読み書きと同じ。少なく返してよい関数なので、ゲストの決める長さで
+     * 先に確保しない）
+     */
+    const val MAX_IO: Int = WasiP1Fd.MAX_IO_BYTES.toInt()
 
     /** `blocking-write-and-flush`・`blocking-write-zeroes-and-flush` の上限（仕様の 4096 バイト。超えたらトラップ） */
     const val MAX_BLOCKING_WRITE: Long = 4096
@@ -132,10 +140,12 @@ internal object P2 {
     /** [call] のプロセスの、待ちうるホストの関数の入口と出口（#757） */
     fun suspend(call: ComponentCall): ComponentSuspend = (call.env as? KernelLinkEnv)?.suspend ?: trap("wasi:* はカーネルの中でだけ呼べる")
 
-    /** 呼び出しごとの燃料と、ホストの限界（[ResourceLimitException]）のトラップへの書き換え */
+    /** 待たない関数（費用 [cost]。#1268） */
+    fun body(cost: HostCost, f: (ProcessContext, List<CanonValue>) -> CanonValue?): P2Function =
+        P2Function(cost, HostFunctionBody { call, args -> f(ctx(call), args) })
+
+    /** ホストの限界（[ResourceLimitException]）のトラップへの書き換え */
     fun guard(body: HostFunctionBody): HostFunctionBody = HostFunctionBody { call, args ->
-        val ctx = ctx(call)
-        ctx.chargeFuel(WasiP1Fd.CALL_FUEL)
         try {
             body.call(call, args)
         } catch (e: ResourceLimitException) {

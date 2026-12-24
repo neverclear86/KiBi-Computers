@@ -13,7 +13,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmMemoryAccessException
  * - `commit(ptr: u32, len: u32, keep: u64) -> bool`: `[ptr, ptr+len)` の区画を今のうちに数える。数えた後の残りが `keep` 未満になるなら、
  *   何も数えずに `false`。新しく数える区画がなければ `true`。範囲が線形メモリの外なら `false`
  *
- * 燃料（仮の値。確定は #251）: 呼び出しごとの費用は ABI の層が払い、`commit` は範囲に収まったとき、範囲にかかる 4 KiB の区画の数（[commitFuel]）も払う。
+ * 燃料（仮の値。確定は #251）: 呼び出しごとの費用は登録の宣言が払い、`commit` は範囲に収まったとき、範囲にかかる 4 KiB の区画の数（[commitFuel]）も払う。
  */
 internal object KibiMemory {
     /** 区画の大きさ（4 KiB。RAM を数える単位） */
@@ -30,7 +30,7 @@ internal object KibiMemory {
             // 範囲外は区画を引かないので、区画の分の燃料は払わない
             return false
         }
-        ctx.chargeFuel(commitFuel(ptr, len))
+        ctx.hostWork.add(commitFuel(ptr, len))
         return committed
     }
 

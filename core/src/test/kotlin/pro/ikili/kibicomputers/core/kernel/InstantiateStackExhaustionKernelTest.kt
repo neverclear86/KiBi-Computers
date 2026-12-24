@@ -16,6 +16,7 @@ import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
 import pro.ikili.kibicomputers.core.kernel.process.StackHeadroom
 import pro.ikili.kibicomputers.core.kernel.process.StepResult
 import pro.ikili.kibicomputers.core.kernel.process.crashReason
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.WasmBinary
 import pro.ikili.kibicomputers.core.runtime.WasmBinary.Companion.code
 import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
@@ -136,7 +137,7 @@ class InstantiateStackExhaustionKernelTest {
                                     "env",
                                     "i",
                                     voidToVoid,
-                                    ctx.hostFunction { c, _, _ ->
+                                    ctx.hostFunction(HostCost.exactForTest(0)) { c, _, _ ->
                                         instantiateChild(c, round)
                                         LongArray(0)
                                     },

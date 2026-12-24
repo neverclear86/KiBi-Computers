@@ -1,5 +1,6 @@
 package pro.ikili.kibicomputers.core.wasi.p2
 
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonType
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonValue
 import pro.ikili.kibicomputers.core.runtime.component.link.HostFunctionBody
@@ -15,19 +16,19 @@ import pro.ikili.kibicomputers.core.runtime.component.link.HostFunctionBody
 internal object WasiP2Sockets {
     private const val PREFIX = "wasi:sockets/"
 
-    fun functions(t: WasiP2Types): Map<String, Map<String, HostFunctionBody>> {
+    fun functions(t: WasiP2Types): Map<String, Map<String, P2Function>> {
         val errorCode = t["wasi:sockets/network"].type<CanonType.Enum>("error-code")
-        val notSupported = HostFunctionBody { _, _ -> CanonValue.err(errorCode.case("not-supported")) }
-        val unreachable = HostFunctionBody { call, _ -> P2.trap("${call.functionName}: ソケットはまだない（#164）") }
+        val notSupported = P2.body(HostCost.CALL) { _, _ -> CanonValue.err(errorCode.case("not-supported")) }
+        val unreachable = P2Function(HostCost.CALL, HostFunctionBody { call, _ -> P2.trap("${call.functionName}: ソケットはまだない（#164）") })
         val special = mapOf(
             "wasi:sockets/instance-network" to mapOf(
-                "instance-network" to HostFunctionBody { call, _ -> P2.own(P2.ctx(call), MarkerEntry("network")) },
+                "instance-network" to P2.body(HostCost.CALL) { ctx, _ -> P2.own(ctx, MarkerEntry("network")) },
             ),
             "wasi:sockets/tcp-create-socket" to mapOf("create-tcp-socket" to notSupported),
             "wasi:sockets/udp-create-socket" to mapOf("create-udp-socket" to notSupported),
             "wasi:sockets/ip-name-lookup" to mapOf("resolve-addresses" to notSupported),
         )
-        val out = LinkedHashMap<String, Map<String, HostFunctionBody>>()
+        val out = LinkedHashMap<String, Map<String, P2Function>>()
         for ((name, w) in t.all) {
             if (!name.startsWith(PREFIX)) continue
             val s = special[name] ?: emptyMap()

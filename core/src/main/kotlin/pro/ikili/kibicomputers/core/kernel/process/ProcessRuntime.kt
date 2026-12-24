@@ -5,6 +5,7 @@ import pro.ikili.kibicomputers.core.kernel.MemoryRefusal
 import pro.ikili.kibicomputers.core.kernel.ProcessMemory
 import pro.ikili.kibicomputers.core.kernel.sched.FairShareGroup
 import pro.ikili.kibicomputers.core.kernel.wait.WaitSet
+import pro.ikili.kibicomputers.core.runtime.HostWork
 import pro.ikili.kibicomputers.core.runtime.WasmFuelHandler
 import pro.ikili.kibicomputers.core.runtime.WasmInstance
 import pro.ikili.kibicomputers.core.runtime.component.link.LinkedComponent
@@ -254,6 +255,9 @@ internal class ProcessRuntime(
      */
     var guestCallDepth: Int = 0
 
+    /** ホスト関数の途中で足した、まだ払っていない燃料（#1268。払うのは `ProcessRunner.payHostWork`）。プロセスのスレッドだけが読み書きする */
+    val hostWork: HostWork = HostWork()
+
     /** 燃料待ちの条件変数（カーネルロックの） */
     val fuelCondition: Condition = machine.lock.newCondition()
 
@@ -301,6 +305,13 @@ internal class ProcessRuntime(
      */
     @Volatile
     var retainedCodeRefused: Boolean = false
+
+    /**
+     * ホスト関数の支払いで手持ちが負になった分（0 以下。#1268）。手持ちをマシンに返したら 0。例外で抜けるときに返し（`ProcessRunner.returnDebtLocked`）、
+     * 前借りの上限に届いていれば、次のホスト関数の入口が燃料を待つ（`ProcessRunner.awaitHostDebt`）。プロセスのスレッドだけが触る。
+     * 保存しない（復元した手持ちは 0）
+     */
+    var hostDebt: Long = 0
 
     /** このプロセスの燃料切れの処理（カーネルが作る） */
     lateinit var fuelHandler: WasmFuelHandler

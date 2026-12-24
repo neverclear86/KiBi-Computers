@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertDoesNotThrow
 import org.junit.jupiter.api.assertThrows
 import pro.ikili.kibicomputers.core.kernel.process.Program
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.Instrumentation
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.component.ComponentLimits
@@ -473,7 +474,7 @@ class TypeResolveWorkTest {
     @Test
     fun `コンポーネントのcoreモジュールも、燃料の計測コードの挿入の後と待機点への変換の後のバイト列で数える`() {
         val host = ComponentHost.of(
-            LinkTesting.host("test:host/wait", "get" to HostFunction(LinkTesting.fn(emptyList(), CanonType.U32), HostWait.UNWIND) { _, _ -> LinkTesting.u32(7) }),
+            LinkTesting.host("test:host/wait", "get" to HostFunction(LinkTesting.fn(emptyList(), CanonType.U32), HostCost.CALL, HostWait.UNWIND) { _, _ -> LinkTesting.u32(7) }),
         )
         val component = waitingComponent()
         // wasm-tools の検証は core モジュールの GC を（今は）断るので、差し替えて ComponentProgram の側の確かめまで届かせる

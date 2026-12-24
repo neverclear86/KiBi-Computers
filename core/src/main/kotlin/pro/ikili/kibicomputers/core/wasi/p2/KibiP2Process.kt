@@ -18,10 +18,10 @@ import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenFile
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.kernel.vfs.fsError
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonValue
-import pro.ikili.kibicomputers.core.runtime.component.link.HostFunctionBody
 import pro.ikili.kibicomputers.core.wasi.kibi.KibiProcess
-import pro.ikili.kibicomputers.core.wasi.p2.KibiP2.body
+import pro.ikili.kibicomputers.core.wasi.p2.P2.body
 
 /**
  * `kibi:process/process`・`kibi:process/process-poll` の p2 の実装（#685。ADR 0685）。意味は p1 と同じ（[KibiProcess]）。
@@ -46,16 +46,16 @@ internal object KibiP2Process {
     private const val FLAG_READ = 1
     private const val FLAG_WRITE = 2
 
-    fun functions(t: WasiP2Types): Map<String, Map<String, HostFunctionBody>> {
+    fun functions(t: WasiP2Types): Map<String, Map<String, P2Function>> {
         val process = mapOf(
-            "[static]process.spawn" to WasiP2Io.waiting { ctx, w, a -> spawnResult { spawn(ctx, w, a[0], a[1], emptyList()) } },
-            "[method]process.pid" to body { ctx, a -> CanonValue.I32(ctx.processHandlePid(KibiP2.handle(ctx, a[0], LABEL))) },
-            "[method]process.status" to body { ctx, a ->
+            "[static]process.spawn" to WasiP2Io.waiting(HostCost.CALL) { ctx, w, a -> spawnResult { spawn(ctx, w, a[0], a[1], emptyList()) } },
+            "[method]process.pid" to body(HostCost.CALL) { ctx, a -> CanonValue.I32(ctx.processHandlePid(KibiP2.handle(ctx, a[0], LABEL))) },
+            "[method]process.status" to body(HostCost.CALL) { ctx, a ->
                 KibiP2.result {
                     ctx.processHandleStatus(KibiP2.handle(ctx, a[0], LABEL))?.let { CanonValue.some(exitStatus(it)) } ?: CanonValue.NONE
                 }
             },
-            "[method]process.kill" to body { ctx, a ->
+            "[method]process.kill" to body(HostCost.CALL) { ctx, a ->
                 KibiP2.result {
                     val h = KibiP2.handle(ctx, a[0], LABEL)
                     val sig = KibiProcess.signalOf((a[1] as CanonValue.Case).index)
@@ -63,23 +63,23 @@ internal object KibiP2Process {
                     null
                 }
             },
-            "kill-pid" to body { ctx, a ->
+            "kill-pid" to body(HostCost.CALL) { ctx, a ->
                 KibiP2.result {
                     KibiProcess.killPid(ctx, KibiP2.u32(a[0]), KibiProcess.signalOf((a[1] as CanonValue.Case).index))
                     null
                 }
             },
-            "list-processes" to body { ctx, _ -> CanonValue.Items(KibiProcess.list(ctx).map(::processInfo)) },
-            "self-pid" to body { ctx, _ -> CanonValue.I32(ctx.pid) },
-            "parent-pid" to body { ctx, _ -> CanonValue.I32(ctx.parentPid) },
-            "set-signal-ignored" to body { ctx, a ->
+            "list-processes" to body(HostCost.CALL) { ctx, _ -> CanonValue.Items(KibiProcess.list(ctx).map(::processInfo)) },
+            "self-pid" to body(HostCost.CALL) { ctx, _ -> CanonValue.I32(ctx.pid) },
+            "parent-pid" to body(HostCost.CALL) { ctx, _ -> CanonValue.I32(ctx.parentPid) },
+            "set-signal-ignored" to body(HostCost.CALL) { ctx, a ->
                 KibiP2.result {
                     KibiProcess.setSignalIgnored(ctx, KibiProcess.signalOf((a[0] as CanonValue.Case).index), (a[1] as CanonValue.Bool).value)
                     null
                 }
             },
-            "get-cwd" to body { ctx, _ -> CanonValue.str(ctx.cwd.toString()) },
-            "set-cwd" to body { ctx, a ->
+            "get-cwd" to body(HostCost.CALL) { ctx, _ -> CanonValue.str(ctx.cwd.toString()) },
+            "set-cwd" to body(HostCost.CALL) { ctx, a ->
                 KibiP2.result {
                     val path = P2.str(a[0])
                     KibiP2.checkBytes(path, VfsPath.MAX_PATH_BYTES, Errno.NAMETOOLONG, "path")
@@ -89,8 +89,8 @@ internal object KibiP2Process {
             },
         )
         val poll = mapOf(
-            "subscribe" to body { ctx, a -> KibiP2.subscribe(ctx, a[0], LABEL) },
-            "spawn-with-handles" to WasiP2Io.waiting { ctx, w, a -> spawnResult { spawn(ctx, w, a[0], a[1], (a[2] as CanonValue.Items).items) } },
+            "subscribe" to body(HostCost.CALL) { ctx, a -> KibiP2.subscribe(ctx, a[0], LABEL) },
+            "spawn-with-handles" to WasiP2Io.waiting(HostCost.CALL) { ctx, w, a -> spawnResult { spawn(ctx, w, a[0], a[1], (a[2] as CanonValue.Items).items) } },
         )
         return mapOf(PROCESS to process, PROCESS_POLL to poll)
     }

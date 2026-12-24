@@ -16,6 +16,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.kernel.vfs.fsError
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
 import pro.ikili.kibicomputers.core.runtime.WasmInstance
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
@@ -57,8 +58,9 @@ import pro.ikili.kibicomputers.core.wasi.kibi.KibiDevice
  * 引数の list の ptr が align 8 に揃っていなければトラップ（長さ 0 でも。#430）。
  * 不正なハンドル: `info`・`methods`・`[resource-drop]*` はトラップ（結果に error がない。Component Model と同じ）、
  * `invoke`・`start`・`take` は `kernel(bad-descriptor)`。
- * 燃料（仮の値。確定は #251）: 呼び出しごとに [WasiP1Fd.CALL_FUEL]（巻き直して着いた `invoke` も1回と数える）。`list-devices`・`methods` は加えて
- * 件数 × [KibiDevice.DEVICE_LIST_FUEL_PER_ENTRY]。`invoke`・`start`・`take` は加えてカーネルが [DeviceLimits] の分を払う。
+ * 燃料（仮の値。確定は #251）: 呼び出しごとの基本料金（[HostCost.CALL]。巻き直して着いた `invoke` も1回と数える）。`list-devices`・`methods` は加えて
+ * 件数 × [KibiDevice.DEVICE_LIST_FUEL_PER_ENTRY]。`open`・`invoke`・`start` は加えて読んだ引数の要素の数とバイト数（[P1Canonical]）。
+ * `invoke`・`start`・`take` は加えてカーネルが [DeviceLimits] の分を払う。
  */
 internal class WasiP1KibiDevice(
     private val ctx: ProcessContext,
@@ -82,10 +84,11 @@ internal class WasiP1KibiDevice(
         pendingInvoke = null
     }
 
-    /** 関数1つ: 名前、型、`cabi_realloc` が要るか、止まりうるか、本体 */
+    /** 関数1つ: 名前、型、費用（#1268）、`cabi_realloc` が要るか、止まりうるか、本体 */
     private class Fn(
         val name: String,
         val type: WasmFunctionType,
+        val cost: HostCost,
         val needsRealloc: Boolean,
         val mayWait: Boolean,
         val body: WasiP1KibiDevice.(WasmInstance, LongArray) -> LongArray,
@@ -98,14 +101,13 @@ internal class WasiP1KibiDevice(
                 MODULE,
                 fn.name,
                 fn.type,
-                ctx.hostFunction { c, caller, args ->
+                ctx.hostFunction(fn.cost) { c, caller, args ->
                     if (fn.mayWait) {
                         // ホスト関数の中から呼んだゲスト（cabi_realloc）の中では、待ち方・メソッドの種類に依らず止まりうる import を呼べない（ADR 0073）
                         if (c.inGuestCall) throw WasmTrapException(WasmTrapKind.OTHER, "止まりうる import $MODULE.${fn.name} を cabi_realloc の中で呼んだ")
-                        // 巻き直して着いたなら、ここで NORMAL に戻す（燃料を引くより前。巻き直しも普通の呼び出しとして数える）
+                        // 巻き直して着いたなら、ここで NORMAL に戻す（ほかの処理より前。巻き直しも普通の呼び出しとして払う）
                         if (wait == P1Wait.UNWIND) suspend.enter(caller)
                     }
-                    c.chargeFuel(WasiP1Fd.CALL_FUEL)
                     try {
                         fn.body(this, caller, args)
                     } catch (e: WasmMemoryAccessException) {
@@ -124,7 +126,7 @@ internal class WasiP1KibiDevice(
         val memory = WasiP1Kibi.memoryOf(caller)
         // 作り置きの一覧を写すだけ（接続を変えたときだけ作り直す。ADR 0066）
         val entries = ctx.listDevices()
-        ctx.chargeFuel(entries.size * KibiDevice.DEVICE_LIST_FUEL_PER_ENTRY)
+        ctx.hostWork.add(entries.size * KibiDevice.DEVICE_LIST_FUEL_PER_ENTRY)
         P1Canonical.lowerDeviceInfoList(memory, realloc(caller), a[0].i(), entries)
         return NONE
     }
@@ -149,7 +151,7 @@ internal class WasiP1KibiDevice(
     private fun openFd(memory: WasmMemory, ptr: Int, len: Int): Int {
         // 形の違う address（36 バイトでない）は、読まずに「ない」とする（ADR 0054）
         if ((len.toLong() and 0xffff_ffffL) != KibiDevice.ADDRESS_LENGTH.toLong()) throw DeviceCallException(CallError.Detached)
-        val address = P1Canonical.liftString(memory, ptr, len, KibiDevice.ADDRESS_LENGTH, Errno.INVAL)
+        val address = P1Canonical.liftString(ctx.hostWork, memory, ptr, len, KibiDevice.ADDRESS_LENGTH, Errno.INVAL)
         return ctx.openDevice(address)
     }
 
@@ -165,7 +167,7 @@ internal class WasiP1KibiDevice(
     private fun methods(caller: WasmInstance, a: LongArray): LongArray {
         val memory = WasiP1Kibi.memoryOf(caller)
         val list = handleOrTrap("[method]device.methods", a[0].i()) { ctx.deviceMethods(a[0].i()) }
-        ctx.chargeFuel(list.size * KibiDevice.DEVICE_LIST_FUEL_PER_ENTRY)
+        ctx.hostWork.add(list.size * KibiDevice.DEVICE_LIST_FUEL_PER_ENTRY)
         P1Canonical.lowerMethodInfoList(memory, realloc(caller), a[1].i(), list)
         return NONE
     }
@@ -175,8 +177,8 @@ internal class WasiP1KibiDevice(
 
     @Throws(FsException::class)
     private fun readCall(memory: WasmMemory, a: LongArray): CallArgs {
-        val method = P1Canonical.liftString(memory, a[1].i(), a[2].i(), DeviceLimits.MAX_METHOD_BYTES, Errno.NAMETOOLONG)
-        val args = P1Canonical.liftDeviceValues(memory, a[3].i(), a[4].i())
+        val method = P1Canonical.liftString(ctx.hostWork, memory, a[1].i(), a[2].i(), DeviceLimits.MAX_METHOD_BYTES, Errno.NAMETOOLONG)
+        val args = P1Canonical.liftDeviceValues(ctx.hostWork, memory, a[3].i(), a[4].i())
         return CallArgs(method, args)
     }
 
@@ -329,18 +331,18 @@ internal class WasiP1KibiDevice(
         private fun type(params: Int): WasmFunctionType = WasmFunctionType.of(List(params) { I32 }, emptyList())
 
         private val FUNCTIONS: List<Fn> = listOf(
-            Fn("list-devices", type(1), needsRealloc = true, mayWait = false) { caller, a -> listDevices(caller, a) },
-            Fn("[static]device.open", type(3), needsRealloc = true, mayWait = false) { caller, a -> open(caller, a) },
-            Fn("[method]device.info", type(2), needsRealloc = true, mayWait = false) { caller, a -> info(caller, a) },
-            Fn("[method]device.methods", type(2), needsRealloc = true, mayWait = false) { caller, a -> methods(caller, a) },
-            Fn("[method]device.invoke", type(6), needsRealloc = true, mayWait = true) { caller, a -> invoke(caller, a) },
-            Fn("[method]device.start", type(6), needsRealloc = true, mayWait = false) { caller, a -> start(caller, a) },
-            Fn("[method]pending-call.take", type(2), needsRealloc = true, mayWait = false) { caller, a -> take(caller, a) },
-            Fn("[resource-drop]device", type(1), needsRealloc = false, mayWait = false) { _, a ->
+            Fn("list-devices", type(1), HostCost.CALL, needsRealloc = true, mayWait = false) { caller, a -> listDevices(caller, a) },
+            Fn("[static]device.open", type(3), HostCost.CALL, needsRealloc = true, mayWait = false) { caller, a -> open(caller, a) },
+            Fn("[method]device.info", type(2), HostCost.CALL, needsRealloc = true, mayWait = false) { caller, a -> info(caller, a) },
+            Fn("[method]device.methods", type(2), HostCost.CALL, needsRealloc = true, mayWait = false) { caller, a -> methods(caller, a) },
+            Fn("[method]device.invoke", type(6), HostCost.CALL, needsRealloc = true, mayWait = true) { caller, a -> invoke(caller, a) },
+            Fn("[method]device.start", type(6), HostCost.CALL, needsRealloc = true, mayWait = false) { caller, a -> start(caller, a) },
+            Fn("[method]pending-call.take", type(2), HostCost.CALL, needsRealloc = true, mayWait = false) { caller, a -> take(caller, a) },
+            Fn("[resource-drop]device", type(1), HostCost.CALL, needsRealloc = false, mayWait = false) { _, a ->
                 handleOrTrap("[resource-drop]device", a[0].i()) { drop(a[0].i(), "device") { it is DeviceHandle } }
                 NONE
             },
-            Fn("[resource-drop]pending-call", type(1), needsRealloc = false, mayWait = false) { _, a ->
+            Fn("[resource-drop]pending-call", type(1), HostCost.CALL, needsRealloc = false, mayWait = false) { _, a ->
                 handleOrTrap("[resource-drop]pending-call", a[0].i()) { drop(a[0].i(), "pending-call") { it is PendingDeviceCall } }
                 NONE
             },
