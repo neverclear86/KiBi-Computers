@@ -976,6 +976,30 @@ class WasiP2StreamTest {
     }
 
     @Test
+    fun `open-atのtruncateは、writeを求めなくても中身を空にし、読み取り専用のマウントではread-only（#1202）`() = timeout(limit) {
+        Harness().use { h ->
+            val m = h.machine(fuelPerTick = 10_000_000)
+            m.vfs.mount(VfsPath.ROOT, TestMemoryFileSystem(), readOnly = false, source = "test:root")
+            val ro = TestMemoryFileSystem()
+            ro.write(ro.createFile(VfsPath.parse("/f")), 0, "hello".toByteArray(), 0, 5)
+            m.vfs.mount(VfsPath.parse("/ro"), ro, readOnly = true, source = "test:ro")
+            val f = m.vfs.open(VfsPath.parse("/f"), OpenOptions(read = true, write = true, create = true))
+            m.vfs.write(f, "hello".toByteArray(), 0, 5)
+            val input = pipe(m)
+            val output = pipe(m)
+            scenario(h, m, input.readEnd, output.writeEnd) { ctx ->
+                val root = root(ctx)
+                val file = ok(openAt(ctx, root, "f", open = arrayOf("truncate")))!!
+                assertEquals(0L, m.vfs.stat(VfsPath.parse("/f")).size)
+                assertEquals("bad-descriptor", errName(ctx.p2(ty, "[method]descriptor.set-size", file, CanonValue.I64(3))), "開いた descriptor では書けない")
+                assertEquals("read-only", errName(openAt(ctx, root, "ro/f", open = arrayOf("truncate"))))
+                assertEquals(5L, m.vfs.stat(VfsPath.parse("/ro/f")).size)
+            }
+            m.stop()
+        }
+    }
+
+    @Test
     fun `mutate-directoryのないdescriptorでは、ディレクトリの中身を変える操作がread-onlyになる`() = timeout(limit) {
         Harness().use { h ->
             val m = h.machine(fuelPerTick = 10_000_000)

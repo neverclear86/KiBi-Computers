@@ -147,17 +147,17 @@ internal class FdTable(
     }
 
     /**
-     * [from] を [to] へ移す（WASI p1 の `fd_renumber`）。[to] が開いていれば閉じてから。[from] は閉じる。
-     * 同じ番号なら、開いているか確かめるだけ
+     * [from] を、開いている [to] へ移す（WASI p1 の `fd_renumber`）。[to] は閉じてから置き換え、[from] は閉じる。
+     * 同じ番号なら、開いているか確かめるだけ。どちらかが開いていなければ（範囲外も）`BADF` で、表は変えない（ADR 1202。
+     * [dup2] は閉じた番号へも複製できる）
      */
     fun renumber(from: Int, to: Int) {
         val e = entry(from)
         if (from == to) return
-        checkRange(to)
-        val old = handles[to]
+        val old = entry(to)
         handles.remove(from)
         handles.insertAt(to, e)
-        if (old != null) releaseRemoved(old)
+        releaseRemoved(old)
     }
 
     /** [fd] のフラグ（[HandleEntry.flags]。意味は ABI 層が決める）を [flags] にする。参照の数は変えない。開いていなければ `BADF` */
