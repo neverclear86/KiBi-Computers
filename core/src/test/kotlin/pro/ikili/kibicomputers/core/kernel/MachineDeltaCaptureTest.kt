@@ -15,6 +15,7 @@ import pro.ikili.kibicomputers.core.kernel.process.BaseRef
 import pro.ikili.kibicomputers.core.kernel.process.MemoryBase
 import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
+import pro.ikili.kibicomputers.core.persist.CaptureAttempt
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import pro.ikili.kibicomputers.core.persist.ColdBootReason
 import pro.ikili.kibicomputers.core.persist.DeltaBase
@@ -303,6 +304,65 @@ class MachineDeltaCaptureTest {
             a.driver.abiPayload = ByteArray(0)
             m.captureSnapshot(policy, base(id2, 1), FullSaveRule(1.0))!!
             assertEquals(StateCaptureMode.FULL, a.driver.modes.last())
+            gate.open()
+            m.stop()
+        }
+    }
+
+    /** 待機点で止まる、保存できないプロセス（p2 のコンポーネントの代わり。#1274）を作り、インスタンスの区画の数を [counts] にする */
+    private fun Harness.unsaveable(m: Machine, gate: Gate, counts: MemoryChunkCounts): Int {
+        val pid = m.spawnTest(program(emptyModule()), UnsaveableTestDriver(gated(gate, kind = ProcessKind.WAIT_POINT)))
+        tickUntilTrue { m.stateOf(pid) == ProcessState.WAITING_EVENT }
+        val instance = m.rt(pid).instances.first() as FakeInstance
+        instance.tracks = true
+        instance.chunkCounts = counts
+        return pid
+    }
+
+    @Test
+    fun `写しの中で落とすプロセスの区画は、全体か差分かの勘定に入れない`() = timeout(limit) {
+        Harness().use { h ->
+            val m = h.machine()
+            val gate = Gate(m)
+            val init = h.waiting(m, gate)
+            m.lock.withLockValue { m.kernel.initPid = init.pid }
+            val unsaveable = h.unsaveable(m, gate, MemoryChunkCounts(100, 100))
+            m.captureSnapshot(policy)!!.committed(id1, 1)
+
+            // 数えると、変わった量 101・全体 110 で、基準なしの 100 が下限も外すので全体になる
+            val second = m.captureCopy(policy, base(id1, 1))!!
+            assertEquals(base(id1, 1), second.deltaBase, "保存できないプロセスのいる台も、2 回目は差分")
+            assertEquals(StateCaptureMode.CHANGED, init.driver.modes.last())
+            assertEquals(listOf(unsaveable), second.killedPids, "落とすのは保存できないものだけ")
+            assertEquals(ColdBootReason.NONE, second.coldBootReason)
+            assertEquals(ProcessState.WAITING_EVENT, m.stateOf(unsaveable), "元のマシンでは動き続ける")
+
+            // 全体の量からも除く: 残すと比が 6 / 110 に下がり、全体に切り替わらない
+            (m.rt(init.pid).instances.first() as FakeInstance).chunkCounts = MemoryChunkCounts(10, 6)
+            assertNull(m.captureCopy(policy, base(id1, 1), FullSaveRule(0.5, 0))!!.deltaBase)
+            gate.open()
+            m.stop()
+        }
+    }
+
+    @Test
+    fun `initが保存できない台は、自動保存の方針では何も変えずにDeclined、アンロードの方針ではINIT_KILLED`() = timeout(limit) {
+        Harness().use { h ->
+            val m = h.machine()
+            val gate = Gate(m)
+            val a = h.waiting(m, gate)
+            m.captureSnapshot(policy)!!.committed(id1, 1)
+            val init = h.unsaveable(m, gate, MemoryChunkCounts(10, 10))
+            m.lock.withLockValue { m.kernel.initPid = init }
+            val taken = a.driver.modes.size
+
+            assertSame(CaptureAttempt.Declined, m.captureSnapshotAttempt(policy, base(id1, 1)))
+            assertEquals(taken, a.driver.modes.size, "中身を取らない")
+            assertTrue(m.isCommitted(a.pid, id1, 1), "断った取り出しは基準を変えない")
+
+            val copy = m.captureCopy(CapturePolicy.KILL_TRANSIENT, base(id1, 1))!!
+            assertEquals(listOf(init), copy.killedPids)
+            assertEquals(ColdBootReason.INIT_KILLED, copy.coldBootReason)
             gate.open()
             m.stop()
         }

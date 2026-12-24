@@ -350,7 +350,7 @@ public data class FullSaveRule @JvmOverloads constructor(
  * 待機点保存の仮の値（#81。確定は #251）。
  *
  * @property autosavePeriodTicks 自動保存の周期（tick）
- * @property autosaveQuiesceTicks 自動保存で、止めてから [SaveReadiness.READY] になるまで待つ上限（tick）
+ * @property autosaveQuiesceTicks 自動保存で、止めてから取り出せる（[SaveReadiness.isCapturable]）ようになるまで待つ上限（tick）
  * @property autosaveWritesPerTick 自動保存で tick ごとに書き込みに回す回数の予算。`owner.bin` を書く台（ID を振る台・claim が受け入れてまだ書いていない台）は 2 と数える。
  *   書き込み（符号化・圧縮・fsync）は書き込みのスレッドで行う（#84）ので、メインスレッドのコストは取り出しだけ。
  *   仮の値 4（#84。確定は #251）。1,000 台の一巡は、ID を振る初回で約 500 tick、2回目から約 250 tick（周期 6000 tick より短い）

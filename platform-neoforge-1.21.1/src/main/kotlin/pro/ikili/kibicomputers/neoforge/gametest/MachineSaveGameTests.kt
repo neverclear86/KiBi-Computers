@@ -3,9 +3,6 @@ package pro.ikili.kibicomputers.neoforge.gametest
 import net.minecraft.core.BlockPos
 import net.minecraft.gametest.framework.GameTest
 import net.minecraft.gametest.framework.GameTestHelper
-import net.minecraft.gametest.framework.GameTestInfo
-import net.minecraft.gametest.framework.GameTestListener
-import net.minecraft.gametest.framework.GameTestRunner
 import net.minecraft.nbt.CompoundTag
 import net.minecraft.nbt.ListTag
 import net.minecraft.nbt.Tag
@@ -1180,18 +1177,7 @@ object MachineSaveGameTests {
         val be = placeRunning(helper, CASE)
         val machine = be.computer.machine!!
         val rotation = AutosaveRotation<CaseBlockEntity>(ServerMachines.saveConfig)
-        // 片付け: テストが終わったとき（成功・失敗・タイムアウト）に止めている handle を閉じる（忘れると台が止まったまま残る）
-        helper.testInfo.addListener(
-            object : GameTestListener {
-                override fun testStructureLoaded(info: GameTestInfo) {}
-
-                override fun testPassed(info: GameTestInfo, runner: GameTestRunner) = rotation.clear()
-
-                override fun testFailed(info: GameTestInfo, runner: GameTestRunner) = rotation.clear()
-
-                override fun testAddedForRerun(old: GameTestInfo, new: GameTestInfo, runner: GameTestRunner) {}
-            },
-        )
+        clearRotationWhenDone(helper, rotation)
         var fakedCaptures = 0
         var realCaptures = 0
         var realWrites = 0

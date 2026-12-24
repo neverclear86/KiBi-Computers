@@ -94,10 +94,10 @@ class KilledOnSaveNoticeTest {
         }
     }
 
-    private fun capture(m: Machine): MachineSnapshotSource {
+    private fun capture(m: Machine, policy: CapturePolicy = CapturePolicy.SKIP_IF_TRANSIENT): MachineSnapshotSource {
         var source: MachineSnapshotSource? = null
         eventually(10_000, "写しが取れない") {
-            source = m.captureSnapshot(CapturePolicy.SKIP_IF_TRANSIENT, null, FullSaveRule(1.0))
+            source = m.captureSnapshot(policy, null, FullSaveRule(1.0))
             source != null
         }
         return source!!
@@ -235,7 +235,8 @@ class KilledOnSaveNoticeTest {
             val init = m.spawnTest(h.program(emptyModule()), gated(gate, kind = ProcessKind.BLOCKING))
             h.tickUntilTrue { m.stateOf(init) == ProcessState.WAITING_EVENT }
             m.lock.withLockValue { m.kernel.initPid = init }
-            val identity = store.write(store.assignNewId(owner)!!, owner, capture(m)).identity
+            // init が保存できない台を写すのは、アンロード・停止の方針だけ（#1274）
+            val identity = store.write(store.assignNewId(owner)!!, owner, capture(m, CapturePolicy.KILL_TRANSIENT)).identity
             assertEquals(ColdBootReason.INIT_KILLED.code, store.readGeneration(identity.id, identity.generation).snapshot.coldBootCode)
             gate.open()
             m.close()
