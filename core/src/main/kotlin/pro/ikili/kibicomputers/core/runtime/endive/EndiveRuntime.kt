@@ -139,7 +139,7 @@ public class EndiveRuntime internal constructor(
      * その半分（から、このモジュールのパースと検証に使った時間を引いたもの）と [COMPILE_RETRY_BUDGET_NANOS] の小さい方に収める（[retryBudget]。#446。
      * SIMD を使う関数があるモジュールだけ。ないモジュールは、ふだんは時計に左右されず、手間の上限 [MAX_RETRY_WORK] だけで止める。#1109）。
      * どのモジュールも、次のやり直しで残り（[timeLeftNanos] からパースと検証の分を引いたもの）を超えると見込めば、やり直さない
-     * （[deadlineBudget]。やり直しの回数によらない。超えれば読み込みが断られるので、モジュール全体をインタプリタで動かす方がよい。#1109）
+     * （[deadlineBudget]。やり直しの回数によらない。入った後は超えても断られない（#1214）ので、1 回の読み込みがスレッドを占有する時間をここで抑える。#1109）
      */
     @Throws(WasmLoadException::class)
     override fun load(bytes: ByteArray, timeLeftNanos: Long): WasmModule = load(bytes, timeLeftNanos, Long.MAX_VALUE)
@@ -236,7 +236,7 @@ public class EndiveRuntime internal constructor(
      * あるモジュールの、[MAX_COMPILE_RETRIES] 回を超えるやり直しにだけ掛ける（#446。#1109 の前に自動の切り替え（`SILENT`）で読んでいた
      * SIMD のないモジュールは、時計に左右されなかったので、今も掛けない。時間はふだん手間の上限で抑える）。[deadlineNanos]（[deadlineBudget]）は
      * 呼んだ側の読み込みの時間の上限の残りで、どのモジュールにも、回数によらず掛ける（次のやり直しで超えると見込むなら、やり直さない。
-     * 温まっていない JVM では手間の上限より先に当たりうる。超えれば読み込みが断られるので、全体をインタプリタで動かす方がよい）。
+     * 温まっていない JVM では手間の上限より先に当たりうる。入った後は超えても断られない（#1214）ので、スレッドを占有する時間をここで抑える）。
      * [maxCompileWork] はコンパイルの手間の上限（#1079。SIMD を使う関数を決めた後、コンパイルの前に [CompileWork] で見積もる）。
      * 関数ごとの手間が超えれば断り、関数の型 × 関数の数の照合の手間（[CompileWork.dispatchWork]。#1140）が超えれば、
      * コンパイルに入らずに全体をインタプリタで動かす。
@@ -436,8 +436,8 @@ public class EndiveRuntime internal constructor(
 
         /**
          * [MAX_COMPILE_RETRIES] 回を超えるやり直しの前に見る、コンパイルに使う時間（ナノ秒）の上限（#446）。それまでの合計に、1回にかかった最大の時間を
-         * 足して超えるなら、やり直さずにモジュール全体をインタプリタで動かす。読み込みの上限（CPU 時間で 8 秒。`LoadDeadline`）で
-         * 断られないよう、その半分にする。呼んだ側が上限の残りを渡したときは、その半分の方が小さければそちらを使う（[retryBudget]。
+         * 足して超えるなら、やり直さずにモジュール全体をインタプリタで動かす。読み込みの上限（CPU 時間で 8 秒。`LoadDeadline`）を
+         * 使い切らないよう、その半分にする。呼んだ側が上限の残りを渡したときは、その半分の方が小さければそちらを使う（[retryBudget]。
          * 構造の確認・燃料の挿入・待機点への変換に時間を使った後や、コンポーネントの2つ目以降の core モジュール）。[MAX_COMPILE_RETRIES] 回までのやり直しには掛けない（#446 の前にコンパイルできたモジュールを、
          * 時間のせいで全体インタプリタに落とさないため。そこまでは、#446 の前と同じ最大 4 回のコンパイル）。仮の値（#251）
          */
@@ -505,14 +505,14 @@ public class EndiveRuntime internal constructor(
         /**
          * [MAX_COMPILE_RETRIES] 回を超えるやり直しに掛ける時間の上限（ナノ秒）。呼んだ側の時間の上限の残り [timeLeftNanos] の半分から、
          * このモジュールのパースと検証に使った時間 [used] を引いたものと、[COMPILE_RETRY_BUDGET_NANOS] の小さい方（負なら 0）。
-         * 半分にするのは、1回の最大で見積もった次のコンパイルの時間が外れても、呼んだ側の上限で断られないよう余らせるため
+         * 半分にするのは、1回の最大で見積もった次のコンパイルの時間が外れても、呼んだ側の上限を超えないよう余らせるため
          */
         internal fun retryBudget(timeLeftNanos: Long, used: Long): Long =
             minOf(COMPILE_RETRY_BUDGET_NANOS, timeLeftNanos / 2 - used.coerceAtLeast(0)).coerceAtLeast(0)
 
         /**
          * やり直しに使える時間の残り（ナノ秒。#1109）。呼んだ側の時間の上限の残り [timeLeftNanos] から、このモジュールのパースと検証に使った
-         * 時間 [used] を引いたもの（負なら 0）。[retryBudget] と違って半分にせず、上限も置かない（超えれば読み込みが断られる、という線なので）。
+         * 時間 [used] を引いたもの（負なら 0）。[retryBudget] と違って半分にせず、上限も置かない（1 回の読み込みがスレッドを占有してよい時間の線なので。超えても断られはしない。#1214）。
          * [compileWithFallback] は、それまでのコンパイルの時間の合計に 1 回の最大を足してこれを超えるなら、回数によらずやり直さない
          */
         internal fun deadlineBudget(timeLeftNanos: Long, used: Long): Long = (timeLeftNanos - used.coerceAtLeast(0)).coerceAtLeast(0)
@@ -1165,7 +1165,7 @@ public class EndiveRuntime internal constructor(
 }
 
 /** メモリ・テーブルの上限のせいで作れない（#39・#361）。Endive の中を通す間だけ使い、[WasmLinkException] にして投げ直す。 */
-private class MemoryLimitFailure(message: String) : RuntimeException(message, null, false, false)
+internal class MemoryLimitFailure(message: String) : RuntimeException(message, null, false, false)
 
 /**
  * `grow` を [budget] で数える Endive のメモリ（#39）。ほかの操作は [inner] にそのまま渡す。
@@ -1499,7 +1499,7 @@ internal fun createMemory(limits: MemoryLimits, config: WasmInstanceConfig, crea
         throw MemoryLimitFailure("メモリの最初のページ数 $initial が上限 $max を超える")
     }
     if (config.writtenMemory) {
-        // #407: ページ数は数えず、初めて書き込んだ 4 KiB の区画を数える。共有メモリは書き込みを数えられないので作らない
+        // #407: ページ数は数えず、初期データ（#1265）と初めて書き込んだ 4 KiB の区画を数える。共有メモリは書き込みを数えられないので作らない
         if (limits.shared()) throw MemoryLimitFailure("共有メモリは使えない")
         // 区画の表の最初の分は作るときに数える（#753）。断られたら作らない（何も数えていない）
         val memory = try {
@@ -1558,11 +1558,11 @@ internal fun committedPages(memory: WasmMemory): Int {
     return (lazy as? LazyMemory)?.committedPages ?: memory.pages
 }
 
-/** [memory] のうち、書き換えた（RAM として数えた）4 KiB の区画の数（#407。テスト用）。区画で数えるメモリでなければ `-1` */
+/** [memory] のうち、書き換えた 4 KiB の区画の数（ROM の区画は入らない。#407。テスト用）。区画で数えるメモリでなければ `-1` */
 internal fun writtenChunks(memory: WasmMemory): Int =
     ((memory as? EndiveWasmMemory)?.raw as? WrittenPagesMemory)?.writtenChunks ?: -1
 
-/** [memory] のうち、データセグメントで書いた（数えない）ROM の区画の数（#407。テスト用）。区画で数えるメモリでなければ `-1` */
+/** [memory] のうち、データセグメントで書いて、まだ書き換えていない ROM の区画の数（RAM として数える。#407・#1265。テスト用）。区画で数えるメモリでなければ `-1` */
 internal fun romChunks(memory: WasmMemory): Int =
     ((memory as? EndiveWasmMemory)?.raw as? WrittenPagesMemory)?.romChunks ?: -1
 

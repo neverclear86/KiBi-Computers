@@ -12,6 +12,18 @@ internal class TtyBytes(private val limit: Int) {
     var length: Int = 0
         private set
 
+    /**
+     * [markStable] を呼んでから後、先頭から変わっていないバイト数。後ろに足しても変わらず、取り除くと短くなった長さまで下がる。
+     * 中身から求めた値を覚える側（[Tty] の桁の覚え）が、使い回せる範囲を知るために使う。保存しない
+     */
+    var stableLength: Int = 0
+        private set
+
+    /** [stableLength] を今の長さにする */
+    fun markStable() {
+        stableLength = length
+    }
+
     /** 確保しているバッファの大きさ（テスト用） */
     val allocatedBytes: Int get() = buffer?.size ?: 0
 
@@ -43,6 +55,7 @@ internal class TtyBytes(private val limit: Int) {
         System.arraycopy(buffer!!, head, dst, off, n)
         head += n
         length -= n
+        stableLength = 0
         if (length == 0) clear()
     }
 
@@ -63,6 +76,7 @@ internal class TtyBytes(private val limit: Int) {
     fun dropLast(n: Int) {
         require(n in 0..length) { "範囲外: $n" }
         length -= n
+        stableLength = minOf(stableLength, length)
         if (length == 0) clear()
     }
 
@@ -71,6 +85,7 @@ internal class TtyBytes(private val limit: Int) {
         buffer = null
         head = 0
         length = 0
+        stableLength = 0
     }
 
     /** 中身を [bytes] に置き換える（保存から戻す。#82）。[limit] を超えるなら [IllegalArgumentException] */

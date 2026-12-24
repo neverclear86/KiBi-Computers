@@ -1,11 +1,13 @@
 package pro.ikili.kibicomputers.core.kernel.tty
 
+import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import pro.ikili.kibicomputers.core.display.CharWidth
 import pro.ikili.kibicomputers.core.kernel.io.ReadResult
 import pro.ikili.kibicomputers.core.kernel.io.WriteResult
 import pro.ikili.kibicomputers.core.kernel.obj.ObjectTable
@@ -625,6 +627,196 @@ class TtyTest {
         t.setMode(cbreak, sink)
         t.type(up)
         assertEquals(up, t.readText())
+    }
+
+    @Test
+    fun `呼び戻しは、配っていない出力が空でなく空きが足りなければ、行も位置も変えない`() {
+        val t = tty()
+        val long = "x".repeat(600)
+        t.type("$long\n")
+        t.type("yy\n")
+        t.readText()
+        t.readText()
+        t.out()
+        t.type(up)
+        assertEquals("yy", t.out())
+        // プロセスの出力で空きを減らす。エコーの空きは 16384 + 1024 - 16300 = 1108 バイトで、600 バイトの行の呼び戻し（2 × 600 + 8 × 2）は
+        // 収まらない。BEL も鳴らさない
+        t.writeText("p".repeat(16300))
+        t.type(up)
+        assertEquals(2, t.editingLength)
+        assertEquals("p".repeat(16300), t.out())
+        // 出力が空になれば動く（位置は変わっていないので、1つ前の行）
+        t.type(up)
+        assertEquals(600, t.editingLength)
+        // 下の矢印も同じ。今の行（600 バイト）の消去（8 × 600）が収まらない間は動かない
+        t.writeText("p".repeat(12500))
+        t.type(down)
+        assertEquals(600, t.editingLength)
+        assertEquals("\b \b".repeat(2) + long + "p".repeat(12500), t.out())
+        t.type(down)
+        assertEquals(2, t.editingLength)
+        assertEquals("\b \b".repeat(600) + "yy", t.out())
+        assertEquals(0L, t.droppedEchoBytes)
+        t.type("\n")
+        assertEquals("yy\n", t.readText())
+    }
+
+    @Test
+    fun `呼び戻しは、配っていない出力があっても、空きが足りれば動く`() {
+        val t = tty()
+        t.type("one\ntwo\n")
+        t.readText()
+        t.readText()
+        t.type(up + up + down)
+        assertEquals("one\r\ntwo\r\ntwo" + "\b \b".repeat(3) + "one" + "\b \b".repeat(3) + "two", t.out())
+    }
+
+    @Test
+    fun `消去は消す分だけを調べる`() {
+        val t = tty()
+        t.type("a".repeat(4000) + " bb")
+        t.out()
+        var before = t.lineCharsExamined
+        repeat(2) { t.type("\u007f") }
+        t.type("\u0017")
+        assertEquals(0, t.editingLength)
+        // 消した 4003 文字の分だけ（1文字あたり3回まで）
+        assertTrue(t.lineCharsExamined - before <= 3 * 4003, "${t.lineCharsExamined - before}")
+        t.type("a".repeat(4095))
+        t.out()
+        before = t.lineCharsExamined
+        repeat(100) { t.type("\u007f") }
+        assertTrue(t.lineCharsExamined - before <= 3 * 100, "${t.lineCharsExamined - before}")
+    }
+
+    @Test
+    fun `長い行の末尾でタブと Backspace を繰り返しても、調べる回数は打った量に比例する`() {
+        val t = tty()
+        t.type("a".repeat(4094))
+        t.out()
+        var before = t.lineCharsExamined
+        repeat(1000) {
+            t.type("\t\u007f")
+            // 4094 桁の後のタブは 2 桁
+            assertEquals("\t\b\b", t.out())
+        }
+        assertTrue(t.lineCharsExamined - before <= 4094 + 6 * 1000, "${t.lineCharsExamined - before}")
+        // 行の端を打ち直しながらでも同じ
+        before = t.lineCharsExamined
+        repeat(1000) {
+            t.type("\u007fa\t\u007f")
+            assertEquals("\b \ba\t\b\b", t.out())
+        }
+        assertTrue(t.lineCharsExamined - before <= 3 * 4 * 1000, "${t.lineCharsExamined - before}")
+        assertEquals(4094, t.editingLength)
+    }
+
+    @Test
+    fun `行の端が短くなって文字の区切りが変わったら、タブの幅を数え直す`() {
+        val t = tty()
+        // 途中で切れた 3 バイトの文字は、1 バイトずつの 2 桁
+        t.typeBytes(byteArrayOf(0xE2.toByte(), 0x82.toByte(), 0x09))
+        t.out()
+        t.type("\u007f")
+        assertEquals("\b".repeat(6), t.out())
+        // 続きのバイトが足されると、1 文字の 1 桁（€）になる
+        t.typeBytes(byteArrayOf(0xAC.toByte(), 0x09))
+        t.out()
+        t.type("\u007f")
+        assertEquals("\b".repeat(7), t.out())
+    }
+
+    /**
+     * 消去のエコーを、行の全部を前から区切り、行の始まりから桁を数えて求める（#1270 より前のやり方。比べる相手）。
+     * 返り値は（残る行の長さ、エコー）
+     */
+    private fun eraseFromStart(line: ByteArray, key: Char, startColumn: Int): Pair<Int, ByteArray> {
+        fun charAt(i: Int): Pair<Int, Int> {
+            val b = line[i].toInt() and 0xFF
+            if (b < 0x80) return 1 to (if (b == 0x09) -1 else if (b < 0x20) 2 else 1)
+            val n = when {
+                b and 0xE0 == 0xC0 -> 2
+                b and 0xF0 == 0xE0 -> 3
+                b and 0xF8 == 0xF0 -> 4
+                else -> return 1 to 1
+            }
+            var cp = b and (0xFF shr (n + 1))
+            for (k in 1 until n) {
+                if (i + k >= line.size) return (line.size - i) to 0
+                val c = line[i + k].toInt() and 0xFF
+                if (c and 0xC0 != 0x80) return 1 to 1
+                cp = (cp shl 6) or (c and 0x3F)
+            }
+            return n to CharWidth.of(cp)
+        }
+        val starts = ArrayList<Int>()
+        val cells = ArrayList<Int>()
+        var i = 0
+        var col = startColumn
+        while (i < line.size) {
+            val (n, width) = charAt(i)
+            val w = if (width < 0) 8 - col % 8 else width
+            starts += i
+            cells += w
+            col += w
+            i += n
+        }
+        fun blank(at: Int) = line[at] == ' '.code.toByte() || line[at] == '\t'.code.toByte()
+        val target = when (key) {
+            '\u007f' -> starts.lastOrNull() ?: 0
+            '\u0015' -> 0
+            else -> {
+                var end = line.size
+                while (end > 0 && blank(end - 1)) end--
+                while (end > 0 && !blank(end - 1)) end--
+                end
+            }
+        }
+        val echo = StringBuilder()
+        for (k in starts.indices.reversed()) {
+            if (starts[k] < target) break
+            echo.append("\b".repeat(cells[k]))
+            if (line[starts[k]] != '\t'.code.toByte()) echo.append(" ".repeat(cells[k])).append("\b".repeat(cells[k]))
+        }
+        return target to echo.toString().toByteArray()
+    }
+
+    @Test
+    fun `後ろから区切る消去のエコーは、行の全部を前から区切るやり方と同じになる`() {
+        fun bytes(vararg v: Int) = ByteArray(v.size) { v[it].toByte() }
+        // 半角・空白・タブ・全角・制御文字・結合文字・4 バイトの文字と、壊れた UTF-8（はぐれた続き、途中で切れた先頭、使わないバイト）
+        val pieces = listOf("a", " ", "\t", "あ", "é", "\u0001", "\u0301", "😀").map { it.toByteArray() } + listOf(
+            bytes(0x80), bytes(0x80, 0x80, 0x80, 0x80, 0x80), bytes(0xC3), bytes(0xE3, 0x81), bytes(0xF0, 0x9F), bytes(0xF0), bytes(0xFF),
+        )
+        val keys = listOf('\u007f', '\u007f', '\u007f', '\u0017', '\u0015')
+        val random = java.util.Random(1270)
+        repeat(5000) { trial ->
+            val t = tty()
+            val prompt = random.nextInt(20)
+            t.writeText(">".repeat(prompt))
+            var line = ByteArray(0)
+            repeat(random.nextInt(14)) { line += pieces[random.nextInt(pieces.size)] }
+            t.typeBytes(line)
+            t.out()
+            repeat(6) {
+                val key = keys[random.nextInt(keys.size)]
+                val (target, echo) = eraseFromStart(line, key, prompt)
+                t.type(key.toString())
+                val actual = t.drainOutput(sink) ?: ByteArray(0)
+                assertArrayEquals(echo, actual, "$trial: ${line.joinToString(" ") { "%02x".format(it) }} key=${key.code}")
+                assertEquals(target, t.editingLength, "$trial")
+                line = line.copyOf(target)
+                // 消した後に足して、前の消去で数えた桁が古くなる並びも比べる（行が空になると始まりの桁が変わるので、空でないときだけ）
+                if (line.isNotEmpty() && random.nextBoolean()) {
+                    var more = ByteArray(0)
+                    repeat(1 + random.nextInt(3)) { more += pieces[random.nextInt(pieces.size)] }
+                    line += more
+                    t.typeBytes(more)
+                    t.out()
+                }
+            }
+        }
     }
 
     @Test

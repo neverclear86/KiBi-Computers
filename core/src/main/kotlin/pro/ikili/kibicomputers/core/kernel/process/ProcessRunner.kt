@@ -1302,7 +1302,7 @@ internal class ProcessRunner(private val machine: Machine) {
         check(builder.initialFuel == 0L && builder.fuelHandler == null) { "ABI 層は builder.fuel を呼ばない（燃料はカーネルが設定する）" }
         check(builder.memoryBudget == null && !builder.writtenMemory && builder.maxMemoryPages == WasmMemory.MAX_PAGES) { "ABI 層は builder.memoryLimit を呼ばない（メモリの上限はカーネルが設定する）" }
         check(builder.asyncStack == null) { "ABI 層は builder.asyncStack を呼ばない（退避先はカーネルが設定する）" }
-        // RAM は初めて書き込んだ 4 KiB の区画で数える（#407）。ページ数はアドレス空間の上限だけを見る。
+        // RAM は初期データと初めて書き込んだ 4 KiB の区画で数える（#407・#1265）。ページ数はアドレス空間の上限だけを見る。
         // アドレス空間は RAM より大きくてよい（書かない所は数えない）。RAM がそれより大きいマシンでは RAM まで
         val ramPages = minOf(rt.memory.limitPages, machine.memoryAccount.limitPages)
         builder.writtenMemoryLimit(maxOf(ADDRESS_SPACE_PAGES, ramPages), rt.memory) { rt.memoryGrowRefusal = rt.memory.lastRefusal }
@@ -1396,6 +1396,17 @@ internal class ProcessRunner(private val machine: Machine) {
             }
 
             override fun chargeFuel(amount: Long) = ctx.chargeFuel(amount)
+
+            override fun tryHold(bytes: Long): Boolean {
+                if (!rt.memory.tryReserveBytes(bytes)) return false
+                rt.canonHoldBytes += bytes
+                return true
+            }
+
+            override fun releaseHold(bytes: Long) {
+                rt.canonHoldBytes -= bytes
+                rt.memory.releaseBytes(bytes)
+            }
         }
         // 待機点への変換をかけたもの（#757）: 全 core インスタンスが退避した値を、プロセスの 1 つのスタック（Process.asyncStack）に積む
         val asyncStack = if (program.waitPoints) {
@@ -1661,6 +1672,11 @@ internal class ProcessRunner(private val machine: Machine) {
         if (rt.coreInstanceOverheadBytes > 0) {
             rt.memory.releaseBytes(rt.coreInstanceOverheadBytes)
             rt.coreInstanceOverheadBytes = 0
+        }
+        // コンポーネントの間で渡す値の予約は、呼び出しの finally が返し終えている（#1269）。残っていたら（返す途中で例外が出たなど）ここで返す
+        if (rt.canonHoldBytes > 0) {
+            rt.memory.releaseBytes(rt.canonHoldBytes)
+            rt.canonHoldBytes = 0
         }
         // fd をすべて閉じる（ゾンビは fd を持たない。#58）
         FdTable(process, machine.kernel.objects, machine.wakeSink).closeAll()

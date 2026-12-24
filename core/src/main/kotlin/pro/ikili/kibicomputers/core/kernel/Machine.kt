@@ -177,14 +177,14 @@ public class MachineConfig private constructor(builder: Builder) {
     public val maxHostCallsPerTick: Int = builder.maxHostCallsPerTick
 
     /**
-     * コンピューター全体の RAM（バイト。#39）。全プロセスの線形メモリ（初めて書き込んだ 4 KiB の区画の数。#407）などの合計の上限で、
+     * コンピューター全体の RAM（バイト。#39）。全プロセスの線形メモリ（初期データと初めて書き込んだ 4 KiB の区画の数。#407・#1265）などの合計の上限で、
      * 64 KiB（1 ページ）単位に切り捨てて使う。
      * 仮: 32 MiB（RAM のアイテムで変わる。#123。wasi-libc の既定のスタックが 16 MiB なので、それより大きくしている）
      */
     public val memoryBytes: Long = builder.memoryBytes
 
     /**
-     * 1 プロセスの線形メモリ（書き込んだ区画。#407）の合計の上限（バイト。#39）。64 KiB 単位に切り捨てて使う。
+     * 1 プロセスの線形メモリ（初期データと書き込んだ区画。#407・#1265）の合計の上限（バイト。#39）。64 KiB 単位に切り捨てて使う。
      * 仮: [memoryBytes] と同じ（1つのプロセスが RAM をすべて使ってよい）
      */
     public val maxProcessMemoryBytes: Long = builder.maxProcessMemoryBytes ?: builder.memoryBytes
@@ -2578,7 +2578,7 @@ public class Machine private constructor(
 
     /**
      * コンソールの TTY に書いて、まだ [pumpConsole] で書いていないプロセスの数（#419。カーネルロック）。
-     * 0 より大きい間は、TTY に残った出力を書き手がいないものとして、メインスレッドが取り出さない（[drainStaleConsoleOutput]）。
+     * 0 より大きい間は、TTY に残った出力を書き手がいないものとして、メインスレッドが取り出さない（[drainUnreservedConsoleOutput]）。
      * 予約の持ち主はプロセスで（[ProcessRuntime.consolePumpReserved]。1 つのプロセスが数えるのは 1 つまで）、[pumpConsole] か
      * プロセスの終わり（`ProcessRunner.finishLocked`）の早い方で戻る（#890。スタックが尽きて [pumpConsole] に届かなくても残らない）。
      * メインスレッドは tick ごとにこの数だけを読む（プロセスを数え直さない）
@@ -4239,8 +4239,8 @@ public class Machine private constructor(
             try {
                 if (ttyPending) {
                     ttyPending = false
-                    // 書く先があれば、TTY の出力は書いたプロセスが自分のスレッドで書く。残ったままのものだけ取り出す（#355）
-                    (if (locked == null) drainConsoleOutput() else drainStaleConsoleOutput())?.let(::append)
+                    // 書く先があれば、プロセスが書いた TTY の出力はそのプロセスのスレッドが書く。書き手のいないものだけ取り出す（#355）
+                    (if (locked == null) drainConsoleOutput() else drainUnreservedConsoleOutput())?.let(::append)
                 }
                 val b = bytes ?: return
                 bytes = null
@@ -4262,41 +4262,21 @@ public class Machine private constructor(
         }
     }
 
-    // 前の通知で見た、コンソールの TTY の出力の位置（-1 = 見ていない）。メインスレッドだけで使う（#355）
-    private var lastSeenTtyWritten = -1L
-
     // 次に通知を配るとき（次の tick 以降）に、TTY の出力が残ったままか見直す
     private var recheckTtyOutput = false
 
     /**
-     * 書く先（[consoleSink]）があるとき、コンソールの TTY に残ったままの出力を取り出す（#355）。
-     * TTY の出力は、ふつうは書いたプロセスが [pumpConsole] で自分のスレッドで書くので、メインスレッドでは書かない。
-     * 前の tick の通知から書き足されずに残っているもの（キー入力のエコー、プロセスが書けなかった分など）だけを取り出す。
-     * まだ書き足されているか、TTY に書いたプロセスがまだ書いていない（[consolePumpsReserved]。書き手のスレッドが遅れているだけ。#419）
-     * なら取り出さず、次に通知を配るとき（次の tick 以降）に見直す
+     * 書く先（[consoleSink]）があるとき、コンソールの TTY の出力のうち、書き手のいないものを取り出す（#355）。
+     * プロセスが書いた出力は、書いたプロセスが [pumpConsole] で自分のスレッドで書くので、メインスレッドでは書かない。
+     * TTY に書いたプロセスがまだ書いていない（[consolePumpsReserved]。#419）なら取り出さず、次に通知を配るとき（次の tick 以降）に見直す。
+     * 予約がなければ、すぐ取り出す（キー入力のエコー、プロセスが書けなかった分など）。打ち続けて書き足され続けていても、毎 tick 出る（#1270）
      */
-    private fun drainStaleConsoleOutput(): ByteArray? = lock.withLockValue {
-        val id = kernel.consoleTtyId
-        val tty = (if (id == 0) null else kernel.objects[id] as? Tty) ?: return@withLockValue null
-        when {
-            tty.outputAvailable == 0 -> {
-                lastSeenTtyWritten = -1
-                null
-            }
-            consolePumpsReserved > 0 -> {
-                lastSeenTtyWritten = -1
-                recheckTtyOutput = true
-                null
-            }
-            tty.outputWritten == lastSeenTtyWritten -> {
-                lastSeenTtyWritten = -1
-                tty.drainOutput(wakeSink)
-            }
-            else -> {
-                lastSeenTtyWritten = tty.outputWritten
-                recheckTtyOutput = true
-                null
-            }
+    private fun drainUnreservedConsoleOutput(): ByteArray? = lock.withLockValue {
+        if (consolePumpsReserved == 0) {
+            drainConsoleOutputLocked()
+        } else {
+            recheckTtyOutput = true
+            null
         }
     }
 

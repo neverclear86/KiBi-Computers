@@ -144,7 +144,7 @@ class WrittenMemoryTest {
     }
 
     @Test
-    fun `入力を待っているLuaのREPLは、書き換えた区画だけを数え、データセグメントはROMとして数えない`() = timeout(limit) {
+    fun `入力を待っているLuaのREPLは、書き換えた区画とデータセグメントの区画を数える`() = timeout(limit) {
         Harness(execRuntime = EndiveRuntime()).use { h ->
             val host = ConsoleHost()
             val m = h.machine(fuelPerTick = 10_000_000, host = host, memoryBytes = 256 * kib)
@@ -159,8 +159,8 @@ class WrittenMemoryTest {
             assertTrue(written in 1..48, "書き換え $written 区画")
             assertTrue(rom in 1..16, "ROM $rom 区画")
             assertTrue(memory.pages * 16 > written + rom, "宣言したページ数より少ない")
-            // マシンの RAM には、書き換えた区画とテーブル（#361）の分が入る
-            assertTrue(m.memoryAccount.usedBytes >= written * 4096L, "RAM ${m.memoryAccount.usedBytes}")
+            // マシンの RAM には、書き換えた区画・初期データの区画（#1265）とテーブル（#361）の分が入る
+            assertTrue(m.memoryAccount.usedBytes >= (written + rom) * 4096L, "RAM ${m.memoryAccount.usedBytes}")
             m.stop()
             h.tickUntil("止まらない") { m.stateOf(pid).isTerminal }
         }

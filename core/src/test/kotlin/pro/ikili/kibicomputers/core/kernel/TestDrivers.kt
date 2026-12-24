@@ -10,6 +10,7 @@ import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
 import pro.ikili.kibicomputers.core.kernel.process.ProcessRuntime
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.kernel.process.Program
+import pro.ikili.kibicomputers.core.kernel.process.ProgramCache
 import pro.ikili.kibicomputers.core.kernel.process.SnapshotCapableDriver
 import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
 import pro.ikili.kibicomputers.core.persist.ModuleStore
@@ -145,7 +146,8 @@ internal class Harness(
     rebootBackoff: RebootBackoff = RebootBackoff.DEFAULT,
     /**
      * tick ごとの予算（#356）を測る時計。既定は止まった時計で、予算は効かない（初回のログ・クラスの読み込みで、
-     * 実際の時間の予算が効いて通知が次の tick に回り、テストが不安定にならないように）。予算を確かめるテストは手で進める時計を渡す
+     * 実際の時間の予算が効いて通知が次の tick に回り、テストが不安定にならないように）。予算を確かめるテストは手で進める時計を渡す。
+     * 復元の読み込みが混んでいる間の経過（#363）もこの時計で数えるので、混雑の上限を確かめるテストも手で進める時計を渡す
      */
     nanoTime: () -> Long = { 0L },
     /**
@@ -162,6 +164,8 @@ internal class Harness(
      * 期限より短く、後に続くテストを巻き込まないための余裕を残す）
      */
     private val firstCloseWaitMillis: Long = CLOSE_FIRST_WAIT_MILLIS,
+    /** 実行ファイルの読み込みの失敗を覚えておく時間（ナノ秒。#1214） */
+    programFailureTtlNanos: Long = ProgramCache.DEFAULT_FAILURE_TTL_NANOS,
 ) : AutoCloseable {
     val runtime = FakeWasmRuntime()
     val scheduler = MachineScheduler.create(
@@ -178,6 +182,7 @@ internal class Harness(
             rebootBackoff = rebootBackoff,
             nanoTime = nanoTime,
             programLoader = if (sharePrograms && SharedPrograms.shareable(schedulerConfig)) SharedPrograms.executableLoader else null,
+            programFailureTtlNanos = programFailureTtlNanos,
         ),
     )
     private var counter = 0

@@ -36,7 +36,7 @@ public class RestoreRequest @JvmOverloads constructor(
 
 /**
  * 復元の終わりの知らせ（#85）。メインスレッドで、マシンの通知の列から1回だけ届く。
- * 保存元のない冷えた起動（ID がない・新しい ID・書き込みが終わらない。#1221）と、[Machine.restore] が受け付けなかったときは、
+ * 保存元のない冷えた起動（ID がない・新しい ID。#1221）と、[Machine.restore] が受け付けなかったときは、
  * [pro.ikili.kibicomputers.core.computer.ComputerCase.startRestore] の中から同期で [RestoreOutcome.COLD_BOOT] が届く
  * （マシンの復元の経路は通らないので、`quiesce` はない。下の `quiesce` の説明は当たらない）。
  * 後段の失敗（カーネルの不整合。[pro.ikili.kibicomputers.core.kernel.MachineState.CRASHED]）では呼ばない（ADR 0085）。
@@ -84,9 +84,6 @@ public enum class ColdBootCause(
     /** `claim` が新しい ID を振った（`NEW_ID_*`） */
     NEW_ID("new machine id"),
 
-    /** 期限を過ぎても、その ID の書き込みが終わらない */
-    WRITES_PENDING("save not finished"),
-
     /** 戻せる世代がない（`restorableGeneration` が空） */
     NO_GENERATION("no saved state"),
 
@@ -102,7 +99,7 @@ public enum class ColdBootCause(
     /** モジュールが置き場にない */
     MODULE_MISSING("program missing"),
 
-    /** 読み込み直したモジュールのハッシュが保存データと合わない・読み込めない */
+    /** 読み込み直したモジュールのハッシュが保存データと合わない・読み込めない（時間切れのやり直しを使い切ったときも。#1214） */
     MODULE_MISMATCH("program changed"),
 
     /** 戻せないプロセス（ABI 層 0・p1 以外、入口と状態の組み合わせが表にない、BLOCKING のドライバー） */
@@ -137,18 +134,17 @@ public enum class ColdBootCause(
     public companion object {
         /**
          * 復元の順番が来たときに、保存元を作らず最初から冷えた起動にする理由を決める（#1221、ADR 1188 の S04×E21）。
-         * 保存元を作って戻すなら `null`。優先は [NO_IDENTITY] → [WRITES_PENDING] → [NEW_ID]。
+         * 保存元を作って戻すなら `null`。優先は [NO_IDENTITY] → [NEW_ID]。
+         * 書き込みが終わっていない台は、終わるまで順番が来ない（[RestoreQueue]。#1273）ので、ここには来ない。
          *
          * @param hasStore ID を確かめる置き場がある（ないときは ID を振れないので [NO_IDENTITY]）
          * @param hasIdentity 今の ID がある
-         * @param writesTimedOut その ID の書き込みが期限までに終わらなかった
          * @param newIdUnwritten `claim` が新しい ID を振った直後で、まだ1つも書いていない（世代 0）
          */
         @JvmStatic
-        public fun forColdStart(hasStore: Boolean, hasIdentity: Boolean, writesTimedOut: Boolean, newIdUnwritten: Boolean): ColdBootCause? =
+        public fun forColdStart(hasStore: Boolean, hasIdentity: Boolean, newIdUnwritten: Boolean): ColdBootCause? =
             when {
                 !hasStore || !hasIdentity -> NO_IDENTITY
-                writesTimedOut -> WRITES_PENDING
                 newIdUnwritten -> NEW_ID
                 else -> null
             }

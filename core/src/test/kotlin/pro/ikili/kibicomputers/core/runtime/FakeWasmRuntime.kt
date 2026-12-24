@@ -166,10 +166,16 @@ internal class FakeInstance(override val module: FakeModule, private val config:
     private val fakeMemory: FakeMemory? = module.memoryPages?.let { pages ->
         val max = minOf(FakeMemory.MAX_PAGES, config.maxMemoryPages)
         if (config.writtenMemory) {
-            // #407: データは ROM として書き、書き換えた 4 KiB の区画だけを数える
+            // #407・#1265: データの区画も、書く前に数える。数えられなければ、数えた分を返して作らない（Endive と同じく WasmLinkException）
             FakeMemory(pages, max, written = FakeWrittenCount(config.writtenMemoryBudget, config.onMemoryGrowRefused)).also { m ->
-                module.data.forEach { (offset, bytes) -> m.write(offset, bytes) }
-                m.startCounting()
+                try {
+                    module.data.forEach { (offset, bytes) -> m.write(offset, bytes) }
+                } catch (e: WasmTrapException) {
+                    m.releaseAll()
+                    if (tableBytes > 0) config.tableBudget?.releaseBytes(tableBytes)
+                    throw WasmLinkException("ダミー: 初期データの区画を確保できない（RAM が足りない）", e)
+                }
+                m.initialized()
             }
         } else {
             FakeMemory(pages, max, config.memoryBudget).also { m -> module.data.forEach { (offset, bytes) -> m.write(offset, bytes) } }
@@ -254,27 +260,41 @@ internal class FakeInstance(override val module: FakeModule, private val config:
 }
 
 /**
- * 書き換えた 4 KiB の区画を数える（#407。Endive の `WrittenPagesMemory` と同じ規則のダミー）。
+ * 初期データの区画（#1265）と、書き換えた 4 KiB の区画を数える（#407。Endive の `WrittenPagesMemory` と同じ規則のダミー）。
+ * 初期データの区画に初めて書いても、数え直さずに書き換えた区画へ移す。
  * 書き込みで数えられなければ [WasmTrapKind.OUT_OF_MEMORY] のトラップ。grow は増やした所の最初と最後の区画を数え、
  * 数えられなければ -1 にして [onGrowRefused] を呼ぶ。区画の表（#753。1 ページ 128 バイト）は数えない
  * （カーネルの試験が、区画の数だけで境界を決められるように。表を数える規則は `WrittenPagesMemoryTest` と Endive で動かす試験で確かめる）
  */
 internal class FakeWrittenCount(val budget: WasmTableBudget?, val onGrowRefused: Runnable?) {
-    val written = java.util.BitSet()
-    var count = 0
-    var counting = false
+    /** 数えた区画（初期データと、書き換えたもの） */
+    val counted = java.util.BitSet()
 
-    /** [chunk] を書き換えた区画として数える。数えられなければトラップ */
+    /** [counted] のうち、初期データのまま書き換えていない区画 */
+    val rom = java.util.BitSet()
+
+    /** 書き換えた区画の数 */
+    val writtenCount: Int get() = counted.cardinality() - rom.cardinality()
+    var counting = true
+
+    /** 初期データを書いている間は `true`（数えた区画を [rom] にする） */
+    var initializing = true
+
+    /** [chunk] に書く前に、まだなら数える。数えられなければトラップ */
     fun touch(chunk: Int) {
-        if (!counting || written[chunk]) return
-        if (budget != null && !budget.tryReserveBytes(CHUNK.toLong())) throw WasmTrapException(WasmTrapKind.OUT_OF_MEMORY, "ダミー: RAM が足りない")
-        written.set(chunk)
-        count++
+        if (!counting) return
+        if (!counted[chunk]) {
+            if (budget != null && !budget.tryReserveBytes(CHUNK.toLong())) throw WasmTrapException(WasmTrapKind.OUT_OF_MEMORY, "ダミー: RAM が足りない")
+            counted.set(chunk)
+        }
+        rom.set(chunk, initializing)
     }
 
     fun releaseAll() {
+        val count = counted.cardinality()
         if (count > 0) budget?.releaseBytes(count.toLong() * CHUNK)
-        count = 0
+        counted.clear()
+        rom.clear()
         counting = false
     }
 
@@ -295,13 +315,13 @@ internal class FakeMemory(
 ) : WasmMemory {
     private var bytes = ByteArray(initialPages * WasmMemory.PAGE_SIZE)
 
-    /** ここまでに書いた分を ROM とし、以後の書き込みを数える */
-    fun startCounting() {
-        written?.counting = true
+    /** ここまでに書いた分を初期データ（ROM）とし、以後の書き込みを書き換えた区画にする */
+    fun initialized() {
+        written?.initializing = false
     }
 
     /** 書き換えた区画の数（#407） */
-    val writtenChunks: Int get() = written?.count ?: -1
+    val writtenChunks: Int get() = written?.writtenCount ?: -1
 
     private fun touch(start: Int, length: Int) {
         val w = written ?: return
@@ -325,9 +345,8 @@ internal class FakeMemory(
                 written.onGrowRefused?.run()
                 return -1
             }
-            written.written.set(head)
-            written.written.set(tail)
-            written.count += edges
+            written.counted.set(head)
+            written.counted.set(tail)
         }
         if (deltaPages > 0 && budget != null) {
             if (!budget.tryReserve(deltaPages)) return -1
@@ -349,11 +368,10 @@ internal class FakeMemory(
         if (len == 0L || w == null || !w.counting) return true
         val first = (start / FakeWrittenCount.CHUNK).toInt()
         val last = ((start + len - 1) / FakeWrittenCount.CHUNK).toInt()
-        val fresh = (first..last).count { !w.written[it] }
-        if (fresh == 0) return true
-        if (w.budget != null && !w.budget.tryReserveBytes(fresh.toLong() * FakeWrittenCount.CHUNK, keepBytes)) return false
-        for (i in first..last) w.written.set(i)
-        w.count += fresh
+        val fresh = (first..last).count { !w.counted[it] }
+        if (fresh > 0 && w.budget != null && !w.budget.tryReserveBytes(fresh.toLong() * FakeWrittenCount.CHUNK, keepBytes)) return false
+        w.counted.set(first, last + 1)
+        w.rom.clear(first, last + 1)
         return true
     }
 

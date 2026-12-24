@@ -127,7 +127,8 @@ class LuaShrinkReallocTest {
     @ParameterizedTest(name = "{0} 残り {1} KiB")
     @MethodSource("cases")
     fun `上限の近くで区画が変わる縮めをしてもトラップにならない`(kind: String, remainingKib: Long) = timeout(limit) {
-        val (state, console) = runSqueezed(scripts.getValue(kind), 1024 * kib, remainingKib * kib)
+        // 初期データも数えるので（#1265）、1 MiB では array16384 が待つまでに使う量に、残りの 64 KiB が足りない
+        val (state, console) = runSqueezed(scripts.getValue(kind), (1024 + 64) * kib, remainingKib * kib)
         // 縮めが通っても、新しい区画を数えられずに元の所のまま返っても、Lua として最後まで動く。
         // 残りが少ないと、縮めの前後の別の確保（ハッシュの部分、文字列）が not enough memory になりうる（pcall の外なら Lua のエラーで終わる）
         assertEquals(ProcessState.EXITED, state, console)

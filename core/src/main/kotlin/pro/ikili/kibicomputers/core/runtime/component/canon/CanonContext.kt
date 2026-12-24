@@ -99,11 +99,14 @@ internal object CanonLimits {
  * 1 回の呼び出し（lift と lower の両方）で写す量の予算（ADR 0264「予算」）。仕様の検査は 1 つの list・string が
  * 線形メモリに収まるかだけなので、要素がみな同じ大きな領域を指すと、小さな線形メモリでホストに大きな確保をさせられる。
  * それを、写したバイト数（list・string の中身）と値の数（値 1 つごと）の合計で抑え、超えたらトラップにする。
- * 呼び出しごとに作る（スレッドをまたいで共有しない）。使った量（[usedBytes]・[usedValues]）は、リンカーが燃料に換算してよい
+ * 呼び出しごとに作る（スレッドをまたいで共有しない）。使った量（[usedBytes]・[usedValues]）は、リンカーが燃料に換算してよい。
+ *
+ * [hold] は、lift した値がホストのヒープを占める量の置き場（#1269）。lift の側だけが足す（lower は新しい値を持たない）。`null` なら数えない
  */
 internal class CanonBudget(
     val maxBytes: Long = CanonLimits.DEFAULT_MAX_BYTES,
     val maxValues: Long = CanonLimits.DEFAULT_MAX_VALUES,
+    val hold: CanonHold? = null,
 ) {
     var usedBytes: Long = 0
         private set
@@ -124,6 +127,13 @@ internal class CanonBudget(
     fun value() {
         if (usedValues >= maxValues) CanonTraps.trap("1 回の呼び出しで写す値の数が上限（$maxValues）を超えた")
         usedValues++
+    }
+
+    /** lift で値を 1 つ作る（[value] に加えて、持つ量にも足す） */
+    @Throws(WasmTrapException::class)
+    fun liftValue() {
+        value()
+        hold?.addValue()
     }
 }
 
@@ -182,4 +192,7 @@ internal object CanonTraps {
     fun trap(message: String): Nothing = throw WasmTrapException(WasmTrapKind.OTHER, message)
 
     fun outOfBounds(message: String): Nothing = throw WasmTrapException(WasmTrapKind.MEMORY_OUT_OF_BOUNDS, message)
+
+    /** RAM に予約できない（コンソールの文は、最後に断った段で決まるので、断られた直後に投げる。ADR 0048） */
+    fun outOfMemory(message: String): Nothing = throw WasmTrapException(WasmTrapKind.OUT_OF_MEMORY, message)
 }

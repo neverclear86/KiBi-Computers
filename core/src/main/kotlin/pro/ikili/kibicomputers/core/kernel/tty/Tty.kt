@@ -22,7 +22,10 @@ import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
  *   [WakeSink.outputPending] で知らせ（待ち手は起こさない）、tick ごとに [drainOutput] で取り出す
  * - Ctrl+C・Ctrl+\ は [TtyInputResult.signals] で返す。画面の大きさ（[size]）とその世代（[sizeGeneration]）も持つ
  * - canonical では、エコーしているときに確定した行を履歴に残し、上下の矢印（`ESC [ A`・`ESC [ B`）で編集中の行に呼び戻す（#96）。
- *   ほかの `ESC [` と `ESC O` のシーケンスは行に入れずに読み捨てる
+ *   ほかの `ESC [` と `ESC O` のシーケンスは行に入れずに読み捨てる。呼び戻すのは、配っていない出力が空か、消去とエコーが収まる
+ *   空きがあるときだけ（#1270）
+ * - 入力はメインスレッドで処理するので、TTY の中の仕事は入力の量に比例させる（消去は消す分だけを見る。#1270）。エコーは出力に積むだけで、
+ *   端末へは tick の配る道で書く
  *
  * - 貼り付け（分けてよい入力）が入りきらないときは、残りを実行時だけの待ちの列に積み、プロセスが読んで空いたら続きを入れる（#609）
  *
@@ -66,6 +69,14 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
 
     /** 編集中の行（canonical のときだけ） */
     private val line = TtyBytes(inputCapacity)
+
+    /**
+     * 編集中の行の桁の覚え（タブの幅の数え用。#1270）。添字は文字の境目のバイト位置、値はそこの桁を [TAB_WIDTH] で割った余り
+     * （境目でなければ [NO_COLUMN]）。[columnKnown] の位置まで数えてある。行は後ろにだけ足し引きするので、前の分は次も使える。
+     * [line] から求め直せる実行時だけの値で、保存しない
+     */
+    private var columnMarks: ByteArray? = null
+    private var columnKnown = 0
 
     /** 配っていない出力 */
     private val output = TtyBytes(outputCapacity + ECHO_SLACK_BYTES)
@@ -131,10 +142,15 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
     val outputFree: Int get() = outputSpace.coerceAtLeast(0)
 
     /** 確保しているバッファの合計（テスト用） */
-    internal val allocatedBytes: Int get() = input.allocatedBytes + line.allocatedBytes + output.allocatedBytes + pending.allocatedBytes
+    internal val allocatedBytes: Int get() =
+        input.allocatedBytes + line.allocatedBytes + output.allocatedBytes + pending.allocatedBytes + (columnMarks?.size ?: 0)
 
     /** 履歴の行の数（テスト用） */
     internal val historyCount: Int get() = history.count
+
+    /** 消去のために、編集中の行の文字を調べた回数（テスト用の数え口。#1270。保存しない） */
+    internal var lineCharsExamined: Long = 0
+        private set
 
     private val readable: Boolean get() = input.length > 0 || lines.count > 0
 
@@ -431,7 +447,7 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
         val n = utf8Length(pending[0].toInt() and 0xFF)
         if (n < 2) return 1
         var k = 1
-        while (k < n && k < chunk && (pending[k].toInt() and 0xC0) == 0x80) k++
+        while (k < n && k < chunk && isContinuation(pending[k].toInt())) k++
         return k
     }
 
@@ -443,7 +459,7 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
         val n = utf8Length(src[i].toInt() and 0xFF)
         if (n < 2) return 1
         var k = 1
-        while (k < n && i + k < end && (src[i + k].toInt() and 0xC0) == 0x80) k++
+        while (k < n && i + k < end && isContinuation(src[i + k].toInt())) k++
         return k
     }
 
@@ -534,8 +550,7 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
             }
             DEL, BS -> {
                 if (line.length == 0) return
-                val starts = charStarts()
-                eraseTo(starts[starts.size - 1])
+                eraseTo(charStartBefore(line.length))
             }
             CTRL_U -> eraseTo(0)
             CTRL_W -> {
@@ -639,9 +654,10 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
             echoBytes(BEL)
             return
         }
-        val draft = if (historyCursor < 0) line.toByteArray() else historyDraft
-        if (!replaceLine(history[next])) return
-        historyDraft = draft
+        val bytes = history[next]
+        if (!canReplaceLine(bytes.size)) return
+        if (historyCursor < 0) historyDraft = line.toByteArray()
+        replaceLine(bytes)
         historyCursor = next
     }
 
@@ -650,7 +666,9 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
         if (!mode.echo || historyCursor < 0) return
         val next = historyCursor + 1
         val back = next >= history.count
-        if (!replaceLine(if (back) historyDraft ?: EMPTY else history[next])) return
+        val bytes = if (back) historyDraft ?: EMPTY else history[next]
+        if (!canReplaceLine(bytes.size)) return
+        replaceLine(bytes)
         if (back) {
             historyCursor = -1
             historyDraft = null
@@ -659,23 +677,36 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
         }
     }
 
-    /** 編集中の行を [bytes] に置き換える（消してからエコーする）。入らなければ BEL を鳴らして `false` */
-    private fun replaceLine(bytes: ByteArray): Boolean {
-        if (input.length + bytes.size > inputCapacity - 1 || bytes.size > MAX_LINE_BYTES) {
+    /**
+     * 編集中の行を、[size] バイトの行に置き換えてよいか。入力の上限に入らなければ BEL を鳴らして `false`。
+     *
+     * 呼び戻しは、数バイトのキーで行の長さの何倍もの消去とエコーを作れる。そのため、配っていない出力が空（配る側が追いついていれば
+     * いつも動く）か、消去とエコーが必ず収まる空きがあるときだけ許す（#1270）。空きがなければ何もせず `false`（BEL も鳴らさない）
+     */
+    private fun canReplaceLine(size: Int): Boolean {
+        if (input.length + size > inputCapacity - 1 || size > MAX_LINE_BYTES) {
             echoBytes(BEL)
             return false
         }
+        if (output.length == 0) return true
+        val room = outputCapacity + ECHO_SLACK_BYTES - output.length
+        return ERASE_ECHO_MAX_PER_BYTE * line.length + ECHO_MAX_PER_BYTE * size <= room
+    }
+
+    /** 編集中の行を [bytes] に置き換える（消してからエコーする）。[canReplaceLine] が `true` のときに呼ぶ */
+    private fun replaceLine(bytes: ByteArray) {
         eraseTo(0)
         for (x in bytes) {
             if (line.length == 0) lineStartColumn = column
             line.add(x)
             echoChar(x.toInt() and 0xFF)
         }
-        return true
     }
 
-    /** 行ごとの状態（履歴の呼び戻し・エスケープシーケンスの読み途中）を戻す */
+    /** 行ごとの状態（履歴の呼び戻し・エスケープシーケンスの読み途中・桁の覚え）を戻す */
     private fun resetLineState() {
+        columnMarks = null
+        columnKnown = 0
         historyCursor = -1
         historyDraft = null
         escState = ESC_NONE
@@ -705,23 +736,13 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
         if (mode.echo) echoBytes(BEL)
     }
 
-    /** 編集中の行の、文字の始まりの位置（UTF-8 の1文字ずつ） */
-    private fun charStarts(): IntArray {
-        val out = IntArray(line.length)
-        var count = 0
-        var i = 0
-        while (i < line.length) {
-            out[count++] = i
-            i += charAt(i, line.length).first
-        }
-        return out.copyOf(count)
-    }
-
     /**
-     * 編集中の行の [i] から始まる1文字の（バイト数、表示のセル数）。[end] で途切れた UTF-8 は、残り全部で幅 0。
+     * 編集中の行の [i] から始まる1文字の（バイト数、表示のセル数）。行の終わりで途切れた UTF-8 は、残り全部で幅 0。
      * 壊れた UTF-8 は1バイトで幅 1。タブの幅は桁によるので、ここでは -1 を返す
      */
-    private fun charAt(i: Int, end: Int): Pair<Int, Int> {
+    private fun charAt(i: Int): Pair<Int, Int> {
+        lineCharsExamined++
+        val end = line.length
         val b = line[i].toInt() and 0xFF
         if (b < 0x80) {
             return when {
@@ -736,36 +757,65 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
         for (k in 1 until n) {
             if (i + k >= end) return (end - i) to 0
             val c = line[i + k].toInt() and 0xFF
-            if (c and 0xC0 != 0x80) return 1 to 1
+            if (!isContinuation(c)) return 1 to 1
             cp = (cp shl 6) or (c and 0x3F)
         }
         return n to CharWidth.of(cp)
     }
 
-    /** 編集中の行を [target] バイトまで、後ろから1文字ずつ消す。エコーするなら、表示の幅の分だけ消す */
+    /** 編集中の行の [end]（文字の境目）の直前の文字の始まり。前から [charAt] で区切るのと同じ分け方を、後ろから求める */
+    private fun charStartBefore(end: Int): Int {
+        var start = end - 1
+        // 1文字は最大 MAX_CHAR_BYTES バイト。壊れた入力で続きのバイトが並んでいても、それより前は見ない
+        while (start > 0 && end - start < MAX_CHAR_BYTES && isContinuation(line[start].toInt())) start--
+        // start の文字が end の手前まで届かなければ、end - 1 は 1 バイトで数える、はぐれた続きのバイト
+        return if (start + charAt(start).first >= end) start else end - 1
+    }
+
+    /**
+     * 編集中の行の [pos] バイト目（タブの始まり）の桁を [TAB_WIDTH] で割った余り。前に数えた所（[columnMarks]）から先だけを数えるので、
+     * 仕事は、前に数えた後で行に足した分と、短くなった端の数バイトに比例する（#1270）
+     */
+    private fun columnBefore(pos: Int): Int {
+        var marks = columnMarks ?: ByteArray(INITIAL_COLUMN_MARKS)
+        if (marks.size <= pos) marks = marks.copyOf(maxOf(pos + 1, marks.size * 2))
+        columnMarks = marks
+        // 文字の区切りは後ろの MAX_CHAR_BYTES - 1 バイトまで見て決まるので、行が短くなっていたら、端のその分は数え直す
+        var i = minOf(columnKnown, line.stableLength - (MAX_CHAR_BYTES - 1)).coerceAtLeast(0)
+        while (i > 0 && marks[i] == NO_COLUMN) i--
+        if (i == 0) marks[0] = Math.floorMod(lineStartColumn, TAB_WIDTH).toByte()
+        while (i < pos) {
+            val (bytes, width) = charAt(i)
+            // 幅が負（タブ）なら、次はタブ位置
+            val next = if (width < 0) 0 else (marks[i] + width) % TAB_WIDTH
+            marks.fill(NO_COLUMN, i + 1, i + bytes)
+            i += bytes
+            marks[i] = next.toByte()
+        }
+        columnKnown = i
+        line.markStable()
+        return marks[pos].toInt()
+    }
+
+    /**
+     * 編集中の行を [target] バイト（文字の境目）まで、後ろから1文字ずつ消す。エコーするなら、表示の幅の分だけ消す。
+     * 行の長さによらず、消す分だけを見る（タブの幅は、覚えた桁から数える。#1270）
+     */
     private fun eraseTo(target: Int) {
         if (target >= line.length) return
         if (mode.echo) {
-            // 各文字の始まりの桁を、行の始まりの桁から数える
-            val starts = charStarts()
-            val cols = IntArray(starts.size + 1)
-            var col = lineStartColumn
-            for (k in starts.indices) {
-                cols[k] = col
-                val w = charAt(starts[k], line.length).second
-                col = if (w < 0) (col / TAB_WIDTH + 1) * TAB_WIDTH else col + w
-            }
-            cols[starts.size] = col
-            var k = starts.size - 1
-            while (k >= 0 && starts[k] >= target) {
-                val cells = cols[k + 1] - cols[k]
-                val isTab = (line[starts[k]].toInt() and 0xFF) == TAB
-                repeat(cells) { echoBytes(BS) }
-                if (!isTab) {
+            var end = line.length
+            while (end > target) {
+                val start = charStartBefore(end)
+                if (line[start].toInt() == TAB) {
+                    repeat(TAB_WIDTH - columnBefore(start)) { echoBytes(BS) }
+                } else {
+                    val cells = charAt(start).second
+                    repeat(cells) { echoBytes(BS) }
                     repeat(cells) { echoBytes(SPACE) }
                     repeat(cells) { echoBytes(BS) }
                 }
-                k--
+                end = start
             }
         }
         line.dropLast(line.length - target)
@@ -809,7 +859,7 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
 
     /** 出力した1バイトで、今の桁を進める */
     private fun trackColumn(b: Int) {
-        if (outRemaining > 0 && b and 0xC0 == 0x80) {
+        if (outRemaining > 0 && isContinuation(b)) {
             outCodePoint = (outCodePoint shl 6) or (b and 0x3F)
             outRemaining--
             if (outRemaining == 0) column += CharWidth.of(outCodePoint)
@@ -856,6 +906,18 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
         const val DEFAULT_ROWS: Int = 25
 
         const val TAB_WIDTH: Int = 8
+
+        /** [columnMarks] の、文字の境目でない位置の印 */
+        private const val NO_COLUMN: Byte = -1
+
+        /** [columnMarks] の最初の大きさ（仮の値） */
+        private const val INITIAL_COLUMN_MARKS = 64
+
+        /** 行の1バイトを消すエコーの最大のバイト数（タブの BS。全角・`^X` は 1 バイトあたりこれより少ない） */
+        private const val ERASE_ECHO_MAX_PER_BYTE = TAB_WIDTH
+
+        /** 行の1バイトのエコーの最大のバイト数（`^X`） */
+        private const val ECHO_MAX_PER_BYTE = 2
 
         /** 履歴の上限（行の数とバイト数。仮の値。確定は #251） */
         const val HISTORY_MAX_ENTRIES: Int = 32
@@ -951,6 +1013,9 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
         private const val DEL = 0x7F
 
         private fun isBlank(b: Int): Boolean = (b and 0xFF) == SPACE || (b and 0xFF) == TAB
+
+        /** UTF-8 の続きのバイトか */
+        private fun isContinuation(b: Int): Boolean = (b and 0xC0) == 0x80
 
         /** UTF-8 の先頭のバイトから、その文字のバイト数（2〜4）。先頭でなければ 0 */
         private fun utf8Length(b: Int): Int = when {

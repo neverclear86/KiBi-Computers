@@ -70,7 +70,7 @@ internal object CanonAbi {
     /** [ptr]（確かめた場所）から [t] を読む */
     @Throws(WasmTrapException::class)
     fun load(cx: CanonContext, ptr: Long, t: CanonType): CanonValue {
-        cx.budget.value()
+        cx.budget.liftValue()
         val m = cx.mem
         val a = ptr.toInt()
         return when (t) {
@@ -126,12 +126,14 @@ internal object CanonAbi {
         cx.checkInMemory(ptr, byteLength, "list")
         if (element === CanonType.U8) {
             cx.budget.take(byteLength, 0)
+            cx.budget.hold?.addBytes(byteLength)
             return CanonValue.Bytes(cx.mem.read(ptr.toInt(), byteLength.toInt()))
         }
         // 要素の数だけ先に引く（大きな ArrayList を確保する前に止める）。要素の値そのものは load が 1 つずつ数える
         cx.budget.take(byteLength, 0)
         val n = length.toInt()
         if (n.toLong() > cx.budget.maxValues - cx.budget.usedValues) CanonTraps.trap("1 回の呼び出しで写す値の数が上限（${cx.budget.maxValues}）を超えた")
+        cx.budget.hold?.reserveAhead(n)
         val out = ArrayList<CanonValue>(n)
         for (i in 0 until n) out += load(cx, ptr + i.toLong() * element.size, element)
         return CanonValue.Items(out)
@@ -232,7 +234,7 @@ internal object CanonAbi {
     /** [t]（[CanonType.flat] が `null` でないもの）を、平らにした値から lift する */
     @Throws(WasmTrapException::class)
     fun liftFlat(cx: CanonContext, r: FlatReader, t: CanonType): CanonValue {
-        cx.budget.value()
+        cx.budget.liftValue()
         return when (t) {
             CanonType.Bool -> if (r.next().toInt() != 0) CanonValue.TRUE else CanonValue.FALSE
             CanonType.U8 -> CanonValue.I32(r.next().toInt() and 0xff)

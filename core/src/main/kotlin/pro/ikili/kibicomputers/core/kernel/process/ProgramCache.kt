@@ -74,8 +74,8 @@ internal class ProgramCache(
     private val executor: Executor,
     /** 持ち主ごとの、読み込み中・待ち行列にある読み込みの数の上限（1 以上） */
     private val maxPendingPerOwner: Int = DEFAULT_MAX_PENDING_PER_OWNER,
-    /** 失敗を覚えておく時間（ナノ秒。0 なら覚えない） */
-    private val failureTtlNanos: Long = DEFAULT_FAILURE_TTL_NANOS,
+    /** 失敗を覚えておく時間（ナノ秒。0 なら覚えない）。復元の時間切れのやり直しの間隔にも使う（`MachineRestore`。#1214） */
+    val failureTtlNanos: Long = DEFAULT_FAILURE_TTL_NANOS,
     /** 覚えておく失敗の数の上限（1 以上。あふれたら古いものから忘れる） */
     private val maxFailures: Int = DEFAULT_MAX_FAILURES,
     /** 時計（ナノ秒。テストで差し替える） */

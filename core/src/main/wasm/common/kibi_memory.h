@@ -1,7 +1,7 @@
 // 独自拡張 kibi:computer/memory（#408・#73。WIT は core/src/main/wit/kibi-computer/memory.wit）を、WASI p1 のプログラムから呼ぶための宣言。
 // p1 向けの import（ADR 0073 の規則で、モジュール "kibi:computer/memory@0.1.0"）として出している。
 //
-// RAM は、初めて書き込んだ 4 KiB の区画の数で数える（#407）。
+// RAM は、プログラムの初期データと、初めて書き込んだ 4 KiB の区画の数で数える（#407・#1265）。
 #ifndef KIBI_MEMORY_H
 #define KIBI_MEMORY_H
 

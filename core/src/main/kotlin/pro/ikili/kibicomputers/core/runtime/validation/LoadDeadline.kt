@@ -1,6 +1,6 @@
 package pro.ikili.kibicomputers.core.runtime.validation
 
-import pro.ikili.kibicomputers.core.runtime.WasmLoadException
+import pro.ikili.kibicomputers.core.runtime.WasmLoadTimeoutException
 import java.lang.management.ManagementFactory
 import java.lang.management.ThreadMXBean
 
@@ -11,7 +11,9 @@ import java.lang.management.ThreadMXBean
  * スレッドが待たされただけでも断ってしまうため。
  *
  * ランタイム（Endive）のパースと検証は途中で止められないので、その間は [check] を呼べない。
- * そこにかかる時間は、[ModuleLimits] の大きさの上限で抑え、終わった後の [check] で超えていれば断る。
+ * そこにかかる時間は、[ModuleLimits] の大きさと手間の上限で抑え、終わった後の [check] で超えていれば断る。
+ * ただし、最後の一番重い段（ランタイムの `load`。パース・検証・コンパイル）だけは、入る直前に [check] し、入った後は超えても結果を使う
+ * （#1214。費用はもう払っていて、捨てても次に頼まれたときに同じ費用を払い直すだけなので）。
  * コンポーネントの wasm-tools の検証だけは、別のスレッド（[ValidationWatchdog]）が時間を見て割り込み、途中で止める（#666）。
  */
 internal class LoadDeadline(
@@ -33,8 +35,8 @@ internal class LoadDeadline(
     /** 上限までの残り（ナノ秒。超えていれば負） */
     val remainingNanos: Long get() = limitNanos - elapsedNanos
 
-    /** 上限を超えていたら [WasmLoadException] を投げる。[phase] はメッセージに入れる、今していること */
-    @Throws(WasmLoadException::class)
+    /** 上限を超えていたら [WasmLoadTimeoutException] を投げる。[phase] はメッセージに入れる、今していること */
+    @Throws(WasmLoadTimeoutException::class)
     fun check(phase: String) {
         val elapsed = elapsedNanos
         if (elapsed > limitNanos) throw exceeded(phase, elapsed)
@@ -44,8 +46,8 @@ internal class LoadDeadline(
      * 上限を超えたときの例外（[check] と同じメッセージ）。[elapsed] は使った時間（ナノ秒）。
      * [ValidationWatchdog] が途中で止めたときに、呼んだ側がこれを投げる
      */
-    fun exceeded(phase: String, elapsed: Long = elapsedNanos, cause: Throwable? = null): WasmLoadException =
-        WasmLoadException("WASM の検証が時間の上限（${limitNanos / 1_000_000} ms）を超えた（$phase、${elapsed / 1_000_000} ms）", cause)
+    fun exceeded(phase: String, elapsed: Long = elapsedNanos, cause: Throwable? = null): WasmLoadTimeoutException =
+        WasmLoadTimeoutException("WASM の検証が時間の上限（${limitNanos / 1_000_000} ms）を超えた（$phase、${elapsed / 1_000_000} ms）", cause)
 
     internal companion object {
         /** 経過時間の時計（[usesCpuTime] の見分けに使う） */

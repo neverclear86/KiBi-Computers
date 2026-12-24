@@ -273,7 +273,7 @@ claim は、その ID をこのサーバーで触っていない（claim・`dele
 
 ## 申し送り
 
-- #85: 世代のファイルを読む前に `MachineSaveStore.awaitWrites(id, 上限)` を呼ぶ（#585 で `awaitRestorable` に改めた。引き取りの `owner.bin` だけの仕事は待たない）（上限を過ぎたら冷えた起動）。戻す世代は `restorableGeneration(id, NBT の世代)` で選ぶ（NBT と違う世代に戻したら warn）。
+- #85: 世代のファイルを読む前に `MachineSaveStore.awaitWrites(id, …)` で書き込みの終わりを確かめる（#585 で `awaitRestorable` に改めた。引き取りの `owner.bin` だけの仕事は待たない）。待ちに上限はなく、終わるまで復元を始めない（#1273）。戻す世代は `restorableGeneration(id, NBT の世代)` で選ぶ（NBT と違う世代に戻したら warn）。
   NBT が欠番（失敗した予約）を指すこともある。戻した後に初めて書く世代は NBT の世代より大きい（`nextGeneration` のまま）
 - #564: 残ったディレクトリ（ID のない・印のない台）とモジュールの置き場の掃除。この Issue はクラッシュで残った `*.tmp` だけを片付ける。
   掃除でディレクトリを消しても、新しい ID の重なりの集合（`knownDirectories`）から外さなくてよい（多めに持つだけ）。外すなら、消せたと分かった後にメインスレッドで外す

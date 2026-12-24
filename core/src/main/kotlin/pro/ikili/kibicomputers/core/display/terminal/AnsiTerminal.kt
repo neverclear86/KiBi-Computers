@@ -167,7 +167,8 @@ internal class AnsiTerminal(
         syncSize()
         var i = offset
         val end = offset + length
-        while (i < end && cost < budget) {
+        // 溜めている文字とスクロールは後で必ず書くので、書く前から上限に数える（数えないと、上限を2回の操作の分だけ超える。#1270）
+        while (i < end && cost + runCells + pendingScrollCost() < budget) {
             cost++
             decode(bytes[i++].toInt() and 0xFF)
         }
@@ -844,13 +845,16 @@ internal class AnsiTerminal(
         scrollLines = (scrollLines.toLong() + n).coerceAtMost(height.toLong()).toInt()
     }
 
+    // まとめておいた上へのスクロールを書くと触るセルの数
+    private fun pendingScrollCost(): Long = if (scrollLines == 0) 0 else (scrollBottom - scrollFrom + 1).toLong() * columns
+
     // まとめておいた上へのスクロールを、1回の写しと消去でバッファに書く
     private fun flushScroll() {
         val count = scrollLines
         if (count == 0) return
+        cost += pendingScrollCost()
         scrollLines = 0
         val height = scrollBottom - scrollFrom + 1
-        cost += height.toLong() * columns
         if (count < height) buffer.copy(0, scrollFrom + count, columns, height - count, 0, -count)
         buffer.fill(0, scrollBottom - count + 1, columns, count, TextBuffer.BLANK, scrollFg, scrollBg)
     }

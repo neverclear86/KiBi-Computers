@@ -353,10 +353,6 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
     internal var restoreStarts: Int = 0
         private set
 
-    /** 最後に [startRestore] へ渡った `writesTimedOut`（テスト・#708 用。まだなら `false`） */
-    internal var lastRestoreTimedOut: Boolean = false
-        private set
-
     /**
      * 最後に始めた復元の知らせ（テスト・#708 用）。始めた時点で `null` に戻す。保存元がない冷えた起動・`restore()` が受け付け
      * なかったときは、[startRestore] の中から同期で [RestoreOutcome.COLD_BOOT] が入る（#1221）。マシンを作れなかったときは
@@ -372,10 +368,10 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
     /**
      * 復元の順番が来た（#85。[ServerMachines] の tick から）。順番待ちでなければ何もしない。今の ID（[currentIdentity]。
      * 書き込み中なら予約の世代。#575）が `claim` に通っていれば、その世代から戻す（書けなかった世代なら、置き場が直下の世代に落とす。
-     * ADR 0084 の規則 9）。ID がない・新しい ID を振ってからまだ1つも書いていない・書き込みが期限までに終わらない（[writesTimedOut]）なら
-     * 冷えた起動にする
+     * ADR 0084 の規則 9）。ID がない・新しい ID を振ってからまだ1つも書いていないなら冷えた起動にする。その ID の書き込みが残っている間は、
+     * 順番が来ない（#1273）
      */
-    internal fun startRestore(writesTimedOut: Boolean) {
+    internal fun startRestore() {
         val level = level as? ServerLevel ?: return
         if (!computer.isRestorePending || isRemoved) return
         // 用意（ディスク・設定・保存元）や ComputerCase.startRestore が投げても、表示を RUNNING・順番待ちのまま残さない（#808）。
@@ -395,19 +391,17 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
             val coldStartCause = ColdBootCause.forColdStart(
                 hasStore = store != null,
                 hasIdentity = id != null,
-                writesTimedOut = writesTimedOut,
                 newIdUnwritten = lastClaim?.isNewId == true && id?.generation == 0L,
             )
             val source = if (coldStartCause == null && store != null && id != null) RestoreSource(store, id.id, id.generation) else null
             lastRestoreSource = source
-            lastRestoreTimedOut = writesTimedOut
             // 知らせは保存元がなければ computer.startRestore の中から同期で届くので、記録を戻すのはその前にする（#1221）
             lastRestoreOutcome = null
             lastColdBootCause = null
             val serial = ++restoreStarts
             // 理由は知らせ（ServerMachines.recordRestoreFinished）が INFO で出すので、ここは細部だけを DEBUG に出す（#1221。1 台 1 行に保つ）
-            if (source == null) LOGGER.debug("Cold-booting the computer at {} ({}; id={}, claim={}, writesTimedOut={})", blockPos, coldStartCause, id, lastClaim, writesTimedOut)
-            ServerMachines.recordRestoreStart(source != null, writesTimedOut)
+            if (source == null) LOGGER.debug("Cold-booting the computer at {} ({}; id={}, claim={})", blockPos, coldStartCause, id, lastClaim)
+            ServerMachines.recordRestoreStart(source != null)
             computer.startRestore(
                 ServerMachines.current,
                 MachineKey.of(level, blockPos),

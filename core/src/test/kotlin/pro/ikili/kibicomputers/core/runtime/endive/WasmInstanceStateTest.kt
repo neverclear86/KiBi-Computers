@@ -129,14 +129,37 @@ class WasmInstanceStateTest {
             assertEquals(20, inst.i64("callAt", 1))
             // drop したパッシブなセグメントは使えない（長さ 0 なので範囲外のトラップ）
             assertThrows<WasmTrapException> { inst.call("initP") }
-            // 数えた区画の数は、書いた区画の数と同じ。区画の表（#753）はページ数の分を数える
+            // 数えた区画の数は、書いた区画の数と、書き換えていない初期データの区画（1 つ。#1265）の和。区画の表（#753）はページ数の分を数える
             assertEquals(
-                state.writtenChunkCount.toLong() * WasmInstanceState.CHUNK_BYTES + WrittenPagesMemory.tableBytesOf(2),
+                (state.writtenChunkCount + 1L) * WasmInstanceState.CHUNK_BYTES + WrittenPagesMemory.tableBytesOf(2),
                 budget2.used,
             )
             // 生きている間の勘定と、戻した後の勘定は同じ
             assertEquals(liveUsed, budget2.used)
         }
+    }
+
+    @Test
+    fun `書き換えた初期データの区画は、戻した後も1回だけ数え、使っていた量ちょうどの上限で戻せる`() {
+        val module = EndiveRuntime().load(module())
+        val budget = Budget()
+        var liveUsed = -1L
+        val state = module.instantiate(config(budget)).use { inst ->
+            val before = budget.used
+            inst.call("store", 16, 5) // 初期データ（0 番地）と同じ区画
+            assertEquals(before, budget.used, "初期データの区画に書いても増えない")
+            inst.call("grow")
+            liveUsed = budget.used
+            inst.captureState()
+        }
+        assertEquals(0L, budget.used)
+        val budget2 = Budget(liveUsed)
+        module.instantiateForRestore(config(budget2), state).use { inst ->
+            assertEquals(liveUsed, budget2.used)
+            assertEquals(5, inst.i64("load", 16))
+            assertArrayEquals("ROMDATA!".toByteArray(), inst.memory!!.read(0, 8))
+        }
+        assertEquals(0L, budget2.used)
     }
 
     @Test
@@ -159,7 +182,11 @@ class WasmInstanceStateTest {
             inst.captureState()
         }
         assertEquals(2, state.writtenChunkCount)
-        assertThrows<WasmLinkException> { module.instantiateForRestore(config(Budget(WasmInstanceState.CHUNK_BYTES.toLong())), state) }
+        // 区画の表と、初期データの区画（0 番。書き換えた分はこれを引き継ぐ。#1265）は入るが、2 番の区画が入らない
+        val budget = Budget(WrittenPagesMemory.tableBytesOf(1) + WasmInstanceState.CHUNK_BYTES)
+        val e = assertThrows<WasmLinkException> { module.instantiateForRestore(config(budget), state) }
+        assertTrue("区画 2 を戻せない" in e.message!!, e.message)
+        assertEquals(0L, budget.used)
     }
 
     @Test
@@ -170,8 +197,8 @@ class WasmInstanceStateTest {
             inst.captureState()
         }
         assertEquals(2, state.memoryPages)
-        // 作るときの表（1 ページ）だけ入る上限: 戻すときの増えた分（1 ページ）を断られる
-        val budget = Budget(WrittenPagesMemory.tableBytesOf(1))
+        // 作るときの表（1 ページ）と初期データの区画（1 つ。#1265）だけ入る上限: 戻すときの増えた分（1 ページ）を断られる
+        val budget = Budget(WrittenPagesMemory.tableBytesOf(1) + WasmInstanceState.CHUNK_BYTES)
         val e = assertThrows<WasmLinkException> { module.instantiateForRestore(config(budget), state) }
         assertTrue("区画の表の分の RAM が足りない" in e.message!!, e.message)
         assertEquals(0L, budget.used, "断られたインスタンスは数えた分を返す")
