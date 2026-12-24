@@ -59,7 +59,8 @@ import pro.ikili.kibicomputers.core.wasi.kibi.KibiDevice
  * 不正なハンドル: `info`・`methods`・`[resource-drop]*` はトラップ（結果に error がない。Component Model と同じ）、
  * `invoke`・`start`・`take` は `kernel(bad-descriptor)`。
  * 燃料（仮の値。確定は #251）: 呼び出しごとの基本料金（[HostCost.CALL]。巻き直して着いた `invoke` も1回と数える）。`list-devices`・`methods` は加えて
- * 件数 × [KibiDevice.DEVICE_LIST_FUEL_PER_ENTRY]。`invoke`・`start`・`take` は加えてカーネルが [DeviceLimits] の分を払う。
+ * 件数 × [KibiDevice.DEVICE_LIST_FUEL_PER_ENTRY]。`open`・`invoke`・`start` は加えて読んだ引数の要素の数とバイト数（[P1Canonical]）。
+ * `invoke`・`start`・`take` は加えてカーネルが [DeviceLimits] の分を払う。
  */
 internal class WasiP1KibiDevice(
     private val ctx: ProcessContext,
@@ -150,7 +151,7 @@ internal class WasiP1KibiDevice(
     private fun openFd(memory: WasmMemory, ptr: Int, len: Int): Int {
         // 形の違う address（36 バイトでない）は、読まずに「ない」とする（ADR 0054）
         if ((len.toLong() and 0xffff_ffffL) != KibiDevice.ADDRESS_LENGTH.toLong()) throw DeviceCallException(CallError.Detached)
-        val address = P1Canonical.liftString(memory, ptr, len, KibiDevice.ADDRESS_LENGTH, Errno.INVAL)
+        val address = P1Canonical.liftString(ctx.hostWork, memory, ptr, len, KibiDevice.ADDRESS_LENGTH, Errno.INVAL)
         return ctx.openDevice(address)
     }
 
@@ -176,8 +177,8 @@ internal class WasiP1KibiDevice(
 
     @Throws(FsException::class)
     private fun readCall(memory: WasmMemory, a: LongArray): CallArgs {
-        val method = P1Canonical.liftString(memory, a[1].i(), a[2].i(), DeviceLimits.MAX_METHOD_BYTES, Errno.NAMETOOLONG)
-        val args = P1Canonical.liftDeviceValues(memory, a[3].i(), a[4].i())
+        val method = P1Canonical.liftString(ctx.hostWork, memory, a[1].i(), a[2].i(), DeviceLimits.MAX_METHOD_BYTES, Errno.NAMETOOLONG)
+        val args = P1Canonical.liftDeviceValues(ctx.hostWork, memory, a[3].i(), a[4].i())
         return CallArgs(method, args)
     }
 

@@ -39,6 +39,9 @@ internal object HostFuel {
     /** iovec 1 個 */
     const val IOVEC: Long = 4
 
+    /** 引数の list の要素 1 個（p1 の `kibi:*` の引数、`poll_oneoff` の購読）。中身のバイト数は [bytes] で別に払う */
+    const val LIST_ELEMENT: Long = 4
+
     /** 燃料 1 あたりの、読み書き・写しのバイト数 */
     const val BYTES_PER_FUEL: Long = 16
 

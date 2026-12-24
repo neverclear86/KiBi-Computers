@@ -79,7 +79,8 @@ import pro.ikili.kibicomputers.core.wasi.kibi.KibiTty
  * `kibi:computer/power` の `shutdown`・`reboot` は、受け付けたら呼んだプロセスも止まるので戻らない（ADR 0306）。
  * `kibi:process` の `[static]process.spawn` と `kibi:device` の `[method]device.invoke` だけが待つ（[WasiP1.WAIT_IMPORTS]。
  * [WasiP1KibiProcess]・[WasiP1KibiDevice]）。ほかは待たない。
- * 燃料（仮の値。確定は #251）: 呼び出しごとの基本料金（[HostCost.CALL]）、`take` は加えて渡したイベントの数、
+ * 燃料（仮の値。確定は #251）: 呼び出しごとの基本料金（[HostCost.CALL]）、引数の文字列・list を読む関数は加えて要素の数とバイト数
+ * （[P1Canonical]）、`take` は加えて渡したイベントの数、
  * `kibi:process` の `list-processes` は加えて件数 × [KibiProcess.PROCESS_LIST_FUEL_PER_ENTRY]（#452）、
  * `kibi:fs/mounts` の `list-mounts`・`list-disks` は加えて件数 × [KibiFs.MOUNT_LIST_FUEL_PER_ENTRY]（#453）。
  * `list-mounts`・`list-disks` は待たず、`cabi_realloc` の中からも呼べる（一覧はカーネルロックの中で写し、ロックを放してから `cabi_realloc` を呼ぶ）。
@@ -163,7 +164,7 @@ internal object WasiP1Kibi {
         Fn(EVENTS, "[static]event-queue.open", WasmFunctionType.of(listOf(I32, I32, I32, I32, I32), emptyList()), HostCost.CALL, false) { ctx, caller, a ->
             val memory = memoryOf(caller)
             val fd = try {
-                val kinds = P1Canonical.liftStringList(memory, a[0].i(), a[1].i(), EventLimits.MAX_FILTER_TYPES, 1..EventLimits.MAX_TYPE_BYTES)
+                val kinds = P1Canonical.liftStringList(ctx.hostWork, memory, a[0].i(), a[1].i(), EventLimits.MAX_FILTER_TYPES, 1..EventLimits.MAX_TYPE_BYTES)
                 val capacity = P1Canonical.liftOptionU32(a[2].i(), a[3].i())
                 KibiEvents.open(ctx, kinds, capacity)
             } catch (e: FsException) {
@@ -375,8 +376,8 @@ internal object WasiP1Kibi {
         Fn(FS_MOUNTS, "mount", WasmFunctionType.of(listOf(I32, I32, I32, I32, I32, I32), emptyList()), HostCost.CALL, false) { ctx, caller, a ->
             val memory = memoryOf(caller)
             val error = try {
-                val source = P1Canonical.liftString(memory, a[0].i(), a[1].i(), KibiFs.MAX_SOURCE_BYTES, Errno.INVAL)
-                val point = P1Canonical.liftString(memory, a[2].i(), a[3].i(), VfsPath.MAX_PATH_BYTES, Errno.NAMETOOLONG)
+                val source = P1Canonical.liftString(ctx.hostWork, memory, a[0].i(), a[1].i(), KibiFs.MAX_SOURCE_BYTES, Errno.INVAL)
+                val point = P1Canonical.liftString(ctx.hostWork, memory, a[2].i(), a[3].i(), VfsPath.MAX_PATH_BYTES, Errno.NAMETOOLONG)
                 // bool の lift: 0 以外は true（Canonical ABI）
                 KibiFs.mount(ctx, source, point, a[4].i() != 0)
                 null
@@ -389,7 +390,7 @@ internal object WasiP1Kibi {
         Fn(FS_MOUNTS, "unmount", WasmFunctionType.of(listOf(I32, I32, I32), emptyList()), HostCost.CALL, false) { ctx, caller, a ->
             val memory = memoryOf(caller)
             val error = try {
-                KibiFs.unmount(ctx, P1Canonical.liftString(memory, a[0].i(), a[1].i(), VfsPath.MAX_PATH_BYTES, Errno.NAMETOOLONG))
+                KibiFs.unmount(ctx, P1Canonical.liftString(ctx.hostWork, memory, a[0].i(), a[1].i(), VfsPath.MAX_PATH_BYTES, Errno.NAMETOOLONG))
                 null
             } catch (e: FsException) {
                 KibiErrors.code(e)
@@ -416,7 +417,7 @@ internal object WasiP1Kibi {
         Fn(ACCESS, name, WasmFunctionType.of(listOf(I32, I32, I32), emptyList()), HostCost.CALL, false) { ctx, caller, a ->
             val memory = memoryOf(caller)
             val error = try {
-                KibiAccess.request(ctx, kind, P1Canonical.liftString(memory, a[0].i(), a[1].i(), KibiAccess.MAX_ARGUMENT_BYTES, Errno.INVAL))
+                KibiAccess.request(ctx, kind, P1Canonical.liftString(ctx.hostWork, memory, a[0].i(), a[1].i(), KibiAccess.MAX_ARGUMENT_BYTES, Errno.INVAL))
                 null
             } catch (e: FsException) {
                 KibiErrors.code(e)

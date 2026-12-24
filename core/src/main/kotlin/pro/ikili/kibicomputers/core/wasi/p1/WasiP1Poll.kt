@@ -28,7 +28,8 @@ import pro.ikili.kibicomputers.core.runtime.WasmMemory
  *   タイマーを閉じるのは、いつも `ctx.closeWaitTimer`（持ち主は `Process.waitTimers`）か、プロセスが終わるとき
  * - 待つ輪（タイマーの開く・合わせ直す・閉じると、`ctx.block` か巻き戻し）は p2 と共有の [awaitTimed]（#1216）。この層が持つのは、
  *   判定（[evaluate]）と、タイマーを動かせないときに `AGAIN` を返すこと（ADR 1183 の `d-timer-exhausted`）
- * - 燃料: 基本料金に加え、判定のたびに購読1つにつき [SUBSCRIPTION_FUEL]
+ * - 燃料: 基本料金に加え、呼び出しのたびに購読の数（読んで解く分。[WasiP1] の宣言。知らないタグ・範囲外で失敗しても払う）と、
+ *   判定のたびに購読1つにつき [SUBSCRIPTION_FUEL]
  */
 internal class WasiP1Poll(
     private val ctx: ProcessContext,

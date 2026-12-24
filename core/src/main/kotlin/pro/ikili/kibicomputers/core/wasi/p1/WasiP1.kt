@@ -57,6 +57,11 @@ internal object WasiP1 {
     /** iovec の並びを読む関数の費用: 3 つ目の引数が個数。上限を超えて断るなら基本料金だけ（バイト数の分は、並びを読んでから本体が足す） */
     private val IOVECS: HostCost = HostCost.fromArgs { a -> HostFuel.upTo(WasiP1Fd.MAX_IOVECS, P1.u32(a[2])) * HostFuel.IOVEC }
 
+    /** `poll_oneoff` の費用: 3 つ目の引数が購読の数（読んで解く分。判定の分は [WasiP1Poll] が足す）。上限を超えて断るなら基本料金だけ */
+    private val SUBSCRIPTIONS: HostCost = HostCost.fromArgs { a ->
+        HostFuel.upTo(WasiP1Poll.MAX_SUBSCRIPTIONS.toLong(), P1.u32(a[2])) * (HostFuel.LIST_ELEMENT + HostFuel.bytes(P1.SUBSCRIPTION_SIZE))
+    }
+
     /** `random_get` の費用: 2 つ目の引数が長さ。上限を超えて断るなら基本料金だけ */
     private val RANDOM: HostCost = HostCost.fromArgs { a -> HostFuel.upTo(WasiP1Basic.MAX_RANDOM_BYTES, P1.u32(a[1])) * HostFuel.RANDOM_BYTE }
 
@@ -69,7 +74,7 @@ internal object WasiP1 {
         Fn("clock_time_get", type(I32, I64, I32), HostCost.CALL) { f, m, a -> f.basic.clockTimeGet(m, a[0].i(), a[2].i()) },
         Fn("random_get", type(I32, I32), RANDOM) { f, m, a -> f.basic.randomGet(m, a[0].i(), a[1].i()) },
         Fn("sched_yield", type(), HostCost.CALL) { f, _, _ -> f.basic.schedYield() },
-        Fn("poll_oneoff", type(I32, I32, I32, I32), HostCost.CALL) { f, m, a -> f.poll.pollOneoff(m, a[0].i(), a[1].i(), a[2].i(), a[3].i()) },
+        Fn("poll_oneoff", type(I32, I32, I32, I32), SUBSCRIPTIONS) { f, m, a -> f.poll.pollOneoff(m, a[0].i(), a[1].i(), a[2].i(), a[3].i()) },
         Fn("fd_advise", type(I32, I64, I64, I32), HostCost.CALL) { f, _, a -> f.fd.advise(a[0].i(), a[1], a[2], a[3].i()) },
         Fn("fd_allocate", type(I32, I64, I64), HostCost.CALL) { f, _, a -> f.fd.allocate(a[0].i(), a[1], a[2]) },
         Fn("fd_close", type(I32), HostCost.CALL) { f, _, a -> f.fd.close(a[0].i()) },

@@ -230,6 +230,80 @@ class HostWorkTest {
         }
     }
 
+    // ---- 借りが効くところ ----
+
+    /** `random_get` を 1 MiB で呼ぶ命令（約 105 万燃料で、前借りの上限を大きく超える） */
+    private val randomMiB = "(drop (call ${'$'}random (i32.const 0) (i32.const 1048576)))"
+
+    /** `_start` の本体が [body] のプログラムを、乱数を作ったバイト数 [filled] を数えるマシンで動かし始める（1 tick の燃料は 10 万） */
+    private fun startRandom(h: Harness, body: String, filled: AtomicLong): Pair<Machine, Int> {
+        val module = LinkTesting.wat(
+            """
+            (module
+              (import "wasi_snapshot_preview1" "random_get" (func ${'$'}random (param i32 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "proc_exit" (func ${'$'}exit (param i32)))
+              (memory (export "memory") 17)
+              (func (export "_start") (local ${'$'}n i32)
+                $body))
+            """,
+        )
+        val source = EntropySource { filled.addAndGet(it.size.toLong()) }
+        val m = h.machine(fuelPerTick = 100_000, environment = MachineEnvironment.builder().entropy(source).build())
+        val fs = TestMemoryFileSystem()
+        fs.write(fs.createFile(VfsPath.parse("/x")), 0, module, 0, module.size)
+        m.vfs.mount(VfsPath.ROOT, fs, readOnly = true, source = "test:root")
+        return m to m.exec("/x", KernelDrivers.DEFAULT)
+    }
+
+    private fun tickUntilTerminal(h: Harness, m: Machine, pid: Int) = eventually(30_000, "終わらない") {
+        h.scheduler.tick()
+        m.stateOf(pid).isTerminal
+    }
+
+    @Test
+    fun `ホストの呼び出しをループなしで並べても、借りが上限に届いていれば次の呼び出しの前で燃料を待つ`() = timeout(limit) {
+        val filled = AtomicLong()
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            // 並びの間に、燃料を確かめるところ（関数の入口・loop の先頭）はない
+            val (m, pid) = startRandom(h, "${randomMiB.repeat(4)} (call ${'$'}exit (i32.const 42))", filled)
+            h.scheduler.tick()
+            eventually(30_000, "燃料を待たない") { m.stateOf(pid).let { it == ProcessState.WAITING_FUEL || it.isTerminal } }
+            assertEquals(ProcessState.WAITING_FUEL, m.stateOf(pid), "燃料を待たずに最後まで走った")
+            assertEquals(1L shl 20, filled.get(), "2 回目の呼び出しの本体まで進んだ")
+            tickUntilTerminal(h, m, pid)
+            assertEquals(ProcessState.EXITED, m.stateOf(pid), "${m.rt(pid).lastError}")
+            assertEquals(42, m.lock.withLockValue { m.rt(pid).process.exitCode })
+            assertEquals(4L shl 20, filled.get())
+            assertTrue(h.scheduler.fuelConsumedTotal >= 4L shl 20, "使った燃料: ${h.scheduler.fuelConsumedTotal}")
+        }
+    }
+
+    @Test
+    fun `重いホストの呼び出しの後にトラップで落ちても、借りはマシンの燃料から引く`() = timeout(limit) {
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            val (m, pid) = startRandom(h, "$randomMiB unreachable", AtomicLong())
+            tickUntilTerminal(h, m, pid)
+            assertEquals(ProcessState.CRASHED, m.stateOf(pid))
+            assertOnce(h.scheduler.fuelConsumedTotal)
+        }
+    }
+
+    @Test
+    fun `借りを燃料切れの処理で返した後にトラップで落ちても、二度は引かない`() = timeout(limit) {
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            // loop の先頭の確かめで借りを返してから、呼び出しを挟まずに（グローバルが書き直されないまま）落ちる
+            val body = "$randomMiB (local.set ${'$'}n (i32.const 2)) " +
+                "(loop ${'$'}l (br_if ${'$'}l (local.tee ${'$'}n (i32.sub (local.get ${'$'}n) (i32.const 1))))) unreachable"
+            val (m, pid) = startRandom(h, body, AtomicLong())
+            tickUntilTerminal(h, m, pid)
+            assertEquals(ProcessState.CRASHED, m.stateOf(pid))
+            assertOnce(h.scheduler.fuelConsumedTotal)
+        }
+    }
+
+    /** 使った燃料 [consumed] が、乱数 1 MiB の分を 1 回だけ含む */
+    private fun assertOnce(consumed: Long) = assertTrue(consumed >= 1L shl 20 && consumed < 2L shl 20, "使った燃料: $consumed")
+
     // ---- 大きな借り ----
 
     @Test

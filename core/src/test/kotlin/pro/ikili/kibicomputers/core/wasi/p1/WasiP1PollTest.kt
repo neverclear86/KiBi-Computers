@@ -524,7 +524,8 @@ class WasiP1PollTest {
                 val one = cost(subs().clock(1, P1.CLOCK_MONOTONIC, 0))
                 val three = cost(subs().clock(1, P1.CLOCK_MONOTONIC, 0).clock(2, P1.CLOCK_MONOTONIC, 0).clock(3, P1.CLOCK_MONOTONIC, 0))
                 assertTrue(one >= HostFuel.CALL + WasiP1Poll.SUBSCRIPTION_FUEL, "1つ: $one")
-                assertEquals(2 * WasiP1Poll.SUBSCRIPTION_FUEL, three - one)
+                // 判定の分と、読んで解く分（要素とバイト数）
+                assertEquals(2 * (WasiP1Poll.SUBSCRIPTION_FUEL + HostFuel.LIST_ELEMENT + HostFuel.bytes(P1.SUBSCRIPTION_SIZE)), three - one)
             }
         }
     }

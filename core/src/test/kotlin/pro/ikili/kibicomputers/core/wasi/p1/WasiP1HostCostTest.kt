@@ -46,7 +46,7 @@ import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 class WasiP1HostCostTest {
     private val limit = Duration.ofSeconds(60)
 
-    private val names = listOf("fd_read", "fd_write", "fd_pread", "fd_pwrite", "fd_readdir", "fd_sync", "random_get", "sock_shutdown", "proc_exit")
+    private val names = listOf("fd_read", "fd_write", "fd_pread", "fd_pwrite", "fd_readdir", "fd_sync", "random_get", "poll_oneoff", "sock_shutdown", "proc_exit")
 
     /** 仕様にあるがまだ実装していない関数（`NOSYS` を返す仮の関数）の型 */
     private val unimplemented = WasmFunctionType.of(listOf(WasmValueType.I32), listOf(WasmValueType.I32))
@@ -62,6 +62,13 @@ class WasiP1HostCostTest {
             val before = ctx.fuelHolder.fuel
             val errno = ctx.instance.call(name, *args)[0].toInt()
             return Paid(errno, before - ctx.fuelHolder.fuel)
+        }
+
+        /** 戻り値のない関数（`kibi:*`）を呼んで、減った燃料を返す */
+        fun paid(name: String, vararg args: Long): Long {
+            val before = ctx.fuelHolder.fuel
+            ctx.instance.call(name, *args)
+            return before - ctx.fuelHolder.fuel
         }
 
         /** 番地 [IOVS] に、長さ [lens] の iovec を並べる（中身の番地は [BUF] から続き） */
@@ -84,7 +91,7 @@ class WasiP1HostCostTest {
     /**
      * fd 0: 空のパイプ、fd 3: `/`、fd 4: `/dev/null`、fd 5: `/dev/random`、fd 6: `/a`（中身は [content]）。待たない設定（空のパイプは `AGAIN`）
      */
-    private fun guest(content: ByteArray = ByteArray(0), body: Guest.() -> Unit): Unit = timeout(limit) {
+    private fun guest(content: ByteArray = ByteArray(0), blocking: Boolean = false, body: Guest.() -> Unit): Unit = timeout(limit) {
         Harness().use { h ->
             val m = h.machine(fuelPerTick = 100_000_000)
             m.vfs.mount(VfsPath.ROOT, FailingSync(TestMemoryFileSystem()), readOnly = false, source = "test:root")
@@ -107,9 +114,14 @@ class WasiP1HostCostTest {
                 b.import(P1.MODULE, name, type)
                 b.export(name, type) { c, args -> c.callImport(P1.MODULE, name, *args) }
             }
+            for ((from, name) in listOf(WasiP1Kibi.PROCESS to SPAWN, WasiP1Kibi.DEVICE to DEVICE_START)) {
+                val type = WasiP1Kibi.typeOf(from, name)!!
+                b.import(from, name, type)
+                b.export(name, type) { c, args -> c.callImport(from, name, *args) }
+            }
             val module = b.build()
             val failure = AtomicReference<Throwable>()
-            val driver = TestDriver(ProcessKind.BLOCKING, onConfigure = { ctx, c -> WasiP1.register(ctx, c, module, blocking = false) }) { ctx ->
+            val driver = TestDriver(ProcessKind.BLOCKING, onConfigure = { ctx, c -> WasiP1.register(ctx, c, module, blocking) }) { ctx ->
                 try {
                     Guest(ctx).body()
                 } catch (t: Throwable) {
@@ -274,6 +286,57 @@ class WasiP1HostCostTest {
         assertEquals(listOf(256, 256, 88), sizes)
     }
 
+    // ---- poll_oneoff ----
+
+    @Test
+    fun `poll_oneoffは、知らないタグやFAULTで失敗しても、購読の数の分を払う`() = guest {
+        val parse = HostFuel.LIST_ELEMENT + HostFuel.bytes(P1.SUBSCRIPTION_SIZE)
+        // 0 で埋まった購読は、すぐそろう時計。読んで解く分に、判定の分が加わる
+        assertEquals(
+            Paid(0, HostFuel.CALL + 2 * parse + 2 * WasiP1Poll.SUBSCRIPTION_FUEL),
+            call("poll_oneoff", SUBS.toLong(), EVENTS.toLong(), 2, RESULT.toLong()),
+        )
+        for (n in listOf(1, 1024)) {
+            // 最後の 1 つだけ知らないタグ
+            mem.writeU8(SUBS + (n - 1) * P1.SUBSCRIPTION_SIZE + 8, 99)
+            val fuel = HostFuel.CALL + n * parse
+            assertEquals(Paid(Errno.INVAL.code, fuel), call("poll_oneoff", SUBS.toLong(), EVENTS.toLong(), n.toLong(), RESULT.toLong()), "$n")
+            assertEquals(Paid(Errno.FAULT.code, fuel), call("poll_oneoff", SUBS.toLong(), EVENTS.toLong(), n.toLong(), 0xffff_fff0L), "$n")
+        }
+        for (n in listOf(0L, 1025L, 0xffff_ffffL)) {
+            assertEquals(Paid(Errno.INVAL.code, HostFuel.CALL), call("poll_oneoff", SUBS.toLong(), EVENTS.toLong(), n, RESULT.toLong()), "$n")
+        }
+    }
+
+    // ---- kibi:* の引数の list ----
+
+    @Test
+    fun `kibiの引数のlistを読む関数は、後で失敗しても読んだ分を払う`() = guest(blocking = true) {
+        mem.write(BUF, ByteArray(17) { 'a'.code.toByte() })
+        mem.write(EVENTS, "/nope".toByteArray())
+        // args は 17 バイトと 16 バイト
+        for ((i, len) in listOf(17, 16).withIndex()) {
+            mem.writeI32(IOVS + i * 8, BUF)
+            mem.writeI32(IOVS + i * 8 + 4, len)
+        }
+        val elements = 2 * HostFuel.LIST_ELEMENT
+        val bytes = HostFuel.bytes(17) + HostFuel.bytes(16)
+        // ないパス: (path, args, env なし, cwd なし, fds なし, 結果)
+        val spawned = paid(SPAWN, EVENTS.toLong(), 5, IOVS.toLong(), 2, 0, 0, 0, 0, 0, 0, IOVS.toLong(), 0, RESULT.toLong())
+        assertEquals(HostFuel.CALL + HostFuel.bytes(5) + elements + bytes, spawned)
+        assertEquals(1, mem.readU8(RESULT), "err でない")
+        // 値は text 17 バイトと bytes 16 バイト。ハンドルは不正
+        for ((i, len) in listOf(17, 16).withIndex()) {
+            val at = SUBS + i * P1Canonical.DEVICE_VALUE_SIZE
+            mem.writeU8(at, if (i == 0) P1Canonical.DEVICE_VALUE_TEXT else P1Canonical.DEVICE_VALUE_BYTES)
+            mem.writeI32(at + 8, BUF)
+            mem.writeI32(at + 12, len)
+        }
+        val started = paid(DEVICE_START, 99, EVENTS.toLong(), 5, SUBS.toLong(), 2, RESULT.toLong())
+        assertEquals(HostFuel.CALL + HostFuel.bytes(5) + elements + HostFuel.bytes(33), started)
+        assertEquals(1, mem.readU8(RESULT), "err でない")
+    }
+
     // ---- ほか ----
 
     @Test
@@ -295,5 +358,12 @@ class WasiP1HostCostTest {
         const val RESULT = 8
         const val IOVS = 1_024
         const val BUF = 65_536
+
+        /** `poll_oneoff` の購読と結果の番地 */
+        const val SUBS = 300_000
+        const val EVENTS = 400_000
+
+        const val SPAWN = "[static]process.spawn"
+        const val DEVICE_START = "[method]device.start"
     }
 }

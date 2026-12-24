@@ -306,6 +306,13 @@ internal class ProcessRuntime(
     @Volatile
     var retainedCodeRefused: Boolean = false
 
+    /**
+     * ホスト関数の支払いで手持ちが負になった分（0 以下。#1268）。手持ちをマシンに返したら 0。例外で抜けるときに返し（`ProcessRunner.returnDebtLocked`）、
+     * 前借りの上限に届いていれば、次のホスト関数の入口が燃料を待つ（`ProcessRunner.awaitHostDebt`）。プロセスのスレッドだけが触る。
+     * 保存しない（復元した手持ちは 0）
+     */
+    var hostDebt: Long = 0
+
     /** このプロセスの燃料切れの処理（カーネルが作る） */
     lateinit var fuelHandler: WasmFuelHandler
 

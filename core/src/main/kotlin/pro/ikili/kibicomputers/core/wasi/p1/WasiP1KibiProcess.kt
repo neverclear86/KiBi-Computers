@@ -52,7 +52,7 @@ import pro.ikili.kibicomputers.core.wasi.kibi.KibiProcess
  * 取り消す）に任せる。`finishExecWithHandle` を呼ばないので子は作られない。
  * 不正なハンドル（`pid`・`[resource-drop]`）はトラップ（結果に error-code がない。Component Model と同じ）。
  * 燃料（仮の値。確定は #251）: 呼び出しごとの基本料金（[HostCost.CALL]。巻き直して着いた `spawn` も1回と数える）。
- * `list-processes` は加えて件数 × [KibiProcess.PROCESS_LIST_FUEL_PER_ENTRY]。
+ * `spawn`・`set-cwd` は加えて読んだ引数の要素の数とバイト数（[P1Canonical]）。`list-processes` は加えて件数 × [KibiProcess.PROCESS_LIST_FUEL_PER_ENTRY]。
  * `list-processes` は待たず、`cabi_realloc` の中からも呼べる。一覧はカーネルロックの中で写し、ロックを放してから `cabi_realloc` を呼ぶ
  * （`cabi_realloc` の中でほかのプロセスが変わっても、返すのは呼んだ時点の写し）。
  */
@@ -166,13 +166,14 @@ internal class WasiP1KibiProcess(
     @Throws(FsException::class)
     private fun readRequest(memory: WasmMemory, a: LongArray): KibiProcess.Request {
         val budget = P1Canonical.ArgBudget()
-        val path = P1Canonical.liftString(memory, a[0].i(), a[1].i(), VfsPath.MAX_PATH_BYTES, Errno.NAMETOOLONG)
-        val args = P1Canonical.liftArgList(memory, a[2].i(), a[3].i(), KibiProcess.MAX_ARGS, budget)
+        val work = ctx.hostWork
+        val path = P1Canonical.liftString(work, memory, a[0].i(), a[1].i(), VfsPath.MAX_PATH_BYTES, Errno.NAMETOOLONG)
+        val args = P1Canonical.liftArgList(work, memory, a[2].i(), a[3].i(), KibiProcess.MAX_ARGS, budget)
         val envSome = P1Canonical.liftOptionDisc(a[4].i()) ?: fsError(Errno.INVAL, "option の判別子が不正（${a[4].i()}）")
-        val env = if (envSome) P1Canonical.liftEnvList(memory, a[5].i(), a[6].i(), KibiProcess.MAX_ENV, budget) else null
+        val env = if (envSome) P1Canonical.liftEnvList(work, memory, a[5].i(), a[6].i(), KibiProcess.MAX_ENV, budget) else null
         val cwdSome = P1Canonical.liftOptionDisc(a[7].i()) ?: fsError(Errno.INVAL, "option の判別子が不正（${a[7].i()}）")
-        val cwd = if (cwdSome) P1Canonical.liftString(memory, a[8].i(), a[9].i(), VfsPath.MAX_PATH_BYTES, Errno.NAMETOOLONG) else null
-        val fds = P1Canonical.liftFdAssigns(memory, a[10].i(), a[11].i(), KibiProcess.MAX_FDS)
+        val cwd = if (cwdSome) P1Canonical.liftString(work, memory, a[8].i(), a[9].i(), VfsPath.MAX_PATH_BYTES, Errno.NAMETOOLONG) else null
+        val fds = P1Canonical.liftFdAssigns(work, memory, a[10].i(), a[11].i(), KibiProcess.MAX_FDS)
         return KibiProcess.Request(path, args, env, cwd, fds)
     }
 
@@ -268,7 +269,7 @@ internal class WasiP1KibiProcess(
             Fn("set-cwd", type(3), HostCost.CALL, needsRealloc = false, mayWait = false) { caller, a ->
                 val memory = WasiP1Kibi.memoryOf(caller)
                 unit(caller, a[2].i()) {
-                    KibiProcess.setCwd(ctx, P1Canonical.liftString(memory, a[0].i(), a[1].i(), VfsPath.MAX_PATH_BYTES, Errno.NAMETOOLONG))
+                    KibiProcess.setCwd(ctx, P1Canonical.liftString(ctx.hostWork, memory, a[0].i(), a[1].i(), VfsPath.MAX_PATH_BYTES, Errno.NAMETOOLONG))
                 }
             },
         )
