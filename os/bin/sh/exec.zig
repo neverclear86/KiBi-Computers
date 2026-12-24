@@ -1373,6 +1373,12 @@ const Watch = struct {
         }
     }
 
+    /// [check] を、待たずに 1 回だけ呼ぶ
+    fn poll(self: *Watch) void {
+        var subs: [MAX_STAGES]wasi.Subscription = undefined;
+        _ = self.check(&subs);
+    }
+
     /// 終わった子を印し、動いている子を [subs] に（userdata は段の位置で FD_READ）足して、足した数を返す。
     /// Ctrl+C・Ctrl+\ で止まった子があれば、残りの子も止める。前景の子が終わったら、動いている最後の子に前景を移す
     /// （終わった子が前景のままだと、Ctrl+C がどこにも届かない）
@@ -1573,8 +1579,7 @@ fn runPipeline(first: *Node, count: usize) Error!void {
     }
     if (prev_read) |r| io.close(r) catch {};
     var last_pure_status: ?u8 = null;
-    var fg_given = false;
-    // シェルの中で動かす段が Ctrl+C を受けた
+    // シェルの中で動かす段が Ctrl+C を受けた（展開の途中か、出力の空きを待つ間）
     var interrupted = false;
     for (deferred[0..i], 0..) |d, k| {
         const dn = d orelse continue;
@@ -1591,7 +1596,16 @@ fn runPipeline(first: *Node, count: usize) Error!void {
             interrupted = runStage(dn);
             capture_buf = prev;
             stream = prev_stream;
-            fg_given = fg_given or st.watch.fg_given;
+            // 読む子が Ctrl+C で止まると、空きを待つ側には、子の終わりより先にパイプの閉じが届くことがある。もう一度見る
+            if (st.broken) st.watch.poll();
+            // 空きを待つ間に子へ渡した前景は、段ごとに戻す（後の段のコマンド置換の子に渡せるように。子を待つときに、また渡す）
+            if (st.watch.fg_given) {
+                tty.setForeground(io.STDIN, process.selfPid()) catch {};
+                if (st.watch.interrupted) |code| {
+                    state.status = code;
+                    interrupted = true;
+                }
+            }
             if (st.broken or interrupted) buf.len = 0;
             queueOwned(t, buf.take());
         } else {
@@ -1601,8 +1615,6 @@ fn runPipeline(first: *Node, count: usize) Error!void {
         if (interrupted) break;
         if (k == count - 1) last_pure_status = state.status;
     }
-    // 空きを待つ間に子へ渡した前景を戻す（子を待つときに、また渡す）
-    if (fg_given) tty.setForeground(io.STDIN, process.selfPid()) catch {};
     if (interrupted) {
         closeDeferred(&deferred_out);
         return stopStages(children[0..i], pm);
@@ -2003,7 +2015,10 @@ fn restoreFd(n: u32, saved: ?io.Fd) void {
 }
 
 /// リダイレクトをこのシェルの fd に行う。[save] なら前の fd を [saves] に覚える。失敗したら知らせて false
+/// （呼んだ側が [restoreRedirs] で戻す）。語やヒアドキュメントの展開でエラーを返すとき（`${x?}`、コマンド置換を Ctrl+C で
+/// 止めた）は、呼んだ側は戻せないので、ここで戻してから返す
 fn applyRedirs(first: ?*parse.Redir, saves: *Saves, save: bool) Error!bool {
+    errdefer restoreRedirs(saves);
     var r = first;
     while (r) |x| : (r = x.next) {
         const n = x.fd orelse defaultFd(x.op);

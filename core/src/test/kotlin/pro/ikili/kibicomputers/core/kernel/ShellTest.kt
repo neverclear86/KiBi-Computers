@@ -542,6 +542,7 @@ class ShellTest {
             val m = h.machine(fuelPerTick = 10_000_000, host = host, memoryBytes = 32L * 1024 * 1024)
             root(m, emptyMap())
             m.put("/bin/sleep", imageFile("/bin/sleep"))
+            m.put("/bin/grep", imageFile("/bin/grep"))
             val pid = m.exec("/bin/sh", KernelDrivers.DEFAULT, SpawnOptions(args = listOf("sh"), env = mapOf("PATH" to "/bin"), fds = SpawnOptions.ROOT_PREOPEN))
             val d = "${'$'}"
             fun live() = m.lock.withLockValue { m.kernel.processes.all().filter { !it.state.isTerminal }.map { it.pid to it.args } }
@@ -598,6 +599,21 @@ class ShellTest {
             // シェルの中で動かす段の展開、子で動かす段の展開の途中で止めても、ほかの段を残さない
             interrupt("echo $d(sleep 1000) | cat; $rest", "sleep 1000")
             interrupt("sleep 1000 | cat $d(sleep 1001); $rest", "sleep 1001")
+            // シェルの中のリダイレクトの語・ヒアドキュメントの展開の途中で止めても、シェル自身の fd を戻す。
+            // 戻らなければ、後の `echo` の出力やプロンプト（標準エラー出力）が、ファイルに入る
+            interrupt("echo x >/tmp/f 2>$d(sleep 1000); $rest", "sleep 1000")
+            interrupt("echo x 2>/tmp/e >$d(sleep 1000); $rest", "sleep 1000")
+            interrupt("{ echo x; } >/tmp/f 2>$d(sleep 1000); $rest", "sleep 1000")
+            interrupt("g() { echo x; }; g >/tmp/f 2>$d(sleep 1000); $rest", "sleep 1000")
+            interrupt("v=1 >/tmp/f 2>$d(sleep 1000); $rest", "sleep 1000")
+            interrupt("echo x >/tmp/f <<E\n$d(sleep 1000)\nE", "sleep 1000")
+            // 途中の段の大きい出力（ためる上限の 64 KiB より大きい）の空きを待つ間に止めても、後のシェルの中の段を動かさない
+            type("x=a; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do x=$d{x}$d{x}; done")
+            type("y=$d{x}$d{x}$d{x}$d{x}$d{x}$d{x}$d{x}$d{x}")
+            interrupt("echo \"${d}y\" | hang | echo $d(sleep 1000); $rest", "hang")
+            interrupt("echo \"${d}y\" | hang | $rest", "hang")
+            // 空きを待つ間に子へ渡した前景は、後の段の展開の子へ渡し直せる（渡せないと Ctrl+C が届かない）
+            interrupt("echo \"${d}y\" | grep zzz | echo $d(sleep 1000); $rest", "sleep 1000")
             // スクリプトは今までどおり丸ごと止まり、呼んだ行の残りも捨てる
             interrupt("sh -c 'while true; do sleep 1000; done; $rest'; $rest", "sleep 1000")
             // Ctrl+\ は 131
