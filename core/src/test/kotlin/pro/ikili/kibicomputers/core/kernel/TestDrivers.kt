@@ -355,7 +355,7 @@ internal fun eventuallyDescribe(timeoutMillis: Long = 5_000, describe: () -> Str
  * [m] のカーネルロックの中で呼んだ [check] が true を返すまで待つ。[step]（`tick` など）は、待つ間にロックの外で回す。
  *
  * 見た状態に頼る確かめ・操作は、[check] の中（見たのと同じロックの区間）で行う。ロックを放してから確かめ直すと、間に状態が
- * 変わることがある（#1365。`docs/design/test-order.md` の形 B）
+ * 変わることがある（#1365。`docs/design/verification.md` の形 B）
  */
 internal fun eventuallyLocked(m: Machine, describe: () -> String, step: () -> Unit = {}, check: () -> Boolean) =
     eventuallyDescribe(60_000, describe) {
@@ -366,7 +366,7 @@ internal fun eventuallyLocked(m: Machine, describe: () -> String, step: () -> Un
 
 /**
  * [actual] が [expected] になるまで待つ。許可・CPU・スレッドの枠のように、状態が変わった後に別のスレッドが返すものは、状態を見た
- * 直後にはまだ返っていないことがある（#1163。`docs/design/test-order.md` の形 D）。戻らない（漏れた）ときは、[eventually] と同じく
+ * 直後にはまだ返っていないことがある（#1163。`docs/design/verification.md` の形 D）。戻らない（漏れた）ときは、[eventually] と同じく
  * 保険のタイムアウトで落ち、今の値を出す。「余分に返さない」の確かめには使わない（一度でも [expected] になれば通るため）
  */
 internal fun <T> eventuallyEquals(expected: T, message: String = "値がそろわない", actual: () -> T) =

@@ -7,7 +7,7 @@ import net.neoforged.neoforge.common.NeoForge
 import net.neoforged.neoforge.event.tick.ServerTickEvent
 
 /**
- * GameTest の `timeoutTicks` に、壁時計の下限を付ける（#1376。`docs/design/test-order.md` の形 A）。
+ * GameTest の `timeoutTicks` に、壁時計の下限を付ける（#1376。`docs/design/verification.md` の形 A）。
  *
  * GameTest のサーバーは tick の間で待たないので、`timeoutTicks` は壁時計では数秒で尽きうる。起動用のスレッド・書き込みのスレッド・
  * チャンクの I/O は tick の数に比例して進まないので、重いマシンでは正しく動いていても待ちが尽きる（#934・#1374）。

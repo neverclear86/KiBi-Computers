@@ -6,7 +6,7 @@ import org.junit.jupiter.api.Test
 import java.io.File
 
 /**
- * 順と時間に頼るテストの書き方（#1376。`docs/design/test-order.md`）のうち、ソースから見分けられる形が増えたら落とす。
+ * 順と時間に頼るテストの書き方（#1376。`docs/design/verification.md`）のうち、ソースから見分けられる形が増えたら落とす。
  * 読むのは core のテストと、接続層の GameTest のソース。
  *
  * - `Collections.synchronized*`（形 C）: 反復は呼ぶ側が同期しないと守られない。どうしても要るときは、直前の行に
@@ -169,7 +169,7 @@ class TestOrderRulesTest {
         assertEquals(
             emptyList<String>(),
             violations(coreTests + gameTests, ::synchronizedLines),
-            "CopyOnWriteArrayList・ConcurrentHashMap（newKeySet）を使う（docs/design/test-order.md の形 C）",
+            "CopyOnWriteArrayList・ConcurrentHashMap（newKeySet）を使う（docs/design/verification.md の形 C）",
         )
     }
 
@@ -178,7 +178,7 @@ class TestOrderRulesTest {
         assertEquals(
             emptyList<String>(),
             violations(gameTests, ::rescheduledLines),
-            "thenWaitUntil・succeedWhen で状態を待ち、上限は timeoutTicks に任せる（docs/design/test-order.md の形 A）",
+            "thenWaitUntil・succeedWhen で状態を待ち、上限は timeoutTicks に任せる（docs/design/verification.md の形 A）",
         )
     }
 
