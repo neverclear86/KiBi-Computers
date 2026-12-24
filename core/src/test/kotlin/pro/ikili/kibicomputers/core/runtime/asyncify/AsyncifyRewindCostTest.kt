@@ -9,12 +9,8 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import pro.ikili.kibicomputers.core.runtime.Instrumentation
 import pro.ikili.kibicomputers.core.runtime.WasmAsync
-import pro.ikili.kibicomputers.core.runtime.WasmAsyncStack
-import pro.ikili.kibicomputers.core.runtime.WasmAsyncState
-import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
-import pro.ikili.kibicomputers.core.runtime.WasmValueType
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelCosts
 import pro.ikili.kibicomputers.core.runtime.fuel.TypeComparePlan
@@ -43,31 +39,6 @@ class AsyncifyRewindCostTest {
     private fun importNames(wasm: ByteArray): List<String> {
         val imports = parse(wasm).importSection()
         return (0 until imports.importCount()).map { "${imports.getImport(it).module()}.${imports.getImport(it).name()}" }
-    }
-
-    /** 値と参照を積み、巻き直しの型の比べの燃料を足し合わせる退避先 */
-    private class Stack : WasmAsyncStack {
-        val values = ArrayList<Long>()
-        val refs = ArrayList<Any>()
-        var rewindFuel = 0L
-        var rewindCalls = 0
-
-        override fun push(value: Long) {
-            values += value
-        }
-
-        override fun pop(): Long = values.removeAt(values.size - 1)
-
-        override fun pushRef(value: Any) {
-            refs += value
-        }
-
-        override fun popRef(): Any = refs.removeAt(refs.size - 1)
-
-        override fun rewindCost(fuel: Long) {
-            rewindFuel += fuel
-            rewindCalls++
-        }
     }
 
     /**
@@ -115,29 +86,17 @@ class AsyncifyRewindCostTest {
     }
 
     /** 変換して `run` を動かし、`w.wait` のたびに巻き戻す。(結果, 巻き戻した回数, 退避先) を返す */
-    private fun runUnwinding(runtime: EndiveRuntime, wasm: ByteArray, times: Int): Triple<Long, Int, Stack> {
+    private fun runUnwinding(runtime: EndiveRuntime, wasm: ByteArray, times: Int): Triple<Long, Int, SaveStack> {
         val transformed = Asyncify.transform(wasm, setOf("w.wait")).bytes
         assertNull(WitTool.validate(transformed), "変換の出力が検証に通らない")
-        val stack = Stack()
+        val stack = SaveStack()
         var unwinds = 0
         val config = WasmInstanceConfig.builder()
-            .hostFunction("w", "wait", WasmFunctionType.of(emptyList(), listOf(WasmValueType.I32))) { instance, _ ->
-                if (instance.asyncState == WasmAsyncState.REWINDING) {
-                    instance.asyncState = WasmAsyncState.NORMAL
-                } else {
-                    unwinds++
-                    instance.asyncState = WasmAsyncState.UNWINDING
-                }
-                longArrayOf(0)
-            }
+            .waitImport(stack, unwind = { unwinds++; true }) { 0 }
             .asyncStack(stack)
             .build()
         return runtime.load(transformed).instantiate(config).use { instance ->
-            var result = instance.call("run", times.toLong())
-            while (instance.asyncState == WasmAsyncState.UNWINDING) {
-                instance.asyncState = WasmAsyncState.REWINDING
-                result = instance.call("run", times.toLong())
-            }
+            val result = instance.callRewinding("run", times.toLong())
             Triple(result[0], unwinds, stack)
         }
     }

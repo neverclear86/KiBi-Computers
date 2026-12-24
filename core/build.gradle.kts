@@ -138,6 +138,12 @@ val heavyTestClassSeconds = mapOf(
     "kernel.InstantiateStackExhaustionKernelTest" to 7,
     "kernel.ComponentProcessTest" to 6,
     "kernel.LuaCoroutineRestoreTest" to 5,
+    // #1262 で足したクラス。CI の測定がまだないので、手元の Windows で単独で回した秒数（足さないと、名前のハッシュで 5 つのうち 4 つが同じ組に入る）
+    "runtime.asyncify.WasmSpecControlTest" to 11,
+    "runtime.asyncify.WasmSpecMemoryTest" to 6,
+    "runtime.asyncify.WasmSpecTableTest" to 5,
+    "runtime.asyncify.WasmSpecNumericTest" to 6,
+    "runtime.asyncify.TransformComparatorTest" to 5,
 ).mapKeys { "pro.ikili.kibicomputers.core.${it.key}" }
 
 // -Pkibi.test.shard=k/N（1 ≤ k ≤ N）。書式の誤りは構成の段階で落とす（黙って全部や 0 件を回さない）

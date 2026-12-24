@@ -10,8 +10,6 @@ import pro.ikili.kibicomputers.core.kernel.MemoryAccount
 import pro.ikili.kibicomputers.core.kernel.MemoryRefusal
 import pro.ikili.kibicomputers.core.kernel.ProcessMemory
 import pro.ikili.kibicomputers.core.runtime.Instrumentation
-import pro.ikili.kibicomputers.core.runtime.WasmAsyncStack
-import pro.ikili.kibicomputers.core.runtime.WasmAsyncState
 import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
 import pro.ikili.kibicomputers.core.runtime.WasmInstance
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
@@ -21,7 +19,9 @@ import pro.ikili.kibicomputers.core.runtime.WasmModule
 import pro.ikili.kibicomputers.core.runtime.WasmSharedFuel
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
-import pro.ikili.kibicomputers.core.runtime.WasmValueType
+import pro.ikili.kibicomputers.core.runtime.asyncify.SaveStack
+import pro.ikili.kibicomputers.core.runtime.asyncify.callRewinding
+import pro.ikili.kibicomputers.core.runtime.asyncify.waitImport
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 import run.endive.wasm.Parser
@@ -254,16 +254,6 @@ class GcAllocationTest {
         assertArrayEquals(gc.bytes, FuelInjector.inject(WitTool.wat(arrays)).bytes)
     }
 
-    private class Stack : WasmAsyncStack {
-        val values = ArrayList<Long>()
-
-        override fun push(value: Long) {
-            values += value
-        }
-
-        override fun pop(): Long = values.removeAt(values.size - 1)
-    }
-
     @Test
     fun `止まりうる関数の、待ち点を含まない入れ子のブロックで作っても、巻き戻しと巻き直しで正しく動き、数える`() {
         val bytes = Instrumentation.apply(
@@ -287,28 +277,15 @@ class GcAllocationTest {
             val memory = budget()
             var next = 0L
             var unwinds = 0
-            val stack = Stack()
+            val stack = SaveStack(acceptRefs = false)
             val cfg = WasmInstanceConfig.builder()
-                .hostFunction("w", "wait", WasmFunctionType.of(emptyList(), listOf(WasmValueType.I32))) { instance: WasmInstance, _ ->
-                    if (instance.asyncState == WasmAsyncState.REWINDING) {
-                        instance.asyncState = WasmAsyncState.NORMAL
-                        longArrayOf(++next)
-                    } else {
-                        unwinds++
-                        instance.asyncState = WasmAsyncState.UNWINDING
-                        longArrayOf(0)
-                    }
-                }
+                .waitImport(stack, unwind = { unwinds++; true }) { ++next }
                 .asyncStack(stack)
                 .fuel(1L shl 40, null)
                 .tableLimit(Int.MAX_VALUE, memory)
                 .build()
             module.instantiate(cfg).use { inst ->
-                var result = inst.call("run")
-                while (inst.asyncState == WasmAsyncState.UNWINDING) {
-                    inst.asyncState = WasmAsyncState.REWINDING
-                    result = inst.call("run")
-                }
+                val result = inst.callRewinding("run")
                 assertEquals(2, unwinds, name)
                 // 1 + 2 + 5
                 assertEquals(8L, result.single(), name)
