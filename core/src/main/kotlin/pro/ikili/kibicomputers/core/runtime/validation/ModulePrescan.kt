@@ -30,20 +30,19 @@ import java.io.ByteArrayInputStream
  * - 各セクションの要素の数が上限以下で、残りのバイト数以下（要素は 1 バイト以上なので、それより多いのは壊れている）
  * - 関数の本体の大きさと、宣言するローカル変数の数
  * - テーブルの最初の要素数
- * - 型の数（rec グループの中の型も 1 つずつ数える）と、型 1 つの親の型の数（1 つまで）と、struct の型のフィールドの数（型 1 つと、全部の合計。#1009）
+ * - 型の数（rec グループの中の型も 1 つずつ数える）
  * - Endive の parse の中の型の解決（`ValType.resolve`）の手間（具体的な型への参照の数 × 参照先の型の大きさ。#1042。[TypeResolveWork]）。
  *   Endive の parse（ここの検証なしの parse を含む）に入る前に、自前の読みで数える
  * - Endive の parse が使うヒープ（命令・`br_table` の行き先・ローカル変数・要素・データと名前の大きさに比例する。読む前に確保する大きさも。#1110。
  *   [ParseHeapWork]）。型の解決の手間と同じく、Endive の parse に入る前に数える
  * - Endive の parse が名前のセクション（`name`）の名前を番号の順の並びに入れるときに写す量（番号が降順なら名前の数の 2 乗。#1128。
  *   [NameSectionWork]）。これも Endive の parse に入る前に数える
- * - GC の型（struct・array）があれば、ランタイムの検証の手間が struct の型の大きさ・即値に比例する命令（具体的な型を名指しする命令・値の型が具体的な型のブロックと
- *   `array.new_fixed` など）の手間の合計（#1009。[checkWork]）
+ * - WasmGC・型付き関数参照の提案を使っていない（使うものは断る。#1272。[GcProposals]）
  * - 型と関数の本体の検証を、Endive 1.2.0 の検証の写し（[FirstErrorValidator]）でなぞり、Endive が検証の失敗をリストに積む最初のところで断る
  *   （#1037。[checkFirstValidationError]。Endive は失敗のたびにスタックトレースつきの例外を積むので、正しくない命令を並べるだけでヒープを使い切らせられる）
- * - 関数の型の引数・戻り値の数、親の型が自分より前にあることとサブタイプの鎖の深さ、具体的な型との比べ 1 回の手間（#1038。[TypeCosts]。どのモジュールにも当てる）
+ * - 関数の型の引数・戻り値の数、具体的な型との比べ 1 回の手間（#1038。[TypeCosts]。どのモジュールにも当てる）
  * - 関数の型の大きさとサブタイプの比べに比例する検証の手間の合計（#1038。[SignatureWork]）。関数の型の確かめも値 1 つの比べも
- *   [ModuleLimits.signatureValidationSlack] 以下のモジュール（GC の型がなければ命令を読まない早道）では 0 なので数えない
+ *   [ModuleLimits.signatureValidationSlack] 以下のモジュールでは 0 なので、命令を読まずに飛ばす
  *
  * Endive がその場で投げて止まる検証の失敗（知らないローカル・関数の番号など）と、定数式・要素・データの検証は、ランタイムの検証に任せる
  * （積まずにすぐ止まるので重くならない）。
@@ -66,9 +65,6 @@ internal object ModulePrescan {
     private const val SEC_DATA_COUNT = 12
     private const val SEC_TAG = 13
 
-    /** 型 1 つの親の型の数の上限。WebAssembly の仕様（GC）が決める値で、設定にはしない */
-    private const val MAX_SUPER_TYPES = 1
-
     /** [bytes] を確かめる。だめなら [WasmLoadException] */
     @Throws(WasmLoadException::class)
     fun check(bytes: ByteArray, limits: ModuleLimits, deadline: LoadDeadline?) {
@@ -77,7 +73,6 @@ internal object ModulePrescan {
         for (i in 0 until 4) if (bytes[i] != HEADER[i]) fail("WASM のヘッダーがない")
         for (i in 4 until 8) if (bytes[i] != HEADER[i]) fail("WASM のコアモジュール（version 1）ではない")
         val r = Reader(bytes, HEADER.size, bytes.size)
-        var hasGcTypes = false
         var seenTypes = false
         var shape: TypeShape? = null
         while (r.pos < r.end) {
@@ -93,7 +88,7 @@ internal object ModulePrescan {
                     if (seenTypes) fail("型のセクションが 2 つある")
                     seenTypes = true
                     val read = TypeShape()
-                    hasGcTypes = checkTypes(s, limits, read)
+                    checkTypes(s, limits, read)
                     shape = read
                 }
                 SEC_IMPORT -> s.count("import", limits.maxImports)
@@ -124,13 +119,15 @@ internal object ModulePrescan {
         // 失敗して、いつもの理由で断る。重い検証は parse の後なので、そこには届かない。parse の中の型の解決の手間は、上の上限の中に収まる）
         val module = parseUnvalidated(bytes) ?: return
         deadline?.check("構造の確認")
-        // 関数の型の確かめも比べも slack 以下なら、関数の型・比べの手間は 0 なので、命令を読まない（GC の型のないふつうのモジュールの早道）。
-        // GC の型（struct・array）がなければ、1 命令で比べるのは型つき `select`・`br_on_cast*` の 2 つまでなので、比べの重みの最大の 2 倍で見る
-        // （GC の型があれば、フィールド・要素の数だけ比べる命令があるので、いつも命令を読む）
+        // 型のセクションのほかで GC・型付き関数参照を使うものを断る（#1272）。どのモジュールにも当てる（下の早道には入れない）
+        GcProposals.findUse(module, deadline)?.let(GcProposals::reject)
+        deadline?.check("構造の確認")
+        // 関数の型の確かめも比べも slack 以下なら、関数の型・比べの手間は 0 なので、命令を読まない（ふつうのモジュールの早道）。
+        // GC の型はもう断ったので、1 命令で比べるのは 2 つまで。比べの重みの最大の 2 倍で見る
         val slack = limits.signatureValidationSlack.toLong()
         val maxCompare = costs.maxValueWeight - 1
         val signatures = costs.maxSignatureWeight > slack || costs.maxValueWeight > slack || 2 * maxCompare > slack
-        if (hasGcTypes || signatures) {
+        if (signatures) {
             checkWork(module, limits, deadline)
             deadline?.check("構造の確認")
         }
@@ -228,53 +225,37 @@ internal object ModulePrescan {
     }
 
     /**
-     * 型のセクションを読み、型の数とフィールドの数を確かめる。GC の型（struct か array）があれば `true`
+     * 型のセクションを読み、型の数を確かめる。struct・array・親のある型・具体的な型への参照は、ここで断る（#1272。[GcProposals]）
      *
      * 読み方は Endive 1.2.0 の `Parser.parseTypeSection` と合わせる（ずれると、ここで見た型の並びと Endive が検証する並びが違い、上限が効かなくなる）。
      * 値の型のコードと型の形の識別子は、`readVarUInt32`（最短でない符号化も受け付ける）で読む。
-     * `0x4E` は subtype のベクター、`0x50`・`0x4F` は親の型の番号のベクター（仕様どおり 1 つまで。2 つ以上は断る）と comptype、ほかは comptype だけ。comptype は
+     * `0x4E` は subtype のベクター、`0x50`・`0x4F` は親の型の番号のベクターと comptype、ほかは comptype だけ。comptype は
      * `0x5E`（array）・`0x5F`（struct）・`0x60`（関数）で、ほかは断る（Endive も断る）。読み終わったあとにセクションの読み残しがあれば断る
      * （Endive は section size mismatch で断る）
      */
-    private fun checkTypes(s: Reader, limits: ModuleLimits, shape: TypeShape): Boolean {
+    private fun checkTypes(s: Reader, limits: ModuleLimits, shape: TypeShape) {
         val groups = s.count("型", limits.maxTypes)
         var types = 0
-        var totalFields = 0L
-        var gc = false
         fun subType(head: Long) {
             var form = head
-            var superIdx = -1L
             if (form == 0x50L || form == 0x4FL) {
-                // WebAssembly の仕様（GC）は、親の型を 1 つまでにする（sub final? x* comptype の |x*| ≤ 1）。Endive 1.2.0 は 2 つ以上も断らず、
-                // 親の数だけ型の検証（`validateStructSubtype`）・`SubType.hashCode()`・`ValType.heapTypeSubtype` が走るので、仕様どおり断る（#1009）
-                val supers = s.count("親の型", limits.maxTypes)
-                if (supers > MAX_SUPER_TYPES) fail("型 $types の親の型の数 $supers が上限 $MAX_SUPER_TYPES を超える（仕様では親は 1 つまで）")
-                // 親の番号は TypeCosts が「自分より前」と鎖の深さを確かめる（#1038）
-                if (supers == 1) superIdx = s.u32()
+                if (s.count("親の型", limits.maxTypes) > 0) GcProposals.reject("型 $types が親の型を持つ")
                 form = s.u32()
             }
+            fun funcValType(): Int {
+                val heap = s.valType()
+                if (heap >= 0) GcProposals.reject("型 $types の関数の型: 型 $heap への参照")
+                return heap
+            }
             when (form) {
-                0x5EL -> {
-                    shape.beginType(TypeShape.ARRAY, superIdx)
-                    shape.addElem(s.fieldType())
-                    gc = true
-                }
-                0x5FL -> {
-                    val count = s.u32()
-                    if (count > limits.maxStructFields) fail("struct の型 $types のフィールドの数 $count が上限 ${limits.maxStructFields} を超える")
-                    if (count > s.end - s.pos) fail("struct の型 $types のフィールドの数 $count が型のセクションの大きさに合わない")
-                    totalFields += count
-                    if (totalFields > limits.maxTotalStructFields) fail("struct の型のフィールドの数の合計が上限 ${limits.maxTotalStructFields} を超える")
-                    shape.beginType(TypeShape.STRUCT, superIdx)
-                    repeat(count.toInt()) { shape.addElem(s.fieldType()) }
-                    gc = true
-                }
+                0x5EL -> GcProposals.reject("型 $types が array")
+                0x5FL -> GcProposals.reject("型 $types が struct")
                 0x60L -> {
                     // 引数・戻り値の数の上限（#1038）。Endive の WasmLimits の同じ値は、Endive のどこからも使われていない
-                    shape.beginType(TypeShape.FUNC, superIdx)
-                    repeat(s.count("型 $types の関数の型の引数", limits.maxFunctionParams)) { shape.addElem(s.valType()) }
+                    shape.beginType(TypeShape.FUNC, -1L)
+                    repeat(s.count("型 $types の関数の型の引数", limits.maxFunctionParams)) { shape.addElem(funcValType()) }
                     shape.markParams()
-                    repeat(s.count("型 $types の関数の型の戻り値", limits.maxFunctionResults)) { shape.addElem(s.valType()) }
+                    repeat(s.count("型 $types の関数の型の戻り値", limits.maxFunctionResults)) { shape.addElem(funcValType()) }
                 }
                 else -> fail("知らない型の形 0x${form.toString(16)}")
             }
@@ -290,7 +271,6 @@ internal object ModulePrescan {
             }
         }
         if (s.pos != s.end) fail("型のセクションの大きさに合わない（${s.end - s.pos} バイトが読み残される）")
-        return gc
     }
 
     /**
@@ -559,13 +539,6 @@ internal object ModulePrescan {
             if (n > max) fail("${what}の数 $n が上限 $max を超える")
             if (n > end - pos) fail("${what}の数 $n がセクションの大きさに合わない")
             return n.toInt()
-        }
-
-        /** struct・array のフィールドの型（i8・i16 か値の型と、可変かの 1 バイト）を読む。具体的な型を指す参照ならその番号、ほかは -1 */
-        fun fieldType(): Int {
-            val heap = valType() // i8・i16（0x78・0x77）も、後ろに何も付かない 1 つの型のコードとして同じに読める
-            u8()
-            return heap
         }
 
         /**

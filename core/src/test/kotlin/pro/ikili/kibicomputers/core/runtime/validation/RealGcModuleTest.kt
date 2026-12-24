@@ -2,9 +2,9 @@ package pro.ikili.kibicomputers.core.runtime.validation
 
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
-import org.junit.jupiter.api.assertDoesNotThrow
-import pro.ikili.kibicomputers.core.kernel.process.Program
+import org.junit.jupiter.api.assertThrows
 import pro.ikili.kibicomputers.core.runtime.InterpreterReason
+import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.asyncify.Asyncify
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.runtime.fuel.TypeComparePlan
@@ -14,7 +14,8 @@ import java.security.MessageDigest
 
 /**
  * 実際の GC 言語のモジュール（Kotlin/Wasm 2.4.21 の `wasmWasi`。作り方と SHA-256 は素材の隣の README.md）が、GC の検証の手間の予算
- * （[ModuleLimits.maxGcValidationWork]。#1009）に十分な余裕を持って収まり、既定の上限で読み込めることを確かめる（#1071。測った値は ADR 0048）。
+ * （[ModuleLimits.maxGcValidationWork]。#1009）に十分な余裕を持って収まることを確かめる（#1071。測った値は ADR 0048）。構造の確認は GC の
+ * モジュールを断る（#1272）ので、見積もりとランタイムの読み込みを直に呼ぶ（見積もりのコードは #1305 で消す）。
  *
  * 時間は確かめない（壁時計で合否を決めない）。数えた手間と、断られないことだけを見る。
  */
@@ -63,7 +64,7 @@ class RealGcModuleTest {
                 "#1114 ${f.name}: コンパイルの見積もり $work（上限の ${"%.4f".format(work.toDouble() / ModuleLimits.DEFAULT.maxCompileWork)}）、" +
                     "比べの燃料を足す命令 ${extras.size} 個（最大 ${extras.maxOrNull() ?: 0}、合計 ${extras.sum()}）",
             )
-            // どれも既定の上限で読める（下のテスト）。見積もりは上限の半分以下に収まる
+            // 見積もりは上限の半分以下に収まる
             assertTrue(2 * work <= ModuleLimits.DEFAULT.maxCompileWork, "${f.name}: $work")
         }
     }
@@ -78,7 +79,7 @@ class RealGcModuleTest {
             // 上限を超えたモジュールは断らずに全体をインタプリタで動かすので、ここでは上限に収まり、この理由でインタプリタに回らないことを確かめる
             // （development・production は、型に v128 があるので、その理由（V128_SIGNATURE）で全体をインタプリタで動かす）
             assertTrue(work <= ModuleLimits.DEFAULT.maxCompileWork, "${f.name}: $work")
-            val reasons = Program.load(EndiveRuntime(), b, ModuleLimits.DEFAULT).interpreterUse?.reasons.orEmpty()
+            val reasons = EndiveRuntime().load(b, Long.MAX_VALUE, ModuleLimits.DEFAULT.maxCompileWork).interpreterUse?.reasons.orEmpty()
             assertTrue(InterpreterReason.WHOLE_MODULE !in reasons, "${f.name}: $reasons")
         }
         // production と optimized は、上限の半分以下
@@ -98,13 +99,10 @@ class RealGcModuleTest {
     }
 
     @Test
-    fun `Kotlin_Wasmの出力は、既定の上限で構造の確認を通り、燃料ありでも燃料なしでも読み込める`() {
-        // development の出力は、#1118 までは関数の型とサブタイプの比べの手間の見積もりで断られていた
+    fun `Kotlin_Wasmの実物は、対応していないという理由で断る（#1272）`() {
         for (f in listOf(development, production, optimized)) {
-            val b = bytes(f)
-            assertDoesNotThrow("${f.name}: 構造の確認") { ModulePrescan.check(b, ModuleLimits.DEFAULT, null) }
-            assertDoesNotThrow("${f.name}: 燃料なし") { Program.load(EndiveRuntime(), b, ModuleLimits.DEFAULT) }
-            assertDoesNotThrow("${f.name}: 燃料あり") { Program.loadMetered(EndiveRuntime(), b, ModuleLimits.DEFAULT) }
+            val e = assertThrows<WasmLoadException>(f.name) { ModulePrescan.check(bytes(f), ModuleLimits.DEFAULT, null) }
+            assertTrue(e.message!!.startsWith("WasmGC・型付き関数参照には対応していない: "), "${f.name}: ${e.message}")
         }
     }
 }

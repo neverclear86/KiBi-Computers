@@ -17,9 +17,10 @@ import java.util.zip.ZipInputStream
 /**
  * 関数の型の引数・戻り値の数とサブタイプの鎖に比例する検証の手間の上限（#1038）: 関数の型の引数・戻り値の数、親の型が自分より前にあること、
  * サブタイプの鎖の深さ、具体的な型との比べ 1 回の手間とその再帰の深さ（[TypeCosts]）と、確かめ 1 回ごとに slack を超えた分の合計
- * （[ModuleLimits.maxSignatureValidationWork]。[SignatureWork]）。どれも Endive の検証に入る前の [ModulePrescan] で断る。
+ * （[ModuleLimits.maxSignatureValidationWork]。[SignatureWork]）。 GC の型を持つモジュールは
+ * [ModulePrescan.check] がその前に断る（#1272）ので、見積もりだけを [ModulePrescan.estimateWork] で確かめる（コードは #1305 で消す）。
  *
- * 指数・循環の型を Endive に渡すと止まらない・スタックが溢れるので、ここでは [ModulePrescan] で断られることだけを確かめる。
+ * 指数・循環の型を Endive に渡すと止まらない・スタックが溢れるので、ここでは見積もりで断られることだけを確かめる。
  */
 class SignatureValidationWorkTest {
     private val runtime = EndiveRuntime()
@@ -29,6 +30,12 @@ class SignatureValidationWorkTest {
 
     private fun rejects(wasm: ByteArray, limits: ModuleLimits = ModuleLimits.DEFAULT): WasmLoadException =
         assertThrows<WasmLoadException> { ModulePrescan.check(wasm, limits, null) }
+
+    private fun estimated(wasm: ByteArray, limits: ModuleLimits): ModulePrescan.WorkEstimate =
+        requireNotNull(ModulePrescan.estimateWork(wasm, limits)) { "parse できない" }
+
+    private fun estimateRejects(wasm: ByteArray, limits: ModuleLimits = ModuleLimits.DEFAULT): WasmLoadException =
+        assertThrows<WasmLoadException> { estimated(wasm, limits) }
 
     private fun assertMessage(e: WasmLoadException, vararg parts: String) {
         val message = e.message!!
@@ -49,7 +56,7 @@ class SignatureValidationWorkTest {
         while (lo < hi) {
             val mid = (lo + hi) / 2
             val ok = try {
-                ModulePrescan.check(wasm, ModuleLimits(signatureValidationSlack = 0, maxSignatureValidationWork = mid), null)
+                estimated(wasm, ModuleLimits(signatureValidationSlack = 0, maxSignatureValidationWork = mid))
                 true
             } catch (e: WasmLoadException) {
                 false
@@ -81,15 +88,15 @@ class SignatureValidationWorkTest {
     @Test
     fun `親の型が自分より前にない型は断る`() {
         // rec グループに struct 2 つ。型 0 の親が型 1（同じグループの前向き）。Endive 1.2.0 の検証は受け付ける
-        assertMessage(rejects(typeModule(1, 0x4E, 2, 0x50, 1, 1, 0x5F, 0, 0x50, 1, 0, 0x5F, 0)), "型 0 の親の型 1 が自分より前にない")
+        assertMessage(estimateRejects(typeModule(1, 0x4E, 2, 0x50, 1, 1, 0x5F, 0, 0x50, 1, 0, 0x5F, 0)), "型 0 の親の型 1 が自分より前にない")
         // 自分自身が親
-        assertMessage(rejects(typeModule(1, 0x50, 1, 0, 0x5F, 0)), "型 0 の親の型 0 が自分より前にない")
+        assertMessage(estimateRejects(typeModule(1, 0x50, 1, 0, 0x5F, 0)), "型 0 の親の型 0 が自分より前にない")
         // 関数の型でも同じ（GC の型がなくても当てる）
-        assertMessage(rejects(typeModule(1, 0x50, 1, 0, 0x60, 0, 0)), "型 0 の親の型 0")
+        assertMessage(estimateRejects(typeModule(1, 0x50, 1, 0, 0x60, 0, 0)), "型 0 の親の型 0")
         // 範囲の外
-        assertMessage(rejects(typeModule(1, 0x50, 1, 5, 0x5F, 0)), "型 0 の親の型 5")
+        assertMessage(estimateRejects(typeModule(1, 0x50, 1, 5, 0x5F, 0)), "型 0 の親の型 5")
         // 前の型（同じグループの中でも）は通る
-        assertDoesNotThrow { ModulePrescan.check(typeModule(1, 0x4E, 2, 0x50, 0, 0x5F, 0, 0x50, 1, 0, 0x5F, 0), ModuleLimits.DEFAULT, null) }
+        assertDoesNotThrow { estimated(typeModule(1, 0x4E, 2, 0x50, 0, 0x5F, 0, 0x50, 1, 0, 0x5F, 0), ModuleLimits.DEFAULT) }
     }
 
     /** 親の鎖の深さが [depth] の struct の型の鎖 */
@@ -104,11 +111,11 @@ class SignatureValidationWorkTest {
 
     @Test
     fun `サブタイプの鎖の深さは上限で断る`() {
-        assertDoesNotThrow { ModulePrescan.check(chain(3), ModuleLimits(maxSubtypeDepth = 3), null) }
-        assertMessage(rejects(chain(4), ModuleLimits(maxSubtypeDepth = 3)), "型 4 のサブタイプの鎖の深さ 4", "上限 3")
+        assertDoesNotThrow { estimated(chain(3), ModuleLimits(maxSubtypeDepth = 3)) }
+        assertMessage(estimateRejects(chain(4), ModuleLimits(maxSubtypeDepth = 3)), "型 4 のサブタイプの鎖の深さ 4", "上限 3")
         // 既定は 63（V8 と同じ）
-        assertMessage(rejects(chain(64)), "鎖の深さ 64", "上限 63")
-        assertDoesNotThrow { Program.loadMetered(runtime, chain(10), ModuleLimits.DEFAULT) }
+        assertMessage(estimateRejects(chain(64)), "鎖の深さ 64", "上限 63")
+        assertDoesNotThrow { Program.loadMetered(runtime, chain(10)) }
     }
 
     /** `A_k = struct { (ref A_{k-1}) × fanout }` の鎖（[rec] なら全部を 1 つの rec グループに、でなければ 1 つずつのグループに置く） */
@@ -129,11 +136,11 @@ class SignatureValidationWorkTest {
     @Test
     fun `同じ大きさのrecグループの比べが指数になる型は断る`() {
         // 1 つずつのグループの型は、どれも同じ大きさ 1 の相手がいるので、グループの外への参照を比べ直す。手間は fanout^k
-        assertMessage(rejects(fanout(40, 2, rec = false)), "比べ 1 回の手間", "上限 100000")
-        assertMessage(rejects(fanout(12, 2, rec = false), ModuleLimits(maxTypeComparisonWork = 1_000)), "比べ 1 回の手間", "上限 1000")
+        assertMessage(estimateRejects(fanout(40, 2, rec = false)), "比べ 1 回の手間", "上限 100000")
+        assertMessage(estimateRejects(fanout(12, 2, rec = false), ModuleLimits(maxTypeComparisonWork = 1_000)), "比べ 1 回の手間", "上限 1000")
         // 全部が 1 つの大きな rec グループ（GC の言語の出力に多い形）は、相手がいないので比べは O(1)
-        assertDoesNotThrow { ModulePrescan.check(fanout(40, 2, rec = true), ModuleLimits.DEFAULT, null) }
-        assertDoesNotThrow { Program.loadMetered(runtime, fanout(40, 2, rec = true), ModuleLimits.DEFAULT) }
+        assertDoesNotThrow { estimated(fanout(40, 2, rec = true), ModuleLimits.DEFAULT) }
+        assertDoesNotThrow { Program.loadMetered(runtime, fanout(40, 2, rec = true)) }
     }
 
     /**
@@ -154,31 +161,31 @@ class SignatureValidationWorkTest {
     @Test
     fun `大きさ2以上のrecグループは、前の位置が同じで後ろの位置だけ違っても、前の位置の比べの手間を数える`() {
         // 位置 0 は全グループで同じ形、位置 1 の要素の数だけがグループごとに違う。Endive は位置 0 を（外への参照の再帰も含め）比べ終えてから位置 1 で false を返す
-        assertMessage(rejects(pairChain(40, tail = { "(sub (struct ${i32s(it)}))" })), "比べ 1 回の手間", "上限 100000")
+        assertMessage(estimateRejects(pairChain(40, tail = { "(sub (struct ${i32s(it)}))" })), "比べ 1 回の手間", "上限 100000")
         // 位置 1 の種類（struct と array）だけが違う（2 種類の鎖を交互に作る）
-        assertMessage(rejects(pairChain(40, tail = { if (it % 2 == 0) "(sub (struct))" else "(sub (array i32))" })), "比べ 1 回の手間")
+        assertMessage(estimateRejects(pairChain(40, tail = { if (it % 2 == 0) "(sub (struct))" else "(sub (array i32))" })), "比べ 1 回の手間")
         // 親の有無だけが違う（位置 1 に親を付けると、位置 1 が食い違う前に、位置 0 は比べ終えている）
-        assertMessage(rejects(pairChain(40, tail = { if (it % 2 == 0) "(sub (struct))" else "(sub %a${it - 1}x (struct))" })), "比べ 1 回の手間")
+        assertMessage(estimateRejects(pairChain(40, tail = { if (it % 2 == 0) "(sub (struct))" else "(sub %a${it - 1}x (struct))" })), "比べ 1 回の手間")
         // isFinal だけが違うものは、形に入れていないので一致として数える（多く見積もる側に倒して断る）
-        assertMessage(rejects(pairChain(40, tail = { if (it % 2 == 0) "(sub (struct))" else "(struct)" })), "比べ 1 回の手間")
+        assertMessage(estimateRejects(pairChain(40, tail = { if (it % 2 == 0) "(sub (struct))" else "(struct)" })), "比べ 1 回の手間")
         // 手間が上限に収まる浅い鎖は通る
-        assertDoesNotThrow { ModulePrescan.check(pairChain(8, tail = { "(sub (struct ${i32s(it)}))" }), ModuleLimits.DEFAULT, null) }
+        assertDoesNotThrow { estimated(pairChain(8, tail = { "(sub (struct ${i32s(it)}))" }), ModuleLimits.DEFAULT) }
     }
 
     @Test
     fun `大きさ2以上のrecグループは、位置0から食い違うなら比べが浅いので通す`() {
         // 位置 0 の要素の数がグループごとに違う。Endive は位置 0 の要素の数で false を返し、外への参照を比べない
         val wasm = pairChain(40, prefix = { i32s(it) }, tail = { "(sub (struct))" })
-        assertDoesNotThrow { ModulePrescan.check(wasm, ModuleLimits.DEFAULT, null) }
-        assertDoesNotThrow { Program.loadMetered(runtime, wasm, ModuleLimits.DEFAULT) }
+        assertDoesNotThrow { estimated(wasm, ModuleLimits.DEFAULT) }
+        assertDoesNotThrow { Program.loadMetered(runtime, wasm) }
     }
 
     @Test
     fun `比べの再帰の深さは上限で断る`() {
         // 1 つずつのグループの鎖（A_k は A_{k-1} を 1 つ指す）。手間は k に比例するが、再帰の深さも k
-        assertMessage(rejects(fanout(300, 1, rec = false)), "比べの再帰の深さ", "上限 256")
-        assertMessage(rejects(fanout(20, 1, rec = false), ModuleLimits(maxTypeComparisonDepth = 10)), "比べの再帰の深さ 11", "上限 10")
-        assertDoesNotThrow { Program.loadMetered(runtime, fanout(200, 1, rec = false), ModuleLimits.DEFAULT) }
+        assertMessage(estimateRejects(fanout(300, 1, rec = false)), "比べの再帰の深さ", "上限 256")
+        assertMessage(estimateRejects(fanout(20, 1, rec = false), ModuleLimits(maxTypeComparisonDepth = 10)), "比べの再帰の深さ 11", "上限 10")
+        assertDoesNotThrow { Program.loadMetered(runtime, fanout(200, 1, rec = false)) }
     }
 
     @Test
@@ -186,7 +193,7 @@ class SignatureValidationWorkTest {
         val types = (0 until 300).joinToString(" ") { "(type %s$it (struct (field i32) (field (mut i64)) (field (ref null %s${it / 50 * 50}))))" }
         val uses = (1 until 300).joinToString(" ") { "(drop (struct.new %s$it (i32.const 1) (i64.const 2) (ref.null %s${it / 50 * 50})))" }
         val wasm = wat("(module $types (func (export \"f\") $uses))")
-        assertDoesNotThrow { Program.loadMetered(runtime, wasm, ModuleLimits.DEFAULT) }
+        assertDoesNotThrow { Program.loadMetered(runtime, wasm) }
     }
 
     /** 型 %g（引数 i32 i32・戻り値 i32）、タグ %e（引数 i32 i32）、関数 %g・%h と、本体に [body] を 1 回か 2 回並べた関数 %f（戻り値 i32） */
@@ -327,26 +334,10 @@ class SignatureValidationWorkTest {
                 ${"(local.set 1 (local.get 0)) ".repeat(times)}))
             """.trimIndent(),
         )
-        assertMessage(rejects(module("%b12", 400)), "関数の型の引数・戻り値とサブタイプの比べの検証の手間")
+        assertMessage(estimateRejects(module("%b12", 400)), "関数の型の引数・戻り値とサブタイプの比べの検証の手間")
         // 同じ型の値を入れるだけなら、番号が同じなので比べない（B_k があって A_12 に等しい型があっても、比べ 1 回の手間の上限には収まる）
-        assertDoesNotThrow { ModulePrescan.check(module("%a12", 1), ModuleLimits.DEFAULT, null) }
-        assertDoesNotThrow { Program.load(runtime, module("%b12", 1), ModuleLimits.DEFAULT) }
-    }
-
-    @Test
-    fun `構造で等しい別の型がない型との食い違いを並べた正しくないモジュールは、検証のなぞりが最初の1回で断る（#1118）`() {
-        // %x と %y は構造で等しくない。食い違う比べは手間の見積もりに数えないが、検証のなぞり（#1037）が最初の 1 回で断る
-        val wasm = wat(
-            """
-            (module
-              (type %x (struct (field i32)))
-              (type %y (struct (field i64)))
-              (func (export "f") (param (ref null %y)) (local (ref null %x))
-                ${"(local.set 1 (local.get 0)) ".repeat(1000)}))
-            """.trimIndent(),
-        )
-        val e = assertThrows<WasmLoadException> { ModulePrescan.check(wasm, ModuleLimits.DEFAULT, null) }
-        assertTrue(e.message!!.startsWith("WASM の検証に通らない: "), e.message)
+        assertDoesNotThrow { estimated(module("%a12", 1), ModuleLimits.DEFAULT) }
+        assertDoesNotThrow { Program.load(runtime, module("%b12", 1)) }
     }
 
     @Test
@@ -412,7 +403,7 @@ class SignatureValidationWorkTest {
         while (lo < hi) {
             val mid = (lo + hi) / 2
             val ok = try {
-                ModulePrescan.check(wasm, ModuleLimits(maxSignatureValidationWork = mid), null)
+                estimated(wasm, ModuleLimits(maxSignatureValidationWork = mid))
                 true
             } catch (e: WasmLoadException) {
                 false
@@ -502,7 +493,7 @@ class SignatureValidationWorkTest {
             val two = workAtDefaultSlack(recChain("func", "", body, 2))
             assertEquals(units, two - one, body)
             // 予算 0 なら断る（早道で命令を読まずに通さない）
-            assertMessage(rejects(recChain("func", "", body, 1), ModuleLimits(maxSignatureValidationWork = 0)), "関数の型の引数・戻り値とサブタイプの比べの検証の手間")
+            assertMessage(estimateRejects(recChain("func", "", body, 1), ModuleLimits(maxSignatureValidationWork = 0)), "関数の型の引数・戻り値とサブタイプの比べの検証の手間")
         }
     }
 

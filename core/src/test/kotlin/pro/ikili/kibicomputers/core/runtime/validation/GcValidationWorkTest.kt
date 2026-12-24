@@ -7,8 +7,6 @@ import org.junit.jupiter.api.assertDoesNotThrow
 import org.junit.jupiter.api.assertThrows
 import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
-import pro.ikili.kibicomputers.core.runtime.component.ComponentLimits
-import pro.ikili.kibicomputers.core.runtime.component.ComponentLoader
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 
@@ -17,7 +15,8 @@ import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
  * 関数の本体と全部の定数式の検証の手間の合計（[ModuleLimits.maxGcValidationWork]。型を名指しする命令（`struct.new`・`struct.get`・`struct.set`・
  * `ref.null`・`ref.test`・`ref.cast`・`br_on_cast*` など）、値の型が具体的な型の型つき `select`・ブロックの型、いちばん大きな struct で数える
  * `ref.as_non_null`・`br_on_null`・`br_on_non_null`、`array.new_fixed` の要素の数）と、数える途中の時間の上限。どれも Endive の検証に入る前の
- * [ModulePrescan] で断る。検証の後のコンパイルに残る手間は #1009 の範囲の外（[ModulePrescan.checkWork] の KDoc）
+ * [ModulePrescan] で数える。 GC の型を持つモジュールは
+ * [ModulePrescan.check] がその前に断る（#1272）ので、見積もりだけを [ModulePrescan.estimateWork] で確かめる（コードは #1305 で消す）
  */
 class GcValidationWorkTest {
     private val runtime = EndiveRuntime()
@@ -28,14 +27,11 @@ class GcValidationWorkTest {
     private fun rejects(wasm: ByteArray, limits: ModuleLimits): WasmLoadException =
         assertThrows<WasmLoadException> { ModulePrescan.check(wasm, limits, null) }
 
-    /** [wasm] が GC の手間の確かめを通る（断るなら、その後の検証のなぞり（#1037）の理由だけ） */
-    private fun passesGcWork(wasm: ByteArray, limits: ModuleLimits, what: String) {
-        try {
-            ModulePrescan.check(wasm, limits, null)
-        } catch (e: WasmLoadException) {
-            assertTrue(e.message!!.startsWith("WASM の検証に通らない: "), "$what: ${e.message}")
-        }
-    }
+    private fun estimated(wasm: ByteArray, limits: ModuleLimits): ModulePrescan.WorkEstimate =
+        requireNotNull(ModulePrescan.estimateWork(wasm, limits)) { "parse できない" }
+
+    private fun estimateRejects(wasm: ByteArray, limits: ModuleLimits): WasmLoadException =
+        assertThrows<WasmLoadException> { estimated(wasm, limits) }
 
     private fun assertMessage(e: WasmLoadException, vararg parts: String) {
         val message = e.message!!
@@ -58,11 +54,10 @@ class GcValidationWorkTest {
     fun `struct_new_defaultはフィールドの数の合計が上限ちょうどなら通り、超えれば断る`() {
         val limits = ModuleLimits(maxGcValidationWork = 30)
         for (reachable in listOf(true, false)) {
-            assertDoesNotThrow { ModulePrescan.check(newDefault(3, reachable), limits, null) }
-            assertMessage(rejects(newDefault(4, reachable), limits), "検証の手間", "上限 30")
+            assertDoesNotThrow { estimated(newDefault(3, reachable), limits) }
+            assertMessage(estimateRejects(newDefault(4, reachable), limits), "検証の手間", "上限 30")
         }
-        // 既定の上限では通り、読み込める
-        assertDoesNotThrow { Program.loadMetered(runtime, newDefault(4), ModuleLimits.DEFAULT) }
+        assertDoesNotThrow { Program.loadMetered(runtime, newDefault(4)) }
     }
 
     @Test
@@ -76,8 +71,8 @@ class GcValidationWorkTest {
             """.trimIndent(),
         )
         val limits = ModuleLimits(maxGcValidationWork = 9)
-        assertDoesNotThrow { ModulePrescan.check(module(3), limits, null) }
-        assertMessage(rejects(module(4), limits), "検証の手間")
+        assertDoesNotThrow { estimated(module(3), limits) }
+        assertMessage(estimateRejects(module(4), limits), "検証の手間")
     }
 
     @Test
@@ -92,9 +87,9 @@ class GcValidationWorkTest {
             """.trimIndent(),
         )
         val limits = ModuleLimits(maxArrayNewFixed = 5, maxGcValidationWork = 8)
-        assertDoesNotThrow { ModulePrescan.check(module(5, 3), limits, null) }
-        assertMessage(rejects(module(6), limits), "array.new_fixed の要素の数 6", "上限 5")
-        assertMessage(rejects(module(5, 4), limits), "検証の手間", "上限 8")
+        assertDoesNotThrow { estimated(module(5, 3), limits) }
+        assertMessage(estimateRejects(module(6), limits), "array.new_fixed の要素の数 6", "上限 5")
+        assertMessage(estimateRejects(module(5, 4), limits), "検証の手間", "上限 8")
     }
 
     @Test
@@ -109,8 +104,8 @@ class GcValidationWorkTest {
             """.trimIndent(),
         )
         val limits = ModuleLimits(maxGcValidationWork = 6)
-        assertDoesNotThrow { ModulePrescan.check(module(4), limits, null) }
-        assertMessage(rejects(module(5), limits), "検証の手間")
+        assertDoesNotThrow { estimated(module(4), limits) }
+        assertMessage(estimateRejects(module(5), limits), "検証の手間")
     }
 
     @Test
@@ -125,8 +120,8 @@ class GcValidationWorkTest {
         )
         // 要素の式 2 つと、テーブルの初期値（式を書かないテーブルにも Endive が ref.null %s を補う）の 3 回
         val limits = ModuleLimits(maxGcValidationWork = 9)
-        assertDoesNotThrow { ModulePrescan.check(module(3), limits, null) }
-        assertMessage(rejects(module(4), limits), "検証の手間")
+        assertDoesNotThrow { estimated(module(3), limits) }
+        assertMessage(estimateRejects(module(4), limits), "検証の手間")
         // 要素の式が array.new_fixed のとき（1 つの要素の数の上限も、要素の式に効く）
         val arrays = wat(
             """
@@ -136,9 +131,9 @@ class GcValidationWorkTest {
               (elem (table 0) (offset (i32.const 0)) (ref null %a) (item (array.new_fixed %a 3 (i32.const 1) (i32.const 2) (i32.const 3)))))
             """.trimIndent(),
         )
-        assertDoesNotThrow { ModulePrescan.check(arrays, ModuleLimits(maxArrayNewFixed = 3, maxGcValidationWork = 3), null) }
-        assertMessage(rejects(arrays, ModuleLimits(maxArrayNewFixed = 2)), "array.new_fixed の要素の数 3", "上限 2")
-        assertMessage(rejects(arrays, ModuleLimits(maxGcValidationWork = 2)), "検証の手間")
+        assertDoesNotThrow { estimated(arrays, ModuleLimits(maxArrayNewFixed = 3, maxGcValidationWork = 3)) }
+        assertMessage(estimateRejects(arrays, ModuleLimits(maxArrayNewFixed = 2)), "array.new_fixed の要素の数 3", "上限 2")
+        assertMessage(estimateRejects(arrays, ModuleLimits(maxGcValidationWork = 2)), "検証の手間")
     }
 
     @Test
@@ -162,8 +157,8 @@ class GcValidationWorkTest {
             """.trimIndent(),
         )
         for (wasm in listOf(elem, data)) {
-            assertDoesNotThrow { ModulePrescan.check(wasm, ModuleLimits(maxGcValidationWork = 10), null) }
-            assertMessage(rejects(wasm, ModuleLimits(maxGcValidationWork = 9)), "検証の手間", "上限 9")
+            assertDoesNotThrow { estimated(wasm, ModuleLimits(maxGcValidationWork = 10)) }
+            assertMessage(estimateRejects(wasm, ModuleLimits(maxGcValidationWork = 9)), "検証の手間", "上限 9")
         }
         // 式を書かないテーブルの初期値（Endive が補う ref.null %s）
         val table = wat(
@@ -173,8 +168,8 @@ class GcValidationWorkTest {
               (table 1 (ref null %s)) (table 1 (ref null %s)))
             """.trimIndent(),
         )
-        assertDoesNotThrow { ModulePrescan.check(table, ModuleLimits(maxGcValidationWork = 10), null) }
-        assertMessage(rejects(table, ModuleLimits(maxGcValidationWork = 9)), "検証の手間")
+        assertDoesNotThrow { estimated(table, ModuleLimits(maxGcValidationWork = 10)) }
+        assertMessage(estimateRejects(table, ModuleLimits(maxGcValidationWork = 9)), "検証の手間")
     }
 
     @Test
@@ -229,15 +224,13 @@ class GcValidationWorkTest {
                     $instruction $instruction))
                 """.trimIndent(),
             )
-            // 手間を数えるための形で、検証に通らないもの（ブロックの中の高さの食い違いなど）もある。手間の確かめは検証のなぞり（#1037）より先なので、
-            // 手間の上限の中なら、断るとしても検証のなぞりの理由で断る
-            passesGcWork(wasm, ModuleLimits(maxGcValidationWork = 2L * units), "$instruction は ${2 * units}")
-            if (units > 0) assertMessage(rejects(wasm, ModuleLimits(maxGcValidationWork = 2L * units - 1)), "検証の手間")
+            assertDoesNotThrow("$instruction は ${2 * units}") { estimated(wasm, ModuleLimits(maxGcValidationWork = 2L * units)) }
+            if (units > 0) assertMessage(estimateRejects(wasm, ModuleLimits(maxGcValidationWork = 2L * units - 1)), "検証の手間")
         }
     }
 
     @Test
-    fun `具体的なstructの型を使う命令の正しいモジュールは、既定の上限で読み込める`() {
+    fun `具体的なstructの型を使う命令の正しいモジュールは、ランタイムが読み込める`() {
         val wasm = wat(
             """
             (module
@@ -250,14 +243,14 @@ class GcValidationWorkTest {
                 (struct.get %s 1 (local.get 0))))
             """.trimIndent(),
         )
-        assertDoesNotThrow { Program.loadMetered(runtime, wasm, ModuleLimits.DEFAULT) }
-        assertMessage(assertThrows<WasmLoadException> { Program.loadMetered(runtime, wasm, ModuleLimits(maxGcValidationWork = 9)) }, "検証の手間")
+        assertDoesNotThrow { Program.loadMetered(runtime, wasm) }
+        assertMessage(estimateRejects(wasm, ModuleLimits(maxGcValidationWork = 9)), "検証の手間")
     }
 
-    /** 型のセクション（1 フィールドの struct）と、[table] を中身にしたテーブルのセクションだけのモジュール */
+    /** 型のセクション（`() -> ()`）と、[table] を中身にしたテーブルのセクションだけのモジュール */
     private fun tableModule(vararg table: Int): ByteArray {
         val header = byteArrayOf(0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00)
-        val types = byteArrayOf(1, 0x5F, 1, 0x7F, 0x00)
+        val types = byteArrayOf(1, 0x60, 0, 0)
         val tables = ByteArray(table.size) { table[it].toByte() }
         return header + byteArrayOf(1, types.size.toByte()) + types + byteArrayOf(4, tables.size.toByte()) + tables
     }
@@ -279,40 +272,15 @@ class GcValidationWorkTest {
         assertMessage(rejects(tableModule(1, 0x70, 0x00, 0x00, 0x00), ModuleLimits.DEFAULT), "テーブルのセクションの大きさに合わない", "1 バイトが読み残される")
     }
 
-    @Test
-    fun `コンポーネントの中のcoreモジュールにもGCの検証の手間の上限が効く`() {
-        val component = wat(
-            """
-            (component
-              (core module %m
-                (type %s (struct ${"(field i32) ".repeat(10)}))
-                (func (export "f") ${"(drop (struct.new_default %s)) ".repeat(4)})))
-            """.trimIndent(),
-        )
-        // コンポーネントの検証は、中の core モジュールの GC を（今は）断る。構造の確認（ModulePrescan）はその前なので、予算の側が先に効く
-        val passed = assertThrows<WasmLoadException> {
-            ComponentLoader.load(component, ComponentLimits(moduleLimits = ModuleLimits(maxGcValidationWork = 40)))
-        }
-        assertTrue(!passed.message!!.contains("検証の手間"), passed.message)
-        val e = assertThrows<WasmLoadException> {
-            ComponentLoader.load(component, ComponentLimits(moduleLimits = ModuleLimits(maxGcValidationWork = 39)))
-        }
-        assertMessage(e, "検証の手間", "上限 39")
-        val tooWide = assertThrows<WasmLoadException> {
-            ComponentLoader.load(component, ComponentLimits(moduleLimits = ModuleLimits(maxStructFields = 9)))
-        }
-        assertMessage(tooWide, "フィールドの数 10", "上限 9")
-    }
-
     /**
      * 型のセクションを、Endive が受け付ける最短でない符号化で書いたモジュール: struct の型の形 `0x5F` を `0xDF 0x00`、フィールドの型 i32 と
-     * 関数の型の引数の i32 を `0xFF 0x00` で書く（10 フィールド）。本体は `struct.new_default` を [count] 回。[trailing] は型のセクションの末尾に足す 0 のバイト数
+     * 関数の型の引数の i32 を `0xFF 0x00` で書く（10 フィールド）。本体は `struct.new_default` を [count] 回
      */
-    private fun nonMinimalTypes(count: Int, trailing: Int = 0): ByteArray {
+    private fun nonMinimalTypes(count: Int): ByteArray {
         val fields = 10
         val struct = byteArrayOf(0xDF.toByte(), 0x00, fields.toByte()) + ByteArray(fields * 3) { if (it % 3 == 0) 0xFF.toByte() else 0 }
         val func = byteArrayOf(0x60, 0x01, 0xFF.toByte(), 0x00, 0x00)
-        val types = byteArrayOf(2) + struct + func + ByteArray(trailing)
+        val types = byteArrayOf(2) + struct + func
         val newDefaults = (0 until count).flatMap { listOf(0xFB.toByte(), 0x01, 0x00, 0x1A) }.toByteArray()
         val body = byteArrayOf(0x00) + newDefaults + byteArrayOf(0x0B)
         val code = byteArrayOf(1, body.size.toByte()) + body
@@ -324,31 +292,15 @@ class GcValidationWorkTest {
     @Test
     fun `型のセクションの最短でない符号化を、Endiveと同じに読んで上限を当てる`() {
         // Endive はこの読み方で通す（struct の型は 10 フィールド）
-        assertDoesNotThrow { Program.loadMetered(runtime, nonMinimalTypes(3), ModuleLimits.DEFAULT) }
+        assertDoesNotThrow { Program.loadMetered(runtime, nonMinimalTypes(3)) }
         // 型の形・フィールドの型・関数の型の引数のどれも、読み間違えない（読み間違えると、型の並びがずれて上限が効かない）
-        assertDoesNotThrow { ModulePrescan.check(nonMinimalTypes(3), ModuleLimits(maxGcValidationWork = 30), null) }
-        assertMessage(rejects(nonMinimalTypes(4), ModuleLimits(maxGcValidationWork = 30)), "検証の手間", "上限 30")
-        assertMessage(rejects(nonMinimalTypes(1), ModuleLimits(maxStructFields = 9)), "フィールドの数 10", "上限 9")
+        assertDoesNotThrow { estimated(nonMinimalTypes(3), ModuleLimits(maxGcValidationWork = 30)) }
+        assertMessage(estimateRejects(nonMinimalTypes(4), ModuleLimits(maxGcValidationWork = 30)), "検証の手間", "上限 30")
+        assertMessage(estimateRejects(nonMinimalTypes(1), ModuleLimits(maxStructFields = 9)), "フィールドの数 10", "上限 9")
         assertMessage(
-            assertThrows<WasmLoadException> { Program.loadMetered(runtime, nonMinimalTypes(4), ModuleLimits(maxGcValidationWork = 30)) },
+            estimateRejects(nonMinimalTypes(4), ModuleLimits(maxGcValidationWork = 30)),
             "検証の手間",
         )
-    }
-
-    @Test
-    fun `型のセクションに読み残しがあれば断る`() {
-        assertDoesNotThrow { ModulePrescan.check(nonMinimalTypes(1), ModuleLimits.DEFAULT, null) }
-        assertMessage(rejects(nonMinimalTypes(1, trailing = 1), ModuleLimits.DEFAULT), "型のセクションの大きさに合わない", "1 バイトが読み残される")
-    }
-
-    @Test
-    fun `型のセクションが2つあれば断る`() {
-        val one = nonMinimalTypes(1)
-        // ヘッダーのあとの型のセクション（id 1）を、もう 1 つ続ける
-        val sectionLength = 2 + one[9].toInt()
-        val typeSection = one.copyOfRange(8, 8 + sectionLength)
-        val twice = one.copyOfRange(0, 8 + sectionLength) + typeSection + one.copyOfRange(8 + sectionLength, one.size)
-        assertMessage(rejects(twice, ModuleLimits.DEFAULT), "型のセクションが 2 つある")
     }
 
     @Test
@@ -362,11 +314,11 @@ class GcValidationWorkTest {
               (func (export "f") (drop (struct.new_default %big))))
             """.trimIndent(),
         )
-        assertDoesNotThrow { ModulePrescan.check(wasm, ModuleLimits(maxGcValidationWork = 4), null) }
-        assertMessage(rejects(wasm, ModuleLimits(maxGcValidationWork = 3)), "検証の手間")
+        assertDoesNotThrow { estimated(wasm, ModuleLimits(maxGcValidationWork = 4)) }
+        assertMessage(estimateRejects(wasm, ModuleLimits(maxGcValidationWork = 3)), "検証の手間")
         // 型の数の上限は、rec グループの中の型も数える（グループは 2 つ、型は 3 つ）
-        assertDoesNotThrow { ModulePrescan.check(wasm, ModuleLimits(maxTypes = 3), null) }
-        assertMessage(rejects(wasm, ModuleLimits(maxTypes = 2)), "型の数", "上限 2")
+        assertDoesNotThrow { estimated(wasm, ModuleLimits(maxTypes = 3)) }
+        assertMessage(estimateRejects(wasm, ModuleLimits(maxTypes = 2)), "型の数", "上限 2")
     }
 
     @Test
@@ -378,33 +330,9 @@ class GcValidationWorkTest {
               (type %b (sub (struct ${"(field (mut i64)) ".repeat(3)}))))
             """.trimIndent(),
         )
-        assertDoesNotThrow { ModulePrescan.check(wasm, ModuleLimits(maxStructFields = 4, maxTotalStructFields = 7), null) }
-        assertMessage(rejects(wasm, ModuleLimits(maxStructFields = 3)), "struct の型 0 のフィールドの数 4", "上限 3")
-        assertMessage(rejects(wasm, ModuleLimits(maxTotalStructFields = 6)), "フィールドの数の合計", "上限 6")
-    }
-
-    /** 型のセクションだけのモジュール（[types] が型のセクションの中身）。型の番号は検証しないので、親の番号は何でもよい */
-    private fun typeModule(vararg types: Int): ByteArray {
-        val header = byteArrayOf(0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00)
-        val body = ByteArray(types.size) { types[it].toByte() }
-        return header + byteArrayOf(1, body.size.toByte()) + body
-    }
-
-    @Test
-    fun `親の型は1つまでで、2つ以上は断る`() {
-        // 型 2 つ: 1 つ目は親なしの struct、2 つ目は sub（0x50）で親が [parents]
-        fun module(vararg parents: Int) = typeModule(2, 0x5F, 1, 0x7F, 0x00, 0x50, parents.size, *parents, 0x5F, 1, 0x7F, 0x00)
-        assertDoesNotThrow { ModulePrescan.check(module(0), ModuleLimits.DEFAULT, null) }
-        assertDoesNotThrow { ModulePrescan.check(module(), ModuleLimits.DEFAULT, null) }
-        assertMessage(rejects(module(0, 0), ModuleLimits.DEFAULT), "型 1 の親の型の数 2", "上限 1")
-        assertMessage(rejects(module(0, 0, 0, 0, 0), ModuleLimits.DEFAULT), "親の型の数 5")
-        // 親の型の数は、親の番号のバイトを読む前に断る（残りのバイトに収まらない数でも、読み間違えない）
-        assertMessage(rejects(typeModule(1, 0x4F, 0x7F), ModuleLimits.DEFAULT), "親の型")
-        // array・関数の型でも同じ（sub 0x50 と final 0x4F）
-        assertMessage(rejects(typeModule(1, 0x4F, 2, 0, 0, 0x5E, 0x7F, 0x00), ModuleLimits.DEFAULT), "親の型の数 2")
-        assertMessage(rejects(typeModule(1, 0x50, 2, 0, 0, 0x60, 0, 0), ModuleLimits.DEFAULT), "親の型の数 2")
-        // rec グループの中の型も同じ
-        assertMessage(rejects(typeModule(1, 0x4E, 1, 0x50, 2, 0, 0, 0x5F, 0), ModuleLimits.DEFAULT), "親の型の数 2")
+        assertDoesNotThrow { estimated(wasm, ModuleLimits(maxStructFields = 4, maxTotalStructFields = 7)) }
+        assertMessage(estimateRejects(wasm, ModuleLimits(maxStructFields = 3)), "struct の型 0 のフィールドの数 4", "上限 3")
+        assertMessage(estimateRejects(wasm, ModuleLimits(maxTotalStructFields = 6)), "フィールドの数の合計", "上限 6")
     }
 
     @Test
@@ -418,32 +346,14 @@ class GcValidationWorkTest {
               (func (export "f") (drop (struct.new_default %c))))
             """.trimIndent(),
         )
-        assertDoesNotThrow { Program.loadMetered(runtime, wasm, ModuleLimits.DEFAULT) }
+        assertDoesNotThrow { Program.loadMetered(runtime, wasm) }
     }
+
     @Test
     fun `知らない形の型は断る`() {
         // 型のセクション: 型 1 つ、形 0x5D
         val wasm = byteArrayOf(0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 1, 2, 1, 0x5D)
         assertMessage(rejects(wasm, ModuleLimits.DEFAULT), "知らない型の形 0x5d")
-    }
-
-    @Test
-    fun `燃料なしの読み込みでもEndiveに渡す前に断る`() {
-        val limits = ModuleLimits(maxGcValidationWork = 30)
-        assertMessage(assertThrows<WasmLoadException> { Program.load(runtime, newDefault(4), limits) }, "検証の手間")
-        assertMessage(assertThrows<WasmLoadException> { Program.loadMetered(runtime, newDefault(4), limits) }, "検証の手間")
-        assertDoesNotThrow { Program.load(runtime, newDefault(3), limits) }
-        assertDoesNotThrow { Program.loadMetered(runtime, newDefault(3), limits) }
-    }
-
-    @Test
-    fun `命令を読めないGCのモジュールは、構造の確認では通し、ランタイムの読み込みで断る`() {
-        val wasm = newDefault(1)
-        // struct.new_default（0xFB 0x01 と型の番号 0）の 2 バイト目を、知らない GC の命令（0x7F）にする
-        val at = (0 until wasm.size - 2).single { wasm[it] == 0xFB.toByte() && wasm[it + 1] == 0x01.toByte() && wasm[it + 2] == 0x00.toByte() }
-        val broken = wasm.copyOf().also { it[at + 1] = 0x7F }
-        assertDoesNotThrow { ModulePrescan.check(broken, ModuleLimits(maxGcValidationWork = 0), null) }
-        assertThrows<WasmLoadException> { Program.load(runtime, broken, ModuleLimits.DEFAULT) }
     }
 
     /** 呼ばれた回数を数え、[expireAfter] 回を超えたら時間切れの値を返す時計で [ModulePrescan.check] を回し、時計を呼んだ回数を返す */
@@ -452,11 +362,11 @@ class GcValidationWorkTest {
         fun deadline() = LoadDeadline(1_000_000L, cpuClock = { if (++calls > expireAfter) Long.MAX_VALUE / 2 else 0L })
     }
 
-    /** [gc] なら使わない struct の型を持つ（[ModulePrescan.checkWork] に入る）、[bodies] 個の関数の本体に [nops] 個ずつ `nop` を並べたモジュール */
-    private fun nops(gc: Boolean, bodies: Int, nops: Int): ByteArray = wat(
+    /** [heavy] なら使わない大きな関数の型を持つ（[ModulePrescan.checkWork] に入る）、[bodies] 個の関数の本体に [nops] 個ずつ `nop` を並べたモジュール */
+    private fun nops(heavy: Boolean, bodies: Int, nops: Int): ByteArray = wat(
         """
         (module
-          ${if (gc) "(type %s (struct (field i32)))" else ""}
+          ${if (heavy) "(type (func (param ${"i32 ".repeat(ModuleLimits.DEFAULT.signatureValidationSlack + 1)})))" else ""}
           ${"(func ${"nop ".repeat(nops)}) ".repeat(bodies)})
         """.trimIndent(),
     )
@@ -468,8 +378,8 @@ class GcValidationWorkTest {
     }
 
     @Test
-    fun `GCの型を持つモジュールの手間の数えでも、65536命令ごとと関数の本体256個ごとに時間の上限を確かめる`() {
-        // GC の型の有無だけが違う 2 つの差が、checkWork の中の確かめの回数と、数え終わった後の 1 回。parse の後の確かめと、
+    fun `手間の数えでも、65536命令ごとと関数の本体256個ごとに時間の上限を確かめる`() {
+        // 大きな関数の型の有無だけが違う 2 つの差が、checkWork の中の確かめの回数と、数え終わった後の 1 回。parse の後の確かめと、
         // 検証のなぞり（#1037）の確かめは、どちらにもある
         val manyInstructions = 3 * 65_536 + 100
         assertEquals(1 + 3, clockCalls(nops(true, 1, manyInstructions)) - clockCalls(nops(false, 1, manyInstructions)))
@@ -478,15 +388,39 @@ class GcValidationWorkTest {
     }
 
     @Test
-    fun `GCの型を持つモジュールの手間の数えが時間の上限を超えたら、数えている途中で断る`() {
-        for ((bodies, count) in listOf(1 to 3 * 65_536 + 100, 512 to 0)) {
-            val before = clockCalls(nops(false, bodies, count))
-            // GC の型のないものと同じところまでと、parse の後の 1 回は間に合い、数えている途中の最初の確かめで切れる
-            val clock = CountingClock(expireAfter = before + 1)
-            val e = assertThrows<WasmLoadException> { ModulePrescan.check(nops(true, bodies, count), ModuleLimits.DEFAULT, clock.deadline()) }
-            assertTrue(e.message!!.contains("時間の上限") && e.message!!.contains("構造の確認"), e.message)
-            assertEquals(before + 2, clock.calls, "bodies=$bodies")
-        }
+    fun `手間の数えが時間の上限を超えたら、数えている途中で断る`() {
+        val nops = 3 * 65_536 + 100
+        // 大きな関数の型のないものから、検証のなぞり（65,536 命令ごとに 3 回と、最後の 1 回）を除いた分までは間に合い、数えの最初の確かめで切れる
+        val beforeWork = clockCalls(nops(false, 1, nops)) - 4
+        val clock = CountingClock(expireAfter = beforeWork)
+        val e = assertThrows<WasmLoadException> { ModulePrescan.check(nops(true, 1, nops), ModuleLimits.DEFAULT, clock.deadline()) }
+        assertTrue(e.message!!.contains("時間の上限") && e.message!!.contains("構造の確認") && !e.message!!.contains("なぞり"), e.message)
+        assertEquals(beforeWork + 1, clock.calls)
+    }
+
+    /** 型 1 つ（`() -> ()`）の型のセクションだけのモジュール */
+    private val oneType: ByteArray = wat("(module (type (func)))")
+
+    @Test
+    fun `型のセクションに読み残しがあれば断る`() {
+        assertDoesNotThrow { ModulePrescan.check(oneType, ModuleLimits.DEFAULT, null) }
+        val trailing = (oneType + 0).also { it[9]++ }
+        assertMessage(rejects(trailing, ModuleLimits.DEFAULT), "型のセクションの大きさに合わない", "1 バイトが読み残される")
+    }
+
+    @Test
+    fun `型のセクションが2つあれば断る`() {
+        assertMessage(rejects(oneType + oneType.copyOfRange(8, oneType.size), ModuleLimits.DEFAULT), "型のセクションが 2 つある")
+    }
+
+    @Test
+    fun `命令を読めないモジュールは、構造の確認では通し、ランタイムの読み込みで断る`() {
+        val wasm = wat("(module (memory 1) (func (memory.fill (i32.const 0) (i32.const 0) (i32.const 0))))")
+        // memory.fill（0xFC 0x0B とメモリの番号 0）の 2 バイト目を、知らない命令（0x7F）にする
+        val at = (0 until wasm.size - 2).single { wasm[it] == 0xFC.toByte() && wasm[it + 1] == 0x0B.toByte() && wasm[it + 2] == 0x00.toByte() }
+        val broken = wasm.copyOf().also { it[at + 1] = 0x7F }
+        assertDoesNotThrow { ModulePrescan.check(broken, ModuleLimits.DEFAULT, null) }
+        assertThrows<WasmLoadException> { Program.load(runtime, broken, ModuleLimits.DEFAULT) }
     }
 
     @Test
@@ -512,8 +446,8 @@ class GcValidationWorkTest {
         assertEquals(1, estimate.structTypes)
         assertEquals(10L, estimate.maxStructFields)
         // 合計が予算と比べる値（check と同じところで断る）
-        assertDoesNotThrow { ModulePrescan.check(wasm, ModuleLimits(maxGcValidationWork = 42), null) }
-        assertMessage(rejects(wasm, ModuleLimits(maxGcValidationWork = 41)), "検証の手間", "上限 41")
+        assertDoesNotThrow { estimated(wasm, ModuleLimits(maxGcValidationWork = 42)) }
+        assertMessage(estimateRejects(wasm, ModuleLimits(maxGcValidationWork = 41)), "検証の手間", "上限 41")
         assertMessage(assertThrows<WasmLoadException> { ModulePrescan.estimateWork(wasm, ModuleLimits(maxGcValidationWork = 41)) }, "上限 41")
     }
 

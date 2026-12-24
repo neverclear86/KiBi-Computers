@@ -521,69 +521,29 @@ class AsyncP1Test {
     }
 
     /**
-     * struct の型と、`struct.new` で初期化した structref のグローバル（GC のオブジェクト）を持ち、標準入力から 1 バイト読んでから、
-     * そのオブジェクトのフィールド（7）で終わる p1 のコマンド（#891）。フィールドは止まらない関数 `${'$'}code` で読む
-     * （止まりうる関数のローカルに持つものは [gcLocalCommand]。#1059）
+     * 止まりうる `_start` のローカルに null の funcref を持ったまま標準入力から 1 バイト読み、null のままなら 7 で終わる p1 のコマンド（#1059）
      */
-    private val gcGlobalCommand by lazy {
-        pro.ikili.kibicomputers.core.wasi.kibi.WitTool.wat(
-            """
-            (module
-              (type ${'$'}s (struct (field (mut i32))))
-              (import "wasi_snapshot_preview1" "fd_read" (func ${'$'}fd_read (param i32 i32 i32 i32) (result i32)))
-              (import "wasi_snapshot_preview1" "proc_exit" (func ${'$'}exit (param i32)))
-              (memory (export "memory") 1)
-              (global ${'$'}g structref (struct.new ${'$'}s (i32.const 7)))
-              (func ${'$'}code (result i32) (struct.get ${'$'}s 0 (ref.cast (ref ${'$'}s) (global.get ${'$'}g))))
-              (func (export "_start")
-                (i32.store (i32.const 0) (i32.const 16))
-                (i32.store (i32.const 4) (i32.const 1))
-                (drop (call ${'$'}fd_read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
-                (call ${'$'}exit (call ${'$'}code))))
-            """.trimIndent(),
-        )
-    }
-
-    @Test
-    fun `GCのオブジェクトを初期値に持つグローバルのモジュールは待機点型で動き、保存の写しの中でだけ止める`() = timeout(limit) {
-        // GC のオブジェクトの中身は写さないので、captureState が断る（ADR 0329 の #851 の追記。インスタンスでの確かめは
-        // ConstExprInstrumentationTest）。写しの中でだけ殺す
-        killedOnlyInCopy(gcGlobalCommand)
-    }
-
-    /**
-     * 止まりうる `_start` のローカル（`(ref null $s)`）に [init] の struct を持ったまま標準入力から 1 バイト読み、
-     * null でなければそのフィールド、null なら 7 で終わる p1 のコマンド（#1059）
-     */
-    private fun gcLocalCommand(init: String): ByteArray = pro.ikili.kibicomputers.core.wasi.kibi.WitTool.wat(
+    private val nullRefCommand: ByteArray get() = pro.ikili.kibicomputers.core.wasi.kibi.WitTool.wat(
         """
         (module
-          (type ${'$'}s (struct (field (mut i32))))
           (import "wasi_snapshot_preview1" "fd_read" (func ${'$'}fd_read (param i32 i32 i32 i32) (result i32)))
           (import "wasi_snapshot_preview1" "proc_exit" (func ${'$'}exit (param i32)))
           (memory (export "memory") 1)
           (func (export "_start")
-            (local ${'$'}x (ref null ${'$'}s))
-            (local.set ${'$'}x $init)
+            (local ${'$'}x funcref)
+            (local.set ${'$'}x (ref.null func))
             (i32.store (i32.const 0) (i32.const 16))
             (i32.store (i32.const 4) (i32.const 1))
             (drop (call ${'$'}fd_read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
             (if (ref.is_null (local.get ${'$'}x))
               (then (call ${'$'}exit (i32.const 7)))
-              (else (call ${'$'}exit (struct.get ${'$'}s 0 (local.get ${'$'}x)))))))
+              (else (call ${'$'}exit (i32.const 1))))))
         """.trimIndent(),
     )
 
     @Test
-    fun `GCのオブジェクトをローカルに持ったまま待つコマンドは待機点型で動き、保存の写しの中でだけ止める`() = timeout(limit) {
-        // #1059: 退避した参照は保存できないので、写しの中でだけ殺す。元のプロセスは巻き直してフィールドの 7 で終わる
-        killedOnlyInCopy(gcLocalCommand("(struct.new ${'$'}s (i32.const 7))"))
-    }
-
-    @Test
     fun `nullの参照だけをローカルに持ったまま待つコマンドは、待ち点で保存できる`() = timeout(limit) {
-        // #1059: null は参照の並びに積まず、印だけを i64 の並びに積むので、保存の写しで殺さない
-        killedOnlyInCopy(gcLocalCommand("(ref.null ${'$'}s)"), killed = false)
+        killedOnlyInCopy(nullRefCommand, killed = false)
     }
 
     @org.junit.jupiter.api.io.TempDir
@@ -591,14 +551,12 @@ class AsyncP1Test {
 
     @Test
     fun `nullの参照だけをローカルに持ったまま待つコマンドを保存して戻すと、巻き直しでnullに戻して続きから終わる`() = timeout(limit) {
-        // #1059: 参照の退避の import を持つモジュールを、保存の写しから戻す（instantiateForRestore の道）。巻き直しは印 0 を取り出して ref.null に戻し、
-        // ローカルが null のまま続くので、7 で終わる（null でなければフィールドの値で終わる）
-        savedAndRestored(gcLocalCommand("(ref.null ${'$'}s)"))
+        savedAndRestored(nullRefCommand)
     }
 
     /**
-     * `call_ref` で呼んだ関数の中で標準入力から 1 バイト読み（止まりうる `call_ref`）、待ち点をまたいでローカルに持った関数の参照（`%seven`）を
-     * `call_ref` で呼んだ結果（7）で終わる p1 のコマンド（#1090）。関数の参照は値の並びに番号で積むので、GC の型を持たないこのモジュールは保存できる
+     * `call_indirect` で呼んだ関数の中で標準入力から 1 バイト読み、待ち点をまたいで funcref のローカルに持った関数の参照（`%seven`）を
+     * テーブルに入れて呼んだ結果（7）で終わる p1 のコマンド（#1090）。関数の参照は値の並びに番号で積むので、保存できる
      */
     private val funcRefCommand by lazy {
         pro.ikili.kibicomputers.core.wasi.kibi.WitTool.wat(
@@ -608,7 +566,9 @@ class AsyncP1Test {
               (import "wasi_snapshot_preview1" "fd_read" (func ${'$'}fd_read (param i32 i32 i32 i32) (result i32)))
               (import "wasi_snapshot_preview1" "proc_exit" (func ${'$'}exit (param i32)))
               (memory (export "memory") 1)
-              (elem declare func ${'$'}read ${'$'}seven)
+              (table 1 funcref)
+              (elem (i32.const 0) func ${'$'}read)
+              (elem declare func ${'$'}seven)
               (func ${'$'}read (type ${'$'}v)
                 (i32.store (i32.const 0) (i32.const 16))
                 (i32.store (i32.const 4) (i32.const 1))
@@ -616,24 +576,25 @@ class AsyncP1Test {
                 (i32.const 0))
               (func ${'$'}seven (type ${'$'}v) (i32.const 7))
               (func (export "_start")
-                (local ${'$'}f (ref null ${'$'}v))
+                (local ${'$'}f funcref)
                 (local.set ${'$'}f (ref.func ${'$'}seven))
-                (drop (call_ref ${'$'}v (ref.func ${'$'}read)))
-                (call ${'$'}exit (call_ref ${'$'}v (local.get ${'$'}f)))))
+                (drop (call_indirect (type ${'$'}v) (i32.const 0)))
+                (table.set (i32.const 0) (local.get ${'$'}f))
+                (call ${'$'}exit (call_indirect (type ${'$'}v) (i32.const 0)))))
             """.trimIndent(),
         )
     }
 
     @Test
-    fun `call_refの中で待ち、関数の参照をローカルに持ったまま待つコマンドは、待ち点で保存できる`() = timeout(limit) {
+    fun `call_indirectの中で待ち、関数の参照をローカルに持ったまま待つコマンドは、待ち点で保存できる`() = timeout(limit) {
         // #1090: 関数の参照は参照の並びに積まないので、保存の写しで殺さない
         killedOnlyInCopy(funcRefCommand, killed = false)
     }
 
     @Test
-    fun `call_refの中で待つコマンドを保存して戻すと、関数の参照を番号から戻して続きから終わる`() = timeout(limit) {
+    fun `call_indirectの中で待つコマンドを保存して戻すと、関数の参照を番号から戻して続きから終わる`() = timeout(limit) {
         // #1090: 関数の参照の退避の import を持つモジュールを、保存の写しから戻す。巻き直しは保存した番号から %read を呼び直し、
-        // ローカルの %seven も戻すので 7 で終わる（null に戻ると call_ref が trap して CRASHED）
+        // ローカルの %seven も戻すので 7 で終わる（null に戻ると trap して CRASHED）
         savedAndRestored(funcRefCommand)
     }
 
@@ -706,148 +667,6 @@ class AsyncP1Test {
     }
 
     /**
-     * 止まりうる `_start` のローカルに struct（フィールド 7）を持ち、標準入力から 1 バイト読む（待ち点 A。struct は生きている）。
-     * フィールドを数値のローカルに移してから、もう 1 バイト読み（待ち点 B。struct は死んでいる）、フィールドの値で終わる p1 のコマンド（#1092）
-     */
-    private val twoReadsCommand by lazy {
-        pro.ikili.kibicomputers.core.wasi.kibi.WitTool.wat(
-            """
-            (module
-              (type ${'$'}s (struct (field (mut i32))))
-              (import "wasi_snapshot_preview1" "fd_read" (func ${'$'}fd_read (param i32 i32 i32 i32) (result i32)))
-              (import "wasi_snapshot_preview1" "proc_exit" (func ${'$'}exit (param i32)))
-              (memory (export "memory") 1)
-              (func (export "_start")
-                (local ${'$'}x (ref null ${'$'}s))
-                (local ${'$'}v i32)
-                (local.set ${'$'}x (struct.new ${'$'}s (i32.const 7)))
-                (i32.store (i32.const 0) (i32.const 16))
-                (i32.store (i32.const 4) (i32.const 1))
-                (drop (call ${'$'}fd_read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
-                (local.set ${'$'}v (struct.get ${'$'}s 0 (local.get ${'$'}x)))
-                (drop (call ${'$'}fd_read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
-                (call ${'$'}exit (local.get ${'$'}v))))
-            """.trimIndent(),
-        )
-    }
-
-    @Test
-    fun `同じコマンドが、参照の生きている待ち点では保存の写しで殺され、死んでいる待ち点では保存して戻して最後まで動く`() = timeout(limit) {
-        // #1092: 退避する集合は関数ごとだが、待ち点 B の後では struct を読まないので、巻き戻しの出口で null にして積まない
-        val command = twoReadsCommand
-        val store = pro.ikili.kibicomputers.core.persist.MachineSaveStore(
-            java.nio.file.Files.createDirectories(saveDir.resolve("saves")),
-            pro.ikili.kibicomputers.core.persist.MachineIdIndex(),
-            "test",
-        )
-        val owner = pro.ikili.kibicomputers.core.persist.MachineOwner("minecraft:overworld", 0, 64, 0)
-        val fs = TestMemoryFileSystem()
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
-            h.scheduler.hooks.bootVolumes = BootVolumeOpener { id -> if (id == "root") BootVolume(fs, readOnly = false) else null }
-            val m = h.machine(fuelPerTick = 10_000_000)
-            m.vfs.mount(VfsPath.ROOT, fs, readOnly = false, source = "disk:root")
-            val f = m.vfs.open(VfsPath.parse("/cmd"), OpenOptions(read = true, write = true, create = true, truncate = true))
-            m.vfs.write(f, command, 0, command.size)
-            val input = m.lock.withLockValue { ByteStream(16).also { m.kernel.objects.add(it) }.id }
-            val stdio = StdioSpec(StdioSource.Object(input, HandleRights.READ), StdioSource.Closed, StdioSource.Closed)
-            val pid = m.exec("/cmd", KernelDrivers.DEFAULT, SpawnOptions(stdio = stdio))
-            m.lock.withLockValue { m.kernel.initPid = pid }
-            assertEquals(ProcessKind.WAIT_POINT, m.lock.withLockValue { m.kernel.processes[pid]!!.kind })
-            eventually(30_000, "入力を待たない（A）") {
-                h.scheduler.tick()
-                m.stateOf(pid) == ProcessState.WAITING_EVENT && m.isAtWaitPoint
-            }
-            // A: struct が生きているので、写しの中でだけ殺す
-            val atA = m.captureCopy(pro.ikili.kibicomputers.core.persist.CapturePolicy.KILL_TRANSIENT)!!
-            assertTrue(pid in atA.killedPids, "待ち点 A の写しで殺していない")
-            // 1 バイト渡して、B まで進める
-            m.lock.withLockValue { (m.kernel.objects[input] as ByteStream).write(byteArrayOf(1), 0, 1, m.wakeSink) }
-            eventually(30_000, "入力を待たない（B）") {
-                h.scheduler.tick()
-                m.lock.withLockValue { (m.kernel.objects[input] as ByteStream).available == 0 } &&
-                    m.stateOf(pid) == ProcessState.WAITING_EVENT && m.isAtWaitPoint
-            }
-            // B: 死んでいる struct は積まないので、保存できる
-            val copy = requireNotNull(
-                m.captureCopy(pro.ikili.kibicomputers.core.persist.CapturePolicy.SKIP_IF_TRANSIENT, null, pro.ikili.kibicomputers.core.persist.FullSaveRule(1.0)),
-            ) { "待ち点 B では保存できる" }
-            assertTrue(pid !in copy.killedPids, "待ち点 B の写しで殺した")
-            val written = store.write(store.assignNewId(owner)!!, owner, copy.toSource())
-            m.close()
-
-            val console = StringBuffer()
-            val host = object : MachineHost {
-                override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) {}
-
-                override fun onConsoleOutput(machine: Machine, bytes: ByteArray) {
-                    console.append(String(bytes, Charsets.UTF_8))
-                }
-            }
-            val r = h.machine(fuelPerTick = 10_000_000, host = host)
-            val outcomes = Collections.synchronizedList(ArrayList<pro.ikili.kibicomputers.core.persist.RestoreOutcome>())
-            val request = pro.ikili.kibicomputers.core.persist.RestoreRequest(
-                pro.ikili.kibicomputers.core.persist.RestoreSource(store, written.identity.id, written.identity.generation),
-                BootConfig.builder().addBootDisk("none").build(),
-                pro.ikili.kibicomputers.core.persist.RestoreListener { _, outcome, _ -> outcomes += outcome },
-            )
-            assertTrue(r.restore(request))
-            eventually(60_000, "復元が終わらない") {
-                h.scheduler.tick()
-                outcomes.isNotEmpty()
-            }
-            assertEquals(listOf(pro.ikili.kibicomputers.core.persist.RestoreOutcome.RESTORED), outcomes.toList())
-            assertEquals(ProcessState.WAITING_EVENT, r.stateOf(pid))
-            // 戻したマシンで入力を閉じると、B の続きから読んで、数値のローカルに移したフィールドの 7 で終わる
-            r.lock.withLockValue { (r.kernel.objects[input] as ByteStream).closeWrite(r.wakeSink) }
-            eventually(30_000, "終わらない: $console") {
-                h.scheduler.tick()
-                "init exited with code" in console.toString()
-            }
-            assertTrue("kibi: init exited with code 7" in console.toString(), console.toString())
-            r.close()
-        }
-    }
-
-    @Test
-    fun `RAMの上限を超えるGCの配列を作るコマンドは、作る前にout_of_memoryで止まる`() = timeout(limit) {
-        // #939: exec の経路（挿入 → 変換 → コンパイルあり）で、array.new_default の長さを RAM に数える
-        val command = pro.ikili.kibicomputers.core.wasi.kibi.WitTool.wat(
-            """
-            (module
-              (type ${'$'}a (array (mut i8)))
-              (import "wasi_snapshot_preview1" "proc_exit" (func ${'$'}exit (param i32)))
-              (memory (export "memory") 1)
-              (func (export "_start")
-                (call ${'$'}exit (array.len (array.new_default ${'$'}a (i32.const 0x7fffffff))))))
-            """.trimIndent(),
-        )
-        Harness(execRuntime = EndiveRuntime()).use { h ->
-            val console = StringBuffer()
-            val host = object : MachineHost {
-                override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) {}
-
-                override fun onConsoleOutput(machine: Machine, bytes: ByteArray) {
-                    console.append(String(bytes, Charsets.UTF_8))
-                }
-            }
-            val m = h.machine(fuelPerTick = 10_000_000, host = host)
-            m.vfs.mount(VfsPath.ROOT, TestMemoryFileSystem(), readOnly = false, source = "test:root")
-            val f = m.vfs.open(VfsPath.parse("/cmd"), OpenOptions(read = true, write = true, create = true, truncate = true))
-            m.vfs.write(f, command, 0, command.size)
-            val pid = m.exec("/cmd", KernelDrivers.DEFAULT, SpawnOptions())
-            eventually(30_000, "終わらない") {
-                h.scheduler.tick()
-                m.stateOf(pid).isTerminal
-            }
-            assertEquals(ProcessState.CRASHED, m.stateOf(pid))
-            eventually(30_000, "コンソールに理由が出ない") {
-                h.scheduler.tick()
-                console.toString().contains("crashed: out of memory (RAM limit")
-            }
-        }
-    }
-
-    /**
      * [command] を `exec` で待機点型として動かし、入力を待つ間の保存の写しの中でだけ殺され（[killed] が false なら殺されずに ABI 層まで写され）、
      * 元のプロセスは 7 で終わること
      */
@@ -873,7 +692,7 @@ class AsyncP1Test {
             val autosave = m.captureCopyAttempt(pro.ikili.kibicomputers.core.persist.CapturePolicy.SKIP_IF_TRANSIENT)
             m.lock.withLockValue { m.kernel.initPid = previousInit }
             assertEquals(killed, autosave === pro.ikili.kibicomputers.core.persist.CaptureAttempt.Declined, "$autosave")
-            // 可変の v128 のグローバル・GC のオブジェクトを初期値に持つグローバルは取り出せない（ADR 0082）。写しは取れ、その中でだけプロセスを殺す
+            // 可変の v128 のグローバルは取り出せない（ADR 0082）。写しは取れ、その中でだけプロセスを殺す
             val copy = m.captureCopy(pro.ikili.kibicomputers.core.persist.CapturePolicy.KILL_TRANSIENT)!!
             if (killed) {
                 assertTrue(pid in copy.killedPids, "写しの中で殺していない")

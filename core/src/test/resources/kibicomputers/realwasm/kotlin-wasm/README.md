@@ -1,6 +1,8 @@
 # Kotlin/Wasm の実物（#1071・#1090）
 
-実際の GC 言語のツールチェーンで作ったモジュール。GC の検証の手間の予算（`ModuleLimits.maxGcValidationWork`。#1009）などの見積もりが、正しい実物を断らないかを確かめる（`RealGcModuleTest`。測った値は ADR 0048 の「実物での計測（#1071）」）。`callref-io-*` は、止まりうる `call_ref` の変換（#1090）で、`exec` の経路（燃料の挿入 → 待機点への変換）で待機点型として動くことを確かめる（`KotlinWasmCallRefTest`。測った値は ADR 0329 の「追記（#1090）」）。
+実際の GC 言語のツールチェーンで作ったモジュール。WasmGC と型付き関数参照を使うので、読み込みで断る（#1272。`callref-io-*` の `exec` が `NOEXEC` になることを `GcRejectionExecTest` が、`exprcalc-*` を構造の確認が断ることを `RealGcModuleTest` が確かめる）。
+
+断るまでは、GC の検証の手間の予算（`ModuleLimits.maxGcValidationWork`。#1009）などの見積もりが、正しい実物を断らないかを確かめるのに使っていた（見積もりのコードは #1305 で消すまで残るので、`RealGcModuleTest` が見積もりを直に呼ぶ。測った値は ADR 0048 の「実物での計測（#1071）」）。`callref-io-*` は、止まりうる `call_ref` の変換（#1090）で、`exec` の経路（燃料の挿入 → 待機点への変換）で待機点型として動くことを確かめるのに使っていた（測った値は ADR 0329 の「追記（#1090）」）。
 
 リポジトリの中の、外部のツールチェーンで作ってコミットした `.wasm` はここだけ（ほかのテストの WASM は、ビルドのときに `zig cc` か WAT から作る）。メインのビルドと CI は Kotlin/Wasm のツールチェーンに依存しない。
 
@@ -36,7 +38,7 @@
 | `callref-io-production.wasm`（135,361 バイト） | `build/compileSync/wasmWasi/main/productionExecutable/kotlin/gc-languages-kotlin-wasm-io.wasm`（binaryen の前） | `e8cb103e541dfeb876494e90907b2007f175df60eb012691c772735ba18b5c75` |
 | `callref-io-optimized.wasm`（31,864 バイト） | `build/compileSync/wasmWasi/main/productionExecutable/optimized/gc-languages-kotlin-wasm-io.wasm`（binaryen の後） | `6b85c0979231c649e718627394aa991c23bd29bf3bb4417b8373570c3aca0b5f` |
 
-- ツールチェーンは exprcalc と同じ。作り直したら、この表、`KotlinWasmCallRefTest` の SHA-256 と期待する出力、ADR 0329 の「追記（#1090）」の表を一緒に直す。
+- ツールチェーンは exprcalc と同じ。作り直したら、この表を一緒に直す。
 
 ## ライセンス
 

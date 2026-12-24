@@ -594,6 +594,15 @@ kibiWasm {
         sources.from("src/test/wasm/fuel_spin_wasi.c")
         compilerArgs.addAll("-O2", "-s")
     }
+    // C++ の例外（新しい形。try_table と exnref）。WasmGC・型付き関数参照の断り（#1272）に当たらないことを確かめる。
+    // wasi-sdk に clang++ の実行ファイルはないので、clang を C++ のドライバーとして動かし、例外つきの libc++ の場所を渡す
+    wasiSdkModule("cxx-exceptions-p2") {
+        sources.from("src/test/wasm/cxx_exceptions.cpp")
+        compilerArgs.addAll(
+            "--driver-mode=g++", "-O2", "-s", "-fwasm-exceptions", "-mllvm", "-wasm-use-legacy-eh=false",
+            "-isystem", "{sysroot}/include/wasm32-wasip2/eh/c++/v1", "-L{sysroot}/lib/wasm32-wasip2/eh", "-lunwind",
+        )
+    }
     // p3 は #268 まで読み込みで断る（NOEXEC）ことを確かめる
     wasiSdkModule("hello-wasi-p3") {
         sources.from("src/test/wasm/hello_wasi.c")

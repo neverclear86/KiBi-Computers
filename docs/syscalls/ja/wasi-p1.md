@@ -78,6 +78,7 @@ KiBi Computers は WASI p1（モジュール名 `wasi_snapshot_preview1`）を�
 - `kibi:*` の import の誤り（出していない関数、型の違い、版の違い）と、`cabi_realloc` が要る関数を import するのに `cabi_realloc` を export していないもの（[kibi:* の共通の規則](./kibi-abi.md)）
 - 予約の名前: モジュール `kibi` の import（カーネルが燃料の計測と待機点への変換に使う空間）。古い名前 `kibi.memory_remaining`・`kibi.memory_commit` も含みます。export の `kibi_fuel`・`kibi_async_state` も予約です
 - 待機点に変換できない作り（[待ち方と保存](#待ち方と保存)）
+- WasmGC か型付き関数参照の提案を使うモジュール（struct・array の型、`(ref $t)` のような具体的な型への参照、`call_ref`、anyref など。Kotlin/Wasm や dart2wasm の出力）。止まりうる関数があるかどうかに関係なく断ります（[#1272](https://github.com/neverclear86/KiBi-Computers/issues/1272)）。funcref・externref・exnref、多値、bulk memory は使えます
 - 大きすぎるモジュール、関数やローカル変数などの数が多すぎるモジュール、読み込みに時間がかかりすぎるモジュール（上限は仮の値）
 
 実行ファイルが普通のファイルでなければ `ACCES`、大きすぎれば `FBIG` です。先頭が `#!` のファイルは、その行のインタプリタで実行します（argv は `[インタプリタ, (#! 行の引数), スクリプトの絶対パス, 元の argv[1..]]`）。
@@ -187,7 +188,7 @@ p1 には作業ディレクトリ（cwd）を読み書きする関数があり�
 止まりうる関数は、[止まりうる import](./kibi-abi.md#止まりうる-import) の表のものです。
 
 - カーネルは読み込みのときに、モジュールを**待機点に変換**します（呼び出しの途中の状態を線形メモリの外へ退避できる形に書き換えます）。変換したプロセスは、止まりうる関数で待つ間、スレッドを持たず、マシンごとワールドに保存して、読み込んだ後にその呼び出しの続きから動けます。燃料が切れたときも、多くの場合は同じように止まります
-- **変換できない作りのモジュールは、読み込みで `NOEXEC` です。** 止まりうる関数を呼びうる関数の中に、SIMD（v128）のローカル変数や命令、型付きの参照型（GC・関数参照）、止まりうる関数への末尾呼び出しなどがある場合です。エラーのメッセージに、どの関数のどの機能かが出ます。止まりうる関数を import しないモジュールは、この理由では断りません
+- **変換できない作りのモジュールは、読み込みで `NOEXEC` です。** 止まりうる関数を呼びうる関数の中に、v128 のローカル変数がある、待つ呼び出しを含むブロックの直下に SIMD の命令がある、v128 の値が待つ呼び出しや関数・ブロックの結果をまたぐ、止まりうる関数への末尾呼び出しがある、などの場合です。エラーのメッセージに、どの関数のどの機能かが出ます。止まりうる関数を import しないモジュールは、この理由では断りません
 - 例外: モジュールの start 関数の中（インスタンスを作っている途中）と、`cabi_realloc` の中では、退避ができません。start 関数の中で待つと、スレッドを持ったまま待ちます。**`cabi_realloc` の中で止まりうる関数を呼ぶと、トラップになります**（[kibi:* の共通の規則](./kibi-abi.md#cabi_realloc)）
 - 保存から戻ると、待っていた呼び出しはやり直されます（`fd_read` は読む前から、`poll_oneoff` は同じ期限で）。`spawn` は子をまだ作っていなければ読み込みからやり直し、二重には作りません。`invoke` は、実行中だったメインスレッドのメソッドを `failed("interrupted")` で返します（[kibi:device](./kibi-device.md)）
 - 保存の時期と、保存できなかったプロセスの扱いの詳しい規則は、ADR の [0081](https://github.com/neverclear86/KiBi-Computers/blob/main/docs/adr/0081-wait-point-save-lifecycle.md)・[0085](https://github.com/neverclear86/KiBi-Computers/blob/main/docs/adr/0085-restore-on-load.md) にあります
