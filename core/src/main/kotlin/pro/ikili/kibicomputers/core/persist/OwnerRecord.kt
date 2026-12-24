@@ -108,10 +108,11 @@ internal fun deleteStaleTemps(dir: Path) {
 
 /**
  * [bytes] を `<file>.tmp` に書いて fsync し、`ATOMIC_MOVE` で [file] に置き換える（#81）。
- * 親のディレクトリがなければ作る。失敗したら tmp を消して [IOException]
+ * 親のディレクトリがなければ作る。失敗したら tmp を消して [IOException]。
+ * [beforeRename] は、fsync の後、置き換えの直前に [file] を渡して呼ぶ（[MachineSaveStore.beforeRename]）
  */
 @Throws(IOException::class)
-internal fun writeAtomically(file: Path, bytes: ByteArray) {
+internal fun writeAtomically(file: Path, bytes: ByteArray, beforeRename: ((Path) -> Unit)? = null) {
     val dir = file.parent
     if (dir != null) Files.createDirectories(dir)
     val tmp = file.resolveSibling(file.fileName.toString() + ".tmp")
@@ -121,6 +122,7 @@ internal fun writeAtomically(file: Path, bytes: ByteArray) {
             while (buf.hasRemaining()) ch.write(buf)
             ch.force(true)
         }
+        beforeRename?.invoke(file)
         try {
             Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
         } catch (e: AtomicMoveNotSupportedException) {

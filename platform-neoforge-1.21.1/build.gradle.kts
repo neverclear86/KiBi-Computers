@@ -77,6 +77,14 @@ val loadTestWorld = "loadtest-world"
 val cleanLoadTestWorld = cleanWorldTask("cleanLoadTestWorld", file("run/$loadTestWorld"))
 // jar の GameTest（#775）は専用の run/jar-gametest で動くので、既定の名前のワールドをそのまま消す
 val cleanJarGameTestWorld = cleanWorldTask("cleanJarGameTestWorld", file("run/jar-gametest/world"))
+// 強制終了して開き直す通しの試験（#1264。dev の CrashRestartGameTests）。同じワールドで GameTest のサーバーを 2 回起動する:
+// runCrashTestServer は決めた終了コードで落ちて目印を残し、runCrashRestartTestServer（入口。1 回目に依存する）がそのワールドを開き直す
+val crashTestWorld = "crashtest-world"
+val cleanCrashTestWorld = cleanWorldTask("cleanCrashTestWorld", file("run/$crashTestWorld"))
+// 1 回目がプロセスを落とすときの終了コード（落ちたテストの数とは重ならない値）
+val crashTestExitCode = 86
+val crashTestCrashMarker = file("run/$crashTestWorld/kibi-crashed.txt")
+val crashTestRestartMarker = file("run/$crashTestWorld/kibi-restarted.txt")
 // Endive は全 run 共通の additionalRuntimeClasspath（レガシーのクラスパス）に載っている。jar の run ではそこから外し、jar に同梱したものだけを読ませる
 configurations.matching { it.name == "jarGameTestServerLegacyClasspath" }.configureEach {
     exclude(group = "run.endive")
@@ -182,6 +190,20 @@ neoForge {
                 jvmArgument("-Xlog:gc*,safepoint:file=$log:time,uptime,level,tags")
             }
         }
+        // 強制終了して開き直す通しの試験（#1264）の 2 回の起動。専用の名前空間の試験だけを動かす
+        for ((name, phase) in listOf("crashTestServer" to "crash", "crashRestartTestServer" to "restart")) {
+            register(name) {
+                type = "gameTestServer"
+                programArguments.addAll("--world", crashTestWorld)
+                systemProperty("neoforge.enabledGameTestNamespaces", "${modId}_crash")
+                systemProperty("kibicomputers.crashTest.phase", phase)
+                systemProperty("kibicomputers.crashTest.crashMarker", crashTestCrashMarker.absolutePath)
+                systemProperty("kibicomputers.crashTest.restartMarker", crashTestRestartMarker.absolutePath)
+                systemProperty("kibicomputers.crashTest.exitCode", crashTestExitCode.toString())
+                // ワールドを消すのは 1 回目の前だけ
+                if (phase == "crash") taskBefore(cleanCrashTestWorld)
+            }
+        }
         // 製品の jar（Jar-in-Jar で Endive を同梱したもの）を mods/ に置いて読み、GameTest を流す（#775）。
         // 開発環境の run と違い、MOD のソースセットも Endive もクラスパスに載せないので、同梱の漏れ・モジュールとしての読み込みの
         // 問題（開発環境の additionalRuntimeClasspath では気づけないもの）が出る。試験用のデバイス（dev ソースセット）は jar にないので登録しない
@@ -212,6 +234,29 @@ neoForge {
             sourceSet(dev)
             sourceSet(devDriver.sourceSets.main.get())
         }
+    }
+}
+
+// 1 回目は、決めた終了コードと目印の両方を残したときだけ成功にする（halt せずに終わった・ほかの理由で落ちたら失敗）。
+// 2 回目は 1 回目の成功が前提で、終了コード 0 に加えて目印を確かめる（試験が 1 件も動かずに終わったら失敗にする）
+tasks.named<JavaExec>("runCrashTestServer") {
+    val marker = crashTestCrashMarker
+    val expected = crashTestExitCode
+    isIgnoreExitValue = true
+    doFirst { marker.delete() }
+    doLast {
+        val exit = executionResult.get().exitValue
+        if (exit != expected || !marker.isFile) {
+            throw GradleException("1 回目が狙った位置で落ちていない: 終了コード $exit（期待は $expected）、目印 $marker は ${if (marker.isFile) "ある" else "ない"}")
+        }
+    }
+}
+tasks.named<JavaExec>("runCrashRestartTestServer") {
+    dependsOn("runCrashTestServer")
+    val marker = crashTestRestartMarker
+    doFirst { marker.delete() }
+    doLast {
+        if (!marker.isFile) throw GradleException("2 回目の試験が目印 $marker を残していない")
     }
 }
 
