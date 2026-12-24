@@ -70,6 +70,14 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
     /** 編集中の行（canonical のときだけ） */
     private val line = TtyBytes(inputCapacity)
 
+    /**
+     * 編集中の行の桁の覚え（タブの幅の数え用。#1270）。添字は文字の境目のバイト位置、値はそこの桁を [TAB_WIDTH] で割った余り
+     * （境目でなければ [NO_COLUMN]）。[columnKnown] の位置まで数えてある。行は後ろにだけ足し引きするので、前の分は次も使える。
+     * [line] から求め直せる実行時だけの値で、保存しない
+     */
+    private var columnMarks: ByteArray? = null
+    private var columnKnown = 0
+
     /** 配っていない出力 */
     private val output = TtyBytes(outputCapacity + ECHO_SLACK_BYTES)
 
@@ -134,7 +142,8 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
     val outputFree: Int get() = outputSpace.coerceAtLeast(0)
 
     /** 確保しているバッファの合計（テスト用） */
-    internal val allocatedBytes: Int get() = input.allocatedBytes + line.allocatedBytes + output.allocatedBytes + pending.allocatedBytes
+    internal val allocatedBytes: Int get() =
+        input.allocatedBytes + line.allocatedBytes + output.allocatedBytes + pending.allocatedBytes + (columnMarks?.size ?: 0)
 
     /** 履歴の行の数（テスト用） */
     internal val historyCount: Int get() = history.count
@@ -694,8 +703,10 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
         }
     }
 
-    /** 行ごとの状態（履歴の呼び戻し・エスケープシーケンスの読み途中）を戻す */
+    /** 行ごとの状態（履歴の呼び戻し・エスケープシーケンスの読み途中・桁の覚え）を戻す */
     private fun resetLineState() {
+        columnMarks = null
+        columnKnown = 0
         historyCursor = -1
         historyDraft = null
         escState = ESC_NONE
@@ -762,24 +773,33 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
     }
 
     /**
-     * 編集中の行の [pos] バイト目（文字の境目）が始まる桁。タブの幅の数え用で、[TAB_WIDTH] で割った余りが合えばよいので、
-     * 直前のタブ（その後ろはタブ位置）まで、なければ行の始まりまで戻って数える
+     * 編集中の行の [pos] バイト目（タブの始まり）の桁を [TAB_WIDTH] で割った余り。前に数えた所（[columnMarks]）から先だけを数えるので、
+     * 仕事は、前に数えた後で行に足した分と、短くなった端の数バイトに比例する（#1270）
      */
     private fun columnBefore(pos: Int): Int {
-        var i = pos
-        while (i > 0 && line[i - 1].toInt() != TAB) i--
-        var col = if (i == 0) lineStartColumn else 0
+        var marks = columnMarks ?: ByteArray(INITIAL_COLUMN_MARKS)
+        if (marks.size <= pos) marks = marks.copyOf(maxOf(pos + 1, marks.size * 2))
+        columnMarks = marks
+        // 文字の区切りは後ろの MAX_CHAR_BYTES - 1 バイトまで見て決まるので、行が短くなっていたら、端のその分は数え直す
+        var i = minOf(columnKnown, line.stableLength - (MAX_CHAR_BYTES - 1)).coerceAtLeast(0)
+        while (i > 0 && marks[i] == NO_COLUMN) i--
+        if (i == 0) marks[0] = Math.floorMod(lineStartColumn, TAB_WIDTH).toByte()
         while (i < pos) {
             val (bytes, width) = charAt(i)
-            col += width
+            // 幅が負（タブ）なら、次はタブ位置
+            val next = if (width < 0) 0 else (marks[i] + width) % TAB_WIDTH
+            marks.fill(NO_COLUMN, i + 1, i + bytes)
             i += bytes
+            marks[i] = next.toByte()
         }
-        return col
+        columnKnown = i
+        line.markStable()
+        return marks[pos].toInt()
     }
 
     /**
      * 編集中の行を [target] バイト（文字の境目）まで、後ろから1文字ずつ消す。エコーするなら、表示の幅の分だけ消す。
-     * 行の長さによらず、消す分だけを見る（タブの幅を数えるときだけ、直前のタブまで戻る。#1270）
+     * 行の長さによらず、消す分だけを見る（タブの幅は、覚えた桁から数える。#1270）
      */
     private fun eraseTo(target: Int) {
         if (target >= line.length) return
@@ -788,7 +808,7 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
             while (end > target) {
                 val start = charStartBefore(end)
                 if (line[start].toInt() == TAB) {
-                    repeat(TAB_WIDTH - columnBefore(start) % TAB_WIDTH) { echoBytes(BS) }
+                    repeat(TAB_WIDTH - columnBefore(start)) { echoBytes(BS) }
                 } else {
                     val cells = charAt(start).second
                     repeat(cells) { echoBytes(BS) }
@@ -886,6 +906,12 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
         const val DEFAULT_ROWS: Int = 25
 
         const val TAB_WIDTH: Int = 8
+
+        /** [columnMarks] の、文字の境目でない位置の印 */
+        private const val NO_COLUMN: Byte = -1
+
+        /** [columnMarks] の最初の大きさ（仮の値） */
+        private const val INITIAL_COLUMN_MARKS = 64
 
         /** 行の1バイトを消すエコーの最大のバイト数（タブの BS。全角・`^X` は 1 バイトあたりこれより少ない） */
         private const val ERASE_ECHO_MAX_PER_BYTE = TAB_WIDTH

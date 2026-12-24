@@ -150,6 +150,30 @@ class KeyboardFloodTest {
                 d.settle()
                 d.flood(4096) { repeat(4096) { d.press(Key.ENTER) } }
                 assertEquals(0, d.editingLength(), name)
+
+                // 長い行の末尾で、タブを打っては消す（タブの桁を、打つたびに行の長さだけ数え直さない）
+                d.settle()
+                d.consume()
+                d.press(Key.UP)
+                d.press(Key.BACKSPACE)
+                val shorter = d.editingLength()
+                d.settle()
+                d.flood(2 * 4096) {
+                    repeat(4096) {
+                        d.press(Key.TAB)
+                        d.press(Key.BACKSPACE)
+                    }
+                }
+                assertEquals(shorter, d.editingLength(), name)
+                // 行の端を打ち直しながらでも同じ
+                d.flood(4 * 1024) {
+                    repeat(1024) {
+                        d.press(Key.BACKSPACE)
+                        d.keyboard.input(KeyboardEvent.Text("a"))
+                        d.press(Key.TAB)
+                        d.press(Key.BACKSPACE)
+                    }
+                }
             }
         }
     }

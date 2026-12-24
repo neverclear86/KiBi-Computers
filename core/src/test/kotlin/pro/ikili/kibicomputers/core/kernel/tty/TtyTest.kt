@@ -690,6 +690,43 @@ class TtyTest {
         assertTrue(t.lineCharsExamined - before <= 3 * 100, "${t.lineCharsExamined - before}")
     }
 
+    @Test
+    fun `長い行の末尾でタブと Backspace を繰り返しても、調べる回数は打った量に比例する`() {
+        val t = tty()
+        t.type("a".repeat(4094))
+        t.out()
+        var before = t.lineCharsExamined
+        repeat(1000) {
+            t.type("\t\u007f")
+            // 4094 桁の後のタブは 2 桁
+            assertEquals("\t\b\b", t.out())
+        }
+        assertTrue(t.lineCharsExamined - before <= 4094 + 6 * 1000, "${t.lineCharsExamined - before}")
+        // 行の端を打ち直しながらでも同じ
+        before = t.lineCharsExamined
+        repeat(1000) {
+            t.type("\u007fa\t\u007f")
+            assertEquals("\b \ba\t\b\b", t.out())
+        }
+        assertTrue(t.lineCharsExamined - before <= 3 * 4 * 1000, "${t.lineCharsExamined - before}")
+        assertEquals(4094, t.editingLength)
+    }
+
+    @Test
+    fun `行の端が短くなって文字の区切りが変わったら、タブの幅を数え直す`() {
+        val t = tty()
+        // 途中で切れた 3 バイトの文字は、1 バイトずつの 2 桁
+        t.typeBytes(byteArrayOf(0xE2.toByte(), 0x82.toByte(), 0x09))
+        t.out()
+        t.type("\u007f")
+        assertEquals("\b".repeat(6), t.out())
+        // 続きのバイトが足されると、1 文字の 1 桁（€）になる
+        t.typeBytes(byteArrayOf(0xAC.toByte(), 0x09))
+        t.out()
+        t.type("\u007f")
+        assertEquals("\b".repeat(7), t.out())
+    }
+
     /**
      * 消去のエコーを、行の全部を前から区切り、行の始まりから桁を数えて求める（#1270 より前のやり方。比べる相手）。
      * 返り値は（残る行の長さ、エコー）
@@ -770,6 +807,14 @@ class TtyTest {
                 assertArrayEquals(echo, actual, "$trial: ${line.joinToString(" ") { "%02x".format(it) }} key=${key.code}")
                 assertEquals(target, t.editingLength, "$trial")
                 line = line.copyOf(target)
+                // 消した後に足して、前の消去で数えた桁が古くなる並びも比べる（行が空になると始まりの桁が変わるので、空でないときだけ）
+                if (line.isNotEmpty() && random.nextBoolean()) {
+                    var more = ByteArray(0)
+                    repeat(1 + random.nextInt(3)) { more += pieces[random.nextInt(pieces.size)] }
+                    line += more
+                    t.typeBytes(more)
+                    t.out()
+                }
             }
         }
     }
