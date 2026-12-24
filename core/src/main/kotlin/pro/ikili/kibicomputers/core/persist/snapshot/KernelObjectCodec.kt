@@ -30,7 +30,7 @@ import pro.ikili.kibicomputers.core.persist.SnapshotFormatException
  * カーネルオブジェクトの種類の番号と中身（#82、ADR 0082。`KERNEL` 節のオブジェクト表のエントリ）。
  *
  * 種類の番号は列挙の順番でなく、ここで決めた表で写す。表にない種類を書こうとしたら [IllegalStateException]
- * （新しい種類を足したら、ここにも足す。`KernelObjectCodecTest` が全種類を回す）。
+ * （新しい種類を足したら、ここにも足す。種類・フィールドの書き忘れは `KernelStateRoundTripTest` が名前を出して落とす。#1263）。
  */
 internal object KernelObjectCodec {
     const val PROCESS: Int = 1
