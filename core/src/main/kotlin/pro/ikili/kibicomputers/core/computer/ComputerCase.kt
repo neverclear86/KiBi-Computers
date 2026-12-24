@@ -621,6 +621,12 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
 
     public companion object {
         /**
+         * 復元が、前の保存の書き込みの終わりを長く待っているときに画面へ書く1行（#1351）。電源を切ると保存した状態を捨てるので、
+         * 切らないように書く。最も狭い画面（50 桁）で折り返さない長さにする
+         */
+        public const val WAITING_FOR_SAVE_NOTICE: String = "kibi: waiting for a save to finish; keep power on"
+
+        /**
          * [ComputerError.MISSING_PARTS] で、マシンを作れずに画面へ書く1行（#1197。カーネルの文言と同じ英語）。
          * マシンがあれば、カーネルが書く。足りない部品がなければ空の文字列
          */
