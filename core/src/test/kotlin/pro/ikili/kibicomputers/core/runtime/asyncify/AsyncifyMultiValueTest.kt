@@ -6,11 +6,8 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import pro.ikili.kibicomputers.core.runtime.Instrumentation
-import pro.ikili.kibicomputers.core.runtime.WasmAsyncStack
 import pro.ikili.kibicomputers.core.runtime.WasmAsyncState
-import pro.ikili.kibicomputers.core.runtime.WasmFuelHandler
 import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
-import pro.ikili.kibicomputers.core.runtime.WasmInstance
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmModule
 import pro.ikili.kibicomputers.core.runtime.WasmValueType
@@ -95,16 +92,6 @@ class AsyncifyMultiValueTest {
 
     private val bytes by lazy { WitTool.wat(wat) }
 
-    private class Stack : WasmAsyncStack {
-        val values = ArrayList<Long>()
-
-        override fun push(value: Long) {
-            values += value
-        }
-
-        override fun pop(): Long = values.removeAt(values.size - 1)
-    }
-
     /**
      * `w.wait` は呼ばれるたびに 1, 2, 3, … を返す。[suspendWait] なら、毎回いったん巻き戻してから、巻き直しで着いたときに返す。
      * 燃料切れ（[fuel] が null でないとき）は、巻き戻せるところでは毎回巻き戻す。[export] を最後まで動かした結果を返す
@@ -112,68 +99,21 @@ class AsyncifyMultiValueTest {
     private fun drive(module: WasmModule, export: String, suspendWait: Boolean, fuel: Long? = null): Pair<LongArray, Counts> {
         val counts = Counts()
         var next = 0L
-        val stack = Stack()
+        val stack = SaveStack(acceptRefs = false)
+        val handler = FuelUnwinder(fuel ?: 0)
+        val unwind = { suspendWait.also { if (it) counts.waitUnwinds++ } }
         val builder = WasmInstanceConfig.builder()
-            .hostFunction("w", "wait", WasmFunctionType.of(emptyList(), listOf(WasmValueType.I32))) { instance, _ ->
-                if (instance.asyncState == WasmAsyncState.REWINDING) {
-                    assertTrue(stack.values.isEmpty(), "巻き直しで着いたのに、退避した値が残っている")
-                    instance.asyncState = WasmAsyncState.NORMAL
-                    longArrayOf(++next)
-                } else if (suspendWait) {
-                    counts.waitUnwinds++
-                    instance.asyncState = WasmAsyncState.UNWINDING
-                    longArrayOf(0)
-                } else {
-                    longArrayOf(++next)
-                }
-            }
+            .waitImport(stack, unwind) { ++next }
             // 引数を取る止まりうる import。巻き直しで着いたとき（呼び出しのやり直し）に積まれた引数で結果を作る
-            .hostFunction("w", "take", WasmFunctionType.of(listOf(WasmValueType.I32), listOf(WasmValueType.I32))) { instance, args ->
-                if (instance.asyncState == WasmAsyncState.REWINDING) {
-                    assertTrue(stack.values.isEmpty(), "巻き直しで着いたのに、退避した値が残っている")
-                    instance.asyncState = WasmAsyncState.NORMAL
-                    longArrayOf(take(args[0], ++next))
-                } else if (suspendWait) {
-                    counts.waitUnwinds++
-                    instance.asyncState = WasmAsyncState.UNWINDING
-                    longArrayOf(0)
-                } else {
-                    longArrayOf(take(args[0], ++next))
-                }
-            }
+            .hostFunction("w", "take", WasmFunctionType.of(listOf(WasmValueType.I32), listOf(WasmValueType.I32)), suspendingImport(stack, unwind) { args -> take(args[0], ++next) })
             .asyncStack(stack)
-        if (fuel != null) {
-            builder.fuel(
-                fuel,
-                object : WasmFuelHandler {
-                    override fun onFuelExhausted(instance: WasmInstance, remaining: Long): Long {
-                        counts.fuelBlocking++
-                        return fuel
-                    }
-
-                    override fun onFuelExhaustedUnwindable(instance: WasmInstance, remaining: Long): Long {
-                        if (instance.asyncState == WasmAsyncState.REWINDING) {
-                            instance.asyncState = WasmAsyncState.NORMAL
-                            return instance.fuel
-                        }
-                        counts.fuelUnwinds++
-                        instance.asyncState = WasmAsyncState.UNWINDING
-                        return remaining
-                    }
-                },
-            )
-        }
+        if (fuel != null) builder.fuel(fuel, handler)
         return module.instantiate(builder.build()).use { instance ->
-            var result = instance.call(export)
-            var rounds = 0
-            while (instance.asyncState == WasmAsyncState.UNWINDING) {
-                assertTrue(++rounds < 100_000, "終わらない")
-                instance.asyncState = WasmAsyncState.REWINDING
-                if (fuel != null) instance.fuel = fuel
-                result = instance.call(export)
-            }
+            val result = instance.callRewinding(export, fuel = fuel) { round -> assertTrue(round < 100_000, "終わらない") }
             assertEquals(WasmAsyncState.NORMAL, instance.asyncState)
             assertTrue(stack.values.isEmpty())
+            counts.fuelUnwinds = handler.unwinds
+            counts.fuelBlocking = handler.blocking
             result to counts
         }
     }

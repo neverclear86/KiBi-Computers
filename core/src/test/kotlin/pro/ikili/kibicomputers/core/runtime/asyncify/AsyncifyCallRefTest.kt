@@ -8,11 +8,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.runtime.WasmAsync
-import pro.ikili.kibicomputers.core.runtime.WasmAsyncStack
-import pro.ikili.kibicomputers.core.runtime.WasmAsyncState
-import pro.ikili.kibicomputers.core.runtime.WasmFuelHandler
 import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
-import pro.ikili.kibicomputers.core.runtime.WasmInstance
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.WasmModule
@@ -30,26 +26,6 @@ class AsyncifyCallRefTest {
 
     /** `%` を `$` に直して WAT を読む */
     private fun wat(text: String): ByteArray = WitTool.wat(text.trimIndent().replace('%', '$'))
-
-    /** 値と参照を積む退避先。[onPush] で、積む値を書き換えられる（壊れた保存データの代わり） */
-    private class Stack : WasmAsyncStack {
-        val values = ArrayList<Long>()
-        val refs = ArrayList<Any>()
-        var maxRefs = 0
-
-        override fun push(value: Long) {
-            values += value
-        }
-
-        override fun pop(): Long = values.removeAt(values.size - 1)
-
-        override fun pushRef(value: Any) {
-            refs += value
-            maxRefs = maxOf(maxRefs, refs.size)
-        }
-
-        override fun popRef(): Any = refs.removeAt(refs.size - 1)
-    }
 
     private fun importNames(bytes: ByteArray): List<String> {
         val parsed = run.endive.wasm.Parser.parse(bytes)
@@ -72,32 +48,15 @@ class AsyncifyCallRefTest {
         val transformed = Asyncify.transform(wasm, setOf("w.wait"), debug = debug).bytes
         assertNull(WitTool.validate(transformed), "変換の出力が検証に通らない")
         val module = runtime.load(transformed)
-        val stack = Stack()
+        val stack = SaveStack()
         var unwinds = 0
         var calls = 0
         val config = WasmInstanceConfig.builder()
-            .hostFunction("w", "wait", WasmFunctionType.of(emptyList(), listOf(WasmValueType.I32))) { instance, _ ->
-                if (instance.asyncState == WasmAsyncState.REWINDING) {
-                    assertTrue(stack.values.isEmpty() && stack.refs.isEmpty(), "巻き直しの後に退避した値が残っている")
-                    instance.asyncState = WasmAsyncState.NORMAL
-                    longArrayOf(41)
-                } else if (!unwindAt(++calls)) {
-                    longArrayOf(41)
-                } else {
-                    unwinds++
-                    instance.asyncState = WasmAsyncState.UNWINDING
-                    longArrayOf(0)
-                }
-            }
+            .waitImport(stack, unwind = { unwindAt(++calls).also { if (it) unwinds++ } }) { 41 }
             .asyncStack(stack)
             .build()
         return module.instantiate(config).use { instance ->
-            var result = instance.call(entry)
-            while (instance.asyncState == WasmAsyncState.UNWINDING) {
-                tamper(stack.values)
-                instance.asyncState = WasmAsyncState.REWINDING
-                result = instance.call(entry)
-            }
+            val result = instance.callRewinding(entry) { tamper(stack.values) }
             assertTrue(stack.values.isEmpty() && stack.refs.isEmpty())
             Triple(result[0], unwinds, stack.maxRefs)
         }
@@ -204,39 +163,17 @@ class AsyncifyCallRefTest {
         }
     }
 
-    /** 燃料が切れるたびに巻き戻す（巻き戻せないところでは補充して続ける） */
-    private class Unwinder : WasmFuelHandler {
-        var unwinds = 0
-
-        override fun onFuelExhausted(instance: WasmInstance, remaining: Long): Long = 1
-
-        override fun onFuelExhaustedUnwindable(instance: WasmInstance, remaining: Long): Long {
-            if (instance.asyncState == WasmAsyncState.REWINDING) {
-                instance.asyncState = WasmAsyncState.NORMAL
-                return instance.fuel
-            }
-            unwinds++
-            instance.asyncState = WasmAsyncState.UNWINDING
-            return remaining
-        }
-    }
-
     /** [module] の `run` を、燃料を 1 ずつ渡して切れるたびに巻き戻しながら動かし、(結果, 巻き戻した回数) を返す。`w.wait` は巻き戻さずに 41 を返す */
     private fun runMetered(module: WasmModule): Pair<Long, Int> {
-        val stack = Stack()
-        val handler = Unwinder()
+        val stack = SaveStack()
+        val handler = FuelUnwinder(grant = 1)
         val config = WasmInstanceConfig.builder()
             .hostFunction("w", "wait", WasmFunctionType.of(emptyList(), listOf(WasmValueType.I32))) { _, _ -> longArrayOf(41) }
             .asyncStack(stack)
             .fuel(0, handler)
             .build()
         return module.instantiate(config).use { instance ->
-            var result = instance.call("run")
-            while (instance.asyncState == WasmAsyncState.UNWINDING) {
-                instance.asyncState = WasmAsyncState.REWINDING
-                instance.fuel = 1
-                result = instance.call("run")
-            }
+            val result = instance.callRewinding("run", fuel = 1)
             assertTrue(stack.values.isEmpty())
             result[0] to handler.unwinds
         }

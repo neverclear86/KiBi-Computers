@@ -203,6 +203,9 @@ internal object Asyncify {
      *
      * [perSite] はテスト用（#338）: 渡すと、待ち点ごとに巻き直しで要るローカルを数えて入れる（[PerSiteLiveness]）。出力は変えない。本番は `null`
      *
+     * [extraRoots] はテスト用（#1262）: 渡すと、止まりうる import を呼ばなくても、真を返した定義済みの関数（引数は import を除いた番号。0 から）を
+     * 止まりうる関数の起点に足す（止まりうる import のないモジュールも変換する）。本番は `null`（出力は変わらない）
+     *
      * @throws AsyncifyUnsupported 止まりうる関数を変換できない作り（その関数の中の SIMD（v128）のローカル変数や命令、
      *   結果が null を許さない参照型で参照が取られうる関数（#1059）、止まりうる関数への末尾呼び出しなど）。メッセージに、どの関数の、どの機能かを書く。`Program.loadMetered` は、これで読み込みを断る（#367）。
      *   止まりうる関数がないモジュールは、止まりうる関数の中の作りでは断らない（#384）。定数式の `v128.const`（グローバル・要素セグメント）は断らない（#851）
@@ -219,8 +222,10 @@ internal object Asyncify {
         fuelSites: FuelSites? = null,
         typeOnlyIndirect: Boolean = false,
         perSite: PerSiteLiveness? = null,
+        extraRoots: ((definedIndex: Int) -> Boolean)? = null,
         checkpoint: () -> Unit = {},
-    ): Result = prepare(wasm, checkpoint, fuelSites = fuelSites).transform(waitImports, emptySet(), yieldImport, originalFunc, debug, typeOnlyIndirect, perSite, checkpoint)
+    ): Result = prepare(wasm, checkpoint, fuelSites = fuelSites)
+        .transform(waitImports, emptySet(), yieldImport, originalFunc, debug, typeOnlyIndirect, perSite, extraRoots, checkpoint)
 
     /**
      * 関数の型（引数と結果の値の型の並び。値の型は WASM のバイナリの型の番号）。コンポーネントの core モジュールをまたいで、
@@ -276,13 +281,15 @@ internal object Asyncify {
             typeOnlyIndirect: Boolean = false,
             /** テスト用（#338。[Asyncify.transform]） */
             perSite: PerSiteLiveness? = null,
+            /** テスト用（#1262。[Asyncify.transform]） */
+            extraRoots: ((definedIndex: Int) -> Boolean)? = null,
             checkpoint: () -> Unit = {},
         ): Result = guard {
             // 位置は挿入の結果から渡されたもの。合わなければ内部の誤り。ほかの変換の誤りと同じく、変換できない（[AsyncifyUnsupported]）として断る
             // （燃料の数を壊さないように、黙って続けない。p1 は段1 → 段2 と試して読み込みを断り、コンポーネントは待機点に変換せずに動く）
             fuelSites?.let { check(it.charges.size == module.codeSection().functionBodyCount()) { "燃料の計測コードの位置が、関数の数と合わない" } }
             fuelSites?.checks?.let { check(it.size == module.codeSection().functionBodyCount()) { "燃料の確かめの位置が、関数の数と合わない" } }
-            Transformer(wasm, module, waitImports, yieldImport, originalFunc, checkpoint, externalSuspendTypes, debug, fuelSites, typeOnlyIndirect, perSite).run()
+            Transformer(wasm, module, waitImports, yieldImport, originalFunc, checkpoint, externalSuspendTypes, debug, fuelSites, typeOnlyIndirect, perSite, extraRoots).run()
         }
 
         private inline fun <T> guard(block: () -> T): T = try {
@@ -640,6 +647,8 @@ private class Transformer(
     private val typeOnlyIndirect: Boolean = false,
     /** テスト用（#338）: 待ち点ごとに巻き直しで要るローカルを数える。出力は変えない */
     private val perSite: PerSiteLiveness? = null,
+    /** テスト用（#1262）: 止まりうる関数の起点に足す定義済みの関数（import を除いた番号）。本番は `null` */
+    private val extraRoots: ((definedIndex: Int) -> Boolean)? = null,
 ) {
     private val importedFuncs: Int
     private val funcSigs = ArrayList<Sig>()
@@ -1014,7 +1023,7 @@ private class Transformer(
      * 答え（最小の不動点）はたどる順に依らないので、出力は決定的
      */
     private fun analyze(bodies: List<List<AnnotatedInstruction>>) {
-        if (asyncFuncs.isEmpty() && externalSuspendTypes.isEmpty()) return
+        if (asyncFuncs.isEmpty() && externalSuspendTypes.isEmpty() && extraRoots == null) return
         val referenced = if (typeOnlyIndirect) null else referencedFuncs(bodies)
         referencedSet = referenced
         // 呼ばれる関数 → 呼ぶ関数。呼び出しの型の並び → その型の `call_indirect`・`call_ref` を持つ関数
@@ -1025,6 +1034,7 @@ private class Transformer(
             if (suspendable.add(f)) work += f
         }
         asyncFuncs.forEach(::mark)
+        if (extraRoots != null) for (i in bodies.indices) if (extraRoots.invoke(i)) mark(importedFuncs + i)
         for ((i, body) in bodies.withIndex()) {
             checkpoint()
             val f = importedFuncs + i

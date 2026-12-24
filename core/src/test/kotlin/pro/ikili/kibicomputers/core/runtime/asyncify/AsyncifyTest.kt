@@ -8,7 +8,6 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import pro.ikili.kibicomputers.core.runtime.Instrumentation
 import pro.ikili.kibicomputers.core.runtime.WasmAsync
-import pro.ikili.kibicomputers.core.runtime.WasmAsyncStack
 import pro.ikili.kibicomputers.core.runtime.WasmAsyncState
 import pro.ikili.kibicomputers.core.runtime.WasmBinary
 import pro.ikili.kibicomputers.core.runtime.WasmFuelHandler
@@ -37,16 +36,6 @@ class AsyncifyTest {
         val run = b.func(emptyList(), listOf(i32), WasmBinary.code(0x10, wait, 0x41, 1, 0x6A))
         b.exportFunc("run", run)
         return b.build()
-    }
-
-    private class Stack : WasmAsyncStack {
-        val values = ArrayList<Long>()
-
-        override fun push(value: Long) {
-            values += value
-        }
-
-        override fun pop(): Long = values.removeAt(values.size - 1)
     }
 
     @Test
@@ -81,20 +70,9 @@ class AsyncifyTest {
     /** `run` を呼んで `w.wait` で巻き戻し、巻き直して 42 が返ることを確かめる */
     private fun assertWaitCycle(module: pro.ikili.kibicomputers.core.runtime.WasmModule) {
         var calls = 0
-        val stack = Stack()
+        val stack = SaveStack(acceptRefs = false)
         val config = WasmInstanceConfig.builder()
-            .hostFunction("w", "wait", WasmFunctionType.of(emptyList(), listOf(WasmValueType.I32))) { instance, _ ->
-                calls++
-                if (instance.asyncState == WasmAsyncState.REWINDING) {
-                    // 止まった呼び出しに着いた: 退避した値はすべて戻っている
-                    assertTrue(stack.values.isEmpty())
-                    instance.asyncState = WasmAsyncState.NORMAL
-                    longArrayOf(41)
-                } else {
-                    instance.asyncState = WasmAsyncState.UNWINDING
-                    longArrayOf(0)
-                }
-            }
+            .waitImport(stack, unwind = { calls++; true }) { calls++; 41 }
             .asyncStack(stack)
             .build()
         module.instantiate(config).use { instance ->
@@ -116,17 +94,9 @@ class AsyncifyTest {
         assertTrue(module.isAsyncified && module.isFuelMetered)
         val initial = 1_000_000L
         fun used(suspend: Boolean): Long {
-            val stack = Stack()
+            val stack = SaveStack(acceptRefs = false)
             val config = WasmInstanceConfig.builder()
-                .hostFunction("w", "wait", WasmFunctionType.of(emptyList(), listOf(WasmValueType.I32))) { instance, _ ->
-                    if (!suspend || instance.asyncState == WasmAsyncState.REWINDING) {
-                        instance.asyncState = WasmAsyncState.NORMAL
-                        longArrayOf(41)
-                    } else {
-                        instance.asyncState = WasmAsyncState.UNWINDING
-                        longArrayOf(0)
-                    }
-                }
+                .waitImport(stack, unwind = { suspend }) { 41 }
                 .asyncStack(stack)
                 .fuel(initial, null)
                 .build()
@@ -251,30 +221,7 @@ class AsyncifyTest {
         return b.build()
     }
 
-    /** 燃料切れの処理: 巻き戻せるところでは巻き戻し、巻き直しで着いたら [refill] を返す。巻き戻せないところでは [refill] を返す */
-    private class FuelCounter(val refill: Long) : WasmFuelHandler {
-        var blocking = 0
-        var unwinds = 0
-        var arrivals = 0
-
-        override fun onFuelExhausted(instance: WasmInstance, remaining: Long): Long {
-            blocking++
-            return refill
-        }
-
-        override fun onFuelExhaustedUnwindable(instance: WasmInstance, remaining: Long): Long {
-            if (instance.asyncState == WasmAsyncState.REWINDING) {
-                arrivals++
-                instance.asyncState = WasmAsyncState.NORMAL
-                return instance.fuel
-            }
-            unwinds++
-            instance.asyncState = WasmAsyncState.UNWINDING
-            return remaining
-        }
-    }
-
-    private fun loopConfig(handler: WasmFuelHandler, stack: Stack, initial: Long): WasmInstanceConfig = WasmInstanceConfig.builder()
+    private fun loopConfig(handler: WasmFuelHandler, stack: SaveStack, initial: Long): WasmInstanceConfig = WasmInstanceConfig.builder()
         .hostFunction("w", "wait", WasmFunctionType.of(emptyList(), listOf(WasmValueType.I32))) { _, _ -> longArrayOf(100) }
         .asyncStack(stack)
         .fuel(initial, handler)
@@ -293,8 +240,8 @@ class AsyncifyTest {
         assertTrue(module.imports.none { it.module == WasmAsync.IMPORT_MODULE }, "${module.imports}")
 
         // run の loop の途中で燃料が切れるようにする（100 回まわると数百の燃料を使う）
-        val handler = FuelCounter(refill = 1_000_000)
-        val stack = Stack()
+        val handler = FuelUnwinder(grant = 1_000_000)
+        val stack = SaveStack(acceptRefs = false)
         module.instantiate(loopConfig(handler, stack, initial = 100)).use { instance ->
             instance.call("run")
             assertEquals(WasmAsyncState.UNWINDING, instance.asyncState)
@@ -309,20 +256,21 @@ class AsyncifyTest {
         }
 
         // 葉の関数の中で切れたときは、巻き戻さない口が呼ばれる（毎回 1 だけ補充して、何度も切れるようにする）
-        val leafOnly = FuelCounter(refill = 1)
+        val leafOnly = FuelUnwinder(grant = 1)
+        var unwindable = 0
         val noUnwind = object : WasmFuelHandler {
             override fun onFuelExhausted(instance: WasmInstance, remaining: Long): Long = leafOnly.onFuelExhausted(instance, remaining)
 
             override fun onFuelExhaustedUnwindable(instance: WasmInstance, remaining: Long): Long {
-                leafOnly.unwinds++
+                unwindable++
                 return 1
             }
         }
-        module.instantiate(loopConfig(noUnwind, Stack(), initial = 1)).use { instance ->
+        module.instantiate(loopConfig(noUnwind, SaveStack(acceptRefs = false), initial = 1)).use { instance ->
             assertArrayEquals(longArrayOf(7), instance.call("run"))
         }
-        assertTrue(leafOnly.blocking > 0, "葉の関数で切れていない: blocking=${leafOnly.blocking} unwinds=${leafOnly.unwinds}")
-        assertTrue(leafOnly.unwinds > 0, "止まりうる関数で切れていない")
+        assertTrue(leafOnly.blocking > 0, "葉の関数で切れていない: blocking=${leafOnly.blocking} unwindable=$unwindable")
+        assertTrue(unwindable > 0, "止まりうる関数で切れていない")
     }
 
     @Test
