@@ -82,7 +82,7 @@ KiBi のコンピューターは、Minecraft の中のブロック（ケース�
 - 燃料の挿入（済）
 - 待機点変換（段1・段2）　段2 はスレッドを持つ（一部）
 - ProgramCache（済）
-- Endive 1.2　AOT 未（#36）（一部）
+- Endive 1.3.1　AOT 未（#36）（一部）
 
 **保存と復元**
 
@@ -478,6 +478,23 @@ WASM の元のバイト列は、サーバーの中で 1 つの中身につき 1 
 - 案2 の守りは全ティアに効かせる。T3 の形でも、サーバーを落とさない・上限を破らない・隔離を破らない。
 - T3 の形を「動かす」ための後追い（待機点変換の型の扱い、細かい見積もりの締め直し）は、ステージ1の完了から外す。
 
+**Endive の版に合わせた今の決まり**（版は 1.3.1。#1271。ADR 0029・0048・0088・0329 は決めた時点の記録で、下が今の扱い）
+
+- コンパイルに回すもの・回さないもの:
+  - 引数や戻り値の多い関数の型は、避けずに全部コンパイルする。1.2.0 向けの回避（`InterpreterReason.MANY_PARAMETERS`。#1139）はない。
+  - 定数式の型の合否は、Endive の `ValType.matches` で決める。1.2.0 向けの `EndiveRuntime.valTypeMatches`（#942）はない。
+  - SIMD を使う関数と、型に v128 があるモジュールは、コンパイルに回さない。Endive はコンパイルできるが、手間の見積もり（`CompileWork`）が SIMD の命令を追えないため（#443）。
+  - メソッドの分割は有効にしていない（#1303）。
+- 関数の型 × 関数の数の照合の見積もり（`CompileWork.dispatch`。上限を超えたら、断らずに全体をインタプリタで動かす）:
+  - 一致が 128（`MAX_CALL_INDIRECT_METHODS`）を超える型は、関数 512 個（`CALL_INDIRECT_BLOCK_SIZE`）ずつの apply クラスに分かれる。apply クラスは自分の範囲だけを照合するので、照合は合わせて 2 回と数える。
+  - Endive は一致のない範囲にも apply クラスを作るので、クラス 1 つにつき 60,000 + 引数・戻り値の数 × 600 を足す（仮の値。確定は #251。測った値は PR #1366）。
+- クラスの定数プールの見積もり（`ClassPoolWork`）:
+  - apply クラスに分ける型は、本体（と bridge）のクラスに、関数の参照でなく apply クラスの参照を置く。
+  - bridge クラス（型 12,288 個ずつ）を半分にして作り直すときは、関数の本体は作り直さないが、`compileCallIndirect` が apply クラスも作り直す。1.3.1 はここで同じ名前のクラスを 2 回定義して `LinkageError` になる（上流の不具合。#1369）。今はこの形を、手間の上限が先に止める。見積もりを消すか緩めるとき（#1304）は、この形の扱いを確かめる。
+- Endive を上げたら grep し直して、見積もりの定数と数え方を直すもの:
+  - 手間（`CompileWork`）: compiler の `.resolve(`・`valType(`・`new ArrayDeque<>(types())`・`DROP_KEEP`・`TRY_SAVE_STACK`、`isFuncTypeMatch`・`compileCallIndirect`・`compileCallIndirectApply`・`MAX_CALL_INDIRECT_METHODS`・`CALL_INDIRECT_BLOCK_SIZE`・`compileCallIndirectBridgeClasses`、`WasmAnalyzer` の `tailCallTypes`・`functionTypeIndex`、`TypeSection.crossModuleCanonicallyEquivalent`。
+  - 定数プール（`ClassPoolWork`）: compiler の `loadChunkedClass`・`DEFAULT_MAX_FUNCTIONS_PER_CLASS`・`compileCallIndirectBridgeClasses`・`useBridgeClasses`・`emitFunctionGroup`・`compileClass`・`compileCallIndirect`（`MAX_CALL_INDIRECT_METHODS`・`CALL_INDIRECT_BLOCK_SIZE`）と、`Emitters` の `lconst`・`iconst`・`fconst`・`dconst`・`ldc`。
+
 ### 3.11 標準 OS（ユーザーランド）
 
 **今の形**
@@ -759,7 +776,7 @@ WASM の元のバイト列は、サーバーの中で 1 つの中身につき 1 
 | 安全でなければ future | #1079・#1152 の残り・#1160 の残り・#1172 | 決定 2（ラベルの変更は、オーナーの了承を得てから） |
 | v1 だがステージ1の外 | ・画面: #137・#138・#141・#143・#282<br>・部品・電力: #122・#123・#125〜#128・#130・#132・#133<br>・ストレージ: #107・#145〜#151<br>・周辺機器: #154〜#161<br>・ネットワーク: #76・#162〜#176・#111・#112<br>・p3: #266・#268・#269<br>・SDK: #113〜#118<br>・運用: #203〜#207・#251<br>・文書: #216〜#221・#725・#732・#733<br>・そのほか: #109・#224・#225・#226・#243・#843<br>・**上に挙げていない v1 の Epic（ロボット #177〜#191、大型サーバー #192〜#200、レシピ #208〜#214 ほか）は全部ここ** | 決定 1 |
 | 今のまま future | #342・#443・#568・#630・#695・#726・#787・#862・#863・#1091・#1135・#1153 | — |
-| 許可・人の作業 | ・#377・#940・#1013・#1057: Endive への報告。<br>・#987: `human-task`。<br>・#1104: ワークフローの人の関門に関わる。 | 外部への投稿と人の関門は、オーナーの許可が要る |
+| 許可・人の作業 | ・#377・#940・#1057・#1369: Endive への報告。<br>・#987: `human-task`。<br>・#1104: ワークフローの人の関門に関わる。 | 外部への投稿と人の関門は、オーナーの許可が要る |
 
 開いている Issue は 192 件。ワークフローの直し（#1000・#1130・#1146 など）は、段階 0 で個別に見る。
 

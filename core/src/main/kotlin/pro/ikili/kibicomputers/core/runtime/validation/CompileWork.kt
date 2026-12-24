@@ -14,7 +14,7 @@ import run.endive.wasm.types.TableImport
 import run.endive.wasm.types.ValType
 
 /**
- * Endive 1.2.0 のコンパイル（`WasmAnalyzer` と `Emitters`、ASM のフレームの計算）の手間の見積もり（#1079）。
+ * Endive 1.3.1 のコンパイル（`WasmAnalyzer` と `Emitters`、ASM のフレームの計算）の手間の見積もり（#1079）。
  *
  * Endive のコンパイラは、関数ごとに命令を前から読んで（`WasmAnalyzer.analyze`）、オペランドのスタックの型を追う。そのとき、次の手間が
  * 命令の数に掛け算でかかる。どれも途中で止められず（ADR 0750）、1 回の読み込みでふつう最大 4 回（`EndiveRuntime.MAX_COMPILE_RETRIES` + 1）走る
@@ -51,11 +51,11 @@ import run.endive.wasm.types.ValType
  * 多めに数える向きに丸めてある。型を追えない命令（SIMD など。SIMD を使う関数は Endive に渡す前にインタプリタに回すので、ふつうは来ない）が
  * あれば、その関数の残りを、命令の数の 2 乗で数える。
  *
- * 命令の数によらないモジュール単位の項（関数の型 × 関数の数の照合。#1140）は [dispatchWork] で数える。
+ * 命令の数によらないモジュール単位の項（関数の型 × 関数の数の照合。#1140）は [dispatch] で数える。
  *
  * Endive を上げたら、compiler の `.resolve(`・`valType(`・`new ArrayDeque<>(types())`・`DROP_KEEP`・`TRY_SAVE_STACK` と、
- * `isFuncTypeMatch`・`compileCallIndirect`・`compileCallIndirectApply`・`MAX_CALL_INDIRECT_METHODS`・`tailCallTypes`・`functionTypeIndex`、
- * `TypeSection.crossModuleCanonicallyEquivalent` を grep し直し、ここの数え方と ADR 0048 の表を直す。
+ * `isFuncTypeMatch`・`compileCallIndirect`・`compileCallIndirectApply`・`MAX_CALL_INDIRECT_METHODS`・`CALL_INDIRECT_BLOCK_SIZE`・`tailCallTypes`・`functionTypeIndex`、
+ * `TypeSection.crossModuleCanonicallyEquivalent` を grep し直し、ここの数え方と設計書（`docs/design/stage1-basic-os.md`）の 3.10 節を直す。
  */
 internal object CompileWork {
     /** ブロックに入るときに、スタックの値 1 つを写す手間（ラベルのフレームを含む）。else のある if は、もう 1 回 */
@@ -122,14 +122,14 @@ internal object CompileWork {
     }
 
     /**
-     * 1 回のコンパイルの、命令の数の基本の分を除いた手間の見積もり。モジュール単位の項（[dispatchWork]。#1140）と関数ごとの項
+     * 1 回のコンパイルの、命令の数の基本の分を除いた手間の見積もり。モジュール単位の項（[dispatch]。#1140）と関数ごとの項
      * （[estimateFunctions]。[check] が断るのはこちら）の和。[limit] を超えたところでやめ、そのときの値（[limit] より大きい）を返す。
-     * [known] は、呼んだ側がすでに求めた [dispatchWork] の値（同じモジュール。もう 1 回求めない）
+     * [known] は、呼んだ側がすでに求めた [dispatch] の値（同じモジュール。もう 1 回求めない）
      */
     fun estimate(module: WasmModule, interpreted: Set<Int>, limit: Long, known: Long? = null): Long {
         val funcTypes = functionTypes(module)
         val costs = compareCosts(module)
-        val dispatch = known ?: dispatchWork(module, funcTypes, costs)
+        val dispatch = known ?: dispatch(module, funcTypes, costs).work
         if (dispatch > limit) return dispatch
         return plus(dispatch, estimateFunctions(module, interpreted, limit - dispatch, funcTypes, costs))
     }
@@ -155,7 +155,7 @@ internal object CompileWork {
 
     /**
      * 具体的な型との比べの手間（#1114）。上限で断らない計算（構造の確認を通らない読み込みでも止まる）。[success] なら、成功する比べの
-     * 上界（[TypeCosts.successSteps]。#1160）のために同値類も作る（照合（[dispatchWork]）だけなら要らない）
+     * 上界（[TypeCosts.successSteps]。#1160）のために同値類も作る（照合（[dispatch]）だけなら要らない）
      */
     private fun compareCosts(module: WasmModule, success: Boolean = true): TypeCosts {
         val types = module.typeSection()
@@ -218,14 +218,20 @@ internal object CompileWork {
     /** 一致した関数 1 つの case と呼び出しを apply クラスに出す手間（一致が [MAX_DIRECT_MATCHES] を超える。大きなメソッドとクラスの定義を含む） */
     const val MATCH_EMIT_APPLY: Long = 10_000
 
+    /**
+     * apply クラス 1 つを作って読み込ませる、一致の数によらない手間（引数・戻り値 1 つにつき [TYPE_PARAM] を足す）。Endive は、一致が 1 つもない
+     * 範囲にも apply クラスを作る。仮の値（#251。測った値は PR #1366）
+     */
+    const val APPLY_CLASS: Long = 60_000
+
     /** 末尾呼び出しの表（`WasmAnalyzer.tailCallTypes`）で、末尾呼び出しを含む関数 1 つと型 1 つを照合する手間 */
     const val TAIL_TYPE: Long = 25
 
-    /** Endive 1.2.0 の `MAX_CALL_INDIRECT_METHODS`。一致がこれを超える型は、関数 [APPLY_CHUNK] 個ずつの apply クラスに分ける */
-    private const val MAX_DIRECT_MATCHES: Long = 1_024
+    /** Endive 1.3.1 の `MAX_CALL_INDIRECT_METHODS`。一致がこれを超える型は、関数 [APPLY_CHUNK] 個ずつの apply クラスに分ける */
+    const val MAX_DIRECT_MATCHES: Long = 128
 
-    /** apply クラス 1 つの関数の数（`MAX_CALL_INDIRECT_METHODS << 2`）。クラスごとに全部の関数を照合し直す */
-    private const val APPLY_CHUNK: Long = 4_096
+    /** apply クラス 1 つの関数の数（`CALL_INDIRECT_BLOCK_SIZE`）。クラスごとに、自分の範囲の関数だけを照合し直す */
+    private const val APPLY_CHUNK: Long = 512
 
     /** 一致の数の上界で、親の鎖をたどる段の上限。超えたら（構造の確認が断る形）、どの型も全部の関数と一致すると数える */
     private const val MAX_CHAIN: Int = 64
@@ -239,10 +245,20 @@ internal object CompileWork {
     const val MAX_TOKENS: Int = 1 shl 19
 
     /**
-     * 命令の数によらない、モジュール単位のコンパイルの手間（#1140）。Endive 1.2.0 の `Compiler.compileClass` は、使われていなくても全部の
+     * 関数の型 × 関数の数の照合の見積もり（[dispatch]）。[work] は手間。[direct] と [applied] は [ClassPoolWork] が本体のクラスの定数プールを
+     * 見積もるのに使う: [direct] は `call_indirect_<型>` から直に呼ぶ型（一致の上界が [MAX_DIRECT_MATCHES] 以下）の一致の数の和、[applied] は、
+     * apply クラスに分けうる型の数
+     */
+    class Dispatch(val work: Long, val direct: Long, val applied: Int)
+
+    /** 関数が [functions] 個のモジュールで、一致の多い型 1 つに Endive が作る apply クラスの数 */
+    fun applyClasses(functions: Long): Long = (functions + APPLY_CHUNK - 1) / APPLY_CHUNK
+
+    /**
+     * 命令の数によらない、モジュール単位のコンパイルの手間（#1140）。Endive 1.3.1 の `Compiler.compileClass` は、使われていなくても全部の
      * 関数の型 e ごとに `call_indirect_<e>` を作り、その中で全部の関数（import とインタプリタに回す関数を含む）を `isFuncTypeMatch` で照合し、
      * 一致した関数ごとに case と呼び出しを出す。一致が [MAX_DIRECT_MATCHES] を超える型は、関数 [APPLY_CHUNK] 個ずつの apply クラスに分け、
-     * クラスごとに全部の関数を照合し直す。import の関数の型を引くたびに import を全部なめる。末尾呼び出しを含む関数ごとに、全部の型と
+     * クラスごとに自分の範囲の関数を照合し直す（合わせてもう 1 回）。import の関数の型を引くたびに import を全部なめる。末尾呼び出しを含む関数ごとに、全部の型と
      * 照合する（`tailCallTypes`）。bridge クラス（型 12,288 個ずつ）の定数プールが溢れると半分にして作り直す。
      *
      * 照合 1 回の `heapTypeSubtype(a, e)` は、実際の型 a の親の鎖の段 s ごとに `canonicallyEquivalent(s, e)` を呼ぶ。これは s と e の
@@ -254,12 +270,12 @@ internal object CompileWork {
      * 一致 1 つと型 1 つの手間は、型の引数・戻り値の数に比例する分（[MATCH_PARAM]・[TYPE_PARAM]）も数える。見積もり自身の手間と
      * ヒープも、型の表の大きさに比例する量で抑える（字句は [maxTokens] 個まで。超えたら字句を使わない多めの上界にする）
      */
-    fun dispatchWork(
+    fun dispatch(
         module: WasmModule,
         funcTypes: IntArray = functionTypes(module),
         costs: TypeCosts = compareCosts(module, success = false),
         maxTokens: Int = MAX_TOKENS,
-    ): Long {
+    ): Dispatch {
         val types = module.typeSection()
         val n = types.subTypeCount()
         val f = funcTypes.size.toLong()
@@ -269,8 +285,9 @@ internal object CompileWork {
         for (a in funcTypes) if (a in 0 until n) count[a]++
         val tokens = EquivalenceWork(types, costs, maxTokens, COMPARE_MAX_STEPS)
         val chains = Chains(count, funcTypes.size - count.sum(), costs, tokens)
-        val applyClasses = (f + APPLY_CHUNK - 1) / APPLY_CHUNK
+        val applyClasses = applyClasses(f)
         var work = 0L
+        var applied = 0
         // bridge クラスの定数プール（型の記述子・apply クラスの参照と、直に呼ぶ関数の参照）の累積和
         val entries = LongArray(n + 1)
         val direct = LongArray(n + 1)
@@ -280,19 +297,25 @@ internal object CompileWork {
             if (!costs.isFunc(e)) continue
             val m = minOf(f, chains.matches(e))
             val directly = m <= MAX_DIRECT_MATCHES
-            // 照合の回数（一致が多い型は、apply クラスごとにもう 1 回ずつ）
-            val passes = if (directly) 1L else 1L + applyClasses
+            // 照合の回数（一致が多い型は、apply クラスが自分の範囲をもう 1 回ずつ照合し、合わせて 2 回）
+            val passes = if (directly) 1L else 2L
             val pass = plus(plus(f * PAIR, importScan), times(COMPARE_STEP, chains.steps(e)))
             // 引数・戻り値の数に比例する分（型のメソッドの引数の読み込みと、一致ごとの呼び出し）
             val slots = (costs.paramCount(e) + costs.resultCount(e)).toLong()
             val emit = (if (directly) MATCH_EMIT else MATCH_EMIT_APPLY) + MATCH_PARAM * slots
             work = plus(work, plus(times(passes, pass), plus(TYPE_METHOD + TYPE_PARAM * slots, times(m, emit))))
-            entries[e + 1] += ClassPoolWork.MAIN_TYPE_ENTRIES + if (directly) 0L else applyClasses * ClassPoolWork.CALL_ENTRIES
-            if (directly) direct[e + 1] += m
+            entries[e + 1] += ClassPoolWork.MAIN_TYPE_ENTRIES.toLong()
+            if (directly) {
+                direct[e + 1] += m
+            } else {
+                work = plus(work, times(applyClasses, APPLY_CLASS + TYPE_PARAM * slots))
+                entries[e + 1] += ClassPoolWork.applyEntries(f)
+                applied++
+            }
         }
         // bridge クラスの半減は、照合と emit を全部やり直す（多めに、本体のクラスが溢れないときも数える）
         work = times(work, 1L + bridgeHalvings(n, f, entries, direct))
-        return plus(work, tailCallWork(module, n, funcTypes, costs, tokens))
+        return Dispatch(plus(work, tailCallWork(module, n, funcTypes, costs, tokens)), direct[n], applied)
     }
 
     /**
@@ -460,7 +483,7 @@ internal object CompileWork {
 
     /** 囲んでいるブロック（`WasmAnalyzer` の scope） */
     private class Frame(
-        /** 入ったときのスタックの高さ（引数を含む。`TypeStack.enterScope` の `scopes` と同じ） */
+        /** 入ったときのスタックの高さ（引数を含む。`TypeStack.enterScope` の `scopes` は、これから引数の数を引いたもの） */
         val entry: Int,
         val loop: Boolean,
         val params: List<ValType>,
@@ -699,7 +722,7 @@ internal object CompileWork {
             val frame = frames.getOrNull(frames.size - 1 - depth.toInt()) ?: return
             add(frame.typeWork)
             val keep = if (frame.loop) frame.params.size else frame.results.size
-            val drop = height - frame.entry - if (frame.loop) 0 else keep
+            val drop = height - (frame.entry - frame.params.size) - keep
             if (drop <= 0) return
             val k = drop + keep
             add(UNWIND * minOf(k, height) + topCost(k))

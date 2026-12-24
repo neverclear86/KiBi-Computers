@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
- * Endive 1.2.0 の run/endive/wasm/Validator.java（run.endive:wasm:1.2.0 の sources jar）の写し（#1037）。
+ * Endive 1.3.1 の run/endive/wasm/Validator.java（run.endive:wasm:1.3.1 の sources jar。1.2.0 から変わっていない）の写し（#1037）。
  * KiBi で変えたところ（「KiBi」のコメントを付けた行）だけが元と違う:
  * - パッケージとクラスの名前、import、コンストラクターの引数（時間の上限の確かめ tick）
  * - errors のリストに例外を積む代わりに、最初の 1 件で DeferredError を投げる（関数の終わりにまとめて投げる処理を消した）
