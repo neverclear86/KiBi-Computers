@@ -159,6 +159,12 @@ internal class ProcessRuntime(
      */
     var coreInstanceOverheadBytes: Long = 0
 
+    /**
+     * コンポーネントの間で渡す一時的な値の分として RAM（[memory]）に予約している量（#1269。`LinkEnv.tryHold`）。プロセスのスレッドだけが変え、
+     * 呼び出しが終わるたびに返す。`finishLocked` が読むのは、そのスレッドの WASM のスタックがなくなった後
+     */
+    var canonHoldBytes: Long = 0
+
     /** 今の待ち */
     var waitSet: WaitSet? = null
 

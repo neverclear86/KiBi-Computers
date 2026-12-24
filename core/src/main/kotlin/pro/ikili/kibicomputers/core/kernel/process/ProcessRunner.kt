@@ -1372,6 +1372,17 @@ internal class ProcessRunner(private val machine: Machine) {
             }
 
             override fun chargeFuel(amount: Long) = ctx.chargeFuel(amount)
+
+            override fun tryHold(bytes: Long): Boolean {
+                if (!rt.memory.tryReserveBytes(bytes)) return false
+                rt.canonHoldBytes += bytes
+                return true
+            }
+
+            override fun releaseHold(bytes: Long) {
+                rt.canonHoldBytes -= bytes
+                rt.memory.releaseBytes(bytes)
+            }
         }
         // 待機点への変換をかけたもの（#757）: 全 core インスタンスが退避した値を、プロセスの 1 つのスタック（Process.asyncStack）に積む
         val asyncStack = if (program.waitPoints) {
@@ -1637,6 +1648,11 @@ internal class ProcessRunner(private val machine: Machine) {
         if (rt.coreInstanceOverheadBytes > 0) {
             rt.memory.releaseBytes(rt.coreInstanceOverheadBytes)
             rt.coreInstanceOverheadBytes = 0
+        }
+        // コンポーネントの間で渡す値の予約は、呼び出しの finally が返し終えている（#1269）。残っていたら（返す途中で例外が出たなど）ここで返す
+        if (rt.canonHoldBytes > 0) {
+            rt.memory.releaseBytes(rt.canonHoldBytes)
+            rt.canonHoldBytes = 0
         }
         // fd をすべて閉じる（ゾンビは fd を持たない。#58）
         FdTable(process, machine.kernel.objects, machine.wakeSink).closeAll()
