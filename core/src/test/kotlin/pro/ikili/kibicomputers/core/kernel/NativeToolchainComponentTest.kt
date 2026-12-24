@@ -119,6 +119,16 @@ class NativeToolchainComponentTest {
         }
     }
 
+    /** C++ の例外（try_table と exnref）は T2 なので、断りに当たらず（#1272）、投げて受けるところまで動く */
+    @Test
+    fun `wasm32-wasip2でビルドしたC++の例外を、投げて受ける`() = timeout(limit) {
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            val m = machine(h)
+            write(m, "/bin/cxx", resource("cxx-exceptions-p2"))
+            assertEquals("caught=empty destroyed=1\n" to 0, execAndWait(h, m, "/bin/cxx", args = listOf("cxx")))
+        }
+    }
+
     /**
      * wasi-libc がアダプターと違う呼び方（preopen を `wasi:filesystem/preopens` の `get-directories` で取る、descriptor の open-at・
      * read-via-stream・write-via-stream・read-directory など）をするパス操作を、p1（アダプター経由）と同じ `path_wasi.c` で確かめる

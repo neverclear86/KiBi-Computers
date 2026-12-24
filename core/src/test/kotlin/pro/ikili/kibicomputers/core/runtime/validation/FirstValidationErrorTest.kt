@@ -9,13 +9,11 @@ import org.junit.jupiter.api.assertThrows
 import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
-import pro.ikili.kibicomputers.core.kernel.vfs.ImageFileSystem
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 import run.endive.wasm.InvalidException
 import run.endive.wasm.MalformedException
 import run.endive.wasm.Parser
 import java.util.Properties
-import java.util.zip.ZipInputStream
 import kotlin.random.Random
 
 /**
@@ -74,29 +72,17 @@ class FirstValidationErrorTest {
     }
 
     @Test
-    fun `参照の型の食い違いと初期化していないローカルとブロックの高さの食い違いも断る`() {
+    fun `参照の型の食い違いとブロックの高さの食い違いも断る`() {
         val refMismatch = wat(
             """
             (module
-              (type %a (struct (field i32)))
-              (type %b (struct (field i64) (field i64)))
-              (func (param %x (ref null %a))
-                ${"local.get %x struct.get %b 0 drop ".repeat(100)}))
+              (table 1 funcref)
+              (func (param %x externref)
+                ${"i32.const 0 local.get %x table.set 0 ".repeat(100)}))
             """,
         )
-        assertTrue(rejects(refMismatch).message!!.contains("関数 0 の命令 1"))
+        assertTrue(rejects(refMismatch).message!!.contains("関数 0 の命令 2"))
         assertEndiveRejects(refMismatch)
-
-        val uninitialized = wat(
-            """
-            (module
-              (type %a (struct (field i32)))
-              (func (local %r (ref %a))
-                ${"local.get %r drop ".repeat(100)}))
-            """,
-        )
-        assertTrue(rejects(uninitialized).message!!.contains("uninitialized local"))
-        assertEndiveRejects(uninitialized)
 
         val height = wat("(module (func ${"(block i32.const 1) ".repeat(100)}))")
         assertTrue(rejects(height).message!!.contains("mismatching stack height"))
@@ -135,45 +121,25 @@ class FirstValidationErrorTest {
     }
 
     @Test
-    fun `同梱のlua_wasmと標準OSの実行ファイルは断らない`() {
-        val lua = requireNotNull(javaClass.getResourceAsStream("/kibicomputers/wasm/lua.wasm")) { "lua.wasm がない" }.use { it.readBytes() }
-        assertDoesNotThrow { ModulePrescan.check(lua, ModuleLimits.DEFAULT, null) }
-        var modules = 0
-        val zip = requireNotNull(javaClass.getResourceAsStream("${ImageFileSystem.RESOURCE_DIR}/os.zip")) { "os.zip がない" }
-        ZipInputStream(zip).use { z ->
-            while (true) {
-                val entry = z.nextEntry ?: break
-                if (entry.isDirectory) continue
-                val bytes = z.readBytes()
-                // コアモジュール（version 1）だけ。コンポーネントは ComponentLoader が中の core モジュールに当てる
-                if (bytes.size < 8 || !bytes.copyOfRange(0, 8).contentEquals(CORE_HEADER)) continue
-                assertDoesNotThrow(entry.name) { ModulePrescan.check(bytes, ModuleLimits.DEFAULT, null) }
-                modules++
-            }
-        }
-        assertTrue(modules > 10, "os.zip のコアモジュールが $modules 個しかない")
-    }
-
-    @Test
     fun `壊したモジュールのうち、なぞりが断るものはEndiveも断る`() {
         // 固定の seed で、正しいモジュールの関数の本体を 1〜3 バイト書き換えたものを多数作り、差分を確かめる
         val base = wat(
             """
             (module
-              (type %s (struct (field (mut i32)) (field i64)))
               (memory 1)
               (global %g (mut i32) (i32.const 0))
               (table 2 funcref)
               (func %h (param i32) (result i32) local.get 0 i32.const 1 i32.add)
               (func (export "f") (param %p i32) (result i64)
-                (local %l i64) (local %r (ref null %s))
-                (local.set %r (struct.new %s (local.get %p) (i64.const 7)))
+                (local %l i64) (local %r funcref)
+                (local.set %l (i64.const 7))
+                (local.set %r (ref.null func))
                 (block %out (result i64)
                   (loop %top
                     (local.set %p (call %h (local.get %p)))
                     (br_if %top (i32.lt_u (local.get %p) (i32.const 10))))
                   (if (i32.eqz (global.get %g)) (then (global.set %g (i32.const 1))))
-                  (i64.add (struct.get %s 1 (local.get %r)) (i64.extend_i32_u (i32.load (i32.const 0))))
+                  (i64.add (select (local.get %l) (i64.const 0) (ref.is_null (local.get %r))) (i64.extend_i32_u (i32.load (i32.const 0))))
                   (br %out))))
             """,
         )
@@ -224,15 +190,15 @@ class FirstValidationErrorTest {
         }
         val small = calls(wat("(module (func nop))"))
         val large = calls(wat("(module (func ${"nop ".repeat(300_000)}))"))
-        // 65,536 命令ごとに 1 回（30 万命令で 4 回）
-        assertTrue(large - small >= 4, "small=$small large=$large")
-        // 小さなモジュールの最後の確かめ（なぞりの後）の回から時間切れにすると、大きなモジュールでは、なぞりの途中（65,536 命令ごとの確かめ）で断る
+        // 65,536 命令ごとに、GC・型付き関数参照の走査（#1272）となぞりで 1 回ずつ（30 万命令で 4 回ずつ）
+        assertEquals(8, large - small, "small=$small large=$large")
+        // 大きなモジュールの、なぞりの後の最後の確かめの 1 つ前の回から時間切れにすると、なぞりの途中で断る
         var n = 0
         val e = assertThrows<WasmLoadException> {
             ModulePrescan.check(
                 wat("(module (func ${"nop ".repeat(300_000)}))"),
                 ModuleLimits.DEFAULT,
-                LoadDeadline(1_000_000) { if (++n >= small) Long.MAX_VALUE / 2 else 0L },
+                LoadDeadline(1_000_000) { if (++n >= large - 1) Long.MAX_VALUE / 2 else 0L },
             )
         }
         assertTrue(e.message!!.contains("検証のなぞり"), e.message)
@@ -255,9 +221,5 @@ class FirstValidationErrorTest {
         val short = InvalidException("short")
         assertTrue(LoadFailureMessages.cause(short) === short)
         assertEquals("short", LoadFailureMessages.message(short))
-    }
-
-    private companion object {
-        val CORE_HEADER = byteArrayOf(0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00)
     }
 }

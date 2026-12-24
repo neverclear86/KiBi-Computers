@@ -6,6 +6,7 @@
 - 番号は Issue 番号にそろえている
 - 追記（#1267）: コンポーネントの元のバイト列は、モジュールの置き場に書かなくなった（保存できないので使われない）。今の決まりは設計書（`docs/design/stage1-basic-os.md`）の 3.2 節
 - 追記（#685）: `KernelDrivers.COMPONENT_HOST` は合成ホスト `KernelComponentHost`（`wasi:*` → `WasiP2Host`、`kibi:*` → `KibiP2Host`）になった（ADR 0685）
+- 追記（#1272）: 中の core モジュールが WasmGC・型付き関数参照を使うコンポーネントは、読み込みで断る。今の決まりは設計書（`docs/design/stage1-basic-os.md`）の決定 2
 
 ## 背景
 

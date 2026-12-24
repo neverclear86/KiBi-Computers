@@ -76,8 +76,6 @@ class ParseHeapWorkTest {
             assertMatchesEndive(name, b)
             assertMatchesEndive("$name（挿入と変換の後）", Instrumentation.applyDetailed(b, WasiP1.WAIT_IMPORTS).bytes)
         }
-        val gc = WitTool.wat(requireNotNull(javaClass.getResource("/kibicomputers/wat/gc-load.wat")) { "gc-load.wat がない" }.readText())
-        assertMatchesEndive("gc-load", gc)
         for (f in listOf("development", "production", "optimized")) {
             val b = requireNotNull(javaClass.getResourceAsStream("/kibicomputers/realwasm/kotlin-wasm/exprcalc-$f.wasm")).use { it.readBytes() }
             assertMatchesEndive("Kotlin/Wasm $f", b)

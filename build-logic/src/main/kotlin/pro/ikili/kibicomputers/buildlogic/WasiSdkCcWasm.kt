@@ -50,7 +50,7 @@ abstract class WasiSdkCcWasm @Inject constructor(
     @get:Input
     abstract val target: Property<String>
 
-    /** clang に渡すほかの引数（`-O2` など）。 */
+    /** clang に渡すほかの引数（`-O2` など）。`{sysroot}` は、wasi-sdk の sysroot の絶対パスに置き換える（キャッシュのキーに絶対パスを入れないため）。 */
     @get:Input
     abstract val compilerArgs: ListProperty<String>
 
@@ -73,8 +73,9 @@ abstract class WasiSdkCcWasm @Inject constructor(
 
         execOperations.exec {
             executable = sdk.resolve(dist.clangPath).absolutePath
-            args("--target=${target.get()}", "--sysroot=${sdk.resolve("share/wasi-sysroot").absolutePath}")
-            args(compilerArgs.get())
+            val sysroot = sdk.resolve("share/wasi-sysroot").absolutePath
+            args("--target=${target.get()}", "--sysroot=$sysroot")
+            args(compilerArgs.get().map { it.replace("{sysroot}", sysroot) })
             args("-o", output.absolutePath)
             args(sources.files.sorted().map { it.absolutePath })
         }
