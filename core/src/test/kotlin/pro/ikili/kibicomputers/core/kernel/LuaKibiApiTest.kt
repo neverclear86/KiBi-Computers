@@ -250,6 +250,14 @@ class LuaKibiApiTest {
         fun waitFor(line: String) = waitUntil("「$line」が出ない: $text（${m.stateOf(pid)}）") { text.contains(line) }
 
         /**
+         * Lua がイベントを待つ待機点に入るまで進める。キューは pullEvent が開いた後でなければ受け取れないので、その後に起こすことを
+         * 接続などで作る前に呼ぶ。決まった回数の tick では、重いマシンで Lua がまだ pullEvent に着いていないことがある（#1376）
+         */
+        fun waitUntilPulling() = waitUntil("イベントを待たない: $text（${m.stateOf(pid)}）") {
+            m.stateOf(pid) == ProcessState.WAITING_EVENT && m.isAtWaitPoint
+        }
+
+        /**
          * [finish] と同じだが、ホスト呼び出しが列にある間は、燃料が尽きて待つプロセスがいるときだけ tick を進める
          * （tick の中で列の呼び出しが実行されるので、Lua の速さと tick の間隔によらず、終わるまで列に残す）
          */
@@ -443,8 +451,7 @@ class LuaKibiApiTest {
         ).use { r ->
             r.waitFor("wrapped\n")
             r.m.devices.detach(ADDRESS)
-            // キューは pullEvent が開いた後でなければ受け取れないので、待ちに入るまで少し進めてからつなぐ
-            repeat(20) { r.h.scheduler.tick(); Thread.sleep(2) }
+            r.waitUntilPulling()
             r.m.devices.attach(ADDRESS, TestDev("test:other").let { other -> OtherKind(other) })
             val out = r.finish()
             val lines = out.lines()
@@ -473,7 +480,7 @@ class LuaKibiApiTest {
             """.trimIndent(),
         ).use { r ->
             r.waitFor("ready\n")
-            repeat(20) { r.h.scheduler.tick(); Thread.sleep(2) }
+            r.waitUntilPulling()
             r.m.devices.attach(OTHER, TestDev())
             r.waitUntil("接続のイベントが届かない") { r.drain().contains("peripheral\t$OTHER\n") }
             r.m.devices.detach(OTHER)

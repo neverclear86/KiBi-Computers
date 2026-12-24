@@ -384,7 +384,7 @@ class FuelAccountTest {
             release.countDown()
             eventually { m.stateOf(b).isTerminal }
             assertEquals(100, m.lock.withLockValue { m.kernel.fuel }, "100 + min(30, 0)")
-            assertEquals(permitsBefore, h.scheduler.permits.availablePermits())
+            eventuallyEquals(permitsBefore) { h.scheduler.permits.availablePermits() }
         }
     }
 

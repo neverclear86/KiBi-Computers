@@ -52,7 +52,7 @@ import pro.ikili.kibicomputers.core.persist.RestoreSource
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -413,8 +413,8 @@ class DeviceEventTest {
             }
 
             val m = h.machine(fuelPerTick = 10_000_000)
-            val outcomes = Collections.synchronizedList(ArrayList<RestoreOutcome>())
-            val errors = Collections.synchronizedList(ArrayList<Throwable>())
+            val outcomes = CopyOnWriteArrayList<RestoreOutcome>()
+            val errors = CopyOnWriteArrayList<Throwable>()
             val listener = RestoreListener { machine, outcome, _ ->
                 try {
                     // ComputerCase.startRestore と同じく、受け手の中でつなぎ直す（b はもうない）

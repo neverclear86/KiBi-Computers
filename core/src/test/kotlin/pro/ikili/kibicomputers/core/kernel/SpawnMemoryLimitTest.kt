@@ -27,6 +27,7 @@ import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.runtime.endive.WrittenPagesMemory
 import pro.ikili.kibicomputers.core.runtime.validation.ModuleLimits
 import java.time.Duration
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicReference
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
@@ -257,7 +258,7 @@ class SpawnMemoryLimitTest {
         harness(totalBytes = page).use { h ->
             val host = ConsoleRecorder()
             val m = h.machine(host = host, memoryBytes = 16 * page)
-            val results = java.util.Collections.synchronizedList(mutableListOf<Int>())
+            val results = CopyOnWriteArrayList<Int>()
             val pid = m.spawnNamed(
                 h.program(FakeModule.builder().fuelMetered().memory(1).build()),
                 TestDriver(ProcessKind.BLOCKING) { ctx ->
@@ -289,7 +290,7 @@ class SpawnMemoryLimitTest {
         harness(totalBytes = page).use { h ->
             val host = ConsoleRecorder()
             val m = h.machine(host = host, memoryBytes = 16 * page)
-            val results = java.util.Collections.synchronizedList(mutableListOf<Any>())
+            val results = CopyOnWriteArrayList<Any>()
             val pid = m.spawnNamed(
                 h.program(FakeModule.builder().fuelMetered().memory(1).build()),
                 TestDriver(ProcessKind.BLOCKING) { ctx ->

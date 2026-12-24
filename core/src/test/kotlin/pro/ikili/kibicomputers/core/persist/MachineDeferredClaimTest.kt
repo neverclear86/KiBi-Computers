@@ -13,8 +13,8 @@ import org.junit.jupiter.api.io.TempDir
 import pro.ikili.kibicomputers.core.kernel.joinOrFail
 import java.nio.file.Files
 import java.nio.file.Path
-import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -46,7 +46,7 @@ class MachineDeferredClaimTest {
         // 持ち主: 0〜3 は at(0)、4・5 は at(1)
         for ((i, id) in ids.withIndex()) writeOwner(id, OwnerRecord(if (i == 3) 5 else 0, at(if (i >= 4) 1 else 0)))
         val store = MachineSaveStore(dir, MachineIdIndex())
-        val opened = Collections.synchronizedList(ArrayList<UUID>())
+        val opened = CopyOnWriteArrayList<UUID>()
         val stuck = CountDownLatch(1)
         val release = CountDownLatch(1)
         // 2 件目を開いたところで止める（1 件目の結果はもう入っている）

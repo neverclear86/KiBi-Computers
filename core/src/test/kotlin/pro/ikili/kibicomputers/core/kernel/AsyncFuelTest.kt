@@ -1146,7 +1146,7 @@ class AsyncFuelTest {
                 m.stateOf(pid).isTerminal
             }
             assertEquals(ProcessState.EXITED, m.stateOf(pid), "${m.rt(pid).lastError}")
-            assertEquals(0, h.scheduler.blockingProcesses)
+            h.assertNoThreadHolds()
         }
     }
 

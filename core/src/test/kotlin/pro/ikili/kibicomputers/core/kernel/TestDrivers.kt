@@ -33,6 +33,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmRuntime
 import pro.ikili.kibicomputers.core.runtime.validation.ModuleLimits
 import pro.ikili.kibicomputers.core.runtime.validation.ValidationWatchdog
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Future
@@ -205,7 +206,7 @@ internal class Harness(
     }
 
     /** 通知の記録（tick() の中で配られたもの） */
-    val events: MutableList<Pair<Long, MachineState>> = java.util.Collections.synchronizedList(ArrayList())
+    val events: MutableList<Pair<Long, MachineState>> = CopyOnWriteArrayList()
 
     fun machine(
         fuelPerTick: Long = 100,
@@ -349,6 +350,27 @@ internal fun eventuallyDescribe(timeoutMillis: Long = 5_000, describe: () -> Str
         failOnInterrupt(describe) { Thread.sleep(1) }
     }
 }
+
+/**
+ * [m] のカーネルロックの中で呼んだ [check] が true を返すまで待つ。[step]（`tick` など）は、待つ間にロックの外で回す。
+ *
+ * 見た状態に頼る確かめ・操作は、[check] の中（見たのと同じロックの区間）で行う。ロックを放してから確かめ直すと、間に状態が
+ * 変わることがある（#1365。`docs/design/test-order.md` の形 B）
+ */
+internal fun eventuallyLocked(m: Machine, describe: () -> String, step: () -> Unit = {}, check: () -> Boolean) =
+    eventuallyDescribe(60_000, describe) {
+        val done = m.lock.withLockValue(check)
+        if (!done) step()
+        done
+    }
+
+/**
+ * [actual] が [expected] になるまで待つ。許可・CPU・スレッドの枠のように、状態が変わった後に別のスレッドが返すものは、状態を見た
+ * 直後にはまだ返っていないことがある（#1163。`docs/design/test-order.md` の形 D）。戻らない（漏れた）ときは、[eventually] と同じく
+ * 保険のタイムアウトで落ち、今の値を出す。「余分に返さない」の確かめには使わない（一度でも [expected] になれば通るため）
+ */
+internal fun <T> eventuallyEquals(expected: T, message: String = "値がそろわない", actual: () -> T) =
+    eventuallyDescribe(5_000, { "$message: $expected を待っているが ${actual()}" }) { actual() == expected }
 
 /** 待ちが遅れたことを報告する行の頭（#916）。core の `test` タスクが、この頭の行を Gradle のコンソール（CI のログ）に写す */
 internal const val SLOW_WAIT_MARKER = "#916 遅れ"

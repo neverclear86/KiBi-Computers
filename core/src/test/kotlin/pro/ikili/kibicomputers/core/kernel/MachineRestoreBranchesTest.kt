@@ -63,8 +63,8 @@ import pro.ikili.kibicomputers.core.runtime.validation.ModuleLimits
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -98,12 +98,12 @@ class MachineRestoreBranchesTest {
 
     /** 終わりの知らせの記録（受け手の中の確かめは [errors] に取る。受け手の例外はマシンが捨てる） */
     private class Finished {
-        val outcomes: MutableList<Pair<RestoreOutcome, ColdBootCause?>> = Collections.synchronizedList(ArrayList())
+        val outcomes: MutableList<Pair<RestoreOutcome, ColdBootCause?>> = CopyOnWriteArrayList()
 
         @Volatile
         var onFinished: ((Machine, RestoreOutcome) -> Unit)? = null
 
-        val errors: MutableList<Throwable> = Collections.synchronizedList(ArrayList())
+        val errors: MutableList<Throwable> = CopyOnWriteArrayList()
 
         val listener = RestoreListener { m, outcome, cause ->
             try {
@@ -860,7 +860,7 @@ class MachineRestoreBranchesTest {
         val store = newStore()
         val disk = dir.resolve("disk")
         // 取り消された前段を冷えた起動に流すと、復元の WARNING（「戻せないので冷えた起動にする」）が残る。restoreFellBack は取り消しなら何もしないので、これだけが差になる
-        val warnings = Collections.synchronizedList(ArrayList<String>())
+        val warnings = CopyOnWriteArrayList<String>()
         val restoreLog = java.util.logging.Logger.getLogger("kibicomputers.restore")
         val logHandler = object : java.util.logging.Handler() {
             override fun publish(record: java.util.logging.LogRecord) {
@@ -1110,7 +1110,7 @@ class MachineRestoreBranchesTest {
             // 根は開けるが、2つ目のディスク data は開けない（抜かれた）
             val root = CountingDisk()
             h.scheduler.hooks.bootVolumes = BootVolumeOpener { id -> if (id == "root") BootVolume(root, readOnly = false) else null }
-            val events = Collections.synchronizedList(ArrayList<Pair<String, List<EventValue>>>())
+            val events = CopyOnWriteArrayList<Pair<String, List<EventValue>>>()
             var queue: EventQueue? = null
             h.scheduler.hooks.duringRestoreInstall = { m ->
                 m.kernel.events.ensureCapacity(m.kernel.objects)

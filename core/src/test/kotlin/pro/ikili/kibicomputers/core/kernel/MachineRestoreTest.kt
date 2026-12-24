@@ -59,7 +59,7 @@ import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.runtime.endive.WrittenPagesMemory
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -82,13 +82,13 @@ class MachineRestoreTest {
 
     /** 終わりの知らせの記録 */
     private class Finished {
-        val outcomes: MutableList<Triple<Machine, RestoreOutcome, ColdBootCause?>> = Collections.synchronizedList(ArrayList())
+        val outcomes: MutableList<Triple<Machine, RestoreOutcome, ColdBootCause?>> = CopyOnWriteArrayList()
 
         @Volatile
         var onFinished: ((Machine, RestoreOutcome) -> Unit)? = null
 
         /** 受け手の中で失敗した確かめ（受け手の例外はマシンが捨てるので、ここに取っておく） */
-        val errors: MutableList<Throwable> = Collections.synchronizedList(ArrayList())
+        val errors: MutableList<Throwable> = CopyOnWriteArrayList()
 
         val listener = RestoreListener { m, outcome, cause ->
             try {
@@ -1111,7 +1111,7 @@ class MachineRestoreTest {
     /** 戻したマシンで電源の求めを確かめる接続層（#306）。再起動の求めでは、既定の実装（`boot(lastBootConfig)`）に任せる */
     private class PowerHost : MachineHost {
         val reboots = AtomicInteger()
-        val failures: MutableList<BootFailure> = Collections.synchronizedList(ArrayList())
+        val failures: MutableList<BootFailure> = CopyOnWriteArrayList()
 
         /** 再起動の求めを受けたときの [Machine.lastBootConfig] */
         @Volatile

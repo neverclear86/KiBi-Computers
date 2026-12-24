@@ -16,7 +16,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicReference
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
@@ -74,8 +74,8 @@ class ShebangExecTest {
     /** 偽のインタプリタ（`/bin/interp`）と、それが受け取った argv を記録するドライバー */
     private inner class Recorded(h: Harness, m: Machine) {
         val bytes = "fake-interpreter".toByteArray()
-        val argvs: MutableList<List<String>> = Collections.synchronizedList(ArrayList())
-        val programs: MutableList<ModuleHash> = Collections.synchronizedList(ArrayList())
+        val argvs: MutableList<List<String>> = CopyOnWriteArrayList()
+        val programs: MutableList<ModuleHash> = CopyOnWriteArrayList()
         val drivers = ProcessDriverFactory { program ->
             programs += program.hash
             TestDriver(ProcessKind.BLOCKING) { ctx ->

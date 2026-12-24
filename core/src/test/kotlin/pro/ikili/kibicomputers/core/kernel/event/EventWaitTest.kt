@@ -32,6 +32,7 @@ import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import pro.ikili.kibicomputers.core.kernel.withLockValue
 import java.time.Duration
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
@@ -156,7 +157,7 @@ class EventWaitTest {
             val stream = m.lock.withLockValue { ByteStream(16).also { m.kernel.objects.add(it) } }
             val streamKey = WaitKey(stream.id, WaitCondition.READABLE)
             val handle = AtomicInteger(-1)
-            val readyLog = java.util.Collections.synchronizedList(ArrayList<List<WaitKey>>())
+            val readyLog = CopyOnWriteArrayList<List<WaitKey>>()
             val driver = TestDriver(
                 ProcessKind.WAIT_POINT,
                 onResume = { ctx, ready ->
@@ -279,7 +280,7 @@ class EventWaitTest {
     fun `capacityが範囲外ならINVAL、fd表が満杯ならMFILEで、索引にもオブジェクト表にも残らない`() = timeout(limit) {
         Harness().use { h ->
             val m = h.machine()
-            val errors = java.util.Collections.synchronizedList(ArrayList<Errno>())
+            val errors = CopyOnWriteArrayList<Errno>()
             val counts = AtomicReference<Pair<Int, Int>>()
             val pid = m.spawnTest(
                 h.program(emptyModule()),
@@ -309,7 +310,7 @@ class EventWaitTest {
     fun `イベントキューでないハンドルはBADF、maxが1未満はINVAL、fdへのreadはINVALでwriteはBADF`() = timeout(limit) {
         Harness().use { h ->
             val m = h.machine()
-            val results = java.util.Collections.synchronizedList(ArrayList<Any>())
+            val results = CopyOnWriteArrayList<Any>()
             val pid = m.spawnTest(
                 h.program(emptyModule()),
                 TestDriver(ProcessKind.WAIT_POINT) { ctx ->

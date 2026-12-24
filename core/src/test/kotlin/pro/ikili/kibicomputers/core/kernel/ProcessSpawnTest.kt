@@ -27,7 +27,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicReference
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
@@ -201,8 +201,8 @@ class ProcessSpawnTest {
             val bytes = "fake-exec-hello".toByteArray()
             h.runtime.define(bytes, emptyModule())
             m.writeFile("/bin/hello", bytes)
-            val programs = Collections.synchronizedList(ArrayList<ModuleHash>())
-            val seen = Collections.synchronizedList(ArrayList<Seen>())
+            val programs = CopyOnWriteArrayList<ModuleHash>()
+            val seen = CopyOnWriteArrayList<Seen>()
             val drivers = ProcessDriverFactory { program ->
                 programs += program.hash
                 TestDriver(ProcessKind.BLOCKING) { ctx ->
@@ -257,7 +257,7 @@ class ProcessSpawnTest {
             val m = h.machine()
             val program = h.program(emptyModule())
             val kids = AtomicReference<List<Int>>()
-            val childSeen = Collections.synchronizedList(ArrayList<Seen>())
+            val childSeen = CopyOnWriteArrayList<Seen>()
             val childDriver = {
                 TestDriver(ProcessKind.WAIT_POINT) { ctx ->
                     childSeen += ctx.seen()
@@ -290,7 +290,7 @@ class ProcessSpawnTest {
             val m = h.machine()
             m.mountRoot("/a", "/a/b")
             m.writeFile("/a/f", byteArrayOf(1))
-            val results = Collections.synchronizedList(ArrayList<Any>())
+            val results = CopyOnWriteArrayList<Any>()
             val pid = m.spawn(h.program(emptyModule()), TestDriver(ProcessKind.BLOCKING) { ctx ->
                 ctx.changeDirectory("/a")
                 results += ctx.cwd.toString()

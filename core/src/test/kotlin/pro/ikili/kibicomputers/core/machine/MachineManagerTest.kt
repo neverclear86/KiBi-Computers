@@ -23,7 +23,7 @@ import pro.ikili.kibicomputers.core.kernel.spawnTest
 import pro.ikili.kibicomputers.core.kernel.spinForever
 import pro.ikili.kibicomputers.core.kernel.stateOf
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /** サーバー側のマシン管理（#120）: 一覧・生成・破棄・tick・例外の扱い */
@@ -32,8 +32,8 @@ class MachineManagerTest {
     private val config = MachineConfig.builder().fuelPerTick(100).build()
 
     private class Errors : MachineErrorListener {
-        val messages: MutableList<String> = Collections.synchronizedList(ArrayList())
-        val errors: MutableList<Throwable> = Collections.synchronizedList(ArrayList())
+        val messages: MutableList<String> = CopyOnWriteArrayList()
+        val errors: MutableList<Throwable> = CopyOnWriteArrayList()
 
         override fun onError(message: String, error: Throwable) {
             messages += message
@@ -42,7 +42,7 @@ class MachineManagerTest {
     }
 
     private class Recording : MachineHost {
-        val log: MutableList<String> = Collections.synchronizedList(ArrayList())
+        val log: MutableList<String> = CopyOnWriteArrayList()
 
         override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) {
             log += "state:$state"
@@ -126,7 +126,7 @@ class MachineManagerTest {
         Harness().use { h ->
             val errors = Errors()
             val manager = h.manager(errors)
-            val log = Collections.synchronizedList(ArrayList<String>())
+            val log = CopyOnWriteArrayList<String>()
             val host = object : MachineHost {
                 override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) = Unit
 

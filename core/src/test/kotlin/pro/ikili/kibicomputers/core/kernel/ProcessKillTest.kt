@@ -16,7 +16,7 @@ import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.kernel.process.ReapResult
 import pro.ikili.kibicomputers.core.kernel.process.StepResult
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -54,7 +54,7 @@ class ProcessKillTest {
             m.fillFuel()
             val program = h.program(emptyModule())
             val go = Gate(m)
-            val results = Collections.synchronizedList(ArrayList<ReapResult>())
+            val results = CopyOnWriteArrayList<ReapResult>()
             val parent = m.spawnTest(program, doing { ctx ->
                 ctx.block(listOf(go.key))
                 while (true) {

@@ -9,7 +9,8 @@ import org.junit.jupiter.api.Test
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import java.nio.file.Paths
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.atomic.AtomicReference
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
@@ -20,8 +21,8 @@ class HostBoundaryTest {
 
     /** 通知を起きた順に文字列で記録する */
     private class RecordingHost : MachineHost {
-        val log: MutableList<String> = Collections.synchronizedList(ArrayList())
-        val threads: MutableSet<Thread> = Collections.synchronizedSet(HashSet())
+        val log: MutableList<String> = CopyOnWriteArrayList()
+        val threads: MutableSet<Thread> = ConcurrentHashMap.newKeySet()
         val console = java.io.ByteArrayOutputStream()
 
         override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) {
@@ -180,7 +181,7 @@ class HostBoundaryTest {
     @Test
     fun `接続層の例外は後の通知とほかのマシンに伝わらない`() = timeout(limit) {
         Harness().use { h ->
-            val log = Collections.synchronizedList(ArrayList<String>())
+            val log = CopyOnWriteArrayList<String>()
             val bad = h.machine(host = object : MachineHost {
                 override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) {
                     log += "bad-state"
@@ -232,7 +233,7 @@ class HostBoundaryTest {
     fun `1 tickに実行するホスト呼び出しは上限まで、残りは出した順に次のtickへ`() = timeout(limit) {
         Harness().use { h ->
             val m = h.machine(maxHostCallsPerTick = 2)
-            val order = Collections.synchronizedList(ArrayList<Int>())
+            val order = CopyOnWriteArrayList<Int>()
             val futures = (1..5).map { i -> m.submitHostCall(0) { order += i; i * 10 } }
             assertEquals(5, m.pendingHostCalls)
             h.scheduler.tick()
@@ -292,7 +293,7 @@ class HostBoundaryTest {
             m.awaitTerminationOrFail()
             assertEquals(ProcessState.KILLED, m.stateOf(pid))
             assertEquals(0, m.pendingHostCalls)
-            assertEquals(h.scheduler.config.maxConcurrentMachines, h.scheduler.permits.availablePermits())
+            eventuallyEquals(h.scheduler.config.maxConcurrentMachines) { h.scheduler.permits.availablePermits() }
         }
     }
 }

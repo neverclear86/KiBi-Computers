@@ -45,7 +45,7 @@ import pro.ikili.kibicomputers.core.wasi.p1.WasiP1Kibi
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -70,10 +70,10 @@ class BootTest {
 
     /** 通知を起きた順に記録する接続層 */
     private class Recorder : MachineHost {
-        val log: MutableList<String> = Collections.synchronizedList(ArrayList())
+        val log: MutableList<String> = CopyOnWriteArrayList()
         val console = StringBuffer()
         val reboots = AtomicInteger()
-        val failures: MutableList<BootFailure> = Collections.synchronizedList(ArrayList())
+        val failures: MutableList<BootFailure> = CopyOnWriteArrayList()
 
         override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) {
             log += "state:$state"
@@ -96,7 +96,7 @@ class BootTest {
             super.onRebootRequested(machine)
         }
 
-        fun states(): List<String> = synchronized(log) { log.filter { it.startsWith("state:") } }
+        fun states(): List<String> = log.filter { it.startsWith("state:") }
     }
 
     /** ディスクの識別子 → メモリのファイルシステム */
@@ -720,7 +720,7 @@ class BootTest {
         assertEquals(emptyList<Int>(), pids())
         assertEquals(emptyList<Pair<String, String>>(), mounts())
         assertEquals(0, m.lock.withLockValue { m.kernel.initPid })
-        assertEquals(0, h.scheduler.blockingProcesses)
+        h.assertNoThreadHolds()
         assertTrue(m.lock.withLockValue { m.runtimes.isEmpty() })
         // pid 1 の ProcessObject と preopen（ROOT_PREOPEN）の OpenFile も残らない。ディレクトリの OpenFile は
         // ファイルシステムに開いたことを知らせないので、漏れてもマウントの取り外しでは見つからない
@@ -747,7 +747,7 @@ class BootTest {
                 if (s == stage && ++seen == nth) throw IllegalStateException("テストの失敗 $stage#$nth")
             }
             assertTrue(m.boot(bootDisks("d")), "$stage#$nth")
-            tickUntil("$stage#$nth: 失敗が届かない") { synchronized(host.log) { host.log.count { it.startsWith("bootFailed:") } } == i + 1 }
+            tickUntil("$stage#$nth: 失敗が届かない") { host.log.count { it.startsWith("bootFailed:") } == i + 1 }
             h.scheduler.hooks.atSpawnStage = null
             assertEquals(nth, seen, "$stage#$nth: その段まで進んだ")
             assertEquals(MachineState.STOPPED, m.state, "$stage#$nth")
