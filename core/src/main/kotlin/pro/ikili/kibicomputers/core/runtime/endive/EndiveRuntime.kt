@@ -1165,7 +1165,7 @@ public class EndiveRuntime internal constructor(
 }
 
 /** メモリ・テーブルの上限のせいで作れない（#39・#361）。Endive の中を通す間だけ使い、[WasmLinkException] にして投げ直す。 */
-private class MemoryLimitFailure(message: String) : RuntimeException(message, null, false, false)
+internal class MemoryLimitFailure(message: String) : RuntimeException(message, null, false, false)
 
 /**
  * `grow` を [budget] で数える Endive のメモリ（#39）。ほかの操作は [inner] にそのまま渡す。
@@ -1499,7 +1499,7 @@ internal fun createMemory(limits: MemoryLimits, config: WasmInstanceConfig, crea
         throw MemoryLimitFailure("メモリの最初のページ数 $initial が上限 $max を超える")
     }
     if (config.writtenMemory) {
-        // #407: ページ数は数えず、初めて書き込んだ 4 KiB の区画を数える。共有メモリは書き込みを数えられないので作らない
+        // #407: ページ数は数えず、初期データ（#1265）と初めて書き込んだ 4 KiB の区画を数える。共有メモリは書き込みを数えられないので作らない
         if (limits.shared()) throw MemoryLimitFailure("共有メモリは使えない")
         // 区画の表の最初の分は作るときに数える（#753）。断られたら作らない（何も数えていない）
         val memory = try {
@@ -1558,11 +1558,11 @@ internal fun committedPages(memory: WasmMemory): Int {
     return (lazy as? LazyMemory)?.committedPages ?: memory.pages
 }
 
-/** [memory] のうち、書き換えた（RAM として数えた）4 KiB の区画の数（#407。テスト用）。区画で数えるメモリでなければ `-1` */
+/** [memory] のうち、書き換えた 4 KiB の区画の数（ROM の区画は入らない。#407。テスト用）。区画で数えるメモリでなければ `-1` */
 internal fun writtenChunks(memory: WasmMemory): Int =
     ((memory as? EndiveWasmMemory)?.raw as? WrittenPagesMemory)?.writtenChunks ?: -1
 
-/** [memory] のうち、データセグメントで書いた（数えない）ROM の区画の数（#407。テスト用）。区画で数えるメモリでなければ `-1` */
+/** [memory] のうち、データセグメントで書いて、まだ書き換えていない ROM の区画の数（RAM として数える。#407・#1265。テスト用）。区画で数えるメモリでなければ `-1` */
 internal fun romChunks(memory: WasmMemory): Int =
     ((memory as? EndiveWasmMemory)?.raw as? WrittenPagesMemory)?.romChunks ?: -1
 
