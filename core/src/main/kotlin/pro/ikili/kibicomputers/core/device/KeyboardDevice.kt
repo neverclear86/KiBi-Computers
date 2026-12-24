@@ -43,8 +43,8 @@ public class KeyboardDevice : Device {
     }
 
     /**
-     * キーボードの入力 [event] を、マシンのコンソールに流す。キー入力のエコーは、入力の直後にここで画面に書く
-     * （書くプロセスがいないので。打った量だけなので軽い。#355）。
+     * キーボードの入力 [event] を、マシンのコンソールに流す。ここでは TTY に入れるだけで、画面には書かない。エコーは TTY の出力に
+     * たまり、次の tick にマシンが画面のデバイスに配る（1 tick のセルの上限 #357 が効き、表示デバイスのロックを待たない。#1270）。
      *
      * 貼り付けと文字の入力は、文字の境目で分けて入れてよい入力として渡す（TTY に入りきらなければ待たせる。#609）。
      *
@@ -67,9 +67,7 @@ public class KeyboardDevice : Device {
         val bytes = TerminalKeyEncoder.encode(event)
         if (bytes.isEmpty()) return 0
         val splittable = event is KeyboardEvent.Paste || event is KeyboardEvent.Text
-        val accepted = m.offerConsoleInput(bytes, splittable = splittable)
-        m.pumpConsole()
-        return accepted
+        return m.offerConsoleInput(bytes, splittable = splittable)
     }
 
     override fun toString(): String = "KeyboardDevice($machine)"
