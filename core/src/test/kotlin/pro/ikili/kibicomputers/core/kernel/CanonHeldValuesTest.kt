@@ -101,6 +101,40 @@ class CanonHeldValuesTest {
         """,
     )
 
+    /**
+     * コンポーネント A が B の `f(v: list<u8>) -> list<u8>` に 200,000 バイトを [calls] 回渡して受け取り、正常に終わる。
+     * 1 回の呼び出しで、引数と結果の分をそれぞれ 196,608 バイト予約する
+     */
+    private fun repeated(calls: Int): ByteArray = command(
+        """
+          (component ${d}B
+            (core module ${d}m
+              (memory (export "mem") 40)
+              (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1048576))
+              (func (export "f") (param i32 i32) (result i32)
+                (i32.store (i32.const 8) (local.get 0))
+                (i32.store (i32.const 12) (local.get 1))
+                (i32.const 8)))
+            (core instance ${d}i (instantiate ${d}m))
+            (func (export "f") (param "v" (list u8)) (result (list u8))
+              (canon lift (core func ${d}i "f") (memory ${d}i "mem") (realloc (func ${d}i "realloc")))))
+          (instance ${d}b (instantiate ${d}B))
+          (core module ${d}libc (memory (export "mem") 40)
+            (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1048576)))
+          (core instance ${d}lc (instantiate ${d}libc))
+          (core func ${d}f_lower (canon lower (func ${d}b "f") (memory ${d}lc "mem") (realloc (func ${d}lc "realloc"))))
+          (core instance ${d}fe (export "f" (func ${d}f_lower)))
+          (core module ${d}main (import "b" "f" (func ${d}f (param i32 i32 i32)))
+            (func (export "run") (result i32) (local i32)
+              (local.set 0 (i32.const $calls))
+              (loop ${d}l
+                (call ${d}f (i32.const 0) (i32.const 200000) (i32.const 16))
+                (br_if ${d}l (local.tee 0 (i32.sub (local.get 0) (i32.const 1)))))
+              (i32.const 0)))
+          (core instance ${d}o (instantiate ${d}main (with "b" (instance ${d}fe))))
+        """,
+    )
+
     private fun exec(m: Machine, wasm: ByteArray): Int {
         m.vfs.mount(VfsPath.ROOT, TestMemoryFileSystem(), readOnly = false, source = "test:root")
         val f = m.vfs.open(VfsPath.parse("/x"), OpenOptions(read = true, write = true, create = true, truncate = true))
@@ -169,6 +203,25 @@ class CanonHeldValuesTest {
 
     @Test
     fun `大きな乱数の結果は、RAM 1 MiB の台では断られる`() = assertRefused(hostResult())
+
+    @Test
+    fun `正常に済んだ呼び出しの分は、プロセスが生きている間に勘定へ返る`() = timeout(limit) {
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            // 返らなければ、数回の呼び出しで予約が積み上がって RAM の上限を超える（finishLocked の保険は終わった後にしか効かない）
+            val m = h.machine(fuelPerTick = 1_000_000, memoryBytes = 2L shl 20)
+            val pid = exec(m, repeated(30))
+            val rt = m.rt(pid)
+            eventuallyDescribe(60_000, { "終わらない: ${rt.process.state}、勘定 ${m.memoryAccount.usedBytes}" }) {
+                h.scheduler.tick()
+                rt.process.state.isTerminal
+            }
+            m.lock.withLockValue {
+                assertEquals(ProcessState.EXITED, rt.process.state, "${rt.lastError}")
+                assertEquals(0, rt.process.exitCode)
+                assertEquals(0L, m.memoryAccount.usedBytes, "終わった後に勘定が残った")
+            }
+        }
+    }
 
     @Test
     fun `realloc が戻らない間は引数の分を勘定に載せ、kill で戻る`() =

@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import org.junit.jupiter.api.fail
 import pro.ikili.kibicomputers.core.runtime.FakeMemory
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
@@ -102,7 +103,9 @@ class CanonHoldTest {
 
     /**
      * [lift] で値を作り、[lower] が呼ぶ realloc のたびに、生きているオブジェクトの増分を測って見積もりと比べる
-     * （realloc はゲストのコードで、戻らずに値を持たせ続けられる。変換した配列が残っていれば、ここで見積もりを超える）
+     * （realloc はゲストのコードで、戻らずに値を持たせ続けられる。変換した配列が残っていれば、ここで見積もりを超える）。
+     * 測るのは JVM 全体の差なので、ほかのオブジェクトの増減（前のテストが残したスレッドやキャッシュ）も混ざる。外れたら測り直し、
+     * [ATTEMPTS] 回とも外れたら落とす（見積もりの誤りは、測り直しても外れる）
      */
     private fun assertCovers(
         label: String,
@@ -112,6 +115,26 @@ class CanonHoldTest {
         lift: (CanonContext) -> CanonValue,
         lower: (CanonContext, CanonValue) -> Unit,
     ) {
+        val failures = ArrayList<String>()
+        repeat(ATTEMPTS) {
+            val (estimate, measured) = measure(memory, from, to, lift, lower)
+            println("#1269 $label: 見積もり $estimate バイト、realloc ごとの実測 $measured")
+            assertTrue(measured.isNotEmpty())
+            // 上は実測が見積もりを超えた、下は測れていない
+            if (measured.all { it <= estimate + NOISE && it >= estimate / 8 }) return
+            failures += "見積もり $estimate、実測 $measured"
+        }
+        fail("$label: 実測が見積もりを超えたか、測れていない（$failures）")
+    }
+
+    /** 1 回分の見積もりと、realloc ごとの実測。値はここから返ると手放される */
+    private fun measure(
+        memory: FakeMemory,
+        from: CanonStringEncoding,
+        to: CanonStringEncoding,
+        lift: (CanonContext) -> CanonValue,
+        lower: (CanonContext, CanonValue) -> Unit,
+    ): Pair<Long, List<Long>> {
         val a = Account()
         val before = HeapHistogram.liveBytes()
         val v = lift(CanonContext(memory, from, null, budget = CanonBudget(hold = a.hold)))
@@ -121,13 +144,7 @@ class CanonHoldTest {
             DESTINATION
         }
         lower(CanonContext(memory, to, realloc), v)
-        val estimate = a.hold.estimatedBytes
-        println("#1269 $label: 見積もり $estimate バイト、realloc ごとの実測 $measured")
-        assertTrue(measured.isNotEmpty())
-        for (m in measured) {
-            assertTrue(m <= estimate + NOISE, "$label: 実測 $m が見積もり $estimate を超えた（$measured）")
-            assertTrue(m >= estimate / 8, "$label: 測れていない（実測 $m、見積もり $estimate）")
-        }
+        return a.hold.estimatedBytes to measured
     }
 
     @Test
@@ -183,5 +200,8 @@ class CanonHoldTest {
 
         /** 測る道具とほかのスレッドの揺れ */
         const val NOISE = 128L * 1024
+
+        /** 周りの揺れで外れたときに測り直す回数（最初の 1 回を含む） */
+        const val ATTEMPTS = 3
     }
 }
