@@ -199,6 +199,34 @@ class FairShareWiringTest {
     }
 
     @Test
+    fun `読み込み待ちのバイト数の組の段は全体の半分で、持ち主の組を使わない組み立てでは効かない`() = timeout {
+        val values = ConfigValues.DEFAULTS
+        for ((ownerGroups, accepted) in listOf(false to 6, true to 3)) {
+            Harness(KiBiConfig.schedulerConfig(values, ModuleStore.NONE, ownerGroups)).use { h ->
+                // 全体は 600、組は 300。100 バイトずつ、台を分けて頼む
+                h.scheduler.hooks.pendingLoadBytesLimit = 600
+                val programs = h.scheduler.programs
+                val gate = CountDownLatch(1)
+                try {
+                    val futures: List<CompletableFuture<*>> = (0 until 8).map { i ->
+                        programs.load(i.toLong(), FairShareGroup.NONE, true, ByteArray(100) { i.toByte() }, true, emptySet()) {
+                            gate.await()
+                            throw WasmLoadException("held")
+                        }
+                    }
+                    val busy = futures.count { f -> f.isCompletedExceptionally && runCatching { f.get() }.exceptionOrNull()?.cause is ProgramLoadBusyException }
+                    assertEquals(8 - accepted, busy, "ownerGroups=$ownerGroups")
+                    assertEquals(accepted * 100L, programs.pendingBytes)
+                } finally {
+                    gate.countDown()
+                }
+                eventually(10_000, "ownerGroups=$ownerGroups: 読み込みが終わらない") { programs.pendingGroupCount == 0 }
+                assertEquals(0L, programs.pendingBytes)
+            }
+        }
+    }
+
+    @Test
     fun `読み込みの組ごとの上限は、0なら上限なし、1以上ならその数でProgramCacheに渡る`() = timeout {
         for ((limit, accepted) in listOf(0 to 20, 3 to 3)) {
             val config = SchedulerConfig.builder().maxConcurrentMachines(2).maxBlockingProcesses(64).compilerThreads(1).maxPendingLoadsPerGroup(limit).build()

@@ -114,6 +114,7 @@ class KiBiConfigTest {
             val scheduler = KiBiConfig.schedulerConfig(v, ModuleStore.NONE, ownerGroups = false)
             assertEquals(0, scheduler.maxConcurrentMachinesPerGroup)
             assertEquals(0, scheduler.maxPendingLoadsPerGroup)
+            assertEquals(false, scheduler.ownerGroups)
             assertEquals(0, scheduler.maxBlockingProcessesPerGroup)
             assertEquals(0, scheduler.guaranteedBlockingProcessesPerGroup)
             assertEquals(v[KiBiConfig.MAX_BUSY_THREADS], scheduler.maxBlockingProcesses)

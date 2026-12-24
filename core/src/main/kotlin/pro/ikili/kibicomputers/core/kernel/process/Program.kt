@@ -121,11 +121,22 @@ internal class Program private constructor(
     /**
      * 使っている間に持ち続ける命令の列の見積もり（バイト。#1164）。core モジュールは [WasmModule.retainedCodeBytes]、コンポーネントは
      * [ComponentProgram.retainedCodeBytes]（中の core モジュールの合計）。読み込みのスレッドで決めた値で、プロセスを作るたびに読む（O(1)。
-     * カーネルロックの中で lazy の数えを初めて動かさないように）。0 でなければ、使っている間はサーバー全体の勘定
-     * （`MachineScheduler.retainedCode`）に数える
+     * カーネルロックの中で lazy の数えを初めて動かさないように）
      */
     val retainedCodeBytes: Long = 0,
+    /**
+     * 検証を通った元のバイト列（挿入・変換の前。#1267）。サーバーの中で、読み込んだ後の元のバイト列を持つのはここだけで、モジュールの置き場
+     * （`ModuleStore`）にもここから書く。書き換えない。コンポーネントは、保存できず置き場に要らないので `null`
+     */
+    val sourceBytes: ByteArray? = null,
 ) {
+    /**
+     * 使っている間に、サーバー全体の勘定（`MachineScheduler.retainedCode`）に数えるヒープの重さ（バイト。#1164・#1267）:
+     * [retainedCodeBytes] ＋ [sourceBytes] の大きさ。同梱の WASM（[BundledModules]）は 0 で、勘定に触らない
+     */
+    val heapWeight: Long =
+        if (BundledModules.contains(moduleSource.originalHex)) 0 else retainedCodeBytes + (sourceBytes?.size ?: 0)
+
     /**
      * core モジュール（p1 のプログラム）。
      *
@@ -231,7 +242,14 @@ internal class Program private constructor(
             val module = runtime.load(copy, deadline?.remainingNanos ?: Long.MAX_VALUE, limits?.maxCompileWork ?: Long.MAX_VALUE)
             val hash = ModuleHash.of(copy)
             val retained = module.retainedCodeBytes
-            return Program(hash, module, ModuleSource(hash.bytes(), false, emptyList(), 0, false), cacheWeight = copy.size + retained, retainedCodeBytes = retained)
+            return Program(
+                hash,
+                module,
+                ModuleSource(hash.bytes(), false, emptyList(), 0, false),
+                cacheWeight = copy.size + retained,
+                retainedCodeBytes = retained,
+                sourceBytes = copy,
+            )
         }
 
         /**
@@ -249,7 +267,8 @@ internal class Program private constructor(
          * 関数の本体を書き換えずに待機点型として読み込む（#384）。
          * 変換は2段で試す（#339。[Instrumentation]）: 燃料切れも待ち点にする（段1。[fuelYield]）→ 断られたら入力待ちだけの待ち点（段2）→
          * それも断られたら上のとおり断る（理由は段2のもの）。段2に落ちたら、段1を断った理由をログに出す（[FuelYieldRejectionLog]）。
-         * 予約した名前（`kibi.async_push` など）を使っている WASM も [WasmLoadException] で断る
+         * 予約した名前（`kibi.async_push` など）を使っている WASM も [WasmLoadException] で断る。
+         * [bytes] は写さずに [sourceBytes] として持つので、呼んだ後に書き換えない（#1267）
          */
         @Throws(WasmLoadException::class)
         fun loadMetered(runtime: WasmRuntime, bytes: ByteArray, limits: ModuleLimits? = null, waitImports: Set<String> = emptySet()): Program {
@@ -295,6 +314,7 @@ internal class Program private constructor(
                 applied.fuelYieldRejection,
                 cacheWeight = bytes.size + retained,
                 retainedCodeBytes = retained,
+                sourceBytes = bytes,
             )
         }
 

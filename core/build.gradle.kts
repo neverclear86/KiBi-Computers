@@ -1,6 +1,8 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jetbrains.kotlin.gradle.dsl.KotlinVersion
+import java.security.MessageDigest
 import java.util.Properties
+import java.util.zip.ZipFile
 
 // Minecraft に依存しないコア。1.20.1（Java 17）でも動かすため Java 17 をターゲットにする。
 plugins {
@@ -776,4 +778,35 @@ val zipOsImage = tasks.register<Zip>("zipOsImage") {
 }
 sourceSets.main {
     resources.srcDir(files(layout.buildDirectory.dir("generated/images/os")) { builtBy(zipOsImage) })
+}
+
+// 同梱の WASM（イメージ os・testboot の中のプログラムと lua.wasm）の SHA-256 の一覧（#1267）。core のリソース
+// `/kibicomputers/bundled-modules.txt`（16進小文字を並べ替えて 1 行に 1 つ）にし、`BundledModules` が読む。
+// 名前を手で並べず、できたイメージの中の `\0asm` で始まるファイルを全部拾うので、プログラムを足しても直さなくてよい
+val bundledModuleHashes = tasks.register("bundledModuleHashes") {
+    description = "Lists the SHA-256 of every bundled WebAssembly module."
+    val images = files(zipOsImage, zipTestbootImage)
+    val modules = files(compileLua.flatMap { it.outputDir }).asFileTree
+    val out = layout.buildDirectory.file("generated/bundled-modules/kibicomputers/bundled-modules.txt")
+    inputs.files(images).withPathSensitivity(PathSensitivity.NONE)
+    inputs.files(modules).withPathSensitivity(PathSensitivity.NONE)
+    outputs.file(out)
+    doLast {
+        val hashes = sortedSetOf<String>()
+        fun add(bytes: ByteArray) {
+            if (bytes.size < 4 || !bytes.copyOf(4).contentEquals(byteArrayOf(0, 0x61, 0x73, 0x6d))) return
+            hashes += MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        }
+        for (image in images) {
+            ZipFile(image).use { zip ->
+                for (entry in zip.entries()) if (!entry.isDirectory) add(zip.getInputStream(entry).use { it.readBytes() })
+            }
+        }
+        for (module in modules) add(module.readBytes())
+        check(hashes.isNotEmpty()) { "同梱の WASM が見つからない" }
+        out.get().asFile.writeText(hashes.joinToString("\n", postfix = "\n"))
+    }
+}
+sourceSets.main {
+    resources.srcDir(files(layout.buildDirectory.dir("generated/bundled-modules")) { builtBy(bundledModuleHashes) })
 }

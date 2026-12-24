@@ -35,8 +35,8 @@ internal class ProcessRuntime(
     val driver: ProcessDriver get() = checkNotNull(driverRef) { "命令の列を手放した後のプロセスの driver を読んだ（pid ${process.pid}）" }
 
     /**
-     * 勘定に数えていない（[retainedCodeCharged] が立っていない）重い [Program]（[Program.retainedCodeBytes] が正）を持ったまま、
-     * 終わったプロセス（断られた子、最初のインスタンスを作る前に kill された子）が、ゾンビとして表に残る間、命令の列を生かし続けないよう、
+     * 勘定に数えていない（[retainedCodeCharged] が立っていない）[Program]（[Program.heapWeight] が正。同梱の WASM のほかはすべて）を持ったまま、
+     * 終わったプロセス（断られた子、最初のインスタンスを作る前に kill された子）が、ゾンビとして表に残る間、命令の列と元のバイト列を生かし続けないよう、
      * [program] とドライバー（これも同じモジュールを持つ）への参照を切る（#1164）。終わった後のプロセスは、どちらも読まない。
      * 勘定に数えているものは、返すまで持ち続けるのでこれを呼ばない。カーネルロックの中、終わりの片付けの最後で呼ぶ
      */
@@ -288,7 +288,7 @@ internal class ProcessRuntime(
     var instantiateRefusedMemory: Boolean = false
 
     /**
-     * [program] の命令の列（[Program.retainedCodeBytes]）を、サーバー全体の勘定（`MachineScheduler.retainedCode`）に数えている（#1164）。
+     * [program] のヒープの重さ（[Program.heapWeight]）を、サーバー全体の勘定（`MachineScheduler.retainedCode`）に数えている（#1164）。
      * 最初のインスタンスを作る前に立て、プロセスがゾンビを含めてマシンの表（`Machine.runtimes`）から外れるとき（刈り取り・次の起動・
      * マシンの close）か、表に入らずに捨てる復元のとき（`PreparedRestore.discard`）に、`compareAndSet` で 1 回だけ下ろして返す
      * （勘定に数えたゾンビは [program] を持ち続けるので、終わったときには返さない。数えていない重いものは終わりで [dropCode] が参照を切る）
@@ -296,7 +296,7 @@ internal class ProcessRuntime(
     val retainedCodeCharged: AtomicBoolean = AtomicBoolean()
 
     /**
-     * 最初のインスタンスを作る前に、命令の列のサーバー全体の上限（#1164）で断られた。この後の [pro.ikili.kibicomputers.core.runtime.WasmLinkException] の
+     * 最初のインスタンスを作る前に、使用中のプログラムの上限（#1164）で断られた（init と復元は断らない。#1267）。この後の [pro.ikili.kibicomputers.core.runtime.WasmLinkException] の
      * 異常終了は、どの上限に当たったかを書いたメモリ不足にする
      */
     @Volatile
