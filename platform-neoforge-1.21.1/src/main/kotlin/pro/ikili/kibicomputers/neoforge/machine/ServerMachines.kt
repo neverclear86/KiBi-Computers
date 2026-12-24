@@ -221,7 +221,7 @@ object ServerMachines {
 
     /** 復元の順番待ち（#85）。メインスレッドだけで使う */
     // ログに出す台の書き方: ディメンション・位置・ID（ブロックエンティティの toString は位置を含まない。#785）
-    private val restoreQueue = RestoreQueue<CaseBlockEntity> { be ->
+    private val restoreQueue = RestoreQueue<CaseBlockEntity>(CaseBlockEntity::noticeWaitingForSave) { be ->
         "${be.owner ?: "位置不明"} id=${be.currentIdentity?.id ?: "なし"}"
     }
 

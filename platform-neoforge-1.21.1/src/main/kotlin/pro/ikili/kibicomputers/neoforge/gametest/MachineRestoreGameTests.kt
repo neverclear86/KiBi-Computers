@@ -4,17 +4,23 @@ import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
 import net.minecraft.gametest.framework.GameTest
 import net.minecraft.gametest.framework.GameTestHelper
+import net.minecraft.gametest.framework.GameTestInfo
+import net.minecraft.gametest.framework.GameTestListener
+import net.minecraft.gametest.framework.GameTestRunner
 import net.minecraft.gametest.framework.GameTestSequence
 import net.minecraft.nbt.CompoundTag
 import net.minecraft.server.level.FullChunkStatus
+import net.minecraft.server.level.TicketType
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.Items
+import net.minecraft.world.level.ChunkPos
 import net.minecraft.world.level.block.Blocks
 import net.neoforged.fml.ModList
 import net.neoforged.neoforge.gametest.GameTestHolder
 import net.neoforged.neoforge.gametest.PrefixGameTestTemplate
 import pro.ikili.kibicomputers.core.KiBiComputers
 import pro.ikili.kibicomputers.core.computer.CaseTier
+import pro.ikili.kibicomputers.core.computer.ComputerCase
 import pro.ikili.kibicomputers.core.computer.ComputerError
 import pro.ikili.kibicomputers.core.computer.ComputerStatus
 import pro.ikili.kibicomputers.core.computer.InstalledParts
@@ -34,12 +40,14 @@ import pro.ikili.kibicomputers.core.persist.MachineIdentity
 import pro.ikili.kibicomputers.core.persist.RestoreOutcome
 import pro.ikili.kibicomputers.neoforge.computer.CaseBlockEntity
 import pro.ikili.kibicomputers.neoforge.display.ScreenBlock
+import pro.ikili.kibicomputers.neoforge.display.ScreenBlockEntity
 import pro.ikili.kibicomputers.neoforge.input.KeyboardBlockEntity
 import pro.ikili.kibicomputers.neoforge.machine.MachineKey
 import pro.ikili.kibicomputers.neoforge.machine.ServerMachines
 import pro.ikili.kibicomputers.neoforge.machine.WorldMachineSaves
 import pro.ikili.kibicomputers.neoforge.registry.KiBiBlocks
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 /**
  * ワールド・チャンクの読み込みでの復元（#85、ADR 0085）の GameTest: 入力待ちの標準 OS を書き、ケースを置き直して同じ NBT を読ませると
@@ -785,6 +793,7 @@ object MachineRestoreGameTests {
         }
 
         val keyboard: KeyboardBlockEntity get() = level.getBlockEntity(pos.south()) as KeyboardBlockEntity
+        val screen: ScreenBlockEntity get() = level.getBlockEntity(pos.above()) as ScreenBlockEntity
 
         /** ケースのチャンクを FULL にする・FULL でなくす（強制読み込みの付け外し） */
         fun setFull(full: Boolean) = slot.setFull(full)
@@ -958,8 +967,14 @@ object MachineRestoreGameTests {
             private set
         private lateinit var wait: WallClockWait
 
-        /** 順番待ちに入って [RESTORE_HELD_MILLIS] たつまで進める。続く手順は、まだ待っていることを確かめてから走る */
-        fun hold(): GameTestSequence {
+        /** FULL に戻す直前（順番待ちに入る前）の [System.nanoTime] */
+        private var promotedAt = 0L
+
+        /** 待ちの長さの上限（FULL に戻してからの経過。順番待ちに入ったのはその後） */
+        val waitedMillis: Long get() = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - promotedAt)
+
+        /** 順番待ちに入って [millis] たつまで進める。続く手順は、まだ待っていることを確かめてから走る */
+        fun hold(millis: Long = RESTORE_HELD_MILLIS): GameTestSequence {
             helper.assertTrue(be.pressPowerButton() == ComputerStatus.RUNNING, "case should run but was ${be.computer}")
             return helper.startSequence().thenWaitUntil { assertPrompt(helper, be) }.thenExecute {
                 typeLine(helper, far.keyboard, WRITE_MARKER)
@@ -972,11 +987,12 @@ object MachineRestoreGameTests {
             }.thenExecute {
                 reserved = be.pendingSave!!.identity
                 starts = be.restoreStarts
+                promotedAt = System.nanoTime()
                 far.setFull(true)
             }.thenWaitUntil {
                 helper.assertTrue(ServerMachines.isRestoreQueued(be), "the case should wait for a restore: ${be.computer}")
             }.thenExecute {
-                wait = WallClockWait(RESTORE_HELD_MILLIS, 50)
+                wait = WallClockWait(millis, 50)
             }.thenWaitUntil {
                 // GameTest のサーバーは tick の間で待たないので、壁時計で待つ
                 helper.assertTrue(!wait.pace(), "holding the write: $wait")
@@ -997,16 +1013,31 @@ object MachineRestoreGameTests {
     /** 書き込みを止めたまま待たせる時間（壁時計。前にあった 2 秒の期限を超える長さ。#1273） */
     private const val RESTORE_HELD_MILLIS = 2_500L
 
+    /** 保存の終わりを待つ知らせ（#1351）が出るまでの待ち（`RestoreQueue` の決まり） */
+    private const val SAVE_NOTICE_MILLIS = 2_000L
+
+    /** [text] にある、保存の終わりを待つ知らせ（#1351）の行の数 */
+    private fun waitNotices(text: TextBuffer): Int = lines(text).count { ComputerCase.WAITING_FOR_SAVE_NOTICE in it }
+
     /**
      * 書き込みの終わりの待ち（#1273、ADR 0084 の規則 9）: FULL に戻ったときに、その ID の書き込みが 2 秒を超えて終わらなくても冷えた起動にせず、
-     * 書き終わったら予約した世代から戻る（`/tmp` の印が残る）。書き込みのスレッドを tick をまたいで止めるので、専用のバッチにする
+     * 書き終わったら予約した世代から戻る（`/tmp` の印が残る）。待つ間は、隣の画面に待っていることが 1 回だけ出る（#1351）。書き込みのスレッドを tick をまたいで止めるので、専用のバッチにする
      */
     @JvmStatic
     @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = BOOT_TIMEOUT_TICKS, batch = "restore_waits_for_write")
     fun waitsForTheWriteAndRestoresTheReservedGeneration(helper: GameTestHelper) {
         val held = HeldRestore(helper)
         val be = held.be
-        held.hold().thenExecute { held.gate.close() }.thenWaitUntil { assertRestored(helper, be) }.thenExecute {
+        // 知らせを書くのは順番待ちの tick なので、壁時計の余裕に頼らず、出るのを待つ。その後の数 tick で増えないことも見る
+        held.hold().thenWaitUntil {
+            val text = held.far.screen.text
+            helper.assertTrue(waitNotices(text) > 0, "the screen should show the notice: ${lines(text)}")
+        }.thenIdle(5).thenExecute {
+            val text = held.far.screen.text
+            helper.assertTrue(waitNotices(text) == 1, "the screen should show the notice once: ${lines(text)}")
+            held.gate.close()
+        }.thenWaitUntil { assertRestored(helper, be) }.thenExecute {
+            helper.assertTrue(waitNotices(held.far.screen.text) == 0, "the notice should go away after restoring")
             val source = be.lastRestoreSource
             helper.assertTrue(
                 source != null && source.id == held.reserved.id && source.generation == held.reserved.generation,
@@ -1018,6 +1049,110 @@ object MachineRestoreGameTests {
             )
             typeLine(helper, held.far.keyboard, "cat /tmp/m575")
         }.thenWaitUntil { assertScreenShows(helper, be, MARKER) }.thenExecute { held.far.remove() }.thenSucceed()
+    }
+
+    /**
+     * 書き込みが 2 秒までに終われば、待っている知らせ（#1351）は出ない。つなぐと画面の中身が替わるので、待つ間に映していた表示デバイスを見る。
+     * 重いマシンで実際の待ちが 2 秒を超えたときは、出ても正しいので問わない
+     */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = BOOT_TIMEOUT_TICKS, batch = "restore_short_wait_notice")
+    fun shortWaitForTheWriteShowsNoNotice(helper: GameTestHelper) {
+        val held = HeldRestore(helper)
+        lateinit var text: TextBuffer
+        held.hold(millis = 300).thenExecute {
+            text = held.far.screen.text
+            held.gate.close()
+        }.thenWaitUntil {
+            helper.assertTrue(!ServerMachines.isRestoreQueued(held.be), "the restore should start: ${held.be.computer}")
+        }.thenExecute {
+            val waited = held.waitedMillis
+            helper.assertTrue(
+                waited > SAVE_NOTICE_MILLIS || waitNotices(text) == 0,
+                "no notice should be shown after ${waited}ms: ${lines(text)}",
+            )
+        }.thenWaitUntil { assertRestored(helper, held.be) }.thenExecute { held.far.remove() }.thenSucceed()
+    }
+
+    /** 待っている知らせ（#1351）は、順番待ちの台だけが、どのマシンにもつながっていない隣の画面にだけ書く */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = BOOT_TIMEOUT_TICKS)
+    fun waitNoticeSkipsScreensOfOtherComputers(helper: GameTestHelper) {
+        val running = placeComputer(helper)
+        val waitingPos = SCREEN.east()
+        val freePos = waitingPos.south()
+        helper.setBlock(waitingPos, KiBiBlocks.CASES.getValue(CaseTier.BASIC).get())
+        helper.setBlock(freePos, KiBiBlocks.SCREENS.getValue(ScreenTier.COLOR).get())
+        val waiting = helper.getBlockEntity<CaseBlockEntity>(waitingPos)
+        installRequired(waiting)
+        helper.startSequence().thenWaitUntil { assertPrompt(helper, running) }.thenExecute {
+            val used = helper.getBlockEntity<ScreenBlockEntity>(SCREEN)
+            val free = helper.getBlockEntity<ScreenBlockEntity>(freePos)
+            helper.assertTrue(used.wiredTo === running.wiring && free.wiredTo == null, "only the first screen should be in use")
+            waiting.noticeWaitingForSave()
+            helper.assertTrue(waitNotices(free.text) == 0, "a case that is not waiting should write nothing")
+            waiting.computer.loadPoweredOn(true)
+            helper.assertTrue(waiting.computer.beginRestore(), "a powered-on case should wait for a restore")
+            helper.assertTrue(waiting.noticeWaitingForSave(), "the notice should be delivered to the free screen")
+            helper.assertTrue(waitNotices(free.text) == 1, "the free screen should show the notice: ${lines(free.text)}")
+            helper.assertTrue(waitNotices(used.text) == 0, "the screen in use should be left alone: ${lines(used.text)}")
+            running.pressPowerButton()
+            for (pos in listOf(CASE, waitingPos)) removeCaseWithoutDrops(helper.level, helper.absolutePos(pos))
+        }.thenSucceed()
+    }
+
+    /** ケースのチャンクだけを FULL にするチケット（[waitNoticeDoesNotLoadTheNeighborChunk]） */
+    private val NOTICE_TICKET: TicketType<ChunkPos> =
+        TicketType.create("kibicomputers_save_notice_test", Comparator.comparingLong(ChunkPos::toLong))
+
+    /**
+     * 待っている知らせ（#1351）は、FULL でない隣のチャンクの画面には書かず、そのチャンクを読み込ませもしない。書けなかったことを返すので、
+     * 順番待ちが後でもう一度呼び、FULL になっていれば書く
+     */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = BOOT_TIMEOUT_TICKS)
+    fun waitNoticeDoesNotLoadTheNeighborChunk(helper: GameTestHelper) {
+        val level = helper.level
+        val cache = level.chunkSource
+        val chunk = FarChunks.reserve(helper)
+        // 距離 0 のチケット（段階 33）: ケースのチャンクは FULL で、隣は FULL でない
+        cache.addRegionTicket(NOTICE_TICKET, chunk, 0, chunk)
+        val release = { cache.removeRegionTicket(NOTICE_TICKET, chunk, 0, chunk) }
+        helper.testInfo.addListener(
+            object : GameTestListener {
+                override fun testStructureLoaded(info: GameTestInfo) {}
+
+                override fun testPassed(info: GameTestInfo, runner: GameTestRunner) = release()
+
+                override fun testFailed(info: GameTestInfo, runner: GameTestRunner) = release()
+
+                override fun testAddedForRerun(old: GameTestInfo, new: GameTestInfo, runner: GameTestRunner) {}
+            },
+        )
+        // ケースはチャンクの東の端、画面はその東（隣のチャンク）
+        val casePos = BlockPos(chunk.maxBlockX, 200, chunk.minBlockZ + 9)
+        val screenPos = casePos.east()
+        level.setBlock(casePos, KiBiBlocks.CASES.getValue(CaseTier.BASIC).get().defaultBlockState(), 3)
+        level.setBlock(screenPos, KiBiBlocks.SCREENS.getValue(ScreenTier.COLOR).get().defaultBlockState(), 3)
+        val be = level.getBlockEntity(casePos) as CaseBlockEntity
+        val screen = level.getBlockEntity(screenPos) as ScreenBlockEntity
+        installRequired(be)
+        // 置くための一時の読み込みが切れて、隣が FULL でなくなるのを待つ
+        helper.startSequence().thenWaitUntil {
+            helper.assertTrue(!level.isLoaded(screenPos), "the neighbor chunk should not be FULL")
+        }.thenExecute {
+            helper.assertTrue(level.isLoaded(casePos), "the case chunk should stay FULL")
+            be.computer.loadPoweredOn(true)
+            helper.assertTrue(be.computer.beginRestore(), "a powered-on case should wait for a restore")
+            helper.assertTrue(!be.noticeWaitingForSave(), "there should be no screen to write to")
+            helper.assertTrue(!level.isLoaded(screenPos), "the neighbor chunk should not be loaded by the notice")
+            helper.assertTrue(waitNotices(screen.text) == 0, "nothing should be written: ${lines(screen.text)}")
+            level.getChunk(screenPos)
+            helper.assertTrue(be.noticeWaitingForSave(), "the notice should be delivered once the neighbor is FULL")
+            helper.assertTrue(waitNotices(screen.text) == 1, "the screen should show the notice: ${lines(screen.text)}")
+            level.setBlock(screenPos, Blocks.AIR.defaultBlockState(), 3)
+            removeCaseWithoutDrops(level, casePos)
+        }.thenSucceed()
     }
 
     /**
