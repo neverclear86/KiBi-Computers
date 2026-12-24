@@ -187,7 +187,7 @@ class ClassPoolWorkTest {
     fun `一致の多い型のapplyクラスの参照でbridgeクラスまで溢れる形は、コンパイルに入らず全体をインタプリタで動かす`() {
         // 構造の同じ型 300 個（関数 130 個と一致）と、形の違う型の関数 38,870 個。apply クラスは型ごとに 77 個。
         // Endive 1.3.1 は、bridge クラスを半分にして作り直すと同じ名前の apply クラスを 2 回定義し、LinkageError になる
-        // （名前で上書きする collector では見えない）ので、入る前に手間の上限で止まることを確かめる
+        // （上流の不具合。#1369。名前で上書きする collector では見えない）ので、入る前に手間の上限で止まることを確かめる
         val same = 300
         val types = java.io.ByteArrayOutputStream()
         types.write(WasmBinary.uleb(same + 1L))

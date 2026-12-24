@@ -62,7 +62,7 @@ import run.endive.wasm.WasmModule as EndiveModule
  *
  * Endive を上げたら、compiler の `loadChunkedClass`・`DEFAULT_MAX_FUNCTIONS_PER_CLASS`・`compileCallIndirectBridgeClasses`・
  * `useBridgeClasses`・`emitFunctionGroup`・`compileClass`・`compileCallIndirect`（`MAX_CALL_INDIRECT_METHODS`・`CALL_INDIRECT_BLOCK_SIZE`）と、`Emitters` の `lconst`・`iconst`・`fconst`・`dconst`・`ldc` を
- * grep し直し、ここの定数と ADR 0048 の一覧を直す（`ClassPoolWorkTest` が、組ごと・本体のクラスの見積もりを実物の定数プールと比べる）。
+ * grep し直し、ここの定数と設計書（`docs/design/stage1-basic-os.md`）の 3.10 節の一覧を直す（`ClassPoolWorkTest` が、組ごと・本体のクラスの見積もりを実物の定数プールと比べる）。
  */
 internal object ClassPoolWork {
     /** JVM のクラスの定数プールの枠の上限（ASM が `ClassTooLargeException` を投げる手前の最大） */

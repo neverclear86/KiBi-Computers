@@ -225,8 +225,9 @@ public class EndiveRuntime internal constructor(
     /**
      * [module] をコンパイルする。できなければ、モジュール全体をインタプリタで動かす結果（[Compilation.module] が `null`。ログに出す）。
      *
-     * SIMD を使う関数は、初めからインタプリタに回す（[simdFunctions]。#424）。関数の型（引数・戻り値）に v128 があると、
-     * 関数の呼び出しの橋渡しをコンパイルできないので、モジュール全体をインタプリタで動かす。
+     * SIMD を使う関数は、初めからインタプリタに回す（[simdFunctions]。#424）。関数の型（引数・戻り値）などに v128 があるときは、
+     * モジュール全体をインタプリタで動かす。どちらも Endive がコンパイルできないからではなく、コンパイルの手間の見積もり（[CompileWork]）が
+     * SIMD の命令を追えないので、KiBi がコンパイルに回さない（#443）。
      *
      * JVM のメソッドの上限を超える関数は、いつも [InterpreterFallback.FAIL] でコンパイルし、失敗の例外から大きすぎる関数を読み取って足し、
      * やり直す（[compileWithFallback]。#446）。Endive の自動の切り替え（`SILENT`）は、大きすぎる関数を 1 つ見つけるたびにモジュール全体を
@@ -273,13 +274,14 @@ public class EndiveRuntime internal constructor(
         val describe = { functions: Set<Int> -> describeFunctions(functions, functionNames(module)) }
         if (simd == null) {
             FALLBACK_LOG.report(InterpreterReason.V128_SIGNATURE) {
-                "${label()} の型（関数の型、struct のフィールド、array の要素）に v128 があってコンパイルできないので、モジュール全体をインタプリタで動かす"
+                "${label()} の型（関数の型、struct のフィールド、array の要素）に v128 があり、SIMD はコンパイルしない（#443）ので、モジュール全体をインタプリタで動かす"
             }
             return Compilation.whole(InterpreterReason.V128_SIGNATURE)
         }
         if (simd.isNotEmpty() && !mixable) {
             FALLBACK_LOG.report(InterpreterReason.SIMD_WITH_EXCEPTIONS) {
-                "例外処理を使う ${label()} の関数 ${describe(simd)} が SIMD を使っていてコンパイルできないので、モジュール全体をインタプリタで動かす"
+                "例外処理を使う ${label()} の関数 ${describe(simd)} が SIMD を使っている。SIMD はコンパイルしない（#443）し、" +
+                    "例外処理を使うモジュールは関数ごとに混ぜないので、モジュール全体をインタプリタで動かす"
             }
             return Compilation.whole(InterpreterReason.SIMD_WITH_EXCEPTIONS)
         }

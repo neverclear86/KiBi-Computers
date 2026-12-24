@@ -55,7 +55,7 @@ import run.endive.wasm.types.ValType
  *
  * Endive を上げたら、compiler の `.resolve(`・`valType(`・`new ArrayDeque<>(types())`・`DROP_KEEP`・`TRY_SAVE_STACK` と、
  * `isFuncTypeMatch`・`compileCallIndirect`・`compileCallIndirectApply`・`MAX_CALL_INDIRECT_METHODS`・`CALL_INDIRECT_BLOCK_SIZE`・`tailCallTypes`・`functionTypeIndex`、
- * `TypeSection.crossModuleCanonicallyEquivalent` を grep し直し、ここの数え方と ADR 0048 の表を直す。
+ * `TypeSection.crossModuleCanonicallyEquivalent` を grep し直し、ここの数え方と設計書（`docs/design/stage1-basic-os.md`）の 3.10 節を直す。
  */
 internal object CompileWork {
     /** ブロックに入るときに、スタックの値 1 つを写す手間（ラベルのフレームを含む）。else のある if は、もう 1 回 */
@@ -220,8 +220,7 @@ internal object CompileWork {
 
     /**
      * apply クラス 1 つを作って読み込ませる、一致の数によらない手間（引数・戻り値 1 つにつき [TYPE_PARAM] を足す）。Endive は、一致が 1 つもない
-     * 範囲にも apply クラスを作る。手元で、構造の同じ型 40 個（一致 129 個ずつ）× 関数 4 万個（クラス 3,160 個）が、1 つあたり約 45〜64 µs
-     * （引数 120 個で約 80 µs、250 個で約 170 µs）だった
+     * 範囲にも apply クラスを作る。仮の値（#251。測った値は PR #1366）
      */
     const val APPLY_CLASS: Long = 60_000
 

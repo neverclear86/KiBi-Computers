@@ -116,7 +116,7 @@ class EndiveCompilerTest {
 
     @Test
     fun `v128のローカル変数を持つ関数だけをインタプリタで動かし、ほかはコンパイルする`() {
-        // v128 のローカル変数を持つ関数（#0。Endive のコンパイラは扱えない）と、持たない関数（#1）
+        // v128 のローカル変数を持つ関数（#0。KiBi はコンパイルに回さない。#443）と、持たない関数（#1）
         val bytes = WasmBinary().run {
             exportFunc("seven", func(emptyList(), listOf(WasmBinary.I32), WasmBinary.code(0x41, 7), locals = listOf(0x7B)))
             exportFunc("eight", func(emptyList(), listOf(WasmBinary.I32), WasmBinary.code(0x41, 8)))
@@ -282,7 +282,7 @@ class EndiveCompilerTest {
 
     @Test
     fun `関数の型にv128があるときは、モジュール全体をインタプリタで動かす`() {
-        // (v128) -> i32 の関数は、呼び出しの橋渡しをコンパイルできない
+        // (v128) -> i32 のように型に v128 がある関数を持つモジュールは、KiBi がコンパイルに回さない（#443）
         val bytes = WasmBinary().run {
             val takesV128 = func(listOf(0x7B), listOf(WasmBinary.I32), WasmBinary.code(0x20, 0, 0xFD, 0x1B, 2))
             // v128.const（i32x4 で 0, 0, 9, 0）を渡す
