@@ -228,6 +228,8 @@ fun Test.coreTestDefaults(classFilter: (FileTreeElement) -> Boolean = { true }) 
     // 入力に宣言しないと、文書だけを変えた変更では :core:test が UP-TO-DATE かビルドキャッシュからの復元になり、テストが走らない
     inputs.dir(rootProject.layout.projectDirectory.dir("docs/syscalls")).withPathSensitivity(PathSensitivity.RELATIVE).withPropertyName("syscallDocs")
     inputs.dir(layout.projectDirectory.dir("src/main/wit")).withPathSensitivity(PathSensitivity.RELATIVE).withPropertyName("witSources")
+    // 凍結の前の改訂の案（#1276。ADR 1276）。#1335 がディレクトリごと消すので、なくても通る fileTree にする
+    inputs.files(fileTree("src/main/wit-draft")).withPathSensitivity(PathSensitivity.RELATIVE).withPropertyName("witDraftSources")
     // 基本 OS の設計書（#1181）の数と名前をコードと突き合わせる DesignDocTest が読むファイル。同じ理由で入力に宣言する
     inputs.dir(rootProject.layout.projectDirectory.dir("docs/design")).withPathSensitivity(PathSensitivity.RELATIVE).withPropertyName("designDocs")
     // ThreadDumpWatchdogScriptTest が回す CI の見張りのスクリプト（#927）。同じ理由で入力に宣言する（スクリプトだけの変更でもテストが走るように）

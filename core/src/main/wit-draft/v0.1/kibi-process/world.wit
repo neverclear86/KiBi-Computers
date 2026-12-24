@@ -1,0 +1,12 @@
+package kibi:process@0.1.0;
+
+/// p1 のゲスト向け（wasi:* を参照しない）。kibi:process の p1 の interface を import する
+world imports {
+    import process;
+}
+
+/// p2 のゲスト向け（#685 で実装。ADR 0685・ADR 0074）
+world imports-p2 {
+    import process;
+    import process-poll;
+}
