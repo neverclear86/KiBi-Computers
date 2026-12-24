@@ -8,7 +8,13 @@ public open class WasmException @JvmOverloads constructor(message: String, cause
 
 /** モジュールを読み込めない（WASM として壊れている、検証に通らない、対応していない機能を使う）。 */
 @ApiStatus.Internal
-public class WasmLoadException @JvmOverloads constructor(message: String, cause: Throwable? = null) : WasmException(message, cause)
+public open class WasmLoadException @JvmOverloads constructor(message: String, cause: Throwable? = null) : WasmException(message, cause)
+
+/**
+ * 読み込みが時間の上限を超えた（#1214）。作るのは `LoadDeadline` だけ。中身の失敗と違い、サーバーが温まってからやり直せば通りうるので、
+ * 復元（`MachineRestore`）はこの型だけをやり直す。`Machine.exec` は [WasmLoadException] として同じに扱う
+ */
+internal class WasmLoadTimeoutException(message: String, cause: Throwable? = null) : WasmLoadException(message, cause)
 
 /** インスタンスを作れない（import が足りない、型が合わない など）。 */
 @ApiStatus.Internal

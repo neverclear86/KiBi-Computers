@@ -215,8 +215,8 @@ class StopTest {
 
     @Test
     fun `スレッドの名前・daemon・スタックの大きさの指定が効いている`() = timeout(limit) {
-        fun depthWith(stack: Long, kind: ProcessKind): Pair<Int, Thread> {
-            Harness(SchedulerConfig.builder().threadStackBytes(stack).build()).use { h ->
+        fun depthWith(stack: Long, kind: ProcessKind, worker: Long? = null): Pair<Int, Thread> {
+            Harness(SchedulerConfig.builder().threadStackBytes(stack).apply { worker?.let { workerStackBytes(it) } }.build()).use { h ->
                 val m = h.machine()
                 val depth = AtomicInteger()
                 val thread = AtomicReference<Thread>()
@@ -246,6 +246,11 @@ class StopTest {
         assertTrue(tb.isDaemon && tw.isDaemon)
         assertTrue(largeB > smallB * 4, "専用スレッド: $smallB → $largeB")
         assertTrue(largeW > smallW * 4, "ワーカー: $smallW → $largeW")
+        // ワーカーの大きさは、ほかのスレッドと別々に効く（#1266）
+        val (separateW, _) = depthWith(256L * 1024, ProcessKind.WAIT_POINT, worker = 64L * 1024 * 1024)
+        val (separateB, _) = depthWith(64L * 1024 * 1024, ProcessKind.BLOCKING, worker = 256L * 1024)
+        assertTrue(separateW > smallW * 4, "ワーカーだけ大きくした: $smallW → $separateW")
+        assertTrue(separateB > smallB * 4, "ワーカーだけ小さくした専用スレッド: $smallB → $separateB")
     }
 
     // ---- 割り込みの競合（1本だけのワーカーで順番を作る） ----

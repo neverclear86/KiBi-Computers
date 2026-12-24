@@ -29,6 +29,7 @@ class KiBiConfigTest {
         val builtIn = SchedulerConfig.DEFAULT
         assertEquals(builtIn.maxConcurrentMachines, scheduler.maxConcurrentMachines)
         assertEquals(builtIn.threadStackBytes, scheduler.threadStackBytes)
+        assertEquals(builtIn.workerStackBytes, scheduler.workerStackBytes)
         assertEquals(builtIn.maxBlockingProcesses, scheduler.maxBlockingProcesses)
         assertEquals(builtIn.compilerThreads, scheduler.compilerThreads)
         assertEquals(builtIn.programCacheEntries, scheduler.programCacheEntries)
@@ -57,6 +58,9 @@ class KiBiConfigTest {
             mapSource(
                 KiBiConfig.MAX_CONCURRENT_MACHINES_PER_OWNER to 3,
                 KiBiConfig.MAX_PENDING_LOADS_PER_OWNER to 7,
+                KiBiConfig.MAX_BUSY_THREADS to 40,
+                KiBiConfig.MAX_BUSY_THREADS_PER_OWNER to 20,
+                KiBiConfig.GUARANTEED_BUSY_THREADS_PER_OWNER to 5,
                 KiBiConfig.SCREEN_OWNER_BYTES_PER_SECOND to 11_000,
             ),
         )
@@ -64,6 +68,9 @@ class KiBiConfigTest {
         val scheduler = KiBiConfig.schedulerConfig(values, ModuleStore.NONE)
         assertEquals(3, scheduler.maxConcurrentMachinesPerGroup)
         assertEquals(7, scheduler.maxPendingLoadsPerGroup)
+        assertEquals(40, scheduler.maxBlockingProcesses)
+        assertEquals(20, scheduler.maxBlockingProcessesPerGroup)
+        assertEquals(5, scheduler.guaranteedBlockingProcessesPerGroup)
         assertEquals(11_000, KiBiConfig.screenSyncTraffic<Any>(values).groupBytesPerSecond)
     }
 
@@ -73,6 +80,8 @@ class KiBiConfigTest {
         val scoped = setOf<ConfigEntry<*>>(
             KiBiConfig.MAX_CONCURRENT_MACHINES_PER_OWNER,
             KiBiConfig.MAX_PENDING_LOADS_PER_OWNER,
+            KiBiConfig.MAX_BUSY_THREADS_PER_OWNER,
+            KiBiConfig.GUARANTEED_BUSY_THREADS_PER_OWNER,
             KiBiConfig.SCREEN_OWNER_BYTES_PER_SECOND,
             KiBiConfig.ACCESS_OP_PERMISSION_LEVEL,
             KiBiConfig.ACCESS_PENDING_INVITE_HOURS,
@@ -105,6 +114,9 @@ class KiBiConfigTest {
             val scheduler = KiBiConfig.schedulerConfig(v, ModuleStore.NONE, ownerGroups = false)
             assertEquals(0, scheduler.maxConcurrentMachinesPerGroup)
             assertEquals(0, scheduler.maxPendingLoadsPerGroup)
+            assertEquals(0, scheduler.maxBlockingProcessesPerGroup)
+            assertEquals(0, scheduler.guaranteedBlockingProcessesPerGroup)
+            assertEquals(v[KiBiConfig.MAX_BUSY_THREADS], scheduler.maxBlockingProcesses)
             assertEquals(v[KiBiConfig.HOST_FILES_TOTAL], scheduler.hostFilesTotal)
             val traffic = KiBiConfig.screenSyncTraffic<Any>(v, ownerGroups = false)
             assertEquals(0, traffic.groupBytesPerSecond)
@@ -113,14 +125,24 @@ class KiBiConfigTest {
     }
 
     @Test
-    fun blockingLimitsAreNotConfigEntries() {
-        // #1182（ADR 1182）: ブロッキング型（テスト専用）の枠はコンフィグに出さず、組み立ては既定のまま
-        assertTrue(KiBiConfig.ENTRIES.none { "maxBlockingProcesses" in it.path }, "ブロッキング型の項目が残っている")
-        for (ownerGroups in listOf(true, false)) {
-            val scheduler = KiBiConfig.schedulerConfig(ConfigValues.DEFAULTS, ModuleStore.NONE, ownerGroups)
-            assertEquals(SchedulerConfig.DEFAULT.maxBlockingProcesses, scheduler.maxBlockingProcesses)
-            assertEquals(SchedulerConfig.DEFAULT.maxBlockingProcessesPerGroup, scheduler.maxBlockingProcessesPerGroup)
-        }
+    fun anOldThreadStackValueDoesNotRaiseTheWorkerStack() {
+        // #1266: 既存の設定ファイルには前の既定の 16,384 が書かれているので、ワーカーは別のキーで決める
+        val old = ConfigValues.resolve(mapSource(KiBiConfig.THREAD_STACK_KIB to 16 * 1024))
+        assertEquals(SchedulerConfig.DEFAULT_WORKER_STACK_BYTES, KiBiConfig.schedulerConfig(old, ModuleStore.NONE).workerStackBytes)
+        val set = KiBiConfig.schedulerConfig(ConfigValues.resolve(mapSource(KiBiConfig.WORKER_STACK_KIB to 8192)), ModuleStore.NONE)
+        assertEquals(8L shl 20, set.workerStackBytes)
+        assertEquals(16L shl 20, set.threadStackBytes)
+    }
+
+    @Test
+    fun busyThreadLimitsUseNewKeysAndTheProvisionalDefaults() {
+        // #1266: #1182 で外したキーを使い回さない（古い設定ファイルに残った 2,048・256 を読み込まない）
+        assertTrue(KiBiConfig.ENTRIES.none { "maxBlockingProcesses" in it.path }, "外したキーを使っている")
+        val scheduler = KiBiConfig.schedulerConfig(ConfigValues.DEFAULTS, ModuleStore.NONE)
+        assertEquals(256, scheduler.maxBlockingProcesses)
+        assertEquals(64, scheduler.maxBlockingProcessesPerGroup)
+        assertEquals(16, scheduler.guaranteedBlockingProcessesPerGroup)
+        assertEquals(8, MachineConfig.DEFAULT.maxBlockingProcesses)
     }
 
     @Test
@@ -332,6 +354,7 @@ class KiBiConfigTest {
         val values = ConfigValues.resolve(
             mapSource(
                 KiBiConfig.MACHINE_MAX_PROCESSES to 9,
+                KiBiConfig.MACHINE_MAX_BUSY_THREADS to 6,
                 KiBiConfig.MACHINE_MAX_HOST_CALLS_PER_TICK to 7,
                 KiBiConfig.MACHINE_MAX_EVENT_QUEUES to 5,
                 KiBiConfig.MACHINE_MAX_PENDING_EVENT_KIB to 32,
@@ -369,7 +392,7 @@ class KiBiConfigTest {
         assertEquals(40, config.maxDevices)
         assertEquals(minOf(memorySlots * 48L * 1024 * 1024, MachineSpecs.MAX_MEMORY_BYTES), config.memoryBytes)
         assertEquals(9, config.maxProcesses)
-        assertEquals(MachineConfig.DEFAULT.maxBlockingProcesses, config.maxBlockingProcesses, "ブロッキング型の枠はコンフィグに出さない（#1182）")
+        assertEquals(6, config.maxBlockingProcesses)
         assertEquals(7, config.maxHostCallsPerTick)
         assertEquals(5, config.maxEventQueues)
         assertEquals(32 * 1024, config.maxPendingEventBytes)

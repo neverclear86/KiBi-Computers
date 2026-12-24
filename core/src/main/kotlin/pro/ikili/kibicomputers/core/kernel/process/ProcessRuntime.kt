@@ -105,8 +105,11 @@ internal class ProcessRuntime(
     /** 持っている許可を借りた公平の組（[holdsPermit] のときだけ意味がある。返すときはこの組へ。#738。プロセスのスレッドだけが読み書きする） */
     var permitGroup: FairShareGroup = FairShareGroup.NONE
 
-    /** ブロッキング型の枠を予約した公平の組（終わりにこの組へ返す。#738。作るときにカーネルロックの中で書く） */
-    var blockingGroup: FairShareGroup = FairShareGroup.NONE
+    /**
+     * スレッドを持つ待ちの枠（#1266）を取った公平の組。`null` なら持っていない。待っている間に持ち主が変わっても、取った組へ返す。
+     * カーネルロックの中で読み書きする
+     */
+    var threadHoldGroup: FairShareGroup? = null
 
     /**
      * コンソールの TTY に書いて、まだ `Machine.pumpConsole` で書いていない（`Machine.consolePumpsReserved` に 1 つ数えている。#419・#890）。

@@ -148,7 +148,7 @@ class AsyncP1Test {
             assertTrue(s.rt.program.module.isAsyncified)
             eventually(5_000, "スレッドが外れない") { s.rt.thread == null }
             assertTrue(h.scheduler.dedicatedThreads.isEmpty(), "専用スレッドがある")
-            assertEquals(0, h.scheduler.blockingProcesses, "ブロッキング型の枠を使っている")
+            h.assertNoThreadHolds()
             val stack = s.m.lock.withLockValue { s.process.asyncStack!!.size }
             assertTrue(stack > 0, "退避した値がない")
             assertTrue(s.m.isAtWaitPoint, "待機点でない")
@@ -331,7 +331,9 @@ class AsyncP1Test {
 
     @Test
     fun `退避する値が上限を超えるとCRASHED`() = timeout(limit) {
-        Harness(execRuntime = EndiveRuntime()).use { h ->
+        // ワーカーのスタックが先に尽きないよう、大きくしておく（#1266）
+        val config = SchedulerConfig.builder().maxConcurrentMachines(4).workerStackBytes(16L shl 20).build()
+        Harness(config, execRuntime = EndiveRuntime()).use { h ->
             val s = Session(h, h.machine(fuelPerTick = 100_000_000), listOf("deep", "20000"))
             s.tickUntil("終わらない") { s.m.stateOf(s.pid).isTerminal }
             assertEquals(ProcessState.CRASHED, s.m.stateOf(s.pid))
@@ -415,7 +417,7 @@ class AsyncP1Test {
                 assertTrue(e.message!!.contains("待機点に変換できない") && e.message!!.contains("v128"), e.message)
             }
             assertEquals(emptyList<Int>(), m.lock.withLockValue { m.kernel.processes.all().map { it.pid } })
-            assertEquals(0, h.scheduler.blockingProcesses, "ブロッキング型の枠を使っている")
+            h.assertNoThreadHolds()
             assertTrue(h.scheduler.dedicatedThreads.isEmpty(), "専用スレッドがある")
         }
     }
@@ -483,7 +485,7 @@ class AsyncP1Test {
             val closed = SpawnOptions(stdio = StdioSpec(StdioSource.Closed, StdioSource.Closed, StdioSource.Closed))
             val pid = m.exec("/compute", KernelDrivers.DEFAULT, closed)
             assertEquals(ProcessKind.WAIT_POINT, m.lock.withLockValue { m.kernel.processes[pid]!!.kind })
-            assertEquals(0, h.scheduler.blockingProcesses, "ブロッキング型の枠を使っている")
+            h.assertNoThreadHolds()
             eventually(30_000, "終わらない") {
                 h.scheduler.tick()
                 m.stateOf(pid).isTerminal

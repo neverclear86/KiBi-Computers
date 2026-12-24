@@ -13,6 +13,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmBinary.Companion.uleb
 import pro.ikili.kibicomputers.core.runtime.WasmException
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
+import pro.ikili.kibicomputers.core.runtime.WasmLoadTimeoutException
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import java.io.ByteArrayOutputStream
 import java.util.Random
@@ -173,9 +174,9 @@ class ModuleValidationTest {
 
     @Test
     fun `検証が時間の上限を超えたら断る`() {
-        val e = assertThrows<WasmLoadException> { Program.loadMetered(runtime, lua, ModuleLimits(timeLimitNanos = 1)) }
+        val e = assertThrows<WasmLoadTimeoutException> { Program.loadMetered(runtime, lua, ModuleLimits(timeLimitNanos = 1)) }
         assertTrue(e.message!!.contains("時間の上限"), e.message)
-        assertThrows<WasmLoadException> { Program.load(runtime, lua, ModuleLimits(timeLimitNanos = 1)) }
+        assertThrows<WasmLoadTimeoutException> { Program.load(runtime, lua, ModuleLimits(timeLimitNanos = 1)) }
     }
 
     @Test

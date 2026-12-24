@@ -12,6 +12,7 @@ import pro.ikili.kibicomputers.core.kernel.sched.GcRecountHeapBudget
 import pro.ikili.kibicomputers.core.kernel.sched.KernelThread
 import pro.ikili.kibicomputers.core.kernel.sched.PermitPool
 import pro.ikili.kibicomputers.core.kernel.sched.RetainedCodeBudget
+import pro.ikili.kibicomputers.core.kernel.sched.ThreadHoldQuota
 import pro.ikili.kibicomputers.core.kernel.sched.WorkerPool
 import pro.ikili.kibicomputers.core.kernel.time.ExecutorTimerService
 import pro.ikili.kibicomputers.core.kernel.time.TimerService
@@ -92,10 +93,13 @@ public class MachineScheduler private constructor(
      * 取る・放すで、前の [tick] が列に書いたものが次の [tick] から見える
      */
     private val carryOwner = AtomicBoolean()
-    private val blockingCount = AtomicInteger()
 
-    /** 公平の組ごとの、ブロッキング型の枠の数（#738。0 になった組は消す。組ごとの上限がなければ使わない） */
-    private val blockingByGroup = ConcurrentHashMap<FairShareGroup, Int>()
+    /** スレッドを持つ待ちの枠（#1266。取り返しは `Machine.acquireThreadHoldLocked`・`releaseThreadHoldLocked` から） */
+    internal val threadHolds = ThreadHoldQuota(
+        groupLimit = config.maxBlockingProcessesPerGroup,
+        totalLimit = config.maxBlockingProcesses,
+        guarantee = config.guaranteedBlockingProcessesPerGroup,
+    )
 
     /** 接続層の例外のスタックトレースを、もうログに出した場所（種類・例外のクラス・呼んだ側のスタック。#674） */
     private val hostFailureTraced: MutableSet<List<Any>> = ConcurrentHashMap.newKeySet()
@@ -136,7 +140,7 @@ public class MachineScheduler private constructor(
     /** ブロッキング型の専用スレッド（終わるのを待つため） */
     internal val dedicatedThreads: MutableSet<Thread> = Collections.newSetFromMap(ConcurrentHashMap())
 
-    internal val workers = WorkerPool(config.threadStackBytes, options.workerIdleMillis, options.executor)
+    internal val workers = WorkerPool(config.workerStackBytes, options.workerIdleMillis, options.executor)
 
     /**
      * 同時に WASM を実行するマシンの数の許可（公平の組の巡回、組の中は FIFO。#350・#738）。待機点型の step は、許可を受け取ってから
@@ -173,6 +177,7 @@ public class MachineScheduler private constructor(
         config.programCacheEntries,
         config.programCacheBytes,
         compilerExecutor,
+        failureTtlNanos = options.programFailureTtlNanos,
         maxPendingPerGroup = config.maxPendingLoadsPerGroup.let { if (it == 0) Int.MAX_VALUE else it },
     )
 
@@ -434,6 +439,12 @@ public class MachineScheduler private constructor(
     /** [fuelBlockingWaits] の今の値（接続層の負荷試験が読む。#821） */
     public val fuelBlockingWaitCount: Long get() = fuelBlockingWaits.get()
 
+    /** スレッドを持つ待ちの枠を取れずにプロセスを終えた（ブロッキング型なら作るのを断った）回数の累計（接続層の負荷試験が読む。#1266） */
+    public val threadHoldRefusalCount: Long get() = threadHolds.refusalCount
+
+    /** 前に読んでからの、スレッドを持つ待ちの枠の本数の最大を読み、今の本数に戻す（数え口。#1266） */
+    internal fun takeThreadHoldMax(): Int = threadHolds.takeMaxHeld()
+
     /** [fuelOverdrafts] の今の値（接続層の負荷試験が読む。#821） */
     public val fuelOverdraftCount: Long get() = fuelOverdrafts.get()
 
@@ -511,8 +522,14 @@ public class MachineScheduler private constructor(
     /** 一時停止の数えに入っているプロセスの数（テスト用） */
     internal val activeProcesses: Int get() = pauseLock.withLockValue { activeCount }
 
-    /** ブロッキング型のプロセスの数 */
-    internal val blockingProcesses: Int get() = blockingCount.get()
+    /** スレッドを持つ待ちの枠の、今の数（待機点型とブロッキング型の合計。#1266） */
+    internal val blockingProcesses: Int get() = threadHolds.held
+
+    /** 組 [group] の、スレッドを持つ待ちの枠の数（テスト用。#738・#1266） */
+    internal fun blockingOf(group: FairShareGroup): Int = threadHolds.heldBy(group)
+
+    /** スレッドを持つ待ちの枠を持っている組の数（テスト用。0 になった組は消える） */
+    internal val blockingGroupCount: Int get() = threadHolds.groupCount
 
     /**
      * マシンを作る（まだ何も動かない。起動は #49）。
@@ -781,59 +798,6 @@ public class MachineScheduler private constructor(
 
     private class TickWake(val tick: Long, val seq: Long, val machine: Machine)
 
-    /**
-     * 公平の組 [group] のために、ブロッキング型（テスト専用。#1182）のプロセスの枠を1つ取る（#738）。組ごとの上限（[SchedulerConfig.maxBlockingProcessesPerGroup]）、
-     * サーバー全体の上限の順に見る。どちらかが上限なら、取らずに [ResourceLimitException]（1 台の上限と同じ断り方）。
-     * 返すときは、同じ [group] を [releaseBlocking] に渡す
-     */
-    @Throws(ResourceLimitException::class)
-    internal fun reserveBlocking(group: FairShareGroup) {
-        val limit = config.maxBlockingProcessesPerGroup
-        if (limit > 0) {
-            var reserved = false
-            // 確かめて足すのを1回の原子操作にする（get してから put すると、ほかのマシンと競合する）
-            blockingByGroup.compute(group) { _, n ->
-                val count = n ?: 0
-                if (count >= limit) {
-                    n
-                } else {
-                    reserved = true
-                    count + 1
-                }
-            }
-            if (!reserved) throw ResourceLimitException("この持ち主のブロッキング型のプロセスの数が上限（$limit）")
-        }
-        if (!tryReserveBlocking()) {
-            if (limit > 0) releaseGroupBlocking(group)
-            throw ResourceLimitException("ブロッキング型のプロセスの数が上限（${config.maxBlockingProcesses}）")
-        }
-    }
-
-    /** ブロッキング型のプロセスの枠を、予約した組 [group] に1つ返す */
-    internal fun releaseBlocking(group: FairShareGroup) {
-        blockingCount.decrementAndGet()
-        if (config.maxBlockingProcessesPerGroup > 0) releaseGroupBlocking(group)
-    }
-
-    /** 組 [group] のブロッキング型の枠の数（テスト用。#738） */
-    internal fun blockingOf(group: FairShareGroup): Int = blockingByGroup[group] ?: 0
-
-    /** 組の数を記録している組の数（テスト用。#738。0 になった組は消える） */
-    internal val blockingGroupCount: Int get() = blockingByGroup.size
-
-    private fun tryReserveBlocking(): Boolean {
-        while (true) {
-            val n = blockingCount.get()
-            if (n >= config.maxBlockingProcesses) return false
-            if (blockingCount.compareAndSet(n, n + 1)) return true
-        }
-    }
-
-    // 0 になった組は消す（今までに見たすべての持ち主を溜めない）
-    private fun releaseGroupBlocking(group: FairShareGroup) {
-        blockingByGroup.computeIfPresent(group) { _, n -> if (n <= 1) null else n - 1 }
-    }
-
     /** 一時停止でなければ、[rt] を実行中に数えて `true`。カーネルロックの中から呼ぶ（このロックは末端） */
     internal fun tryActivate(rt: ProcessRuntime): Boolean = pauseLock.withLockValue {
         // 全体の一時停止と、マシン1台だけを止める印（Machine.quiesce。#81）
@@ -886,13 +850,15 @@ internal class SchedulerInternals(
      * `null` なら [SchedulerConfig.rebootBackoff]（コンフィグの値。#719）
      */
     val rebootBackoff: RebootBackoff? = null,
-    /** tick ごとの予算（#356）を測る時計（ナノ秒。テストで手で進めるものにする） */
+    /** tick ごとの予算（#356）と、復元の読み込みが混んでいる間の経過（#363）を測る時計（ナノ秒。テストで手で進めるものにする） */
     val nanoTime: () -> Long = System::nanoTime,
     /**
      * 実行ファイルの読み込み方の差し替え（#991。テストで、読み込んだ [Program] をスケジューラをまたいで使い回す）。
      * `null` なら [Program.loadExecutable]（本番はいつも `null`）
      */
     val programLoader: ProgramLoader? = null,
+    /** 実行ファイルの読み込みの失敗を覚えておく時間（ナノ秒。[ProgramCache.failureTtlNanos]。テストで短くする） */
+    val programFailureTtlNanos: Long = ProgramCache.DEFAULT_FAILURE_TTL_NANOS,
 )
 
 /**
@@ -959,13 +925,23 @@ public class SchedulerConfig private constructor(builder: Builder) {
     /** 同時に WASM を実行するマシンの数の上限（仮: CPU のスレッド数の半分。最低 1） */
     public val maxConcurrentMachines: Int = builder.maxConcurrentMachines
 
-    /** カーネルのスレッド（専用スレッドとワーカー）のスタックの大きさ（仮: 16 MiB）。予約するだけで、使った分しかメモリを取らない */
+    /**
+     * ワーカー以外のカーネルのスレッド（起動の手順・実行ファイルのコンパイル・ディスパッチャー・ブロッキング型の専用スレッド）のスタックの大きさ
+     * （仮: 16 MiB）。予約するだけで、使った分しかメモリを取らない。コンパイルは足りないとインタプリタに落ちるので、ワーカーと一緒には下げない
+     */
     public val threadStackBytes: Long = builder.threadStackBytes
 
     /**
-     * サーバー全体のブロッキング型プロセスの数（= 専用スレッドの数）の上限（2,048）。
-     * **テストの道具**（#1182、ADR 1182）: 数えるのは `ProcessKind.BLOCKING`（変換をかけずに読み込んだもの。変換の比較用）だけで、
-     * 本番の `exec` は作らない。段2の燃料待ちなど、待機点型がスレッドを持って待つものは数えない。コンフィグには出さない
+     * 待機点型のプロセスの step を動かすワーカーのスタックの大きさ（#1266。仮の値で、確定は #1309）。設定しなければ、[threadStackBytes] と
+     * [DEFAULT_WORKER_STACK_BYTES] の小さい方。深い再帰の底で待つスレッドは使ったスタックを持ち続け、GC もそれを辿るので、必要量に合わせて小さくする。
+     * 必要量の測定は設計書（`docs/design/stage1-basic-os.md`）の 3.2 節
+     */
+    public val workerStackBytes: Long = builder.workerStackBytes ?: minOf(threadStackBytes, DEFAULT_WORKER_STACK_BYTES)
+
+    /**
+     * サーバー全体の、スレッドを持つ待ちの枠（#1266、ADR 1182 の追記。仮: 256。確定は #251）。数えるものは
+     * [MachineConfig.maxBlockingProcesses] と同じ。1 台・持ち主・全体の順に見る。全体が埋まっていても、持ち主ごとに
+     * [guaranteedBlockingProcessesPerGroup] 本までは断らないので、合計はこれを超えることがある。コンフィグでは `scheduler.maxBusyThreads`
      */
     public val maxBlockingProcesses: Int = builder.maxBlockingProcesses
 
@@ -977,11 +953,17 @@ public class SchedulerConfig private constructor(builder: Builder) {
     public val maxConcurrentMachinesPerGroup: Int = builder.maxConcurrentMachinesPerGroup
 
     /**
-     * 1つの公平の組（持ち主）のブロッキング型プロセスの数の上限（0 は上限なし。256。#738）。
-     * ブロッキング型はスレッドを長く持ち続け、巡回では公平にならないので、上限で分ける。
-     * [maxBlockingProcesses] と同じくテストの道具（#1182）で、段2の燃料待ちは数えない
+     * 1つの公平の組（持ち主）の、スレッドを持つ待ちの枠（0 は上限なし。仮: 64。#738・#1266）。
+     * スレッドを長く持ち続けるものは巡回では公平にならないので、上限で分ける。コンフィグでは `scheduler.maxBusyThreadsPerOwner`
      */
     public val maxBlockingProcessesPerGroup: Int = builder.maxBlockingProcessesPerGroup
+
+    /**
+     * 全体の枠（[maxBlockingProcesses]）が埋まっていても断らない、1つの公平の組（持ち主）の本数（仮: 16。#1266）。
+     * 少ない人数が全体を埋めても、ほかの人の計算が終わらされないようにする。1 台と持ち主の上限は、この中でも効く。
+     * [maxBlockingProcesses] より大きければ、そこまで。コンフィグでは `scheduler.guaranteedBusyThreadsPerOwner`
+     */
+    public val guaranteedBlockingProcessesPerGroup: Int = builder.guaranteedBlockingProcessesPerGroup
 
     /**
      * 1つの公平の組（持ち主）の、読み込み中・待ち行列にある実行ファイルの読み込みの数の上限（0 は上限なし。仮: 64。#738）。
@@ -1043,9 +1025,11 @@ public class SchedulerConfig private constructor(builder: Builder) {
     public class Builder internal constructor() {
         internal var maxConcurrentMachines: Int = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
         internal var threadStackBytes: Long = 16L * 1024 * 1024
-        internal var maxBlockingProcesses: Int = 2048
+        internal var workerStackBytes: Long? = null
+        internal var maxBlockingProcesses: Int = 256
         internal var maxConcurrentMachinesPerGroup: Int = 0
-        internal var maxBlockingProcessesPerGroup: Int = 256
+        internal var maxBlockingProcessesPerGroup: Int = 64
+        internal var guaranteedBlockingProcessesPerGroup: Int = 16
         internal var maxPendingLoadsPerGroup: Int = 64
         internal var compilerThreads: Int = 1
         internal var programCacheEntries: Int = 32
@@ -1062,13 +1046,19 @@ public class SchedulerConfig private constructor(builder: Builder) {
             maxConcurrentMachines = value
         }
 
-        /** スレッドのスタックの大きさ（バイト。1 以上） */
+        /** ワーカー以外のスレッドのスタックの大きさ（バイト。1 以上） */
         public fun threadStackBytes(value: Long): Builder = apply {
             require(value >= 1) { "threadStackBytes は 1 以上" }
             threadStackBytes = value
         }
 
-        /** ブロッキング型プロセスの数の上限（0 以上） */
+        /** ワーカーのスタックの大きさ（バイト。1 以上。#1266） */
+        public fun workerStackBytes(value: Long): Builder = apply {
+            require(value >= 1) { "workerStackBytes は 1 以上" }
+            workerStackBytes = value
+        }
+
+        /** サーバー全体の、スレッドを持つ待ちの枠（0 以上。#1266） */
         public fun maxBlockingProcesses(value: Int): Builder = apply {
             require(value >= 0) { "maxBlockingProcesses は 0 以上" }
             maxBlockingProcesses = value
@@ -1080,10 +1070,16 @@ public class SchedulerConfig private constructor(builder: Builder) {
             maxConcurrentMachinesPerGroup = value
         }
 
-        /** 1つの公平の組のブロッキング型プロセスの数の上限（0 以上。0 は上限なし。#738） */
+        /** 1つの公平の組の、スレッドを持つ待ちの枠（0 以上。0 は上限なし。#738・#1266） */
         public fun maxBlockingProcessesPerGroup(value: Int): Builder = apply {
             require(value >= 0) { "maxBlockingProcessesPerGroup は 0 以上" }
             maxBlockingProcessesPerGroup = value
+        }
+
+        /** 全体の枠が埋まっていても断らない、1つの公平の組の本数（0 以上。#1266） */
+        public fun guaranteedBlockingProcessesPerGroup(value: Int): Builder = apply {
+            require(value >= 0) { "guaranteedBlockingProcessesPerGroup は 0 以上" }
+            guaranteedBlockingProcessesPerGroup = value
         }
 
         /** 1つの公平の組の、読み込み中・待ち行列にある読み込みの数の上限（0 以上。0 は上限なし。#738） */
@@ -1145,6 +1141,9 @@ public class SchedulerConfig private constructor(builder: Builder) {
     public companion object {
         /** [hostFilesTotal] の既定（仮: 2,048。#52） */
         public const val DEFAULT_HOST_FILES_TOTAL: Int = MachineLimits.HOST_FILES_TOTAL
+
+        /** [workerStackBytes] の既定（仮: 5 MiB。#1266。確定は #1309） */
+        public const val DEFAULT_WORKER_STACK_BYTES: Long = 5L * 1024 * 1024
 
         /** [mainThreadBudgetNanos] の既定（仮: 5 ms。#356） */
         public const val DEFAULT_MAIN_THREAD_BUDGET_NANOS: Long = 5_000_000

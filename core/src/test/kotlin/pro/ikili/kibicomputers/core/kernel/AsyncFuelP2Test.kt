@@ -149,7 +149,7 @@ class AsyncFuelP2Test {
             }
             assertTrue(h.scheduler.fuelUnwinds.get() > unwinds0)
             assertTrue(h.scheduler.dedicatedThreads.isEmpty(), "専用スレッドがある")
-            assertEquals(0, h.scheduler.blockingProcesses, "ブロッキング型の枠を使っている")
+            h.assertNoThreadHolds()
             m.lock.withLockValue {
                 assertNull(s.process.asyncWait)
                 // 巻き戻しの費用は、マシンの燃料の借りになる
@@ -328,7 +328,7 @@ class AsyncFuelP2Test {
             assertTrue(h.scheduler.fuelOverdrafts.get() > overdrafts0, "ゲストからゲストへの呼び出しの下で前借りしていない")
             assertTrue(h.scheduler.fuelUnwinds.get() > unwinds0, "callee から戻った後に巻き戻していない")
             assertEquals(blocking0, h.scheduler.fuelBlockingWaits.get(), "スレッドを持ったまま燃料を待った")
-            assertEquals(0, h.scheduler.blockingProcesses, "ブロッキング型の枠を使っている")
+            h.assertNoThreadHolds()
         }
     }
 
@@ -345,7 +345,7 @@ class AsyncFuelP2Test {
             assertTrue(s.rt.program.fuelYield, "燃料切れを待ち点にしていない: ${s.rt.program.fuelYieldRejection}")
             assertEquals("", s.finish())
             assertTrue(h.scheduler.fuelBlockingWaits.get() > blocking0, "前借りの上限を超えてもスレッドを持って待っていない")
-            assertEquals(0, h.scheduler.blockingProcesses, "ブロッキング型の枠を使っている")
+            h.assertNoThreadHolds()
         }
     }
 
@@ -463,7 +463,7 @@ class AsyncFuelP2Test {
             assertTrue(waitedInGuestCall, "$place の中で、スレッドを持って燃料を待っていない")
             assertTrue(h.scheduler.fuelBlockingWaits.get() > blocking0)
             assertEquals(overdrafts0, h.scheduler.fuelOverdrafts.get(), "ホストの関数が呼んだゲストの中で前借りした")
-            assertEquals(0, h.scheduler.blockingProcesses, "ブロッキング型の枠を使っている")
+            h.assertNoThreadHolds()
         }
     }
 

@@ -89,7 +89,7 @@ internal class ComponentProgram private constructor(
          *    変換はモジュールごとに 2 段で試す（#803。p1 の [Instrumentation] と同じ）: 止まりうる関数の中の燃料切れ（`kibi.fuel`）も
          *    待ち点にする（段1）→ 断られたら、そのモジュールだけ燃料切れを待ち点にせずに変換する（段2）。段2も断られたら上のとおり
          *    どのモジュールにもかけない。[fuelYield] が偽なら（か燃料を計測しないなら）段1は試さない
-         * 5. ランタイムに読み込ませる（パース・検証・コンパイル。各モジュール 1 回だけ）
+         * 5. ランタイムに読み込ませる（パース・検証・コンパイル。各モジュール 1 回だけ）。時間の上限は各モジュールの直前に確かめ、最後のモジュールの中で超えても断らない（#1214）
          *
          * [requireWaitPoints] が偽で変換をかけられなかったときは、理由をログに出す（同じコンポーネントでは 1 回だけ。[WaitPointRejectionLog]）。
          * `BLOCKING`（テスト専用。#1182）のコンポーネントは待つ間スレッドを持ち、ブロッキング型の枠（1 台・全体）に数えられるので、原因を追えるようにする。
@@ -196,10 +196,11 @@ internal class ComponentProgram private constructor(
                 }
             }
             for ((i, b) in finalBytes.withIndex()) {
+                // 時間はモジュールごとに、入る直前に確かめる。入った後は超えても結果を使う（最後のモジュールの中で超えても成功する。#1214）
+                deadline.check("core モジュールのパース・検証・コンパイルの前")
                 // 時間の上限の残りを、まだ読み込んでいないモジュールで等分して渡す（前のモジュールのコンパイルのやり直しが、
                 // 後のモジュールの分まで使わないように。#446）
                 val module = runtime.load(b, deadline.remainingNanos / (finalBytes.size - i), limits.moduleLimits.maxCompileWork)
-                deadline.check("core モジュールのパース・検証・コンパイル")
                 // 計画は変換の前の形で作った。ランタイムは変換・挿入が足したものを見せないので、同じ形になる
                 check(module.imports == shapes[i].imports && module.exports == shapes[i].exports) { "読み込んだ core モジュール $i の形が計画と違う" }
                 modules += module
@@ -316,7 +317,7 @@ internal abstract class ComponentOnceLog {
  */
 internal object WaitPointRejectionLog : ComponentOnceLog() {
     override fun message(key: String, reason: String): String =
-        "WASM コンポーネント $key は待機点に変換できないので、待つ間スレッドを持つ（ブロッキング型の枠に数える）: $reason"
+        "WASM コンポーネント $key は待機点に変換できないので、待つ間スレッドを持つ（スレッドを持つ待ちの枠に数える）: $reason"
 }
 
 /**

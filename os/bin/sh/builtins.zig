@@ -562,6 +562,8 @@ fn eval(args: []const []const u8) Error!u8 {
         try o.appendSlice(a);
     }
     state.status = 0;
+    util.charge(.eval);
+    defer util.leave(.eval);
     try exec.runText(o.items, "eval", 1);
     return state.status;
 }
@@ -621,6 +623,8 @@ fn dot(args: []const []const u8) Error!u8 {
     state.dot_depth += 1;
     defer state.dot_depth -= 1;
     state.status = 0;
+    util.charge(.eval);
+    defer util.leave(.eval);
     try exec.runText(text[0..n], args[0], 1);
     if (state.flow == .return_) state.flow = .none;
     return state.status;
@@ -875,13 +879,14 @@ const Test = struct {
 
     fn notExpr(self: *Test) bool {
         // `!`・`(` の入れ子はここを通って再帰する。スタックが尽きる前に、式の誤りにする（#517）
-        if (util.stackLow()) {
+        if (!util.enter(.test_expr)) {
             // 残りの引数は読まない（外へ戻る間に、もう一度ここで知らせない）
             if (self.i < self.args.len) util.complain(&.{"test: too deeply nested"});
             self.err = true;
             self.i = self.args.len;
             return false;
         }
+        defer util.leave(.test_expr);
         if (self.peek()) |a| {
             // `! x`（ただし `! = x` のような 2 項の左は除く）
             if (eql(a, "!") and !(self.i + 1 < self.args.len and isBinary(self.args[self.i + 1]) and self.i + 2 < self.args.len)) {

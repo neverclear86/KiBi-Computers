@@ -20,6 +20,7 @@ import pro.ikili.kibicomputers.core.kernel.MachineLimits
 import pro.ikili.kibicomputers.core.kernel.MemoryRefusal
 import pro.ikili.kibicomputers.core.kernel.MountListing
 import pro.ikili.kibicomputers.core.kernel.ProcessKilledException
+import pro.ikili.kibicomputers.core.kernel.ThreadHoldRefusedException
 import pro.ikili.kibicomputers.core.kernel.event.EventBatch
 import pro.ikili.kibicomputers.core.kernel.event.EventFilter
 import pro.ikili.kibicomputers.core.kernel.event.EventQueue
@@ -824,6 +825,7 @@ internal class ProcessRunner(private val machine: Machine) {
         try {
             rt.thread = null
             Thread.interrupted()
+            releaseThreadHoldLocked(rt)
             if (rt.killed && !rt.process.state.isTerminal) {
                 // WASM が終わった後・登録を外す前に止められた
                 machine.cpu.removeThreadless(rt)
@@ -842,6 +844,27 @@ internal class ProcessRunner(private val machine: Machine) {
             lock.unlock()
         }
         hooks.afterUnregister?.invoke(machine, rt.pid)
+    }
+
+    // ---- スレッドを持つ待ちの枠（#1266、ADR 1182 の追記） ----
+
+    /**
+     * このスレッドを持ったまま待つ前に、枠を取る。1 つの step で最初の 1 回だけ取り、step の終わり（[unregister]）で返す。待つたびに
+     * 取り直さないので、先に動いていたプロセスが途中で枠を失わない。ブロッキング型は、作るときに取っている。
+     * CPU・許可・燃料の状態を何も変えないうちに、カーネルロックの中で呼ぶ。取れなければ [ThreadHoldRefusedException]
+     */
+    private fun holdThreadLocked(rt: ProcessRuntime) {
+        if (rt.threadHoldGroup != null) return
+        val group = machine.fairShareGroup
+        machine.acquireThreadHoldLocked(group)?.let { throw ThreadHoldRefusedException(it) }
+        rt.threadHoldGroup = group
+    }
+
+    /** [holdThreadLocked]（ブロッキング型は spawn）で取った枠を返す。持っていなければ何もしない。カーネルロックの中で呼ぶ */
+    private fun releaseThreadHoldLocked(rt: ProcessRuntime) {
+        val group = rt.threadHoldGroup ?: return
+        rt.threadHoldGroup = null
+        machine.releaseThreadHoldLocked(group)
     }
 
     // ---- CPU・許可・燃料 ----
@@ -1105,6 +1128,7 @@ internal class ProcessRunner(private val machine: Machine) {
             // 譲る・待つ道（CPU・許可を返して取り直す。深い）に入る前に、状態を何も変えないうちに確かめる（#828）。
             // ここまでの入口の確かめで、このロックの区間を放すだけの余裕はあるので、尽きたらロックを放して StackOverflowError が上がる
             StackHeadroom.ensure(StackHeadroom.FUEL_YIELD_FRAMES)
+            holdThreadLocked(rt)
             val yielding = yieldingLocked(remaining)
             // CPU を持っている間は、最後に補充した tick が手持ちを渡した tick（FuelAccount）。giveBack で書き換わる前に読む
             val grantedTick = machine.fuelAccount.lastRefillTick
@@ -1673,7 +1697,8 @@ internal class ProcessRunner(private val machine: Machine) {
         }
         process.asyncWait = null
         process.asyncStack?.clear()
-        if (process.kind == ProcessKind.BLOCKING) scheduler.releaseBlocking(rt.blockingGroup)
+        // 待機点型の枠は、スレッドが外れるとき（unregister）に返す
+        if (process.kind == ProcessKind.BLOCKING) releaseThreadHoldLocked(rt)
         // まだ実行していないホスト呼び出しを取り消す（ふつうは 0 件。#46）
         machine.cancelHostCallsLocked(process.pid)
         // 終わりを記録し、親へ知らせ、子を付け替える（#46）
@@ -2097,6 +2122,13 @@ internal class ProcessRunner(private val machine: Machine) {
                     ws.unregister(machine.registry)
                     return ready
                 }
+                try {
+                    holdThreadLocked(rt)
+                } catch (e: ThreadHoldRefusedException) {
+                    // まだ rt.waitSet に入れていないので、プロセスの終わりでは外れない
+                    ws.unregister(machine.registry)
+                    throw e
+                }
                 releaseFuelLocked(rt)
                 rt.waitSet = ws
                 rt.process.wait = ws.keys
@@ -2153,6 +2185,7 @@ internal class ProcessRunner(private val machine: Machine) {
             var previous = ProcessState.RUNNING
             lock.withLockValue {
                 if (rt.killed) throw ProcessKilledException()
+                holdThreadLocked(rt)
                 releaseFuelLocked(rt)
                 previous = rt.process.state
                 rt.process.state = ProcessState.WAITING_HOST
@@ -2358,6 +2391,10 @@ internal class ProcessRunner(private val machine: Machine) {
                     awaitHost(future)
                 } catch (e: ProcessKilledException) {
                     // 待っていたプロセスが止められた。結果はもう要らない（後で返す呼び出しは isCancelled が立つ。#532）
+                    lock.withLockValue { started.cancelLocked() }
+                    throw e
+                } catch (e: ThreadHoldRefusedException) {
+                    // 待てずにプロセスが終わる（#1266）。結果は要らない
                     lock.withLockValue { started.cancelLocked() }
                     throw e
                 } catch (e: Exception) {
