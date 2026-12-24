@@ -220,7 +220,7 @@ class ComponentExecTest {
             }
             assertEquals(1, h.scheduler.programs.loads.get())
             assertEquals(emptyList<Int>(), m.lock.withLockValue { m.kernel.processes.all().map { it.pid } })
-            assertEquals(0, h.scheduler.blockingProcesses, "ブロッキング型の枠を使っている")
+            h.assertNoThreadHolds()
             assertTrue(h.scheduler.dedicatedThreads.isEmpty(), "専用スレッドがある")
         }
     }

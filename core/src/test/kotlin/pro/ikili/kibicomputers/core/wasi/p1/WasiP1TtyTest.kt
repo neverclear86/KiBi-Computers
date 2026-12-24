@@ -7,6 +7,7 @@ import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.EnumSource
 import pro.ikili.kibicomputers.core.kernel.SharedPrograms
 import pro.ikili.kibicomputers.core.kernel.Harness
+import pro.ikili.kibicomputers.core.kernel.assertNoThreadHolds
 import pro.ikili.kibicomputers.core.kernel.Machine
 import pro.ikili.kibicomputers.core.kernel.TtySignalHandler
 import pro.ikili.kibicomputers.core.kernel.eventually
@@ -91,7 +92,7 @@ class WasiP1TtyTest {
             if (mode != Mode.UNWIND) return
             eventually(5_000, "スレッドが外れない") { rt.thread == null }
             assertTrue(h.scheduler.dedicatedThreads.isEmpty(), "専用スレッドがある")
-            assertEquals(0, h.scheduler.blockingProcesses, "ブロッキング型の枠を使っている")
+            h.assertNoThreadHolds()
             assertTrue(m.isAtWaitPoint, "待機点でない")
         }
 

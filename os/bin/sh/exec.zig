@@ -105,12 +105,25 @@ fn checkErrexit() void {
 
 // ---- 入り口 ----
 
-pub fn run(node: *Node) Error!void {
+pub fn run(root: *Node) Error!void {
+    // 前で動かすコマンドが 1 つだけの並びは、再帰せずに中のコマンドを動かす（並びの分のホストのスタックを使わない。#1266）
+    var node = root;
+    while (node.kind == .list) {
+        const only = node.kind.list.first orelse break;
+        if (only.next != null or only.background) break;
+        node = only.node;
+    }
     // 入れ子（複合コマンド・eval・`.`）を深くしすぎてスタックが尽きる前に、今のコマンドをやめる（#514）
-    if (util.stackLow()) {
+    const frame: util.Frame = switch (node.kind) {
+        .group, .if_, .loop => if (node.redirs != null) .redirected else .compound,
+        .for_, .case_ => if (node.redirs != null) .redirected else .for_case,
+        else => .run,
+    };
+    if (!util.enter(frame)) {
         util.complain(&.{"too deeply nested"});
         return error.Abort;
     }
+    defer util.leave(frame);
     switch (node.kind) {
         .simple => {
             try runSimple(node);
@@ -189,7 +202,7 @@ noinline fn runSubshell(node: *Node) Error!void {
         return;
     };
     var list = [_]?process.Child{child};
-    state.status = waitChildren(&list, pm);
+    state.status = try waitChildren(&list, pm);
     checkErrexit();
 }
 
@@ -401,7 +414,7 @@ noinline fn runExternal(node: *Node, argv: []const []const u8, assigns: ?*parse.
     map.afterSpawn(list[0] != null);
     map.cleanup();
     if (list[0] == null) return;
-    state.status = waitChildren(&list, pm);
+    state.status = try waitChildren(&list, pm);
 }
 
 /// `NAME=v cmd` の代入を、子の環境変数にする（展開した値は [traced] にも覚える）
@@ -454,12 +467,13 @@ pub var local_frame: usize = 0;
 
 fn callFunction(node: *Node, f: *vars.Func, argv: []const []const u8, assigns: ?*parse.Word, tr: ?[]const []const u8) Error!void {
     // 段の数が上限に届く前でも、スタックが尽きかけていれば止まる（#514。関数の中の入れ子が深いとき）
-    if (state.func_depth >= MAX_FUNC_DEPTH or util.stackLow()) {
+    if (state.func_depth >= MAX_FUNC_DEPTH or !util.enter(.call)) {
         // 呼べなくても、跡は呼ぶときと同じく代入を展開して出してから知らせる（#513）
         try expandAssignsOnly(assigns, tr);
         util.complain(&.{ argv[0], ": too deeply nested function calls" });
         return error.Abort;
     }
+    defer util.leave(.call);
     f.busy += 1;
     defer vars.releaseFunc(f);
     const frame = vars.savedMark();
@@ -515,8 +529,8 @@ fn execBuiltin(node: *Node, argv: []const []const u8) Error!void {
         state.status = if (ok) 0 else 1;
         return;
     }
-    // 置き換えられないので、動かしてその終了コードで終わる
-    try runArgv(node, argv[1..], null, true, null);
+    // 置き換えられないので、動かしてその終了コードで終わる（Ctrl+C で止まったときも）
+    runArgv(node, argv[1..], null, true, null) catch |e| if (e != error.Interrupted) return e;
     process.exit(state.status);
 }
 
@@ -1298,7 +1312,7 @@ fn pumpOut(st: *Stream, data: []const u8) bool {
         var n: usize = 1;
         // 読まない子が途中にいると、最後の子が Ctrl+C で止まっても空きができない。止まったら残りも止めて抜ける
         n += st.watch.check(subs[n..]);
-        if (st.watch.interrupted) {
+        if (st.watch.interrupted != null) {
             st.broken = true;
             return false;
         }
@@ -1339,8 +1353,8 @@ const Watch = struct {
     /// 子（段の位置ごと。シェルの中で動かす段は null）
     children: []const ?process.Child,
     done: [MAX_STAGES]bool = @splat(false),
-    /// どれかが Ctrl+C・Ctrl+\ で止まった
-    interrupted: bool = false,
+    /// どれかが Ctrl+C・Ctrl+\ で止まったら、その `$?`（130・131）。残りの子はシェルが `INTERRUPT` で止めるので、131 を優先する
+    interrupted: ?u8 = null,
     /// 最後の段の終了コード（最後の段が子で、終わったとき）
     last_status: ?u8 = null,
     /// TTY の前景を子に渡した（終わったら、シェルに戻す）
@@ -1373,6 +1387,12 @@ const Watch = struct {
         }
     }
 
+    /// [check] を、待たずに 1 回だけ呼ぶ
+    fn poll(self: *Watch) void {
+        var subs: [MAX_STAGES]wasi.Subscription = undefined;
+        _ = self.check(&subs);
+    }
+
     /// 終わった子を印し、動いている子を [subs] に（userdata は段の位置で FD_READ）足して、足した数を返す。
     /// Ctrl+C・Ctrl+\ で止まった子があれば、残りの子も止める。前景の子が終わったら、動いている最後の子に前景を移す
     /// （終わった子が前景のままだと、Ctrl+C がどこにも届かない）
@@ -1391,11 +1411,11 @@ const Watch = struct {
             if (kibi.cli.abnormalExitText(s) != null and (i == last_idx or self.abnormal == null)) self.abnormal = s;
             if (s == .killed) {
                 if (s.killed) |sig| {
-                    if (sig == .interrupt or sig == .quit) self.interrupted = true;
+                    if (sig == .quit or (sig == .interrupt and self.interrupted == null)) self.interrupted = statusOf(s);
                 }
             }
         }
-        if (self.interrupted) {
+        if (self.interrupted != null) {
             for (self.children, 0..) |maybe, i| {
                 if (!self.done[i]) if (maybe) |c| c.kill(.interrupt) catch {};
             }
@@ -1436,9 +1456,9 @@ fn saveTty() ?kibi.cli.SavedTty {
 /// 子がすべて終わるまで待ち、最後の子の終了コードを返す（ハンドルを閉じる）。
 /// 待つ間に、積んであるヒアドキュメントなどを少しずつ書き、[from] から後に積んだものは最後に片付ける。
 /// 標準入力が TTY で、このシェルが前景なら、子として起こした段のうち動いている最後のものを前景にする。
-/// どれかが Ctrl+C で止まったら残りも止める
-pub fn waitChildren(children: []?process.Child, from: usize) u8 {
-    return waitIo(children, from, null) catch 2;
+/// どれかが Ctrl+C で止まったら残りも止める。会話的なシェルでは、そのとき片付けてから `$?` を入れて `Interrupted`
+pub fn waitChildren(children: []?process.Child, from: usize) Error!u8 {
+    return waitIo(children, from, null);
 }
 
 /// [waitChildren] に加えて、[sink] を書く側が閉じるまで読む。読んだものを置けなければ、子を止めて `OutOfMemory`
@@ -1492,10 +1512,15 @@ fn waitIo(children: []?process.Child, from: usize, sink: ?*Sink) Error!u8 {
     if (failure) |e| return e;
     // コマンド置換の子は、前景のコマンドではないので知らせない
     if (state.interactive and sink == null) if (w.abnormal) |s| reportAbnormal(s);
-    if (w.interrupted and w.fg_given and !state.interactive) {
+    if (w.interrupted) |code| if (w.fg_given) {
+        if (state.interactive) {
+            // 打った行の残り（ループの次の周・`;` の後ろ）をやめる（#1275）
+            state.status = code;
+            return error.Interrupted;
+        }
         // Ctrl+C はシェルのスクリプトごと止める
         process.killPid(process.selfPid(), .interrupt) catch {};
-    }
+    };
     return w.last_status orelse state.status;
 }
 
@@ -1555,7 +1580,10 @@ fn runPipeline(first: *Node, count: usize) Error!void {
                     io.close(pp.read) catch {};
                 }
                 closeDeferred(&deferred_out);
-                _ = waitChildren(children[0..@max(i, 1)], pm);
+                // 語の展開のコマンド置換が Ctrl+C で止まったなら、起こした段も止める
+                const started = children[0..@max(i, 1)];
+                if (e == error.Interrupted) return stopStages(started, pm);
+                _ = try waitChildren(started, pm);
                 return e;
             };
             if (prev_read) |r| io.close(r) catch {};
@@ -1565,7 +1593,8 @@ fn runPipeline(first: *Node, count: usize) Error!void {
     }
     if (prev_read) |r| io.close(r) catch {};
     var last_pure_status: ?u8 = null;
-    var fg_given = false;
+    // シェルの中で動かす段が Ctrl+C を受けた（展開の途中か、出力の空きを待つ間）
+    var interrupted = false;
     for (deferred[0..i], 0..) |d, k| {
         const dn = d orelse continue;
         if (deferred_out[k]) |t| {
@@ -1578,35 +1607,59 @@ fn runPipeline(first: *Node, count: usize) Error!void {
             const prev_stream = stream;
             capture_buf = &buf;
             stream = &st;
-            runStage(dn);
+            interrupted = runStage(dn);
             capture_buf = prev;
             stream = prev_stream;
-            fg_given = fg_given or st.watch.fg_given;
-            if (st.broken) buf.len = 0;
+            // 読む子が Ctrl+C で止まると、空きを待つ側には、子の終わりより先にパイプの閉じが届くことがある。もう一度見る
+            if (st.broken) st.watch.poll();
+            // 空きを待つ間に子へ渡した前景は、段ごとに戻す（後の段のコマンド置換の子に渡せるように。子を待つときに、また渡す）
+            if (st.watch.fg_given) {
+                tty.setForeground(io.STDIN, process.selfPid()) catch {};
+                if (st.watch.interrupted) |code| {
+                    state.status = code;
+                    interrupted = true;
+                }
+            }
+            if (st.broken or interrupted) buf.len = 0;
             queueOwned(t, buf.take());
         } else {
             // 最後の段: シェルの標準出力にそのまま書く
-            runStage(dn);
+            interrupted = runStage(dn);
         }
+        if (interrupted) break;
         if (k == count - 1) last_pure_status = state.status;
     }
-    // 空きを待つ間に子へ渡した前景を戻す（子を待つときに、また渡す）
-    if (fg_given) tty.setForeground(io.STDIN, process.selfPid()) catch {};
+    if (interrupted) {
+        closeDeferred(&deferred_out);
+        return stopStages(children[0..i], pm);
+    }
     if (failed) {
-        _ = waitChildren(children[0..@max(i, 1)], pm);
+        _ = try waitChildren(children[0..@max(i, 1)], pm);
         state.status = 2;
         return;
     }
-    const st = waitChildren(children[0..count], pm);
+    const st = try waitChildren(children[0..count], pm);
     state.status = last_pure_status orelse st;
 }
 
-/// シェルの中で動かす段を動かす。エラーはここで知らせ、`$?` にする（段が止まっても、パイプラインの残りは続ける）
-fn runStage(node: *Node) void {
+/// シェルの中で動かす段を動かす。エラーはここで知らせ、`$?` にする（段が止まっても、パイプラインの残りは続ける）。
+/// ただし、Ctrl+C を受けた（`Interrupted`）なら true
+fn runStage(node: *Node) bool {
     runSimple(node) catch |e| {
+        if (e == error.Interrupted) return true;
         if (e == error.OutOfMemory) util.complain(&.{"out of memory"});
         if (state.status == 0) state.status = if (e == error.Abort) 1 else 2;
     };
+    return false;
+}
+
+/// 起こした段を止めて待ち、片付ける。呼んだときの `$?`（130・131）を残して `Interrupted` を返す
+fn stopStages(children: []?process.Child, from: usize) Error {
+    for (children) |maybe| if (maybe) |c| c.kill(.interrupt) catch {};
+    const status = state.status;
+    _ = waitChildren(children, from) catch {};
+    state.status = status;
+    return error.Interrupted;
 }
 
 fn closeDeferred(fds: []?io.Fd) void {
@@ -1976,7 +2029,10 @@ fn restoreFd(n: u32, saved: ?io.Fd) void {
 }
 
 /// リダイレクトをこのシェルの fd に行う。[save] なら前の fd を [saves] に覚える。失敗したら知らせて false
+/// （呼んだ側が [restoreRedirs] で戻す）。語やヒアドキュメントの展開でエラーを返すとき（`${x?}`、コマンド置換を Ctrl+C で
+/// 止めた）は、呼んだ側は戻せないので、ここで戻してから返す
 fn applyRedirs(first: ?*parse.Redir, saves: *Saves, save: bool) Error!bool {
+    errdefer restoreRedirs(saves);
     var r = first;
     while (r) |x| : (r = x.next) {
         const n = x.fd orelse defaultFd(x.op);

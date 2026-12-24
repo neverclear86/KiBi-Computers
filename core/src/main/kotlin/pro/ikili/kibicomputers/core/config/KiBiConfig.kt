@@ -69,12 +69,20 @@ public object KiBiConfig {
         auto = 0,
     )
 
-    /** カーネルのスレッドのスタックの大きさ（KiB） */
+    /** ワーカー以外のカーネルのスレッドのスタックの大きさ（KiB） */
     @JvmField
     public val THREAD_STACK_KIB: IntEntry = serverInt(
         "scheduler", "threadStackKiB", 16 * 1024, 256, 1024 * 1024, ConfigApply.WORLD_RESTART,
-        "Stack size of each kernel thread, in KiB. Only reserved; memory is used as needed.",
-        "カーネルのスレッド1本のスタックの大きさ（KiB）。予約するだけで、使った分しかメモリを取らない。",
+        "Stack size of each kernel thread that loads programs or starts computers, in KiB. Only reserved; memory is used as needed. Threads that run programs use workerStackKiB.",
+        "実行ファイルの読み込みやコンピューターの起動をするカーネルのスレッド1本のスタックの大きさ（KiB）。予約するだけで、使った分しかメモリを取らない。プログラムを動かすスレッドは workerStackKiB。",
+    )
+
+    /** プログラムを動かすワーカーのスタックの大きさ（KiB。#1266）。古い設定ファイルの `threadStackKiB = 16384` に引かれないよう、別のキーにする */
+    @JvmField
+    public val WORKER_STACK_KIB: IntEntry = serverInt(
+        "scheduler", "workerStackKiB", (SchedulerConfig.DEFAULT_WORKER_STACK_BYTES / 1024).toInt(), 256, 1024 * 1024, ConfigApply.WORLD_RESTART,
+        "Stack size of each thread that runs programs, in KiB. It limits how deep a program can recurse. Larger values let programs that occupy a thread keep more memory.",
+        "プログラムを動かすスレッド1本のスタックの大きさ（KiB）。プログラムの再帰の深さの限りを決める。大きくすると、スレッドを占めるプログラムが持ち続けるメモリが増える。",
     )
 
     /** 1人の持ち主（公平の組。#738）が同時に WASM を実行できるコンピューターの数の上限。0 は上限なし */
@@ -92,6 +100,32 @@ public object KiBiConfig {
         "scheduler", "maxPendingLoadsPerOwner", 64, 0, 65536, ConfigApply.WORLD_RESTART,
         "Maximum number of programs one owner's computers may have waiting to load. Startup and restore are not refused. 0 = no limit.",
         "1人の持ち主のコンピューターが読み込みを待たせられる実行ファイルの数の上限。起動と復元の読み込みは断らない。0 は上限なし。",
+        ownerScoped = true,
+    )
+
+    /** サーバー全体の、スレッドを持つ待ちの枠（#1266） */
+    @JvmField
+    public val MAX_BUSY_THREADS: IntEntry = serverInt(
+        "scheduler", "maxBusyThreads", SchedulerConfig.DEFAULT.maxBlockingProcesses, 1, 65536, ConfigApply.WORLD_RESTART,
+        "Maximum number of programs on the server that may each occupy a thread because they compute for long inside one function. A program over the limit is terminated. Ordinary programs and programs waiting for input do not count.",
+        "1つの関数の中で長く計算し続けてスレッドを1本ずつ占めるプログラムの、サーバー全体の数の上限。超えたプログラムは終わる。ふつうのプログラムと、入力を待つプログラムは数えない。",
+    )
+
+    /** 1人の持ち主（公平の組。#738）の、スレッドを持つ待ちの枠（#1266）。0 は上限なし */
+    @JvmField
+    public val MAX_BUSY_THREADS_PER_OWNER: IntEntry = serverInt(
+        "scheduler", "maxBusyThreadsPerOwner", SchedulerConfig.DEFAULT.maxBlockingProcessesPerGroup, 0, 65536, ConfigApply.WORLD_RESTART,
+        "Maximum number of thread-occupying programs (see maxBusyThreads) on one owner's computers. 0 = no limit.",
+        "1人の持ち主のコンピューターの、スレッドを占めるプログラム（maxBusyThreads を参照）の数の上限。0 は上限なし。",
+        ownerScoped = true,
+    )
+
+    /** サーバー全体の枠が埋まっていても断らない、1人の持ち主の本数（#1266） */
+    @JvmField
+    public val GUARANTEED_BUSY_THREADS_PER_OWNER: IntEntry = serverInt(
+        "scheduler", "guaranteedBusyThreadsPerOwner", SchedulerConfig.DEFAULT.guaranteedBlockingProcessesPerGroup, 0, 65536, ConfigApply.WORLD_RESTART,
+        "Number of thread-occupying programs each owner may run even when maxBusyThreads is reached, so a few owners cannot lock out the others.",
+        "maxBusyThreads に達していても、持ち主ごとに動かせる、スレッドを占めるプログラムの数。少ない人数が枠を埋めても、ほかの人の計算が動く。",
         ownerScoped = true,
     )
 
@@ -195,6 +229,14 @@ public object KiBiConfig {
         "machine", "maxProcesses", MachineConfig.DEFAULT.maxProcesses, 1, KernelLimits.MAX_PROCESSES_CEILING, ConfigApply.RELOAD,
         "Maximum number of processes on one computer.",
         "1台のコンピューターのプロセスの数の上限。",
+    )
+
+    /** 1 台の、スレッドを持つ待ちの枠（#1266） */
+    @JvmField
+    public val MACHINE_MAX_BUSY_THREADS: IntEntry = serverInt(
+        "machine", "maxBusyThreads", MachineConfig.DEFAULT.maxBlockingProcesses, 1, KernelLimits.MAX_PROCESSES_CEILING, ConfigApply.RELOAD,
+        "Maximum number of programs on one computer that may each occupy a thread because they compute for long inside one function. A program over the limit is terminated.",
+        "1つの関数の中で長く計算し続けてスレッドを1本ずつ占めるプログラムの、1台のコンピューターでの数の上限。超えたプログラムは終わる。",
     )
 
     /** 1 tick に実行するホスト呼び出しの数の上限 */
@@ -577,22 +619,22 @@ public object KiBiConfig {
     /**
      * [values] からスケジューラの設定を作る。「自動」の項目は [SchedulerConfig] の既定に任せる。
      *
-     * [ownerGroups] が false なら、公平の組（#738）ごとの上限を掛けない（許可・読み込みとも 0 = 上限なし。#897）。持ち主の仕組みを
+     * [ownerGroups] が false なら、公平の組（#738）ごとの上限を掛けない（許可・読み込み・スレッドを持つ待ちの枠とも 0 = 上限なし。#897）。持ち主の仕組みを
      * 持たない接続層では全台が `FairShareGroup.NONE` の1組になり、組ごとの上限がサーバー全体の上限として効いてしまうため。
      * そのときは [values] の組ごとの項目を読まない（コンフィグに出していないので、読むと既定の 64 が入る）。
-     * 全体の上限（許可・読み込みの1台ごとの上限）はそのまま効く。
-     *
-     * ブロッキング型の枠（[SchedulerConfig.maxBlockingProcesses]・`maxBlockingProcessesPerGroup`、
-     * [MachineConfig.maxBlockingProcesses]）はコンフィグに出さない（#1182、ADR 1182）。本番の `exec` はブロッキング型を作らず、
-     * 段2の燃料待ちなどのスレッドを持つ待ちも数えないので、既定のまま（テストの道具）にする
+     * 全体の上限（許可・スレッドを持つ待ちの枠・読み込みの1台ごとの上限）はそのまま効く。
      */
     @JvmStatic
     @JvmOverloads
     public fun schedulerConfig(values: ConfigValues, moduleStore: ModuleStore, ownerGroups: Boolean = true): SchedulerConfig {
         val builder = SchedulerConfig.builder()
             .threadStackBytes(values[THREAD_STACK_KIB] * KIB)
+            .workerStackBytes(values[WORKER_STACK_KIB] * KIB)
             .maxConcurrentMachinesPerGroup(if (ownerGroups) values[MAX_CONCURRENT_MACHINES_PER_OWNER] else 0)
             .maxPendingLoadsPerGroup(if (ownerGroups) values[MAX_PENDING_LOADS_PER_OWNER] else 0)
+            .maxBlockingProcesses(values[MAX_BUSY_THREADS])
+            .maxBlockingProcessesPerGroup(if (ownerGroups) values[MAX_BUSY_THREADS_PER_OWNER] else 0)
+            .guaranteedBlockingProcessesPerGroup(if (ownerGroups) values[GUARANTEED_BUSY_THREADS_PER_OWNER] else 0)
             .compilerThreads(values[COMPILER_THREADS])
             .programCacheEntries(values[PROGRAM_CACHE_ENTRIES])
             .programCacheBytes(values[PROGRAM_CACHE_MIB] * MIB)
@@ -638,6 +680,7 @@ public object KiBiConfig {
         lastProfile?.let { (v, p) -> if (v === values) return p }
         val base = MachineConfig.builder()
             .maxProcesses(values[MACHINE_MAX_PROCESSES])
+            .maxBlockingProcesses(values[MACHINE_MAX_BUSY_THREADS])
             .maxHostCallsPerTick(values[MACHINE_MAX_HOST_CALLS_PER_TICK])
             .maxEventQueues(values[MACHINE_MAX_EVENT_QUEUES])
             .maxPendingEventBytes((values[MACHINE_MAX_PENDING_EVENT_KIB] * KIB).toInt())

@@ -15,7 +15,7 @@ import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import java.time.Duration
 import java.util.UUID
 
-/** ブロッキング型の枠の、公平の組（持ち主）ごとの上限と、組の鍵の差し替え（#738） */
+/** スレッドを持つ待ちの枠（ここではブロッキング型で取る。#1266）の、公平の組（持ち主）ごとの上限と、組の鍵の差し替え（#738） */
 class FairShareBlockingTest {
     private val ownerA = UUID(0, 1)
     private val ownerB = UUID(0, 2)
@@ -88,7 +88,6 @@ class FairShareBlockingTest {
     @Test
     fun `組の上限は、持ち主なしの台にも1組として掛かる`() = timeout {
         // ADR 0738: 自動設置・FakePlayer の台（持ち主なし）も1組として上限に当たる。
-        // ブロッキング型の枠はコンフィグに出さない（テスト専用。#1182）ので、SchedulerConfig で直接組む
         val config = SchedulerConfig.builder().maxConcurrentMachines(4).maxBlockingProcesses(4).maxBlockingProcessesPerGroup(1).build()
         Harness(config).use { h ->
             val m1 = h.machine()
@@ -107,7 +106,8 @@ class FairShareBlockingTest {
 
     @Test
     fun `サーバー全体の上限で断ったら、組の数も戻す`() = timeout {
-        val config = SchedulerConfig.builder().maxConcurrentMachines(4).maxBlockingProcesses(1).maxBlockingProcessesPerGroup(8).build()
+        val config = SchedulerConfig.builder().maxConcurrentMachines(4).maxBlockingProcesses(1).maxBlockingProcessesPerGroup(8)
+            .guaranteedBlockingProcessesPerGroup(0).build()
         Harness(config).use { h ->
             val m1 = h.machine(environment = env(ownerA))
             val m2 = h.machine(environment = env(ownerB))

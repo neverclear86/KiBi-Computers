@@ -2,6 +2,7 @@ package pro.ikili.kibicomputers.core.kernel.process
 
 import pro.ikili.kibicomputers.core.kernel.ProcessKilledException
 import pro.ikili.kibicomputers.core.kernel.ResourceLimitException
+import pro.ikili.kibicomputers.core.kernel.ThreadHoldRefusedException
 import pro.ikili.kibicomputers.core.runtime.WasmLinkException
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.WasmMemoryAccessException
@@ -20,6 +21,7 @@ internal fun crashReason(t: Throwable): String = when (t) {
     is WasmLinkException -> "cannot instantiate module"
     is WasmMemoryAccessException -> "host call accessed memory out of bounds"
     is ResourceLimitException -> "resource limit exceeded"
+    is ThreadHoldRefusedException -> "too many busy threads (${t.refusal.stage.label} limit ${t.refusal.limit})"
     is ProcessKilledException -> "killed"
     is StackOverflowError -> trapReason(WasmTrapKind.STACK_OVERFLOW)
     is OutOfMemoryError -> "out of host memory"
