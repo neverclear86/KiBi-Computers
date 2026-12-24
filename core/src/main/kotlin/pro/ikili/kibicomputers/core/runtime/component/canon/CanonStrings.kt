@@ -102,6 +102,7 @@ internal object CanonStrings {
         cx.checkAligned(ptr, align, "文字列")
         cx.checkInMemory(ptr, byteLength, "文字列")
         cx.budget.take(byteLength, 1)
+        cx.budget.hold?.addString(byteLength)
         val bytes = cx.mem.read(ptr.toInt(), byteLength.toInt())
         val s = when (kind) {
             Simple.UTF8 -> decodeUtf8(bytes)
@@ -143,43 +144,49 @@ internal object CanonStrings {
     private fun decodeLatin1(bytes: ByteArray): String = String(bytes, Charsets.ISO_8859_1)
 
     // ---- lower ----
+    //
+    // 変換した配列は、線形メモリへ書いたら realloc を呼ぶ前に手放す（変数に置かずに [write] へ渡す）。realloc はゲストのコードなので
+    // 戻らずに燃料を待つことがあり、その間に持っている配列は [CanonHold] に数えていない（#1269）
 
     /** 元の符号化（latin1+utf16 を分けたもの） */
     private enum class Simple { UTF8, UTF16, LATIN1 }
 
+    private fun simpleOf(v: CanonValue.Str): Simple = when (v.encoding) {
+        CanonStringEncoding.UTF8 -> Simple.UTF8
+        CanonStringEncoding.UTF16 -> Simple.UTF16
+        CanonStringEncoding.LATIN1_UTF16 -> if (v.taggedCodeUnits and TAG != 0L) Simple.UTF16 else Simple.LATIN1
+    }
+
+    /** 印を除いた、元の符号化での単位の数 */
+    private fun unitsOf(v: CanonValue.Str): Long =
+        if (v.encoding == CanonStringEncoding.LATIN1_UTF16) v.taggedCodeUnits and TAG.inv() else v.taggedCodeUnits
+
+    /** [units] 個の単位を [kind] で置いたときのバイト数 */
+    private fun byteLength(kind: Simple, units: Long): Long = if (kind == Simple.UTF16) 2 * units else units
+
+    /** [v] の、元の符号化でのバイト数 */
+    fun byteLength(v: CanonValue.Str): Long = byteLength(simpleOf(v), unitsOf(v))
+
     /** [v] を線形メモリに置き、`(ptr, tagged_code_units)` を返す（`store_string_into_range`） */
     @Throws(WasmTrapException::class)
     fun store(cx: CanonContext, v: CanonValue.Str): LongArray {
-        val tagged = v.taggedCodeUnits
-        val simple: Simple
-        val units: Long
-        if (v.encoding == CanonStringEncoding.LATIN1_UTF16) {
-            if (tagged and TAG != 0L) {
-                simple = Simple.UTF16
-                units = tagged xor TAG
-            } else {
-                simple = Simple.LATIN1
-                units = tagged
-            }
-        } else {
-            simple = if (v.encoding == CanonStringEncoding.UTF8) Simple.UTF8 else Simple.UTF16
-            units = tagged
-        }
+        val simple = simpleOf(v)
+        val units = unitsOf(v)
         val s = v.value
         return when (cx.encoding) {
             CanonStringEncoding.UTF8 -> when (simple) {
-                Simple.UTF8 -> copy(cx, units, 1, 1, utf8(s))
+                Simple.UTF8 -> copy(cx, s, units, 1, Simple.UTF8)
                 Simple.UTF16 -> toUtf8(cx, s, units, units * 3)
                 Simple.LATIN1 -> toUtf8(cx, s, units, units * 2)
             }
             CanonStringEncoding.UTF16 -> when (simple) {
                 Simple.UTF8 -> utf8ToUtf16(cx, s, units)
-                Simple.UTF16, Simple.LATIN1 -> copy(cx, units, 2, 2, utf16(s))
+                Simple.UTF16, Simple.LATIN1 -> copy(cx, s, units, 2, Simple.UTF16)
             }
             CanonStringEncoding.LATIN1_UTF16 -> when (v.encoding) {
                 CanonStringEncoding.UTF8, CanonStringEncoding.UTF16 -> toLatin1OrUtf16(cx, s, units)
                 CanonStringEncoding.LATIN1_UTF16 -> when (simple) {
-                    Simple.LATIN1 -> copy(cx, units, 1, 2, latin1(s))
+                    Simple.LATIN1 -> copy(cx, s, units, 2, Simple.LATIN1)
                     else -> probablyUtf16ToLatin1OrUtf16(cx, s, units)
                 }
             }
@@ -187,12 +194,17 @@ internal object CanonStrings {
     }
 
     /** `store_string_copy`: 元と同じ長さで 1 回だけ取って写す */
-    private fun copy(cx: CanonContext, units: Long, unitSize: Int, align: Int, encoded: ByteArray): LongArray {
-        val dstLength = unitSize * units
-        check(dstLength == encoded.size.toLong()) { "文字列の長さが合わない（$dstLength / ${encoded.size}）" }
+    private fun copy(cx: CanonContext, s: String, units: Long, align: Int, kind: Simple): LongArray {
+        val dstLength = byteLength(kind, units)
         cx.budget.take(dstLength, 1)
         val ptr = cx.allocate(align, dstLength)
-        write(cx, ptr, encoded, 0, encoded.size)
+        val encoded = when (kind) {
+            Simple.UTF8 -> utf8(s)
+            Simple.UTF16 -> utf16(s)
+            Simple.LATIN1 -> latin1(s)
+        }
+        check(dstLength == encoded.size.toLong()) { "文字列の長さが合わない（$dstLength / ${encoded.size}）" }
+        write(cx, ptr, encoded)
         return longArrayOf(ptr, units)
     }
 
@@ -202,16 +214,15 @@ internal object CanonStrings {
         var ptr = cx.allocate(1, units)
         val k = s.indexOfFirst { it.code >= 0x80 }
         if (k < 0) {
-            write(cx, ptr, latin1(s), 0, s.length)
+            write(cx, ptr, latin1(s))
             return longArrayOf(ptr, units)
         }
         // k より前は ASCII なので、文字の番号とバイトの位置が同じ
-        write(cx, ptr, latin1(s.substring(0, k)), 0, k)
+        write(cx, ptr, latin1(s.substring(0, k)))
         ptr = cx.reallocate(ptr, units, 1, worstCase)
-        val encoded = utf8(s)
-        write(cx, ptr + k, encoded, k, encoded.size - k)
-        if (worstCase > encoded.size) ptr = cx.reallocate(ptr, worstCase, 1, encoded.size.toLong())
-        return longArrayOf(ptr, encoded.size.toLong())
+        val size = write(cx, ptr, utf8(s), from = k)
+        if (worstCase > size) ptr = cx.reallocate(ptr, worstCase, 1, size)
+        return longArrayOf(ptr, size)
     }
 
     /** `store_utf8_to_utf16`: 最悪の大きさ（UTF-8 のバイト数 × 2）で取り、短ければ縮める */
@@ -219,10 +230,9 @@ internal object CanonStrings {
         val worstCase = 2 * units
         cx.budget.take(worstCase, 1)
         var ptr = cx.allocate(2, worstCase)
-        val encoded = utf16(s)
-        write(cx, ptr, encoded, 0, encoded.size)
-        if (encoded.size < worstCase) ptr = cx.reallocate(ptr, worstCase, 2, encoded.size.toLong())
-        return longArrayOf(ptr, encoded.size / 2L)
+        val size = write(cx, ptr, utf16(s))
+        if (size < worstCase) ptr = cx.reallocate(ptr, worstCase, 2, size)
+        return longArrayOf(ptr, size / 2)
     }
 
     /** `store_string_to_latin1_or_utf16`: latin1 として取り、2^8 以上の文字を見たら UTF-16 に広げる */
@@ -233,22 +243,24 @@ internal object CanonStrings {
         val k = s.indexOfFirst { it.code >= 0x100 }
         if (k < 0) {
             // すべて latin1（文字の数 = バイト数）
-            val dstLength = s.length.toLong()
-            write(cx, ptr, latin1(s), 0, s.length)
+            val dstLength = write(cx, ptr, latin1(s))
             if (dstLength < units) ptr = cx.reallocate(ptr, units, 2, dstLength)
             return longArrayOf(ptr, dstLength)
         }
-        write(cx, ptr, latin1(s.substring(0, k)), 0, k)
+        write(cx, ptr, latin1(s.substring(0, k)))
         ptr = cx.reallocate(ptr, units, 2, worstCase)
-        // 仕様どおり、取り直した場所にある latin1 の k バイトを、その場で UTF-16 に広げる
+        widenLatin1(cx, ptr, k)
+        val size = write(cx, ptr, utf16(s), from = 2 * k)
+        if (worstCase > size) ptr = cx.reallocate(ptr, worstCase, 2, size)
+        return longArrayOf(ptr, (size / 2) or TAG)
+    }
+
+    /** 仕様どおり、取り直した場所にある latin1 の [k] バイトを、その場で UTF-16 に広げる */
+    private fun widenLatin1(cx: CanonContext, ptr: Long, k: Int) {
         val head = cx.mem.read(ptr.toInt(), k)
         val widened = ByteArray(2 * k)
         for (j in 0 until k) widened[2 * j] = head[j]
-        write(cx, ptr, widened, 0, widened.size)
-        val encoded = utf16(s)
-        write(cx, ptr + 2 * k, encoded, 2 * k, encoded.size - 2 * k)
-        if (worstCase > encoded.size) ptr = cx.reallocate(ptr, worstCase, 2, encoded.size.toLong())
-        return longArrayOf(ptr, (encoded.size / 2L) or TAG)
+        write(cx, ptr, widened)
     }
 
     /** `store_probably_utf16_to_latin1_or_utf16`: UTF-16 で書き、すべて latin1 なら詰めて縮める */
@@ -256,17 +268,17 @@ internal object CanonStrings {
         val srcByteLength = 2 * units
         cx.budget.take(srcByteLength, 1)
         var ptr = cx.allocate(2, srcByteLength)
-        val encoded = utf16(s)
-        write(cx, ptr, encoded, 0, encoded.size)
-        if (s.any { it.code >= 0x100 }) return longArrayOf(ptr, (encoded.size / 2L) or TAG)
-        val latin1Size = encoded.size / 2
-        write(cx, ptr, latin1(s), 0, latin1Size)
-        ptr = cx.reallocate(ptr, srcByteLength, 2, latin1Size.toLong())
-        return longArrayOf(ptr, latin1Size.toLong())
+        val size = write(cx, ptr, utf16(s))
+        if (s.any { it.code >= 0x100 }) return longArrayOf(ptr, (size / 2) or TAG)
+        val latin1Size = write(cx, ptr, latin1(s))
+        ptr = cx.reallocate(ptr, srcByteLength, 2, latin1Size)
+        return longArrayOf(ptr, latin1Size)
     }
 
-    private fun write(cx: CanonContext, ptr: Long, src: ByteArray, offset: Int, length: Int) {
-        if (length > 0) cx.mem.write(ptr.toInt(), src, offset, length)
+    /** 場所 [ptr] に置く [encoded] のうち、[from] バイト目から後ろを書き、[encoded] 全体のバイト数を返す */
+    private fun write(cx: CanonContext, ptr: Long, encoded: ByteArray, from: Int = 0): Long {
+        if (encoded.size > from) cx.mem.write((ptr + from).toInt(), encoded, from, encoded.size - from)
+        return encoded.size.toLong()
     }
 
     private fun utf8(s: String): ByteArray = s.toByteArray(Charsets.UTF_8)

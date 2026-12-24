@@ -92,7 +92,7 @@ resource の型の照合は、plan の `ResourceInfo.canonical`（正規の番�
 
 ### 上限（仮の値）
 
-1 つのプロセス（全インスタンスの合計）で同時に持てるハンドルの数を、仮に 4,096 にする（`CanonLimits.MAX_HANDLES`。確定は #251）。超える追加はトラップ。仕様の上限（`Table.MAX_LENGTH` = 2^28-1。`CanonLimits.MAX_TABLE_LENGTH`）より早く止める。p1 の fd 表の上限（256）より大きいのは、pollable・stream とコンポーネントの内部の resource が増えるため。上限まで使っても、配列を倍に広げる余りを入れて 1 台 200KB 未満に収まる。
+1 つのプロセス（全インスタンスの合計）で同時に持てるハンドルの数を、仮に 4,096 にする（`CanonLimits.MAX_HANDLES`。確定は #251）。超える追加はトラップ。仕様の上限（`Table.MAX_LENGTH` = 2^28-1。`CanonLimits.MAX_TABLE_LENGTH`）より早く止める。p1 の fd 表の上限（256）より大きいのは、pollable・stream とコンポーネントの内部の resource が増えるため。上限まで使っても、配列を倍に広げる余りを入れて 1 プロセス 200KB 未満に収まる。
 
 ### #269 への申し送り（保存の材料。形は決めない）
 
