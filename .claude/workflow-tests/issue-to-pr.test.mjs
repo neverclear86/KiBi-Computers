@@ -16,8 +16,13 @@ const SOURCE = readFileSync(join(here, '..', 'workflows', 'issue-to-pr.js'), 'ut
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
 
 const PR = 906
-// docs/design/roots.md の番号（#1261。食い違いは下のテストで落ちる）
+// 偽の agent が返す根の番号の表（#1261）。docs/design/roots.md の写しではない（表に足しても、ここは直さなくてよい）
 const ROOT_NUMBERS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+// 同じ根の `根:` の行を持つ Issue と、根の設計の Issue（#1261）
+const sibling = (number, createdAt = `2026-12-25T00:00:${String(number % 60).padStart(2, '0')}Z`) => ({ number, createdAt })
+const openDesign = { number: 950, state: 'OPEN', stateReason: '', closedAt: null }
+// root-check の結果。一覧には自分（#904）が入っている
+const checked = (lines, extra = {}) => ({ lines, knownRoots: ROOT_NUMBERS, siblings: [sibling(904)], rootDesigns: [], ...extra })
 const IMPL = {
   status: 'pr_opened', pr: PR, branch: 'issue-904-x', worktree: 'D:/w/issue-904', publicApiChanged: false,
   touchesConcurrency: false, summary: 'done', openQuestions: [], gradleStillRunning: false, runningLogs: [],
@@ -76,7 +81,7 @@ async function run(overrides = {}, args = { issues: [904] }) {
     'stack-merge': () => ({ ...MERGED, stackMergeOutcome: 'merged' }),
     'stack-note': () => 'ok',
     // 不具合の直しの PR の根の番号の確かめ（#1261）。後追いの Issue のときだけ呼ばれる
-    'root-check': () => ({ lines: ['根: 5'], knownRoots: ROOT_NUMBERS, rootDesigns: [] }),
+    'root-check': () => checked(['根: 5']),
     'root-fix': () => 'ok',
   }
   const agent = async (prompt, opts) => {
@@ -3059,7 +3064,6 @@ test('#1229 PR がない実装の段階の差分は、resume ではなく流し�
 
 // ---- 同じ根の後追いを 3 件目で止める（原則 14。#1261） ----
 
-const sibling = (number, createdAt = `2026-12-25T00:00:${String(number % 60).padStart(2, '0')}Z`) => ({ number, createdAt })
 const followIssue = (extra = {}) => ({
   number: 904, title: 't', areas: ['tooling'], openDeps: [], blockedReason: null, needsPlan: false,
   followUp: true, root: 5, safety: false, siblings: [sibling(904)], rootDesigns: [], ...extra,
@@ -3071,11 +3075,14 @@ const stopped = (r, reason) => {
   assert.equal(r.result.results.length, 0)
   assert.match(r.result.skipped[0].blockedReason, reason)
 }
+const RESUMED = { ok: true, title: 't', areas: ['tooling'], branch: 'issue-904-x', worktree: 'D:/w/issue-904', publicApiChanged: false, touchesConcurrency: false, summary: 's', followUp: true, root: 5 }
+const resumeRun = (extra = {}, overrides = {}) => run({ resume: () => ({ ...RESUMED, ...extra }), ...overrides }, { resume: [{ issue: 904, pr: PR }] })
 
-test('#1261 根の一覧（docs/design/roots.md）の番号は、1 から欠番なく並ぶ', () => {
+test('#1261 根の一覧（docs/design/roots.md）の番号は、重複せず、増える順に並ぶ（欠番はよい）', () => {
   const text = readFileSync(join(here, '..', '..', 'docs', 'design', 'roots.md'), 'utf8')
   const numbers = text.split('\n').map(l => /^\| *([0-9]+) *\|/.exec(l)?.[1]).filter(Boolean).map(Number)
-  assert.deepEqual(numbers, ROOT_NUMBERS)
+  assert.ok(numbers.length > 0)
+  assert.deepEqual(numbers, [...new Set(numbers)].sort((a, b) => a - b))
 })
 
 test('#1261 3 件目の後追いは、選択の段階で止まる', async () => {
@@ -3104,28 +3111,45 @@ test('#1261 一覧が読めなければ（knownRoots が空）、後追いは止
   stopped(await run({ select: () => ({ issues: [followIssue()], knownRoots: [] }) }), /にない番号/)
 })
 
+test('#1261 根の行の一覧に自分が入っていなければ（集め損ね・外部の作者）、件数を信じずに止まる', async () => {
+  stopped(await followRun({ siblings: [] }), /件数を数えられない/)
+  stopped(await followRun({ siblings: [sibling(901), sibling(902)] }), /件数を数えられない/)
+})
+
 test('#1261 安全に関わる例外は 3 件目でも直し、根の設計の Issue を同時に作らせて、マージの前に確かめる', async () => {
-  const r = await followRun({ ...THIRD, safety: true }, { 'root-check': () => ({ lines: ['根: 5'], knownRoots: ROOT_NUMBERS, rootDesigns: [950] }) })
+  const r = await followRun({ ...THIRD, safety: true }, { 'root-check': () => checked(['根: 5'], { ...THIRD, rootDesigns: [openDesign] }) })
   assert.equal(r.issue.status, 'merged')
   assert.match(r.promptOf('implement'), /同時に、根の設計の Issue を作る（本文に行の頭から `根の設計: 5`/)
-  assert.match(r.promptOf('root-check'), /kind が「根の設計」で root が 5/)
+  assert.equal(r.count('root-fix'), 0)
 })
 
 test('#1261 安全の例外で根の設計の Issue が作られていなければ、1 回整えさせて、それでもなければマージしない', async () => {
-  const r = await followRun({ ...THIRD, safety: true })
+  const r = await followRun({ ...THIRD, safety: true }, { 'root-check': () => checked(['根: 5'], THIRD) })
   assert.equal(r.count('root-fix'), 1)
+  assert.match(r.promptOf('root-fix'), /開いた根の設計の Issue（本文に行の頭から `根の設計: 5`）がまだなければ/)
   assert.equal(r.count('merge'), 0)
   assert.equal(r.issue.status, 'needs_human')
 })
 
+for (const stateReason of ['COMPLETED', 'NOT_PLANNED']) {
+  test(`#1261 安全の例外は、閉じた古い根の設計の Issue（${stateReason}）では通らない`, async () => {
+    const closed = { number: 800, state: 'CLOSED', stateReason, closedAt: '2026-12-24T00:00:00Z' }
+    const r = await followRun({ ...THIRD, safety: true, rootDesigns: [closed] }, { 'root-check': () => checked(['根: 5'], { ...THIRD, rootDesigns: [closed] }) })
+    assert.equal(r.count('root-fix'), 1)
+    assert.equal(r.count('merge'), 0)
+    assert.match(r.promptOf('cross-check'), /開いた根の設計の Issue/)
+  })
+}
+
 test('#1261 根の設計の Issue が開いている間は、1 件目でも単独で直さない', async () => {
-  stopped(await followRun({ rootDesigns: [{ number: 800, state: 'OPEN', stateReason: null, closedAt: null }] }), /根の設計の Issue が開いている/)
+  stopped(await followRun({ rootDesigns: [openDesign] }), /根の設計の Issue が開いている/)
 })
 
 test('#1261 根の設計が完了で閉じたら、その後の Issue から数え直す。取りやめ（NOT_PLANNED）では数え直さない', async () => {
   const design = stateReason => [{ number: 800, state: 'CLOSED', stateReason, closedAt: '2026-12-26T00:00:00Z' }]
   const siblings = [sibling(901), sibling(902), sibling(904, '2026-12-27T00:00:00Z')]
-  const reset = await followRun({ siblings, rootDesigns: design('COMPLETED') })
+  const facts = { siblings, rootDesigns: design('COMPLETED') }
+  const reset = await followRun(facts, { 'root-check': () => checked(['根: 5'], facts) })
   assert.equal(reset.issue.status, 'merged')
   stopped(await followRun({ siblings, rootDesigns: design('NOT_PLANNED') }), /3 件目/)
 })
@@ -3140,20 +3164,30 @@ test('#1261 選択の指示に、後追いの定義と、根の行を集める�
   const r = await run()
   const p = r.promptOf('select')
   assert.match(p, /followUp: 後追い/)
-  assert.match(p, /gh issue list --state all --limit 5000/)
+  assert.match(p, /gh api --paginate 'repos\/neverclear86\/KiBi-Computers\/issues\?state=all&per_page=100'/)
   assert.match(p, /git show origin\/main:docs\/design\/roots\.md/)
   assert.ok(r.schemaOf('select').required.includes('knownRoots'))
+})
+
+test('#1261 根の行を集めるコマンドは、オーナー・共同作業者の Issue だけを数え、マージの前の確かめでは根で絞る', async () => {
+  const r = await followRun()
+  const check = r.promptOf('root-check')
+  for (const who of ['OWNER', 'MEMBER', 'COLLABORATOR']) assert.ok(check.includes(`.author_association == "${who}"`), who)
+  assert.match(check, /select\(\.pull_request == null and /)
+  assert.match(check, /\| select\(\.root == 5\)'/)
 })
 
 for (const [name, lines, reason] of [
   ['番号の行がない', [], /`根: <番号>` の行がない/],
   ['番号が書いていない', ['根: <番号>'], /`根: <番号>` の行がない/],
   ['一覧にない番号', ['根: 99'], /根の番号 99 が/],
+  ['Issue の根と違う番号', ['根: 3'], /根の番号 3 が、Issue の根 5 と違う/],
 ]) {
   test(`#1261 不具合の直しの PR に${name}なら、1 回整えさせて、直らなければマージしない`, async () => {
-    const r = await followRun({}, { 'root-check': () => ({ lines, knownRoots: ROOT_NUMBERS, rootDesigns: [] }) })
+    const r = await followRun({}, { 'root-check': () => checked(lines) })
     assert.equal(r.count('root-check'), 2)
     assert.equal(r.count('root-fix'), 1)
+    assert.match(r.promptOf('root-fix'), /`根: 5`（Issue の根/)
     assert.equal(r.count('merge'), 0)
     assert.equal(r.issue.status, 'needs_human')
     assert.match(r.promptOf('cross-check'), reason)
@@ -3161,7 +3195,7 @@ for (const [name, lines, reason] of [
 }
 
 test('#1261 整えたあとで番号の行があれば、マージする', async () => {
-  const r = await followRun({}, { 'root-check': [{ lines: [], knownRoots: ROOT_NUMBERS, rootDesigns: [] }, { lines: ['根：5（保存の状態）'], knownRoots: ROOT_NUMBERS, rootDesigns: [] }] })
+  const r = await followRun({}, { 'root-check': [checked([]), checked(['根：5（保存の状態）'])] })
   assert.equal(r.issue.status, 'merged')
   assert.equal(r.count('root-fix'), 1)
 })
@@ -3172,11 +3206,35 @@ test('#1261 根の番号の確かめが結果を返さなければ、マージ�
   assert.equal(r.issue.status, 'needs_human')
 })
 
+test('#1261 マージの前の確かめで件数の一覧に自分が入っていなければ、マージしない', async () => {
+  const r = await followRun({}, { 'root-check': () => checked(['根: 5'], { siblings: [] }) })
+  assert.equal(r.count('merge'), 0)
+  assert.match(r.promptOf('cross-check'), /件数を数えられない/)
+})
+
 test('#1261 resume した後追いの PR も、マージの前に根の番号を確かめる', async () => {
-  const resumed = { ok: true, title: 't', areas: ['tooling'], branch: 'issue-904-x', worktree: 'D:/w/issue-904', publicApiChanged: false, touchesConcurrency: false, summary: 's', followUp: true, root: 5 }
-  const r = await run({ resume: () => resumed }, { resume: [{ issue: 904, pr: PR }] })
+  const r = await resumeRun()
   assert.equal(r.issue.status, 'merged')
   assert.equal(r.count('root-check'), 1)
+})
+
+test('#1261 resume した 3 件目の PR は、開いた根の設計の Issue がなければ整えさせて、それでもなければマージしない', async () => {
+  const r = await resumeRun({}, { 'root-check': () => checked(['根: 5'], THIRD) })
+  assert.equal(r.count('root-fix'), 1)
+  assert.match(r.promptOf('root-fix'), /根の設計: 5/)
+  assert.equal(r.count('merge'), 0)
+  assert.equal(r.issue.status, 'needs_human')
+  const open = await resumeRun({}, { 'root-check': () => checked(['根: 5'], { ...THIRD, rootDesigns: [openDesign] }) })
+  assert.equal(open.issue.status, 'merged')
+})
+
+test('#1261 resume した PR の Issue に根の行がなければ、表の番号を選んで書かせ（`根: null` にしない）、あれば通る', async () => {
+  const r = await resumeRun({ root: null }, { 'root-check': [checked([], { siblings: [] }), checked(['根: 3'], { siblings: [] })] })
+  assert.equal(r.issue.status, 'merged')
+  const fix = r.promptOf('root-fix')
+  assert.doesNotMatch(fix, /null/)
+  assert.match(fix, /`docs\/design\/roots\.md` の表から、この不具合の根に当たるものを選ぶ/)
+  assert.match(r.promptOf('root-check'), /siblings と rootDesigns は \[\] にする/)
 })
 
 test('#1261 レビューの最初の観点は「同じ根の別の形が残っていないか」で、ずれは設計書の節と PR 本文で見る', async () => {
@@ -3193,4 +3251,12 @@ test('#1261 別の Issue を作りうる段階の指示に、後追いの Issue 
   const r = await run({ review: [{ findings: [finding] }], verify: [{ confirmed: [0], notes: '' }], fix: [{ pushed: true, summary: 'ok', gradleStillRunning: false, runningLogs: [] }] })
   for (const kind of ['implement', 'fix']) assert.match(r.promptOf(kind), /不具合の後追いなら、本文に行の頭から `根: <番号>` を書く/, kind)
   assert.match(r.promptOf('implement'), /再現テストのパッチがあれば、数えた値/)
+})
+
+test('#1261 不安定なテストの Issue を作りうる段階の指示にも、根の番号を書く決まりが入る', async () => {
+  const rule = /本文に行の頭から `根: <番号>` を書く（番号は `docs\/design\/roots\.md` の表。不安定なテストはふつう 8/
+  const single = await run({ ci: [FAILED_CI, OK_CI], 'ci-fix': [{ pushed: false, rerun: true, summary: 'flaky' }], merge: [CI_FAIL], 'merge-flaky': [FLAKY], 'merge-rerun': [MERGED] })
+  for (const kind of ['ci-fix', 'merge-flaky']) assert.match(single.promptOf(kind), rule, kind)
+  const stacked = await stackRun({ 'stack-merge-flaky': [S_FLAKY], 'stack-merge-rerun': [S_MERGED] })
+  assert.match(stacked.promptOf('stack-merge-flaky'), rule)
 })

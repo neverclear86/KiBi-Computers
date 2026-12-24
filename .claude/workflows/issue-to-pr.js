@@ -527,11 +527,25 @@ function lockAreas(areas) {
 const ROOT_LIMIT = 3
 const ROOTS_FILE = 'docs/design/roots.md'
 const ROOT_NUMBERS_COMMAND = `grep -oE '^\\| *[0-9]+ *\\|' | tr -dc '0-9\\n'`
-// 本文の「根:」「根の設計:」の行を持つ Issue を全部出す（GitHub の検索は、日本語の行を正確には引けない）
-const ROOT_SCAN_COMMAND = `gh issue list --state all --limit 5000 --json number,body,state,stateReason,createdAt,closedAt --jq '.[] | . as $i | .body | split("\\n")[] | match("^(根の設計|根)[:：][ \\t]*([0-9]+)") | {kind: .captures[0].string, root: (.captures[1].string|tonumber), number: $i.number, state: $i.state, stateReason: $i.stateReason, createdAt: $i.createdAt, closedAt: $i.closedAt}'`
+// 本文の「根:」「根の設計:」の行を持つ Issue を出す（GitHub の検索は、日本語の行を正確には引けない）。root を渡すと、その根のものだけを出す。
+// このリポジトリは公開なので、作者がオーナーか共同作業者の Issue の行だけを数える（外部の投稿で件数を増やしたり、根の後追いを止めたりできないように）。
+// REST の一覧は PR も返すので除き、state と state_reason は大文字にそろえる
+const rootScanCommand = root => `gh api --paginate 'repos/${REPO}/issues?state=all&per_page=100' --jq '.[] | select(.pull_request == null and (.author_association == "OWNER" or .author_association == "MEMBER" or .author_association == "COLLABORATOR")) | . as $i | (.body // "") | split("\\n")[] | match("^(根の設計|根)[:：][ \\t]*([0-9]+)") | {kind: .captures[0].string, root: (.captures[1].string|tonumber), number: $i.number, state: ($i.state|ascii_upcase), stateReason: (($i.state_reason // "")|ascii_upcase), createdAt: $i.created_at, closedAt: $i.closed_at}${root == null ? '' : ` | select(.root == ${Number(root)})`}'`
 const FOLLOW_UP_DEF = '後追い（実装・レビュー・テスト・利用のあとで見つかった不具合や取りこぼしを直す Issue。Epic の計画のタスク、`docs/design/foundation-review.md` の改訂案の項目、本文に `根の設計:` の行がある Issue は、後追いではない）'
 // 段階のエージェントが別の Issue を作るときの決まり
 const FOLLOW_UP_ISSUE_RULE = `作る Issue が不具合の後追いなら、本文に行の頭から \`根: <番号>\` を書く（番号は \`${ROOTS_FILE}\` の表。合う根がなければ、表の末尾に次の番号で足して、この PR に含める）。`
+const ROOT_NOT_SCANNED = '根の行の一覧にこの Issue が入っていない。作者が OWNER / MEMBER / COLLABORATOR でないか、行の頭に `根: <番号>` がないか、一覧を集める段階の失敗'
+
+// 同じ根の後追いの何件目かと、根の設計の Issue が開いているか。facts は段階が集めた siblings・rootDesigns。
+// scanned は一覧に自分が入っているか。入っていなければ集め損ねているので、件数を信じない
+function rootCount(number, facts) {
+  const designs = facts.rootDesigns ?? []
+  // 根の設計が完了で閉じたら、その後に作った Issue から数え直す（閉じた時刻は ISO 8601 の文字列なので、文字列で比べられる）
+  const since = designs.filter(d => d.state === 'CLOSED' && d.stateReason === 'COMPLETED').map(d => d.closedAt).sort().pop() ?? ''
+  const siblings = facts.siblings ?? []
+  const earlier = new Set(siblings.filter(s => s.number < number && s.createdAt > since).map(s => s.number))
+  return { scanned: siblings.some(s => s.number === number), ordinal: earlier.size + 1, designOpen: designs.some(d => d.state === 'OPEN') }
+}
 
 // 選択の段階の結果の 1 件に、後追いの関門を当てる。止めるときは blockedReason を入れて返す。
 // needsRootDesign は、安全の例外で先に直すときに、根の設計の Issue を同時に作る必要があること
@@ -541,12 +555,8 @@ function rootGate(issue, knownRoots) {
   const stop = blockedReason => ({ ...issue, blockedReason })
   if (root == null) return stop(`後追いの Issue に根の番号がない。本文に \`根: <番号>\` の行を書く（番号は ${ROOTS_FILE}。原則 14）`)
   if (!knownRoots.includes(root)) return stop(`根 ${root} は ${ROOTS_FILE} にない番号（原則 14）。番号を直すか、表に根を足す`)
-  const designs = issue.rootDesigns ?? []
-  const designOpen = designs.some(d => d.state === 'OPEN')
-  // 根の設計が完了で閉じたら、その後に作った Issue から数え直す（閉じた時刻は ISO 8601 の文字列なので、文字列で比べられる）
-  const since = designs.filter(d => d.state === 'CLOSED' && d.stateReason === 'COMPLETED').map(d => d.closedAt).sort().pop() ?? ''
-  const earlier = new Set((issue.siblings ?? []).filter(s => s.number < issue.number && s.createdAt > since).map(s => s.number))
-  const ordinal = earlier.size + 1
+  const { scanned, ordinal, designOpen } = rootCount(issue.number, issue)
+  if (!scanned) return stop(`根 ${root} の後追いの件数を数えられない: ${ROOT_NOT_SCANNED}`)
   if (ordinal < ROOT_LIMIT && !designOpen) return issue
   const why = designOpen ? `根 ${root} の根の設計の Issue が開いている` : `根 ${root} の後追いの ${ordinal} 件目`
   if (!issue.safety) return stop(`${why}ので、単独では直さない（原則 14）。根の設計の Issue（本文に \`根の設計: ${root}\`）にまとめて、設計から直す`)
@@ -566,6 +576,14 @@ function followUpNote(info) {
 検査器に足した形: <検査器（テスト）に足した入力の形。足せなければ「なし（理由）」>${design}`
 }
 
+// 件数に達した後追いを直しているのに、開いた根の設計の Issue がないか。選択の段階で安全の例外にしたもの（needsRootDesign）と、
+// ここで数えて 3 件目からのもの（resume は選択の関門を通らない）。閉じた設計は数えない（完了なら数え直しになり、取りやめなら設計がないのと同じ）
+function rootDesignMissing(info, c) {
+  if (info.root == null) return false
+  const { ordinal, designOpen } = rootCount(info.number, c)
+  return !designOpen && (info.needsRootDesign === true || ordinal >= ROOT_LIMIT)
+}
+
 // PR の本文の根の行の確かめの結果から、マージを止める理由を作る（問題がなければ null）
 function rootLineProblem(info, c) {
   if (!c) return 'PR の本文の根の番号を確かめる段階が結果を返さなかった'
@@ -574,20 +592,42 @@ function rootLineProblem(info, c) {
   const known = (c.knownRoots ?? []).map(Number)
   const unknown = nums.filter(n => !known.includes(n))
   if (unknown.length) return `PR の本文の根の番号 ${unknown.join(', ')} が ${ROOTS_FILE} にない`
-  if (info.needsRootDesign && !c.rootDesigns?.length) return `根 ${info.root} の根の設計の Issue（本文に \`根の設計: ${info.root}\`）がない`
+  // Issue に根の行がないのは、この決まりより前の Issue の PR を resume したときだけ。件数に数えないので、表にある番号があれば足りる
+  if (info.root == null) return null
+  if (!nums.includes(info.root)) return `PR の本文の根の番号 ${nums.join(', ')} が、Issue の根 ${info.root} と違う`
+  if (!rootCount(info.number, c).scanned) return `根 ${info.root} の後追いの件数を数えられない: ${ROOT_NOT_SCANNED}`
+  if (rootDesignMissing(info, c)) return `根 ${info.root} の開いた根の設計の Issue（本文に \`根の設計: ${info.root}\`）がない`
   return null
 }
 
 // ---- スキーマ ----
+
+// 根の行を持つ Issue の一覧（選択の段階と、マージの前の確かめで使う）
+const ROOT_SIBLINGS_SCHEMA = {
+  type: 'array',
+  description: '同じ番号の `根:` の行を持つ Issue（一覧に入っていれば、自分と閉じたものも含む）。調べないときは []',
+  items: { type: 'object', properties: { number: { type: 'integer' }, createdAt: { type: 'string' } }, required: ['number', 'createdAt'] },
+}
+
+const ROOT_DESIGNS_SCHEMA = {
+  type: 'array',
+  description: '同じ番号の `根の設計:` の行を持つ Issue。なければ []',
+  items: {
+    type: 'object',
+    properties: { number: { type: 'integer' }, state: { type: 'string' }, stateReason: { type: ['string', 'null'] }, closedAt: { type: ['string', 'null'] } },
+    required: ['number', 'state', 'stateReason', 'closedAt'],
+  },
+}
 
 const ROOT_CHECK_SCHEMA = {
   type: 'object',
   properties: {
     lines: { type: 'array', items: { type: 'string' }, description: 'PR の本文の「根:」で始まる行（そのまま）。なければ []' },
     knownRoots: { type: 'array', items: { type: 'integer' }, description: `${ROOTS_FILE} の表の番号の列` },
-    rootDesigns: { type: 'array', items: { type: 'integer' }, description: '根の設計の Issue の番号。調べるように指示されていなければ []' },
+    siblings: ROOT_SIBLINGS_SCHEMA,
+    rootDesigns: ROOT_DESIGNS_SCHEMA,
   },
-  required: ['lines', 'knownRoots', 'rootDesigns'],
+  required: ['lines', 'knownRoots', 'siblings', 'rootDesigns'],
 }
 
 const SELECT_SCHEMA = {
@@ -608,20 +648,8 @@ const SELECT_SCHEMA = {
           followUp: { type: 'boolean', description: '後追い（不具合を直す Issue）なら true' },
           root: { type: ['integer', 'null'], description: '本文の `根: <番号>` の行の番号。行がなければ null' },
           safety: { type: 'boolean', description: 'サーバーを落とす・隔離や型の安全を破る・保存を壊す不具合の直しなら true' },
-          siblings: {
-            type: 'array',
-            description: 'followUp で root があるとき、同じ番号の `根:` の行を持つ Issue（自分と閉じたものも含む）。それ以外は []',
-            items: { type: 'object', properties: { number: { type: 'integer' }, createdAt: { type: 'string' } }, required: ['number', 'createdAt'] },
-          },
-          rootDesigns: {
-            type: 'array',
-            description: '同じ番号の `根の設計:` の行を持つ Issue。なければ []',
-            items: {
-              type: 'object',
-              properties: { number: { type: 'integer' }, state: { type: 'string' }, stateReason: { type: ['string', 'null'] }, closedAt: { type: ['string', 'null'] } },
-              required: ['number', 'state', 'stateReason', 'closedAt'],
-            },
-          },
+          siblings: ROOT_SIBLINGS_SCHEMA,
+          rootDesigns: ROOT_DESIGNS_SCHEMA,
         },
         required: ['number', 'title', 'areas', 'openDeps', 'blockedReason', 'needsPlan', 'followUp', 'root', 'safety', 'siblings', 'rootDesigns'],
       },
@@ -961,8 +989,8 @@ async function select(issues = OPTS.issues) {
 - followUp: ${FOLLOW_UP_DEF}なら true
 - root: 本文の行の頭の \`根: <番号>\` の番号。行がなければ null（内容から推測して埋めない）
 - safety: サーバーを落とす・隔離や型の安全を破る・保存を壊す不具合を直す Issue なら true
-- siblings・rootDesigns: followUp で root がある Issue があるときだけ、次のコマンドを 1 回流す。出力のうち root がその番号のものを、kind が「根」なら siblings（自分も含む）に、「根の設計」なら rootDesigns に、値を変えずに入れる。それ以外の Issue は [] にする:
-  \`${ROOT_SCAN_COMMAND}\`
+- siblings・rootDesigns: followUp で root がある Issue があるときだけ、次のコマンドを 1 回流す。出力のうち root がその番号のものを、kind が「根」なら siblings に、「根の設計」なら rootDesigns に、値を変えずに入れる（出力に自分の行があれば自分も入れる。出力にないものは足さない）。それ以外の Issue は [] にする:
+  \`${rootScanCommand()}\`
 - knownRoots（Issue ごとではなく全体に 1 つ）: \`git fetch -q origin && git show origin/main:${ROOTS_FILE} | ${ROOT_NUMBERS_COMMAND}\` の出力の番号
 コードやリポジトリは変更しない。`,
     { label: 'select', phase: 'Select', schema: SELECT_SCHEMA, ...M.select },
@@ -1424,7 +1452,7 @@ function ciReportsStep(number) {
 // CI の直し（ci-fix）とマージの段階の確かめ（merge-flaky・スタックの stack-merge-flaky。#974）で同じ文を使う（2 か所に写して別々に直すことにならないように）。
 // 返し方（pushed=false・rerun=true、outcome=rerun など）は呼ぶ側が続けて書く
 const FLAKY_CRITERIA = 'PR の変更と関係のない不安定なテスト（PR が触っていない所のテストで、手元で繰り返しても再現しない、main でも同じテストが落ちたことがある、など）'
-const FLAKY_RECORD_AND_RERUN = 'コードは直さない。落ちたテストの `<testcase>` の抜粋（`<failure>` と関係する system-out。XML の全文は GitHub のコメントの上限 65,536 文字を超えることがあるので貼らない）と run の URL を添えて新しい Issue を作り（同じテストの Issue がもうあれば、そこにコメントする）、AGENTS.md の手順で適切な Epic のサブ Issue にする。PR にその Issue の番号をコメントしてから、`gh run rerun <run-id> --failed` で落ちたジョブを回し直し、`gh run view <run-id> --json status` で queued か in_progress になったのを確かめる'
+const FLAKY_RECORD_AND_RERUN = 'コードは直さない。落ちたテストの `<testcase>` の抜粋（`<failure>` と関係する system-out。XML の全文は GitHub のコメントの上限 65,536 文字を超えることがあるので貼らない）と run の URL を添えて新しい Issue を作り（同じテストの Issue がもうあれば、そこにコメントする）、AGENTS.md の手順で適切な Epic のサブ Issue にする。新しく作る Issue は不具合の後追いなので、本文に行の頭から `根: <番号>` を書く（番号は `docs/design/roots.md` の表。不安定なテストはふつう 8 = 壁時計と tick の数に頼るテスト。原因が表の別の根だと分かれば、その番号。当たる根がないと分かれば、行を書かずに本文にそう書く。表は変えない）。PR にその Issue の番号をコメントしてから、`gh run rerun <run-id> --failed` で落ちたジョブを回し直し、`gh run view <run-id> --json status` で queued か in_progress になったのを確かめる'
 
 // CI が通るまで待つ。落ちたら最大 MAX_CI_FIXES 回直す（1回目は Sonnet、2回目は Opus）。
 // main との衝突は直しの回数に数えず、先に取り込む（衝突のまま ci-fix に回すと、名前のない失敗を直そうとする）
@@ -1560,25 +1588,32 @@ ${listed}`
   return findings.filter((f, i) => byOpus.has(i) || byFable.has(i))
 }
 
-// 不具合の直しの PR の本文に、根の番号があるかを確かめる（原則 14。#1261）。エージェントは行を読むだけで、判定は rootLineProblem。
-// 通らなければ 1 回だけ本文（と、安全の例外の根の設計の Issue）を整えさせて、確かめ直す。通れば null、通らなければ理由を返す
+// 不具合の直しの PR の本文の根の番号と、根の設計の Issue を確かめる（原則 14。#1261）。エージェントは行と一覧を読むだけで、判定は rootLineProblem。
+// 通らなければ 1 回だけ本文（と、件数に達した根の設計の Issue）を整えさせて、確かめ直す。通れば null、通らなければ理由を返す
 async function checkRootLines(info, impl) {
-  const designStep = info.needsRootDesign
-    ? `rootDesigns には、\`${ROOT_SCAN_COMMAND}\` の出力のうち kind が「根の設計」で root が ${info.root} のものの番号を入れる。`
-    : 'rootDesigns は [] にする。'
+  // 件数は resume の PR（選択の関門を通らない）でも数える。根の行がない Issue は数えないので、調べない
+  const scanStep = info.root == null
+    ? 'siblings と rootDesigns は [] にする。'
+    : `siblings と rootDesigns には、次のコマンドの出力を、kind が「根」のものは siblings に、「根の設計」のものは rootDesigns に、値を変えずに入れる（出力にないものは足さない）:
+\`${rootScanCommand(info.root)}\``
   const read = async () => (await stepRetrying(
     `${REPO} の PR #${impl.pr} の本文の根の行を読む（#1261）。読むだけで、何も書き換えない。
 lines には \`gh pr view ${impl.pr} --json body --jq .body | tr -d '\\r' | grep -E '^根(:|：)'\` の出力の行をそのまま入れる（出力がなければ []。自分で行を作らない）。
 knownRoots には worktree ${impl.worktree} で \`${ROOT_NUMBERS_COMMAND} < ${ROOTS_FILE}\` の出力の番号を入れる。
-${designStep}`,
+${scanStep}`,
     { label: `root-check:${impl.pr}`, phase: 'Review', schema: ROOT_CHECK_SCHEMA, ...M.report },
   )).result
-  const problem = rootLineProblem(info, await read())
+  const facts = await read()
+  const problem = rootLineProblem(info, facts)
   if (!problem) return null
   log(`PR #${impl.pr}: ${problem}。1 回だけ整えて確かめ直す`)
+  const rootLine = info.root == null
+    ? `\`根: <番号>\`（Issue の本文に \`根:\` の行がないので、番号は \`${ROOTS_FILE}\` の表から、この不具合の根に当たるものを選ぶ。当たる根がなければこの行は書かず、表も変えない）`
+    : `\`根: ${info.root}\`（Issue の根。違う番号の行は直す）`
+  const needsDesign = facts ? rootDesignMissing(info, facts) : info.needsRootDesign
   await step(
     `${REPO} の PR #${impl.pr}（Issue #${info.number}）は、不具合の直しの PR の決まり（原則 14。AGENTS.md の「設計の原則」）を満たしていない: ${problem}。
-\`gh pr view ${impl.pr}\` で本文と差分を読み、本文の行の頭から次の 3 行がそろうように直す（\`gh pr edit ${impl.pr} --body-file <ファイル>\`。ほかの部分は変えない）: \`根: ${info.root}\`、\`守る不変条件: ...\`、\`検査器に足した形: ...\`。${info.needsRootDesign ? `根の設計の Issue（本文に行の頭から \`根の設計: ${info.root}\`）がまだなければ、作って適切な Epic のサブ Issue にする。` : ''}コード・コミット・push は触らない。`,
+\`gh pr view ${impl.pr}\` で本文と差分を読み、本文の行の頭から次の 3 行がそろうように直す（\`gh pr edit ${impl.pr} --body-file <ファイル>\`。ほかの部分は変えない）: ${rootLine}、\`守る不変条件: ...\`、\`検査器に足した形: ...\`。${needsDesign ? `開いた根の設計の Issue（本文に行の頭から \`根の設計: ${info.root}\`）がまだなければ（閉じたものは数えない）、作って適切な Epic のサブ Issue にする。` : ''}コード・コミット・push は触らない。`,
     { label: `root-fix:${impl.pr}`, phase: 'Fix', ...M.implementCheck },
   )
   return rootLineProblem(info, await read())
