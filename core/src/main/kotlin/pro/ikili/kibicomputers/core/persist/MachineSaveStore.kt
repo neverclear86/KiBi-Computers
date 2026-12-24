@@ -86,6 +86,13 @@ public class MachineSaveStore @JvmOverloads constructor(
     /** [claim] が `owner.bin` を読む前に、その UUID の仕事を待つ上限（ミリ秒）。待ちにした claim の待ちの上限も兼ねる（#869） */
     public var claimWaitMillis: Long = claimWaitMillis
 
+    /**
+     * 保存の手順の途中でプロセスを落とす位置を決める口（#1264）。世代のファイルの tmp を書いて fsync した後、置き換え（rename）の直前に、
+     * 書き込みのスレッドが置き換え先を渡して呼ぶ。既定は `null`（何もしない）。試験だけが使う（ほかの変更の位置へは #1283 で広げる）
+     */
+    @Volatile
+    public var beforeRename: ((Path) -> Unit)? = null
+
     // ---- メインスレッドだけが触る ----
 
     /** 覚えている `owner.bin`（このサーバーが書いた・読んだもの。書く予定で、まだ書いていないもの（[unwrittenOwners]）も含む） */
@@ -1448,7 +1455,7 @@ public class MachineSaveStore @JvmOverloads constructor(
             val encodeNanos = System.nanoTime() - encodeStart
             val tmpfsBytes = built.sections.sumOf { if (it.kind == SnapshotSection.TMPFS) it.size else 0 }
             val writeStart = System.nanoTime()
-            writeAtomically(generationFile(id, generation), data)
+            writeAtomically(generationFile(id, generation), data, beforeRename)
             fileWriteNanos += System.nanoTime() - writeStart
             baseOf.getOrPut(id) { HashMap() }[generation] = built.deltaBase?.generation
             // 全体の世代（冷えた起動の写しでないもの）を、次の差分の基準にする（覚えるのは完了を受け取ったとき。規則 12）

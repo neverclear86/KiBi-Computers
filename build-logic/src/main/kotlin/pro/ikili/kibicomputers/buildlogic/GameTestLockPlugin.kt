@@ -15,7 +15,7 @@ import java.time.Duration
 import javax.inject.Inject
 
 /**
- * GameTest のサーバー（`runGameTestServer`・`runJarGameTestServer`・`runLoadTestServer`）を、マシンの中で同時に 1 本だけにする
+ * GameTest のサーバー（[TASK_NAMES][GameTestLockPlugin.TASK_NAMES] の run タスク）を、マシンの中で同時に 1 本だけにする
  * プラグイン（`kibicomputers.gametest-lock`、#855）。ルートのプロジェクトに適用すると、全サブプロジェクトの該当タスクに掛かる。
  *
  * - 同じ Gradle の起動の中では、共有の [GameTestLockService]（`maxParallelUsages = 1`）で並びを止める
@@ -59,7 +59,9 @@ abstract class GameTestLockPlugin @Inject constructor(
 
         /** ロックを掛けるタスクの名前（ModDevGradle の run タスク）。 */
         @JvmField
-        val TASK_NAMES: Set<String> = setOf("runGameTestServer", "runJarGameTestServer", "runLoadTestServer")
+        val TASK_NAMES: Set<String> = setOf(
+            "runGameTestServer", "runJarGameTestServer", "runLoadTestServer", "runCrashTestServer", "runCrashRestartTestServer",
+        )
     }
 }
 
