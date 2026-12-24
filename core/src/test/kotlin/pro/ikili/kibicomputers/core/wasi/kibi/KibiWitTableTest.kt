@@ -435,7 +435,7 @@ class KibiWitTableTest {
          * `kibi:*` では、識別子にキーワードを使わない名前を選ぶ（ADR 0073）。どうしても使うときだけ `%` を付け（例: 引数名の `%from`）、
          * 理由を ADR に書いて [ESCAPED_ALLOWED] に足す
          *
-         * `KibiWitParseTest` が使う wasm-tools 1.256.0（Endive 1.2.0 の `run.endive:wasm-tools` が同梱する版）の
+         * `KibiWitParseTest` が使う wasm-tools 1.256.0（Endive 1.3.1 の `run.endive:wasm-tools` が同梱する版）の
          * lex.rs と突き合わせた。Endive を上げて同梱の wasm-tools が変わったら、その版の lex.rs と見比べて直す。
          * `float32`・`float64` は今の lexer にはない（古い WIT のキーワード）が、識別子に使うと古いツールで
          * 読めなくなるので残している

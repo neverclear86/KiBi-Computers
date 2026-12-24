@@ -325,6 +325,17 @@ class CompileWorkTest {
     }
 
     @Test
+    fun `引数つきのblockとifから前へ飛ぶ分岐は、引数の分の値も捨てる`() {
+        // 引数 1 つを積んで入り、中で高さ 3 にして飛ぶ。結果がなければ 3 つ捨て、あれば 1 つ運んで 2 つ捨てる（どちらも 3 つを扱う）
+        fun work(enter: String, end: String) = estimate(wat("(module (func (i32.const 0) $enter (i32.const 0) (i32.const 0) (i32.const 1) (br_if 0) $end)))"))
+        val branch = CompileWork.COPY + CompileWork.FRAME * 3 + CompileWork.UNWIND * 3
+        assertEquals(branch, work("(block (param i32)", "(drop) (drop) (drop)"))
+        assertEquals(branch, work("(block (param i32) (result i32)", "(drop) (drop)) (drop"))
+        // else のある if は、入ったときの引数とスタックをもう 1 回写す
+        assertEquals(branch + CompileWork.IF_EXTRA + 2 * CompileWork.COPY, work("(i32.const 1) (if (param i32) (then", "(drop) (drop) (drop)) (else (drop))"))
+    }
+
+    @Test
     fun `br_on_nullとbr_on_non_nullとref_as_non_nullは、参照の型を数える`() {
         val cost = structCost(10)
         val struct = "(type %s (struct ${"(field i32) ".repeat(10)}))"

@@ -4,7 +4,7 @@ moddev = "2.0.148"
 
 # Minecraft / ローダー固有のバージョンは各 platform-* の gradle.properties に置く
 
-endive = "1.2.0"
+endive = "1.3.1"
 junit = "6.1.3"
 # `api` 以外の public に付ける「内部」の印（`@ApiStatus.Internal`、#366）。実行時には要らない
 jetbrains-annotations = "24.1.0"

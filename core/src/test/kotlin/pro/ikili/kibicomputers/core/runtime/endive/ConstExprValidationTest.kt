@@ -377,7 +377,7 @@ class ConstExprValidationTest {
 
     @Test
     fun `null の底の型を取る値にする正しい式は断らない`() {
-        // Endive 1.2.0 の ValType.matches は none を eq・struct・array・i31 の部分型として扱わない（#942 のレビュー）。
+        // Endive 1.2.0 の ValType.matches は none を eq・struct・array・i31 の部分型として扱わなかった（#1013。1.3.1 で直った）。
         // ref.null none は Binaryen が any の階層の null に出す標準の形なので、正しい WASM を断らないことを確かめる
         val bytes = bottomModule(
             """
@@ -427,6 +427,28 @@ class ConstExprValidationTest {
         assertNull(EndiveRuntime.invalidConstExpr(Parser.parse(table)))
         EndiveRuntime(false).load(table)
         EndiveRuntime().load(table)
+    }
+
+    /** Endive 1.2.0 は、Endive 自身の検証で断っていた（#1013） */
+    @Test
+    fun `定数式の結果と関数の本体でも、null の底の型を any の階層の型に渡せる`() {
+        for (type in listOf("eqref", "structref", "arrayref", "i31ref", "anyref", "nullref")) {
+            val bytes = WitTool.wat(
+                """
+                (module
+                  (global ${'$'}g $type (ref.null none))
+                  (func ${'$'}null (param $type) (result i32) (ref.is_null (local.get 0)))
+                  (func ${'$'}id (result $type) (ref.null none))
+                  (func (export "run") (result i32)
+                    (i32.add (call ${'$'}null (global.get ${'$'}g)) (i32.add (call ${'$'}null (ref.null none)) (call ${'$'}null (call ${'$'}id))))))
+                """.trimIndent(),
+            )
+            for (runtime in listOf(EndiveRuntime(false), EndiveRuntime())) {
+                val module = runtime.load(bytes)
+                assertNull(module.interpreterUse, type)
+                assertEquals(3L, module.instantiate(WasmInstanceConfig.EMPTY).use { it.call("run").single() }, type)
+            }
+        }
     }
 
     @Test
