@@ -31,8 +31,8 @@ class ProgramCacheFairnessTest {
     @Suppress("UNUSED_PARAMETER")
     private fun loader(b: ByteArray): Program = Program.load(runtime, TestModules.ADD)
 
-    private fun ProgramCache.load(owner: Long, group: FairShareGroup, n: Int, loader: (ByteArray) -> Program, limitGroup: Boolean = true): CompletableFuture<Program> =
-        load(owner, group, limitGroup, bytes(n), true, emptySet(), loader)
+    private fun ProgramCache.load(owner: Long, group: FairShareGroup, n: Int, loader: (ByteArray) -> Program, refusable: Boolean = true): CompletableFuture<Program> =
+        load(owner, group, refusable, bytes(n), true, emptySet(), loader)
 
     @Test
     fun `1人が多くの台で積んでも、別の持ち主の読み込みは1件ごとに順番が回ってくる`() {
@@ -75,7 +75,7 @@ class ProgramCacheFairnessTest {
             val e = assertThrows<ExecutionException> { cache.load(3, a, 3, slow).get() }
             assertTrue(e.cause is ProgramLoadBusyException)
             // init・復元（上限を見ない）は断らず、組の数には入れる
-            val boot = cache.load(3, a, 4, slow, limitGroup = false)
+            val boot = cache.load(3, a, 4, slow, refusable = false)
             assertEquals(3, cache.pendingOfGroup(a))
             // 別の持ち主は受け付ける。相乗りは数えない
             val other = cache.load(4, b, 5, slow)

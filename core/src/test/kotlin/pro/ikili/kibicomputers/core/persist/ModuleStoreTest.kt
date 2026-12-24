@@ -76,6 +76,30 @@ class ModuleStoreTest {
         assertFalse(store.contains(hash))
     }
 
+    /** 割り込みの印を立てて [FileModuleStore.put] を呼び、書けて、印が残ることを確かめる */
+    private fun assertPutsWhileInterrupted(store: FileModuleStore) {
+        Thread.currentThread().interrupt()
+        try {
+            assertTrue(store.put(hash, bytes))
+            assertTrue(Thread.currentThread().isInterrupted, "割り込みの印を残す")
+        } finally {
+            Thread.interrupted()
+        }
+    }
+
+    @Test
+    fun `呼ぶスレッドがkillで割り込まれていても書き切り、割り込みの印は残す`() {
+        // 書き込みは `finishExec` を呼ぶプロセスのスレッドで動くので、kill の割り込みで失敗させない（#1267）
+        assertPutsWhileInterrupted(FileModuleStore(dir))
+        val file = dir.resolve(ModuleStore.hex(hash) + ".wasm")
+        assertArrayEquals(bytes, Files.readAllBytes(file))
+        // 既にあるファイルの中身を確かめる道も同じ
+        val reopened = FileModuleStore(dir)
+        assertPutsWhileInterrupted(reopened)
+        assertArrayEquals(bytes, reopened.get(hash))
+        assertEquals(listOf(file.fileName.toString()), Files.list(dir).use { s -> s.map { it.fileName.toString() }.toList() }, "一時ファイルを残さない")
+    }
+
     @Test
     fun `NONEは何も書かず、すべてない`() {
         assertFalse(ModuleStore.NONE.put(hash, bytes))

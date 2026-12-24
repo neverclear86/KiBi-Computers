@@ -619,7 +619,7 @@ public object KiBiConfig {
     /**
      * [values] からスケジューラの設定を作る。「自動」の項目は [SchedulerConfig] の既定に任せる。
      *
-     * [ownerGroups] が false なら、公平の組（#738）ごとの上限を掛けない（許可・読み込み・スレッドを持つ待ちの枠とも 0 = 上限なし。#897）。持ち主の仕組みを
+     * [ownerGroups] が false なら、公平の組（#738）ごとの上限を掛けない（許可・読み込み・スレッドを持つ待ちの枠とも 0 = 上限なし。読み込みを待つバイト数の組の段も外す。#897・#1267）。持ち主の仕組みを
      * 持たない接続層では全台が `FairShareGroup.NONE` の1組になり、組ごとの上限がサーバー全体の上限として効いてしまうため。
      * そのときは [values] の組ごとの項目を読まない（コンフィグに出していないので、読むと既定の 64 が入る）。
      * 全体の上限（許可・スレッドを持つ待ちの枠・読み込みの1台ごとの上限）はそのまま効く。
@@ -632,6 +632,7 @@ public object KiBiConfig {
             .workerStackBytes(values[WORKER_STACK_KIB] * KIB)
             .maxConcurrentMachinesPerGroup(if (ownerGroups) values[MAX_CONCURRENT_MACHINES_PER_OWNER] else 0)
             .maxPendingLoadsPerGroup(if (ownerGroups) values[MAX_PENDING_LOADS_PER_OWNER] else 0)
+            .ownerGroups(ownerGroups)
             .maxBlockingProcesses(values[MAX_BUSY_THREADS])
             .maxBlockingProcessesPerGroup(if (ownerGroups) values[MAX_BUSY_THREADS_PER_OWNER] else 0)
             .guaranteedBlockingProcessesPerGroup(if (ownerGroups) values[GUARANTEED_BUSY_THREADS_PER_OWNER] else 0)

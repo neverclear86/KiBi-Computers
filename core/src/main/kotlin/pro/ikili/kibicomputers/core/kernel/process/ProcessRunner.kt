@@ -1454,28 +1454,28 @@ internal class ProcessRunner(private val machine: Machine) {
     }
 
     /**
-     * 最初のインスタンスを作る前に、プログラムが使っている間に持ち続ける命令の列（[Program.retainedCodeBytes]）を、サーバー全体の勘定
-     * （[MachineScheduler.retainedCode]）に数える（#1164）。0 なら何もしない（lua.wasm・標準 OS のコマンドは勘定に触らない）。
+     * 最初のインスタンスを作る前に、プログラムが使っている間に持ち続けるヒープの重さ（[Program.heapWeight]）を、サーバー全体の勘定
+     * （[MachineScheduler.retainedCode]）に数える（#1164・#1267）。0 なら何もしない（同梱の WASM は勘定に触らない）。
      * カーネルロックの中で、kill・終わりを見てから数える（数えた後に刈り取り・close の返しを素通りしないように）。
-     * 断られたら [WasmLinkException]（異常終了の文は、命令の列の上限に当たったメモリ不足になる）
+     * init は断らずに数える（起動の失敗にしない）。ほかは、断られたら [WasmLinkException]（異常終了の文は、当たった上限を書いたメモリ不足になる）
      */
     private fun reserveRetainedCodeLocked(rt: ProcessRuntime) {
-        val bytes = rt.program.retainedCodeBytes
+        val bytes = rt.program.heapWeight
         if (bytes == 0L || rt.retainedCodeCharged.get()) return
         if (rt.killed || rt.process.state.isTerminal) throw ProcessKilledException()
-        reserveRetainedCode(rt, bytes)
+        reserveRetainedCode(rt, bytes, refusable = rt.pid != machine.kernel.initPid)
     }
 
     /** [reserveRetainedCodeLocked] の数える部分（復元はマシンの表に入れる前のプロセスなので、カーネルロックを持たずに呼ぶ） */
-    private fun reserveRetainedCode(rt: ProcessRuntime, bytes: Long) {
-        val refusal = scheduler.retainedCode.acquire(rt.program, bytes, rt.machine)
+    private fun reserveRetainedCode(rt: ProcessRuntime, bytes: Long, refusable: Boolean) {
+        val refusal = scheduler.retainedCode.acquire(rt.program, bytes, rt.machine, refusable)
         if (refusal != null) {
             rt.retainedCodeRefused = true
             val which = when (refusal) {
                 RetainedCodeBudget.Refusal.SERVER -> "サーバー全体の上限"
                 RetainedCodeBudget.Refusal.OWNER -> "1 台あたりの上限"
             }
-            throw WasmLinkException("インタプリタで動く命令の列（$bytes バイト）を、${which}に数えられない")
+            throw WasmLinkException("プログラムのヒープの重さ（$bytes バイト）を、${which}に数えられない")
         }
         rt.retainedCodeCharged.set(true)
     }
@@ -1529,8 +1529,9 @@ internal class ProcessRunner(private val machine: Machine) {
         } else {
             require(asyncStack.isEmpty()) { "待機点に変換していないモジュールに退避した値がある" }
         }
-        val bytes = rt.program.retainedCodeBytes
-        if (bytes > 0) reserveRetainedCode(rt, bytes)
+        // 復元は断らない（断ると冷えた起動になり、動いていた状態を失う。#1267）
+        val bytes = rt.program.heapWeight
+        if (bytes > 0) reserveRetainedCode(rt, bytes, refusable = false)
         try {
             return rt.program.module.instantiateForRestore(builder.build(), state)
         } catch (t: Throwable) {
@@ -1708,8 +1709,9 @@ internal class ProcessRunner(private val machine: Machine) {
         val exitNote = if (state == ProcessState.EXITED && exitCode != 0) refusedMemoryNote(rt) else null
         machine.onProcessFinishedLocked(process, rt.crashReason, exitNote)
         machine.checkAllDoneLocked()
-        // 勘定に数えていない重いプログラム（断られた子、最初のインスタンスの前に kill された子）は、ゾンビが命令の列を生かし続けないよう手放す（#1164）
-        if (!rt.retainedCodeCharged.get() && rt.program.retainedCodeBytes > 0) rt.dropCode()
+        // 勘定に数えていないプログラム（断られた子、最初のインスタンスの前に kill された子）は、ゾンビが命令の列と元のバイト列を生かし続けないよう
+        // 手放す（#1164・#1267）
+        if (!rt.retainedCodeCharged.get() && rt.program.heapWeight > 0) rt.dropCode()
         // テスト用（#1099。ふだんは null）。同じロックの区間のうちに、片付けを終えた勘定を記録させる
         hooks.afterFinishLocked?.invoke(machine, rt)
     }

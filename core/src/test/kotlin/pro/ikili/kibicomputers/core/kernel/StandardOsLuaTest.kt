@@ -2,6 +2,7 @@ package pro.ikili.kibicomputers.core.kernel
 
 import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
 import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
@@ -12,9 +13,11 @@ import pro.ikili.kibicomputers.core.kernel.vfs.ImageFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
+import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import java.io.ByteArrayOutputStream
 import java.time.Duration
+import java.util.concurrent.CountDownLatch
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
@@ -55,7 +58,10 @@ class StandardOsLuaTest {
         args: List<String>,
         files: Map<String, String> = emptyMap(),
         input: List<String> = emptyList(),
-    ): Result = Harness(execRuntime = EndiveRuntime()).use { h ->
+        config: SchedulerConfig? = null,
+        prepare: (Harness) -> Unit = {},
+    ): Result = Harness(config ?: SchedulerConfig.builder().maxConcurrentMachines(4).maxBlockingProcesses(64).build(), execRuntime = EndiveRuntime()).use { h ->
+        prepare(h)
         val host = ConsoleHost()
         // sh（スタック 256 KiB）と lua を同時に動かすので、ShellTest と同じ 16 MiB にする
         val m = h.machine(fuelPerTick = 10_000_000, host = host, memoryBytes = 16L * 1024 * 1024)
@@ -116,6 +122,32 @@ class StandardOsLuaTest {
         assertEquals(ProcessState.EXITED, r.state)
         assertEquals(0, r.exitCode)
         assertEquals(ProcessKind.WAIT_POINT, r.kind)
+    }
+
+    @Test
+    fun `読み込み待ちと使用中のプログラムの枠が全部埋まっていても、シェルとluaは動く`() = timeout(limit) {
+        val gate = CountDownLatch(1)
+        val source = "echo hi | cat; lua -e 'print(1+1)'"
+        val r = run(
+            "/bin/sh",
+            listOf("sh", "-c", source),
+            // 1 本を他人の読み込みで塞いだまま、もう 1 本で読み込む
+            config = SchedulerConfig.builder().maxConcurrentMachines(4).maxBlockingProcesses(64).compilerThreads(2).build(),
+        ) { h ->
+            h.releaseOnClose { gate.countDown() }
+            h.scheduler.hooks.pendingLoadBytesLimit = 1
+            h.scheduler.hooks.pendingLoadBytesMachineLimit = 1
+            h.scheduler.hooks.retainedCodeLimit = 1
+            h.scheduler.programs.load(Long.MIN_VALUE, ByteArray(1_000), true, emptySet()) {
+                gate.await()
+                throw WasmLoadException("held")
+            }
+            assertEquals(1_000L, h.scheduler.programs.pendingBytes)
+            assertTrue(h.scheduler.retainedCode.tryAcquire(Any(), 1_000))
+        }
+        assertEquals("hi\n2\n", r.console)
+        assertEquals(ProcessState.EXITED, r.state)
+        assertEquals(0, r.exitCode)
     }
 
     @Test
