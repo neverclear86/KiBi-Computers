@@ -147,6 +147,13 @@ jobs:
           path: ~/.gradle/kibicomputers/downloads
           key: wasm-sources-${{ hashFiles('gradle/lua.properties') }}
 
+      # WASI p1 の準拠テスト（gradle/wasi-testsuite.properties で固定。#1202）。使うのは core のテストだけなので、このジョブにだけ置く。
+      # downloads とは置き場もキーも分ける（あちらのキーは lua.properties だけで決まり、先に保存したジョブの中身で固まる）
+      - uses: actions/cache@v6
+        with:
+          path: ~/.gradle/kibicomputers/wasi-testsuite
+          key: wasi-testsuite-${{ hashFiles('gradle/wasi-testsuite.properties') }}
+
       # テストの段の前の時刻（#1000）。これより前に始まった testsuite は、ビルドキャッシュから戻った古い結果とみなす
       # （core を変えない run では、組 1 の :core:test がキャッシュから戻り、XML も前の回のものが復元される）
       - name: Record the start of core tests

@@ -3,6 +3,7 @@ package pro.ikili.kibicomputers.buildlogic
 import org.gradle.api.DefaultTask
 import org.gradle.api.GradleException
 import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.Internal
@@ -29,6 +30,13 @@ abstract class SourceArchive : DefaultTask() {
     @get:Input
     abstract val sha256: Property<String>
 
+    /**
+     * 展開するもの。先頭のディレクトリを除いた相対パスの接頭辞（`tests/c/` など）で、どれかに当たるファイルだけを展開する。
+     * 空（既定）なら全部。1 つも当たらない接頭辞があれば失敗する。使えるのは `.tar.gz` だけ。
+     */
+    @get:Input
+    abstract val includes: ListProperty<String>
+
     /** 取得したアーカイブを置く場所。 */
     @get:Internal
     abstract val downloadsDir: DirectoryProperty
@@ -44,8 +52,19 @@ abstract class SourceArchive : DefaultTask() {
         Archives.deleteRecursively(out)
         Files.createDirectories(out)
         val name = url.get().substringAfterLast('/')
+        val prefixes = includes.get()
+        val tarGz = name.endsWith(".tar.gz") || name.endsWith(".tgz")
+        if (prefixes.isNotEmpty() && !tarGz) throw GradleException("includes を使えるのは .tar.gz だけです: ${url.get()}")
         when {
-            name.endsWith(".tar.gz") || name.endsWith(".tgz") -> Archives.extractTarGz(archive, out)
+            tarGz -> {
+                val unmatched = prefixes.toMutableSet()
+                Archives.extractTarGz(archive, out) { path ->
+                    val matched = prefixes.filter { path.startsWith(it) }
+                    unmatched -= matched.toSet()
+                    prefixes.isEmpty() || matched.isNotEmpty()
+                }
+                if (unmatched.isNotEmpty()) throw GradleException("アーカイブに当たるものがない includes があります: $unmatched（${url.get()}）")
+            }
             name.endsWith(".tar.xz") -> Archives.extractTarXz(archive, out)
             name.endsWith(".zip") -> Archives.extractZip(archive, out)
             name.endsWith(".wasm") -> Files.copy(archive, out.resolve(name))

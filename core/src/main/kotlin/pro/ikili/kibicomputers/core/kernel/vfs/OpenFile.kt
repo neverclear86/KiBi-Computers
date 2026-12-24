@@ -16,7 +16,7 @@ internal data class OpenOptions(
     val create: Boolean = false,
     /** [create] のとき、あれば `EXIST`（`O_EXCL`） */
     val exclusive: Boolean = false,
-    /** 大きさを 0 にする（`O_TRUNC`。[write] が要る） */
+    /** 大きさを 0 にする（`O_TRUNC`。[write] がなくてもよい。読み取り専用のマウントは `ROFS`。ADR 1202） */
     val truncate: Boolean = false,
     /** ディレクトリでなければ `NOTDIR`（`O_DIRECTORY`） */
     val directory: Boolean = false,

@@ -82,7 +82,7 @@ KiBi のコンピューターは、Minecraft の中のブロック（ケース�
 - 燃料の挿入（済）
 - 待機点変換（段1・段2）　段2 はスレッドを持つ（一部）
 - ProgramCache（済）
-- Endive 1.2　AOT 未（#36）（一部）
+- Endive 1.3.1　AOT 未（#36）（一部）
 
 **保存と復元**
 
@@ -510,6 +510,23 @@ WASM の元のバイト列は、サーバーの中で 1 つの中身につき 1 
 - 案2 の守りは全ティアに効かせる。T3 の形でも、サーバーを落とさない・上限を破らない・隔離を破らない。
 - T3 の形を「動かす」ための後追い（待機点変換の型の扱い、細かい見積もりの締め直し）は、ステージ1の完了から外す。
 
+**Endive の版に合わせた今の決まり**（版は 1.3.1。#1271。ADR 0029・0048・0088・0329 は決めた時点の記録で、下が今の扱い）
+
+- コンパイルに回すもの・回さないもの:
+  - 引数や戻り値の多い関数の型は、避けずに全部コンパイルする。1.2.0 向けの回避（`InterpreterReason.MANY_PARAMETERS`。#1139）はない。
+  - 定数式の型の合否は、Endive の `ValType.matches` で決める。1.2.0 向けの `EndiveRuntime.valTypeMatches`（#942）はない。
+  - SIMD を使う関数と、型に v128 があるモジュールは、コンパイルに回さない。Endive はコンパイルできるが、手間の見積もり（`CompileWork`）が SIMD の命令を追えないため（#443）。
+  - メソッドの分割は有効にしていない（#1303）。
+- 関数の型 × 関数の数の照合の見積もり（`CompileWork.dispatch`。上限を超えたら、断らずに全体をインタプリタで動かす）:
+  - 一致が 128（`MAX_CALL_INDIRECT_METHODS`）を超える型は、関数 512 個（`CALL_INDIRECT_BLOCK_SIZE`）ずつの apply クラスに分かれる。apply クラスは自分の範囲だけを照合するので、照合は合わせて 2 回と数える。
+  - Endive は一致のない範囲にも apply クラスを作るので、クラス 1 つにつき 60,000 + 引数・戻り値の数 × 600 を足す（仮の値。確定は #251。測った値は PR #1366）。
+- クラスの定数プールの見積もり（`ClassPoolWork`）:
+  - apply クラスに分ける型は、本体（と bridge）のクラスに、関数の参照でなく apply クラスの参照を置く。
+  - bridge クラス（型 12,288 個ずつ）を半分にして作り直すときは、関数の本体は作り直さないが、`compileCallIndirect` が apply クラスも作り直す。1.3.1 はここで同じ名前のクラスを 2 回定義して `LinkageError` になる（上流の不具合。#1369）。今はこの形を、手間の上限が先に止める。見積もりを消すか緩めるとき（#1304）は、この形の扱いを確かめる。
+- Endive を上げたら grep し直して、見積もりの定数と数え方を直すもの:
+  - 手間（`CompileWork`）: compiler の `.resolve(`・`valType(`・`new ArrayDeque<>(types())`・`DROP_KEEP`・`TRY_SAVE_STACK`、`isFuncTypeMatch`・`compileCallIndirect`・`compileCallIndirectApply`・`MAX_CALL_INDIRECT_METHODS`・`CALL_INDIRECT_BLOCK_SIZE`・`compileCallIndirectBridgeClasses`、`WasmAnalyzer` の `tailCallTypes`・`functionTypeIndex`、`TypeSection.crossModuleCanonicallyEquivalent`。
+  - 定数プール（`ClassPoolWork`）: compiler の `loadChunkedClass`・`DEFAULT_MAX_FUNCTIONS_PER_CLASS`・`compileCallIndirectBridgeClasses`・`useBridgeClasses`・`emitFunctionGroup`・`compileClass`・`compileCallIndirect`（`MAX_CALL_INDIRECT_METHODS`・`CALL_INDIRECT_BLOCK_SIZE`）と、`Emitters` の `lconst`・`iconst`・`fconst`・`dconst`・`ldc`。
+
 ### 3.11 標準 OS（ユーザーランド）
 
 **今の形**
@@ -593,14 +610,23 @@ WASM の元のバイト列は、サーバーの中で 1 つの中身につき 1 
 | ティア | 定義 | 約束 |
 | --- | --- | --- |
 | T1 成果物 | 標準 OS・`lua.wasm` | 必ず動く。使っている機能（exnref を含む）は、全部 T2 以上に入る。 |
-| T2 機能 | C（wasi-sdk、C++ の例外を含む）・Zig・Rust の素直な WASI p1・p2 の出力が使う機能。WASM 2.0 の中身、多値、bulk memory、参照型の基本、exnref。p2 では、ツールが出す shim・fixup の形と、コア間の関数参照・型の照合も含む。 | 動く。段1 の変換で動くことを条件にする。準拠テスト（新しい Issue。#78 から p1 の分を切り出す）で確かめる。 |
+| T2 機能 | C（wasi-sdk、C++ の例外を含む）・Zig・Rust の素直な WASI p1・p2 の出力が使う機能。WASM 2.0 の中身、多値、bulk memory、参照型の基本、exnref。p2 では、ツールが出す shim・fixup の形と、コア間の関数参照・型の照合も含む。 | 動く。段1 の変換で動くことを条件にする。確かめ方は下の「T2 の確かめ方」。 |
 | T3 機能 | WasmGC・型付き関数参照（`call_ref` の一般の形）・SIMD（今はコンパイルせずに動く、#443）・これらの組み合わせ（Kotlin/Wasm・dart2wasm など） | 安全に断るか、動けば動く。 |
 
-**T2 の確かめ方**（#1262）: 公式の仕様テストのうち T2 の範囲（`core/src/test/resources/wasm-spec/`。版はその README に固定）を、変換の比較器（テストの `TransformComparator`）で動かす。
+**T2 の確かめ方**は 2 つあります。
+
+**WASM の機能**（#1262）: 公式の仕様テストのうち T2 の範囲（`core/src/test/resources/wasm-spec/`。版はその README に固定）を、変換の比較器（テストの `TransformComparator`）で動かす。
 
 - すべての関数を止まりうる関数の起点にして段1 で変換し、燃料 1 などで密に巻き戻しても、仕様の期待値と、変換なしのインタプリタの両方に一致すること。段2 に落ちたもの・変換を断ったものは、合格に数えない。
 - 合わないものは「既知の差」の一覧（テストの `KnownDifferences`）に、理由と Issue を付けて挙げる。載っていない失敗と、載っているのに失敗しなくなったものの、どちらでも落とす。NaN のビットは、仕様が決めていない所では比べない。
 - 挿入か変換の出力を変えたら `Instrumentation.VERSION` を上げる。上げ忘れは `InstrumentationDeterminismTest` が落とす。
+
+**WASI p1**（#1202。ADR 1202）: 公開の wasi-testsuite の p1 のビルド済み（AssemblyScript・C・Rust）を、本番と同じ `Machine.exec` で全部動かす（テストの `WasiTestsuite`）。
+
+- 版は `gradle/wasi-testsuite.properties` にコミットと SHA-256 で固定し、Gradle が取得する。バイナリはリポジトリに入れない。
+- テストの数は、ちょうどの数で比べる（取得や絞り込みの誤りで 0 本が緑にならないように）。版を上げたら、数も直す。
+- 通らないものは、同じ `KnownDifferences` にテスト名（`rust/readlink` など）で挙げ、理由と、決めた ADR か Issue を付ける。落ちる場所（失敗の文の一部。テストのソースの行と列など）も決め、別の所で落ちるようになったら落とす。テストを通すためだけに p1 の振る舞いを変えない。変えるのは ABI の変更なので、人に聞く。
+- 自作のテスト（`WasiP1*Test`）は、テスト集の薄い所（`poll_oneoff` の誤りの返し方など）を補う。
 
 **新しい不具合の判定の順**（Issue ごとに書く）:
 
@@ -632,7 +658,7 @@ WASM の元のバイト列は、サーバーの中で 1 つの中身につき 1 
 ### 決定 5　意味は 1 つ、表し方は層ごと（G9）
 
 - 1 本の ADR にする。中身は「同じ操作は、p1・p2・p3 で同じカーネルの関数を通る。結果は、それぞれの仕様の言葉（errno・`error-code`・stream のエラー）に写す」。
-- WASI の仕様が決めている差は、仕様に従う。syscall の文書の表に理由と一緒に書き、準拠テストの「既知の差」の一覧と対にする。
+- WASI の仕様が決めている差は、仕様に従う。syscall の文書の「p1 との差」の表に理由と一緒に書く。準拠テストの「既知の差」は別の一覧で、テスト名で引く（決定 2 の「T2 の確かめ方」。#1202）。
 - 標準 OS は p1 のまま（p2 は保存できないため）。
 - p3 と #269 は、ステージ2 で一緒に設計する。
 
@@ -791,7 +817,7 @@ WASM の元のバイト列は、サーバーの中で 1 つの中身につき 1 
 | 安全でなければ future | #1079・#1152 の残り・#1160 の残り・#1172 | 決定 2（ラベルの変更は、オーナーの了承を得てから） |
 | v1 だがステージ1の外 | ・画面: #137・#138・#141・#143・#282<br>・部品・電力: #122・#123・#125〜#128・#130・#132・#133<br>・ストレージ: #107・#145〜#151<br>・周辺機器: #154〜#161<br>・ネットワーク: #76・#162〜#176・#111・#112<br>・p3: #266・#268・#269<br>・SDK: #113〜#118<br>・運用: #203〜#207・#251<br>・文書: #216〜#221・#725・#732・#733<br>・そのほか: #109・#224・#225・#226・#243・#843<br>・**上に挙げていない v1 の Epic（ロボット #177〜#191、大型サーバー #192〜#200、レシピ #208〜#214 ほか）は全部ここ** | 決定 1 |
 | 今のまま future | #342・#443・#568・#630・#695・#726・#787・#862・#863・#1091・#1135・#1153 | — |
-| 許可・人の作業 | ・#377・#940・#1013・#1057: Endive への報告。<br>・#987: `human-task`。<br>・#1104: ワークフローの人の関門に関わる。 | 外部への投稿と人の関門は、オーナーの許可が要る |
+| 許可・人の作業 | ・#377・#940・#1057・#1369: Endive への報告。<br>・#987: `human-task`。<br>・#1104: ワークフローの人の関門に関わる。 | 外部への投稿と人の関門は、オーナーの許可が要る |
 
 開いている Issue は 192 件。ワークフローの直し（#1000・#1130・#1146 など）は、段階 0 で個別に見る。
 

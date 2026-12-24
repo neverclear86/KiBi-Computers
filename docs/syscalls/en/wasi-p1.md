@@ -41,7 +41,7 @@ KiBi Computers provides WASI p1 (module name `wasi_snapshot_preview1`) with the 
 | `fd_pwrite` | Yes | Does not move the position. Streams return `SPIPE` |
 | `fd_read` | Yes | May block. [Reading and writing](#reading-and-writing) |
 | `fd_readdir` | Yes | [Reading directories](#reading-directories) |
-| `fd_renumber` | Yes | The target may be closed (as long as it is in range) |
+| `fd_renumber` | Yes | The target must be open too. If it is closed or out of range, returns `BADF` and changes nothing |
 | `fd_seek` | Yes | Streams return `SPIPE`, directories `ISDIR`, an unknown whence `INVAL` |
 | `fd_sync` | Yes | Streams return `INVAL` |
 | `fd_tell` | Yes | Streams return `SPIPE` |
@@ -131,7 +131,7 @@ An executable that is not a regular file returns `ACCES`; one that is too large 
 - If the base fd is not open, `BADF`; if it is not a directory, `NOTDIR`
 - There are no links. The `SYMLINK_FOLLOW` bit of `lookupflags` is accepted and ignored; unknown bits return `INVAL`
 - A trailing `/` means "`NOTDIR` if it is not a directory"
-- `path_open`: `oflags` uses `CREAT`, `DIRECTORY`, `EXCL`, and `TRUNC`. `rights_base` is looked at only for `FD_READ` (read) and `FD_WRITE` (write). `fdflags` uses `APPEND` and `NONBLOCK`; `DSYNC`, `RSYNC`, and `SYNC` return `NOTSUP`, unknown bits `INVAL`. If the fd table is full, `MFILE` is returned before opening (so `TRUNC` never empties a file and then fails)
+- `path_open`: `oflags` uses `CREAT`, `DIRECTORY`, `EXCL`, and `TRUNC`. `rights_base` is looked at only for `FD_READ` (read) and `FD_WRITE` (write). `TRUNC` empties the file even without `FD_WRITE` (the opened fd still cannot write; a read-only mount returns `ROFS`). `APPEND` without `FD_WRITE` returns `INVAL`. `fdflags` uses `APPEND` and `NONBLOCK`; `DSYNC`, `RSYNC`, and `SYNC` return `NOTSUP`, unknown bits `INVAL`. If the fd table is full, `MFILE` is returned before opening (so `TRUNC` never empties a file and then fails)
 
 ## poll_oneoff
 

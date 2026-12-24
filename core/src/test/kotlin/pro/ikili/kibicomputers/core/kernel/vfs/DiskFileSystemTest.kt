@@ -515,6 +515,20 @@ class DiskFileSystemTest {
         assertEquals(0, budget.inUse)
     }
 
+    @Test
+    fun `書く権利なしのO_TRUNCで、ホストのファイルが空になり、使用量が戻る（#1202）`() {
+        val fs = disk()
+        val vfs = mounted(fs)
+        fs.writeAll("/f", "hello")
+        assertEquals(5 + DiskFileSystem.ENTRY_COST, fs.usedBytes)
+        val f = vfs.open(p("/f"), OpenOptions(read = true, truncate = true))
+        assertEquals(0, Files.size(dir.resolve("disk/f")))
+        assertEquals(DiskFileSystem.ENTRY_COST, fs.usedBytes)
+        errno(Errno.BADF) { vfs.write(f, ByteArray(1), 0, 1) }
+        vfs.close(f)
+        assertEquals(0, fs.openHandles)
+    }
+
     // 作る open で createFile が失敗したとき、予約した枠を返す経路（Vfs.openOnce の catch 2つ。#469）
 
     /** [inner] の createFile を [create] で差し替えた包み。ほかは [inner]（本物の枠の数え方）に委ねる */

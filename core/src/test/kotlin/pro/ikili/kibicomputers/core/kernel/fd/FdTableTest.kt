@@ -110,11 +110,27 @@ class FdTableTest {
         assertSame(a, fds.objectOf(fb))
         assertEquals(Errno.BADF, errno { fds.entry(fa) })
         assertEquals(1, kernel.objects.refCount(a.id))
-        fds.renumber(fb, 7)
-        assertSame(a, fds.objectOf(7))
         assertEquals(1, fds.size)
-        fds.renumber(7, 7)
+        fds.renumber(fb, fb)
+        assertSame(a, fds.objectOf(fb))
         assertEquals(1, kernel.objects.refCount(a.id))
+    }
+
+    @Test
+    fun `renumberは先が閉じているか範囲外ならBADFで、元のfdも参照の数も変わらない（#1202）`() {
+        val a = Obj()
+        val fa = fds.open(a, HandleRights.READ, flags = 5)
+        val closed = fds.open(Obj())
+        fds.close(closed)
+        val before = fds.entry(fa)
+        for (to in listOf(closed, 7, 40, DEFAULT_HANDLE_LIMIT - 1, DEFAULT_HANDLE_LIMIT, Int.MAX_VALUE, -1, Int.MIN_VALUE)) {
+            assertEquals(Errno.BADF, errno { fds.renumber(fa, to) }, "先が $to")
+            assertEquals(before, fds.entry(fa))
+            assertEquals(1, fds.size)
+            assertEquals(1, kernel.objects.refCount(a.id))
+        }
+        assertEquals(Errno.BADF, errno { fds.renumber(closed, closed) }, "同じ番号でも、開いていなければ")
+        assertEquals(0, a.closed)
     }
 
     @Test

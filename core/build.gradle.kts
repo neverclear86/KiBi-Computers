@@ -146,6 +146,9 @@ val heavyTestClassSeconds = mapOf(
     "runtime.asyncify.WasmSpecTableTest" to 5,
     "runtime.asyncify.WasmSpecNumericTest" to 6,
     "runtime.asyncify.TransformComparatorTest" to 5,
+    // #1202 で足したクラス。これも CI の測定がまだなく、手元の Windows で、触ったほかのクラスと一緒に回した秒数
+    "wasi.p1.WasiTestsuiteRustTest" to 18,
+    "wasi.p1.WasiTestsuiteTest" to 5,
 ).mapKeys { "pro.ikili.kibicomputers.core.${it.key}" }
 
 // -Pkibi.test.shard=k/N（1 ≤ k ≤ N）。書式の誤りは構成の段階で落とす（黙って全部や 0 件を回さない）
@@ -195,6 +198,19 @@ val testForks: Int = providers.gradleProperty("kibi.test.forks").orNull?.let {
     it.toIntOrNull()?.takeIf { n -> n >= 1 } ?: throw GradleException("kibi.test.forks は 1 以上の整数にする: '$it'")
 } ?: if (benchmarkOn) 1 else (Runtime.getRuntime().availableProcessors() / 5).coerceIn(1, 6)
 
+// WASI p1 の準拠テスト（公開の wasi-testsuite のビルド済み。#1202、ADR 1202）。WasiTestsuiteTest・WasiTestsuiteRustTest が動かす（MOD には入れない）。
+// アーカイブは p3 などを含めて展開すると大きいので、p1 の分だけを出す。取得したものは、CI のキャッシュのキーを分けるため downloads とは別の場所に置く。
+// 展開先は core/ からの相対パスでテストに渡す（threadDumpDir と同じく、絶対パスは worktree・CI ごとにビルドキャッシュのキーを変えるため）
+val wasiTestsuiteDir = "build/sources/wasi-testsuite"
+val wasiTestsuite = kibiWasm.sourceArchive("wasi-testsuite") {
+    val props = Properties().apply { rootProject.file("gradle/wasi-testsuite.properties").reader(Charsets.UTF_8).use(::load) }
+    url = "https://github.com/WebAssembly/wasi-testsuite/archive/${props.getProperty("commit")}.tar.gz"
+    sha256 = props.getProperty("sha256")
+    includes = listOf("assemblyscript", "c", "rust").map { "tests/$it/testsuite/wasm32-wasip1/" }
+    downloadsDir = gradle.gradleUserHomeDir.resolve("kibicomputers/wasi-testsuite")
+    outputDir = layout.projectDirectory.dir(wasiTestsuiteDir)
+}
+
 // :core:test と :core:testSerial に共通の設定。StackHeadroom のタスク（下）には付けない。
 // classFilter は組の絞り込みと AND でかける（include(Spec) を 2 回呼ぶと OR になるので、include はここで 1 回だけ呼ぶ）
 fun Test.coreTestDefaults(classFilter: (FileTreeElement) -> Boolean = { true }) {
@@ -238,6 +254,9 @@ fun Test.coreTestDefaults(classFilter: (FileTreeElement) -> Boolean = { true }) 
     inputs.dir(layout.projectDirectory.dir("src/main/wit")).withPathSensitivity(PathSensitivity.RELATIVE).withPropertyName("witSources")
     // 基本 OS の設計書（#1181）の数と名前をコードと突き合わせる DesignDocTest が読むファイル。同じ理由で入力に宣言する
     inputs.dir(rootProject.layout.projectDirectory.dir("docs/design")).withPathSensitivity(PathSensitivity.RELATIVE).withPropertyName("designDocs")
+    // wasi-testsuite（上の wasiTestsuite。#1202）。タスクの出力を入力にするので、取得と展開もこのタスクの前に走る
+    inputs.dir(wasiTestsuite.flatMap { it.outputDir }).withPathSensitivity(PathSensitivity.RELATIVE).withPropertyName("wasiTestsuite")
+    systemProperty("kibi.test.wasiTestsuiteDir", wasiTestsuiteDir)
     // ThreadDumpWatchdogScriptTest が回す CI の見張りのスクリプト（#927）。同じ理由で入力に宣言する（スクリプトだけの変更でもテストが走るように）
     inputs.file(rootProject.layout.projectDirectory.file(".github/scripts/with-thread-dump-watchdog.sh"))
         .withPathSensitivity(PathSensitivity.RELATIVE).withPropertyName("threadDumpWatchdogScript")

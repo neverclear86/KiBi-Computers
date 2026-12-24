@@ -170,7 +170,7 @@ internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wai
     /** `fd_close(fd)` */
     fun close(fd: Int): Int = ctx.withKernelLock { errno { table().close(fd) } }
 
-    /** `fd_renumber(from, to)`。[to] が開いていなければ、そこへ移す（カーネルの `FdTable.renumber` と同じ） */
+    /** `fd_renumber(from, to)`。[to] が開いていなければ `BADF`（カーネルの `FdTable.renumber` と同じ。ADR 1202） */
     fun renumber(from: Int, to: Int): Int = ctx.withKernelLock { errno { table().renumber(from, to) } }
 
     // ---- 属性 ----

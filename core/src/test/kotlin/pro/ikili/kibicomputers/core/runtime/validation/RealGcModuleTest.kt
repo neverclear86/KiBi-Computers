@@ -72,7 +72,7 @@ class RealGcModuleTest {
     fun `Kotlin_Wasmの実物の、関数の型 × 関数の数の照合の見積もり（#1140）は上限に収まり、コンパイルされる`() {
         for (f in listOf(development, production, optimized)) {
             val b = bytes(f)
-            val work = CompileWork.dispatchWork(Parser.parse(b))
+            val work = CompileWork.dispatch(Parser.parse(b)).work
             println("#1140 ${f.name}: 照合の見積もり $work（上限の ${"%.4f".format(work.toDouble() / ModuleLimits.DEFAULT.maxCompileWork)}）")
             // development の出力は、Endive だけでコンパイルすると、その約 45 %（約 0.2 秒）をこの照合に使う（手元でスタックを標本にとって測った）。
             // 上限を超えたモジュールは断らずに全体をインタプリタで動かすので、ここでは上限に収まり、この理由でインタプリタに回らないことを確かめる
@@ -83,7 +83,7 @@ class RealGcModuleTest {
         }
         // production と optimized は、上限の半分以下
         for (f in listOf(production, optimized)) {
-            assertTrue(2 * CompileWork.dispatchWork(Parser.parse(bytes(f))) <= ModuleLimits.DEFAULT.maxCompileWork, f.name)
+            assertTrue(2 * CompileWork.dispatch(Parser.parse(bytes(f))).work <= ModuleLimits.DEFAULT.maxCompileWork, f.name)
         }
     }
 

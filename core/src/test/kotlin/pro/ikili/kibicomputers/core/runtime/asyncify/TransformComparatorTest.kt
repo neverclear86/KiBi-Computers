@@ -8,8 +8,10 @@ import pro.ikili.kibicomputers.core.runtime.Instrumentation
 import pro.ikili.kibicomputers.core.runtime.WasmAsync
 import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
 import pro.ikili.kibicomputers.core.runtime.WasmValueType
+import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
+import pro.ikili.kibicomputers.core.runtime.endive.interpretedFunctions
+import pro.ikili.kibicomputers.core.runtime.endive.isCompiled
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelInjector
-import pro.ikili.kibicomputers.core.testing.KnownDifferences
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 import run.endive.wasm.Parser
 import run.endive.wasm.types.AnnotatedInstruction
@@ -144,9 +146,9 @@ class TransformComparatorTest {
         assertTrue(broken.size > 5 && broken.values.all { "読み込めない" !in it }, "$broken")
     }
 
-    /** 引数を持つブロックからの分岐の 4 つの形（#1271 が版を上げたら、一覧から外れる） */
+    /** 引数を持つブロックからの分岐を、素のインタプリタ・素のコンパイル・本番の形（計測と変換の後）で動かす（#1271） */
     @Test
-    fun `多値の分岐の4つの形を、仕様の値と比べる`() {
+    fun `引数を持つブロックからの分岐は、どの動かし方でも仕様の値を返す`() {
         val failures = LinkedHashMap<String, String>()
         var stats = CompareStats()
         for (c in MultiValueBranch.ALL) {
@@ -160,11 +162,15 @@ class TransformComparatorTest {
             val r = TransformComparator(script, listOf(RunForm.PLAIN_COMPILED) + RunForm.ALL).compare()
             failures += r.failures
             stats += r.stats
+            // 変換しない形は、比較器がコンパイルできたかを数えない
+            val plain = EndiveRuntime().load(c.wasm)
+            assertTrue(isCompiled(plain) && interpretedFunctions(plain).isEmpty(), "${c.name}: インタプリタに落ちた")
         }
         println("多値の分岐: $stats")
         assertEquals(stats.modules, stats.stage1)
-        assertTrue(stats.fuelUnwinds > 0, "$stats")
-        KNOWN_BRANCHES.assertMatches(failures)
+        assertEquals(stats.compileTried, stats.compiled, "コンパイルできずにインタプリタで動いた: $stats")
+        assertTrue(stats.compiled > 0 && stats.fuelUnwinds > 0, "$stats")
+        assertEquals(emptyMap<String, String>(), failures)
     }
 
     @Test
@@ -182,17 +188,5 @@ class TransformComparatorTest {
         assertEquals(2, Instrumentation.transformStage1(metered, none, extraRoots = { it == 0 }).instrumented)
         assertEquals(1, Instrumentation.transformStage1(metered, none, extraRoots = { it == 3 }).instrumented)
         assertEquals(5, Instrumentation.transformStage1(metered, none, extraRoots = { true }).instrumented)
-    }
-
-    private companion object {
-        val KNOWN_BRANCHES = KnownDifferences {
-            val forms = (listOf(RunForm.REFERENCE, RunForm.PLAIN_COMPILED) + RunForm.ALL).map { it.name }
-            differ(
-                "Endive 1.2.0 は、引数を持つブロックから分岐すると、余分に積んだ値を捨てずに違う値を返す（コンパイルもできず、インタプリタで動く）",
-                1271, listOf("block + br", "block + br_if", "if + br").flatMap { name -> forms.map { "$name [$it]" } },
-            )
-            // コンパイルしたものと、変換したもの（ループの引数を専用のローカルで受ける）は正しい
-            differ("Endive 1.2.0 のインタプリタだけ、引数を持つループの先頭へ分岐すると、余分に積んだ値を捨てない", 1271, listOf("結果つき loop + br_if [${RunForm.REFERENCE.name}]"))
-        }
     }
 }
