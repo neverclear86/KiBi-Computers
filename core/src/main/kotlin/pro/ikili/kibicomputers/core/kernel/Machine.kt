@@ -1128,9 +1128,9 @@ public class Machine private constructor(
      *   （[endUnadoptedRestoredProcessesLocked]）も写さない）。断るときは取り出しの番号・差分の基準に触らない
      * - [CapturePolicy.SKIP_IF_TRANSIENT] で [SaveReadiness.TRANSIENT] なら `null`（自動保存は前の世代を残す）
      * - [CapturePolicy.SKIP_IF_TRANSIENT] で init が `UNSAVEABLE` なら `null`（#1274。写しの中で init を殺すと、自動保存の周期ごとに
-     *   冷えた起動の世代を書くだけになる）
-     * - そうでなければ必ず写しを返す。`UNSAVEABLE` のプロセス（[CapturePolicy.KILL_TRANSIENT] なら `TRANSIENT` のものも）は、
-     *   写しの中でだけ `SIGKILL` で殺し、殺した pid を記録する
+     *   冷えた起動の世代を書くだけになる）。判定が READY でも中身を取れないと分かる init（[captureBlockerLocked]）も同じ
+     * - そうでなければ必ず写しを返す。`UNSAVEABLE` のプロセスと、中身を取れないプロセス（[CapturePolicy.KILL_TRANSIENT] なら
+     *   `TRANSIENT` のものも）は、写しの中でだけ `SIGKILL` で殺し、殺した pid を記録する
      * - マシン全体が TRANSIENT（起動中・再起動の待ち）で [CapturePolicy.KILL_TRANSIENT] なら、殺さずにそのまま写し、
      *   冷えた起動の理由（[ColdBootReason.REBOOT_PENDING]、なければ [ColdBootReason.BOOTING]）を立てる
      *
@@ -1151,7 +1151,8 @@ public class Machine private constructor(
     /**
      * [captureSnapshot] と同じ取り出しで、断った理由を分けて返す（#1098）。[CapturePolicy.SKIP_IF_TRANSIENT] でカーネルロックの中の判定が
      * TRANSIENT だったときだけ [CaptureAttempt.Transient]（待てば写せる）。復元の途中・冷えた起動待ち・CRASHED・
-     * [CapturePolicy.SKIP_IF_TRANSIENT] で init が UNSAVEABLE（#1274）は [CaptureAttempt.Declined]（待っても写せない）。断った取り出しは何も変えない
+     * [CapturePolicy.SKIP_IF_TRANSIENT] で init が保存できない（UNSAVEABLE か、中身を取れないと分かる。#1274）は
+     * [CaptureAttempt.Declined]（待っても写せない）。断った取り出しは何も変えない
      */
     @JvmOverloads
     public fun captureSnapshotAttempt(
@@ -1197,12 +1198,16 @@ public class Machine private constructor(
         if (wholeTransient) {
             copy.markColdBoot(if (rebootRequested || rebootNotified) ColdBootReason.REBOOT_PENDING else ColdBootReason.BOOTING)
         } else {
-            // ① #81 の判定（静的に保存できないものを含む）で殺す
+            // ① #81 の判定（静的に保存できないものを含む）と、待機点でも中身を取れないと分かるもの（[captureBlockerLocked]）で殺す。
+            // 全体か差分かを決める前に、落とすプロセスをそろえる（#1274）
             for (process in kernel.processes.all()) {
                 when (processReadinessLocked(process)) {
                     SaveReadiness.UNSAVEABLE -> copy.killInCopy(process.pid)
                     SaveReadiness.TRANSIENT -> if (policy == CapturePolicy.KILL_TRANSIENT) copy.killInCopy(process.pid)
-                    SaveReadiness.READY -> {}
+                    SaveReadiness.READY -> captureBlockerLocked(process)?.let {
+                        LOG.log(System.Logger.Level.WARNING, "マシン $id の pid ${process.pid} は保存できないので、保存データの中では止める: $it")
+                        copy.killInCopy(process.pid)
+                    }
                 }
             }
         }
@@ -1230,10 +1235,24 @@ public class Machine private constructor(
         CaptureAttempt.Captured(copy)
     }
 
-    /** init がいて、待っても保存できない（[SaveReadiness.UNSAVEABLE]）か */
+    /** init がいて、待っても保存できない（[SaveReadiness.UNSAVEABLE] か、[captureBlockerLocked]）か */
     private fun isInitUnsaveableLocked(): Boolean {
         val init = kernel.processes[kernel.initPid] ?: return false
-        return processReadinessLocked(init) == SaveReadiness.UNSAVEABLE
+        return when (processReadinessLocked(init)) {
+            SaveReadiness.UNSAVEABLE -> true
+            SaveReadiness.READY -> captureBlockerLocked(init) != null
+            SaveReadiness.TRANSIENT -> false
+        }
+    }
+
+    /**
+     * 判定が [SaveReadiness.READY] のプロセスでも、中身を取れないと状態を写さずに分かる理由
+     * （[SnapshotCapableDriver.captureBlocker]。GC の参照を持つ p1 など。#1274）。分からなければ `null`
+     */
+    private fun captureBlockerLocked(process: Process): String? {
+        if (process.state.isTerminal) return null
+        val rt = runtimes[process.pid] ?: return null
+        return (rt.driver as? SnapshotCapableDriver)?.captureBlocker(rt)
     }
 
     /**

@@ -188,6 +188,11 @@ public interface WasmInstance : AutoCloseable {
         if (mode == StateCaptureMode.FULL) captureState() else throw WasmStateException("このランタイムは変わった区画を追えない（$mode）")
 
     /**
+     * [captureState] が取り出せないと、状態を写さずに分かる理由（モジュールの作りで決まるもの）。分からなければ `null`（#1274）
+     */
+    public fun captureBlocker(): String? = null
+
+    /**
      * 「基準から変わった区画」を追える（#83）。真なら [StateCaptureMode.FULL_AND_TRACK]・[StateCaptureMode.CHANGED] を受け付ける
      */
     public val tracksChanges: Boolean get() = false

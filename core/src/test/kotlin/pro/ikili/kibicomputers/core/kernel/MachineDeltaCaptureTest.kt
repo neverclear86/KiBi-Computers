@@ -309,9 +309,14 @@ class MachineDeltaCaptureTest {
         }
     }
 
-    /** 待機点で止まる、保存できないプロセス（p2 のコンポーネントの代わり。#1274）を作り、インスタンスの区画の数を [counts] にする */
-    private fun Harness.unsaveable(m: Machine, gate: Gate, counts: MemoryChunkCounts): Int {
-        val pid = m.spawnTest(program(emptyModule()), UnsaveableTestDriver(gated(gate, kind = ProcessKind.WAIT_POINT)))
+    /**
+     * 待機点で止まる、保存できないプロセス（#1274）を作り、インスタンスの区画の数を [counts] にする。[blocked] が偽なら静的な判定で
+     * UNSAVEABLE のもの（p2 のコンポーネントの代わり）、真なら判定は READY で中身を取れないと分かるもの（GC の参照を持つ p1 の代わり）
+     */
+    private fun Harness.unsaveable(m: Machine, gate: Gate, counts: MemoryChunkCounts, blocked: Boolean): Int {
+        val inner = gated(gate, kind = ProcessKind.WAIT_POINT)
+        if (blocked) inner.blocker = "取り出せない（テスト）"
+        val pid = m.spawnTest(program(emptyModule()), if (blocked) inner else UnsaveableTestDriver(inner))
         tickUntilTrue { m.stateOf(pid) == ProcessState.WAITING_EVENT }
         val instance = m.rt(pid).instances.first() as FakeInstance
         instance.tracks = true
@@ -320,13 +325,18 @@ class MachineDeltaCaptureTest {
     }
 
     @Test
-    fun `写しの中で落とすプロセスの区画は、全体か差分かの勘定に入れない`() = timeout(limit) {
+    fun `写しの中で落とすプロセスの区画は、全体か差分かの勘定に入れない`() = droppedProcessIsNotCounted(blocked = false)
+
+    @Test
+    fun `中身を取れないと分かるREADYのプロセスの区画も、全体か差分かの勘定に入れない`() = droppedProcessIsNotCounted(blocked = true)
+
+    private fun droppedProcessIsNotCounted(blocked: Boolean) = timeout(limit) {
         Harness().use { h ->
             val m = h.machine()
             val gate = Gate(m)
             val init = h.waiting(m, gate)
             m.lock.withLockValue { m.kernel.initPid = init.pid }
-            val unsaveable = h.unsaveable(m, gate, MemoryChunkCounts(100, 100))
+            val unsaveable = h.unsaveable(m, gate, MemoryChunkCounts(100, 100), blocked)
             m.captureSnapshot(policy)!!.committed(id1, 1)
 
             // 数えると、変わった量 101・全体 110 で、基準なしの 100 が下限も外すので全体になる
@@ -346,13 +356,20 @@ class MachineDeltaCaptureTest {
     }
 
     @Test
-    fun `initが保存できない台は、自動保存の方針では何も変えずにDeclined、アンロードの方針ではINIT_KILLED`() = timeout(limit) {
+    fun `initが保存できない台は、自動保存の方針では何も変えずにDeclined、アンロードの方針ではINIT_KILLED`() =
+        unsaveableInitIsDeclined(blocked = false)
+
+    @Test
+    fun `initの中身を取れないと分かる台も、自動保存の方針ではDeclined、アンロードの方針ではINIT_KILLED`() =
+        unsaveableInitIsDeclined(blocked = true)
+
+    private fun unsaveableInitIsDeclined(blocked: Boolean) = timeout(limit) {
         Harness().use { h ->
             val m = h.machine()
             val gate = Gate(m)
             val a = h.waiting(m, gate)
             m.captureSnapshot(policy)!!.committed(id1, 1)
-            val init = h.unsaveable(m, gate, MemoryChunkCounts(10, 10))
+            val init = h.unsaveable(m, gate, MemoryChunkCounts(10, 10), blocked)
             m.lock.withLockValue { m.kernel.initPid = init }
             val taken = a.driver.modes.size
 

@@ -305,6 +305,14 @@ internal class WasiP1Driver(private val module: WasmModule) : SnapshotCapableDri
 
     override fun captureAbi(rt: ProcessRuntime, mode: StateCaptureMode): ByteArray? = capturePayload(rt, mode)?.encode()
 
+    override fun captureBlocker(rt: ProcessRuntime): String? {
+        // 巻き戻しで GC のオブジェクトなどの参照を退避した（#1059）: 参照は保存できない（GC のオブジェクトは保存をまたがない。ADR 0082）。
+        // 可変の GC 参照のグローバルと同じく、保存の写しの中でこのプロセスを殺す。null の参照だけなら退避先は空で、今までどおり保存できる
+        val held = rt.process.asyncStack?.heldRefs ?: 0
+        if (held > 0) return "待ち点をまたいで GC のオブジェクトなどの参照を $held 個持っている"
+        return rt.instances.firstOrNull()?.captureBlocker()
+    }
+
     /**
      * 写しだけを取り、符号化（区画の圧縮を含む）は [AbiPayload.encode]（書き込みのスレッド）に回す（#84）。
      * インスタンスの状態（[pro.ikili.kibicomputers.core.runtime.WasmInstanceState]）は区画・グローバル・テーブルの写しを持ち、
@@ -313,11 +321,7 @@ internal class WasiP1Driver(private val module: WasmModule) : SnapshotCapableDri
     override fun capturePayload(rt: ProcessRuntime, mode: StateCaptureMode): AbiPayload? {
         if (rt.instances.size > 1) return null
         val process = rt.process
-        // 巻き戻しで GC のオブジェクトなどの参照を退避した（#1059）: 参照は保存できない（GC のオブジェクトは保存をまたがない。ADR 0082）。
-        // 可変の GC 参照のグローバルと同じく、保存の写しの中でこのプロセスを殺す。null の参照だけなら退避先は空で、今までどおり保存できる
-        process.asyncStack?.heldRefs?.takeIf { it > 0 }?.let {
-            throw WasmStateException("待ち点をまたいで GC のオブジェクトなどの参照を $it 個持っている")
-        }
+        captureBlocker(rt)?.let { throw WasmStateException(it) }
         val instance = rt.instances.firstOrNull()?.captureState(mode)
         val stack = process.asyncStack?.toLongArray() ?: LongArray(0)
         if (instance == null && stack.isNotEmpty()) return null

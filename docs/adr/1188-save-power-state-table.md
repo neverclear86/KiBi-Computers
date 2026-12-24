@@ -229,7 +229,7 @@ ADR の文もコードからずれている（例: ADR 0085 の冷えた起動�
 | S09×E08（READY） | 予算の中で `SKIP_IF_TRANSIENT` で写す。完了を受け取ってから世代を進め `setChanged`（E09） | — | `Captured` | `ServerMachines.writeIfReady`、`AutosaveCapture.writeOrNotReady` |
 | S09×E08（取り出せると見た後の一瞬の TRANSIENT） | 取り出しが `Transient` → `NOT_READY`、`hitWindow` を立てて次の tick に取り直す。延ばすのは合計 `autosaveQuiesceTicks` まで、使い切ったら飛ばす（#1035・#1098） | — | `Transient` | `AutosaveCapture.writeOrNotReady`、`AutosaveRotation.tick` |
 | S09×E08（TRANSIENT） | `autosaveQuiesceTicks` を過ぎても TRANSIENT のままなら飛ばす（前の世代を残す。次の周期の先頭へ） | — | 写さない | `AutosaveRotation.tick` |
-| S09×E08（UNSAVEABLE。init 以外） | 待たずに `SKIP_IF_TRANSIENT` で写す。保存できないプロセスは写しの中でだけ落とし、`KILLED` 節に書く（元の台では動き続ける。ADR 0086）。落とすプロセスは差分の勘定に入れない（#1274） | — | `Captured` | `ServerMachines.writeIfReady`、`Machine.captureCopyAttempt` |
+| S09×E08（UNSAVEABLE。init 以外） | 待たずに `SKIP_IF_TRANSIENT` で写す。保存できないプロセスは写しの中でだけ落とし、`KILLED` 節に書く（元の台では動き続ける。ADR 0086）。落とすプロセスは差分の勘定に入れない。判定が READY でも中身を取れないと分かるプロセス（GC の参照を持つ p1 など。`SnapshotCapableDriver.captureBlocker`）も同じ扱いで、init なら下の行（#1274） | — | `Captured` | `ServerMachines.writeIfReady`、`Machine.captureCopyAttempt` |
 | S09×E08（UNSAVEABLE。init） | 写さず、前の世代を残す（0 として外す。#1274） | — | `Declined` | `Machine.captureCopyAttempt` |
 | S10×E08 | TRANSIENT のまま飛ばす | — | 写さない | 同上 |
 | S11×E08, S12×E08 | 知らせがケースに届いて外すまでは、周期に入りうる（`machine != null && !isRestoring`。知らせの配りは予算の半分で打ち切って持ち越すので、S11・S12 は複数 tick 続きうる）。S11 は TRANSIENT でなく、init が UNSAVEABLE でもなければ写しうる、S12 は `Declined`。知らせが届いたら、ケースが外して電源を切る（周期に入っていた台は、外した後は `quiesce` がマシンなしで `null` を返し、取り出せない） | 知らせが届いた tick に偽 | S11: 写しうる、S12: `Declined` | `ServerMachines.autosaveTick`、`ComputerCase.onMachineStateChanged` |
@@ -594,9 +594,9 @@ GameTest のサーバーでは自動保存を切っているので、GameTest �
 | S08×E08 | `AutosaveRotationTest`「4 tick経ってもREADYにならない台は飛ばされ、次の周期の先頭に来る。3 tick目にREADYになった台は書かれる」 |
 | S09×E08（READY） | `AutosaveRotationTest`「2回目から相当 - 1000台・回数1は64 tickで一巡し、飛ばす台はない」、`AutosaveCaptureTest`「写しが取れたらその回数を返し、取り直さない」 |
 | S09×E08（一瞬の TRANSIENT） | `MachineQuiesceTest`「自動保存の取り出しがstepの始めの一瞬に当たるとNOT_READYで、READYに戻れば写す」、`AutosaveRotationTest`「READYを見た後の取り出しの時に一瞬TRANSIENTだった台は、同じ周期の次のtickに書かれる」、「handleがREADYのまま窓に当たり続ける台は、2倍のautosaveQuiesceTicksまでに飛ばされ、周期は終わる」、`MachineSaveGameTests.autosaveRetriesACaseCaughtInATransientWindow` |
-| S09×E08（TRANSIENT） | `AutosaveRotationTest`「4 tick経ってもREADYにならない台は飛ばされ、…」、`MachineQuiesceTest`「stepの途中の待機点型はTRANSIENTで、SKIP_IF_TRANSIENTは写さない」 |
-| S09×E08（UNSAVEABLE。init 以外） | `AutosaveRotationTest`「UNSAVEABLEの台は待たずに次のtickに書き、飛ばさない」、「予算待ちでageが上限を過ぎたUNSAVEABLEの台も飛ばさずに書く」、「UNSAVEABLEのまま窓に当たり続ける台も、2倍のautosaveQuiesceTicksまでに飛ばされ、周期は終わる」、`MachineQuiesceTest`「待機点にいないブロッキング型はUNSAVEABLEで、自動保存の写しでも殺す」、`MachineDeltaCaptureTest`「写しの中で落とすプロセスの区画は、全体か差分かの勘定に入れない」、`AutosaveP2GameTests.autosaveDropsOnlyTheResidentP2Process`（#1274） |
-| S09×E08（UNSAVEABLE。init） | `MachineDeltaCaptureTest`「initが保存できない台は、自動保存の方針では何も変えずにDeclined、アンロードの方針ではINIT_KILLED」（#1274） |
+| S09×E08（TRANSIENT） | `AutosaveRotationTest`「4 tick経ってもREADYにならない台は飛ばされ、…」、`MachineQuiesceTest`「stepの途中の待機点型はTRANSIENTで、SKIP_IF_TRANSIENTは写さない」、「stepの途中の待機点型と保存できないプロセスがいる台はTRANSIENTで、SKIP_IF_TRANSIENTの取り出しは断る」 |
+| S09×E08（UNSAVEABLE。init 以外） | `AutosaveRotationTest`「UNSAVEABLEの台は待たずに次のtickに書き、飛ばさない」、「予算待ちでageが上限を過ぎたUNSAVEABLEの台も飛ばさずに書く」、「UNSAVEABLEのまま窓に当たり続ける台も、2倍のautosaveQuiesceTicksまでに飛ばされ、周期は終わる」、`MachineQuiesceTest`「待機点にいないブロッキング型はUNSAVEABLEで、自動保存の写しでも殺す」、`MachineDeltaCaptureTest`「写しの中で落とすプロセスの区画は、全体か差分かの勘定に入れない」、「中身を取れないと分かるREADYのプロセスの区画も、全体か差分かの勘定に入れない」、`AutosaveP2GameTests.autosaveDropsOnlyTheResidentP2Process`（#1274） |
+| S09×E08（UNSAVEABLE。init） | `MachineDeltaCaptureTest`「initが保存できない台は、自動保存の方針では何も変えずにDeclined、アンロードの方針ではINIT_KILLED」、「initの中身を取れないと分かる台も、自動保存の方針ではDeclined、アンロードの方針ではINIT_KILLED」（#1274） |
 | S10×E08 | `RebootBackoffMachineTest`「起動の途中と、rebootを受け付けて止まり切る前は、保存を待つ価値がある」（TRANSIENT のまま）と S08 の行（飛ばす） |
 | S11×E08 | `BootTest`「ゲストが止めた台は、ケースが外す前なら自動保存の方針でも写せる」（#1189） |
 | S12×E08 | `CaptureCrashedTest`「CRASHEDの台は、知らせを配る前でもどちらの方針でも写さない」 |
