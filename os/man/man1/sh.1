@@ -14,6 +14,8 @@ sh - the command shell
 
 A POSIX-style shell: pipelines, lists, `if`, `while`, `for`, `case`, functions, redirections, here-documents, `$(...)`, parameter expansion and globbing. On a terminal it reads commands interactively with line editing, completion (Tab) and history (`~/.sh_history`). An interactive line holds up to 4096 bytes; a line that overflowed is not run when Enter is pressed (`sh: line too long`).
 
+When Ctrl+C or Ctrl+\ stops a command in the foreground, an interactive shell does not run the rest of the typed line (the next turn of a loop, what follows `;`, the rest of a function). `$?` is 131 for Ctrl+\ and 130 for Ctrl+C.
+
 Built-in commands: `:` `.` `eval` `exec` `exit` `export` `readonly` `return` `set` `shift` `unset` `break` `continue` `local` `history` `true` `false` `echo` `printf` `cd` `pwd` `read` `test` `[` `wait` `jobs` `command` `type` `source`.
 
 ## OPTIONS
