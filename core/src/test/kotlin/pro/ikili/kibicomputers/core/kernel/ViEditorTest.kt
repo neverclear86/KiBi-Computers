@@ -803,7 +803,7 @@ class ViEditorTest {
     ) {
         assertTrue(m.isAtWaitPoint)
         assertTrue(h.scheduler.dedicatedThreads.isEmpty(), "専用スレッドがある")
-        assertEquals(0, h.scheduler.blockingProcesses, "ブロッキング型の枠を使っている")
+        h.assertNoThreadHolds()
         val before = host.bytes()
         repeat(50) { h.scheduler.tick() }
         assertEquals(before, host.bytes())

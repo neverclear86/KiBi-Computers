@@ -1097,12 +1097,11 @@ class AsyncFuelTest {
     }
 
     @Test
-    fun `#1182 段2の燃料待ちはブロッキング型の枠に数えず、枠が0でも動く`() = timeout(limit) {
-        // 本番の exec（既定の SchedulerInternals）は BLOCKING を作らない。段2の燃料待ちは待機点型がスレッドを持って待つもので、
-        // ブロッキング型の枠（1 台・全体・組ごと）には数えない（ADR 1182）。枠をすべて 0 にしても exec でき、燃料を待ち、枠の数は 0 のまま
-        val config = SchedulerConfig.builder().maxConcurrentMachines(4).maxBlockingProcesses(0).maxBlockingProcessesPerGroup(1).build()
+    fun `#1266 段2の燃料待ちは、待つ間だけスレッドを持つ待ちの枠に数える`() = timeout(limit) {
+        // 本番の exec（既定の SchedulerInternals）は BLOCKING を作らない。段2の燃料待ちは待機点型がスレッドを持って待つので、枠に数える
+        val config = SchedulerConfig.builder().maxConcurrentMachines(4).maxBlockingProcesses(1).maxBlockingProcessesPerGroup(1).build()
         Harness(config, execRuntime = EndiveRuntime()).use { h ->
-            val m = h.machine(fuelPerTick = 50_000, maxBlockingProcesses = 0)
+            val m = h.machine(fuelPerTick = 50_000, maxBlockingProcesses = 1)
             m.installBin("fallback", fallbackModule(2_000_000))
             val blocking0 = h.scheduler.fuelBlockingWaits.get()
             val stdio = StdioSpec(StdioSource.Closed, StdioSource.Closed, StdioSource.Closed)
@@ -1115,8 +1114,8 @@ class AsyncFuelTest {
                 m.stateOf(pid) == ProcessState.WAITING_FUEL && m.rt(pid).thread != null
             }
             assertTrue(h.scheduler.fuelBlockingWaits.get() > blocking0, "燃料待ちに数えていない")
-            assertEquals(0, h.scheduler.blockingProcesses, "ブロッキング型の枠に数えた")
-            assertEquals(0, h.scheduler.blockingOf(m.fairShareGroup), "組のブロッキング型の枠に数えた")
+            assertEquals(1, h.scheduler.blockingProcesses, "枠に数えていない")
+            assertEquals(1, h.scheduler.blockingOf(m.fairShareGroup), "組の枠に数えていない")
             // 待機点にいないので、保存は待つ（待機点型なので TRANSIENT。止まらないので UNSAVEABLE にはしない）
             assertFalse(m.isAtWaitPoint)
             assertEquals(SaveReadiness.TRANSIENT, m.saveReadiness())
@@ -1126,6 +1125,7 @@ class AsyncFuelTest {
                 m.stateOf(pid).isTerminal
             }
             assertEquals(ProcessState.KILLED, m.stateOf(pid))
+            eventually(60_000, "kill の後に枠が戻らない") { h.scheduler.blockingProcesses == 0 }
         }
     }
 

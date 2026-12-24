@@ -130,7 +130,7 @@ class AsyncP2Test {
             assertTrue(s.rt.program.component!!.waitPoints, "${s.rt.program.component!!.waitPointRejection}")
             eventually(5_000, "スレッドが外れない") { s.rt.thread == null }
             assertTrue(h.scheduler.dedicatedThreads.isEmpty(), "専用スレッドがある")
-            assertEquals(0, h.scheduler.blockingProcesses, "ブロッキング型の枠を使っている")
+            h.assertNoThreadHolds()
             assertTrue(s.m.lock.withLockValue { s.process.asyncStack!!.size } > 0, "退避した値がない")
             assertTrue(s.m.isAtWaitPoint, "待機点でない")
             assertEquals("> ", s.drain())
@@ -239,7 +239,7 @@ class AsyncP2Test {
             s.tickUntil("書き込みで待たない") { s.m.stateOf(s.pid) == ProcessState.WAITING_EVENT }
             assertEquals(ProcessKind.WAIT_POINT, s.process.kind)
             eventually(5_000, "スレッドが外れない") { s.rt.thread == null }
-            assertEquals(0, h.scheduler.blockingProcesses, "ブロッキング型の枠を使っている")
+            h.assertNoThreadHolds()
             s.tickUntil("終わらない") {
                 s.drain()
                 s.m.stateOf(s.pid).isTerminal
@@ -417,12 +417,12 @@ class AsyncP2Test {
             // 空の入力を skip で待つ
             parked(s)
             assertEquals("", s.drain())
-            assertEquals(0, h.scheduler.blockingProcesses, "ブロッキング型の枠を使っている")
+            h.assertNoThreadHolds()
             // 3 バイト skip して、次は pollable.block で待つ
             s.send("abc")
             s.tickUntil("pollable.block で待たない") { s.drain() == "1" && s.m.stateOf(s.pid) == ProcessState.WAITING_EVENT }
             eventually(5_000, "スレッドが外れない") { s.rt.thread == null }
-            assertEquals(0, h.scheduler.blockingProcesses, "ブロッキング型の枠を使っている")
+            h.assertNoThreadHolds()
             s.send("x")
             finish(s)
             assertEquals("12xD", s.drain())
@@ -440,7 +440,7 @@ class AsyncP2Test {
         Harness(execRuntime = EndiveRuntime()).use { h ->
             val s = Session(h, h.machine(fuelPerTick = 10_000_000), streamsGuest(run), emptyList())
             parked(s)
-            assertEquals(0, h.scheduler.blockingProcesses, "ブロッキング型の枠を使っている")
+            h.assertNoThreadHolds()
             assertEquals(null, s.m.lock.withLockValue { outputEntry(s).pendingSplice }, "書いていないのに読んだバイトを持っている")
             s.send("hello")
             finish(s)

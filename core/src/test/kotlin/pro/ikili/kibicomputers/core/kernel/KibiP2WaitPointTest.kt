@@ -568,7 +568,7 @@ class KibiP2WaitPointTest {
             assertTrue(program.component!!.waitPoints, "${program.component!!.waitPointRejection}")
             eventually(5_000, "スレッドが外れない") { rt.thread == null }
             assertTrue(h.scheduler.dedicatedThreads.isEmpty(), "専用スレッドがある")
-            assertEquals(0, h.scheduler.blockingProcesses, "ブロッキング型の枠を使っている")
+            h.assertNoThreadHolds()
             assertTrue(m.lock.withLockValue { m.kernel.processes[pid]!!.asyncStack!!.size } > 0, "退避した値がない")
             // kibi の待ちは実行時だけの状態で、カーネルの AsyncWait には入れない
             if (!clock) assertNull(m.lock.withLockValue { m.kernel.processes[pid]!!.asyncWait })

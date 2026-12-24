@@ -111,7 +111,7 @@ pub const Tok = enum {
 
 pub const Token = struct { kind: Tok, text: []const u8, start: usize, end: usize };
 
-/// 入れ子の深さの上限。実際の限りはスタックの残り（[util.stackLow]）で決まり、これは念のための上限（#517）
+/// 入れ子の深さの上限。実際の限りはホストのスタックの見積もりと線形メモリのスタックの残り（[util.enter]）で決まり、これは念のための上限（#517）
 const MAX_DEPTH = 1000;
 
 pub const Parser = struct {
@@ -303,7 +303,8 @@ pub const Parser = struct {
     /// `$` の位置から、その展開の終わりまで（`$` だけ・`$name` も）
     pub fn skipDollar(self: *Parser, at: usize) Error!usize {
         // `${a:-${b:-...}}`・`"$(("...`の入れ子は、ここを通って再帰する。スタックが尽きる前に誤りにする（#517）
-        if (util.stackLow()) return self.tooDeep(at);
+        if (!util.enter(.dollar)) return self.tooDeep(at);
+        defer util.leave(.dollar);
         const s = self.src;
         var i = at + 1;
         if (i == s.len) {
@@ -375,7 +376,8 @@ pub const Parser = struct {
 
     /// `$(` の次から `)` の次まで。中をコマンドとして読んで終わりを見つける（`case` の `)` を数え違えないため）
     fn skipCommandSub(self: *Parser, from: usize) Error!usize {
-        if (self.depth >= MAX_DEPTH or util.stackLow()) return self.tooDeep(from);
+        if (self.depth >= MAX_DEPTH or !util.enter(.scan)) return self.tooDeep(from);
+        defer util.leave(.scan);
         const m = mem.mark();
         defer mem.release(m);
         var sub = Parser{ .src = self.src, .pos = from, .at_eof = self.at_eof, .depth = self.depth + 1, .quiet = true, .name = self.name, .line_base = self.line_base };
@@ -633,7 +635,8 @@ pub const Parser = struct {
 
     fn command(self: *Parser) Error!*Node {
         const t = try self.peek();
-        if (self.depth >= MAX_DEPTH or util.stackLow()) return self.tooDeep(t.start);
+        if (self.depth >= MAX_DEPTH or !util.enter(.parse)) return self.tooDeep(t.start);
+        defer util.leave(.parse);
         self.depth += 1;
         defer self.depth -= 1;
         switch (t.kind) {

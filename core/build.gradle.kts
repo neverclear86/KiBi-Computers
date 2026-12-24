@@ -98,6 +98,8 @@ val serialTestClasses: Set<String> = (
         "pro.ikili.kibicomputers.core.display.ScreenSyncTrafficFairnessTest",
         "pro.ikili.kibicomputers.core.kernel.ScaleTest",
         "pro.ikili.kibicomputers.core.kernel.LuaParallelScaleTest",
+        // シェルの深い入れ子が、ワーカーのスタック（5 MiB）の残りに頼る（#1266）。JIT のコンパイルが遅れるとフレームが大きいまま深く潜る
+        "pro.ikili.kibicomputers.core.kernel.ShellTest",
         // 入れ子の JUnit の @Timeout(300 ms) の中で、持ち主のロックを待つスレッドが park してからダンプを撮るのを確かめる（#927）
         "pro.ikili.kibicomputers.core.testing.ThreadDumpOnTimeoutTest",
     )
@@ -327,6 +329,29 @@ if (providers.gradleProperty("kibi.stackHeadroom").orNull == "true") {
     )
     registerHeadroomTest("stackHeadroomXintTest", 17, listOf("-Xint"))
     registerHeadroomTest("stackHeadroomJdk21Test", 21, emptyList())
+}
+
+// ワーカーのスタックの必要量と、深い再帰の底で待つスレッドのメモリ・GC の停止を測る（#1266。-Pkibi.workerStack=true のときだけ作る。
+// build・CI には入れない。測るだけで合否は付けない）。結果は標準出力の「#1266」の行で、設計書（docs/design/stage1-basic-os.md）の 3.2 節に書く
+if (providers.gradleProperty("kibi.workerStack").orNull == "true") {
+    for (java in listOf(17, 21)) {
+        for ((mode, args) in mapOf("Default" to emptyList(), "Xint" to listOf("-Xint"), "C1" to listOf("-XX:TieredStopAtLevel=1"))) {
+            tasks.register<Test>("workerStack${mode}Jdk${java}Test") {
+                group = "verification"
+                description = "ワーカーのスタックの必要量を、JDK $java・$mode で測る（#1266）"
+                testClassesDirs = sourceSets.test.get().output.classesDirs
+                classpath = sourceSets.test.get().runtimeClasspath
+                useJUnitPlatform()
+                filter { includeTestsMatching("pro.ikili.kibicomputers.core.kernel.WorkerStackMeasurementTest") }
+                javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(java) }
+                jvmArgs(args)
+                systemProperty("kibi.workerStack", "true")
+                testLogging.showStandardStreams = true
+                outputs.upToDateWhen { false }
+                systemProperty("junit.jupiter.execution.timeout.default", "3 h")
+            }
+        }
+    }
 }
 
 // テスト用の WASM（#9）。zig cc でビルドし、テストのリソースに入れる

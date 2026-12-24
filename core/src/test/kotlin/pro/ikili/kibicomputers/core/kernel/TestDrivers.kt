@@ -219,7 +219,7 @@ internal class Harness(
                 maxProcessMemoryBytes?.let { maxProcessMemoryBytes(it) }
                 maxDevices?.let { maxDevices(it) }
                 fuelSlice?.let { fuelSlice(it) }
-                // テストの駆動役は多くがブロッキング型なので、既定は maxProcesses まで（製品の既定の 1 台の上限は ComponentExecTest で確かめる）
+                // テストの駆動役は多くがブロッキング型なので、既定は maxProcesses まで（製品の既定の 1 台の上限は ThreadHoldLimitTest で確かめる）
                 maxBlockingProcesses(maxBlockingProcesses ?: maxProcesses)
             }.build(),
             environment,
@@ -294,6 +294,12 @@ internal class Harness(
         }
     }
 }
+
+/**
+ * スレッドを持つ待ちの枠（#1266）が残っていない。枠は、プロセスの状態が変わった後、step の終わりでスレッドが外れるときに返るので待つ
+ * （コンポーネントの起動の途中などで、一時的に取っていることがある）
+ */
+internal fun Harness.assertNoThreadHolds() = eventually(30_000, "スレッドを持つ待ちの枠を使っている") { scheduler.blockingProcesses == 0 }
 
 internal fun Machine.spawnTest(program: Program, driver: ProcessDriver, unmetered: Boolean = false, parentPid: Int = 0): Int =
     spawn(program, driver, SpawnOptions(allowUnmetered = unmetered), parentPid)

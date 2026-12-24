@@ -609,7 +609,7 @@ class NanoEditorTest {
     ) {
         assertTrue(m.isAtWaitPoint)
         assertTrue(h.scheduler.dedicatedThreads.isEmpty(), "専用スレッドがある")
-        assertEquals(0, h.scheduler.blockingProcesses, "ブロッキング型の枠を使っている")
+        h.assertNoThreadHolds()
         // 待っている間は何も書かない
         val before = host.bytes()
         repeat(50) { h.scheduler.tick() }
