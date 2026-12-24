@@ -3,7 +3,6 @@ package pro.ikili.kibicomputers.core.kernel
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
-import org.junit.jupiter.api.fail
 import pro.ikili.kibicomputers.core.kernel.boot.BootVolume
 import pro.ikili.kibicomputers.core.kernel.boot.BootVolumeOpener
 import pro.ikili.kibicomputers.core.kernel.event.EventFilter
@@ -26,47 +25,15 @@ import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
 import pro.ikili.kibicomputers.core.runtime.FakeModule
 import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
-import java.lang.reflect.Modifier
-import java.util.IdentityHashMap
 
 /**
  * [KernelState] の下が、番号・列挙・バイト列（と、それをまとめるカーネルのクラス・コレクション）だけでできていることを、
- * リフレクションでたどって確かめる（実行時だけのものを参照したらここで気づく）。
+ * リフレクションでたどって（[StateTable]）確かめる（実行時だけのものを参照したらここで気づく）。
  */
 class KernelStateIsolationTest {
-    private val allowedLeaf = setOf(
-        String::class.java, java.lang.Integer::class.java, java.lang.Long::class.java, java.lang.Boolean::class.java,
-        java.lang.Byte::class.java, java.lang.Double::class.java, java.lang.Short::class.java, java.lang.Character::class.java,
-    )
-
-    private fun walk(value: Any?, path: String, seen: IdentityHashMap<Any, Unit>) {
-        if (value == null) return
-        if (seen.containsKey(value)) return
-        seen[value] = Unit
-        val c = value.javaClass
-        when {
-            c.isPrimitive || c in allowedLeaf || c.isEnum || (c.superclass?.isEnum == true) -> return
-            value is ByteArray || value is IntArray || value is LongArray || value is BooleanArray -> return
-            value is Array<*> -> value.forEachIndexed { i, v -> walk(v, "$path[$i]", seen) }
-            value is Map<*, *> -> value.forEach { (k, v) ->
-                walk(k, "$path{key}", seen)
-                walk(v, "$path[$k]", seen)
-            }
-            value is Collection<*> -> value.forEachIndexed { i, v -> walk(v, "$path[$i]", seen) }
-            c.name.startsWith("pro.ikili.kibicomputers.core.kernel.") -> {
-                if (value is WakeSink) fail("$path が WakeSink を参照している")
-                var k: Class<*>? = c
-                while (k != null && k != Any::class.java) {
-                    for (f in k.declaredFields) {
-                        if (Modifier.isStatic(f.modifiers)) continue
-                        f.isAccessible = true
-                        walk(f.get(value), "$path.${f.name}", seen)
-                    }
-                    k = k.superclass
-                }
-            }
-            else -> fail("$path が書き出せない型 ${c.name} を参照している")
-        }
+    /** 保存しないと決めたフィールドも含めて、全部たどる */
+    private fun walk(state: KernelState) {
+        StateTable.of(state, "kernel", SavedStateRules())
     }
 
     @Test
@@ -117,7 +84,7 @@ class KernelStateIsolationTest {
         state.objects.add(eventTimer)
         eventTimer.arm(1_000, 0)
         state.clocks.start(MachineClock.SYSTEM, 5)
-        walk(state, "state", IdentityHashMap())
+        walk(state)
     }
 
     @Test
@@ -128,7 +95,7 @@ class KernelStateIsolationTest {
             val pid = machine.spawnTest(program, TestDriver(ProcessKind.WAIT_POINT) { pro.ikili.kibicomputers.core.kernel.process.StepResult.Exit(0) })
             h.scheduler.tick()
             eventually { machine.stateOf(pid).isTerminal }
-            machine.lock.withLockValue { walk(machine.kernel, "kernel", IdentityHashMap()) }
+            machine.lock.withLockValue { walk(machine.kernel) }
             assertTrue(true)
         }
     }
@@ -161,7 +128,7 @@ class KernelStateIsolationTest {
             eventually { h.scheduler.tick(); machine.state == MachineState.RUNNING && !machine.isBooting }
             machine.lock.withLockValue {
                 assertNotEquals(0, machine.kernel.initPid)
-                walk(machine.kernel, "kernel", IdentityHashMap())
+                walk(machine.kernel)
             }
             machine.stop()
             machine.awaitTerminationOrFail()
