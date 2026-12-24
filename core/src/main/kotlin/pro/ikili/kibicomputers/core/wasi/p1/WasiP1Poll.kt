@@ -28,7 +28,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmMemory
  *   タイマーを閉じるのは、いつも `ctx.closeWaitTimer`（持ち主は `Process.waitTimers`）か、プロセスが終わるとき
  * - 待つ輪（タイマーの開く・合わせ直す・閉じると、`ctx.block` か巻き戻し）は p2 と共有の [awaitTimed]（#1216）。この層が持つのは、
  *   判定（[evaluate]）と、タイマーを動かせないときに `AGAIN` を返すこと（ADR 1183 の `d-timer-exhausted`）
- * - 燃料: 呼び出しごとの `WasiP1Fd.CALL_FUEL`（[WasiP1] の包みが引く）に加え、判定のたびに購読1つにつき [SUBSCRIPTION_FUEL]
+ * - 燃料: 基本料金に加え、判定のたびに購読1つにつき [SUBSCRIPTION_FUEL]
  */
 internal class WasiP1Poll(
     private val ctx: ProcessContext,
@@ -163,14 +163,15 @@ internal class WasiP1Poll(
      * 全部の購読を1回判定する（待たない）。カーネルロックは自分で取る。そろった購読（エラーを含む）が1つでもあれば [WaitStep.Ready]
      * （イベントは `out` に書く順＝購読の順）。まだなら fd の key と、時計の購読のいちばん早い期限。
      * タイマーを動かせないときの代わりの値は持たない（[pollOneoff] が [ResourceLimitException] を受けて `AGAIN`）。
-     * 判定のたびに購読1つにつき [SUBSCRIPTION_FUEL] を引く
+     * 判定のたびに購読1つにつき [SUBSCRIPTION_FUEL] を足す
      */
     fun evaluate(subscriptions: List<Subscription>): WaitStep<List<Event>> {
-        ctx.chargeFuel(SUBSCRIPTION_FUEL * subscriptions.size)
+        ctx.hostWork.add(SUBSCRIPTION_FUEL * subscriptions.size)
         val now = ctx.monotonicNanos()
         return ctx.withKernelLock {
             var events: ArrayList<Event>? = null
-            val keys = ArrayList<WaitKey>()
+            // 重複を除きながら、購読の順を保つ（WaitKey の hashCode は実行ごとに変わるので、HashSet だと待つ順が決まらない。#1268）
+            val keys = LinkedHashSet<WaitKey>()
             var deadline: Long? = null
             fun add(e: Event) {
                 (events ?: ArrayList<Event>().also { events = it }) += e
@@ -187,7 +188,7 @@ internal class WasiP1Poll(
                         val type = if (s.condition == WaitCondition.READABLE) P1.EVENTTYPE_FD_READ else P1.EVENTTYPE_FD_WRITE
                         when (val r = FdIo.pollLocked(ctx.kernel, ctx.vfs, ctx.pid, s.fd, s.condition)) {
                             is FdReadiness.Ready -> add(Event(s.userdata, 0, type, r.nbytes, r.hangup))
-                            is FdReadiness.Pending -> if (r.key !in keys) keys += r.key
+                            is FdReadiness.Pending -> keys += r.key
                             is FdReadiness.Error -> add(Event(s.userdata, r.errno.code, type))
                         }
                     }
@@ -195,7 +196,7 @@ internal class WasiP1Poll(
                 }
             }
             val ready = events
-            if (ready != null) WaitStep.Ready(ready) else WaitStep.Pending(keys, deadline)
+            if (ready != null) WaitStep.Ready(ready) else WaitStep.Pending(keys.toList(), deadline)
         }
     }
 

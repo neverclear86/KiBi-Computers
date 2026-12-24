@@ -171,13 +171,13 @@ internal object KibiProcess {
 
     /**
      * マシンの全プロセスの一覧（`list-processes`。待たない）。カーネルロックの中で表を写し（`ctx.listProcesses`）、ロックの外で
-     * pid の昇順に並べ替えて `args` を切り詰め、件数 × [PROCESS_LIST_FUEL_PER_ENTRY] の燃料を引く。
+     * pid の昇順に並べ替えて `args` を切り詰め、件数 × [PROCESS_LIST_FUEL_PER_ENTRY] の燃料を足す。
      * pid はどれも正の `Int` なので、`Int` の比較が u32 の昇順と一致する（表は割り当ての順なので、pid が 1 に戻ると昇順でない）
      */
     fun list(ctx: ProcessContext): List<Entry> {
-        val entries = entries(ctx.listProcesses())
-        ctx.chargeFuel(entries.size * PROCESS_LIST_FUEL_PER_ENTRY)
-        return entries
+        val listed = ctx.listProcesses()
+        ctx.hostWork.add(listed.size * PROCESS_LIST_FUEL_PER_ENTRY)
+        return entries(listed)
     }
 
     /** カーネルの写し [listed] を pid の昇順に並べ、`process-info` にする */

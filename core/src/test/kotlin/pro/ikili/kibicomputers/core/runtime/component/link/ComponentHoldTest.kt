@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonType
@@ -54,7 +55,7 @@ class ComponentHoldTest {
     private fun host(wait: HostWait = HostWait.NONE) = ComponentHost.of(
         host(
             "test:host/x",
-            "echo" to HostFunction(fn(listOf(listU8), CanonType.Result(listU8, null)), wait) { call, args ->
+            "echo" to HostFunction(fn(listOf(listU8), CanonType.Result(listU8, null)), HostCost.CALL, wait) { call, args ->
                 inBody += env.held
                 if (unwindFirst && inBody.size == 1) {
                     call.component.requestUnwind()
@@ -63,7 +64,7 @@ class ComponentHoldTest {
                     CanonValue.ok(args[0])
                 }
             },
-            "mark" to HostFunction(fn(emptyList(), null)) { _, _ ->
+            "mark" to HostFunction(fn(emptyList(), null), HostCost.CALL) { _, _ ->
                 marks += env.held
                 null
             },

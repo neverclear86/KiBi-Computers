@@ -6,6 +6,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.kernel.vfs.fsError
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
 import pro.ikili.kibicomputers.core.runtime.WasmInstance
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
@@ -78,7 +79,7 @@ import pro.ikili.kibicomputers.core.wasi.kibi.KibiTty
  * `kibi:computer/power` の `shutdown`・`reboot` は、受け付けたら呼んだプロセスも止まるので戻らない（ADR 0306）。
  * `kibi:process` の `[static]process.spawn` と `kibi:device` の `[method]device.invoke` だけが待つ（[WasiP1.WAIT_IMPORTS]。
  * [WasiP1KibiProcess]・[WasiP1KibiDevice]）。ほかは待たない。
- * 燃料（仮の値。確定は #251）: 呼び出しごとに [WasiP1Fd.CALL_FUEL]、`take` は加えて渡したイベントの数、
+ * 燃料（仮の値。確定は #251）: 呼び出しごとの基本料金（[HostCost.CALL]）、`take` は加えて渡したイベントの数、
  * `kibi:process` の `list-processes` は加えて件数 × [KibiProcess.PROCESS_LIST_FUEL_PER_ENTRY]（#452）、
  * `kibi:fs/mounts` の `list-mounts`・`list-disks` は加えて件数 × [KibiFs.MOUNT_LIST_FUEL_PER_ENTRY]（#453）。
  * `list-mounts`・`list-disks` は待たず、`cabi_realloc` の中からも呼べる（一覧はカーネルロックの中で写し、ロックを放してから `cabi_realloc` を呼ぶ）。
@@ -138,11 +139,12 @@ internal object WasiP1Kibi {
     private val I32 = WasmValueType.I32
     private val I64 = WasmValueType.I64
 
-    /** 関数1つ: モジュール名、名前、型、`cabi_realloc` が要るか、本体 */
+    /** 関数1つ: モジュール名、名前、型、費用（#1268）、`cabi_realloc` が要るか、本体 */
     private class Fn(
         val module: String,
         val name: String,
         val type: WasmFunctionType,
+        val cost: HostCost,
         val needsRealloc: Boolean,
         val body: (ProcessContext, WasmInstance, LongArray) -> LongArray,
     )
@@ -158,7 +160,7 @@ internal object WasiP1Kibi {
         caller.memory ?: throw WasmTrapException(WasmTrapKind.MEMORY_OUT_OF_BOUNDS, "線形メモリを export していない")
 
     private val FUNCTIONS: List<Fn> = listOf(
-        Fn(EVENTS, "[static]event-queue.open", WasmFunctionType.of(listOf(I32, I32, I32, I32, I32), emptyList()), false) { ctx, caller, a ->
+        Fn(EVENTS, "[static]event-queue.open", WasmFunctionType.of(listOf(I32, I32, I32, I32, I32), emptyList()), HostCost.CALL, false) { ctx, caller, a ->
             val memory = memoryOf(caller)
             val fd = try {
                 val kinds = P1Canonical.liftStringList(memory, a[0].i(), a[1].i(), EventLimits.MAX_FILTER_TYPES, 1..EventLimits.MAX_TYPE_BYTES)
@@ -171,7 +173,7 @@ internal object WasiP1Kibi {
             P1Canonical.lowerHandleResult(memory, a[4].i(), fd, 0)
             NONE
         },
-        Fn(EVENTS, "[method]event-queue.take", WasmFunctionType.of(listOf(I32, I32, I32), emptyList()), true) { ctx, caller, a ->
+        Fn(EVENTS, "[method]event-queue.take", WasmFunctionType.of(listOf(I32, I32, I32), emptyList()), HostCost.CALL, true) { ctx, caller, a ->
             val memory = memoryOf(caller)
             val batch = try {
                 KibiEvents.take(ctx, a[0].i(), a[1] and 0xffff_ffffL)
@@ -179,11 +181,11 @@ internal object WasiP1Kibi {
                 P1Canonical.lowerBatchResult(memory, realloc(ctx, caller), a[2].i(), null, KibiErrors.code(e))
                 return@Fn NONE
             }
-            ctx.chargeFuel(batch.events.size.toLong())
+            ctx.hostWork.add(batch.events.size.toLong())
             P1Canonical.lowerBatchResult(memory, realloc(ctx, caller), a[2].i(), batch, 0)
             NONE
         },
-        Fn(EVENTS, "[resource-drop]event-queue", WasmFunctionType.of(listOf(I32), emptyList()), false) { ctx, _, a ->
+        Fn(EVENTS, "[resource-drop]event-queue", WasmFunctionType.of(listOf(I32), emptyList()), HostCost.CALL, false) { ctx, _, a ->
             try {
                 KibiEvents.drop(ctx, a[0].i())
             } catch (e: FsException) {
@@ -192,7 +194,7 @@ internal object WasiP1Kibi {
             }
             NONE
         },
-        Fn(TIMERS, "[static]timer.create", WasmFunctionType.of(listOf(I32, I32, I64, I32), emptyList()), false) { ctx, caller, a ->
+        Fn(TIMERS, "[static]timer.create", WasmFunctionType.of(listOf(I32, I32, I64, I32), emptyList()), HostCost.CALL, false) { ctx, caller, a ->
             val memory = memoryOf(caller)
             val fd = try {
                 // 判別子が 0 なら後ろの2値は読まない（Canonical ABI どおり）
@@ -205,13 +207,13 @@ internal object WasiP1Kibi {
             P1Canonical.lowerHandleResult(memory, a[3].i(), fd, 0)
             NONE
         },
-        Fn(TIMERS, "[method]timer.set-after", WasmFunctionType.of(listOf(I32, I64, I64, I32), emptyList()), false) { ctx, caller, a ->
+        Fn(TIMERS, "[method]timer.set-after", WasmFunctionType.of(listOf(I32, I64, I64, I32), emptyList()), HostCost.CALL, false) { ctx, caller, a ->
             setTimer(ctx, caller, a, absolute = false)
         },
-        Fn(TIMERS, "[method]timer.set-at", WasmFunctionType.of(listOf(I32, I64, I64, I32), emptyList()), false) { ctx, caller, a ->
+        Fn(TIMERS, "[method]timer.set-at", WasmFunctionType.of(listOf(I32, I64, I64, I32), emptyList()), HostCost.CALL, false) { ctx, caller, a ->
             setTimer(ctx, caller, a, absolute = true)
         },
-        Fn(TIMERS, "[method]timer.cancel", WasmFunctionType.of(listOf(I32, I32), emptyList()), false) { ctx, caller, a ->
+        Fn(TIMERS, "[method]timer.cancel", WasmFunctionType.of(listOf(I32, I32), emptyList()), HostCost.CALL, false) { ctx, caller, a ->
             val memory = memoryOf(caller)
             val error = try {
                 KibiTimers.cancel(ctx, a[0].i())
@@ -222,7 +224,7 @@ internal object WasiP1Kibi {
             P1Canonical.lowerUnitResult(memory, a[1].i(), error)
             NONE
         },
-        Fn(TIMERS, "[method]timer.read", WasmFunctionType.of(listOf(I32, I32), emptyList()), false) { ctx, caller, a ->
+        Fn(TIMERS, "[method]timer.read", WasmFunctionType.of(listOf(I32, I32), emptyList()), HostCost.CALL, false) { ctx, caller, a ->
             val memory = memoryOf(caller)
             val count = try {
                 KibiTimers.read(ctx, a[0].i())
@@ -233,7 +235,7 @@ internal object WasiP1Kibi {
             P1Canonical.lowerU64Result(memory, a[1].i(), count, 0)
             NONE
         },
-        Fn(TIMERS, "[resource-drop]timer", WasmFunctionType.of(listOf(I32), emptyList()), false) { ctx, _, a ->
+        Fn(TIMERS, "[resource-drop]timer", WasmFunctionType.of(listOf(I32), emptyList()), HostCost.CALL, false) { ctx, _, a ->
             try {
                 KibiTimers.drop(ctx, a[0].i())
             } catch (e: FsException) {
@@ -242,30 +244,30 @@ internal object WasiP1Kibi {
             }
             NONE
         },
-        Fn(CLOCK, "uptime-ticks", WasmFunctionType.of(emptyList(), listOf(I64)), false) { ctx, _, _ ->
+        Fn(CLOCK, "uptime-ticks", WasmFunctionType.of(emptyList(), listOf(I64)), HostCost.CALL, false) { ctx, _, _ ->
             longArrayOf(KibiClock.uptimeTicks(ctx))
         },
-        Fn(CLOCK, "world-ticks", WasmFunctionType.of(emptyList(), listOf(I64)), false) { ctx, _, _ ->
+        Fn(CLOCK, "world-ticks", WasmFunctionType.of(emptyList(), listOf(I64)), HostCost.CALL, false) { ctx, _, _ ->
             longArrayOf(KibiClock.worldTicks(ctx))
         },
-        Fn(MEMORY, "remaining", WasmFunctionType.of(emptyList(), listOf(I64)), false) { ctx, _, _ ->
+        Fn(MEMORY, "remaining", WasmFunctionType.of(emptyList(), listOf(I64)), HostCost.CALL, false) { ctx, _, _ ->
             longArrayOf(KibiMemory.remaining(ctx))
         },
-        Fn(MEMORY, "commit", WasmFunctionType.of(listOf(I32, I32, I64), listOf(I32)), false) { ctx, caller, a ->
+        Fn(MEMORY, "commit", WasmFunctionType.of(listOf(I32, I32, I64), listOf(I32)), HostCost.CALL, false) { ctx, caller, a ->
             val memory = caller.memory
             val ok = memory != null && KibiMemory.commit(ctx, memory, a[0].toInt(), a[1].toInt(), a[2])
             longArrayOf(if (ok) 1L else 0L)
         },
-        Fn(POWER, "shutdown", WasmFunctionType.of(emptyList(), emptyList()), false) { ctx, _, _ ->
+        Fn(POWER, "shutdown", WasmFunctionType.of(emptyList(), emptyList()), HostCost.CALL, false) { ctx, _, _ ->
             KibiPower.shutdown(ctx)
         },
-        Fn(POWER, "reboot", WasmFunctionType.of(listOf(I32), emptyList()), false) { ctx, caller, a ->
+        Fn(POWER, "reboot", WasmFunctionType.of(listOf(I32), emptyList()), HostCost.CALL, false) { ctx, caller, a ->
             // 受け付けたら戻らない（書き先は確かめない）。断ったときだけ書く（範囲外ならトラップ。ADR 0306）
             val error = KibiPower.reboot(ctx)
             P1Canonical.lowerUnitResult(memoryOf(caller), a[0].i(), error)
             NONE
         },
-        Fn(ACCESS, "get-access", WasmFunctionType.of(listOf(I32), emptyList()), true) { ctx, caller, a ->
+        Fn(ACCESS, "get-access", WasmFunctionType.of(listOf(I32), emptyList()), HostCost.CALL, true) { ctx, caller, a ->
             val memory = memoryOf(caller)
             val info = try {
                 KibiAccess.getAccess(ctx)
@@ -279,7 +281,7 @@ internal object WasiP1Kibi {
         accessRequest("request-add", AccessRequestKind.ADD),
         accessRequest("request-remove", AccessRequestKind.REMOVE),
         accessRequest("request-transfer", AccessRequestKind.TRANSFER),
-        Fn(IO_FD, "dup", WasmFunctionType.of(listOf(I32, I32), emptyList()), false) { ctx, caller, a ->
+        Fn(IO_FD, "dup", WasmFunctionType.of(listOf(I32, I32), emptyList()), HostCost.CALL, false) { ctx, caller, a ->
             val memory = memoryOf(caller)
             val fd = try {
                 KibiIo.dup(ctx, a[0].u32())
@@ -290,7 +292,7 @@ internal object WasiP1Kibi {
             P1Canonical.lowerHandleResult(memory, a[1].i(), fd, 0)
             NONE
         },
-        Fn(IO_FD, "dup-to", WasmFunctionType.of(listOf(I32, I32, I32), emptyList()), false) { ctx, caller, a ->
+        Fn(IO_FD, "dup-to", WasmFunctionType.of(listOf(I32, I32, I32), emptyList()), HostCost.CALL, false) { ctx, caller, a ->
             val memory = memoryOf(caller)
             val error = try {
                 KibiIo.dupTo(ctx, a[0].u32(), a[1].u32())
@@ -301,7 +303,7 @@ internal object WasiP1Kibi {
             P1Canonical.lowerUnitResult(memory, a[2].i(), error)
             NONE
         },
-        Fn(IO_PIPE, "create", WasmFunctionType.of(listOf(I32), emptyList()), false) { ctx, caller, a ->
+        Fn(IO_PIPE, "create", WasmFunctionType.of(listOf(I32), emptyList()), HostCost.CALL, false) { ctx, caller, a ->
             val memory = memoryOf(caller)
             val ends = try {
                 KibiIo.pipe(ctx)
@@ -312,10 +314,10 @@ internal object WasiP1Kibi {
             P1Canonical.lowerPipeResult(memory, a[0].i(), ends, 0)
             NONE
         },
-        Fn(IO_TTY, "is-tty", WasmFunctionType.of(listOf(I32), listOf(I32)), false) { ctx, _, a ->
+        Fn(IO_TTY, "is-tty", WasmFunctionType.of(listOf(I32), listOf(I32)), HostCost.CALL, false) { ctx, _, a ->
             longArrayOf(if (KibiTty.isTty(ctx, a[0].u32())) 1L else 0L)
         },
-        Fn(IO_TTY, "get-mode", WasmFunctionType.of(listOf(I32, I32), emptyList()), false) { ctx, caller, a ->
+        Fn(IO_TTY, "get-mode", WasmFunctionType.of(listOf(I32, I32), emptyList()), HostCost.CALL, false) { ctx, caller, a ->
             val memory = memoryOf(caller)
             val bits = try {
                 KibiTty.mode(ctx, a[0].u32())
@@ -326,7 +328,7 @@ internal object WasiP1Kibi {
             P1Canonical.lowerU8Result(memory, a[1].i(), bits, 0)
             NONE
         },
-        Fn(IO_TTY, "set-mode", WasmFunctionType.of(listOf(I32, I32, I32), emptyList()), false) { ctx, caller, a ->
+        Fn(IO_TTY, "set-mode", WasmFunctionType.of(listOf(I32, I32, I32), emptyList()), HostCost.CALL, false) { ctx, caller, a ->
             val memory = memoryOf(caller)
             val error = try {
                 KibiTty.setMode(ctx, a[0].u32(), P1Canonical.liftFlags(a[1].i(), TTY_MODE_FLAGS))
@@ -337,7 +339,7 @@ internal object WasiP1Kibi {
             P1Canonical.lowerUnitResult(memory, a[2].i(), error)
             NONE
         },
-        Fn(IO_TTY, "get-size", WasmFunctionType.of(listOf(I32, I32), emptyList()), false) { ctx, caller, a ->
+        Fn(IO_TTY, "get-size", WasmFunctionType.of(listOf(I32, I32), emptyList()), HostCost.CALL, false) { ctx, caller, a ->
             val memory = memoryOf(caller)
             val info = try {
                 KibiTty.size(ctx, a[0].u32())
@@ -348,7 +350,7 @@ internal object WasiP1Kibi {
             P1Canonical.lowerTtySizeResult(memory, a[1].i(), info, 0)
             NONE
         },
-        Fn(IO_TTY, "get-foreground", WasmFunctionType.of(listOf(I32, I32), emptyList()), false) { ctx, caller, a ->
+        Fn(IO_TTY, "get-foreground", WasmFunctionType.of(listOf(I32, I32), emptyList()), HostCost.CALL, false) { ctx, caller, a ->
             val memory = memoryOf(caller)
             val pid = try {
                 KibiTty.foreground(ctx, a[0].u32())
@@ -359,7 +361,7 @@ internal object WasiP1Kibi {
             P1Canonical.lowerHandleResult(memory, a[1].i(), pid, 0)
             NONE
         },
-        Fn(IO_TTY, "set-foreground", WasmFunctionType.of(listOf(I32, I32, I32), emptyList()), false) { ctx, caller, a ->
+        Fn(IO_TTY, "set-foreground", WasmFunctionType.of(listOf(I32, I32, I32), emptyList()), HostCost.CALL, false) { ctx, caller, a ->
             val memory = memoryOf(caller)
             val error = try {
                 KibiTty.setForeground(ctx, a[0].u32(), a[1].u32())
@@ -370,7 +372,7 @@ internal object WasiP1Kibi {
             P1Canonical.lowerUnitResult(memory, a[2].i(), error)
             NONE
         },
-        Fn(FS_MOUNTS, "mount", WasmFunctionType.of(listOf(I32, I32, I32, I32, I32, I32), emptyList()), false) { ctx, caller, a ->
+        Fn(FS_MOUNTS, "mount", WasmFunctionType.of(listOf(I32, I32, I32, I32, I32, I32), emptyList()), HostCost.CALL, false) { ctx, caller, a ->
             val memory = memoryOf(caller)
             val error = try {
                 val source = P1Canonical.liftString(memory, a[0].i(), a[1].i(), KibiFs.MAX_SOURCE_BYTES, Errno.INVAL)
@@ -384,7 +386,7 @@ internal object WasiP1Kibi {
             P1Canonical.lowerUnitResult(memory, a[5].i(), error)
             NONE
         },
-        Fn(FS_MOUNTS, "unmount", WasmFunctionType.of(listOf(I32, I32, I32), emptyList()), false) { ctx, caller, a ->
+        Fn(FS_MOUNTS, "unmount", WasmFunctionType.of(listOf(I32, I32, I32), emptyList()), HostCost.CALL, false) { ctx, caller, a ->
             val memory = memoryOf(caller)
             val error = try {
                 KibiFs.unmount(ctx, P1Canonical.liftString(memory, a[0].i(), a[1].i(), VfsPath.MAX_PATH_BYTES, Errno.NAMETOOLONG))
@@ -395,13 +397,13 @@ internal object WasiP1Kibi {
             P1Canonical.lowerUnitResult(memory, a[2].i(), error)
             NONE
         },
-        Fn(FS_MOUNTS, "list-mounts", WasmFunctionType.of(listOf(I32), emptyList()), true) { ctx, caller, a ->
+        Fn(FS_MOUNTS, "list-mounts", WasmFunctionType.of(listOf(I32), emptyList()), HostCost.CALL, true) { ctx, caller, a ->
             val memory = memoryOf(caller)
             val entries = KibiFs.listMounts(ctx)
             P1Canonical.lowerMountListResult(memory, realloc(ctx, caller), a[0].i(), entries)
             NONE
         },
-        Fn(FS_MOUNTS, "list-disks", WasmFunctionType.of(listOf(I32), emptyList()), true) { ctx, caller, a ->
+        Fn(FS_MOUNTS, "list-disks", WasmFunctionType.of(listOf(I32), emptyList()), HostCost.CALL, true) { ctx, caller, a ->
             val memory = memoryOf(caller)
             val entries = KibiFs.listDisks(ctx)
             P1Canonical.lowerDiskListResult(memory, realloc(ctx, caller), a[0].i(), entries)
@@ -411,7 +413,7 @@ internal object WasiP1Kibi {
 
     /** `kibi:computer/access` の `request-*`: `(ptr, len, ret_ptr: i32)`。文字列が長すぎる・正しくない UTF-8 なら `invalid` */
     private fun accessRequest(name: String, kind: AccessRequestKind): Fn =
-        Fn(ACCESS, name, WasmFunctionType.of(listOf(I32, I32, I32), emptyList()), false) { ctx, caller, a ->
+        Fn(ACCESS, name, WasmFunctionType.of(listOf(I32, I32, I32), emptyList()), HostCost.CALL, false) { ctx, caller, a ->
             val memory = memoryOf(caller)
             val error = try {
                 KibiAccess.request(ctx, kind, P1Canonical.liftString(memory, a[0].i(), a[1].i(), KibiAccess.MAX_ARGUMENT_BYTES, Errno.INVAL))
@@ -480,8 +482,7 @@ internal object WasiP1Kibi {
                 fn.module,
                 fn.name,
                 fn.type,
-                ctx.hostFunction { c, caller, args ->
-                    c.chargeFuel(WasiP1Fd.CALL_FUEL)
+                ctx.hostFunction(fn.cost) { c, caller, args ->
                     try {
                         fn.body(c, caller, args)
                     } catch (e: WasmMemoryAccessException) {

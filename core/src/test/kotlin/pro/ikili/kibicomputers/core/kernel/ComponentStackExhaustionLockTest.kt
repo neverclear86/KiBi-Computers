@@ -13,6 +13,7 @@ import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.kernel.process.StepResult
 import pro.ikili.kibicomputers.core.kernel.process.crashReason
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
@@ -86,17 +87,17 @@ class ComponentStackExhaustionLockTest {
     private val host = ComponentHost.of(
         LinkTesting.host(
             "test:host/k",
-            "wait" to HostFunction(LinkTesting.fn(emptyList(), null), HostWait.UNWIND) { _, _ ->
+            "wait" to HostFunction(LinkTesting.fn(emptyList(), null), HostCost.CALL, HostWait.UNWIND) { _, _ ->
                 waitCalls.incrementAndGet()
                 onWait?.invoke()
                 null
             },
-            "pid" to HostFunction(LinkTesting.fn(emptyList(), CanonType.U32)) { call, _ ->
+            "pid" to HostFunction(LinkTesting.fn(emptyList(), CanonType.U32), HostCost.CALL) { call, _ ->
                 pidCalls.incrementAndGet()
                 val ctx = (call.env as KernelLinkEnv).ctx
                 CanonValue.I32(ctx.withKernelLock { ctx.pid })
             },
-            "echo" to HostFunction(LinkTesting.fn(listOf(CanonType.Str), CanonType.Str)) { call, args ->
+            "echo" to HostFunction(LinkTesting.fn(listOf(CanonType.Str), CanonType.Str), HostCost.CALL) { call, args ->
                 echoCalls.incrementAndGet()
                 val ctx = (call.env as KernelLinkEnv).ctx
                 val s = (args[0] as CanonValue.Str).value

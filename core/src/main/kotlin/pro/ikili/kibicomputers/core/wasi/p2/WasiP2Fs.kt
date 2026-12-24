@@ -13,10 +13,12 @@ import pro.ikili.kibicomputers.core.kernel.vfs.OpenFile
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.PathTarget
 import pro.ikili.kibicomputers.core.kernel.vfs.fsError
+import pro.ikili.kibicomputers.core.runtime.HostCost
+import pro.ikili.kibicomputers.core.runtime.HostFuel
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonType
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonValue
-import pro.ikili.kibicomputers.core.runtime.component.link.HostFunctionBody
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1Fd
+import pro.ikili.kibicomputers.core.wasi.p2.P2.body
 
 /**
  * `wasi:filesystem`（types・preopens）の実装（#267。ADR 0267）。p1 の `path_*`・`fd_*`（ADR 0070・0071）と同じ VFS の操作を呼ぶ薄い層。
@@ -47,10 +49,10 @@ internal object WasiP2Fs {
     private const val FLAG_WRITE = 2
     private const val FLAG_MUTATE = 32
 
-    /** `read-directory-entry` が読み直したときの、燃料 1 あたりの項目数（仮の値。確定は #251。呼び出しごとに 1 は別に引く） */
+    /** `read-directory-entry` が読み直したときの、燃料 1 あたりの項目数（仮の値。確定は #251。呼び出しごとに 1 は別に足す） */
     private const val DIRECTORY_ENTRIES_PER_FUEL = 64
 
-    fun functions(t: WasiP2Types): Map<String, Map<String, HostFunctionBody>> {
+    fun functions(t: WasiP2Types): Map<String, Map<String, P2Function>> {
         val w = t[TYPES]
         val descriptorType = w.type<CanonType.Enum>("descriptor-type")
         val stat = w.type<CanonType.Record>("descriptor-stat")
@@ -60,10 +62,8 @@ internal object WasiP2Fs {
         val hashValue = w.type<CanonType.Record>("metadata-hash-value")
         val datetime = t["wasi:clocks/wall-clock"].type<CanonType.Record>("datetime")
 
-        fun body(f: (ProcessContext, List<CanonValue>) -> CanonValue?) = HostFunctionBody { call, args -> f(P2.ctx(call), args) }
-
         /** `result<T, error-code>` を返す関数。[FsException] は err にする */
-        fun fs(f: (ProcessContext, List<CanonValue>) -> CanonValue?) = body { ctx, a -> P2.fsResult(t) { f(ctx, a) } }
+        fun fs(cost: HostCost, f: (ProcessContext, List<CanonValue>) -> CanonValue?) = body(cost) { ctx, a -> P2.fsResult(t) { f(ctx, a) } }
 
         fun time(nanos: Long): CanonValue = if (nanos == 0L) {
             CanonValue.NONE
@@ -114,44 +114,45 @@ internal object WasiP2Fs {
         fun hash(st: FileStat): CanonValue = hashValue.value("lower" to CanonValue.I64(st.node), "upper" to CanonValue.I64(st.device))
 
         val types = mapOf(
-            "[method]descriptor.read-via-stream" to fs { ctx, a -> stream(ctx, a[0], input = true, offset = P2.u64(a[1]), append = false) },
-            "[method]descriptor.write-via-stream" to fs { ctx, a -> stream(ctx, a[0], input = false, offset = P2.u64(a[1]), append = false) },
-            "[method]descriptor.append-via-stream" to fs { ctx, a -> stream(ctx, a[0], input = false, offset = 0, append = true) },
-            "[method]descriptor.advise" to fs { ctx, a ->
+            "[method]descriptor.read-via-stream" to fs(HostCost.CALL) { ctx, a -> stream(ctx, a[0], input = true, offset = P2.u64(a[1]), append = false) },
+            "[method]descriptor.write-via-stream" to fs(HostCost.CALL) { ctx, a -> stream(ctx, a[0], input = false, offset = P2.u64(a[1]), append = false) },
+            "[method]descriptor.append-via-stream" to fs(HostCost.CALL) { ctx, a -> stream(ctx, a[0], input = false, offset = 0, append = true) },
+            "[method]descriptor.advise" to fs(HostCost.CALL) { ctx, a ->
                 file(ctx, a[0])
                 null
             },
-            "[method]descriptor.sync-data" to fs { ctx, a -> sync(ctx, a[0]) },
-            "[method]descriptor.sync" to fs { ctx, a -> sync(ctx, a[0]) },
-            "[method]descriptor.get-flags" to fs { ctx, a -> CanonValue.Flags(P2.entry<DescriptorEntry>(ctx, a[0]).flags) },
-            "[method]descriptor.get-type" to fs { ctx, a ->
+            "[method]descriptor.sync-data" to fs(HostCost.CALL) { ctx, a -> sync(ctx, a[0]) },
+            "[method]descriptor.sync" to fs(HostCost.CALL) { ctx, a -> sync(ctx, a[0]) },
+            "[method]descriptor.get-flags" to fs(HostCost.CALL) { ctx, a -> CanonValue.Flags(P2.entry<DescriptorEntry>(ctx, a[0]).flags) },
+            "[method]descriptor.get-type" to fs(HostCost.CALL) { ctx, a ->
                 val e = P2.entry<DescriptorEntry>(ctx, a[0])
                 typeOf(ctx.withKernelLock { descriptorFileType(ctx.kernel.objects[e.objectId]) })
             },
-            "[method]descriptor.set-size" to fs { ctx, a ->
+            "[method]descriptor.set-size" to fs(HostCost.CALL) { ctx, a ->
                 ctx.vfs.setSize(file(ctx, a[0]), P2.u64(a[1]))
                 null
             },
-            "[method]descriptor.set-times" to fs { ctx, a ->
+            "[method]descriptor.set-times" to fs(HostCost.CALL) { ctx, a ->
                 ctx.vfs.setTimes(openFile(ctx, a[0]), timestamp(ctx, a[1]), timestamp(ctx, a[2]))
                 null
             },
-            "[method]descriptor.read" to fs { ctx, a ->
+            "[method]descriptor.read" to fs(HostCost.CALL) { ctx, a ->
                 val f = file(ctx, a[0])
-                val n = minOf(P2.u64(a[1]), P2.MAX_READ.toLong()).toInt()
+                val n = minOf(P2.u64(a[1]), P2.MAX_IO.toLong()).toInt()
+                ctx.hostWork.add(HostFuel.bytes(n))
                 val buf = ByteArray(n)
                 val got = if (n == 0) 0 else ctx.vfs.pread(f, P2.u64(a[2]), buf, 0, n)
-                ctx.chargeFuel(got.toLong() / WasiP1Fd.BYTES_PER_FUEL)
                 CanonValue.Fields(listOf(CanonValue.Bytes(if (got == n) buf else buf.copyOf(got)), CanonValue.Bool(n > 0 && got == 0)))
             },
-            "[method]descriptor.write" to fs { ctx, a ->
+            "[method]descriptor.write" to fs(HostCost.CALL) { ctx, a ->
                 val f = file(ctx, a[0])
                 val data = (a[1] as CanonValue.Bytes).bytes
-                val n = if (data.isEmpty()) 0 else ctx.vfs.pwrite(f, P2.u64(a[2]), data, 0, data.size)
-                ctx.chargeFuel(n.toLong() / WasiP1Fd.BYTES_PER_FUEL)
-                CanonValue.I64(n.toLong())
+                // 1 回に 64 KiB までの部分の書き（書けた数を返す関数。#1268）
+                val len = minOf(data.size, P2.MAX_IO)
+                ctx.hostWork.add(HostFuel.bytes(len))
+                CanonValue.I64(if (len == 0) 0 else ctx.vfs.pwrite(f, P2.u64(a[2]), data, 0, len).toLong())
             },
-            "[method]descriptor.read-directory" to fs { ctx, a ->
+            "[method]descriptor.read-directory" to fs(HostCost.CALL) { ctx, a ->
                 // 中身は持たない（ストリームは開いたディレクトリの参照だけ持ち、読むたびに読み直す）
                 ctx.withKernelLock {
                     directoryLocked(ctx, a[0])
@@ -165,37 +166,37 @@ internal object WasiP2Fs {
                     }
                 }
             },
-            "[method]descriptor.create-directory-at" to fs { ctx, a ->
+            "[method]descriptor.create-directory-at" to fs(HostCost.CALL) { ctx, a ->
                 val target = resolveMutating(ctx, a[0], a[1])
                 if (target.lastIsDot) fsError(Errno.EXIST)
                 ctx.vfs.createDirectory(target.path)
                 null
             },
-            "[method]descriptor.stat" to fs { ctx, a -> statValue(descriptorStat(ctx, a[0])) },
-            "[method]descriptor.stat-at" to fs { ctx, a ->
+            "[method]descriptor.stat" to fs(HostCost.CALL) { ctx, a -> statValue(descriptorStat(ctx, a[0])) },
+            "[method]descriptor.stat-at" to fs(HostCost.CALL) { ctx, a ->
                 val target = resolve(ctx, a[0], a[2])
                 val st = ctx.vfs.stat(target.path)
                 if (target.trailingSlash && st.type != FileType.DIRECTORY) fsError(Errno.NOTDIR)
                 statValue(st)
             },
-            "[method]descriptor.set-times-at" to fs { ctx, a ->
+            "[method]descriptor.set-times-at" to fs(HostCost.CALL) { ctx, a ->
                 val target = resolveMutating(ctx, a[0], a[2])
                 ctx.vfs.setTimes(target.path, timestamp(ctx, a[3]), timestamp(ctx, a[4]), requireDirectory = target.trailingSlash)
                 null
             },
-            "[method]descriptor.link-at" to fs { ctx, a ->
+            "[method]descriptor.link-at" to fs(HostCost.CALL) { ctx, a ->
                 resolve(ctx, a[0], a[2])
                 resolve(ctx, a[3], a[4])
                 fsError(Errno.NOTSUP)
             },
-            "[method]descriptor.open-at" to fs { ctx, a -> openAt(ctx, a, openFlags) },
-            "[method]descriptor.readlink-at" to fs { ctx, a ->
+            "[method]descriptor.open-at" to fs(HostCost.CALL) { ctx, a -> openAt(ctx, a, openFlags) },
+            "[method]descriptor.readlink-at" to fs(HostCost.CALL) { ctx, a ->
                 val target = resolve(ctx, a[0], a[1])
                 val st = ctx.vfs.stat(target.path)
                 if (target.trailingSlash && st.type != FileType.DIRECTORY) fsError(Errno.NOTDIR)
                 fsError(Errno.INVAL)
             },
-            "[method]descriptor.remove-directory-at" to fs { ctx, a ->
+            "[method]descriptor.remove-directory-at" to fs(HostCost.CALL) { ctx, a ->
                 val target = resolveMutating(ctx, a[0], a[1])
                 when (target.lastName) {
                     "." -> fsError(Errno.INVAL)
@@ -204,18 +205,18 @@ internal object WasiP2Fs {
                 ctx.vfs.removeDirectory(target.path)
                 null
             },
-            "[method]descriptor.rename-at" to fs { ctx, a ->
+            "[method]descriptor.rename-at" to fs(HostCost.CALL) { ctx, a ->
                 val from = resolveMutating(ctx, a[0], a[1])
                 val to = resolveMutating(ctx, a[2], a[3])
                 if (from.lastIsDot || to.lastIsDot) fsError(Errno.INVAL)
                 ctx.vfs.rename(from.path, to.path, requireDirectory = from.trailingSlash || to.trailingSlash)
                 null
             },
-            "[method]descriptor.symlink-at" to fs { ctx, a ->
+            "[method]descriptor.symlink-at" to fs(HostCost.CALL) { ctx, a ->
                 resolve(ctx, a[0], a[2])
                 fsError(Errno.NOTSUP)
             },
-            "[method]descriptor.unlink-file-at" to fs { ctx, a ->
+            "[method]descriptor.unlink-file-at" to fs(HostCost.CALL) { ctx, a ->
                 val target = resolveMutating(ctx, a[0], a[1])
                 if (target.trailingSlash) {
                     if (ctx.vfs.stat(target.path).type != FileType.DIRECTORY) fsError(Errno.NOTDIR)
@@ -225,7 +226,7 @@ internal object WasiP2Fs {
                 null
             },
             // 真なら metadata-hash も等しい（同じオブジェクトか、同じ (node, device) の OpenFile。ファイル以外はいつも (0, 0)）
-            "[method]descriptor.is-same-object" to body { ctx, a ->
+            "[method]descriptor.is-same-object" to body(HostCost.CALL) { ctx, a ->
                 val x = P2.entry<DescriptorEntry>(ctx, a[0])
                 val y = P2.entry<DescriptorEntry>(ctx, a[1])
                 val (fx, fy) = ctx.withKernelLock { ctx.kernel.objects[x.objectId] to ctx.kernel.objects[y.objectId] }
@@ -243,19 +244,19 @@ internal object WasiP2Fs {
                 CanonValue.Bool(same)
             },
             // ファイル以外の fd は stat と同じく node・device が 0 なので (0, 0)（p1 の fd_filestat_get の ino・dev と同じ。#885）
-            "[method]descriptor.metadata-hash" to fs { ctx, a -> hash(descriptorStat(ctx, a[0])) },
-            "[method]descriptor.metadata-hash-at" to fs { ctx, a ->
+            "[method]descriptor.metadata-hash" to fs(HostCost.CALL) { ctx, a -> hash(descriptorStat(ctx, a[0])) },
+            "[method]descriptor.metadata-hash-at" to fs(HostCost.CALL) { ctx, a ->
                 val target = resolve(ctx, a[0], a[2])
                 hash(ctx.vfs.stat(target.path))
             },
-            "[method]directory-entry-stream.read-directory-entry" to fs { ctx, a ->
+            "[method]directory-entry-stream.read-directory-entry" to fs(HostCost.CALL) { ctx, a ->
                 val (dir, last) = ctx.withKernelLock {
                     val s = P2.entryLocked<DirectoryStreamEntry>(ctx, a[0])
                     (ctx.kernel.objects[s.objectId] as? OpenFile ?: fsError(Errno.BADF)) to s.last
                 }
                 // 読み直して、最後に返した名前より後の最初の 1 つを返す（VFS の I/O はロックの外。並びは名前の順）
                 val entries = ctx.vfs.readDirectory(dir)
-                ctx.chargeFuel(1L + entries.size / DIRECTORY_ENTRIES_PER_FUEL)
+                ctx.hostWork.add(1L + entries.size / DIRECTORY_ENTRIES_PER_FUEL)
                 val next = entries.firstOrNull { last == null || it.name > last }
                 if (next == null) {
                     CanonValue.NONE
@@ -264,12 +265,12 @@ internal object WasiP2Fs {
                     CanonValue.some(dirEntry.value("type" to typeOf(next.type), "name" to CanonValue.str(next.name)))
                 }
             },
-            "filesystem-error-code" to body { ctx, a ->
+            "filesystem-error-code" to body(HostCost.CALL) { ctx, a ->
                 val e = P2.entry<ErrorEntry>(ctx, a[0])
                 CanonValue.some(WasiP2Errors.code(t, e.errno))
             },
         )
-        val preopens = mapOf("get-directories" to body { ctx, _ -> CanonValue.Items(preopens(ctx)) })
+        val preopens = mapOf("get-directories" to body(HostCost.CALL) { ctx, _ -> CanonValue.Items(preopens(ctx)) })
         return mapOf(TYPES to types, PREOPENS to preopens)
     }
 
@@ -292,12 +293,9 @@ internal object WasiP2Fs {
         ctx.kernel.objects[e.objectId] as? OpenFile ?: fsError(Errno.BADF)
     }
 
-    /**
-     * `descriptor.sync`・`sync-data`。ホストの fsync をしたときだけ、p1 の `fd_sync` と同じ [WasiP1Fd.SYNC_FUEL] を引く。
-     * リースのロックを放した後（`Vfs.sync` から戻った後）に引く（#1226）
-     */
+    /** `descriptor.sync`・`sync-data`。ホストの fsync をしたときだけ重い燃料を足すのは、p1 の `fd_sync` と共有（[WasiP1Fd.sync]） */
     private fun sync(ctx: ProcessContext, self: CanonValue): CanonValue? {
-        if (ctx.vfs.sync(openFile(ctx, self))) ctx.chargeFuel(WasiP1Fd.SYNC_FUEL)
+        WasiP1Fd.sync(ctx, openFile(ctx, self))
         return null
     }
 

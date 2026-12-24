@@ -478,7 +478,7 @@ internal class ComponentPlanner private constructor(
                     val declared = iface.functions[member]
                     val hf = when {
                         declared != null -> declared.also { if (!sameFunction(guest, it.type)) fail("ホストのインターフェース $name の関数 $member の型が違う") }
-                        else -> iface.fallback?.function(member, guest)?.let { HostFunction(guest, body = it) }
+                        else -> iface.fallback?.function(member, guest)
                             ?: fail("ホストのインターフェース $name に関数 $member がない")
                     }
                     Item.Func(FuncRef.Host(name, member, hf, guest))

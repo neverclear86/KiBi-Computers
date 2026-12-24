@@ -24,6 +24,7 @@ import pro.ikili.kibicomputers.core.persist.MachineSaveStore
 import pro.ikili.kibicomputers.core.persist.SaveExecutor
 import pro.ikili.kibicomputers.core.runtime.FakeModule
 import pro.ikili.kibicomputers.core.runtime.FakeWasmRuntime
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmModule
@@ -717,8 +718,9 @@ internal fun hostCallModule(metered: Boolean = true): FakeModule = FakeModule.bu
     .export("run", VOID) { ctx, _ -> ctx.callImport("env", "h") }
     .build()
 
+/** import `env.<name>` をホスト関数にする。燃料を数えるテストが、[f] の中の量だけで数えられるように、基本料金は入れない */
 internal fun WasmInstanceConfig.Builder.host(ctx: ProcessContext, name: String = "h", f: KernelHostFunction): WasmInstanceConfig.Builder =
-    hostFunction("env", name, VOID, ctx.hostFunction(f))
+    hostFunction("env", name, VOID, ctx.hostFunction(HostCost.exactForTest(0), f))
 
 /** ブロッキング型で export `run` を呼んで終わるドライバー */
 internal fun runDriver(

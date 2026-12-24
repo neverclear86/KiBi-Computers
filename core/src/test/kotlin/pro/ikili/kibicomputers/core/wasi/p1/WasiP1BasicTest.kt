@@ -185,7 +185,8 @@ class WasiP1BasicTest {
                 // 一度に埋める大きさ（64KiB）と同じ大きさも埋められる
                 assertEquals(0, call("random_get", 0, 65536))
                 assertEquals(Errno.FAULT.code, call("random_get", 65536 - 2, 4))
-                assertEquals(Errno.FAULT.code, call("random_get", 0, -1))
+                // 1 MiB を超える長さは、番地を見ずに断る（#1268）
+                assertEquals(Errno.INVAL.code, call("random_get", 0, -1))
                 assertEquals(0, call("sched_yield"))
             }
         }

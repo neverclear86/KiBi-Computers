@@ -98,6 +98,10 @@ class DevFileSystemTest {
             assertEquals(4, v.write(f, ByteArray(4), 0, 4))
         }
         assertEquals(4, calls)
+        // 1 回に 256 バイトまでの部分の読み（#1268）
+        val big = ByteArray(1_000)
+        assertEquals(DevFileSystem.MAX_RANDOM_READ, v.read(v.open(p("/dev/urandom"), OpenOptions(read = true)), big, 0, 1_000))
+        assertArrayEquals(ByteArray(1_000) { if (it < 256) 0x5A else 0 }, big)
         // 既定の元でも読める（同じ値が続かない）
         val dv = vfs()
         val r = dv.open(p("/dev/random"), OpenOptions(read = true))

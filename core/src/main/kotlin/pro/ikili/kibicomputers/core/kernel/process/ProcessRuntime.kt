@@ -5,6 +5,7 @@ import pro.ikili.kibicomputers.core.kernel.MemoryRefusal
 import pro.ikili.kibicomputers.core.kernel.ProcessMemory
 import pro.ikili.kibicomputers.core.kernel.sched.FairShareGroup
 import pro.ikili.kibicomputers.core.kernel.wait.WaitSet
+import pro.ikili.kibicomputers.core.runtime.HostWork
 import pro.ikili.kibicomputers.core.runtime.WasmFuelHandler
 import pro.ikili.kibicomputers.core.runtime.WasmInstance
 import pro.ikili.kibicomputers.core.runtime.component.link.LinkedComponent
@@ -253,6 +254,9 @@ internal class ProcessRuntime(
      * 実行時だけ（保存しない）。プロセスのスレッドだけが読み書きする
      */
     var guestCallDepth: Int = 0
+
+    /** ホスト関数の途中で足した、まだ払っていない燃料（#1268。払うのは `ProcessRunner.payHostWork`）。プロセスのスレッドだけが読み書きする */
+    val hostWork: HostWork = HostWork()
 
     /** 燃料待ちの条件変数（カーネルロックの） */
     val fuelCondition: Condition = machine.lock.newCondition()

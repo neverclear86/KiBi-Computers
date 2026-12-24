@@ -10,6 +10,7 @@ import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
 import pro.ikili.kibicomputers.core.kernel.process.StackHeadroom
 import pro.ikili.kibicomputers.core.kernel.process.StepResult
 import pro.ikili.kibicomputers.core.kernel.process.crashReason
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.WasmBinary
 import pro.ikili.kibicomputers.core.runtime.WasmBinary.Companion.I32
 import pro.ikili.kibicomputers.core.runtime.WasmBinary.Companion.code
@@ -143,7 +144,7 @@ class MemoryAccountStackExhaustionKernelTest {
                                 "env",
                                 "w",
                                 i32ToVoid,
-                                ctx.hostFunction { _, caller, args ->
+                                ctx.hostFunction(HostCost.exactForTest(0)) { _, caller, args ->
                                     val address = args[0].toInt()
                                     when (round.op) {
                                         Op.HOST_COMMIT -> caller.memory!!.commit(address, CHUNK, 0)

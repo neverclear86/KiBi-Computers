@@ -37,20 +37,20 @@ internal object KibiAccess {
     /** `access-info`（ABI に依らない形）。[invites] は保存している形（小文字） */
     class AccessInfo(val state: State, val owner: Player?, val members: List<Player>, val invites: List<String>)
 
-    /** `get-access`。口がなければ `NOTSUP`。(1 + メンバー + 保留) × [ENTRY_FUEL] の燃料を引く */
+    /** `get-access`。口がなければ `NOTSUP`。(1 + メンバー + 保留) × [ENTRY_FUEL] の燃料を足す */
     @Throws(FsException::class)
     fun getAccess(ctx: ProcessContext): AccessInfo {
         val port = port(ctx)
         val view = port.view()
         val access = view.access.pruneExpired(nowMillis(ctx), view.rules)
         val owner = access.owner
-        val info = when {
+        val listed = if (access.locked || owner == null) 0 else access.members.size + access.pending.size
+        ctx.hostWork.add((1L + listed) * ENTRY_FUEL)
+        return when {
             access.locked -> AccessInfo(State.LOCKED, null, emptyList(), emptyList())
             owner == null -> AccessInfo(State.UNOWNED, null, emptyList(), emptyList())
             else -> AccessInfo(State.OWNED, player(owner), access.members.map(::player), access.pending.map { it.name })
         }
-        ctx.chargeFuel((1L + info.members.size + info.invites.size) * ENTRY_FUEL)
-        return info
     }
 
     /**

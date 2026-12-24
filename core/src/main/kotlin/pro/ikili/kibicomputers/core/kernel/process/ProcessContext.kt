@@ -23,6 +23,8 @@ import pro.ikili.kibicomputers.core.kernel.vfs.Vfs
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
+import pro.ikili.kibicomputers.core.runtime.HostCost
+import pro.ikili.kibicomputers.core.runtime.HostWork
 import pro.ikili.kibicomputers.core.runtime.WasmHostFunction
 import pro.ikili.kibicomputers.core.runtime.WasmInstance
 import pro.ikili.kibicomputers.core.runtime.WasmLinkException
@@ -309,9 +311,15 @@ internal interface ProcessContext {
     /**
      * ABI 層のホスト関数を包む。ABI 層はホスト関数をすべてこれで作る。包みは入口で停止の印を確かめ（[ProcessKilledException]）、
      * 渡された instance を照合する（作っている途中なら仮の holder にする／同じか確かめる。そうでなければ [fuelHolder] と同じか確かめる。
-     * 違えばマシンを `CRASHED`）。その後 [f] を呼ぶ
+     * 違えばマシンを `CRASHED`）。その後 [f] を呼ぶ。
+     *
+     * 燃料（#1268）: 宣言した費用 [cost]（基本料金を含む）と、[f] が [hostWork] に足した量を、出口で 1 回だけ払う（例外で抜けるときも）。
+     * 戻り値は [cost] を持つ（[pro.ikili.kibicomputers.core.runtime.CostedHostFunction]）
      */
-    fun hostFunction(f: KernelHostFunction): WasmHostFunction
+    fun hostFunction(cost: HostCost, f: KernelHostFunction): WasmHostFunction
+
+    /** 今のホスト関数の仕事の燃料。本体は、ループと確保の前に頼まれた量を足すだけにする（払うのは [hostFunction] の出口。#1268） */
+    val hostWork: HostWork
 
     /**
      * start・resume かホスト関数の中で、コアインスタンスを1つ作る。[configurer] でホスト import を登録させ
@@ -388,7 +396,10 @@ internal interface ProcessContext {
     @Throws(WasmMemoryAccessException::class)
     fun commitMemory(memory: WasmMemory, address: Int, length: Int, keepBytes: Long): Boolean
 
-    /** システムコールの費用を今の holder の手持ちから引く（ADR 0028）。燃料を計測しないプロセスでは何もしない */
+    /**
+     * 費用を今の holder の手持ちからその場で引く（ADR 0028）。燃料を計測しないプロセスでは何もしない。
+     * ホスト関数の本体の仕事は、これでなく [hostWork] に足す（#1268）。これを使うのは、ホスト関数の外で走る lift・lower と、`mount`
+     */
     fun chargeFuel(amount: Long)
 
     /**

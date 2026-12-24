@@ -15,6 +15,7 @@ import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.kernel.process.StepResult
 import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonType
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonValue
 import pro.ikili.kibicomputers.core.runtime.component.link.ComponentHost
@@ -45,7 +46,7 @@ class ComponentProcessTest {
     private val host = ComponentHost.of(
         LinkTesting.host(
             "test:host/kernel",
-            "pid" to HostFunction(LinkTesting.fn(emptyList(), CanonType.U32)) { call, _ ->
+            "pid" to HostFunction(LinkTesting.fn(emptyList(), CanonType.U32), HostCost.CALL) { call, _ ->
                 hostCalls.incrementAndGet()
                 CanonValue.I32((call.env as KernelLinkEnv).ctx.pid)
             },
@@ -161,7 +162,7 @@ class ComponentProcessTest {
         val reentering = ComponentHost.of(
             LinkTesting.host(
                 "test:host/kernel",
-                "pid" to HostFunction(LinkTesting.fn(emptyList(), CanonType.U32)) { call, _ ->
+                "pid" to HostFunction(LinkTesting.fn(emptyList(), CanonType.U32), HostCost.CALL) { call, _ ->
                     val c = (call.env as KernelLinkEnv).ctx.component
                     c.call(c.function("run")!!, listOf(CanonValue.I32(1)))
                 },
@@ -217,13 +218,13 @@ class ComponentProcessTest {
     private val dieHost = ComponentHost.of(
         LinkTesting.host(
             "test:host/kernel",
-            "die" to HostFunction(LinkTesting.fn(emptyList(), null)) { call, _ ->
+            "die" to HostFunction(LinkTesting.fn(emptyList(), null), HostCost.CALL) { call, _ ->
                 dies.incrementAndGet()
                 val ctx = (call.env as KernelLinkEnv).ctx
                 assertEquals(KillResult.DELIVERED, ctx.kill(ctx.pid, KillSignal.TERMINATE))
                 null
             },
-            "mark" to HostFunction(LinkTesting.fn(emptyList(), null)) { _, _ ->
+            "mark" to HostFunction(LinkTesting.fn(emptyList(), null), HostCost.CALL) { _, _ ->
                 marks.incrementAndGet()
                 null
             },

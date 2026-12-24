@@ -21,6 +21,7 @@ import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
 import pro.ikili.kibicomputers.core.kernel.process.StepResult
+import pro.ikili.kibicomputers.core.kernel.process.WaitStep
 import pro.ikili.kibicomputers.core.kernel.stateOf
 import pro.ikili.kibicomputers.core.kernel.tickUntilTrue
 import pro.ikili.kibicomputers.core.kernel.time.ManualClock
@@ -31,8 +32,11 @@ import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
+import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
+import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import pro.ikili.kibicomputers.core.kernel.withLockValue
 import pro.ikili.kibicomputers.core.runtime.FakeModule
+import pro.ikili.kibicomputers.core.runtime.HostFuel
 import pro.ikili.kibicomputers.core.runtime.WasmMemory
 import java.time.Duration
 import java.util.Collections
@@ -493,6 +497,22 @@ class WasiP1PollTest {
     }
 
     @Test
+    fun `上限の数の購読でも、待つkeyは重複を除いて購読の順に並ぶ（#1268）`() = timeout(limit) {
+        env { e ->
+            val streams = List(200) { e.stream() }
+            val fds = streams.withIndex().associate { (i, s) -> i + 3 to StdioSource.Object(s.id, HandleRights.READ) }
+            e.run(SpawnOptions(fds = fds)) {
+                val poll = WasiP1Poll(ctx, WasiP1Basic(ctx), P1Wait.BLOCK, WasiP1Suspend(ctx))
+                // 大きい番号の fd から並べ、同じ並びを繰り返す
+                val subs = List(WasiP1Poll.MAX_SUBSCRIPTIONS) { WasiP1Poll.Subscription.Fd(it.toLong(), 202 - it % 200, WaitCondition.READABLE) }
+                val step = poll.evaluate(subs) as WaitStep.Pending
+                assertEquals(streams.reversed().map { WaitKey(it.id, WaitCondition.READABLE) }, step.keys)
+                assertEquals(WasiP1Poll.MAX_SUBSCRIPTIONS * WasiP1Poll.SUBSCRIPTION_FUEL, ctx.hostWork.take())
+            }
+        }
+    }
+
+    @Test
     fun `燃料は購読の数に比例してかかる`() = timeout(limit) {
         env { e ->
             e.run {
@@ -503,7 +523,7 @@ class WasiP1PollTest {
                 }
                 val one = cost(subs().clock(1, P1.CLOCK_MONOTONIC, 0))
                 val three = cost(subs().clock(1, P1.CLOCK_MONOTONIC, 0).clock(2, P1.CLOCK_MONOTONIC, 0).clock(3, P1.CLOCK_MONOTONIC, 0))
-                assertTrue(one >= WasiP1Fd.CALL_FUEL + WasiP1Poll.SUBSCRIPTION_FUEL, "1つ: $one")
+                assertTrue(one >= HostFuel.CALL + WasiP1Poll.SUBSCRIPTION_FUEL, "1つ: $one")
                 assertEquals(2 * WasiP1Poll.SUBSCRIPTION_FUEL, three - one)
             }
         }

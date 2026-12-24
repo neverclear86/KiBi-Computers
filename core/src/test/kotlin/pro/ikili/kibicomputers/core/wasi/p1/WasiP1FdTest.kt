@@ -30,6 +30,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.kernel.withLockValue
 import pro.ikili.kibicomputers.core.runtime.FakeModule
+import pro.ikili.kibicomputers.core.runtime.HostFuel
 import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
 import pro.ikili.kibicomputers.core.runtime.WasmMemory
 import pro.ikili.kibicomputers.core.runtime.WasmValueType
@@ -352,7 +353,7 @@ class WasiP1FdTest {
                     }
                     for (name in listOf("fd_sync", "fd_datasync")) {
                         val memFile = cost(name, 5)
-                        assertTrue(memFile >= WasiP1Fd.CALL_FUEL && memFile < WasiP1Fd.SYNC_FUEL, "$name の /mem のファイル: $memFile")
+                        assertTrue(memFile >= HostFuel.CALL && memFile < WasiP1Fd.SYNC_FUEL, "$name の /mem のファイル: $memFile")
                         assertEquals(memFile, cost(name, 4), "$name のディスクのディレクトリは、ホストに書き出さない")
                         assertEquals(memFile + WasiP1Fd.SYNC_FUEL, cost(name, 3), "$name のディスクのファイル")
                     }

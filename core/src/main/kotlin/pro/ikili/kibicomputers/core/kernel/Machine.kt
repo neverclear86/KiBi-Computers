@@ -96,6 +96,8 @@ import pro.ikili.kibicomputers.core.persist.CaptureAttempt
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import pro.ikili.kibicomputers.core.persist.DeltaBase
 import pro.ikili.kibicomputers.core.persist.FullSaveRule
+import pro.ikili.kibicomputers.core.runtime.HostFuel
+import pro.ikili.kibicomputers.core.runtime.HostWork
 import pro.ikili.kibicomputers.core.runtime.InterpreterReason
 import pro.ikili.kibicomputers.core.runtime.StateCaptureMode
 import pro.ikili.kibicomputers.core.persist.ColdBootReason
@@ -2068,6 +2070,7 @@ public class Machine private constructor(
      *   （内容の失敗ではないので覚えない）。コンポーネントのプロセスは保存できない（#269）
      *
      * カーネルロックを持たずに呼ぶ。ほかの失敗は [spawn] と同じ。[asInit] は起動の手順だけが使う（[spawn]）。
+     * [work] は、読み取りとハッシュの燃料を足す先（[beginExec]。プロセスから呼ぶときだけ）。
      */
     @Throws(FsException::class)
     internal fun exec(
@@ -2076,9 +2079,10 @@ public class Machine private constructor(
         options: SpawnOptions = SpawnOptions(),
         parentPid: Int = 0,
         asInit: Boolean = false,
+        work: HostWork? = null,
         await: ((CompletableFuture<Program>) -> Program)? = null,
     ): Int {
-        val pending = beginExec(path, drivers, options, parentPid)
+        val pending = beginExec(path, drivers, options, parentPid, work)
         awaitExecLoad(pending, asInit, await)
         return finishExec(pending, asInit)
     }
@@ -2093,11 +2097,12 @@ public class Machine private constructor(
         drivers: ProcessDriverFactory,
         options: SpawnOptions,
         parentPid: Int,
+        work: HostWork?,
         await: ((CompletableFuture<Program>) -> Program)? = null,
         place: HandlePlacement? = null,
     ): ProcessHandle {
         checkHandleRoom(parentPid, place)
-        val pending = beginExec(path, drivers, options, parentPid)
+        val pending = beginExec(path, drivers, options, parentPid, work)
         awaitExecLoad(pending, asInit = false, await)
         return finishExecWithHandle(pending, place)
     }
@@ -2134,14 +2139,17 @@ public class Machine private constructor(
      * [exec] の前半（#358）: 実行ファイルを読み（シバンをたどる）、読み込み（コンパイル）を始めて、待たずに返す。
      * 読み込みが終わったら（`future` が終わったら）[finishExec] でプロセスを作る。待つのをやめるときは `future.cancel(false)`。
      * ファイルの失敗（`NOENT`・`ACCES`・`FBIG`・`LOOP` など）はここで投げる。読み込みの失敗（`NOEXEC`・`AGAIN`）は [finishExec] で投げる。
-     * カーネルロックを持たずに呼ぶ
+     * カーネルロックを持たずに呼ぶ。
+     *
+     * ファイルの読み取りとハッシュは呼んだスレッドで走るので、その分の燃料を、読む前に大きさで [work] に足す（#1268。[HostFuel.bytes]）。
+     * 共有の読み込みに当たっても、相乗りでも、混んでいて断られても（`AGAIN`）払う。払う相手のいない init は `null`
      */
     @Throws(FsException::class)
-    internal fun beginExec(path: String, drivers: ProcessDriverFactory, options: SpawnOptions, parentPid: Int): PendingExec {
+    internal fun beginExec(path: String, drivers: ProcessDriverFactory, options: SpawnOptions, parentPid: Int, work: HostWork?): PendingExec {
         check(!lock.isHeldByCurrentThread) { "カーネルロックを持ったまま exec を呼ばない" }
         val base = lock.withLockValue { parentLocked(parentPid)?.cwd ?: VfsPath.ROOT }
         // 実行ファイルを読むのはロックの外（#52）
-        val executable = loadExecutable(path, options.args.ifEmpty { listOf(path) }, base)
+        val executable = loadExecutable(path, options.args.ifEmpty { listOf(path) }, base, work)
         val runtime = scheduler.options.runtime
         val limits = scheduler.options.moduleLimits
         val metered = scheduler.options.meterExecutables
@@ -2300,12 +2308,12 @@ public class Machine private constructor(
     }
 
     /** [text] を読み、シバンがあればインタプリタへたどる（カーネルロックの外。相対パスは [base] から。#93） */
-    private fun loadExecutable(text: String, args: List<String>, base: VfsPath): Executable {
+    private fun loadExecutable(text: String, args: List<String>, base: VfsPath, work: HostWork?): Executable {
         var target = text
         var argv = args
         repeat(Shebang.MAX_DEPTH + 1) {
             val path = VfsPath.resolve(base, target)
-            when (val content = readExecutable(path, VfsPath.hasTrailingSlash(target))) {
+            when (val content = readExecutable(path, VfsPath.hasTrailingSlash(target), work)) {
                 is ExecutableContent.Binary -> return Executable(path, content.bytes, argv)
                 is ExecutableContent.Script -> {
                     val line = content.line
@@ -2361,19 +2369,20 @@ public class Machine private constructor(
      * 実行ファイル [path] の中身を読む（カーネルロックの外）。先頭が `#!` なら、シバンの行だけを読んで [ExecutableContent.Script] を返す
      * （スクリプトには [MachineLimits.MAX_EXECUTABLE_BYTES] の上限をかけない）
      */
-    private fun readExecutable(path: VfsPath, trailingSlash: Boolean): ExecutableContent {
+    private fun readExecutable(path: VfsPath, trailingSlash: Boolean, work: HostWork?): ExecutableContent {
         val stat = vfs.stat(path)
         if (stat.type != FileType.REGULAR_FILE) fsError(Errno.ACCES, "$path は普通のファイルではない")
         val file = vfs.open(path, OpenOptions(read = true), trailingSlash)
         try {
-            return readExecutableContent(path, stat.size, file)
+            return readExecutableContent(path, stat.size, file, work)
         } finally {
             vfs.close(file)
         }
     }
 
-    private fun readExecutableContent(path: VfsPath, size: Long, file: OpenFile): ExecutableContent {
+    private fun readExecutableContent(path: VfsPath, size: Long, file: OpenFile, work: HostWork?): ExecutableContent {
         // 先頭（シバンの行の上限まで）を読んで、スクリプトか見分ける
+        work?.add(HostFuel.bytes(Shebang.MAX_LINE_BYTES))
         val head = ByteArray(Shebang.MAX_LINE_BYTES)
         var headLength = 0
         while (headLength < head.size) {
@@ -2385,7 +2394,9 @@ public class Machine private constructor(
         if (size > MachineLimits.MAX_EXECUTABLE_BYTES) fsError(Errno.FBIG, "$path は大きすぎる（${size} バイト。上限 ${MachineLimits.MAX_EXECUTABLE_BYTES}）")
         if (headLength < head.size) return ExecutableContent.Binary(head.copyOf(headLength))
         // stat の大きさの配列に直接読む（写しを作らない。#1267）。stat は開く前のものなので、読む間に伸び縮みしていれば合わせる
-        var bytes = head.copyOf(maxOf(size.toInt(), headLength))
+        val expected = maxOf(size.toInt(), headLength)
+        work?.add(HostFuel.bytes(expected - headLength))
+        var bytes = head.copyOf(expected)
         var length = headLength
         val probe = ByteArray(1)
         while (true) {
@@ -2397,7 +2408,9 @@ public class Machine private constructor(
                 // 配列が埋まった。まだ続きがあれば（読む間に伸びた・stat の大きさが 0 のファイル）伸ばす
                 if (vfs.read(file, probe, 0, 1) <= 0) break
                 if (length >= MachineLimits.MAX_EXECUTABLE_BYTES) fsError(Errno.FBIG, "$path は大きすぎる（上限 ${MachineLimits.MAX_EXECUTABLE_BYTES}）")
-                bytes = bytes.copyOf(minOf(maxOf(length * 2, 64 * 1024), MachineLimits.MAX_EXECUTABLE_BYTES))
+                val grown = minOf(maxOf(length * 2, 64 * 1024), MachineLimits.MAX_EXECUTABLE_BYTES)
+                work?.add(HostFuel.bytes(grown - length))
+                bytes = bytes.copyOf(grown)
                 bytes[length++] = probe[0]
             }
         }
@@ -4635,7 +4648,7 @@ internal object MachineLimits {
 
     /**
      * システムコールの `mount` が払う燃料の固定分（#56。仮の値。確定は #251）。ホスト側で毎回ディスクを開き、木をたどり、リースを取るので、
-     * ふつうの呼び出し（[pro.ikili.kibicomputers.core.wasi.p1.WasiP1Fd.CALL_FUEL] = 100）の 500 倍にする
+     * ふつうの呼び出し（[HostFuel.CALL] = 100）の 500 倍にする
      */
     internal const val MOUNT_FUEL: Long = 50_000
 

@@ -2,6 +2,7 @@ package pro.ikili.kibicomputers.core.runtime.component.link
 
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonType
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonValue
 import pro.ikili.kibicomputers.core.runtime.component.link.LinkTesting.call
@@ -24,7 +25,7 @@ class ComponentCallerMemoryTest {
     private val probeHost = ComponentHost.of(
         host(
             "test:host/probe",
-            "pages" to HostFunction(fn(emptyList(), CanonType.U32)) { call, _ -> u32(call.callerMemory?.pages ?: -1) },
+            "pages" to HostFunction(fn(emptyList(), CanonType.U32), HostCost.CALL) { call, _ -> u32(call.callerMemory?.pages ?: -1) },
         ),
     )
 

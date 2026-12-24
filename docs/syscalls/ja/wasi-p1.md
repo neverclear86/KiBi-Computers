@@ -59,7 +59,7 @@ KiBi Computers は WASI p1（モジュール名 `wasi_snapshot_preview1`）を�
 | `poll_oneoff` | 対応 | 止まりうる。[poll_oneoff](#poll_oneoff) |
 | `proc_exit` | 対応 | モジュールの start 関数の中で呼ぶと、異常終了（crashed）になります |
 | `proc_raise` | `NOSYS` | p1 でも非推奨のため実装しません |
-| `random_get` | 対応 | マシンの環境の乱数の元で埋めます |
+| `random_get` | 対応 | マシンの環境の乱数の元で埋めます。1 回に 1 MiB までで、超えると何も書かずに `INVAL` です |
 | `sched_yield` | 対応 | すぐに 0 を返します。CPU の割り当ては燃料で決まるので、譲る効果はありません |
 | `sock_accept` | `NOSYS` | ソケットは未実装（[#76](https://github.com/neverclear86/KiBi-Computers/issues/76)） |
 | `sock_recv` | `NOSYS` | 同上 |
@@ -110,7 +110,9 @@ KiBi Computers は WASI p1（モジュール名 `wasi_snapshot_preview1`）を�
 
 ### 読み書き
 
-- `fd_read`・`fd_write` は、iovec をまとめて1回の読み書きにします。1回に扱うのは合わせて 1 MiB までで、それを超える分は一部だけの読み書きになります
+- `fd_read`・`fd_write` は、iovec をまとめて1回の読み書きにします。1回に扱うのは合わせて 64 KiB までで、それを超える分は一部だけの読み書きになります（`fd_pread`・`fd_pwrite` も同じ）。残りは、返った数だけ進めて繰り返してください（wasi-libc の stdio は自分で繰り返します）
+- iovec は1回に 1,024 個までです。超えると、番地を見ずに `INVAL` です
+- `/dev/random`・`/dev/urandom` の読みは、1回に 256 バイトまでの一部だけの読みです
 - 待つ fd では、読みは少しでも読めるまで、書きは書けるまで待ちます。ストリームへの書きは、少しでも書けたらその数を返すことがあります（一部だけの書き込み。wasi-libc は残りを書き直します）
 - `NONBLOCK` の fd で何もできなければ `AGAIN` です。**`NONBLOCK` は fd ごとの属性**で、POSIX と違い、複製した fd とは共有しません
 - 読みの終わり（EOF）は 0 バイトです
@@ -192,4 +194,4 @@ p1 には作業ディレクトリ（cwd）を読み書きする関数があり�
 
 ## 燃料
 
-システムコールの呼び出しは、1回ごとに燃料を少し使います。読み書きしたバイト数、取り出したイベントの数、一覧の件数、ディスクのマウントなど、仕事の量に比例して加わる分もあります。量はすべて仮の値で、正式版の前に決めます（[#251](https://github.com/neverclear86/KiBi-Computers/issues/251)）。
+システムコールの呼び出しは、1回ごとに燃料を少し使います。読み書きしたバイト数、取り出したイベントの数、一覧の件数、ディスクのマウントなど、仕事の量に比例して加わる分もあります。読み書きの分は、読み書きできた数でなく**頼んだ数**（バッファの大きさと iovec の個数）で決まり、ファイルの終わり・`AGAIN`・エラーでも同じだけかかります。小さな読みを待つのに、大きなバッファを渡さないでください。量はすべて仮の値で、正式版の前に決めます（[#251](https://github.com/neverclear86/KiBi-Computers/issues/251)）。

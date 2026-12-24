@@ -47,6 +47,9 @@ import pro.ikili.kibicomputers.core.kernel.wait.WaitSet
 import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
 import pro.ikili.kibicomputers.core.kernel.sched.MachineCpu
 import pro.ikili.kibicomputers.core.kernel.sched.RetainedCodeBudget
+import pro.ikili.kibicomputers.core.runtime.CostedHostFunction
+import pro.ikili.kibicomputers.core.runtime.HostCost
+import pro.ikili.kibicomputers.core.runtime.HostWork
 import pro.ikili.kibicomputers.core.runtime.WasmAsyncStack
 import pro.ikili.kibicomputers.core.runtime.WasmAsyncState
 import pro.ikili.kibicomputers.core.runtime.endive.GcRecount
@@ -360,6 +363,8 @@ internal class ProcessRunner(private val machine: Machine) {
     private fun drive(rt: ProcessRuntime, first: StepResult) {
         var result = first
         while (true) {
+            // ふつうはもう 0（ホスト関数の出口で払い終えている）。ドライバーがホスト関数の外で足した分を、次の呼び出しに持ち越さない
+            rt.hostWork.take()
             when (val r = result) {
                 is StepResult.Exit -> {
                     exit(rt, r.code)
@@ -1383,8 +1388,19 @@ internal class ProcessRunner(private val machine: Machine) {
                 if (metered) builder.fuel(0, rt.fuelHandler)
             }
 
-            override fun wrapHost(function: WasmHostFunction): WasmHostFunction =
-                ctx.hostFunction { _, caller, args -> function.call(caller, args) }
+            override fun wrapHost(cost: HostCost, function: WasmHostFunction): WasmHostFunction =
+                ctx.hostFunction(cost) { _, caller, args -> function.call(caller, args) }
+
+            override fun <T> payHost(cost: HostCost, args: LongArray, block: () -> T): T {
+                // 包み（hostFunction）を通らずに本体へ入る道。出口でロックを取るので、包みと同じ余裕を先に確かめる
+                StackHeadroom.ensure(StackHeadroom.HOST_CALL_FRAMES)
+                rt.hostWork.add(cost.of(args))
+                try {
+                    return block()
+                } finally {
+                    payHostWork(rt)
+                }
+            }
 
             override fun <T> callGuest(block: () -> T): T = ctx.callGuest(block)
 
@@ -1716,6 +1732,21 @@ internal class ProcessRunner(private val machine: Machine) {
         hooks.afterFinishLocked?.invoke(machine, rt)
     }
 
+    /**
+     * ホスト関数の仕事の燃料（[ProcessRuntime.hostWork]）を取り出して、今の手持ちから引く（#1268）。払うのはここだけで、ホスト関数の出口の
+     * `finally` から呼ぶ。例外を投げない（元の例外を隠さない）: 燃料を計測しない・もう止められた・手持ちを持つインスタンスがないときは、捨てる。
+     *
+     * ホスト関数は入れ子になる（`cabi_realloc` の中のゲストが別の import を呼ぶ）。内側の出口が外側の足した分も払うが、取り出して 0 に
+     * するので合計は合う
+     */
+    private fun payHostWork(rt: ProcessRuntime) {
+        val fuel = rt.hostWork.take()
+        if (fuel == 0L || rt.process.unmetered) return
+        lock.withLockValue {
+            if (!rt.killed) rt.currentHolder?.let { it.fuel -= fuel }
+        }
+    }
+
     // ---- ProcessContext ----
 
     /** プロセスごとの口。状態は持たない（一時的なタイマーの持ち主は [Process.waitTimers]。#329） */
@@ -1760,12 +1791,12 @@ internal class ProcessRunner(private val machine: Machine) {
         override fun exec(path: String, drivers: ProcessDriverFactory, options: SpawnOptions): Int {
             checkMayBlock("exec")
             // 読み込み（コンパイル）を待つ間は、CPU と許可を返す（#37。ADR 0029）
-            return machine.exec(path, drivers, options, rt.pid) { future -> awaitHost(future) }
+            return machine.exec(path, drivers, options, rt.pid, work = rt.hostWork) { future -> awaitHost(future) }
         }
 
         override fun beginExec(path: String, drivers: ProcessDriverFactory, options: SpawnOptions): ExecWait {
             checkThread()
-            val pending = machine.beginExec(path, drivers, options, rt.pid)
+            val pending = machine.beginExec(path, drivers, options, rt.pid, rt.hostWork)
             val wait = try {
                 watch(pending.future) { pending.future.cancel(false) }
             } catch (t: Throwable) {
@@ -1784,7 +1815,7 @@ internal class ProcessRunner(private val machine: Machine) {
 
         override fun execWithHandle(path: String, drivers: ProcessDriverFactory, options: SpawnOptions): ProcessHandle {
             checkMayBlock("exec")
-            return machine.execWithHandle(path, drivers, options, rt.pid, await = { future -> awaitHost(future) })
+            return machine.execWithHandle(path, drivers, options, rt.pid, rt.hostWork, { future -> awaitHost(future) })
         }
 
         override fun finishExecWithHandle(wait: ExecWait): ProcessHandle {
@@ -1819,7 +1850,7 @@ internal class ProcessRunner(private val machine: Machine) {
 
         override fun execWithHandle(path: String, drivers: ProcessDriverFactory, options: SpawnOptions, place: HandlePlacement): ProcessHandle {
             checkMayBlock("exec")
-            return machine.execWithHandle(path, drivers, options, rt.pid, { future -> awaitHost(future) }, place)
+            return machine.execWithHandle(path, drivers, options, rt.pid, rt.hostWork, { future -> awaitHost(future) }, place)
         }
 
         override fun processHandleStatus(handle: HandleEntry): ExitStatus? =
@@ -2038,14 +2069,25 @@ internal class ProcessRunner(private val machine: Machine) {
             check(Thread.currentThread() === rt.thread) { "プロセス ${rt.pid} のスレッドから呼ぶ" }
         }
 
-        override fun hostFunction(f: KernelHostFunction): WasmHostFunction = WasmHostFunction { caller, args ->
-            // ゲストのどの深さからでも入るので、ロックを取る前にスタックの余裕を確かめる（#828）
-            StackHeadroom.ensure(StackHeadroom.HOST_CALL_FRAMES)
-            lock.withLockValue {
-                if (rt.killed) throw ProcessKilledException()
-                verifyInstanceLocked(rt, caller)
+        override val hostWork: HostWork get() = rt.hostWork
+
+        override fun hostFunction(cost: HostCost, f: KernelHostFunction): WasmHostFunction = object : CostedHostFunction {
+            override val cost: HostCost = cost
+
+            override fun call(instance: WasmInstance, args: LongArray): LongArray {
+                // ゲストのどの深さからでも入るので、ロックを取る前にスタックの余裕を確かめる（#828）
+                StackHeadroom.ensure(StackHeadroom.HOST_CALL_FRAMES)
+                lock.withLockValue {
+                    if (rt.killed) throw ProcessKilledException()
+                    verifyInstanceLocked(rt, instance)
+                }
+                rt.hostWork.add(cost.of(args))
+                try {
+                    return f.call(this@Context, instance, args)
+                } finally {
+                    payHostWork(rt)
+                }
             }
-            f.call(this, caller, args)
         }
 
         override fun instantiate(module: WasmModule, configurer: InstanceConfigurer): WasmInstance {
