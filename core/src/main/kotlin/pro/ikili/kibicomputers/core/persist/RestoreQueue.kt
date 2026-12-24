@@ -9,9 +9,11 @@ import java.util.concurrent.TimeUnit
 
 /**
  * 復元を始める順番待ち（#85、ADR 0085）。チャンクの読み込みで電源が入っていたケースを積み、tick ごとに
- * [MachineSaveConfig.restoresPerTick] 台まで始める。その ID の書き込みが終わっていない台は、終わるまで（上限
- * [MachineSaveConfig.restoreWriteWaitMillis]）後回しにし、超えたら冷えた起動として始める（ADR 0084 の規則 9）。
- * 書き込みの終わりは待たずに確かめる（[MachineSaveStore.awaitRestorable] に 0 を渡す。`owner.bin` だけの書き込みは待たない。#585）ので、メインスレッドを止めない。
+ * [MachineSaveConfig.restoresPerTick] 台まで始める。その ID の書き込みが終わっていない台は、終わるまで後回しにする。待ちに期限はない
+ * （時間切れで状態を捨てない。#1273）。書き込みの仕事は成功・失敗・断りのどれでも終わったと数えるので、列が進む限り待ちは終わり、
+ * 書けなかったときは置き場が直下の世代に落とす（ADR 0084 の規則 9）。
+ * 書き込みの終わりは止まらずに確かめる（[MachineSaveStore.awaitRestorable] に 0 を渡す。`owner.bin` だけの書き込みは待たない。#585）ので、メインスレッドを止めない。
+ * 書き込みを最も長く待つ台が [LONG_WAIT_NANOS] を超えたら、台数・最長の秒数・列が進んでいるかを WARNING に出す（[WAIT_WARNING_INTERVAL_NANOS] に1本まで）。
  *
  * 始める処理（[Starter]。接続層）が投げても、ほかの台の開始は続ける（#785。ADR 0044 と同じ考え方）。投げた台は積み直さず、
  * 例外はログに出して捨てる。ログは列全体で、投げた場所ごとに最初の1回だけ WARNING とスタックトレースにし、同じ場所の繰り返しは
@@ -30,13 +32,13 @@ import java.util.concurrent.TimeUnit
 public class RestoreQueue<T : Any>(private val describe: (T) -> String = { it.toString() }) {
     /** 始める（[tick] から） */
     public fun interface Starter<T> {
-        /** [target] の復元を始める。[writesTimedOut] なら、書き込みが期限までに終わらなかった（冷えた起動にする） */
-        public fun start(target: T, writesTimedOut: Boolean)
+        /** [target] の復元を始める */
+        public fun start(target: T)
     }
 
     private class Entry(val id: UUID?, val since: Long)
 
-    private class Ready<T>(val target: T, val entry: Entry, val timedOut: Boolean)
+    private class Ready<T>(val target: T, val entry: Entry)
 
     private val entries = LinkedHashMap<T, Entry>()
 
@@ -51,6 +53,15 @@ public class RestoreQueue<T : Any>(private val describe: (T) -> String = { it.to
 
     /** 最後に数の WARNING を出した時刻（[tick] の `nowNanos`）。まだ出していなければ `null`（[clear] で戻す） */
     private var lastSummaryNanos: Long? = null
+
+    /** 最後に、書き込みの長い待ちの WARNING を出した時刻（[tick] の `nowNanos`）。まだ出していなければ `null`（[clear] で戻す） */
+    private var lastWaitWarningNanos: Long? = null
+
+    /** 最後に見た [MachineSaveStore.finishedCount]。まだ見ていなければ `null`（[clear] と、列が空になったときに戻す） */
+    private var seenFinished: Long? = null
+
+    /** [seenFinished] が最後に増えた時刻。見始めてからまだ増えていなければ `null`（[seenFinished] と一緒に戻す） */
+    private var lastFinishNanos: Long? = null
 
     /** 待っている台数 */
     public val size: Int get() = entries.size
@@ -73,14 +84,16 @@ public class RestoreQueue<T : Any>(private val describe: (T) -> String = { it.to
     public fun clear() {
         flushSummary()
         lastSummaryNanos = null
+        lastWaitWarningNanos = null
+        forgetProgress()
         entries.clear()
         tracedSites.clear()
         traceLimitReported = false
     }
 
     /**
-     * 積んだ順に、[config] の台数まで [starter] で始める。[store] があれば、その ID の書き込みが終わっていない台は後回しにする
-     * （期限を過ぎたら `writesTimedOut` で始める）。
+     * 積んだ順に、[config] の台数まで [starter] で始める。[store] があれば、その ID の書き込みが終わっていない台は、終わるまで後回しにする
+     * （何分たっても始めない。#1273）。
      *
      * [starter] が投げても、残りの台は始める。投げた台は列から外したまま積み直さない（例外はログに出して捨てる。#785）。
      * ただし JVM の致命的なエラー（[isFatal]）は、まだ始めていない台を列に戻してから投げる（積んだ時刻は元のまま）。
@@ -91,22 +104,22 @@ public class RestoreQueue<T : Any>(private val describe: (T) -> String = { it.to
         if (entries.isEmpty()) {
             // 列が空でも、間引いて残した数の WARNING は間が過ぎたら出す
             if (pending.omitted > 0) reportFailureSummary(nowNanos)
+            forgetProgress()
             return 0
         }
-        val waitNanos = TimeUnit.MILLISECONDS.toNanos(config.restoreWriteWaitMillis)
+        if (store != null) observeProgress(store, nowNanos)
         var started = 0
+        var longestWaitNanos = 0L
         val it = entries.entries.iterator()
         val ready = ArrayList<Ready<T>>()
         while (it.hasNext() && started < config.restoresPerTick) {
             val (target, entry) = it.next()
-            val id = entry.id
-            var timedOut = false
-            if (id != null && store != null && !store.awaitRestorable(id, 0)) {
-                if (nowNanos - entry.since < waitNanos) continue
-                timedOut = true
+            if (store != null && isWriting(entry, store)) {
+                longestWaitNanos = maxOf(longestWaitNanos, nowNanos - entry.since)
+                continue
             }
             it.remove()
-            ready += Ready(target, entry, timedOut)
+            ready += Ready(target, entry)
             started++
         }
         // 始める処理が積み直しても（同じ tick の中）、回っている列を壊さないように、外してから呼ぶ
@@ -115,7 +128,7 @@ public class RestoreQueue<T : Any>(private val describe: (T) -> String = { it.to
             while (next < ready.size) {
                 val r = ready[next++]
                 try {
-                    starter.start(r.target, r.timedOut)
+                    starter.start(r.target)
                 } catch (t: Throwable) {
                     if (isFatal(t)) throw t
                     pending.add(reportStartFailure(r.target, t))
@@ -129,7 +142,53 @@ public class RestoreQueue<T : Any>(private val describe: (T) -> String = { it.to
             reportFailureSummary(nowNanos)
             throw t
         }
+        if (store != null && longestWaitNanos > LONG_WAIT_NANOS) reportLongWait(nowNanos, store)
         return started
+    }
+
+    /** [entry] の ID の、復元を待たせる書き込みが残っているか（待たずに見る） */
+    private fun isWriting(entry: Entry, store: MachineSaveStore): Boolean = entry.id != null && !store.awaitRestorable(entry.id, 0)
+
+    /** 書き込みの列の仕事が終わった時刻を覚える（[reportLongWait] が、列が進んでいるかを書くため） */
+    private fun observeProgress(store: MachineSaveStore, nowNanos: Long) {
+        val finished = store.finishedCount
+        if (seenFinished == finished) return
+        if (seenFinished != null) lastFinishNanos = nowNanos
+        seenFinished = finished
+    }
+
+    private fun forgetProgress() {
+        seenFinished = null
+        lastFinishNanos = null
+    }
+
+    /**
+     * 書き込みの終わりを長く待っている台があることを WARNING で知らせる（#1273。待ちに期限がないので、ディスクが返らないときに気付く口）。
+     * 前の1本から [WAIT_WARNING_INTERVAL_NANOS] が過ぎるまでは何もしない。列を全部見て数えるのは、出すときだけにする。tick の中の見回りは
+     * 上限の台数を始めた所で終わるので、復元が上限まで進んでいる tick には、後ろの長い待ちに気付かないことがある（次に余った tick で出る）。
+     * tick ごとの上限の枠を待っているだけの台は数えない
+     */
+    private fun reportLongWait(nowNanos: Long, store: MachineSaveStore) {
+        val last = lastWaitWarningNanos
+        if (last != null && nowNanos - last < WAIT_WARNING_INTERVAL_NANOS) return
+        var count = 0
+        var longest = 0L
+        for (entry in entries.values) {
+            if (!isWriting(entry, store)) continue
+            count++
+            longest = maxOf(longest, nowNanos - entry.since)
+        }
+        // 見ている間に書き終わった
+        if (count == 0) return
+        lastWaitWarningNanos = nowNanos
+        val idle = lastFinishNanos?.let { nowNanos - it }
+        val progress = if (idle != null && idle <= LONG_WAIT_NANOS) "進んでいる" else "止まっている"
+        val since = if (idle == null) "待ち始めてから終わった仕事がない" else "最後に仕事が終わってから ${TimeUnit.NANOSECONDS.toSeconds(idle)} 秒"
+        LOG.log(
+            System.Logger.Level.WARNING,
+            "復元の順番待ち: 保存の書き込みの終わりを待つ台が $count 台、最長 ${TimeUnit.NANOSECONDS.toSeconds(longest)} 秒。" +
+                "書き込みの列は$progress（$since）。残りの仕事 ${store.pendingCount} 件。書き終わったら復元を始める（電源を切ると、保存した状態から戻さない）",
+        )
     }
 
     /** 開始が投げた台をログにどう出したか（[reportStartFailure]） */
@@ -276,5 +335,11 @@ public class RestoreQueue<T : Any>(private val describe: (T) -> String = { it.to
 
         /** 数の WARNING の間（[reportFailureSummary]）。1分に1本まで */
         private val SUMMARY_INTERVAL_NANOS: Long = TimeUnit.MINUTES.toNanos(1)
+
+        /** 書き込みをこれより長く待つ台があれば、WARNING を出す（[reportLongWait]）。仕事がこれより長く終わらなければ、列が止まっていると書く */
+        private val LONG_WAIT_NANOS: Long = TimeUnit.SECONDS.toNanos(10)
+
+        /** 書き込みの長い待ちの WARNING の間（[reportLongWait]）。1分に1本まで */
+        private val WAIT_WARNING_INTERVAL_NANOS: Long = TimeUnit.MINUTES.toNanos(1)
     }
 }
