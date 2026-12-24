@@ -20,7 +20,6 @@ import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
-import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import pro.ikili.kibicomputers.core.persist.DeltaBase
 import pro.ikili.kibicomputers.core.persist.FileModuleStore
 import pro.ikili.kibicomputers.core.persist.FullSaveRule
@@ -66,6 +65,9 @@ class LuaCoroutineRestoreTest {
     private val limit = Duration.ofSeconds(180)
     private val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
     private val address = "00000000-0000-4000-8000-0000000000c9"
+
+    /** 保存した台と戻した台の状態の突き合わせ（#1263） */
+    private val states = SavedStateComparison()
 
     /** メインスレッドのメソッド `main-echo`（呼ばれた回数は [calls]）と、直接のメソッド `echo` を持つデバイス */
     private class Dev(private val calls: AtomicInteger) : Device {
@@ -156,12 +158,16 @@ class LuaCoroutineRestoreTest {
         deltaBase: DeltaBase? = null,
         fullSaveRule: FullSaveRule = FullSaveRule(1.0),
     ): WriteResult {
-        val snapshot = requireNotNull(m.captureSnapshot(CapturePolicy.SKIP_IF_TRANSIENT, deltaBase, fullSaveRule)) { "待っている間は保存できる" }
-        if (fullSaveRule.changedRatio == 1.0) assertEquals(deltaBase, snapshot.deltaBase)
-        return store.write(current ?: store.assignNewId(owner)!!, owner, snapshot)
+        val captured = requireNotNull(states.capture(m, deltaBase, fullSaveRule)) { "待っている間は保存できる" }
+        if (fullSaveRule.changedRatio == 1.0) assertEquals(deltaBase, captured.source.deltaBase)
+        return write(store, current ?: store.assignNewId(owner)!!, captured)
     }
 
-    /** [identity] の世代から新しいマシンに戻し、`RESTORED` の知らせが来るまで tick を回す。戻したマシンにデバイスをつなぎ直し、列の呼び出しを積み直す */
+    /** [captured] を書き、戻したときに比べる元の表を世代に結び付ける */
+    private fun write(store: MachineSaveStore, identity: MachineIdentity, captured: SavedStateComparison.Captured): WriteResult =
+        store.write(identity, owner, captured.source).also { states.written(it.identity, captured) }
+
+    /** [identity] の世代から新しいマシンに戻し、`RESTORED` の知らせが来るまで tick を回す。戻したマシンにデバイスをつなぎ直し、列の呼び出しを積み直す。戻した状態が、保存した台と同じことも確かめる（[states]） */
     private fun restore(h: Harness, store: MachineSaveStore, identity: MachineIdentity, calls: AtomicInteger, fuelPerTick: Long = FUEL, maxHostCallsPerTick: Int = 64): Machine {
         val r = h.machine(fuelPerTick = fuelPerTick, maxHostCallsPerTick = maxHostCallsPerTick)
         val outcomes = Collections.synchronizedList(ArrayList<RestoreOutcome>())
@@ -172,13 +178,15 @@ class LuaCoroutineRestoreTest {
             }
             outcomes += outcome
         }
-        assertTrue(r.restore(RestoreRequest(RestoreSource(store, identity.id, identity.generation), bootConfig, listener)))
-        eventually(60_000, "復元が終わらない") {
-            h.scheduler.tick()
-            Thread.sleep(1)
-            outcomes.isNotEmpty()
+        states.restoring(h, identity) {
+            assertTrue(r.restore(RestoreRequest(RestoreSource(store, identity.id, identity.generation), bootConfig, listener)))
+            eventually(60_000, "復元が終わらない") {
+                h.scheduler.tick()
+                Thread.sleep(1)
+                outcomes.isNotEmpty()
+            }
+            assertEquals(listOf(RestoreOutcome.RESTORED), outcomes.toList())
         }
-        assertEquals(listOf(RestoreOutcome.RESTORED), outcomes.toList())
         return r
     }
 
@@ -426,10 +434,10 @@ class LuaCoroutineRestoreTest {
             eventuallyDescribe(60_000, { "燃料待ちで保存できない: ${output(m, s.output)}" }) {
                 assertFalse(END in output(m, s.output), "保存する前に計算が終わった: ${output(m, s.output)}")
                 if ("ready\n" in output(m, s.output) && m.fuelWaiterCount > 0 && m.isAtWaitPoint) {
-                    val snapshot = m.captureSnapshot(CapturePolicy.SKIP_IF_TRANSIENT)
-                    if (snapshot != null) {
+                    val captured = states.capture(m)
+                    if (captured != null) {
                         assertEquals(ProcessState.RUNNABLE, m.stateOf(s.pid), "燃料待ちのプロセスを保存する")
-                        written = store.write(store.assignNewId(owner)!!, owner, snapshot)
+                        written = write(store, store.assignNewId(owner)!!, captured)
                         return@eventuallyDescribe true
                     }
                 }
