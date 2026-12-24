@@ -316,7 +316,7 @@ internal abstract class ComponentOnceLog {
  */
 internal object WaitPointRejectionLog : ComponentOnceLog() {
     override fun message(key: String, reason: String): String =
-        "WASM コンポーネント $key は待機点に変換できないので、待つ間スレッドを持つ（ブロッキング型の枠に数える）: $reason"
+        "WASM コンポーネント $key は待機点に変換できないので、待つ間スレッドを持つ（スレッドを持つ待ちの枠に数える）: $reason"
 }
 
 /**

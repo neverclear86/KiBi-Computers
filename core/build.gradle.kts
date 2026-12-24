@@ -329,6 +329,29 @@ if (providers.gradleProperty("kibi.stackHeadroom").orNull == "true") {
     registerHeadroomTest("stackHeadroomJdk21Test", 21, emptyList())
 }
 
+// ワーカーのスタックの必要量と、深い再帰の底で待つスレッドのメモリ・GC の停止を測る（#1266。-Pkibi.workerStack=true のときだけ作る。
+// build・CI には入れない。測るだけで合否は付けない）。結果は標準出力の「#1266」の行で、設計書（docs/design/stage1-basic-os.md）の 3.2 節に書く
+if (providers.gradleProperty("kibi.workerStack").orNull == "true") {
+    for (java in listOf(17, 21)) {
+        for ((mode, args) in mapOf("Default" to emptyList(), "Xint" to listOf("-Xint"), "C1" to listOf("-XX:TieredStopAtLevel=1"))) {
+            tasks.register<Test>("workerStack${mode}Jdk${java}Test") {
+                group = "verification"
+                description = "ワーカーのスタックの必要量を、JDK $java・$mode で測る（#1266）"
+                testClassesDirs = sourceSets.test.get().output.classesDirs
+                classpath = sourceSets.test.get().runtimeClasspath
+                useJUnitPlatform()
+                filter { includeTestsMatching("pro.ikili.kibicomputers.core.kernel.WorkerStackMeasurementTest") }
+                javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(java) }
+                jvmArgs(args)
+                systemProperty("kibi.workerStack", "true")
+                testLogging.showStandardStreams = true
+                outputs.upToDateWhen { false }
+                systemProperty("junit.jupiter.execution.timeout.default", "3 h")
+            }
+        }
+    }
+}
+
 // テスト用の WASM（#9）。zig cc でビルドし、テストのリソースに入れる
 kibiWasm {
     // WASI を使わない最小のモジュール。ランタイムで実行して結果を確かめる

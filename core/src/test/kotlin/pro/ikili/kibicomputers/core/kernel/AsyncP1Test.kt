@@ -331,7 +331,9 @@ class AsyncP1Test {
 
     @Test
     fun `退避する値が上限を超えるとCRASHED`() = timeout(limit) {
-        Harness(execRuntime = EndiveRuntime()).use { h ->
+        // ワーカーのスタックが先に尽きないよう、大きくしておく（#1266）
+        val config = SchedulerConfig.builder().maxConcurrentMachines(4).workerStackBytes(16L shl 20).build()
+        Harness(config, execRuntime = EndiveRuntime()).use { h ->
             val s = Session(h, h.machine(fuelPerTick = 100_000_000), listOf("deep", "20000"))
             s.tickUntil("終わらない") { s.m.stateOf(s.pid).isTerminal }
             assertEquals(ProcessState.CRASHED, s.m.stateOf(s.pid))

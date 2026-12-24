@@ -20,7 +20,6 @@ internal class ThreadHoldQuota(private val groupLimit: Int, private val totalLim
     data class Refusal(val stage: Stage, val limit: Int)
 
     private val guarantee = minOf(guarantee, totalLimit)
-    private val lock = Any()
 
     /** 組ごとの数。上限がなくても保証分の判定に使うので、いつも数える。0 になった組は消す（見た持ち主をすべては溜めない） */
     private val byGroup = HashMap<FairShareGroup, Int>()
@@ -32,7 +31,8 @@ internal class ThreadHoldQuota(private val groupLimit: Int, private val totalLim
      * 組 [group] の枠を 1 つ取る。取れたら `null`、取れなければ何も変えずに当たった段を返す。
      * [machineHeld] はその台が今持っている数、[machineLimit] は 1 台の上限（保証分の中でも効く）
      */
-    fun tryAcquire(group: FairShareGroup, machineHeld: Int, machineLimit: Int): Refusal? = synchronized(lock) {
+    @Synchronized
+    fun tryAcquire(group: FairShareGroup, machineHeld: Int, machineLimit: Int): Refusal? {
         val held = byGroup[group] ?: 0
         val refusal = when {
             machineHeld >= machineLimit -> Refusal(Stage.MACHINE, machineLimit)
@@ -42,36 +42,43 @@ internal class ThreadHoldQuota(private val groupLimit: Int, private val totalLim
         }
         if (refusal != null) {
             refused[refusal.stage.ordinal]++
-        } else {
-            byGroup[group] = held + 1
-            total++
-            max = maxOf(max, total)
+            return refusal
         }
-        refusal
+        byGroup[group] = held + 1
+        total++
+        max = maxOf(max, total)
+        return null
     }
 
     /** [tryAcquire] で取った枠を、取ったときの組 [group] に 1 つ返す */
-    fun release(group: FairShareGroup): Unit = synchronized(lock) {
+    @Synchronized
+    fun release(group: FairShareGroup) {
         val held = byGroup[group] ?: return
         if (held == 1) byGroup.remove(group) else byGroup[group] = held - 1
         total--
     }
 
     /** 今の本数（サーバー全体） */
-    val held: Int get() = synchronized(lock) { total }
+    @get:Synchronized
+    val held: Int get() = total
 
     /** 組 [group] の今の本数 */
-    fun heldBy(group: FairShareGroup): Int = synchronized(lock) { byGroup[group] ?: 0 }
+    @Synchronized
+    fun heldBy(group: FairShareGroup): Int = byGroup[group] ?: 0
 
     /** 枠を持っている組の数 */
-    val groupCount: Int get() = synchronized(lock) { byGroup.size }
+    @get:Synchronized
+    val groupCount: Int get() = byGroup.size
 
     /** [stage] で断った回数の累計 */
-    fun refusals(stage: Stage): Long = synchronized(lock) { refused[stage.ordinal] }
+    @Synchronized
+    fun refusals(stage: Stage): Long = refused[stage.ordinal]
 
     /** 断った回数の累計（全部の段） */
-    val refusalCount: Long get() = synchronized(lock) { refused.sum() }
+    @get:Synchronized
+    val refusalCount: Long get() = refused.sum()
 
     /** 前に読んでからの本数の最大を読み、今の本数に戻す */
-    fun takeMaxHeld(): Int = synchronized(lock) { max.also { max = total } }
+    @Synchronized
+    fun takeMaxHeld(): Int = max.also { max = total }
 }

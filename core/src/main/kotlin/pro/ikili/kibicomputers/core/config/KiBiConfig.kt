@@ -69,12 +69,20 @@ public object KiBiConfig {
         auto = 0,
     )
 
-    /** カーネルのスレッドのスタックの大きさ（KiB） */
+    /** ワーカー以外のカーネルのスレッドのスタックの大きさ（KiB） */
     @JvmField
     public val THREAD_STACK_KIB: IntEntry = serverInt(
         "scheduler", "threadStackKiB", 16 * 1024, 256, 1024 * 1024, ConfigApply.WORLD_RESTART,
-        "Stack size of each kernel thread, in KiB. Only reserved; memory is used as needed.",
-        "カーネルのスレッド1本のスタックの大きさ（KiB）。予約するだけで、使った分しかメモリを取らない。",
+        "Stack size of each kernel thread that loads programs or starts computers, in KiB. Only reserved; memory is used as needed. Threads that run programs use workerStackKiB.",
+        "実行ファイルの読み込みやコンピューターの起動をするカーネルのスレッド1本のスタックの大きさ（KiB）。予約するだけで、使った分しかメモリを取らない。プログラムを動かすスレッドは workerStackKiB。",
+    )
+
+    /** プログラムを動かすワーカーのスタックの大きさ（KiB。#1266）。古い設定ファイルの `threadStackKiB = 16384` に引かれないよう、別のキーにする */
+    @JvmField
+    public val WORKER_STACK_KIB: IntEntry = serverInt(
+        "scheduler", "workerStackKiB", (SchedulerConfig.DEFAULT_WORKER_STACK_BYTES / 1024).toInt(), 256, 1024 * 1024, ConfigApply.WORLD_RESTART,
+        "Stack size of each thread that runs programs, in KiB. It limits how deep a program can recurse. Larger values let programs that occupy a thread keep more memory.",
+        "プログラムを動かすスレッド1本のスタックの大きさ（KiB）。プログラムの再帰の深さの限りを決める。大きくすると、スレッドを占めるプログラムが持ち続けるメモリが増える。",
     )
 
     /** 1人の持ち主（公平の組。#738）が同時に WASM を実行できるコンピューターの数の上限。0 は上限なし */
@@ -629,6 +637,7 @@ public object KiBiConfig {
     public fun schedulerConfig(values: ConfigValues, moduleStore: ModuleStore, ownerGroups: Boolean = true): SchedulerConfig {
         val builder = SchedulerConfig.builder()
             .threadStackBytes(values[THREAD_STACK_KIB] * KIB)
+            .workerStackBytes(values[WORKER_STACK_KIB] * KIB)
             .maxConcurrentMachinesPerGroup(if (ownerGroups) values[MAX_CONCURRENT_MACHINES_PER_OWNER] else 0)
             .maxPendingLoadsPerGroup(if (ownerGroups) values[MAX_PENDING_LOADS_PER_OWNER] else 0)
             .maxBlockingProcesses(values[MAX_BUSY_THREADS])

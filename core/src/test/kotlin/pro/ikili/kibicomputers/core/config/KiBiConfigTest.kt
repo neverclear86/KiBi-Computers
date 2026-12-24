@@ -29,6 +29,7 @@ class KiBiConfigTest {
         val builtIn = SchedulerConfig.DEFAULT
         assertEquals(builtIn.maxConcurrentMachines, scheduler.maxConcurrentMachines)
         assertEquals(builtIn.threadStackBytes, scheduler.threadStackBytes)
+        assertEquals(builtIn.workerStackBytes, scheduler.workerStackBytes)
         assertEquals(builtIn.maxBlockingProcesses, scheduler.maxBlockingProcesses)
         assertEquals(builtIn.compilerThreads, scheduler.compilerThreads)
         assertEquals(builtIn.programCacheEntries, scheduler.programCacheEntries)
@@ -121,6 +122,16 @@ class KiBiConfigTest {
             assertEquals(0, traffic.groupBytesPerSecond)
             assertEquals(v[KiBiConfig.SCREEN_SERVER_BYTES_PER_SECOND], traffic.serverBytesPerSecond)
         }
+    }
+
+    @Test
+    fun anOldThreadStackValueDoesNotRaiseTheWorkerStack() {
+        // #1266: 既存の設定ファイルには前の既定の 16,384 が書かれているので、ワーカーは別のキーで決める
+        val old = ConfigValues.resolve(mapSource(KiBiConfig.THREAD_STACK_KIB to 16 * 1024))
+        assertEquals(SchedulerConfig.DEFAULT_WORKER_STACK_BYTES, KiBiConfig.schedulerConfig(old, ModuleStore.NONE).workerStackBytes)
+        val set = KiBiConfig.schedulerConfig(ConfigValues.resolve(mapSource(KiBiConfig.WORKER_STACK_KIB to 8192)), ModuleStore.NONE)
+        assertEquals(8L shl 20, set.workerStackBytes)
+        assertEquals(16L shl 20, set.threadStackBytes)
     }
 
     @Test

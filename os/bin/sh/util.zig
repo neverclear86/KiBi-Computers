@@ -13,9 +13,52 @@ pub const Error = error{ OutOfMemory, Syntax, Incomplete, Abort };
 /// 入れ子を深くしない処理（組み込み・外のプログラムを起こす・子を待つ・誤りを知らせる）が、この中に収まる大きさにする
 pub const STACK_RESERVE = 32 * 1024;
 
-/// スタックの残りが [STACK_RESERVE] より少ない（これ以上入れ子を深くすると、シェルが範囲外の読み書きで落ちうる）
-pub fn stackLow() bool {
-    return kibi.stack.remaining() < STACK_RESERVE;
+/// 入れ子で使ってよい、WASM を動かすホストのスレッドのスタックの見積もり（[Frame] の単位。約 4.5 MiB。#1266）。
+/// 線形メモリのスタックをほとんど使わない入れ子（`{ { { ...` など）でも、ホストのスタックは 1 段ごとに減り、尽きるとシェルごと落ちる
+/// （`call stack exhausted`）ので、その前に誤りにして止まる。ワーカーのスタックの既定（5 MiB。`scheduler.workerStackKiB`）に収まり、
+/// 100 段の関数の中に複合コマンドが 5 重にあっても届く大きさにする
+pub const HOST_STACK_BUDGET = 46_500;
+
+/// 再帰する所ごとの、1 段のホストのスタックの見積もり（約 100 バイト単位）。フレームがいちばん大きい JVM の設定（C1 だけ）で測って
+/// 決めた。既定の設定では、どの入れ子も 4 MiB までで止まる（値は設計書の 3.2 節、測るのは `WorkerStackMeasurementTest`）
+pub const Frame = enum(usize) {
+    /// `test` の `!`・`(`
+    test_expr = 10,
+    /// 構文の読みのコマンド
+    parse = 20,
+    /// 算術式の単項演算子
+    unary = 21,
+    /// コマンドを動かす（複合コマンドは、中のコマンドの並びと合わせて 2 段）
+    run = 28,
+    /// 算術式の代入・`?:`
+    assign = 30,
+    /// `{ }` を動かす
+    group = 38,
+    /// `$( )` の終わりを探す読み、パスの展開
+    scan = 40,
+    /// 関数の呼び出し
+    call = 50,
+    /// `$` の終わりを探す読み（`${ }` と `"` の中を通る）
+    dollar = 51,
+    /// 算術式の括弧（優先順位ごとの関数を通る）
+    paren = 150,
+    /// 語の展開
+    expand = 200,
+};
+
+var host_stack: usize = 0;
+
+/// 入れ子を 1 段深くする。見積もりが [HOST_STACK_BUDGET] を超えるか、スタックの残りが [STACK_RESERVE] より少なければ、何も変えずに
+/// `false`（これ以上深くすると、シェルが落ちうる）。`true` なら、抜けるときに同じ [frame] で [leave] を呼ぶ
+pub fn enter(frame: Frame) bool {
+    const cost = @intFromEnum(frame);
+    if (host_stack + cost > HOST_STACK_BUDGET or kibi.stack.remaining() < STACK_RESERVE) return false;
+    host_stack += cost;
+    return true;
+}
+
+pub fn leave(frame: Frame) void {
+    host_stack -= @intFromEnum(frame);
 }
 
 pub fn eql(a: []const u8, b: []const u8) bool {

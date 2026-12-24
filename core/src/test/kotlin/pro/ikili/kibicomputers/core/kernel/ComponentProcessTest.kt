@@ -482,42 +482,6 @@ class ComponentProcessTest {
 
     // ---- 深い相互再帰（#705） ----
 
-    /**
-     * 親の `f`（`n` が 0 なら 100、そうでなければ子の `g` を `n - 1` で呼んで 1 足す）と、子の `g`（親の `f` を呼ぶだけ）の相互再帰。
-     * 仕様は同期の再入をトラップにしない（ADR 0265）ので、深さに上限はなく、Java のスタックが尽きるまで続く
-     */
-    private val mutualRecursion = """
-        (component
-          (core module ${'$'}M1
-            (type ${'$'}ft (func (param i32) (result i32)))
-            (table (export "tbl") 1 1 funcref)
-            (func (export "f") (param i32) (result i32)
-              (if (result i32) (i32.eqz (local.get 0))
-                (then (i32.const 100))
-                (else (i32.add
-                        (call_indirect (type ${'$'}ft) (i32.sub (local.get 0) (i32.const 1)) (i32.const 0))
-                        (i32.const 1))))))
-          (core instance ${'$'}m1 (instantiate ${'$'}M1))
-          (func ${'$'}f (export "run") (param "n" u32) (result u32) (canon lift (core func ${'$'}m1 "f")))
-          (component ${'$'}B
-            (import "f" (func ${'$'}f (param "n" u32) (result u32)))
-            (core func ${'$'}fl (canon lower (func ${'$'}f)))
-            (core module ${'$'}MB
-              (import "" "f" (func ${'$'}f (param i32) (result i32)))
-              (func (export "g") (param i32) (result i32) (call ${'$'}f (local.get 0))))
-            (core instance ${'$'}mb (instantiate ${'$'}MB (with "" (instance (export "f" (func ${'$'}fl))))))
-            (func (export "g") (param "n" u32) (result u32) (canon lift (core func ${'$'}mb "g"))))
-          (instance ${'$'}b (instantiate ${'$'}B (with "f" (func ${'$'}f))))
-          (core func ${'$'}gl (canon lower (func ${'$'}b "g")))
-          (core module ${'$'}M2
-            (import "" "tbl" (table 1 1 funcref))
-            (import "" "g" (func ${'$'}g (param i32) (result i32)))
-            (elem (i32.const 0) func ${'$'}g))
-          (core instance ${'$'}m2 (instantiate ${'$'}M2 (with "" (instance
-            (export "tbl" (table ${'$'}m1 "tbl"))
-            (export "g" (func ${'$'}gl)))))))
-    """
-
     /** 相互再帰を [depth] で呼ぶプロセス。step を動かしたスレッドを [thread] に残す */
     private fun recursing(
         depth: Int,
@@ -525,7 +489,7 @@ class ComponentProcessTest {
         kind: ProcessKind,
         thread: AtomicReference<Thread>? = null,
     ): Pair<Program, TestDriver> {
-        val program = Program.component(LinkTesting.load(mutualRecursion, ComponentHost.NONE, metered = true))
+        val program = Program.component(LinkTesting.load(LinkTesting.MUTUAL_RECURSION, ComponentHost.NONE, metered = true))
         val driver = TestDriver(kind) { ctx ->
             thread?.set(Thread.currentThread())
             result.set((ctx.component!!.call("run", args = listOf(CanonValue.I32(depth))) as CanonValue.I32).value)

@@ -140,7 +140,7 @@ public class MachineScheduler private constructor(
     /** ブロッキング型の専用スレッド（終わるのを待つため） */
     internal val dedicatedThreads: MutableSet<Thread> = Collections.newSetFromMap(ConcurrentHashMap())
 
-    internal val workers = WorkerPool(config.threadStackBytes, options.workerIdleMillis, options.executor)
+    internal val workers = WorkerPool(config.workerStackBytes, options.workerIdleMillis, options.executor)
 
     /**
      * 同時に WASM を実行するマシンの数の許可（公平の組の巡回、組の中は FIFO。#350・#738）。待機点型の step は、許可を受け取ってから
@@ -441,8 +441,8 @@ public class MachineScheduler private constructor(
     /** スレッドを持つ待ちの枠を取れずにプロセスを終えた（ブロッキング型なら作るのを断った）回数の累計（接続層の負荷試験が読む。#1266） */
     public val threadHoldRefusalCount: Long get() = threadHolds.refusalCount
 
-    /** 前に読んでからの、スレッドを持つ待ちの枠の本数の最大を読み、今の本数に戻す（接続層の負荷試験が読む。#1266） */
-    public fun takeThreadHoldMax(): Int = threadHolds.takeMaxHeld()
+    /** 前に読んでからの、スレッドを持つ待ちの枠の本数の最大を読み、今の本数に戻す（数え口。#1266） */
+    internal fun takeThreadHoldMax(): Int = threadHolds.takeMaxHeld()
 
     /** [fuelOverdrafts] の今の値（接続層の負荷試験が読む。#821） */
     public val fuelOverdraftCount: Long get() = fuelOverdrafts.get()
@@ -922,8 +922,18 @@ public class SchedulerConfig private constructor(builder: Builder) {
     /** 同時に WASM を実行するマシンの数の上限（仮: CPU のスレッド数の半分。最低 1） */
     public val maxConcurrentMachines: Int = builder.maxConcurrentMachines
 
-    /** カーネルのスレッド（専用スレッドとワーカー）のスタックの大きさ（仮: 16 MiB）。予約するだけで、使った分しかメモリを取らない */
+    /**
+     * ワーカー以外のカーネルのスレッド（起動の手順・実行ファイルのコンパイル・ディスパッチャー・ブロッキング型の専用スレッド）のスタックの大きさ
+     * （仮: 16 MiB）。予約するだけで、使った分しかメモリを取らない。コンパイルは足りないとインタプリタに落ちるので、ワーカーと一緒には下げない
+     */
     public val threadStackBytes: Long = builder.threadStackBytes
+
+    /**
+     * 待機点型のプロセスの step を動かすワーカーのスタックの大きさ（#1266。仮の値で、確定は #1309）。設定しなければ、[threadStackBytes] と
+     * [DEFAULT_WORKER_STACK_BYTES] の小さい方。深い再帰の底で待つスレッドは使ったスタックを持ち続け、GC もそれを辿るので、必要量に合わせて小さくする。
+     * 必要量の測定は設計書（`docs/design/stage1-basic-os.md`）の 3.2 節
+     */
+    public val workerStackBytes: Long = builder.workerStackBytes ?: minOf(threadStackBytes, DEFAULT_WORKER_STACK_BYTES)
 
     /**
      * サーバー全体の、スレッドを持つ待ちの枠（#1266、ADR 1182 の追記。仮: 256。確定は #251）。数えるものは
@@ -1012,6 +1022,7 @@ public class SchedulerConfig private constructor(builder: Builder) {
     public class Builder internal constructor() {
         internal var maxConcurrentMachines: Int = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
         internal var threadStackBytes: Long = 16L * 1024 * 1024
+        internal var workerStackBytes: Long? = null
         internal var maxBlockingProcesses: Int = 256
         internal var maxConcurrentMachinesPerGroup: Int = 0
         internal var maxBlockingProcessesPerGroup: Int = 64
@@ -1032,10 +1043,16 @@ public class SchedulerConfig private constructor(builder: Builder) {
             maxConcurrentMachines = value
         }
 
-        /** スレッドのスタックの大きさ（バイト。1 以上） */
+        /** ワーカー以外のスレッドのスタックの大きさ（バイト。1 以上） */
         public fun threadStackBytes(value: Long): Builder = apply {
             require(value >= 1) { "threadStackBytes は 1 以上" }
             threadStackBytes = value
+        }
+
+        /** ワーカーのスタックの大きさ（バイト。1 以上。#1266） */
+        public fun workerStackBytes(value: Long): Builder = apply {
+            require(value >= 1) { "workerStackBytes は 1 以上" }
+            workerStackBytes = value
         }
 
         /** サーバー全体の、スレッドを持つ待ちの枠（0 以上。#1266） */
@@ -1121,6 +1138,9 @@ public class SchedulerConfig private constructor(builder: Builder) {
     public companion object {
         /** [hostFilesTotal] の既定（仮: 2,048。#52） */
         public const val DEFAULT_HOST_FILES_TOTAL: Int = MachineLimits.HOST_FILES_TOTAL
+
+        /** [workerStackBytes] の既定（仮: 5 MiB。#1266。確定は #1309） */
+        public const val DEFAULT_WORKER_STACK_BYTES: Long = 5L * 1024 * 1024
 
         /** [mainThreadBudgetNanos] の既定（仮: 5 ms。#356） */
         public const val DEFAULT_MAIN_THREAD_BUDGET_NANOS: Long = 5_000_000

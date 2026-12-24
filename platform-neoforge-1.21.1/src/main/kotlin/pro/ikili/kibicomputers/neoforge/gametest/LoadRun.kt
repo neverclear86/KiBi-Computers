@@ -394,18 +394,20 @@ internal data class FuelCounts(
     val unwindCost: Long = 0,
     /** 使った燃料のうち、GC のオブジェクトの数え直しの費用（#1063。`MachineScheduler.gcRecountFuel`。[consumed] にも含む） */
     val gcRecountFuel: Long = 0,
+    /** スレッドを持つ待ちの枠を取れずにプロセスを終えた回数（#1266。ふつうの負荷では 0 のまま） */
+    val threadHoldRefusals: Long = 0,
 ) {
     operator fun minus(o: FuelCounts): FuelCounts = FuelCounts(
         unwinds - o.unwinds, blockingWaits - o.blockingWaits, overdrafts - o.overdrafts,
         permits - o.permits, renewals - o.renewals, yields - o.yields, consumed - o.consumed, unwindCost - o.unwindCost,
-        gcRecountFuel - o.gcRecountFuel,
+        gcRecountFuel - o.gcRecountFuel, threadHoldRefusals - o.threadHoldRefusals,
     )
 
     /** 計算の進みに使った燃料（使った燃料から巻き戻しの費用と数え直しの費用を引いたもの） */
     val computed: Long get() = consumed - unwindCost - gcRecountFuel
 
     override fun toString(): String =
-        "巻き戻し $unwinds 回 / スレッドを持って待った $blockingWaits 回 / 前借り $overdrafts 回 / 許可 $permits 回 / その場で足した $renewals 回 / " +
+        "巻き戻し $unwinds 回 / スレッドを持って待った $blockingWaits 回（枠を取れずに終えた $threadHoldRefusals 回） / 前借り $overdrafts 回 / 許可 $permits 回 / その場で足した $renewals 回 / " +
             "譲った $yields 回 / 使った燃料 $consumed（うち巻き戻しの費用 $unwindCost" + (if (gcRecountFuel != 0L) "、数え直しの費用 $gcRecountFuel" else "") + "）"
 
     companion object {
@@ -416,7 +418,7 @@ internal data class FuelCounts(
             FuelCounts(
                 it.fuelUnwindCount, it.fuelBlockingWaitCount, it.fuelOverdraftCount,
                 it.permitAcquisitionCount, it.fuelSliceRenewalCount, it.fuelYieldCount, it.fuelConsumedTotal, it.fuelUnwindCostTotal,
-                it.gcRecountFuelTotal,
+                it.gcRecountFuelTotal, it.threadHoldRefusalCount,
             )
         } ?: ZERO
     }

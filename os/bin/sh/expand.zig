@@ -267,10 +267,11 @@ fn subParser(text: []const u8) parse.Parser {
 fn expandText(b: *Builder, text: []const u8, in_dq: bool, heredoc_mode: bool) Error!void {
     // `${a:-${b:-...}}`・`"..."` の入れ子、中で動かすコマンド置換（`$(echo $(echo ...))`）は、ここを通って再帰する。
     // スタックが尽きる前に、今のコマンドをやめる（#517）
-    if (util.stackLow()) {
+    if (!util.enter(.expand)) {
         util.complain(&.{"too deeply nested"});
         return error.Abort;
     }
+    defer util.leave(.expand);
     var p = subParser(text);
     var i: usize = 0;
     while (i < text.len) {
@@ -720,7 +721,8 @@ const Arith = struct {
 
     fn assign(self: *Arith) Error!i64 {
         // 代入（`x=x=...`・`x+=x+=...`）と `?:` の連鎖は、単項を通らずにここで再帰する（#517）
-        if (util.stackLow()) return self.fail("too deeply nested");
+        if (!util.enter(.assign)) return self.fail("too deeply nested");
+        defer util.leave(.assign);
         self.ws();
         const save = self.i;
         if (self.i < self.s.len and util.isAlpha(self.s[self.i])) {
@@ -833,7 +835,8 @@ const Arith = struct {
 
     fn unary(self: *Arith) Error!i64 {
         // 括弧・単項演算子の入れ子は式の中で再帰するので、スタックが尽きる前に誤りにする（#514）
-        if (util.stackLow()) return self.fail("too deeply nested");
+        if (!util.enter(.unary)) return self.fail("too deeply nested");
+        defer util.leave(.unary);
         if (self.eat("!")) return @intFromBool((try self.unary()) == 0);
         if (self.eat("~")) return ~(try self.unary());
         if (self.eat("-")) return -%(try self.unary());
@@ -844,6 +847,8 @@ const Arith = struct {
     fn primary(self: *Arith) Error!i64 {
         self.ws();
         if (self.eat("(")) {
+            if (!util.enter(.paren)) return self.fail("too deeply nested");
+            defer util.leave(.paren);
             const v = try self.expr();
             if (!self.eat(")")) return self.fail("expected ')'");
             return v;
@@ -963,10 +968,11 @@ fn glob(pat: []const u8, out: *mem.List([]const u8)) Error!void {
 /// [prefix]（展開したパス）の後ろの [rest]（印つきのパターン）に合うパスを [out] に足す。
 /// パターンのない部分はループで進め、再帰はパターンのある部分（実際にある、合ったディレクトリ）ごとに1段だけにする（#517）
 fn globRest(prefix0: []const u8, rest0: []const u8, out: *mem.List([]const u8)) Error!void {
-    if (util.stackLow()) {
+    if (!util.enter(.scan)) {
         util.complain(&.{"too deeply nested"});
         return error.Abort;
     }
+    defer util.leave(.scan);
     var prefix = prefix0;
     var rest = rest0;
     var part: []const u8 = undefined;

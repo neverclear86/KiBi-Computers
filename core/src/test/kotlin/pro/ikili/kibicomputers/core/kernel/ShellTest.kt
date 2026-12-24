@@ -1037,18 +1037,16 @@ class ShellTest {
     @Test
     fun `スタックが尽きる前に、深い入れ子を誤りにして止まる`() {
         // #514: 段の数の上限に届かなくても、eval・構文・算術式の入れ子でスタックが尽きる前に止まる（シェルは落ちない。
-        // [run] がプロセスの EXITED を確かめる）。eval の中の構文の誤りは、ほかと同じく eval が 2 で終わるだけ
+        // [run] がプロセスの EXITED を確かめる）
         val d = '$'
-        for (
-            script in listOf(
-                "f() { eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval f; }; f; echo after ${d}?",
-                "f() { eval 'if true; then { { { { { { { { { { { { { { { { { { { { f; }; }; }; }; }; }; }; }; }; }; }; }; }; }; }; }; }; }; }; }; fi'; }; f; echo after ${d}?",
-            )
-        ) {
-            val r = sh(script)
-            assertTrue(r.console.endsWith("too deeply nested\nafter 2\n"), r.console.takeLast(300))
-            assertEquals(0, r.exitCode)
-        }
+        // eval の中の構文の誤りは、ほかと同じく eval が 2 で終わるだけ
+        val eval = sh("f() { " + "eval ".repeat(20) + "f; }; f; echo after ${d}?")
+        assertTrue(eval.console.endsWith("too deeply nested\nafter 2\n"), eval.console.takeLast(300))
+        assertEquals(0, eval.exitCode)
+        // 線形メモリのスタックをほとんど使わない入れ子は、ホストのスタックの見積もりで止まる（#1266）。動かす所で止まるので、今のコマンドをやめる
+        val braces = sh("f() { eval 'if true; then " + "{ ".repeat(20) + "f; " + "}; ".repeat(20) + "fi'; }; f; echo after ${d}?")
+        assertTrue(braces.console.endsWith("too deeply nested\n"), braces.console.takeLast(300))
+        assertEquals(1, braces.exitCode)
         for (script in listOf("(".repeat(5000) + "1" + ")".repeat(5000), "!".repeat(5000) + "1")) {
             val r = sh("echo ${d}(( $script )); echo after")
             assertTrue(r.console.contains("too deeply nested"), r.console.takeLast(300))
