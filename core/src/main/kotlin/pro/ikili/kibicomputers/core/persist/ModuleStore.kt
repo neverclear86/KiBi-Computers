@@ -3,6 +3,7 @@ package pro.ikili.kibicomputers.core.persist
 import org.jetbrains.annotations.ApiStatus
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.nio.channels.ClosedByInterruptException
 import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
@@ -24,8 +25,9 @@ import java.util.concurrent.ConcurrentHashMap
  * 合わなければ書き直す。[get] は壊れていれば `null` を返し、戻す側は冷えた起動にする）。
  * ストアを通らずにモジュールを作る経路を足すときは [put] を呼ぶこと。
  *
- * スレッド: どのスレッドから呼んでもよい。[put]・[get] はファイルの I/O をするので、メインスレッドとカーネルロックの中では呼ばない
- * （読み込みのスレッドから呼ぶ）。[contains] はカーネルロックの中から呼んでよい（ファイルを触らない）。
+ * スレッド: どのスレッドから呼んでもよい。[put]・[get] はファイルの I/O をするので、メインスレッドとカーネルロックの中では呼ばない。
+ * [put] は `Machine.finishExec` を呼ぶスレッドから呼ぶ。kill で割り込まれるプロセスのスレッドのこともあるので、[put] は割り込まれても
+ * 書き切る（割り込みの印は残す。#1267）。[contains] はカーネルロックの中から呼んでよい（ファイルを触らない）。
  */
 @ApiStatus.Internal
 public interface ModuleStore {
@@ -128,41 +130,61 @@ public class FileModuleStore(private val root: Path) : ModuleStore {
         touched += hex
         if (hex !in deleting && hex in verified) return true
         require(ModuleStore.sha256(bytes).contentEquals(sha256)) { "バイト列のハッシュが $hex でない" }
-        return try {
-            synchronized(lockFor(hex)) {
-                // 掃除はこの錠の中でファイルを消すので、ここでは消えた後の状態を見る
-                if (hex in verified && Files.isRegularFile(root.resolve(hex + SUFFIX))) return true
-                val file = root.resolve(hex + SUFFIX)
-                // 既にあって中身が合えば書かない（合わなければ書き直す）
-                if (Files.isRegularFile(file) && ModuleStore.sha256(Files.readAllBytes(file)).contentEquals(sha256)) {
-                    verified += hex
-                    known += hex
-                    return true
-                }
-                Files.createDirectories(root)
-                val tmp = Files.createTempFile(root, "$hex.", ".tmp")
+        // 呼ぶスレッドは、kill で割り込まれるプロセスのスレッドのことがある（#1267）。FileChannel は割り込まれると閉じて失敗するので、
+        // 割り込みの印を外して書き直し、最後に印を戻す
+        var interrupted = false
+        try {
+            while (true) {
                 try {
-                    FileChannel.open(tmp, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING).use { ch ->
-                        val buf = ByteBuffer.wrap(bytes)
-                        while (buf.hasRemaining()) ch.write(buf)
-                        ch.force(true)
-                    }
-                    try {
-                        Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-                    } catch (e: AtomicMoveNotSupportedException) {
-                        Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING)
-                    }
-                } finally {
-                    Files.deleteIfExists(tmp)
+                    return write(hex, sha256, bytes)
+                } catch (e: ClosedByInterruptException) {
+                    Thread.interrupted()
+                    interrupted = true
                 }
-                verified += hex
-                known += hex
-                true
             }
         } catch (e: IOException) {
             LOG.log(System.Logger.Level.WARNING, "モジュール $hex を置き場 $root に書けない（このモジュールのプロセスは保存できない）: $e")
-            false
+            return false
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
         }
+    }
+
+    /** [put] の書き込み 1 回分。割り込まれたら [ClosedByInterruptException]（一時ファイルは消してある） */
+    @Throws(IOException::class)
+    private fun write(hex: String, sha256: ByteArray, bytes: ByteArray): Boolean = synchronized(lockFor(hex)) { writeLocked(hex, sha256, bytes) }
+
+    /** [write] の本体（ハッシュの錠の中） */
+    @Throws(IOException::class)
+    private fun writeLocked(hex: String, sha256: ByteArray, bytes: ByteArray): Boolean {
+        val file = root.resolve(hex + SUFFIX)
+        // 掃除はこの錠の中でファイルを消すので、ここでは消えた後の状態を見る
+        if (hex in verified && Files.isRegularFile(file)) return true
+        // 既にあって中身が合えば書かない（合わなければ書き直す）
+        if (Files.isRegularFile(file) && ModuleStore.sha256(Files.readAllBytes(file)).contentEquals(sha256)) {
+            verified += hex
+            known += hex
+            return true
+        }
+        Files.createDirectories(root)
+        val tmp = Files.createTempFile(root, "$hex.", ".tmp")
+        try {
+            FileChannel.open(tmp, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING).use { ch ->
+                val buf = ByteBuffer.wrap(bytes)
+                while (buf.hasRemaining()) ch.write(buf)
+                ch.force(true)
+            }
+            try {
+                Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } catch (e: AtomicMoveNotSupportedException) {
+                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING)
+            }
+        } finally {
+            Files.deleteIfExists(tmp)
+        }
+        verified += hex
+        known += hex
+        return true
     }
 
     override fun contains(sha256: ByteArray): Boolean = sha256.size == 32 && ModuleStore.hex(sha256) in known
