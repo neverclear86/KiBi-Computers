@@ -22,13 +22,13 @@ import pro.ikili.kibicomputers.core.wasi.p2.P2.body
 /**
  * `kibi:device/bus`・`kibi:device/bus-poll` の p2 の実装（#685。ADR 0685）。意味は p1 と同じ（ADR 0077）:
  *
- * - `open`: 36 バイトでない address は `detached`。マシン全体の上限は `kernel(nfile)`、表が満杯なら `kernel(mfile)`
+ * - `open`: 36 バイトでない address は `detached`。[ResourceLimitException] は `kernel(nfile)`、[FsException] はその errno のまま `kernel(…)`（表が満杯なら `mfile`）
  * - `invoke`・`start` の引数は p1 の lift と同じ順・同じコード（method が 64 バイトを超えたら `name-too-long`、引数が 32 個を超える・
  *   text・bytes の合計が 64 KiB を超えたら `too-big`）
  * - `invoke` は待ちうる関数（[WasiP2Io.waiting]。#800）。待機点型では p1 の UNWIND と同じく巻き戻して待ち、ブロッキング型（と作っている途中）は
  *   `ctx.invokeDevice` で待つ。待機点型で、メインスレッドのメソッドを呼んだときにホストの表が満杯なら `kernel(mfile)`（`pending-call` を置けない。
  *   ブロッキング型では置かないのでならない。p1 の待機点型と同じ差）
- * - `start` の `pending-call` の数（`MAX_PENDING_CALLS`）は fd 表と p2 の表を合わせて数え、超えたら `kernel(again)`
+ * - `start` の `pending-call` の数（`MAX_PENDING_CALLS`）は fd 表と p2 の表を合わせて数え、超えたら `kernel(again)`。1 台の合計（`MAX_PENDING_CALLS_PER_MACHINE`。#1396）も同じ
  * - 燃料は p1 と同じ（`list-devices`・`methods` は件数分、`invoke`・`start`・`take` はカーネルが払う）
  */
 internal object KibiP2Device {
@@ -160,7 +160,7 @@ internal object KibiP2Device {
         is CallResult.Error -> CanonValue.err(callError(r.error))
     }
 
-    /** `result<T, call-error>`。カーネルの失敗は `kernel(error-code)`、マシン全体の上限は `kernel(nfile)` */
+    /** `result<T, call-error>`。[FsException] はその errno のまま `kernel(error-code)`、[ResourceLimitException] は `kernel(nfile)` */
     private inline fun callResult(block: () -> CanonValue): CanonValue = checkNotNull(callFailure { CanonValue.ok(block()) })
 
     /** [block] の失敗を `err(call-error)` にする（[callResult] と同じ書き換え。[block] は結果の値をそのまま返す） */

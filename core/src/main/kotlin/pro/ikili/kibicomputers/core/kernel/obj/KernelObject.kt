@@ -1,5 +1,6 @@
 package pro.ikili.kibicomputers.core.kernel.obj
 
+import pro.ikili.kibicomputers.core.kernel.MachineLimits
 import pro.ikili.kibicomputers.core.kernel.ResourceLimitException
 import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
@@ -17,6 +18,12 @@ internal abstract class KernelObject {
 
     /** このオブジェクトのホストの費用（#1290）。保存する状態を増やさないよう、フィールドを持たない getter にする */
     abstract val footprint: HostFootprint
+
+    /**
+     * 1 台の合計（[ObjectTable.pathBytes]）に数える、このオブジェクトが持つパスの重さの見積もり（バイト。#1396）。
+     * [footprint] と同じくフィールドを持たない getter にし、表に入れた後は変えない
+     */
+    open val pathBytes: Long get() = 0
 
     /** その条件を待てるか（待てなければ ABI 層はエラーにする） */
     open fun canWait(condition: WaitCondition): Boolean = false
@@ -47,7 +54,8 @@ internal abstract class KernelObject {
  * ID は 1 から順に割り当てる（使い終わった ID はすぐには使い回さない）。表は最初に使うときに作る。
  */
 internal class ObjectTable {
-    private class Entry(val obj: KernelObject) {
+    /** @property pathBytes [KernelObject.pathBytes] の控え。返す量にも写しにもこれを使い、数え直さない（カーネルロックを長く持たないため） */
+    private class Entry(val obj: KernelObject, val pathBytes: Long = obj.pathBytes) {
         var refCount: Int = 1
 
         /** [counts] の添字。外すときに求め直さないよう、入れるときに決める */
@@ -58,6 +66,10 @@ internal class ObjectTable {
 
     /** [ObjectQuota] ごとの、表にある数（中身から数え直せるので保存しない。#1290） */
     private val counts = IntArray(ObjectQuota.entries.size)
+
+    /** 表にあるオブジェクトが持つパスの重さの合計（バイト。[counts] と同じく保存せず、中身から数え直す。#1396） */
+    var pathBytes: Long = 0
+        private set
 
     /** 全項目を見る操作が触った項目の数の合計（テスト用の数え口。#1290） */
     var visited: Long = 0
@@ -77,6 +89,12 @@ internal class ObjectTable {
     fun hasRoom(quota: ObjectQuota): Boolean = quota.perMachine == null || count(quota) < quota.perMachine
 
     /**
+     * 重さ [bytes] のパスを、あと 1 つ持てるか（1 台の合計は [MachineLimits.OPEN_PATH_BYTES] まで。#1396）。
+     * ゲストが開く所が、開く前に確かめる。[add] はパスの重さを数えるだけで断らない（起動・復元・子の preopen を止めないため）
+     */
+    fun hasPathRoom(bytes: Long): Boolean = pathBytes + bytes <= MachineLimits.OPEN_PATH_BYTES
+
+    /**
      * ID を割り当てて表に足す。参照カウントは 1。1 台の数の上限（[ObjectQuota.perMachine]）に届いていれば [ResourceLimitException]
      * （ゲストに errno を返す所は、何かを作る前に [hasRoom] で確かめる）
      */
@@ -92,6 +110,7 @@ internal class ObjectTable {
         val entry = Entry(obj)
         map[id] = entry
         counts[entry.slot]++
+        pathBytes += entry.pathBytes
         return id
     }
 
@@ -122,6 +141,7 @@ internal class ObjectTable {
         sink.wakeObject(id)
         map!!.remove(id)
         counts[e.slot]--
+        pathBytes -= e.pathBytes
         e.obj.releaseReferences(this, sink)
     }
 
@@ -137,16 +157,17 @@ internal class ObjectTable {
             val obj = e.obj.copyForSnapshot()
             check(obj !== e.obj && obj.id == 0) { "copyForSnapshot は新しい実体を返す（${e.obj::class.simpleName}）" }
             obj.id = id
-            map[id] = Entry(obj).also { it.refCount = e.refCount }
+            map[id] = Entry(obj, e.pathBytes).also { it.refCount = e.refCount }
         }
         copy.entries = map
         counts.copyInto(copy.counts)
+        copy.pathBytes = pathBytes
         return copy
     }
 
     /**
      * 読んだ保存データから表を組み立てる（#82。戻すのは #85）。[objects] は ID → (実体, 参照の数)。実体の ID は 0 であること。
-     * 数が上限を超えていても断らない（減るまで、新しく足すものだけを断る。#1290）
+     * 数やパスの重さが上限を超えていても断らない（減るまで、新しく足すものだけを断る。#1290・#1396）
      */
     fun restoreFrom(nextObjectId: Int, objects: Map<Int, Pair<KernelObject, Int>>) {
         check(entries.isNullOrEmpty()) { "空の表にだけ戻す" }
@@ -176,7 +197,11 @@ internal class ObjectTable {
 
     private fun recount() {
         counts.fill(0)
-        entries?.values?.forEach { counts[it.slot]++ }
+        pathBytes = 0
+        entries?.values?.forEach {
+            counts[it.slot]++
+            pathBytes += it.pathBytes
+        }
     }
 
     /** ID → 参照の数を ID の順に渡す（保存の書き出し用） */

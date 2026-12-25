@@ -37,8 +37,11 @@ internal enum class ObjectQuota(
     /** 1 台のイベントキューの数 */
     EVENT_QUEUES(null, "MachineConfig.maxEventQueues"),
 
-    /** 1 プロセスの、待たずに積んだデバイスの呼び出し */
-    DEVICE_CALLS(null, "DeviceLimits.MAX_PENDING_CALLS"),
+    /**
+     * 待たずに積んだデバイスの呼び出し。1 プロセスと 1 台の両方に上限がある（#1396）。[perMachine] に書かないのは、
+     * [ObjectTable.add] で断ると、上限と関係なく通す `invoke` の待ちまで断るため
+     */
+    DEVICE_CALLS(null, "DeviceLimits.MAX_PENDING_CALLS・DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE"),
 
     /** 1 台に 1 つのコンソール */
     CONSOLE(null, "Machine"),

@@ -34,6 +34,7 @@ import pro.ikili.kibicomputers.core.kernel.fd.StdioSource
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSpec
 import pro.ikili.kibicomputers.core.kernel.obj.HandleEntry
 import pro.ikili.kibicomputers.core.kernel.obj.HandleRights
+import pro.ikili.kibicomputers.core.kernel.obj.ObjectQuota
 import pro.ikili.kibicomputers.core.kernel.process.DEFAULT_HANDLE_LIMIT
 import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
 import pro.ikili.kibicomputers.core.kernel.process.KillResult
@@ -2713,9 +2714,11 @@ public class Machine private constructor(
     /**
      * プロセス [pid] に、待たずに積むデバイスの呼び出し（[PendingDeviceCall]、[state]）を作って fd 表に入れ、fd とオブジェクトを返す
      * （読む権利だけ）。カーネルロックの中で呼ぶ。実行に回すのは、ロックを放してから [dispatchPendingDeviceCall] で行う。
-     * [countTowardLimit] なら、そのプロセスの `pending-call` が [DeviceLimits.MAX_PENDING_CALLS] 個あるときに `AGAIN`
-     * （`false` は p1 の待機点型の `invoke` が結果を待つ間に持つもの。1プロセスに同時に1つしかないので数えない。#77、ADR 0077）。
-     * 上限は fd 表と p2 のハンドル（[Process.hostResources]）の分を合わせて数える（#685）。
+     * [countTowardLimit] なら、そのプロセスの `pending-call` が [DeviceLimits.MAX_PENDING_CALLS] 個あるときと、1 台の合計が
+     * [DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE] 個あるとき（#1396）に `AGAIN`
+     * （`false` は p1 の待機点型の `invoke` が結果を待つ間に持つもの。1プロセスに同時に1つしかないので断らず、1 プロセスの数にも数えない。
+     * #77、ADR 0077。1 台の合計は、表にあるものをすべて数えるので、この分も入る）。
+     * 1 プロセスの数は fd 表と p2 のハンドル（[Process.hostResources]）の分を合わせて数える（#685）。
      * 置き場 [place]（`null` なら fd 表）が満杯なら `MFILE`
      */
     @Throws(FsException::class)
@@ -2733,6 +2736,9 @@ public class Machine private constructor(
             process.hostResources.forEach { _, e -> if (e.objectId != 0 && kernel.objects[e.objectId] is PendingDeviceCall) open++ }
             if (open >= DeviceLimits.MAX_PENDING_CALLS) {
                 fsError(Errno.AGAIN, "待たずに積んだデバイスの呼び出しは ${DeviceLimits.MAX_PENDING_CALLS} 個まで")
+            }
+            if (kernel.objects.count(ObjectQuota.DEVICE_CALLS) >= DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE) {
+                fsError(Errno.AGAIN, "待たずに積んだデバイスの呼び出しは、1 台で ${DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE} 個まで")
             }
         }
         val obj = PendingDeviceCall(state)
@@ -4744,6 +4750,9 @@ internal object MachineLimits {
      * 1 回の保存で書くモジュールの量になる
      */
     internal const val MAX_LIVE_MODULE_BYTES: Long = 32L * 1024 * 1024
+
+    /** 1 台で開いているファイルのパスの重さ（[OpenFile.pathCost]）の合計の上限（バイト。#1396。仮の値。確定は #251） */
+    internal const val OPEN_PATH_BYTES: Long = 8L * 1024 * 1024
 
     /** コンソールの TTY の入力の上限（読める入力＋編集中の行。仮の値。確定は #251） */
     internal const val CONSOLE_INPUT_BYTES: Int = 4 * 1024

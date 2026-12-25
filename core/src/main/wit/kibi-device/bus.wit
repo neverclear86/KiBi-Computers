@@ -18,7 +18,7 @@ interface bus {
         methods: func() -> list<method-info>;
         /// 呼んで、結果まで待つ
         invoke: func(method: string, args: list<value>) -> result<list<value>, call-error>;
-        /// 待たずに積む（1プロセス 16 個まで。超えたら kernel(again)）
+        /// 待たずに積む（1プロセス 16 個、1 台の合計で 64 個まで。どちらも超えたら kernel(again)）
         start: func(method: string, args: list<value>) -> result<pending-call, call-error>;
     }
 
