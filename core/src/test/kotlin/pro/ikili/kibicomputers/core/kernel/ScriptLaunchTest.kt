@@ -165,6 +165,9 @@ class ScriptLaunchTest {
         val cases = listOf(
             "missing" to (command("""(import "env" "foo" (func))""") to "import env.foo is not available on this computer"),
             "global" to (command("""(import "env" "x" (global i32))""") to "import env.x is not available on this computer"),
+            // 予約した名前は、燃料の挿入（fuel）と待機点への変換（async_push）が別々に断る
+            "fuelname" to (command("""(import "kibi" "fuel" (func))""") to "import kibi.fuel is not available on this computer"),
+            "waitname" to (command("""(import "kibi" "async_push" (func))""") to "import kibi.async_push is not available on this computer"),
             // 端末の制御の文字（ESC・BEL）は消す
             "control" to (command("""(import "env" "a\1b[31m\07b" (func))""") to "import env.a[31mb is not available on this computer"),
             "newer" to (
