@@ -187,24 +187,23 @@ internal class FuelWakeFailureTest {
             val p = Spin(h, m, ProcessKind.BLOCKING)
             h.scheduler.tick()
             val grants = p.startWaiting(h)
-            val armed = AtomicBoolean(true)
+            val failTick = h.scheduler.now + 1
             val threwOutsideDispatcher = AtomicBoolean(false)
-            // 外すまで、p はどのスレッドからも起こせない（ディスパッチャーに先に起こされると、返すときに待ち手がいない）
+            // 次の tick の間、p はどのスレッドからも起こせない（ディスパッチャーに先に起こされると、返すときに待ち手がいない）。
+            // ディスパッチャーが見直す時期と回数は決まらないので、失敗の数では待たず、投げるのをやめる時も tick の番号で決める
             h.scheduler.hooks.duringFuelWake = { _, pid, queued ->
-                if (armed.get() && pid == p.rt.pid && !queued) {
+                if (h.scheduler.now <= failTick && pid == p.rt.pid && !queued) {
                     if (Thread.currentThread() !== h.scheduler.dispatcher.thread) threwOutsideDispatcher.set(true)
                     throw OutOfMemoryError("test")
                 }
             }
             h.scheduler.tick()
-            eventuallyEquals(1L) { h.scheduler.dispatcher.failures.get() }
             // 燃料を少しだけ使って終わるプロセス。残りを返すときに p を起こしに行く
             val module = FakeModule.builder().fuelMetered().export("run", VOID) { ctx, _ -> ctx.step(1); LongArray(0) }.build()
             val other = m.spawnRt(h.program(module), runDriver())
             eventuallyLocked(m, { "終わらない: ${other.process.state}" }) { other.process.state.isTerminal }
             assertEquals(ProcessState.EXITED, m.lock.withLockValue { other.process.state }, "${other.lastError}")
             assertTrue(threwOutsideDispatcher.get(), "返すプロセスが起こしていない")
-            armed.set(false)
             h.scheduler.tick()
             p.awaitWaiting(grants + 1)
             m.stop()
