@@ -424,7 +424,7 @@
 
 | マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
 | --- | --- | --- | --- | --- |
-| S05×E23（成功） | 表に入れ、RUNNING、`restored` イベント（ADR 0087）、RESTORED を積む → S07 | — | — | `Machine.completeRestore`・`installRestoredLocked` |
+| S05×E23（成功） | 表に入れ、RUNNING、`restored` イベント（ADR 0087）、RESTORED を積み、写しの TTY に残っていた出力があればその後に配る → S07 | — | — | `Machine.completeRestore`・`installRestoredLocked` |
 | S05×E23（失敗） | CRASHED にし、知らせは送らない。作ったものは B が外で `discard`。半端な表は巻き戻さない（#671・#696）→ S12 | 知らせが届いたときに偽 | 以後は `Declined` | `Machine.completeRestore`・`endUnadoptedRestoredProcessesLocked` |
 | S05×E23（取り消し済み） | 表に入れない（`false`） | — | — | `Machine.completeRestore` |
 

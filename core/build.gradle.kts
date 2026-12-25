@@ -153,6 +153,8 @@ val heavyTestClassSeconds = mapOf(
     "wasi.p1.WasiTestsuiteTest" to 5,
     // #1283 で足したクラス。これも手元の Windows で単独で回した秒数
     "persist.SaveCrashEnumerationTest" to 13,
+    // #1286 で足したクラス。これも手元の Windows で単独で回した秒数
+    "kernel.ShellSwapTest" to 15,
 ).mapKeys { "pro.ikili.kibicomputers.core.${it.key}" }
 
 // -Pkibi.test.shard=k/N（1 ≤ k ≤ N）。書式の誤りは構成の段階で落とす（黙って全部や 0 件を回さない）
@@ -248,10 +250,16 @@ fun Test.coreTestDefaults(classFilter: (FileTreeElement) -> Boolean = { true }) 
     // スレッドダンプの全文の置き場所（#927。ThreadDumpOnTimeout）。作業ディレクトリ（core/）からの相対で渡す（絶対パスはタスクの入力になり、
     // worktree・CI ごとにキャッシュのキーが変わるため）。CI の組どうしで名前が重ならないよう、組をディレクトリに入れる。
     // CI は core/build/thread-dumps/** を artifact に載せる。前の起動のダンプが残らないよう、走る前に消す（出力には宣言しない）
-    val threadDumpDir = "build/thread-dumps/$name" + (testShard?.let { "-shard-${it.first}of${it.second}" } ?: "")
+    val shardedName = name + (testShard?.let { "-shard-${it.first}of${it.second}" } ?: "")
+    val threadDumpDir = "build/thread-dumps/$shardedName"
     systemProperty("kibi.test.threadDumpDir", threadDumpDir)
-    val threadDumpDirFile = layout.projectDirectory.dir(threadDumpDir).asFile
-    doFirst { threadDumpDirFile.deleteRecursively() }
+    // 台を入れ替えるテスト（ShellSwapTest。#1286）が落ちたときの、種・位置・世代のファイルの置き場所。渡し方・消し方はスレッドダンプと同じ
+    val machineSwapDir = "build/machine-swap/$shardedName"
+    systemProperty("kibi.test.machineSwapDir", machineSwapDir)
+    val failureDirs = listOf(threadDumpDir, machineSwapDir).map { layout.projectDirectory.dir(it).asFile }
+    doFirst { failureDirs.forEach { it.deleteRecursively() } }
+    // 入れ替える位置の種と、種を進めて繰り返す回数（#1286。例: `-Pkibi.machineSwap.rounds=20`。ふつうは渡さない）
+    for (name in listOf("kibi.machineSwap.seed", "kibi.machineSwap.rounds")) providers.gradleProperty(name).orNull?.let { systemProperty(name, it) }
     // システムコール仕様書（#79）が実装と WIT からずれていないことを確かめる SyscallDocTest が読むファイル。
     // 入力に宣言しないと、文書だけを変えた変更では :core:test が UP-TO-DATE かビルドキャッシュからの復元になり、テストが走らない
     inputs.dir(rootProject.layout.projectDirectory.dir("docs/syscalls")).withPathSensitivity(PathSensitivity.RELATIVE).withPropertyName("syscallDocs")

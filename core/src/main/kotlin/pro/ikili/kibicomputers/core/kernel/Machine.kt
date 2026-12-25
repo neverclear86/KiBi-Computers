@@ -1551,6 +1551,9 @@ public class Machine private constructor(
         // 前段で開けずに表から落としたマウントを知らせる（#56。保存したときの位置で1回だけ。失敗・取り消し・冷えた起動では出さない）
         for ((diskId, point) in prepared.droppedDisks) postDiskEventLocked(DiskEvents.REMOVED, diskId, point)
         postRestoreFinishedLocked(RestoreOutcome.RESTORED, null)
+        // 写しの TTY に残っていた出力を配る印を付け直す（印は写しに入らない。#1286）。付けないと、次に誰かが書くまで画面に出ず、
+        // TTY が満杯で書き込みを待つプロセスは起きない。受け手（画面をつなぐ）より後ろに並べる
+        if (((kernel.objects[kernel.consoleTtyId] as? Tty)?.outputAvailable ?: 0) > 0) markConsoleDirty()
         // 写しの中で殺したプロセスを知らせる（#86、ADR 0086）。受け手（画面をつなぐ）より後ろに並べるので、つないだ画面に出る
         noticeKilledOnSaveLocked(prepared.killedPids)
         true
