@@ -59,7 +59,7 @@ import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.runtime.endive.WrittenPagesMemory
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -82,13 +82,13 @@ class MachineRestoreTest {
 
     /** 終わりの知らせの記録 */
     private class Finished {
-        val outcomes: MutableList<Triple<Machine, RestoreOutcome, ColdBootCause?>> = Collections.synchronizedList(ArrayList())
+        val outcomes: MutableList<Triple<Machine, RestoreOutcome, ColdBootCause?>> = CopyOnWriteArrayList()
 
         @Volatile
         var onFinished: ((Machine, RestoreOutcome) -> Unit)? = null
 
         /** 受け手の中で失敗した確かめ（受け手の例外はマシンが捨てるので、ここに取っておく） */
-        val errors: MutableList<Throwable> = Collections.synchronizedList(ArrayList())
+        val errors: MutableList<Throwable> = CopyOnWriteArrayList()
 
         val listener = RestoreListener { m, outcome, cause ->
             try {
@@ -116,6 +116,7 @@ class MachineRestoreTest {
         store: MachineSaveStore,
         root: TestMemoryFileSystem,
         tmpBytes: Int = 0,
+        args: List<String> = emptyList(),
         beforeSave: (Machine) -> Unit = {},
     ): Saved {
         // 戻すマシンには、新しい空のファイルシステムを渡す（閉じたマシンの根は使わない）
@@ -137,7 +138,7 @@ class MachineRestoreTest {
             ByteStream(4096).also { m.kernel.objects.add(it) }.id to ByteStream(64 * 1024).also { m.kernel.objects.add(it) }.id
         }
         val stdio = StdioSpec(StdioSource.Object(input, HandleRights.READ), StdioSource.Object(output, HandleRights.WRITE), StdioSource.Closed)
-        val pid = m.exec("/bin/prompt", KernelDrivers.DEFAULT, SpawnOptions(args = listOf("prompt"), stdio = stdio))
+        val pid = m.exec("/bin/prompt", KernelDrivers.DEFAULT, SpawnOptions(args = listOf("prompt") + args, stdio = stdio))
         m.lock.withLockValue { m.kernel.initPid = pid }
         eventually(60_000, "入力を待たない") {
             h.scheduler.tick()
@@ -894,6 +895,89 @@ class MachineRestoreTest {
         }
     }
 
+    /** 退避の配列がRAM に数えない大きさ（512 個）より伸びる深さで待つ（#1279） */
+    private val deep = listOf("deep", "300")
+
+    @Test
+    fun `退避した値の配列の分も戻した台のRAMに数え、戻せなくても捨てても返す`() = timeout(limit) {
+        val ram = HashMap<Boolean, Long>()
+        for (args in listOf(emptyList(), deep)) {
+            val store = MachineSaveStore(dir.resolve("s${args.size}"), MachineIdIndex(), "test")
+            Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+                val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem(), args = args)
+                assertEquals(0L, h.scheduler.memoryAccount.usedBytes)
+                val m = h.machine(fuelPerTick = 10_000_000)
+                val finished = Finished()
+                // 1 回目は後段の手前で取り消す（discard）、2 回目は戻す
+                h.scheduler.hooks.beforeRestoreInstall = { it.stop() }
+                assertTrue(m.restore(request(saved, store, finished)))
+                eventually(60_000, "取り消しが終わらない") {
+                    h.scheduler.tick()
+                    finished.outcomes.isNotEmpty() && h.scheduler.memoryAccount.usedBytes == 0L
+                }
+                assertEquals(RestoreOutcome.CANCELLED, finished.outcomes.single().second)
+                h.scheduler.hooks.beforeRestoreInstall = null
+                val m2 = h.machine(fuelPerTick = 10_000_000)
+                val finished2 = Finished()
+                assertTrue(m2.restore(request(saved, store, finished2)))
+                eventually(60_000, "復元が終わらない") {
+                    h.scheduler.tick()
+                    finished2.outcomes.isNotEmpty()
+                }
+                assertEquals(RestoreOutcome.RESTORED, finished2.outcomes.single().second)
+                ram[args.isEmpty()] = m2.rt(saved.pid).memory.usedBytes
+                m2.close()
+                m.close()
+                assertEquals(0L, h.scheduler.memoryAccount.usedBytes, "RAM の勘定が残った")
+            }
+        }
+        assertTrue(ram.getValue(false) - ram.getValue(true) >= (2048 - 512) * 8L, "$ram")
+    }
+
+    @Test
+    fun `作り直しに失敗したら、数えた退避の配列の分を返す`() = timeout(limit) {
+        for (runtime in listOf(LinkFailingRestoreRuntime(EndiveRuntime()), TableRefusingRestoreRuntime(EndiveRuntime()))) {
+            val store = MachineSaveStore(dir.resolve(runtime.javaClass.simpleName), MachineIdIndex(), "test")
+            Harness(execRuntime = runtime, moduleStore = MemoryModuleStore()).use { h ->
+                val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem(), args = deep)
+                val m = h.machine(fuelPerTick = 10_000_000)
+                val finished = Finished()
+                assertTrue(m.restore(request(saved, store, finished)))
+                eventually(60_000, "知らせが来ない") {
+                    h.scheduler.tick()
+                    finished.outcomes.isNotEmpty()
+                }
+                assertEquals(RestoreOutcome.COLD_BOOT, finished.outcomes.single().second)
+                m.close()
+                assertEquals(0L, h.scheduler.memoryAccount.usedBytes, "RAM の勘定が残った")
+            }
+        }
+    }
+
+    @Test
+    fun `退避した値の配列をRAMに数えられなければNO_MEMORY`() = timeout(limit) {
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val config = SchedulerConfig.builder().maxConcurrentMachines(4).maxBlockingProcesses(64).totalMemoryBytes(256L * 1024 * 1024).build()
+        Harness(config, execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+            val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem(), args = deep)
+            val total = h.scheduler.memoryAccount
+            // 配列が 512 → 1,024 個に伸びる分だけ残す（作り直しは、値を戻してからインスタンスを作る）
+            val filler = total.limitBytes - total.usedBytes - 512 * 8
+            assertTrue(total.tryReserveBytes(filler))
+            val m = h.machine(fuelPerTick = 10_000_000)
+            val finished = Finished()
+            assertTrue(m.restore(request(saved, store, finished)))
+            eventually(60_000, "知らせが来ない") {
+                h.scheduler.tick()
+                finished.outcomes.isNotEmpty()
+            }
+            assertEquals(ColdBootCause.NO_MEMORY, finished.outcomes.single().third)
+            m.close()
+            assertEquals(filler, total.usedBytes)
+            total.releaseBytes(filler)
+        }
+    }
+
     @Test
     fun `区画の表の増えた分を断られてインスタンスを作り直せなければNO_MEMORY`() = timeout(limit) {
         val store = MachineSaveStore(dir, MachineIdIndex(), "test")
@@ -1111,7 +1195,7 @@ class MachineRestoreTest {
     /** 戻したマシンで電源の求めを確かめる接続層（#306）。再起動の求めでは、既定の実装（`boot(lastBootConfig)`）に任せる */
     private class PowerHost : MachineHost {
         val reboots = AtomicInteger()
-        val failures: MutableList<BootFailure> = Collections.synchronizedList(ArrayList())
+        val failures: MutableList<BootFailure> = CopyOnWriteArrayList()
 
         /** 再起動の求めを受けたときの [Machine.lastBootConfig] */
         @Volatile

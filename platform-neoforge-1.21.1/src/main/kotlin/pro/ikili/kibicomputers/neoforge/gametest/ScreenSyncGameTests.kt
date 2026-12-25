@@ -54,9 +54,11 @@ object ScreenSyncGameTests {
     private const val STOP = ScreenWatchers.DEFAULT_START_DISTANCE + ScreenWatchers.DEFAULT_HYSTERESIS
 
     /** 偽物のプレイヤーには本物のパケットを送れないので、送ったものを受け取る「クライアント」に渡す。 */
+    // 順の検査の例外: 復活したプレイヤーは古いプレイヤーと同じ entity の ID（equals が真）なので、同一性で引く。辿らない（get・put・remove だけ）
     private val clients: MutableMap<ServerPlayer, FakeClient> = Collections.synchronizedMap(IdentityHashMap())
 
     /** 1人で複数の画面を受け取るテストの「クライアント」。[clients] より先に見る。 */
+    // 順の検査の例外: [clients] と同じ
     private val multiClients: MutableMap<ServerPlayer, List<FakeClient>> = Collections.synchronizedMap(IdentityHashMap())
 
     private val CAPTURE = ScreenSync.Transport { player, payload ->

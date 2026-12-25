@@ -17,7 +17,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.kernel.withLockValue
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /** fd を通した TTY の操作（#60） */
@@ -32,7 +32,7 @@ class TtyControlTest {
     fun `TTYのfdでモード・大きさ・世代・前のプロセスを読み書きでき、ほかはNOTTY、閉じたfdはBADF`() = timeout(Duration.ofSeconds(30)) {
         Harness().use { h ->
             val m = h.machine()
-            val results = Collections.synchronizedList(ArrayList<Any?>())
+            val results = CopyOnWriteArrayList<Any?>()
             val pid = m.spawnTest(h.program(emptyModule()), TestDriver(ProcessKind.BLOCKING) { ctx: ProcessContext ->
                 val streamFd = ctx.withKernelLock {
                     FdTable(ctx.kernel.processes[ctx.pid]!!, ctx.kernel.objects, ctx.wakeSink).open(ByteStream(8))

@@ -23,7 +23,7 @@ import pro.ikili.kibicomputers.core.runtime.FakeModule
 import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
 import pro.ikili.kibicomputers.core.runtime.WasmMemory
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
@@ -58,7 +58,7 @@ class WasiP1BasicTest {
     }
 
     private fun runToEnd(h: Harness, m: Machine, module: FakeModule, options: SpawnOptions = SpawnOptions(), body: (WasmMemory, Call) -> Unit) {
-        val errors = Collections.synchronizedList(ArrayList<Throwable>())
+        val errors = CopyOnWriteArrayList<Throwable>()
         val driver = TestDriver(ProcessKind.BLOCKING, onConfigure = { ctx, b -> WasiP1.register(ctx, b, module, true) }) { ctx ->
             try {
                 body(ctx.instance.memory!!, Call { name, args -> ctx.instance.call(name, *args)[0].toInt() })

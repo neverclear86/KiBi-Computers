@@ -102,6 +102,8 @@ val serialTestClasses: Set<String> = (
         "pro.ikili.kibicomputers.core.kernel.LuaParallelScaleTest",
         // シェルの深い入れ子が、ワーカーのスタック（5 MiB）の残りに頼る（#1266）。JIT のコンパイルが遅れるとフレームが大きいまま深く潜る
         "pro.ikili.kibicomputers.core.kernel.ShellTest",
+        // 読み込んだばかりの深い再帰が、ワーカーのスタックに収まることに頼る（#1279）。同じく JIT が遅れると落ちる
+        "pro.ikili.kibicomputers.core.kernel.AsyncRewindCostTest",
         // 入れ子の JUnit の @Timeout(300 ms) の中で、持ち主のロックを待つスレッドが park してからダンプを撮るのを確かめる（#927）
         "pro.ikili.kibicomputers.core.testing.ThreadDumpOnTimeoutTest",
     )
@@ -308,9 +310,22 @@ val testSerial = tasks.register<Test>("testSerial") {
     }
 }
 
+// テストの書き方の検査（#1376）のクラス。直列の組ではないので :core:test だけが回す。名前を変えたら下の check で落ちる
+val testOrderRulesClass = "pro.ikili.kibicomputers.core.testing.TestOrderRulesTest"
+check(file("src/test/kotlin/${testOrderRulesClass.replace('.', '/')}.kt").isFile) { "検査のクラスがない: $testOrderRulesClass" }
+
 tasks.test {
     val testTask = this
     coreTestDefaults { testTask.cliTestPatterns().isNotEmpty() || !isSerialClass(it) }
+    // TestOrderRulesTest が読む接続層の GameTest のソース（検査の側の選び方と同じ形にする）。入力に宣言しないと、GameTest だけの
+    // 変更では検査が走らない。製品のコードの変更や、検査を回さない組では core のテストを回し直さないように、ここに絞る
+    if (testShard?.let { (k, n) -> shardOfClass(testOrderRulesClass, n) == k - 1 } != false) {
+        inputs.files(
+            fileTree(rootProject.layout.projectDirectory) {
+                for (ext in listOf("kt", "java")) include("platform-*/src/**/gametest/**/*.$ext", "platform-*/src/**/*GameTest*.$ext")
+            },
+        ).withPathSensitivity(PathSensitivity.RELATIVE).withPropertyName("gameTestSources")
+    }
     maxParallelForks = testForks
     finalizedBy(testSerial)
 }

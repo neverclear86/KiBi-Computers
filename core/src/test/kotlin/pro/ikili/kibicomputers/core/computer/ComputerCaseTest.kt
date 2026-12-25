@@ -47,8 +47,8 @@ import pro.ikili.kibicomputers.core.kernel.boot.BootVolumeOpener
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import java.nio.file.Path
-import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -58,7 +58,7 @@ import kotlin.concurrent.withLock
 @Timeout(10, unit = TimeUnit.MINUTES) // 止まったときの保険（合否の基準ではない。#916）
 class ComputerCaseTest {
     /** マネージャーのエラーの出し先に出たもの（#698） */
-    private val managerErrors: MutableList<Pair<String, Throwable>> = Collections.synchronizedList(ArrayList())
+    private val managerErrors: MutableList<Pair<String, Throwable>> = CopyOnWriteArrayList()
     private val manager = MachineManager<String>(
         SchedulerConfig.builder().maxConcurrentMachines(1).build(),
         MachineErrorListener { message, error -> managerErrors += message to error },
@@ -763,7 +763,7 @@ class ComputerCaseTest {
 
     /** 状態の変化を記録する（ケースの events） */
     private class States : MachineHost {
-        val states: MutableList<MachineState> = Collections.synchronizedList(ArrayList())
+        val states: MutableList<MachineState> = CopyOnWriteArrayList()
         val reboots = AtomicInteger()
 
         override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) {
@@ -778,9 +778,9 @@ class ComputerCaseTest {
 
     /** 起動の失敗の中継を記録する（ケースの events）。届いたときのケースのマシンも覚える */
     private class BootFailures(private val case: () -> ComputerCase<String>) : MachineHost {
-        val failures: MutableList<BootFailure> = Collections.synchronizedList(ArrayList())
-        val machineAtFailure: MutableList<Machine?> = Collections.synchronizedList(ArrayList())
-        val statusAtFailure: MutableList<ComputerStatus> = Collections.synchronizedList(ArrayList())
+        val failures: MutableList<BootFailure> = CopyOnWriteArrayList()
+        val machineAtFailure: MutableList<Machine?> = CopyOnWriteArrayList()
+        val statusAtFailure: MutableList<ComputerStatus> = CopyOnWriteArrayList()
 
         override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) = Unit
 

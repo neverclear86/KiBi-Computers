@@ -11,6 +11,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import java.time.Duration
+import java.util.concurrent.CopyOnWriteArrayList
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
@@ -25,7 +26,7 @@ class InitTest {
         private val partial = StringBuilder()
 
         /** 書き終わった行と、その行が届いた時刻（System.nanoTime） */
-        val timed: MutableList<Pair<String, Long>> = java.util.Collections.synchronizedList(mutableListOf())
+        val timed: MutableList<Pair<String, Long>> = CopyOnWriteArrayList()
 
         override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) = Unit
 
@@ -52,7 +53,7 @@ class InitTest {
          * 改行まで届いた行だけ（[timed] と同じ一覧）。書きかけの最後の行は含めない。
          * [boot] の until はこれで判定する: 書きかけの行で成立すると、stop の後にその行の残りが届かず、返す一覧から落ちる（#1006）
          */
-        fun completedLines(): List<String> = synchronized(timed) { timed.map { it.first } }
+        fun completedLines(): List<String> = timed.map { it.first }
     }
 
     private val image: ImageFileSystem by lazy { requireNotNull(ImageFileSystem.bundled("os")) { "os.zip がリソースにない" } }
@@ -118,7 +119,7 @@ class InitTest {
                 m.state == MachineState.STOPPED
             }
             m.awaitTerminationOrFail()
-            synchronized(host.timed) { host.timed.toList() }
+            host.timed.toList()
         }
     }
 

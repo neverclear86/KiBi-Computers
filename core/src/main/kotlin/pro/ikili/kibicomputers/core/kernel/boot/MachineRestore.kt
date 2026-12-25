@@ -89,6 +89,8 @@ internal class PreparedRestore(
             closeQuietly(instance)
             // 使用中のプログラムの勘定（#1164）。表に入れ終えたものも重ねて呼んでよい（1 回だけ返る）
             rt.machine.runner.releaseRetainedCode(rt)
+            // 退避の配列の分（#1279）。同じく重ねて呼んでよい
+            rt.releaseAsyncStackBytes()
         }
         for (fs in fileSystems.values) retireQuietly(fs)
     }

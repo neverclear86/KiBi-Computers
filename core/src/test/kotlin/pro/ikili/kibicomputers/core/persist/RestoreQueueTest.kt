@@ -10,8 +10,8 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
-import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.logging.Handler
 import java.util.logging.Level
@@ -326,7 +326,7 @@ class RestoreQueueTest {
         // JUL のロガーは弱参照で持たれるので、ここで持ったままにする
         private val logger: Logger = Logger.getLogger("kibicomputers.persist")
         private val oldLevel: Level? = logger.level
-        val records: MutableList<LogRecord> = Collections.synchronizedList(ArrayList())
+        val records: MutableList<LogRecord> = CopyOnWriteArrayList()
         private val handler = object : Handler() {
             override fun publish(record: LogRecord) {
                 records += record

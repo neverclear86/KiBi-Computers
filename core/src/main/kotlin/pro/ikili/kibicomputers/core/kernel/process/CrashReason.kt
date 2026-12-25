@@ -23,6 +23,7 @@ internal fun crashReason(t: Throwable): String = when (t) {
     is ResourceLimitException -> "resource limit exceeded"
     is ThreadHoldRefusedException -> "too many busy threads (${t.refusal.stage.label} limit ${t.refusal.limit})"
     is ProcessKilledException -> "killed"
+    is AsyncStackOverflowException -> "call stack too deep to suspend"
     is StackOverflowError -> trapReason(WasmTrapKind.STACK_OVERFLOW)
     is OutOfMemoryError -> "out of host memory"
     else -> "internal error (${t.javaClass.simpleName.ifEmpty { t.javaClass.name }})"

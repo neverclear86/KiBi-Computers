@@ -35,7 +35,7 @@ import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1Driver
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
@@ -338,6 +338,7 @@ class AsyncP1Test {
             s.tickUntil("終わらない") { s.m.stateOf(s.pid).isTerminal }
             assertEquals(ProcessState.CRASHED, s.m.stateOf(s.pid))
             assertTrue(s.rt.lastError is AsyncStackOverflowException, "${s.rt.lastError}")
+            assertEquals("call stack too deep to suspend", s.rt.crashReason)
         }
     }
 
@@ -426,7 +427,7 @@ class AsyncP1Test {
     fun `initが変換できない作りなら起動に失敗し、コンソールに理由を出す`() = timeout(limit) {
         Harness(execRuntime = EndiveRuntime()).use { h ->
             val console = StringBuffer()
-            val failures = Collections.synchronizedList(ArrayList<BootFailure>())
+            val failures = CopyOnWriteArrayList<BootFailure>()
             val host = object : MachineHost {
                 override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) {}
 
@@ -642,7 +643,7 @@ class AsyncP1Test {
                 }
             }
             val r = h.machine(fuelPerTick = 10_000_000, host = host)
-            val outcomes = Collections.synchronizedList(ArrayList<pro.ikili.kibicomputers.core.persist.RestoreOutcome>())
+            val outcomes = CopyOnWriteArrayList<pro.ikili.kibicomputers.core.persist.RestoreOutcome>()
             val request = pro.ikili.kibicomputers.core.persist.RestoreRequest(
                 pro.ikili.kibicomputers.core.persist.RestoreSource(store, written.identity.id, written.identity.generation),
                 BootConfig.builder().addBootDisk("none").build(),

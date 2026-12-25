@@ -45,8 +45,8 @@ import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
@@ -73,7 +73,7 @@ class RestoreVersionTest {
     private fun bootConfig(): BootConfig = BootConfig.builder().addBootDisk("none").build()
 
     private class Finished {
-        val outcomes: MutableList<Pair<RestoreOutcome, ColdBootCause?>> = Collections.synchronizedList(ArrayList())
+        val outcomes: MutableList<Pair<RestoreOutcome, ColdBootCause?>> = CopyOnWriteArrayList()
         val listener = RestoreListener { _, outcome, cause -> outcomes += outcome to cause }
     }
 

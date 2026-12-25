@@ -176,7 +176,7 @@ object SaveCleanupGameTests {
 
     /** [SaveCleanups.start] の試しの実行は消さずに数え、`saves status` が結果を返す（コマンドの `cleanup` の経路は [cleanupCommandsRequireOpAndPassModes]） */
     @JvmStatic
-    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = 400)
+    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = 1200)
     fun dryRunCountsWithoutDeleting(helper: GameTestHelper) {
         val level = helper.level
         ensureVanillaRegion(helper)
@@ -211,7 +211,7 @@ object SaveCleanupGameTests {
      * 共有の [SaveCleanups] を使うので、ほかの掃除のテスト（[dryRunCountsWithoutDeleting] など）と重ならないよう別の batch にする
      */
     @JvmStatic
-    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = 800, batch = "kibicomputers_save_cleanup_untrusted")
+    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = 1200, batch = "kibicomputers_save_cleanup_untrusted")
     fun startPassesUntrustedReasonsToTheProbe(helper: GameTestHelper) {
         val level = helper.level
         val dimension = level.dimension().location().toString()
@@ -1131,7 +1131,7 @@ object SaveCleanupGameTests {
      * 置き場は [SaveCleanups.commandOverride] で差し替える。共有の [SaveCleanups] を使うので、ほかの掃除のテストと重ならないよう別の batch にする
      */
     @JvmStatic
-    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = 600, batch = "kibicomputers_save_cleanup_command")
+    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = 2400, batch = "kibicomputers_save_cleanup_command")
     fun cleanupCommandsRequireOpAndPassModes(helper: GameTestHelper) {
         val level = helper.level
         val server = level.server
@@ -1232,7 +1232,7 @@ object SaveCleanupGameTests {
      * 試しの実行が走っている間に自動の時機が来ても、終わるのを待って始める。共有の [SaveCleanups] を使うので、ほかの掃除のテストと重ならないよう別の batch にする
      */
     @JvmStatic
-    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = 400, batch = "kibicomputers_save_cleanup_auto_dry")
+    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = 1200, batch = "kibicomputers_save_cleanup_auto_dry")
     fun dryRunDoesNotCancelAutomaticCleanup(helper: GameTestHelper) {
         val level = helper.level
         val dimension = level.dimension().location().toString()

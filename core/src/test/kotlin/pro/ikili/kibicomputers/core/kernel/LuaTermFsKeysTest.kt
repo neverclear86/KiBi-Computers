@@ -641,13 +641,22 @@ class LuaTermFsKeysTest {
                     keyboard.input(KeyboardEvent.Text("zz"))
                     keyboard.input(KeyboardEvent.KeyDown(Key.A, 0, false))
                     step = 1
-                } else if (step == 1 && onCooked != null && probe.stolenModes.size >= 2 && m.consoleMode() == TtyMode.COOKED) {
+                } else if (step == 1 && onCooked != null && probe.stolenModes.size >= 2 && m.waitingForInput(pid)) {
                     onCooked(m)
                     step = 2
                 }
             },
         ).assertOk()
         return r to probe
+    }
+
+    /**
+     * [pid] の Lua が、cooked に戻した TTY の入力を待っているか。2 回目の読み捨て（`poll_oneoff` が「読める」と返してから `fd_read` まで）の
+     * 途中で入力を入れると、読み捨てがそれを捨てて、`io.read` は次の入力まで止まる（#1234）。読み捨ては待たないので、戻した後に待っていれば
+     * 読み捨ては終わっている。`stolenModes` を見た後に呼ぶ（先に呼ぶと、`pullEvent` の待ちが見える）
+     */
+    private fun Machine.waitingForInput(pid: Int): Boolean = lock.withLockValue {
+        kernel.processes[pid]?.state == ProcessState.WAITING_EVENT && consoleTtyLocked().mode == TtyMode.COOKED
     }
 
     private fun assertRestoreStolen(r: Result, probe: DrainProbe) {

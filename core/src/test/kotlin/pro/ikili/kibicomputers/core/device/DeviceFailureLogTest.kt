@@ -10,8 +10,8 @@ import pro.ikili.kibicomputers.api.device.DeviceMethods
 import pro.ikili.kibicomputers.api.device.DeviceValue
 import pro.ikili.kibicomputers.core.kernel.Harness
 import java.time.Duration
-import java.util.Collections
 import java.util.ResourceBundle
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.logging.Handler
@@ -34,7 +34,7 @@ class DeviceFailureLogTest {
     private class Recorder(debug: Boolean = false) {
         // JUL のロガーは弱参照で持たれるので、ここで持ったままにする
         private val jul: Logger = Logger.getLogger("kibicomputers.test.device-failure-${seq.incrementAndGet()}")
-        val lines: MutableList<Line> = Collections.synchronizedList(ArrayList())
+        val lines: MutableList<Line> = CopyOnWriteArrayList()
         val logger: System.Logger = System.getLogger(jul.name)
 
         init {
@@ -244,7 +244,7 @@ class DeviceFailureLogTest {
     private class Captured : AutoCloseable {
         private val logger: Logger = Logger.getLogger("kibicomputers.device")
         private val oldLevel: Level? = logger.level
-        val records: MutableList<LogRecord> = Collections.synchronizedList(ArrayList())
+        val records: MutableList<LogRecord> = CopyOnWriteArrayList()
         private val handler = object : Handler() {
             override fun publish(record: LogRecord) {
                 records += record

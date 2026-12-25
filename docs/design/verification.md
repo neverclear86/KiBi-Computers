@@ -6,12 +6,34 @@
 
 番号は [foundation-review.md](foundation-review.md) の「設計の原則」の表のもの。
 
-- **テストは数えた値で比べる**（原則 12）。壁時計や tick の数に頼らず、燃料・回数・状態で比べる。順が正しさを決めるテストは、待ち時間でなくフック（`KernelTestHooks` など）か状態で順を作る。
+- **テストは数えた値で比べる**（原則 12）。壁時計や tick の数に頼らず、燃料・回数・状態で比べる。順が正しさを決めるテストは、待ち時間でなくフック（`KernelTestHooks` など）か状態で順を作る（落ちる形と書き方は、下の「順と時間に頼るテストの書き方」）。
 - 直列の組（`core/build.gradle.kts` の `serialTestClasses`）に入れても落ちるテストは、数えた値に書き直す。直すまでは隔離し、Issue に期限を書く。
 - **組み合わせで壊れる部品**（変換・保存・順番・カーネルの状態）は、組み合わせを機械で作る検査器を持つ。検査器には、一度も動かなかった入力を落とす下限と、わざと壊す確かめを付ける（原則 13）。
 - 保存の規則・状態・事象を変える PR は、先に表（[persistence.md](persistence.md)）と、落ちる位置の列挙テストに行を足す（原則 10。列挙テストは P4 #1283 で作る）。
 - Minecraft に依存しない振る舞いは core の単体テスト、依存するものは GameTest で確かめる。
 - 同じ根の後追いが 3 件目になったら、単独の直しを止め、根の設計を先に直す（原則 14。根の番号と数え方は [roots.md](roots.md)）。
+
+## 順と時間に頼るテストの書き方（根 8。#1376）
+
+原則 12 に反する落ち方は 4 つの形に分かれ、形ごとに正しい書き方を 1 つに決める。
+
+| 形 | 落ちる書き方 | 正しい書き方 | 補助 | 検査 |
+| --- | --- | --- | --- | --- |
+| A. 実時間のかかる仕事を tick の数で打ち切る | GameTest で `runAfterDelay(1)` を数えて呼び直す。決まった回数の `tick()` の後で、別のスレッドが進んだことを確かめる | 状態を待つ。上限は tick の数を自分で数えない。GameTest は `thenWaitUntil`・`succeedWhen` と `timeoutTicks`、core は `eventually` | `GameTestTickFloor`、`FarChunks.generate`、`WallClockWait`、`eventually`・`tickUntilTrue` | `TestOrderRulesTest`（GameTest の、自分を呼び直す形） |
+| B. 状態を見てから確かめるまでの間に、状態が変わる | ロックの中で待ちの条件を見て、ロックを放し、取り直して確かめる | 見たのと同じロックの区間で確かめて操作する。区間をまたぐなら、フックかラッチで状態を止める | `eventuallyLocked`、`KernelTestHooks` | なし |
+| C. 別のスレッドが足すコレクションを、同期せずに辿る | `Collections.synchronized*` を作って `count`・`filter`・`map` で辿る（反復は呼ぶ側が同期しないと守られない） | `CopyOnWriteArrayList`、`ConcurrentHashMap`（集合は `ConcurrentHashMap.newKeySet()`） | JDK のもの | `TestOrderRulesTest` |
+| D. 別のスレッドの進みを、待ち時間か「もう届いているはず」で決める | 決まった回数の tick や `sleep` の後で、届いたことを前提に次へ進む。状態が変わった後に返るもの（許可・CPU・枠）を、状態を見た直後に比べる。壁時計の短い期限で合否を決める | 進んだことを示す状態を待つ。順はフックか状態で作る。時間は手で進める | `eventually`・`eventuallyEquals`・`awaitOrFail`・`joinOrFail`・`getOrFail`、`KernelTestHooks`、`ManualClock`・`ManualTimerService` | なし |
+
+形ごとの注意:
+
+- **A（GameTest）**: GameTest のサーバーは tick の間で待たないので、`timeoutTicks` は壁時計では数秒で尽きうる。NeoForge 1.21.1 では `GameTestTickFloor` が、予算の半分を使った試験があるときの tick を 20 ms 以上にする。どの待ちにも壁時計で `timeoutTicks` × 10 ms 以上の猶予があるので、`timeoutTicks` はそれを見て決める（別のスレッドの仕事を待つなら 1200 以上）。新しいチャンクの生成は、待たずに `FarChunks.generate` で先に済ませる（エンティティが tick する段を待つなら `radius = 2`）。待ちの診断の値を出したいときだけ、専用のバッチで `WallClockWait` を使う。
+- **A（測る区間）**: 決まった tick 数だけ測る試験で、別のスレッドの進みも確かめるなら、進むまで区間を延ばす。進まないことは、ほかの仕事が進んだ回数と比べて見分ける（例: `LoadRun.awaitsFirstGrants`）。
+- **A（1.20.1 Forge）**: `GameTestTickFloor` はまだない。別のスレッドの仕事を待つ GameTest を足すときは、1.21.1 と同じ下限を移植する。
+- **B**: 自分で状態が変わるのは、燃料待ち（次の tick の補充で起こされたスレッドが、戻るまで `WAITING_FUEL` のまま）や、起こされて走る前のプロセスなど。
+- **C**: 同一性で引く表（`IdentityHashMap`）のように、代わりがないものは、直前の行に `// 順の検査の例外: <理由>` を書く。辿らないこと。
+- **D**: 「起きてはいけないこと」の確かめは、決まった回数の tick や短い待ちでよい（正しいコードでは落ちない）。ただし、起きる機会があったことを別の確かめで示せるなら、そうする。「1 回しか返さない」は、待たずに比べる（`eventuallyEquals` は一度でも合えば通る）。
+
+`core` の `TestOrderRulesTest` が、core のテストと接続層の GameTest のソース（`gametest/` の下か、名前に `GameTest` を含むファイル。GameTest はそこに置く）を読み、見分けられる形（C と、A の自分を呼び直す形）が増えたら落とす。B と D はソースから正しく見分けられないので、検査にせず、レビューで上の表と突き合わせる。
 
 ## 今ある検査器
 
@@ -26,6 +48,7 @@
 | `RealModulesAcceptedTest`・`WasmSpecRejectionTest`（#1272） | T1・T2 の実物を読み込みで断らない。仕様テストで断るモジュールは一覧のとおり | 当てた core モジュールの数も確かめる |
 | `KernelStateRoundTripTest`（#1263） | 保存の対象のカーネルの状態を、書き忘れない | 全フィールドが 2 通り以上の値で往復する。`StateTableTest` が、書き忘れで落ちることを確かめる |
 | `runCrashRestartTestServer`（`CrashRestartGameTests`。#1264） | サーバーを強制終了して開き直すと、台が書けた世代から続く | 1 回目のサーバーを保存の途中で落とし、別の JVM で開き直す |
+| `TestOrderRulesTest`（#1376） | 順と時間に頼るテストの、ソースから見分けられる形が増えない（上の形 A・C） | 読むソースの数の下限を確かめる。悪い書き方の例で落ちることを確かめる |
 | `DesignDocTest`（#1181） | 設計書の数と名前が、コードと一致する | 印のない値、コードに対応のない印の両方で落ちる |
 | `SyscallDocTest`（#79） | `docs/syscalls/` が、実装と WIT からずれない | |
 | `InternalMarkerTest`（#366） | `api` 以外の公開の宣言に `@ApiStatus.Internal` がある | |

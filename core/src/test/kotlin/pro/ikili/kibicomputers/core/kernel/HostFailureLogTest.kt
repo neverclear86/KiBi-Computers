@@ -20,7 +20,7 @@ import pro.ikili.kibicomputers.core.persist.RestoreRequest
 import pro.ikili.kibicomputers.core.persist.RestoreSource
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.logging.Handler
 import java.util.logging.Level
 import java.util.logging.LogRecord
@@ -42,7 +42,7 @@ class HostFailureLogTest {
         // JUL のロガーは弱参照で持たれるので、ここで持ったままにする
         private val logger: Logger = Logger.getLogger("kibicomputers.machine")
         private val oldLevel: Level? = logger.level
-        val records: MutableList<LogRecord> = Collections.synchronizedList(ArrayList())
+        val records: MutableList<LogRecord> = CopyOnWriteArrayList()
         private val handler = object : Handler() {
             override fun publish(record: LogRecord) {
                 records += record
@@ -80,7 +80,7 @@ class HostFailureLogTest {
     fun `投げても後の通知とほかのマシンに届き、最初の1回はWARNINGでマシンIDが入る`() = timeout(limit) {
         Captured().use { logs ->
             Harness().use { h ->
-                val log = Collections.synchronizedList(ArrayList<String>())
+                val log = CopyOnWriteArrayList<String>()
                 val bad = h.machine(host = QuietHost { throw IllegalStateException("接続層のバグ") })
                 val good = h.machine(host = QuietHost { log += "good-console" })
                 bad.writeConsole("x".toByteArray())
@@ -263,7 +263,7 @@ class HostFailureLogTest {
             Harness().use { h ->
                 val identity = store.assignNewId(MachineOwner("minecraft:overworld", 0, 64, 0))!!
                 val m = h.machine(host = QuietHost())
-                val after = Collections.synchronizedList(ArrayList<String>())
+                val after = CopyOnWriteArrayList<String>()
                 val config = BootConfig.builder().addBootDisk("none").build()
                 val listener = RestoreListener { machine, outcome, _ ->
                     assertEquals(RestoreOutcome.COLD_BOOT, outcome)
@@ -304,7 +304,7 @@ class HostFailureLogTest {
         Captured().use { logs ->
             Harness().use { h ->
                 val m = h.machine(host = QuietHost())
-                val after = Collections.synchronizedList(ArrayList<String>())
+                val after = CopyOnWriteArrayList<String>()
                 m.postHostCallback { throw StackOverflowError("test") }
                 m.postHostCallback { after += "after" }
                 h.scheduler.tick()
@@ -318,7 +318,7 @@ class HostFailureLogTest {
     fun `致命的なエラーで抜けても、配っていないマシンと残りの通知は次のtickで配られる`() = timeout(limit) {
         Captured().use { _ ->
             Harness().use { h ->
-                val log = Collections.synchronizedList(ArrayList<String>())
+                val log = CopyOnWriteArrayList<String>()
                 val bad = h.machine(host = QuietHost())
                 val good = h.machine(host = QuietHost())
                 bad.postHostCallback { throw OutOfMemoryError("test") }
@@ -368,7 +368,7 @@ class HostFailureLogTest {
     fun `画面への書き込みが投げると、画面への書き込みの種類でWARNINGが出る`() = timeout(limit) {
         Captured().use { logs ->
             Harness().use { h ->
-                val console = Collections.synchronizedList(ArrayList<String>())
+                val console = CopyOnWriteArrayList<String>()
                 val m = h.machine(host = QuietHost { console += String(it) })
                 val buffer = TextBuffer(20, 3)
                 val screen = ScreenDevice(buffer, 2)

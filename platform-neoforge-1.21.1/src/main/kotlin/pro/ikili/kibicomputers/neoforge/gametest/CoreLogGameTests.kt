@@ -23,8 +23,8 @@ import pro.ikili.kibicomputers.core.kernel.MachineState
 import pro.ikili.kibicomputers.core.log.CoreLogRouting
 import pro.ikili.kibicomputers.core.runtime.RuntimeSelfCheck
 import pro.ikili.kibicomputers.neoforge.CoreLogBridge
-import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import org.apache.logging.log4j.Level as Log4jLevel
@@ -39,7 +39,7 @@ object CoreLogGameTests {
     @JvmStatic
     @GameTest(template = SmokeGameTests.EMPTY)
     fun coreSystemLoggerReachesLog4j(helper: GameTestHelper) {
-        val events = Collections.synchronizedList(ArrayList<Triple<Log4jLevel, String, Throwable?>>())
+        val events = CopyOnWriteArrayList<Triple<Log4jLevel, String, Throwable?>>()
         // 1.20.1 の log4j には Property を取る形がないので、両方にある古い形を使う
         @Suppress("DEPRECATION")
         val appender = object : AbstractAppender("kibicomputers-logtest-${UUID.randomUUID()}", null, null, true) {
@@ -84,7 +84,7 @@ object CoreLogGameTests {
     fun endiveSystemLoggerReachesLog4j(helper: GameTestHelper) {
         val name = CoreLogRouting.ENDIVE_ROOT
         val mark = UUID.randomUUID().toString()
-        val events = Collections.synchronizedList(ArrayList<Pair<Log4jLevel, String>>())
+        val events = CopyOnWriteArrayList<Pair<Log4jLevel, String>>()
         @Suppress("DEPRECATION")
         val appender = object : AbstractAppender("kibicomputers-logtest-${UUID.randomUUID()}", null, null, true) {
             override fun append(event: LogEvent) {
@@ -120,7 +120,7 @@ object CoreLogGameTests {
     @JvmStatic
     @GameTest(template = SmokeGameTests.EMPTY)
     fun tooLargeFunctionDoesNotWriteToStderr(helper: GameTestHelper) {
-        val lines = Collections.synchronizedList(ArrayList<String>())
+        val lines = CopyOnWriteArrayList<String>()
         @Suppress("DEPRECATION")
         val appender = object : AbstractAppender("kibicomputers-logtest-${UUID.randomUUID()}", null, null, true) {
             override fun append(event: LogEvent) {
@@ -175,7 +175,7 @@ object CoreLogGameTests {
         val other = "$NAME.other"
         val context = LoggerContext.getContext(false)
         helper.assertTrue(context.configuration.loggers[only] == null, "the test logger config should not exist yet")
-        val events = Collections.synchronizedList(ArrayList<Pair<String, Log4jLevel>>())
+        val events = CopyOnWriteArrayList<Pair<String, Log4jLevel>>()
         @Suppress("DEPRECATION")
         val appender = object : AbstractAppender("kibicomputers-logtest-${UUID.randomUUID()}", null, null, true) {
             override fun append(event: LogEvent) {
@@ -252,7 +252,7 @@ object CoreLogGameTests {
     @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = HOST_FAILURE_TIMEOUT_TICKS)
     fun machineHostFailureReachesLog4j(helper: GameTestHelper) {
         val mark = UUID.randomUUID().toString()
-        val events = Collections.synchronizedList(ArrayList<Triple<Log4jLevel, String, Throwable?>>())
+        val events = CopyOnWriteArrayList<Triple<Log4jLevel, String, Throwable?>>()
         @Suppress("DEPRECATION")
         val appender = object : AbstractAppender("kibicomputers-logtest-${UUID.randomUUID()}", null, null, true) {
             override fun append(event: LogEvent) {
@@ -301,7 +301,7 @@ object CoreLogGameTests {
                 // 通知はこのスケジューラの tick で配る（サーバーの tick ごとに1回）
                 scheduler.tick()
                 helper.assertTrue(host.failure == BootFailure.NO_FIRMWARE, "the host should get the failure: ${host.failure}")
-                val warn = synchronized(events) { events.filter { it.first == Log4jLevel.WARN } }
+                val warn = events.filter { it.first == Log4jLevel.WARN }
                 helper.assertTrue(warn.size == 1, "the swallowed exception should reach log4j once as WARN: $events")
                 helper.assertTrue(warn[0].third === error, "the first WARNING should carry the stack trace: ${warn[0]}")
                 helper.assertTrue(machine.state == MachineState.STOPPED, "the machine should be stopped after the failure: ${machine.state}")
@@ -311,7 +311,7 @@ object CoreLogGameTests {
                     helper.assertTrue(boot(), "the machine should accept another boot after the swallowed failure")
                 }
                 helper.assertTrue(host.failures.get() == 2, "the later notification should still be delivered: ${host.failures.get()}")
-                helper.assertTrue(synchronized(events) { events.count { it.first == Log4jLevel.WARN } } == 1, "a repeat of the same exception should not warn again: $events")
+                helper.assertTrue(events.count { it.first == Log4jLevel.WARN } == 1, "a repeat of the same exception should not warn again: $events")
             }
         } catch (t: Throwable) {
             cleanUp()
