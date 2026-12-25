@@ -424,7 +424,7 @@
 
 | マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
 | --- | --- | --- | --- | --- |
-| S05×E23（成功） | 表に入れ、RUNNING、`restored` イベント（ADR 0087）、RESTORED を積む → S07 | — | — | `Machine.completeRestore`・`installRestoredLocked` |
+| S05×E23（成功） | 表に入れ、RUNNING、`restored` イベント（ADR 0087）、RESTORED を積み、写しの TTY に残っていた出力があればその後に配る → S07 | — | — | `Machine.completeRestore`・`installRestoredLocked` |
 | S05×E23（失敗） | CRASHED にし、知らせは送らない。作ったものは B が外で `discard`。半端な表は巻き戻さない（#671・#696）→ S12 | 知らせが届いたときに偽 | 以後は `Declined` | `Machine.completeRestore`・`endUnadoptedRestoredProcessesLocked` |
 | S05×E23（取り消し済み） | 表に入れない（`false`） | — | — | `Machine.completeRestore` |
 
@@ -926,7 +926,7 @@ GameTest のサーバーでは自動保存を切っているので、GameTest �
 
 | マス | テスト |
 | --- | --- |
-| S05×E23（成功） | `MachineRestoreTest`「戻したプロセスは知らせが返るまで動かない」、`RestoreEventTest`「成功した復元で、実時間とゲーム内時間の飛びを1件ずつ届ける」 |
+| S05×E23（成功） | `MachineRestoreTest`「戻したプロセスは知らせが返るまで動かない」、`RestoreEventTest`「成功した復元で、実時間とゲーム内時間の飛びを1件ずつ届ける」、`StandardOsRestoreTest`「保存したときにTTYに残っていた出力は、誰も書かなくても戻した画面に出る」・「保存したときにTTYが満杯で書き込みを待つプロセスは、戻ると起きて書き終える」 |
 | S05×E23（失敗） | `MachineRestoreTest`「表に入れる途中で失敗したらCRASHEDにし、…」、「採用済みの親と未採用の子が混ざる位置で後段が失敗しても、…」、`MachineRestoreBranchesTest`「表に入れた後に後段が失敗しても、…」 |
 | S05×E23（取り消し済み） | `MachineRestoreTest`「取り消した後のrestoreは断り、古い前段のものは返す」 |
 

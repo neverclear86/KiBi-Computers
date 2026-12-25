@@ -4,18 +4,21 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import pro.ikili.kibicomputers.core.kernel.ShellFixture.ConsoleHost
+import pro.ikili.kibicomputers.core.kernel.ShellFixture.Result
+import pro.ikili.kibicomputers.core.kernel.ShellFixture.imageFile
+import pro.ikili.kibicomputers.core.kernel.ShellFixture.imageStat
+import pro.ikili.kibicomputers.core.kernel.ShellFixture.put
+import pro.ikili.kibicomputers.core.kernel.ShellFixture.root
+import pro.ikili.kibicomputers.core.kernel.ShellFixture.run
 import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
 import pro.ikili.kibicomputers.core.kernel.process.KillResult
 import pro.ikili.kibicomputers.core.kernel.process.KillSignal
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.FileType
-import pro.ikili.kibicomputers.core.kernel.vfs.ImageFileSystem
-import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
-import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
-import java.io.ByteArrayOutputStream
 import java.time.Duration
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
@@ -24,98 +27,7 @@ import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
  * 外のコマンドには、イメージの `echo`・`true`・`false` と、`os/test/shprobe.zig`（`cat`・`args`・`envget`・`exitwith`・`errout`・`hang`・`nap`）を使う
  */
 class ShellTest {
-    private val limit = Duration.ofSeconds(180)
-
-    private class ConsoleHost : MachineHost {
-        private val out = ByteArrayOutputStream()
-
-        override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) = Unit
-
-        override fun onConsoleOutput(machine: Machine, bytes: ByteArray) {
-            synchronized(out) { out.write(bytes, 0, bytes.size) }
-        }
-
-        fun text(): String = rawText().replace("\r\n", "\n")
-
-        /** CR LF を直さない、端末に出たままの文字列 */
-        fun rawText(): String = synchronized(out) { out.toString(Charsets.UTF_8) }
-    }
-
-    private class Result(val console: String, val exitCode: Int?, val raw: String = "")
-
-    private val image: ImageFileSystem by lazy { requireNotNull(ImageFileSystem.bundled("os")) { "os.zip がリソースにない" } }
-
-    private val probe: ByteArray by lazy {
-        requireNotNull(javaClass.getResourceAsStream("/kibicomputers/wasm/os-shprobe.wasm")) { "os-shprobe.wasm がリソースにない" }
-            .use { it.readBytes() }
-    }
-
-    /** RAM の上限を超えて書くとトラップで落ちる、メモリ不足の試し（`oom write <KiB>`・`oom grow <終了コード>`。#1196） */
-    private val oom: ByteArray by lazy {
-        requireNotNull(javaClass.getResourceAsStream("/kibicomputers/wasm/oom-wasi.wasm")) { "oom-wasi.wasm がリソースにない" }
-            .use { it.readBytes() }
-    }
-
-    private fun imageFile(path: String): ByteArray {
-        val stat = image.stat(VfsPath.parse(path))
-        val bytes = ByteArray(stat.size.toInt())
-        image.read(stat.node, 0, bytes, 0, bytes.size)
-        return bytes
-    }
-
-    private fun Machine.put(path: String, bytes: ByteArray) {
-        val f = vfs.open(VfsPath.parse(path), OpenOptions(read = true, write = true, create = true, truncate = true))
-        vfs.write(f, bytes, 0, bytes.size)
-    }
-
-    /** 書けるメモリの FS に、イメージの `/bin` のプログラムと試しのコマンド、[files] を置く */
-    private fun root(m: Machine, files: Map<String, String>) {
-        m.vfs.mount(VfsPath.ROOT, TestMemoryFileSystem(), readOnly = false, source = "test:root")
-        for (d in listOf("/bin", "/tmp", "/home", "/home/sub")) m.vfs.createDirectory(VfsPath.parse(d))
-        for (name in listOf("sh", "echo", "true", "false", "kill", "env", "xargs")) m.put("/bin/$name", imageFile("/bin/$name"))
-        for (name in listOf("cat", "args", "envget", "exitwith", "errout", "hang", "nap", "rawdie", "rawexit", "ttymode", "fgother", "fgraw")) m.put("/bin/$name", probe)
-        m.put("/bin/oom", oom)
-        for ((path, text) in files) m.put(path, text.toByteArray())
-    }
-
-    /**
-     * `/bin/sh` を [args] で動かして終わるまで待つ。[input] はコンソールに打つ行（プロンプトが出るたびに 1 行）。
-     * [after] は、シェルが終わった後に、同じマシンで確かめること。
-     * [ready] は、[input] の i 行目を打ってよいか（偽の間は、プロンプトが出ていても待つ）
-     */
-    private fun run(
-        args: List<String>,
-        files: Map<String, String> = emptyMap(),
-        input: List<String> = emptyList(),
-        ready: (Int, Machine) -> Boolean = { _, _ -> true },
-        program: String = "/bin/sh",
-        after: (Harness, Machine) -> Unit = { _, _ -> },
-    ): Result = timeout(limit) {
-        Harness(execRuntime = EndiveRuntime()).use { h ->
-            val host = ConsoleHost()
-            val m = h.machine(fuelPerTick = 10_000_000, host = host, memoryBytes = 16L * 1024 * 1024)
-            root(m, files)
-            val env = mapOf("PATH" to "/bin", "HOME" to "/home")
-            val pid = m.exec(program, KernelDrivers.DEFAULT, SpawnOptions(args = listOf(program.substringAfterLast('/')) + args, env = env, cwd = "/", fds = SpawnOptions.ROOT_PREOPEN))
-            var next = 0
-            var seen = 0
-            eventuallyDescribe(150_000, { "終わらない: ${host.text()}" }) {
-                h.scheduler.tick()
-                val text = host.text()
-                if (next < input.size && text.length > seen && (text.endsWith("$ ") || text.endsWith("> ")) && ready(next, m)) {
-                    seen = text.length
-                    m.offerConsoleInput((input[next++] + "\n").toByteArray())
-                }
-                Thread.sleep(1)
-                m.stateOf(pid).isTerminal
-            }
-            val exitCode = m.lock.withLockValue { m.kernel.processes[pid]!!.exitCode }
-            assertEquals(ProcessState.EXITED, m.stateOf(pid), host.text())
-            repeat(5) { h.scheduler.tick() }
-            after(h, m)
-            Result(host.text(), exitCode, host.rawText())
-        }
-    }
+    private val limit = ShellFixture.LIMIT
 
     /**
      * [script] を `sh -c` で動かし、終わるまでに使った燃料を、1 tick [perTick] の何 tick 分かで返す。
@@ -158,7 +70,7 @@ class ShellTest {
 
     @Test
     fun `同梱イメージosにbin_shが入る`() {
-        assertEquals(FileType.REGULAR_FILE, image.stat(VfsPath.parse("/bin/sh")).type)
+        assertEquals(FileType.REGULAR_FILE, imageStat("/bin/sh").type)
     }
 
     @Test
