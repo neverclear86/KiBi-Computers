@@ -526,6 +526,7 @@ WASM の元のバイト列は、サーバーの中で 1 つの中身につき 1 
 - クラスの定数プールの見積もり（`ClassPoolWork`）:
   - apply クラスに分ける型は、本体（と bridge）のクラスに、関数の参照でなく apply クラスの参照を置く。
   - bridge クラス（型 12,288 個ずつ）を半分にして作り直すときは、関数の本体は作り直さないが、`compileCallIndirect` が apply クラスも作り直す。1.3.1 はここで同じ名前のクラスを 2 回定義して `LinkageError` になる（上流の不具合。#1369）。今はこの形を、手間の上限が先に止める。見積もりを消すか緩めるとき（#1304）は、この形の扱いを確かめる。
+- import したメモリ（#1346）: `memory.init` が呼ぶ `Memory.initPassiveSegment` は、どのインスタンスのセグメントかを渡さない。メモリを import するインスタンスには、元のメモリでなく、自分のデータセグメントの並びを持つ包み（`ImportedMemory`）を渡す。元のメモリの `initialize` を呼ぶのは、メモリを定義したインスタンスだけ。Endive を上げたら、`initPassiveSegment`・`Memory.initialize`・`dropDataSegment` と、`Memory` の default メソッドを見直す。
 - Endive を上げたら grep し直して、見積もりの定数と数え方を直すもの:
   - 手間（`CompileWork`）: compiler の `.resolve(`・`valType(`・`new ArrayDeque<>(types())`・`DROP_KEEP`・`TRY_SAVE_STACK`、`isFuncTypeMatch`・`compileCallIndirect`・`compileCallIndirectApply`・`MAX_CALL_INDIRECT_METHODS`・`CALL_INDIRECT_BLOCK_SIZE`・`compileCallIndirectBridgeClasses`、`WasmAnalyzer` の `tailCallTypes`・`functionTypeIndex`、`TypeSection.crossModuleCanonicallyEquivalent`。
   - 定数プール（`ClassPoolWork`）: compiler の `loadChunkedClass`・`DEFAULT_MAX_FUNCTIONS_PER_CLASS`・`compileCallIndirectBridgeClasses`・`useBridgeClasses`・`emitFunctionGroup`・`compileClass`・`compileCallIndirect`（`MAX_CALL_INDIRECT_METHODS`・`CALL_INDIRECT_BLOCK_SIZE`）と、`Emitters` の `lconst`・`iconst`・`fconst`・`dconst`・`ldc`。
