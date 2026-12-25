@@ -299,6 +299,8 @@ fun Test.coreTestDefaults(classFilter: (FileTreeElement) -> Boolean = { true }) 
         systemProperty("kibi.ramFillMachines", it)
         maxHeapSize = "4g"
     }
+    // インスタンス 1 つの固定費をヒープの差で測る（#1290。InstanceOverheadTest。`-Pkibi.instanceOverheadMeasure=true`。ふつうは動かさない）
+    if (providers.gradleProperty("kibi.instanceOverheadMeasure").orNull == "true") systemProperty("kibi.instanceOverheadMeasure", "true")
 }
 
 val testSerial = tasks.register<Test>("testSerial") {

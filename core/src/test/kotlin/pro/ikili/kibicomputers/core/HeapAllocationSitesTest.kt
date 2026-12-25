@@ -9,10 +9,12 @@ import java.io.File
  * 大きさが変数の配列を作る所（#1290）は、どの上限で抑えているかを [ALLOWED] に書いたものだけにする。一覧にない所と、一覧にあるのに
  * 消えた所の両方で落とす。種類（A〜D）と表は `docs/design/resources.md`。
  *
- * 見るのは [PACKAGES] のソースの行。配列のコンストラクター・`arrayOfNulls`・`ByteBuffer.allocate`・大きさを渡す `copyOf`・ファイルを丸ごと読む
- * `readAllBytes`・`ByteArrayOutputStream`。大きさがリテラルと大文字の定数だけの所は見ない。
+ * 見るのは [PACKAGES] のソースの行。配列のコンストラクター（符号なしの型と、`kotlin.`・`java.` で完全修飾した形も）・`arrayOfNulls`・`ByteBuffer.allocate`・
+ * 大きさを渡す `copyOf`・ファイルを丸ごと読む `readAllBytes`・`ByteArrayOutputStream`・引数を渡して作るコレクションと `StringBuilder`
+ * （容量でも写し元でも、中で同じ大きさの配列を作る）。引数がリテラルと大文字の定数だけの所は見ない。
  *
- * 見つけられないもの: 別の関数に包んだ確保（`toByteArray`・`copyOfRange`・自作の関数）、増え続けるコレクションと文字列、`runtime` の中の確保。
+ * 見つけられないもの: 別の関数に包んだ確保（`toByteArray`・`copyOfRange`・`toList`・`toMutableList`・`buildList`・自作の関数）、
+ * 増え続けるコレクションと文字列、1 行に収まらない呼び出しのコレクション、`runtime` の中の確保。
  * これらはオブジェクトの費用の宣言（`HostFootprintTest`）と、呼び出しの確保を測る検査（`HostFunctionWorkTest`）で補う。
  */
 class HeapAllocationSitesTest {
@@ -48,6 +50,16 @@ class HeapAllocationSitesTest {
             val f = LongArray(
             val g = ByteArray(MAX_VALUES * n)
             val h = Files.readAllBytes(file)
+            val i = java.nio.ByteBuffer.allocate(n)
+            val j = kotlin.ByteArray(n)
+            val k = UByteArray(n)
+            val l = ULongArray(n)
+            val m = ArrayList<String>(count.toInt())
+            val o = java.util.ArrayList<Pair<String, List<Int>>>(n)
+            val p = StringBuilder(n)
+            val q = java.util.ArrayDeque(events)
+            val r = LinkedHashMap(options.fds)
+            val s = HashSet<UUID>(ids.size * 2)
         """.trimIndent()
         assertEquals(bad.lines().map { "X.kt: $it" }.toSet(), sitesIn("X.kt", bad).keys)
         val good = """
@@ -56,6 +68,11 @@ class HeapAllocationSitesTest {
             val c = ByteArray(16 * 1024)
             val d = text.toByteArray(Charsets.UTF_8)
             val e = buf.copyOf()
+            val f = ArrayList<WasmInstance>(1)
+            val g = ArrayList<Int>()
+            val h = object : LinkedHashMap<Key, Retained>(16, 0.75f, true) {}
+            val i = java.io.StringWriter()
+            val j = MyArrayList(n)
             // ByteArray(n)
         """.trimIndent()
         assertEquals(emptyMap<String, Int>(), sitesIn("X.kt", good))
@@ -65,10 +82,21 @@ class HeapAllocationSitesTest {
     private companion object {
         val PACKAGES = listOf("kernel", "wasi", "display", "device", "persist")
 
-        const val FIXED = """(?:\d[\d_]*|(?:[A-Z]\w*\.)*[A-Z][A-Z0-9_]*)"""
+        /** 大きさが決まっている引数（数・真偽値・大文字の定数） */
+        const val FIXED = """(?:\d[\d_]*(?:\.\d+)?[fFL]?|true|false|(?:[A-Z]\w*\.)*[A-Z][A-Z0-9_]*)"""
+
+        /** 型引数（入れ子は 3 段まで） */
+        const val GENERICS = """(?:<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>)?"""
+
+        const val ARRAYS = """(?:(?:U?(?:Byte|Int|Long|Short)|Char|Boolean|Float|Double)?Array|arrayOfNulls)$GENERICS|ByteBuffer\.allocate(?:Direct)?"""
+
+        const val COLLECTIONS =
+            """(?:ArrayList|ArrayDeque|ArrayBlockingQueue|PriorityQueue|StringBuilder|(?:Linked|Identity|Weak|Concurrent)?HashMap|(?:Linked)?HashSet)$GENERICS"""
+
         val ALLOCATION = Regex(
-            """(?<![\w.])(?:(?:Byte|Int|Long|Short|Char|Boolean|Float|Double)?Array(?:<[^>]*>)?|arrayOfNulls(?:<[^>]*>)?|ByteBuffer\.allocate(?:Direct)?)""" +
-                """\((?!\s*$FIXED(?:\s*\*\s*$FIXED)*\s*\))|\.copyOf\((?!\s*\))|\b(?:readAllBytes|ByteArrayOutputStream)\(""",
+            """(?<![\w.])(?:(?:kotlin|java)\.(?:[a-z]\w*\.)*)?(?:$ARRAYS|$COLLECTIONS)""" +
+                """\((?!\s*\))(?!\s*$FIXED(?:\s*[*,]\s*$FIXED)*\s*\))""" +
+                """|\.copyOf\((?!\s*\))|\b(?:readAllBytes|ByteArrayOutputStream)\(""",
         )
 
         /** [reason]（種類と、抑えている上限）の下に、「ファイル: 行の中身」を 1 行ずつ。同じ行が 2 つあれば 2 回書く */
@@ -311,6 +339,125 @@ class HeapAllocationSitesTest {
                 persist/snapshot/InstanceStateCodec.kt: val elements = IntArray(n) {
                 persist/snapshot/InstanceStateCodec.kt: return IntArray(n) {
                 persist/snapshot/P1SectionCodec.kt: val stack = LongArray(stackSize) { input.i64() }
+                """,
+            )
+            // ここから、コレクションと文字列（容量か、写し元と同じ大きさの配列を中で作る）
+            site(
+                "D: サーバーに 1 つ。中身は、台の数・スレッドの数・保存の ID と世代の数・同梱物の数で決まる",
+                """
+                kernel/MachineScheduler.kt: private val wakeQueue = PriorityQueue<TickWake>(compareBy<TickWake> { it.tick }.thenBy { it.seq })
+                kernel/MachineScheduler.kt: for (machine in ArrayList(machines.values)) {
+                kernel/MachineScheduler.kt: for (t in ArrayList(dedicatedThreads)) {
+                kernel/vfs/ImageFileSystem.kt: val all = LinkedHashMap<VfsPath, ByteArray?>(files)
+                kernel/vfs/ImageFileSystem.kt: val byPath = HashMap<VfsPath, Entry>(all.size * 2)
+                kernel/vfs/ImageFileSystem.kt: val byNode = HashMap<Long, Entry>(all.size * 2)
+                wasi/p2/KibiP2Host.kt: val resources = HashMap<Int, HostResource>(WasiP2Host.resources)
+                persist/AutosaveRotation.kt: val present = LinkedHashSet(machines)
+                persist/MachineSaveStore.kt: val done = HashSet<UUID>(ids.size * 2)
+                persist/MachineSaveStore.kt: val out = ArrayList(ready)
+                persist/MachineSaveStore.kt: val names = LinkedHashSet<String>(scannedNames)
+                persist/MachineSaveStore.kt: val keep = HashSet<Long>(extra)
+                """,
+            )
+            site(
+                "D: 1 台の、ディスク・デバイス・マウントの数（ゲストは増やせない）か、起動の設定の写し",
+                """
+                kernel/BootConfig.kt: public val bootDisks: List<String> = java.util.Collections.unmodifiableList(ArrayList(builder.bootDisks))
+                kernel/Machine.kt: phaseDisks = HashSet(inserted.keys)
+                kernel/MachineEnvironment.kt: if (disks.isEmpty()) EMPTY else DiskSnapshot(java.util.Collections.unmodifiableMap(LinkedHashMap(disks)))
+                kernel/vfs/Vfs.kt: view = View(mounts.snapshot(), HashMap(fileSystems))
+                device/DeviceBus.kt: setTableLocked(LinkedHashMap(table).also { it[address] = attached })
+                device/DeviceBus.kt: setTableLocked(LinkedHashMap(table).also { it.remove(address) })
+                device/wiring/MachineWiring.kt: val reach = HashSet<K>(neighbors)
+                """,
+            )
+            site(
+                "D: 呼び出し元が渡す定数の段数（frames）",
+                """
+                kernel/HostFailureSite.kt: val site = ArrayList<Any>(frames + 2)
+                """,
+            )
+            site(
+                "D: 1 台のイベントキュー 64 個（maxEventQueues）× フィルターの種類と、キュー 1 本の容量",
+                """
+                kernel/event/EventHub.kt: copy.byType = byType?.let { map -> HashMap(map.mapValues { LinkedHashSet(it.value) }) }
+                kernel/event/EventHub.kt: queues = if (index.queues.isEmpty()) null else LinkedHashSet(index.queues)
+                kernel/event/EventHub.kt: all = if (index.all.isEmpty()) null else LinkedHashSet(index.all)
+                kernel/event/EventHub.kt: byType = if (index.byType.isEmpty()) null else HashMap(index.byType.associate { (t, ids) -> t to LinkedHashSet(ids) })
+                kernel/event/EventQueue.kt: val types: Set<String> = if (types.isEmpty()) emptySet() else LinkedHashSet(types)
+                kernel/event/EventQueue.kt: this.events = if (events.isEmpty()) null else ArrayDeque(events)
+                kernel/event/EventQueue.kt: val list = ArrayList<KernelEvent>(n)
+                """,
+            )
+            site(
+                "D: 1 プロセスの resource 4,096 個（HostResourceTable.LIMIT）",
+                """
+                kernel/process/HostResourceTable.kt: entries?.let { m -> copy.entries = HashMap<Int, HostResourceEntry>(m.size * 2).also { c -> m.forEach { (k, v) -> c[k] = v.copyForSnapshot() } } }
+                """,
+            )
+            site(
+                "C: 1 回の呼び出し × 引数・環境変数の合計（ProcessArgs の上限）か、fd の指定の数",
+                """
+                kernel/Machine.kt: val p = Process(pid, parentPid, kind, program.hash, !metered, ArrayList(options.args), LinkedHashMap(env), cwd)
+                wasi/kibi/KibiProcess.kt: val out = ArrayList<ByteArray>(minOf(args.size, MAX_LIST_ARGS))
+                wasi/p1/WasiP1Basic.kt: val out = ArrayList<Pair<String, String>>(env.size + 1)
+                wasi/p2/KibiP2Process.kt: val seen = HashSet(used)
+                wasi/p2/KibiP2Process.kt: val fds = LinkedHashMap(options.fds)
+                """,
+            )
+            site(
+                "C: 1 回の呼び出しの list。要素の数の上限（maxCount・MAX_VALUES）を確かめてから作る",
+                """
+                wasi/p1/P1Canonical.kt: val out = ArrayList<String>(count.toInt())
+                wasi/p1/P1Canonical.kt: val out = ArrayList<String>(count.toInt())
+                wasi/p1/P1Canonical.kt: val out = ArrayList<Pair<String, String>>(count.toInt())
+                wasi/p1/P1Canonical.kt: val out = ArrayList<KibiProcess.FdAssign>(count.toInt())
+                wasi/p1/P1Canonical.kt: val out = ArrayList<DeviceValue>(n)
+                wasi/p2/KibiP2Device.kt: val out = ArrayList<DeviceValue>(items.size)
+                """,
+            )
+            site(
+                "C: 1 回の呼び出しの結果。デバイスが返した配列と同じ大きさ",
+                """
+                device/DeviceDispatcher.kt: val list = ArrayList<DeviceValue>(values.size)
+                """,
+            )
+            site(
+                "C: 1 回の待ち × 購読・pollable 1,024 個（MAX_SUBSCRIPTIONS）",
+                """
+                kernel/process/TimedWait.kt: val keys = ArrayList<WaitKey>(step.keys.size + 1)
+                wasi/p1/WasiP1Poll.kt: val subs = ArrayList<Subscription>(count)
+                """,
+            )
+            site(
+                "C: 1 回の列挙 × ディスクの 1 つのディレクトリの項目（部品の容量と項目の数）",
+                """
+                kernel/vfs/DiskFileSystem.kt: val children = pickVisible(ArrayList(found.keys)) { name ->
+                """,
+            )
+            site(
+                "C: 1 回の呼び出しのパスか名前 1 つ（MAX_PATH_BYTES）",
+                """
+                kernel/vfs/DiskNames.kt: val sb = StringBuilder(name.length)
+                kernel/vfs/VfsPath.kt: val stack = ArrayList<String>(if (absolute) 8 else base.segments.size + 8)
+                """,
+            )
+            site(
+                "C: 画面の同期 1 回。数は届いたバイト数の残りか、待っている配信の数まで",
+                """
+                display/ScreenSync.kt: val sb = StringBuilder(n)
+                display/ScreenSyncTraffic.kt: val order = ArrayList<Delivery<P>>(pending.size)
+                """,
+            )
+            site(
+                "C: 保存か復元の 1 件。書いた区画の数（台の RAM）と、待っているホストの呼び出し（プロセスの数）まで",
+                """
+                persist/KernelStateCopy.kt: HashMap(hostWaits),
+                persist/snapshot/ChunkCompression.kt: val result = ArrayList<ByteArray>(minOf(count, 1024))
+                persist/snapshot/InstanceStateCodec.kt: val chunks = ArrayList<ByteArray>(state.writtenChunkCount)
+                persist/snapshot/InstanceStateCodec.kt: val data = ArrayList<ByteArray>(n)
+                persist/snapshot/InstanceStateMerge.kt: val indices = ArrayList<Int>(base.writtenChunkCount + delta.writtenChunkCount)
+                persist/snapshot/InstanceStateMerge.kt: val data = ArrayList<ByteArray>(base.writtenChunkCount + delta.writtenChunkCount)
                 """,
             )
         }

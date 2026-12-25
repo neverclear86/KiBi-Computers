@@ -1,6 +1,7 @@
 package pro.ikili.kibicomputers.core.runtime
 
 import org.jetbrains.annotations.ApiStatus
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * WASM のランタイム（#34）。カーネルは特定のランタイムではなく、この抽象を通して WASM を動かす。
@@ -383,6 +384,12 @@ internal interface WasmTableBudget {
      * 読んだ後の [tryReserveBytes] が通るとは限らない。分からなければ [Long.MAX_VALUE]（既定）
      */
     val remainingBytes: Long get() = Long.MAX_VALUE
+
+    /**
+     * この勘定で作ったインスタンスの固定費の見積もりの合計（#1290。数えない分も含む）。数えない分はこの合計に 1 回だけ引くので、
+     * 勘定 1 つにつき 1 つ持つ。[pro.ikili.kibicomputers.core.runtime.endive.InstanceOverhead] だけが変える
+     */
+    val instanceOverheadBytes: AtomicLong
 }
 
 /**
