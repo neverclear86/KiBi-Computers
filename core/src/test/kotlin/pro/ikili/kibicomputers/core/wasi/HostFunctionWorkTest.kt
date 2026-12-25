@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
+import org.junit.jupiter.api.assertThrows
 import pro.ikili.kibicomputers.api.device.Device
 import pro.ikili.kibicomputers.api.device.DeviceMethods
 import pro.ikili.kibicomputers.api.device.DeviceValue
@@ -50,13 +51,11 @@ import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.TmpFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
-import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
 import pro.ikili.kibicomputers.core.runtime.FakeModule
 import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.HostFuel
-import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
+import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
-import pro.ikili.kibicomputers.core.runtime.WasmValueType
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonValue
 import pro.ikili.kibicomputers.core.runtime.component.link.ComponentCall
 import pro.ikili.kibicomputers.core.runtime.component.link.HostInterface
@@ -76,6 +75,7 @@ import pro.ikili.kibicomputers.core.wasi.p2.KibiP2Host
 import pro.ikili.kibicomputers.core.wasi.p2.MarkerEntry
 import pro.ikili.kibicomputers.core.wasi.p2.P2
 import pro.ikili.kibicomputers.core.wasi.p2.P2Entry
+import pro.ikili.kibicomputers.core.wasi.p2.P2Function
 import pro.ikili.kibicomputers.core.wasi.p2.P2Testing
 import pro.ikili.kibicomputers.core.wasi.p2.PollableEntry
 import pro.ikili.kibicomputers.core.wasi.p2.StreamEntry
@@ -191,7 +191,7 @@ class HostFunctionWorkTest {
     }
 
     /** 新しい台のプロセスの中で [body] を動かす。終わり方は見ない（自分を止める関数があるため） */
-    private fun inProcess(program: (Harness) -> Program, args: List<String>, configure: (ProcessContext, pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig.Builder) -> Unit, body: Guest.() -> Unit) {
+    private fun inProcess(program: (Harness) -> Program, args: List<String>, configure: (ProcessContext, WasmInstanceConfig.Builder) -> Unit, body: Guest.() -> Unit) {
         Harness().use { h ->
             val m = h.machine(fuelPerTick = 1_000_000_000, memoryBytes = 64L * 1_024 * 1_024)
             m.vfs.mount(VfsPath.ROOT, TmpFileSystem(m.memoryAccount) { 0 }, readOnly = false, source = "test:root")
@@ -731,7 +731,7 @@ class HostFunctionWorkTest {
         assertTrue(methods.size > 30, "${methods.size}")
         inProcess({ component }, emptyList(), { _, _ -> }) {
             for ((iface, name, f) in methods) {
-                val e = org.junit.jupiter.api.assertThrows<WasmTrapException> {
+                val e = assertThrows<WasmTrapException> {
                     f.body.call(ComponentCall(ctx.component, object : KernelLinkEnv(ctx) {}, iface, name), emptyList())
                 }
                 assertTrue("#164" in e.message!!, "$iface#$name: ${e.message}")
@@ -760,7 +760,7 @@ class HostFunctionWorkTest {
             ctx.hostWork.add(HostFuel.bytes(n))
             CanonValue.Bytes(ByteArray(n))
         }
-        fun workOf(f: pro.ikili.kibicomputers.core.wasi.p2.P2Function): Work = best(
+        fun workOf(f: P2Function): Work = best(
             p2Process(once = false) {
                 fill()
                 val call = ComponentCall(g.ctx.component, object : KernelLinkEnv(g.ctx) {}, "test", "f")

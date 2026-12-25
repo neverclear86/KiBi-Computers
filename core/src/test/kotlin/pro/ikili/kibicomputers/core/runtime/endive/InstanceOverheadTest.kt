@@ -5,13 +5,14 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import pro.ikili.kibicomputers.core.runtime.WasmBinary
+import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
 import pro.ikili.kibicomputers.core.runtime.WasmHostFunction
 import pro.ikili.kibicomputers.core.runtime.WasmInstance
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmLinkException
 import pro.ikili.kibicomputers.core.runtime.WasmTableBudget
-import java.lang.management.ManagementFactory
 import run.endive.wasm.Parser
+import java.lang.management.ManagementFactory
 
 /** インスタンス 1 つの固定費（#1290。[InstanceOverhead]）の見積もりと、RAM の勘定 */
 class InstanceOverheadTest {
@@ -44,7 +45,7 @@ class InstanceOverheadTest {
     }.build()
 
     private fun config(budget: WasmTableBudget? = null): WasmInstanceConfig = WasmInstanceConfig.builder()
-        .hostFunction("m", "f", pro.ikili.kibicomputers.core.runtime.WasmFunctionType.of(emptyList(), emptyList()), WasmHostFunction { _, _ -> LongArray(0) })
+        .hostFunction("m", "f", WasmFunctionType.of(emptyList(), emptyList()), WasmHostFunction { _, _ -> LongArray(0) })
         .apply { if (budget != null) tableLimit(Int.MAX_VALUE, budget) }
         .build()
 

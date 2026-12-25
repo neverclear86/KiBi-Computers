@@ -49,6 +49,9 @@ internal abstract class KernelObject {
 internal class ObjectTable {
     private class Entry(val obj: KernelObject) {
         var refCount: Int = 1
+
+        /** [counts] の添字。外すときに求め直さないよう、入れるときに決める */
+        val slot: Int = obj.footprint.quota.ordinal
     }
 
     private var entries: HashMap<Int, Entry>? = null
@@ -80,15 +83,15 @@ internal class ObjectTable {
     fun add(obj: KernelObject): Int {
         require(obj.id == 0) { "別の表に入っているオブジェクト" }
         val quota = obj.footprint.quota
-        val slot = quota.ordinal
         if (!hasRoom(quota)) throw ResourceLimitException("$quota の数が上限（${quota.perMachine}）")
         val map = entries ?: HashMap<Int, Entry>().also { entries = it }
         var id = nextObjectId
         while (id <= 0 || map.containsKey(id)) id = if (id == Int.MAX_VALUE || id <= 0) 1 else id + 1
         nextObjectId = if (id == Int.MAX_VALUE) 1 else id + 1
         obj.id = id
-        map[id] = Entry(obj)
-        counts[slot]++
+        val entry = Entry(obj)
+        map[id] = entry
+        counts[entry.slot]++
         return id
     }
 
@@ -113,14 +116,12 @@ internal class ObjectTable {
     fun release(id: Int, sink: WakeSink) {
         val map = entries
         val e = requireNotNull(map?.get(id)) { "オブジェクト $id がない" }
-        // 表から外した後にスタックが尽きて数がずれないように、先に求める
-        val slot = if (e.refCount == 1) e.obj.footprint.quota.ordinal else -1
         e.refCount--
         if (e.refCount > 0) return
         e.obj.onLastClose(sink)
         sink.wakeObject(id)
         map!!.remove(id)
-        counts[slot]--
+        counts[e.slot]--
         e.obj.releaseReferences(this, sink)
     }
 
@@ -175,7 +176,7 @@ internal class ObjectTable {
 
     private fun recount() {
         counts.fill(0)
-        entries?.values?.forEach { counts[it.obj.footprint.quota.ordinal]++ }
+        entries?.values?.forEach { counts[it.slot]++ }
     }
 
     /** ID → 参照の数を ID の順に渡す（保存の書き出し用） */
