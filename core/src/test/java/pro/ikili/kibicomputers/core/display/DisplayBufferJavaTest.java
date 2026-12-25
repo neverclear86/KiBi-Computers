@@ -11,8 +11,8 @@ class DisplayBufferJavaTest {
     @Test
     void textBufferFromJava() {
         TextBuffer b = new TextBuffer(4, 2);
-        int next = b.write(0, 0, "hi", TextBuffer.DEFAULT_FOREGROUND, TextBuffer.DEFAULT_BACKGROUND);
-        assertEquals(2, next);
+        int written = b.write(0, 0, "hi", TextBuffer.DEFAULT_FOREGROUND, TextBuffer.DEFAULT_BACKGROUND);
+        assertEquals(2, written);
         b.set(3, 1, 'x', 0xFF0000, 0x000000);
         b.fill(0, 1, 2, 1, TextBuffer.BLANK, 0, 0);
         b.copy(0, 0, 4, 1, 0, 1);

@@ -25,14 +25,16 @@ internal object Rects {
     }
 
     /**
-     * 行優先で並んだ [planes]（すべて幅 [width]・高さ [height]）の矩形 `(x, y, w, h)` を、
-     * `(dx, dy)` だけずらした位置に写す。
+     * 幅 [width]・高さ [height] の画面の矩形 `(x, y, w, h)` を `(dx, dy)` だけずらした位置に写すときの、
+     * 行ごとの写しを順に [row] で呼ぶ。
      *
-     * 写し元と写し先は画面の内側に切り取る。重なっていても、写す前の内容が写る（memmove と同じ）。
-     * 写し先にならなかった部分は元の内容のまま残る。
+     * 写し元と写し先は画面の内側に切り取る。下へずらすときは下の行から呼ぶので、[row] が1行の中の重なりを
+     * 正しく写せば（`System.arraycopy`）、重なっていても写す前の内容が写る（memmove と同じ）。
+     * 写し先にならなかった部分は呼ばない。
+     *
+     * @return 写す要素の数
      */
-    fun copy(
-        planes: Array<IntArray>,
+    inline fun copy(
         width: Int,
         height: Int,
         x: Int,
@@ -41,34 +43,29 @@ internal object Rects {
         h: Int,
         dx: Int,
         dy: Int,
-    ) {
+        row: (sourceX: Int, sourceY: Int, targetX: Int, targetY: Int, length: Int) -> Unit,
+    ): Int {
         // 写し元を画面に切り取る
         val sx0 = start(x, width)
         val sx1 = end(x, w, width)
         val sy0 = start(y, height)
         val sy1 = end(y, h, height)
-        if (sx0 >= sx1 || sy0 >= sy1) return
+        if (sx0 >= sx1 || sy0 >= sy1) return 0
         // 写し先を画面に切り取り、写し元もそれに合わせる
         val tx0 = (sx0.toLong() + dx).coerceIn(0L, width.toLong()).toInt()
         val tx1 = (sx1.toLong() + dx).coerceIn(0L, width.toLong()).toInt()
         val ty0 = (sy0.toLong() + dy).coerceIn(0L, height.toLong()).toInt()
         val ty1 = (sy1.toLong() + dy).coerceIn(0L, height.toLong()).toInt()
-        if (tx0 >= tx1 || ty0 >= ty1) return
+        if (tx0 >= tx1 || ty0 >= ty1) return 0
         val len = tx1 - tx0
         val srcX = (tx0.toLong() - dx).toInt()
         // 下へずらすときは下の行から写して、まだ写していない行を上書きしない
         if (dy > 0) {
-            for (ty in ty1 - 1 downTo ty0) copyRow(planes, width, srcX, ty - dy, tx0, ty, len)
+            for (ty in ty1 - 1 downTo ty0) row(srcX, ty - dy, tx0, ty, len)
         } else {
-            for (ty in ty0 until ty1) copyRow(planes, width, srcX, ty - dy, tx0, ty, len)
+            for (ty in ty0 until ty1) row(srcX, ty - dy, tx0, ty, len)
         }
-    }
-
-    private fun copyRow(planes: Array<IntArray>, width: Int, sx: Int, sy: Int, tx: Int, ty: Int, len: Int) {
-        val from = sy * width + sx
-        val to = ty * width + tx
-        // 同じ配列の中の重なりは System.arraycopy が正しく扱う
-        for (plane in planes) System.arraycopy(plane, from, plane, to, len)
+        return len * (ty1 - ty0)
     }
 
     /**

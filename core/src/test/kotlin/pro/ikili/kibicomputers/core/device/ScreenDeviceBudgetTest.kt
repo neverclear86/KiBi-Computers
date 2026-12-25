@@ -83,7 +83,7 @@ class ScreenDeviceBudgetTest {
     @Test
     fun `プロセスの出力はプロセスのスレッドで書くので、メインスレッドの上限で止めず、なくさずに書いた順に出す`() = timeout(limit) {
         val screen = TextBuffer(40, 10)
-        // 1行ごとに画面全体（400 セル）を写す。メインスレッドで書くなら、1 tick に数行しか進まない上限
+        // 3,000 行の出力は、メインスレッドで書くなら何十 tick もかかる上限
         boot(screen, 2_000) { b ->
             b.keyboard.input(KeyboardEvent.Paste("for i=1,3000 do print(i) end\n"))
             var held = false
@@ -111,7 +111,7 @@ class ScreenDeviceBudgetTest {
 
     @Test
     fun `まとめられない1行送りの連打でも、メインスレッドの tick は重くならない`() = timeout(limit) {
-        // 1行送りの間に文字を挟むと、まとめられず、1回ごとに画面全体を写す。その重さはプロセスが燃料で払う（#355）
+        // 1行送りの間に文字を挟むと、まとめられず、1回ごとに行を消す。その重さはプロセスが燃料で払う（#355）
         flood("\\27[Sx")
     }
 
@@ -215,7 +215,7 @@ class ScreenDeviceBudgetTest {
             // 書き手のスレッドが遅れても（混んだ環境）、書くと予約した出力はメインスレッドが取り出さないので、一度も止めない（#419）
             assertEquals(0, held, "メインスレッドで出力を止めた tick（#355）")
             assertEquals(MachineState.RUNNING, b.machine.state)
-            // 時間は機械に左右されるので、ゆるく見る（上限がなければ1 tick に数千回、画面全体を写す）
+            // 時間は機械に左右されるので、ゆるく見る（上限がなければ1 tick に数千回の1行送りを処理する）
             val avgMillis = totalNanos / 250 / 1_000_000.0
             assertTrue(avgMillis < 20.0, "avg tick $avgMillis ms")
         }

@@ -74,9 +74,9 @@ class TextBufferTest {
     }
 
     @Test
-    fun `writeは1コードポイントを1セルに書き次のx座標を返す`() {
+    fun `writeは1コードポイントを1セルに書き書いたセルの数を返す`() {
         val b = TextBuffer(6, 2)
-        assertEquals(5, b.write(1, 0, "a😀漢b", 0xFF0000, 0x00FF00))
+        assertEquals(4, b.write(1, 0, "a😀漢b", 0xFF0000, 0x00FF00))
         assertEquals(" a" + String(Character.toChars(0x1F600)) + "漢b ", b.row(0))
         assertEquals(0xFF0000, b.getForeground(2, 0))
         assertEquals(0x00FF00, b.getBackground(4, 0))
@@ -88,11 +88,11 @@ class TextBufferTest {
         val b = TextBuffer(4, 2)
         assertEquals(3, b.write(-2, 0, "abcde", 0, 0))
         assertEquals("cde ", b.row(0))
-        assertEquals(6, b.write(2, 1, "wxyz", 0, 0))
+        assertEquals(2, b.write(2, 1, "wxyz", 0, 0))
         assertEquals("  wx", b.row(1))
-        b.write(0, 5, "zzz", 0, 0)
+        assertEquals(0, b.write(0, 5, "zzz", 0, 0))
         assertEquals("cde ", b.row(0))
-        assertEquals(Int.MAX_VALUE, b.write(Int.MAX_VALUE - 1, 0, "abc", 0, 0))
+        assertEquals(0, b.write(Int.MAX_VALUE - 1, 0, "abc", 0, 0))
     }
 
     @Test
@@ -161,6 +161,83 @@ class TextBufferTest {
         b.copy(0, 0, 4, 2, Int.MAX_VALUE, Int.MIN_VALUE)
         assertEquals("abcd", b.row(0))
         assertEquals("efga", b.row(1))
+    }
+
+    @Test
+    fun `scrollは領域の行を幅いっぱいにずらし空いた行を消して消したセルの数を返す`() {
+        val b = TextBuffer(3, 5)
+        fun reset() {
+            for (y in 0 until 5) b.write(0, y, "$y$y$y", y, y)
+        }
+        fun rows() = (0 until 5).map { b.row(it) }
+        reset()
+        assertEquals(3, b.scroll(1, 3, 1, 8, 9))
+        assertEquals(listOf("000", "222", "333", "   ", "444"), rows())
+        assertEquals(2, b.getForeground(0, 1))
+        assertEquals(8, b.getForeground(2, 3))
+        assertEquals(9, b.getBackground(2, 3))
+        reset()
+        assertEquals(6, b.scroll(1, 3, -2, 0, 0))
+        assertEquals(listOf("000", "   ", "   ", "111", "444"), rows())
+        // 領域の高さ以上は全部を消す。画面の外の行は無視する
+        reset()
+        assertEquals(15, b.scroll(-5, 100, Int.MIN_VALUE, 0, 0))
+        assertEquals(List(5) { "   " }, rows())
+        reset()
+        assertEquals(6, b.scroll(3, 100, Int.MAX_VALUE, 0, 0))
+        assertEquals(listOf("000", "111", "222", "   ", "   "), rows())
+        val revision = b.revision
+        assertEquals(0, b.scroll(0, 4, 0, 0, 0))
+        assertEquals(0, b.scroll(3, 2, 1, 0, 0))
+        assertEquals(0, b.scroll(5, 9, 1, 0, 0))
+        assertEquals(0, b.scroll(Int.MAX_VALUE, Int.MIN_VALUE, 1, 0, 0))
+        assertEquals(0, b.scroll(-9, -1, 1, 0, 0))
+        assertEquals(revision + 5, b.revision)
+    }
+
+    @Test
+    fun `fillとcopyとresizeは触ったセルの数を返す`() {
+        val b = TextBuffer(4, 3)
+        assertEquals(4, b.fill(-1, 1, 3, 10, '#'.code, 1, 2))
+        assertEquals(0, b.fill(0, 0, -1, 2, 'x'.code, 0, 0))
+        assertEquals(12, b.clear())
+        assertEquals(6, b.copy(1, 0, 4, 2, -1, 0))
+        assertEquals(0, b.copy(0, 0, 4, 2, 10, 0))
+        // 幅が同じなら残る行は触らず、増えた行だけを作る
+        assertEquals(8, b.resize(4, 5))
+        assertEquals(0, b.resize(4, 2))
+        assertEquals(10, b.resize(5, 2))
+    }
+
+    @Test
+    fun `写しを取った後に書いても写しは変わらず、写しに書いても元は変わらない`() {
+        val writes = listOf<(TextBuffer) -> Unit>(
+            { it.set(1, 1, 'z'.code, 1, 1) },
+            { it.write(0, 0, "zz", 1, 1) },
+            { it.fill(0, 0, 4, 1, 'z'.code, 1, 1) },
+            { it.fill(1, 1, 2, 2, 'z'.code, 1, 1) },
+            { it.copy(0, 0, 3, 1, 1, 0) },
+            { it.copy(0, 0, 4, 2, 0, 1) },
+            { it.scroll(0, 2, 1, 1, 1) },
+            { it.scroll(0, 2, -1, 1, 1) },
+            { it.clear(1, 1) },
+            { it.resize(3, 3) },
+            { it.resize(4, 2) },
+        )
+        val original = TextBuffer(4, 3)
+        for (y in 0 until 3) original.write(0, y, "abc$y", y, y)
+        val expected = (0 until 3).map { original.row(it) }
+        for ((i, write) in writes.withIndex()) {
+            for (onCopy in listOf(false, true)) {
+                val source = TextBuffer(4, 3)
+                for (y in 0 until 3) source.write(0, y, "abc$y", y, y)
+                val copy = source.copyOf()
+                val kept = if (onCopy) source else copy
+                write(if (onCopy) copy else source)
+                assertEquals(expected, (0 until kept.height).map { kept.row(it) }, "write $i, on copy $onCopy")
+                assertTrue(kept.contentEquals(original), "write $i, on copy $onCopy")
+            }
+        }
     }
 
     @Test
