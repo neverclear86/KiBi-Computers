@@ -13,8 +13,8 @@ import pro.ikili.kibicomputers.core.kernel.process.StepResult
 import pro.ikili.kibicomputers.core.kernel.sched.FairShareGroup
 import pro.ikili.kibicomputers.core.kernel.sched.PermitPool
 import pro.ikili.kibicomputers.core.kernel.sched.WorkerPool
+import pro.ikili.kibicomputers.core.testing.RecordingLogger
 import java.time.Duration
-import java.util.ResourceBundle
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -27,32 +27,6 @@ import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 /** 許可を次へ渡した後に、ワーカーへ渡せなかったとき（#870）。許可は取り残しの列で持ったまま、後で渡し直す */
 @Timeout(10, unit = TimeUnit.MINUTES) // 止まったときの保険（合否の基準ではない。#916）
 internal class PermitHandOffFailureTest {
-    /** 出したものを拾う [System.Logger] */
-    private class RecordingLogger : System.Logger {
-        data class Line(val level: System.Logger.Level, val message: String, val thrown: Throwable?)
-
-        val lines: MutableList<Line> = CopyOnWriteArrayList()
-
-        override fun getName(): String = "test"
-
-        override fun isLoggable(level: System.Logger.Level): Boolean = true
-
-        override fun log(level: System.Logger.Level, bundle: ResourceBundle?, msg: String?, thrown: Throwable?) {
-            lines += Line(level, msg ?: "", thrown)
-        }
-
-        // 既定の log(level, msg) は params に null の配列を渡して、下の vararg の Kotlin の実装が NPE になるので、ここで受ける
-        override fun log(level: System.Logger.Level, msg: String?) {
-            lines += Line(level, msg ?: "", null)
-        }
-
-        override fun log(level: System.Logger.Level, bundle: ResourceBundle?, format: String?, vararg params: Any?) {
-            lines += Line(level, format ?: "", null)
-        }
-
-        fun of(level: System.Logger.Level): List<Line> = lines.toList().filter { it.level == level }
-    }
-
     /** [single] なら、ワーカーは1本だけ（渡した順に動く） */
     private class Fixture(
         permits: Int,

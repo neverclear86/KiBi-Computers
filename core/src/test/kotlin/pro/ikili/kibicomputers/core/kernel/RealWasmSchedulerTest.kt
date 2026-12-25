@@ -4,19 +4,17 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
-import org.junit.jupiter.api.assertThrows
 import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.kernel.process.StepResult
 import java.time.Duration
-import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicLong
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
  * 実際の Endive で、燃料を計測しない読み込み（[SharedPrograms.load]。挿入なし）の WASM を動かす。
- * 計算中の pauseAll が時間切れになることと、割り込みによる停止を確かめる（ADR 0043）。燃料の計測は FuelMeteringTest で確かめる。
+ * 計算中は quiesce しても止まらないことと、割り込みによる停止を確かめる（ADR 0043）。燃料の計測は FuelMeteringTest で確かめる。
  */
 class RealWasmSchedulerTest {
     private val fib: Program by lazy { loadResource("fib.wasm") }
@@ -53,7 +51,7 @@ class RealWasmSchedulerTest {
      * 割り込みが効かないと stop でも Harness の片付けでも止まらないので、Endive を上げたときの検査を兼ねる。
      */
     @Test
-    fun `終わらない計算はpauseAllでTimeoutExceptionになり、stopでEndiveの中断によってKILLEDになる`() = timeout(Duration.ofSeconds(30)) {
+    fun `終わらない計算はquiesceしても動き続け、stopでEndiveの中断によってKILLEDになる`() = timeout(Duration.ofSeconds(30)) {
         Harness().use { h ->
             val m = h.machine()
             val driver = TestDriver(ProcessKind.BLOCKING) { ctx ->
@@ -63,7 +61,13 @@ class RealWasmSchedulerTest {
             }
             val pid = m.spawnTest(forever, driver, unmetered = true)
             eventually { h.scheduler.activeProcesses == 1 }
-            assertThrows<TimeoutException> { h.scheduler.pauseAll(100) }
+            m.quiesce().use {
+                repeat(5) {
+                    h.scheduler.tick()
+                    Thread.sleep(10)
+                }
+                assertEquals(1, h.scheduler.activeProcesses, "quiesce で止まった")
+            }
             m.stop()
             m.awaitTerminationOrFail()
             assertState(ProcessState.KILLED, m, pid)
