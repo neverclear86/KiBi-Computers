@@ -479,6 +479,7 @@ KiBi のコンピューターは、Minecraft の中のブロック（ケース�
 
 - 1 本の ADR にする。中身は「同じ操作は、p1・p2・p3 で同じカーネルの関数を通る。結果は、それぞれの仕様の言葉（errno・`error-code`・stream のエラー）に写す」。
 - WASI の仕様が決めている差は、仕様に従う。syscall の文書の「p1 との差」の表に理由と一緒に書く。準拠テストの「既知の差」は別の一覧で、テスト名で引く（[verification.md](verification.md) の「T2 の確かめ方」。#1202）。
+- ファイルの操作は、引数・パス・基点・権利の検査とその順、受け付ける値の範囲（offset・size・時刻の u64）も p1 にそろえる（#1388）。p1 に当たる操作のないもの（`*-via-stream` の offset）は対象にしない。今の順と値は差の表の `d-u64-range`・`d-path-check-order` で、`DescriptorOperationParityTest` が突き合わせる。
 - 標準 OS は p1 のまま（p2 は保存できないため）。
 - p3 と #269 は、ステージ2 で一緒に設計する。
 
