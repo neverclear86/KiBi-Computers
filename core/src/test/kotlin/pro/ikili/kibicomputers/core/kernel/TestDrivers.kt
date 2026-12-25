@@ -315,6 +315,19 @@ internal class Harness(
  */
 internal fun Harness.assertNoThreadHolds() = eventually(30_000, "スレッドを持つ待ちの枠を使っている") { scheduler.blockingProcesses == 0 }
 
+/**
+ * [machines] を全部止め（[Machine.quiesce]）、燃料を受け取って動いているプロセスがサーバー全体で 0 になるまで待つ。返したものを閉じると、
+ * 全部続ける。止めるのはスライスの単位なので、待つのは手持ちを使い切るまで。止めないマシンや、燃料を計測しないプロセスが
+ * 動いていると 0 にならない
+ */
+internal fun Harness.quiesceAndAwait(vararg machines: Machine): AutoCloseable {
+    val handles = machines.map { it.quiesce() }
+    // 止める前に「止められていない」と読んだ tryActivate はカーネルロックの中なので、ロックを一度取れば、その分も数え終わっている
+    machines.forEach { m -> m.lock.withLockValue { } }
+    eventuallyEquals(0, "止めたのに動いているプロセスがある") { scheduler.activeProcesses }
+    return AutoCloseable { handles.forEach { it.close() } }
+}
+
 internal fun Machine.spawnTest(program: Program, driver: ProcessDriver, unmetered: Boolean = false, parentPid: Int = 0): Int =
     spawn(program, driver, SpawnOptions(allowUnmetered = unmetered), parentPid)
 

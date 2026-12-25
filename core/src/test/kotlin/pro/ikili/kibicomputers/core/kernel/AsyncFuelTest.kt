@@ -46,9 +46,6 @@ import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 class AsyncFuelTest {
     private val limit = Duration.ofSeconds(120)
 
-    /** `pauseAll` が止まるまで待つ上限（保険。CI の負荷で落ちないよう長く取る）。tick のループの待ちはこれより長くする */
-    private val pauseAllLimitMs = 60_000L
-
     private fun resource(name: String): ByteArray =
         requireNotNull(javaClass.getResourceAsStream("/kibicomputers/wasm/$name")) { "$name がリソースにない" }.use { it.readBytes() }
 
@@ -320,7 +317,7 @@ class AsyncFuelTest {
     fun `譲って並んだ待ち手を起こせないまま数えた後は、CPUを取り直して燃料がなくても二重に数えず、受け取ったら状態を戻す`() = timeout(limit) {
         // #1085: 起こす側が燃料がなくて起こせなかったとき（Machine.wakeFuelWaitersLocked）に数えて WAITING_FUEL にした待ちは、次の tick に
         // 起こされて CPU を取り直したときに燃料がなくても（onFuelExhausted の onNoFuelLocked）、もう一度は数えない
-        // （ProcessRuntime.fuelQueuedYieldCounted）。取り直したときに燃料がない形は、起こされた直後（afterFuelWait）に一時停止して作る
+        // （ProcessRuntime.fuelQueuedYieldCounted）。取り直したときに燃料がない形は、起こされた直後（afterFuelWait）に quiesce して作る
         //
         // #1126: 形ができるのは、待機点型（tick の 2 番目に巻き戻した側）のスレッドが、その tick の燃料が尽きた後に外れるときだけ
         // （外れるときの続きの起こしが、燃料がないと見て数える）。以前は外れるのを「尽きてから 3 ms（上限 50 ms）」と壁時計で遅らせ、
@@ -341,11 +338,11 @@ class AsyncFuelTest {
 
             // tick の残りが 2 スライス以下で巻き戻した待機点型のスレッドが外れるのを、全員が燃料待ちの列に入るまで遅らせる
             // （燃料が尽きた後か、止まった待ち手のほかに進める者がいなくなったとき。後者は時間で抜けると、外れるまで誰も進めない）。
-            // 一時停止・止める割り込み・テストの終わりでも抜ける（止めるときの割り込みで投げないよう、sleep でなく回して待つ）
+            // quiesce・止める割り込み・テストの終わりでも抜ける（止めるときの割り込みで投げないよう、sleep でなく回して待つ）
             val released = AtomicBoolean(false)
             h.scheduler.hooks.beforeUnregister = { mm, _ ->
                 if (mm.lock.withLockValue { mm.kernel.fuel } in 1..2 * slice) {
-                    while (!released.get() && !Thread.currentThread().isInterrupted && !h.scheduler.isPaused &&
+                    while (!released.get() && !Thread.currentThread().isInterrupted && !mm.isQuiesced &&
                         mm.lock.withLockValue { mm.fuelWaiterCount < processes }
                     ) {
                         Thread.onSpinWait()
@@ -356,7 +353,7 @@ class AsyncFuelTest {
             val armed = AtomicBoolean(true)
             val paused = AtomicBoolean(false)
             val resumed = AtomicBoolean(false)
-            val pause = AtomicReference<PauseHandle?>()
+            val pause = AtomicReference<AutoCloseable?>()
             val failure = AtomicReference<Throwable?>()
             val lastQueuedBlocks = AtomicLong(0)
             val stateAtWake = AtomicReference<ProcessState?>()
@@ -373,8 +370,8 @@ class AsyncFuelTest {
                     val countedByWaker = blocks > lastQueuedBlocks.getAndSet(blocks)
                     if (counted && countedByWaker && armed.compareAndSet(true, false)) {
                         stateAtWake.set(state)
-                        // 止まるまでの上限は保険（実行中の側が手持ちのスライスを使い切れば止まる）。CI の負荷で落ちないよう長く取る
-                        pause.set(h.scheduler.pauseAll(pauseAllLimitMs))
+                        // 実行中の側が手持ちのスライスを使い切れば止まる（このフックはカーネルロックの外なので、待ってよい）
+                        pause.set(h.quiesceAndAwait(mm))
                         blockingWaitsAtPause.set(h.scheduler.fuelBlockingWaits.get())
                         queuedBlocksAtPause.set(mm.queuedYieldFuelBlockCount)
                         paused.set(true)
@@ -410,8 +407,7 @@ class AsyncFuelTest {
                 val queues0 = m.yieldQueueCount
                 val blocks0 = m.queuedYieldFuelBlockCount
                 h.scheduler.tick()
-                // 待ちの上限は pauseAll の上限より長く取る。一時停止が遅いときは、pauseAll の失敗（failure）が先に出て原因が分かる
-                eventuallyDescribe(pauseAllLimitMs + 30_000, { "tick $k: 燃料を使い切らず、一時停止もしない。${describe()}" }) {
+                eventuallyDescribe(90_000, { "tick $k: 燃料を使い切らず、一時停止もしない。${describe()}" }) {
                     // 一時停止に入った（armed が下りた）後は、一時停止が終わるのを待つ
                     paused.get() || failure.get() != null || (armed.get() && settled())
                 }
@@ -994,7 +990,7 @@ class AsyncFuelTest {
             val s = Spin(h, m, listOf("main", "2", "50000"))
             h.scheduler.tick()
             eventually(30_000, "燃料切れで巻き戻さない") { s.waitingFuelThreadless() }
-            h.scheduler.pauseAll(5_000).use {
+            h.quiesceAndAwait(m).use {
                 assertTrue(m.isAtWaitPoint)
                 repeat(5) { h.scheduler.tick() }
                 assertTrue(s.waitingFuelThreadless(), "一時停止の間に動いた")
