@@ -81,6 +81,9 @@ class DescriptorOperationParityTest {
         // TestMemoryFileSystem がその大きさの配列を作ろうとするので入れない
         READ_MAX, READ_OVER, READ_U64_MAX, WRITE_MAX, WRITE_OVER, WRITE_U64_MAX, SET_SIZE_OVER, SET_SIZE_U64_MAX,
         ADVISE_MAX, ADVISE_OFFSET_OVER, ADVISE_OFFSET_U64_MAX, ADVISE_LENGTH_OVER, ADVISE_LENGTH_U64_MAX,
+
+        // 時刻（u64 のナノ秒）の 2^63 以上（#1388）。offset・size と違い、どちらの層も断らずにそのまま持つ
+        SET_TIMES_OVER, SET_TIMES_U64_MAX,
     }
 
     private data class Case(val path: String, val read: Boolean, val write: Boolean, val op: Op?)
@@ -163,7 +166,7 @@ class DescriptorOperationParityTest {
         else -> name
     }
 
-    /** パスの操作。パスが 2 つの操作は、確かめるパスを置く側ごとに分ける（もう一方の基点は [directoryBase]） */
+    /** パスの操作。パスが 2 つの操作は、確かめるパスと基点を置く側ごとに分ける（置かない側の基点は [directoryBase]） */
     private enum class PathOp {
         SYMLINK, SYMLINK_OLD, LINK_OLD, LINK_NEW,
         SET_TIMES, SET_TIMES_INVALID, SET_TIMES_NO_CHANGE,
@@ -172,6 +175,9 @@ class DescriptorOperationParityTest {
 
         /** 旧パスが絶対パス（辿れない）で、確かめるパスを新側に置く。両方のパスの長さを、辿る前に見る */
         RENAME_NEW_BAD_OLD,
+
+        /** 確かめる基点を旧側に、確かめるパスを新側に置く。両方のパスの長さを、旧側の基点より先に見る */
+        LINK_NEW_OLD_BASE, RENAME_NEW_OLD_BASE,
         OPEN, OPEN_CREATE,
     }
 
@@ -306,6 +312,7 @@ class DescriptorOperationParityTest {
                 fun times(flags: Int) = call("fd_filestat_set_times", fd, 5_000_000_000, 6_000_000_000, flags.toLong())
                 fun advise(offset: Long, length: Long) = call("fd_advise", fd, offset, length, 0)
                 fun setSize(size: Long) = call("fd_filestat_set_size", fd, size)
+                fun timesAt(nanos: Long) = call("fd_filestat_set_times", fd, nanos, nanos, (P1.FSTFLAGS_ATIM or P1.FSTFLAGS_MTIM).toLong())
                 // `/dev/tty` は読むと待ち、デバイスは読み書きが `NOSYS` なので、その 2 つは長さ 0（権利の検査だけ）で呼ぶ
                 val streamLength = if (path == tty || path == device) 0 else 4
                 when (op) {
@@ -338,6 +345,8 @@ class DescriptorOperationParityTest {
                     Op.ADVISE_OFFSET_U64_MAX -> advise(U64_MAX, 1)
                     Op.ADVISE_LENGTH_OVER -> advise(0, OVER)
                     Op.ADVISE_LENGTH_U64_MAX -> advise(0, U64_MAX)
+                    Op.SET_TIMES_OVER -> timesAt(OVER)
+                    Op.SET_TIMES_U64_MAX -> timesAt(U64_MAX)
                 }
             },
         )
@@ -370,6 +379,8 @@ class DescriptorOperationParityTest {
                     PathOp.RENAME_OLD -> call("path_rename", base, *path, dir, *other("new"))
                     PathOp.RENAME_NEW -> call("path_rename", dir, *other("f"), base, *path)
                     PathOp.RENAME_NEW_BAD_OLD -> call("path_rename", dir, *other("/f"), base, *path)
+                    PathOp.LINK_NEW_OLD_BASE -> call("path_link", base, 0, *other("f"), dir, *path)
+                    PathOp.RENAME_NEW_OLD_BASE -> call("path_rename", base, *other("f"), dir, *path)
                     PathOp.OPEN -> open(text, base = base)
                     PathOp.OPEN_CREATE -> open(text, write = true, base = base, oflags = P1.OFLAGS_CREAT)
                 }
@@ -404,6 +415,20 @@ class DescriptorOperationParityTest {
 
         fun at(seconds: Long, nanos: Int = 0) =
             newTimestamp.case("timestamp", datetime.value("seconds" to CanonValue.I64(seconds), "nanoseconds" to CanonValue.I32(nanos)))
+
+        /** u64 のナノ秒 [nanos]（p1 の `atim`・`mtim` と同じ値）の時刻 */
+        fun atNanos(nanos: Long) = at(java.lang.Long.divideUnsigned(nanos, 1_000_000_000), java.lang.Long.remainderUnsigned(nanos, 1_000_000_000).toInt())
+
+        /** `stat` が返す、読んだ時刻と変えた時刻の (seconds, nanoseconds) */
+        fun statTimes(self: CanonValue): List<Pair<Long, Int>> {
+            val (r, v) = callForValue("stat", self)
+            assertEquals(OK, r)
+            val stat = types.type<CanonType.Record>("descriptor-stat")
+            return listOf("data-access-timestamp", "data-modification-timestamp").map { name ->
+                val time = (stat.field(v!!, name) as CanonValue.Case).payload!!
+                (datetime.field(time, "seconds") as CanonValue.I64).value to (datetime.field(time, "nanoseconds") as CanonValue.I32).value
+            }
+        }
 
         /** [base] から [path] を開いた結果と、成功ならその rep */
         fun open(path: String, read: Boolean = true, write: Boolean = false, base: CanonValue = root, create: Boolean = false): Pair<String, Long> {
@@ -476,6 +501,8 @@ class DescriptorOperationParityTest {
                     Op.ADVISE_OFFSET_U64_MAX -> advise(self, U64_MAX, 1)
                     Op.ADVISE_LENGTH_OVER -> advise(self, 0, OVER)
                     Op.ADVISE_LENGTH_U64_MAX -> advise(self, 0, U64_MAX)
+                    Op.SET_TIMES_OVER -> call("set-times", self, atNanos(OVER), atNanos(OVER))
+                    Op.SET_TIMES_U64_MAX -> call("set-times", self, atNanos(U64_MAX), atNanos(U64_MAX))
                 }
             },
         )
@@ -507,6 +534,8 @@ class DescriptorOperationParityTest {
                     PathOp.RENAME_OLD -> call("rename-at", base, path, dir, str("new"))
                     PathOp.RENAME_NEW -> call("rename-at", dir, str("f"), base, path)
                     PathOp.RENAME_NEW_BAD_OLD -> call("rename-at", dir, str("/f"), base, path)
+                    PathOp.LINK_NEW_OLD_BASE -> call("link-at", base, noPathFlags, str("f"), dir, path)
+                    PathOp.RENAME_NEW_OLD_BASE -> call("rename-at", base, str("f"), dir, path)
                     PathOp.OPEN -> open(text, base = base).first
                     PathOp.OPEN_CREATE -> open(text, write = true, base = base, create = true).first
                 }
@@ -518,7 +547,7 @@ class DescriptorOperationParityTest {
     private fun nonFile(c: Case): String = when (c.op) {
         null -> OK
         Op.SYNC, Op.SYNC_DATA, Op.SET_SIZE, Op.SET_TIMES_INVALID -> "invalid"
-        Op.SET_TIMES, Op.SET_TIMES_NOW, Op.SET_TIMES_NO_CHANGE -> "unsupported"
+        Op.SET_TIMES, Op.SET_TIMES_NOW, Op.SET_TIMES_NO_CHANGE, Op.SET_TIMES_OVER, Op.SET_TIMES_U64_MAX -> "unsupported"
         Op.ADVISE, Op.READ_DIRECTORY -> "invalid-seek"
         Op.READ, Op.READ_EMPTY, Op.READ_END -> if (c.read) "invalid-seek" else "bad-descriptor"
         Op.WRITE, Op.WRITE_EMPTY -> if (c.write) "invalid-seek" else "bad-descriptor"
@@ -580,6 +609,9 @@ class DescriptorOperationParityTest {
         assertEquals("invalid", result("rw/f.txt", Op.WRITE_U64_MAX))
         assertEquals("invalid", result("dir", Op.SET_SIZE_OVER))
         assertEquals("invalid", result("dir", Op.ADVISE_LENGTH_U64_MAX))
+        assertEquals(OK, result("rw/f.txt", Op.SET_TIMES_OVER))
+        assertEquals(OK, result("rw/f.txt", Op.SET_TIMES_U64_MAX))
+        assertEquals("read-only", result("ro/f.txt", Op.SET_TIMES_U64_MAX))
     }
 
     @Test
@@ -597,7 +629,7 @@ class DescriptorOperationParityTest {
         // 代表を固定する（両方の層が一緒にずれても落ちるように）
         fun check(expected: String, op: PathOp, path: String, base: String = directoryBase) = assertEquals(expected, p2[PathCase(base, path, op)], "$op $path")
         // リンクはパスを辿らない。見るのは、両方のパスの長さ → 基点
-        for (op in listOf(PathOp.SYMLINK, PathOp.SYMLINK_OLD, PathOp.LINK_OLD, PathOp.LINK_NEW)) {
+        for (op in listOf(PathOp.SYMLINK, PathOp.SYMLINK_OLD, PathOp.LINK_OLD, PathOp.LINK_NEW, PathOp.LINK_NEW_OLD_BASE)) {
             for (path in listOf("f", "/f", "../base.txt", "", "none", LONG_NAME, PATH_MAX)) {
                 check("unsupported", op, path)
                 check("not-directory", op, path, base = fileBase)
@@ -613,6 +645,8 @@ class DescriptorOperationParityTest {
         check(OK, PathOp.STAT, PATH_MAX)
         check("name-too-long", PathOp.RENAME_NEW_BAD_OLD, PATH_OVER)
         check("not-permitted", PathOp.RENAME_NEW_BAD_OLD, "none")
+        check("name-too-long", PathOp.RENAME_NEW_OLD_BASE, PATH_OVER, base = fileBase)
+        check("not-directory", PathOp.RENAME_NEW_OLD_BASE, "none", base = fileBase)
         check("not-directory", PathOp.METADATA_HASH, "f/")
         for (op in listOf(PathOp.SET_TIMES, PathOp.STAT, PathOp.METADATA_HASH, PathOp.UNLINK, PathOp.RENAME_OLD, PathOp.OPEN)) check(OK, op, "f")
         for (op in listOf(PathOp.CREATE_DIRECTORY, PathOp.RENAME_NEW, PathOp.OPEN_CREATE)) check(OK, op, "none")
@@ -638,6 +672,32 @@ class DescriptorOperationParityTest {
             assertEquals(second.first, second.second)
             // 時計を本当に読んでいる
             assertTrue(first.first > 1_000 && second.first > first.first, "$first $second")
+        }
+    }
+
+    @Test
+    fun `2の63乗以上の時刻はp1と同じ値で持ち、u64に収まらない時刻はoverflow（#1388）`() = timeout(limit) {
+        inP2 { ctx ->
+            fun stored() = ctx.vfs.stat(VfsPath.parse("/rw/f.txt")).let { it.accessedNanos to it.modifiedNanos }
+            val self = CanonValue.Handle(open("rw/f.txt").also { assertEquals(OK, it.first) }.second.toInt())
+            val path = CanonValue.str("rw/f.txt")
+            val over = 9_223_372_036L to 854_775_808
+            val max = 18_446_744_073L to 709_551_615
+
+            // p1 の atim・mtim に同じ u64 を渡したときと同じビット列を持ち、stat は設定した時刻を返す
+            assertEquals(OK, call("set-times", self, atNanos(OVER), atNanos(U64_MAX)))
+            assertEquals(OVER to U64_MAX, stored())
+            assertEquals(listOf(over, max), statTimes(self))
+            assertEquals(OK, call("set-times-at", root, noPathFlags, path, atNanos(U64_MAX), atNanos(OVER)))
+            assertEquals(U64_MAX to OVER, stored())
+            assertEquals(listOf(max, over), statTimes(self))
+
+            // u64 に収まらない時刻（p1 では表せない）は overflow で、何も変えない。seconds が Long で負になる値も同じ
+            for (time in listOf(at(max.first, max.second + 1), at(max.first + 1), at(OVER), at(-9_223_372_036), at(U64_MAX))) {
+                assertEquals("overflow", call("set-times", self, time, noChange))
+                assertEquals("overflow", call("set-times-at", root, noPathFlags, path, noChange, time))
+            }
+            assertEquals(U64_MAX to OVER, stored())
         }
     }
 

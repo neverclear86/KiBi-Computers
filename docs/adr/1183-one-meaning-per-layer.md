@@ -5,6 +5,7 @@
 - 前提: ADR 0054（`/dev`。fd とパスで種類が違う）、0073（`kibi:*` の WIT）、0264（Canonical ABI）、0267（`wasi:*` の p2 のホスト）、0616（Component Model の層の検査の順）、0685（`kibi:*` の p2）、0757（p2 の待機点）、0777（`kibi:computer/memory` の p2）
 - 後続: #1202（p1 の準拠テストの「既知の差」。この ADR の差の表と対にする）、#1216（二重に持っている実装を 1 つにする）、#266・#268・#269（p3 と p2 の保存。ステージ2）
 - 追記（#1202）: p1 の準拠テストの「既知の差」は、この ADR の差の表と対にせず、テスト名で引く（あの表は層どうしの差で、p1 とテスト集の差に当たる行がない）。決定は [ADR 1202](1202-wasi-p1-testsuite.md)、今の決まりは `docs/design/verification.md` の「T2 の確かめ方」
+- 追記（#1388）: ファイルの操作の検査の順と u64 の引数の、今の決まりは `docs/design/stage1-basic-os.md` の「決定 5」
 - 番号は Issue 番号にそろえている
 
 ## 背景
@@ -81,14 +82,3 @@ p1 と p2・p3 で見え方の違うものを見つけたら、次のどれか�
 - 待つ輪: 層が渡すのは、判定（`WasiP1Poll.evaluate`・`WasiP2Io` の `evaluate`。燃料と結果の形は層のもの）、巻き戻せるか、巻き戻すときの `AsyncWait` の作り方（p1 は相対の期限の基準時刻を入れて保存する。p2 は入れない）、タイマーを動かせないときの代わりの値（`WaitStep.Pending.ifTimerUnavailable`）。p1 は値を渡さず、`ResourceLimitException` を `pollOneoff` で受けて `AGAIN` にする。p2 は期限の来ていない時計の pollable の添字を渡す（`d-timer-exhausted`。ADR 0267）。p1 の `P1Wait.NONE`（1 回だけ判定して、まだなら `AGAIN`。タイマーは開かない）は p1 の層に残した。
 - パス: 基点の取り方とそのエラー（p1 の `BADF`・`NOTDIR`、p2 の descriptor の検査と `mutate-directory` の確認）は層に残し、共有するのは基点の `VfsPath` と文字列からの辿り方だけ（ロックを持たない）。
 - 振る舞い（errno・検査の順・燃料・判定の回数・保存の中身）は変えていない。巻き戻せない待ち方で前のタイマーを引き継いだとき（来ないはずの場合）は、p1 も p2 と同じく待つ前に閉じる（前は p1 だけ、返るときに閉じていた）。
-
-## 追記（#1388）
-
-#1220 の後に残っていた差を p2 の側で p1 にそろえ、差の表の `d-u64-range`・`d-path-check-order` を「直した」に移した（ID は変えない）。p1 の側は変えていない。
-
-- 2^63 以上の offset・size は、`read`・`write`・`set-size`・`advise` とも、権利・種類の検査より先に `invalid`。
-- `*-at` の検査の順は、時刻の引数の誤り → パスの長さ（2 つなら両方）→ 基点 → 辿る → `mutate-directory` → VFS。`symlink-at`・`link-at` は基点まで確かめたら、パスを辿らずに `unsupported`。`mutate-directory` は p1 に当たる検査がない（`d-mutate-directory`）ので、位置は変えていない。
-- `metadata-hash-at` は、普通のファイルに末尾の `/` を付けたパスを `not-directory` にする（`stat-at`・`path_filestat_get` と同じ）。
-- `set-times`・`set-times-at` は、両方の時刻が `now` のとき、時計を 1 回だけ読む（p1 と同じく、2 つの時刻が等しくなる）。
-- **`read-via-stream`・`write-via-stream` の offset は対象にしない**（2^63 - 1 に飽和させるまま）。p1 に offset を渡して stream を作る操作はなく、「同じ操作」に当たらない。結果（作るのは成功し、読みは終わり、書きは `file-too-large`）は、p1 で位置を 2^63 - 1 に動かして読み書きしたときと同じ。
-- `DescriptorOperationParityTest` が、u64 の端の offset・size と、「基点 × パス × 操作」のすべての組を p1 と突き合わせる。

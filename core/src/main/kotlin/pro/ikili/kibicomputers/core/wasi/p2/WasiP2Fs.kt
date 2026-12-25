@@ -44,6 +44,8 @@ import pro.ikili.kibicomputers.core.wasi.p2.P2.body
  *   → 基点 → 辿る → `mutate-directory` → VFS。`symlink-at`・`link-at` は、基点まで確かめたら、パスを辿らずに `unsupported`
  * - `read`・`write` の offset、`set-size` の size、`advise` の offset・length は、2^63 以上なら権利・種類の検査より先に `invalid`
  *   （p1 と同じ。[fileOffset]）。`read` の length と、p1 に当たる操作のない `*-via-stream` の offset は 2^63 - 1 に飽和させる（[P2.u64]）
+ * - 時刻は p1 の `atim`・`mtim` と同じ u64 のナノ秒で、VFS の `Long` はそのビット列（2^63 以上も断らない）。`datetime` との変換も符号なしで
+ *   行い、u64 に収まらない時刻は `overflow`（#1388）
  * - descriptor そのものへの操作（`read`・`write`・`set-size`・`set-times`・`advise`・`sync`・`read-directory`）の対象の検査は、p1 の `fd_*` と
  *   共有の [FdTarget]（ファイル以外の descriptor のエラーは操作ごとに違う。#1220）
  * - descriptor の `read`・`write` と、`read-via-stream` などの stream は、自分の位置で読み書きする（`OpenFile.position` は使わない）
@@ -59,6 +61,8 @@ internal object WasiP2Fs {
     private const val FLAG_READ = 1
     private const val FLAG_WRITE = 2
     private const val FLAG_MUTATE = 32
+
+    private const val NANOS_PER_SECOND = 1_000_000_000L
 
     /** `read-directory-entry` が読み直したときの、燃料 1 あたりの項目数（仮の値。確定は #251。呼び出しごとに 1 は別に足す） */
     private const val DIRECTORY_ENTRIES_PER_FUEL = 64
@@ -81,8 +85,8 @@ internal object WasiP2Fs {
         } else {
             CanonValue.some(
                 datetime.value(
-                    "seconds" to CanonValue.I64(Math.floorDiv(nanos, 1_000_000_000L)),
-                    "nanoseconds" to CanonValue.I32(Math.floorMod(nanos, 1_000_000_000L).toInt()),
+                    "seconds" to CanonValue.I64(java.lang.Long.divideUnsigned(nanos, NANOS_PER_SECOND)),
+                    "nanoseconds" to CanonValue.I32(java.lang.Long.remainderUnsigned(nanos, NANOS_PER_SECOND).toInt()),
                 ),
             )
         }
@@ -113,12 +117,10 @@ internal object WasiP2Fs {
                 val d = (v as CanonValue.Case).payload!!
                 val s = (datetime.field(d, "seconds") as CanonValue.I64).value
                 val ns = (datetime.field(d, "nanoseconds") as CanonValue.I32).value.toLong() and 0xffffffffL
-                if (ns >= 1_000_000_000L) fsError(Errno.INVAL)
-                try {
-                    Math.addExact(Math.multiplyExact(s, 1_000_000_000L), ns)
-                } catch (_: ArithmeticException) {
-                    fsError(Errno.OVERFLOW)
-                }
+                if (ns >= NANOS_PER_SECOND) fsError(Errno.INVAL)
+                // seconds は u64。全体が u64 のナノ秒に収まる最大の seconds を超えたら overflow（`-1L - ns` は u64 の最大 - ns）
+                if (java.lang.Long.compareUnsigned(s, java.lang.Long.divideUnsigned(-1L - ns, NANOS_PER_SECOND)) > 0) fsError(Errno.OVERFLOW)
+                s * NANOS_PER_SECOND + ns
             }
         }
 
