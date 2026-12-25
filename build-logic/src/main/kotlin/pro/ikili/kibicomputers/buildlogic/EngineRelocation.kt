@@ -33,7 +33,11 @@ internal class EngineRelocation {
 
         override fun mapValue(value: Any?): Any? {
             if (value !is String) return super.mapValue(value)
-            val mapped = if (inLog && value == ENDIVE_LOGGER) RELOCATED_LOGGER else relocateText(value)
+            val mapped = when {
+                inLog && value == ENDIVE_LOGGER -> RELOCATED_LOGGER
+                value.startsWith("$ENDIVE_LOGGER.") -> "$RELOCATED_LOGGER.${value.removePrefix("$ENDIVE_LOGGER.")}"
+                else -> relocateText(value)
+            }
             if (mapped != value) rewrittenStrings++
             return mapped
         }
@@ -46,7 +50,12 @@ internal class EngineRelocation {
         private const val ENDIVE_PATH = "run/endive"
         private const val ENDIVE_LOGGER = "endive"
 
-        /** Endive のロガーの名前。`kibicomputers` の下に置き、接続層のログの経路（`CoreLogRouting.ROOT`）に乗せる */
+        /**
+         * Endive のロガーの名前。`kibicomputers` の下に置き、接続層のログの経路（`CoreLogRouting.ROOT`）に乗せる。
+         *
+         * Endive が読むシステムプロパティの鍵（`endive.hugeMethodLimit` など）の頭も、同じ名前に移す。プロパティは JVM 全体で共有なので、
+         * 公式の名前のままだと、別の MOD やその起動引数の設定で KiBi の分け方が変わり、見積もり（`CompileWork`）の定数と合わなくなる
+         */
         private const val RELOCATED_LOGGER = "kibicomputers.endive"
 
         private val PACKAGES = listOf("run.endive." to "$ENGINE_PACKAGE.endive.", "org.objectweb.asm." to "$ENGINE_PACKAGE.asm.")

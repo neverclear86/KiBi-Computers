@@ -109,6 +109,12 @@ internal class SoePositions {
     companion object {
         private const val MOD = "pro.ikili.kibicomputers."
 
+        /** 同梱の Endive・ASM（と、ゲストをコンパイルしたクラス）の名前（#1302）。[MOD] の下だが、この MOD のコードではない */
+        private const val ENGINE = "${MOD}engine."
+
+        /** この MOD のコードのフレームのクラス [c] か（同梱の WASM ランタイムは含めない） */
+        fun isModFrame(c: String): Boolean = c.startsWith(MOD) && !c.startsWith(ENGINE)
+
         /**
          * テストのコード（詰め物の再帰・テストのラムダ・テストの支え）。パッケージを問わず、本体の区画（VFS・カーネルなど）に数えない
          * （`DiskFileSystemStackExhaustionTest` は `core.kernel.vfs` にあるので、名前で見分ける）
@@ -144,19 +150,19 @@ internal class SoePositions {
             if (sawLock) {
                 // 呼び手がこの MOD でなければ（NIO の中のロックなど）、JDK のロックの途中
                 var j = i
-                while (j < trace.size && !trace[j].className.startsWith(MOD)) {
+                while (j < trace.size && !isModFrame(trace[j].className)) {
                     val c = trace[j].className
                     if (c.startsWith("java.nio.") || c.startsWith("sun.nio.") || c.startsWith("java.io.")) return Position.JDK_LOCK
                     j++
                 }
-                return if (i < trace.size && trace[i].className.startsWith(MOD)) Position.LOCK else Position.JDK_LOCK
+                return if (i < trace.size && isModFrame(trace[i].className)) Position.LOCK else Position.JDK_LOCK
             }
             // 一番上から下へ、最初のこの MOD のフレーム（その前に NIO を通ったか）
             var hostIo = false
             for (j in i until trace.size) {
                 val c = trace[j].className
                 if (c.startsWith("java.nio.") || c.startsWith("sun.nio.") || c.startsWith("java.io.")) hostIo = true
-                if (!c.startsWith(MOD)) continue
+                if (!isModFrame(c)) continue
                 return when {
                     hostIo -> Position.HOST_IO
                     c.startsWith("${MOD}core.display.") || c.startsWith("${MOD}core.kernel.tty.") -> Position.TERMINAL

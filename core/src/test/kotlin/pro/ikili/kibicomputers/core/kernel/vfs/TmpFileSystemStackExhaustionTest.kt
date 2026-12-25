@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import pro.ikili.kibicomputers.core.kernel.MachineClock
 import pro.ikili.kibicomputers.core.kernel.MemoryAccount
+import pro.ikili.kibicomputers.core.kernel.SoePositions
 import pro.ikili.kibicomputers.core.kernel.process.StackHeadroom
 import pro.ikili.kibicomputers.core.persist.snapshot.TmpfsSectionCodec
 import pro.ikili.kibicomputers.core.testing.STACK_CHECK_SLACK_FRAMES
@@ -186,7 +187,7 @@ class TmpFileSystemStackExhaustionTest {
 
         /** 断られたとき、尽きた位置が入口の確かめ（`StackHeadroom`）の中だったか */
         val inProbe: Boolean
-            get() = soe?.stackTrace?.firstOrNull { it.className.startsWith(MOD_PACKAGE) }?.className == StackHeadroom::class.java.name
+            get() = soe?.stackTrace?.firstOrNull { SoePositions.isModFrame(it.className) }?.className == StackHeadroom::class.java.name
     }
 
     private class Run(val op: Op, val hostBody: Boolean, val pool: Array<Fixture>) {
@@ -525,8 +526,6 @@ class TmpFileSystemStackExhaustionTest {
 
         /** 期待した errno で断られるはずの型が通った（試験の組み方の誤り） */
         const val UNEXPECTED_SUCCESS = 6
-
-        const val MOD_PACKAGE = "pro.ikili.kibicomputers."
 
         /** 底に近い深さを選ぶための確かめの段数（操作の確かめ [StackHeadroom.TMPFS_FRAMES] の何倍も大きくして、窓に底を含める） */
         const val WINDOW_FRAMES = 256

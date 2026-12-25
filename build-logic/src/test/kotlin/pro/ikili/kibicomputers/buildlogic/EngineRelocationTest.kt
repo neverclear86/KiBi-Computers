@@ -97,6 +97,19 @@ class EngineRelocationTest {
     }
 
     @Test
+    fun `JVM 全体で共有のシステムプロパティの鍵を、KiBi の名前に移す`() {
+        val relocation = EngineRelocation()
+        val keys = listOf("endive.hugeMethodLimit", "endive.memCopyWorkaround", "java.version", "Endive: \u0001")
+        val out = relocation.transform(classBytes("run/endive/compiler/A", keys))
+        assertEquals(2, relocation.rewrittenStrings)
+        val node = ClassNode().also { ClassReader(out.bytes).accept(it, 0) }
+        assertEquals(
+            listOf("kibicomputers.endive.hugeMethodLimit", "kibicomputers.endive.memCopyWorkaround", "java.version", "Endive: \u0001"),
+            node.methods.single().instructions.filterIsInstance<LdcInsnNode>().map { it.cst },
+        )
+    }
+
+    @Test
     fun `jar をまとめ、同じ入力から同じバイト列を作る`() {
         val a = jar(
             "wasm-1.0.jar",

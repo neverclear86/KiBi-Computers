@@ -21,7 +21,9 @@
 | `run.endive`（runtime・wasm・compiler・wasi・wasm-tools・log） | `pro.ikili.kibicomputers.engine.endive` |
 | `org.objectweb.asm`（asm・tree・analysis・commons・util） | `pro.ikili.kibicomputers.engine.asm` |
 | ロガーの名前 `endive` | `kibicomputers.endive` |
+| システムプロパティの鍵 `endive.*` | `kibicomputers.endive.*` |
 
+- システムプロパティは JVM 全体で共有なので、鍵も移す。公式の名前のままだと、別の MOD やその起動引数の `endive.hugeMethodLimit` で KiBi のコンパイラの分け方だけが変わり、見積もりの定数と合わなくなる。
 - 変換は build-logic の `RelocateEngineJar`・`EngineRelocation`、出力はサブプロジェクト `:engine`。変えるのは名前（クラスの参照、文字列、リソースの道）だけで、命令は変えない。
 - `module-info.class` は落とし、`Automatic-Module-Name: pro.ikili.kibicomputers.engine` を付ける。
 - ロガーは `kibicomputers` の下に入れる。元の名前のままだと、別の MOD の公式の Endive のログまで KiBi の経路が取り込む。`CoreLogRouting.ENDIVE_ROOT` は要らなくなったので消した。

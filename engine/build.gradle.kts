@@ -33,8 +33,9 @@ val relocateEngine = tasks.register<RelocateEngineJar>("relocateEngine") {
     upstream.from(upstreamJars)
     licenses = layout.projectDirectory.dir("licenses")
     upstreamVersion = "endive-${libs.versions.endive.get()}+asm-${libs.versions.asm.get()}"
-    // 名前を持つ文字列が 22 個と、ロガーの名前（log の BasicLogger・SystemLogger）が 2 個（Endive 1.3.1・ASM 9.11.1）
-    expectedStrings = 24
+    // 名前を持つ文字列が 22 個、ロガーの名前（log の BasicLogger・SystemLogger）が 2 個、システムプロパティの鍵（`endive.*`）が
+    // 4 個（Endive 1.3.1・ASM 9.11.1）
+    expectedStrings = 28
     outputJar = layout.buildDirectory.file("libs/engine.jar")
 }
 tasks.assemble { dependsOn(relocateEngine) }

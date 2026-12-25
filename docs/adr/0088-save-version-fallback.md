@@ -75,7 +75,7 @@ MOD を更新して初めてワールドを読み込むと、電源の入って�
 | `compiler` の `InterpreterFallback.WARN`（JVM のメソッドの上限を超えた関数をインタプリタに回した） | **`System.err.println` に直に**（`Warning: using interpreted mode for WASM function index: N`）。1.21.1 の GameTest のサーバーで確かめると、`latest.log` には出ず、プロセスの標準エラー（Gradle・サーバーのコンソールの出力）にだけ1回ごとに出た。バニラの `Bootstrap.wrapStreams` が `System.err` を log4j に流す環境なら、`[STDERR]` の INFO になる。どちらでも、運用者のログ（`latest.log`）の外か、1回ごとの行になる | 出る（大きな関数を持ち、例外処理を使わない WASM を、コンパイルするたび） | 要る（性能の苦情を調べる手がかり）。ただし1回ごとの行は要らない | `InterpreterFallback.SILENT` にし、`kibicomputers.wasm` に自分で出して間引く（下） |
 | `compiler` のメソッドの分割（`Compiler.planMethodSplits`。1.3 で増えた。分割した関数ごとに `Info: ... split into N chunks`） | `System.err.println` | 出ない（分割は既定で無効で、KiBi は有効にしていない） | 要らない | そのまま。分割を有効にすると（#1303）、`InterpreterFallback.SILENT` のときのほかは出る。KiBi は `FAIL` なので、有効にするときに扱いを決める |
 | `wasi` の `WasiPreview1`（`System.getLogger("endive")`。ほぼ `tracef`、`errorf` は `fd_fdstat_set_rights` の1つ） | `System.Logger` | 出ない（本番で作るのは `ComponentValidator` だけで、黙らせるロガーを渡している） | 要らない（trace） | `endive` の根にも経路を付ける（保険。下） |
-| `runtime` の `CompilerInterpreterMachine`（インタプリタの関数を呼ぶたび） | `System.err.println` | 出ない（システムプロパティ `endive.compiler.printUseOfInterpretedFunctions` のときだけ） | 要らない | そのまま |
+| `runtime` の `CompilerInterpreterMachine`（インタプリタの関数を呼ぶたび） | `System.err.println` | 出ない（システムプロパティ `kibicomputers.endive.compiler.printUseOfInterpretedFunctions` のときだけ。#1302 で鍵を移した） | 要らない | そのまま |
 | runtime・wasm・codegen のほかの箇所 | ロガーも標準エラーも使わない | — | — | — |
 
 ### 決めたこと
