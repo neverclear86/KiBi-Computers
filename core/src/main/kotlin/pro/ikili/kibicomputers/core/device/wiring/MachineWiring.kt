@@ -8,11 +8,14 @@ import pro.ikili.kibicomputers.core.kernel.Machine
  * マシン1台の、位置から引くデバイスの結線（#129、ADR 0129）。ケース1つにつき1つ持つ。
  *
  * - 候補は、ケースの隣（[Host.neighborKeys]。決まった順）と、そこでつないだデバイスの中継（[DeviceHolder.relayKeys]。
- *   画面の前のキーボードなど）。候補を順に [DeviceRegistry] から引き、空いているもの（[DeviceRegistry.Entry.owner] がいない）を
- *   つなぐ（[rewire]）。つないだ順に `DeviceBus` に入るので、最初につないだ画面がコンソールの出力先になる
+ *   画面の前のキーボードなど）。候補を順に [DeviceRegistry] から引き、空いているもの（[DeviceRegistry.Entry.owner] がいないか、
+ *   [DeviceHolder.shareable]）をつなぐ（[rewire]）。つないだ順に `DeviceBus` に入るので、最初につないだ画面がコンソールの出力先になる
  * - 満杯（`DeviceBus.size >= limit`）なら、デバイスを作らずに断る（[Host.onRefused]。#66）。断ったものは、自分のデバイスが外れたときに見直す
  * - 同じマシンに同じ address のデバイスがもうつながっていたら、後から来たほう（今つなごうとしているもの）の address を振り直す
- *   （[DeviceHolder.reassignDeviceAddress]。ブロックの複製など。ADR 0065・0066 の残り）
+ *   （[DeviceHolder.reassignDeviceAddress]。ブロックの複製など。ADR 0065・0066 の残り）。共有のデバイスを先につないでいたマシンは、
+ *   一度外して、次のつなぎ直しで新しい address でつなぐ（マシンごとに address が食い違わないように。#1295）
+ * - [rewire] のたびに、ほかのマシンが使っていて（[inUseCount]）・満杯で（[overLimitCount]）つなげなかったデバイスを数え直す
+ *   （ケースの GUI に出す。#1295）
  * - 候補のキーを登録表で見張り、そこにデバイスが載った・手放されたときに、つなぎ直しを頼む（[Host.scheduleRewire]）。
  *   tick ごとに見回らない
  * - つないだデバイスの持ち主が登録表から外れたら（壊れた・アンロードした）、すぐにマシンから外す（`device-detached` は `DeviceBus` が出す。#67）
@@ -86,6 +89,17 @@ public class MachineWiring<K : Any>(
     /** つなぐときに投げたので、同じ登録の間はもう試さない登録の数（テスト用） */
     public val failedCount: Int get() = failed.size
 
+    /**
+     * 直近の [rewire] で、ほかのマシンが使っていてつなげなかったデバイスの数（#1295。同じ実体を複数の位置で出すものは1つ）。
+     * [disconnect] で 0
+     */
+    public var inUseCount: Int = 0
+        private set
+
+    /** 直近の [rewire] で、マシンが満杯なのでつなげなかったデバイスの数（#1295。数え方は [inUseCount] と同じ） */
+    public var overLimitCount: Int = 0
+        private set
+
     /** つないでいるマシン。なければ `null` */
     public var machine: Machine? = null
         private set
@@ -121,14 +135,17 @@ public class MachineWiring<K : Any>(
         val neighbors = host.neighborKeys()
         // 1. 届かなくなったものを先に外す（空いた枠に、続けて候補をつなげるように）
         prune(neighbors)
-        // 2. 隣、続けて中継の候補を順に引く
+        // 2. 隣、続けて中継の候補を順に引く（つなげなかったものは、この回で数え直す）
+        inUseCount = 0
+        overLimitCount = 0
         val seen = LinkedHashSet<K>()
-        for (key in neighbors) visit(m, key, relayed = false, seen)
+        val blocked = HashSet<Any>()
+        for (key in neighbors) visit(m, key, relayed = false, seen, blocked)
         var i = 0
         while (i < connections.size) {
             val c = connections[i++]
             if (c.entry.key !in neighbors) continue
-            for (key in c.entry.holder.relayKeys()) visit(m, key, relayed = true, seen)
+            for (key in c.entry.holder.relayKeys()) visit(m, key, relayed = true, seen, blocked)
         }
         // 3. 候補を見張る（変わったところだけ出し入れする）。候補から外れたキーの失敗は忘れる
         if (failed.isNotEmpty()) failed.keys.retainAll(seen)
@@ -151,7 +168,8 @@ public class MachineWiring<K : Any>(
         }
     }
 
-    private fun visit(m: Machine, key: K, relayed: Boolean, seen: MutableSet<K>) {
+    // [blocked] は、この回につなげなかったと数えたもの（DeviceRegistry.Entry.unit）
+    private fun visit(m: Machine, key: K, relayed: Boolean, seen: MutableSet<K>, blocked: MutableSet<Any>) {
         if (!seen.add(key)) return
         if (connections.any { it.entry.key == key }) return
         val entry = registry[key]
@@ -169,16 +187,25 @@ public class MachineWiring<K : Any>(
         if (relayed && !holder.relayable) return
         // 持ち主が、この結線には出していない（他 MOD のデバイスを、ほかの面のケースだけが出している）。見張りは続ける
         if (!holder.isOfferedTo(host)) return
-        if (!registry.isFreeFor(entry, this)) return
-        tryConnect(m, entry)
+        if (!registry.isFreeFor(entry, this)) {
+            // 同じ実体を、自分がほかの位置からつないでいるものは数えない
+            if (registry.isHeldByOther(entry, this) && blocked.add(entry.unit)) inUseCount++
+            return
+        }
+        tryConnect(m, entry, blocked)
     }
 
-    private fun tryConnect(m: Machine, entry: DeviceRegistry.Entry<K>) {
+    private fun refuse(m: Machine, entry: DeviceRegistry.Entry<K>, blocked: MutableSet<Any>) {
+        if (blocked.add(entry.unit)) overLimitCount++
+        host.onRefused(m, entry.holder)
+    }
+
+    private fun tryConnect(m: Machine, entry: DeviceRegistry.Entry<K>, blocked: MutableSet<Any>) {
         val holder = entry.holder
         val bus = m.devices
         // 満杯なら、デバイスを作らずに断る（重い準備を省く。#66）
         if (bus.size >= bus.limit) {
-            host.onRefused(m, holder)
+            refuse(m, entry, blocked)
             return
         }
         registry.claim(entry, this)
@@ -189,12 +216,13 @@ public class MachineWiring<K : Any>(
             address = holder.deviceAddress
             if (bus.deviceAt(address) != null) {
                 holder.reassignDeviceAddress()
+                reconnectOtherUsers(entry)
                 address = holder.deviceAddress
             }
             val device = holder.createDevice()
             attached = bus.attach(address, device)
             if (!attached) {
-                host.onRefused(m, holder)
+                refuse(m, entry, blocked)
                 return
             }
             // つなげてから、自分の状態を確定する（断られたら何も残さない。#66）
@@ -222,7 +250,21 @@ public class MachineWiring<K : Any>(
         for (k in watched) registry.unwatch(k, this)
         watched = emptySet()
         failed.clear()
+        inUseCount = 0
+        overLimitCount = 0
         machine = null
+    }
+
+    // address を振り直した共有のデバイスを先につないでいた結線は、外してつなぎ直させる（排他なら、ほかの使い手はいない）
+    private fun reconnectOtherUsers(entry: DeviceRegistry.Entry<K>) {
+        if (!entry.shareable) return
+        for (other in entry.users.toTypedArray()) if (other !== this) other.reconnect(entry)
+    }
+
+    private fun reconnect(entry: DeviceRegistry.Entry<K>) {
+        val c = connections.firstOrNull { it.entry === entry } ?: return
+        disconnectOne(c, removed = false)
+        requestRewire()
     }
 
     /** [requestRewire] を受けて、マシンがあればつなぎ直しを頼む（登録表から呼ぶ） */

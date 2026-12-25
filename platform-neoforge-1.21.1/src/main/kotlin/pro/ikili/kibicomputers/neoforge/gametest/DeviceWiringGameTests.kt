@@ -6,6 +6,7 @@ import net.minecraft.gametest.framework.GameTest
 import net.minecraft.gametest.framework.GameTestHelper
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.Items
+import net.minecraft.world.level.GameType
 import net.minecraft.world.level.block.Blocks
 import net.minecraft.world.phys.Vec3
 import net.neoforged.neoforge.gametest.GameTestHolder
@@ -22,6 +23,7 @@ import pro.ikili.kibicomputers.core.kernel.MachineConfig
 import pro.ikili.kibicomputers.core.kernel.MachineState
 import pro.ikili.kibicomputers.core.machine.MachineReleaseReason
 import pro.ikili.kibicomputers.neoforge.computer.CaseBlockEntity
+import pro.ikili.kibicomputers.neoforge.computer.CaseMenu
 import pro.ikili.kibicomputers.neoforge.computer.CaseWiring
 import pro.ikili.kibicomputers.neoforge.computer.ProvisionalBoot
 import pro.ikili.kibicomputers.neoforge.display.ScreenBlock
@@ -214,11 +216,16 @@ object DeviceWiringGameTests {
         helper.assertTrue(second.pressPowerButton() == ComputerStatus.RUNNING, "second case should be running")
         helper.assertTrue(screen.wiredTo === first.wiring && keyboard.wiredTo === first.wiring, "the first case should own the devices")
         helper.assertTrue(second.wiring.connected.isEmpty(), "the second case should take nothing: ${second.wiring.connected}")
+        // GUI のメニュー（サーバー側）が読む数。画面だけ（画面の前のキーボードは、画面をつないだケースだけが探す。#1295）
+        val menu = CaseMenu.server(0, helper.makeMockPlayer(GameType.SURVIVAL).inventory, second)
+        helper.assertTrue(menu.inUseDevices == 1 && menu.overLimitDevices == 0, "the screen should be in use: ${menu.inUseDevices}")
+        helper.assertTrue(first.wiring.inUseDevices == 0, "the first case should have nothing in use")
         val secondMachine = second.computer.machine!!
         first.pressPowerButton()
         helper.assertTrue(screen.wiredTo == null && keyboard.wiredTo == null, "turning the first case off should free the devices")
         helper.succeedWhen {
             helper.assertTrue(second.wiring.connectedScreen === screen, "the second case should take the freed screen")
+            helper.assertTrue(menu.inUseDevices == 0, "nothing should be in use any more: ${menu.inUseDevices}")
             helper.assertTrue(second.wiring.connectedKeyboard === keyboard, "the second case should take the keyboard through the screen")
             helper.assertTrue(screen.display === second.wiring.connectedScreenDevice?.display, "the screen should mirror the second machine")
             helper.assertTrue(
@@ -258,6 +265,26 @@ object DeviceWiringGameTests {
         helper.assertTrue(case.wiring.connectedScreen === original, "the first screen should stay the console")
         val tag = copy.saveWithoutMetadata(registries)
         helper.assertTrue(tag.getString(ScreenBlockEntity.DEVICE_ADDRESS_TAG) == copy.deviceAddress, "the new address should be saved: $tag")
+        cleanUp(helper, case)
+        helper.succeed()
+    }
+
+    /**
+     * つなぐ順は置いた順でなく、ケースから見た面の順（下・上・北・南・西・東。上限に届いたときに同じものが残るように。#1295）
+     */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY)
+    fun devicesConnectInFaceOrder(helper: GameTestHelper) {
+        val case = placeCase(helper, CASE)
+        val east = placeKeyboard(helper, CASE.east())
+        val south = placeKeyboard(helper, CASE.south())
+        val west = placeKeyboard(helper, CASE.west())
+        val screen = placeScreen(helper, SCREEN)
+        val north = placeKeyboard(helper, CASE.north())
+        helper.assertTrue(case.pressPowerButton() == ComputerStatus.RUNNING, "case should be running")
+        val addresses = case.computer.machine!!.devices.list().map { it.address }
+        val expected = listOf(case.speakerAddress) + listOf(screen, north, south, west, east).map { it.deviceAddress }
+        helper.assertTrue(addresses == expected, "the devices should be attached in face order: $addresses / $expected")
         cleanUp(helper, case)
         helper.succeed()
     }

@@ -737,6 +737,10 @@ object TestComputerGameTests {
         helper.assertTrue(wiring.connectedKeyboard == null, "the keyboard should be refused")
         helper.assertTrue(keyboard.owner == null, "the refused keyboard should be released")
         helper.assertTrue(
+            wiring.overLimitDevices == 1 && wiring.inUseDevices == 0,
+            "the keyboard should be counted as over the limit (${wiring.overLimitDevices}, ${wiring.inUseDevices})",
+        )
+        helper.assertTrue(
             machine.devices.list().map { it.address } == listOf(speaker, screen.deviceAddress),
             "only the speaker and the screen should be attached: ${machine.devices.list()}",
         )
