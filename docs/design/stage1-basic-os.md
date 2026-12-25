@@ -440,9 +440,10 @@ WASM の元のバイト列は、サーバーの中で 1 つの中身につき 1 
 
 - **費用を宣言しないホスト関数は登録できない**（`HostCost`。定数か、core の引数から量を出す関数）。基本料金は、どの作り方でも入る。ゲストの core がホストへ入るたびに払うので、`proc_exit`・未実装（`NOSYS`）の関数・コンポーネントの間の呼び出し・`resource.*` にも掛かる。
 - **できた量でなく、頼まれた量で払う。** 引数だけで決まらない量（iovec の合計・ファイルの大きさ・件数）は、本体がループと確保の前に `ctx.hostWork` に足すだけにする。p1 の `kibi:*` が読む引数の文字列・list は、要素の数とバイト数を足す（後の引数やハンドルの誤りで失敗しても払う）。
-- **払うのは、包みの出口の 1 か所**（`ProcessRunner.payHostWork`）。終わり（EOF）・`AGAIN`・エラー・トラップ・巻き戻しでも払う。もう止められたプロセスは払わない。`ctx.chargeFuel`（その場で引く）を使うのは、lift・lower と `mount` だけ。
+- **`ctx.hostWork` に足した分を払うのは、包みの出口の 1 か所**（`ProcessRunner.payingHostWork`）。終わり（EOF）・`AGAIN`・エラー・トラップ・巻き戻しでも払う。もう止められたプロセスは払わない。コンポーネントの lift・lower の分（写した値の数とバイト数）も `hostWork` に足し、同じ出口で払う（途中でトラップしたら、そこまでに写そうとした分。#1371）。
+- **その場で手持ちから引くのは 3 つだけ**: `mount`（`ctx.chargeFuel`）、コンソールに書いた分（`flushConsole`。書いたセルの数）、デバイスの呼び出し（`payDeviceFuel`。呼び出しと結果の分）。引いた分も、下の借りの決まりに入る。
 - **払った分は手持ちから引き、手持ちは負になってよい（借り）。借りが効くのは、次の燃料の確かめ（関数の入口・loop の先頭）か、次のホスト関数の入口。** 借りが前借りの上限（50,000）に届いたまま確かめを通らずに次のホスト関数に来たら、本体を始める前に燃料を待つ（呼び出しをループなしで並べても、確かめのないまま重い仕事を続けられない）。巻き直しで着いた呼び出しは待たせない。
-- **例外（トラップなど）で抜けても、ホスト関数の支払いで作った借りはマシンの燃料から引く**（残っていた燃料は返さない）。kill された呼び出しの途中の分は払わない。
+- **例外（トラップなど）で抜けても、ホスト関数の支払いで作った借りと、その場で引いて作った借りはマシンの燃料から引く**（残っていた燃料は返さない）。例外で抜ける出口の支払いは、手持ちを読まずに全部を借りにする（中で動いたゲストがトラップすると、手持ちの値は古い。多く引くのは、捨てる手持ちの分まで）。ドライバーが例外を受けて正常に終わるとき（`wasi:cli/exit` など）は、手持ちを返して終わる。kill された呼び出しの途中の分は払わない。
 - **待って起きてやり直すたびに払う**（バッファも確保し直すため）。書きの続き（パイプに途中まで書いた分）は払い直さない。
 - **上限を超えて断る呼び出しは、基本料金だけ**（u32 の値をそのまま掛けて、大きな借りを作らない）。
 - `exec`・`spawn` は、実行ファイルの読み取りとハッシュの分を大きさで払う。共有の読み込みに当たっても、断られても同じ。シバンは段ごとに頭（256 バイト）の分。init と復元は払わない。
@@ -545,6 +546,7 @@ WASM の元のバイト列は、サーバーの中で 1 つの中身につき 1 
 - クラスの定数プールの見積もり（`ClassPoolWork`）:
   - apply クラスに分ける型は、本体（と bridge）のクラスに、関数の参照でなく apply クラスの参照を置く。
   - bridge クラス（型 12,288 個ずつ）を半分にして作り直すときは、関数の本体は作り直さないが、`compileCallIndirect` が apply クラスも作り直す。1.3.1 はここで同じ名前のクラスを 2 回定義して `LinkageError` になる（上流の不具合。#1369）。今はこの形を、手間の上限が先に止める。見積もりを消すか緩めるとき（#1304）は、この形の扱いを確かめる。
+- import したメモリ（#1346）: `memory.init` が呼ぶ `Memory.initPassiveSegment` は、どのインスタンスのセグメントかを渡さない。メモリを import するインスタンスには、元のメモリでなく、自分のデータセグメントの並びを持つ包み（`ImportedMemory`）を渡す。元のメモリの `initialize` を呼ぶのは、メモリを定義したインスタンスだけ。Endive を上げたら、`initPassiveSegment`・`Memory.initialize`・`dropDataSegment` と、`Memory` の default メソッドを見直す。
 - Endive を上げたら grep し直して、見積もりの定数と数え方を直すもの:
   - 手間（`CompileWork`）: compiler の `.resolve(`・`valType(`・`new ArrayDeque<>(types())`・`DROP_KEEP`・`TRY_SAVE_STACK`、`isFuncTypeMatch`・`compileCallIndirect`・`compileCallIndirectApply`・`MAX_CALL_INDIRECT_METHODS`・`CALL_INDIRECT_BLOCK_SIZE`・`compileCallIndirectBridgeClasses`、`WasmAnalyzer` の `tailCallTypes`・`functionTypeIndex`、`TypeSection.crossModuleCanonicallyEquivalent`。
   - 定数プール（`ClassPoolWork`）: compiler の `loadChunkedClass`・`DEFAULT_MAX_FUNCTIONS_PER_CLASS`・`compileCallIndirectBridgeClasses`・`useBridgeClasses`・`emitFunctionGroup`・`compileClass`・`compileCallIndirect`（`MAX_CALL_INDIRECT_METHODS`・`CALL_INDIRECT_BLOCK_SIZE`）と、`Emitters` の `lconst`・`iconst`・`fconst`・`dconst`・`ldc`。

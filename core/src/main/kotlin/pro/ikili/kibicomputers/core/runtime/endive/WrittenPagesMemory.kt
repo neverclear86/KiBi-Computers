@@ -1,12 +1,9 @@
 package pro.ikili.kibicomputers.core.runtime.endive
 
 import pro.ikili.kibicomputers.core.runtime.WasmTableBudget
-import run.endive.runtime.ConstantEvaluators
 import run.endive.runtime.Instance
 import run.endive.runtime.WasmRuntimeException
-import run.endive.wasm.UninstantiableException
 import run.endive.wasm.WasmEngineException
-import run.endive.wasm.types.ActiveDataSegment
 import run.endive.wasm.types.DataSegment
 import run.endive.wasm.types.MemoryLimits
 import run.endive.wasm.types.PassiveDataSegment
@@ -50,7 +47,7 @@ import run.endive.runtime.Memory as EndiveMemory
  * 数えた後の確保が失敗したら（[OutOfMemoryError] など）、まだ使っていない数えた分を [budget] に返してから同じ例外を投げ直す（包まない）。
  * 数える順番（数えてから確保）は変えない。勘定（[writtenChunks]・[tableBytes]）は確保がすべて済んでから足すので、失敗しても表と勘定は
  * 食い違わない。[commitRange] が途中で落ちたら、表に入れ終えた区画だけを数えに入れ、残りを返す（入れた区画は書ける区画のまま残る）。
- * [initialize] が途中で落ちたとき（後のセグメントが範囲外、RAM が足りない、など）も、表に入れていない数えた分を返す（#1265。
+ * [writeInitialData] が途中で落ちたとき（後のセグメントが範囲外、RAM が足りない、など）も、表に入れていない数えた分を返す（#1265。
  * import したメモリの [releaseAll] は、作り手のインスタンスが閉じるまで来ないため）。中身は、ゼロと ROM の区画に書いた分は
  * 表に入れずに捨てるが、書き換えた区画（[parked] を含む）には直に書くので、落ちる前の分が残る（#1265 の前からの振る舞い。#1348）。
  * `chunkFactory` は数えた後の区画の確保の失敗をテストで差し込む口で、ふつうは渡さない（`tableFactory` は grow の表と [parked] の伸長にも使う）
@@ -202,26 +199,21 @@ internal class WrittenPagesMemory(
 
     override fun initialize(instance: Instance, dataSegments: Array<DataSegment>?) = initialize(instance, dataSegments, 0)
 
+    /** このメモリを定義したインスタンスだけが呼ぶ。import したインスタンスは [ImportedMemory] が受ける（#1346） */
     override fun initialize(instance: Instance, dataSegments: Array<DataSegment>?, memoryIndex: Int) {
         this.dataSegments = dataSegments
-        if (dataSegments == null) return
-        // import したメモリでは、データを持つ 2 つ目以降のインスタンスからも呼ばれる（#1265。数は足していく）
+        if (dataSegments != null) writeInitialData(instance, dataSegments, memoryIndex)
+    }
+
+    /**
+     * [segments] の能動セグメントを、初期データ（ROM の区画）として書く。import したメモリでは、データを持つ 2 つ目以降のインスタンスの分も
+     * [ImportedMemory] から呼ばれる（#1265。数は足していく）
+     */
+    fun writeInitialData(instance: Instance, segments: Array<DataSegment>, memoryIndex: Int) {
         val rom = HashMap<Int, ByteBuffer>()
         romWriting = rom
         try {
-            for (s in dataSegments) {
-                when (s) {
-                    is ActiveDataSegment -> {
-                        if (s.index() != memoryIndex.toLong()) continue
-                        val data = s.bytes()
-                        val offset = ConstantEvaluators.computeConstantValue(instance, s.offsetInstructions())[0].toInt()
-                        checkBounds(offset, data.size, sizeInBytes()) { UninstantiableException(it) }
-                        write(offset, data, 0, data.size)
-                    }
-                    is PassiveDataSegment -> Unit
-                    else -> throw WasmEngineException("Data segment should be active or passive: $s")
-                }
-            }
+            writeActiveSegments(this, instance, segments, memoryIndex)
             // 書いた区画を読み取り専用にして表に入れる。1 つ入れるごとに数を移す（途中で落ちたら、残りだけを返す）
             val table = chunks
             for ((index, buf) in rom) {

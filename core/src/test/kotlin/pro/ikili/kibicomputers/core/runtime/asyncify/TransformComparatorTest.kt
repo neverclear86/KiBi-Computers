@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Test
 import pro.ikili.kibicomputers.core.runtime.Instrumentation
 import pro.ikili.kibicomputers.core.runtime.WasmAsync
 import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
+import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
 import pro.ikili.kibicomputers.core.runtime.WasmValueType
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.runtime.endive.interpretedFunctions
@@ -171,6 +172,45 @@ class TransformComparatorTest {
         assertEquals(stats.compileTried, stats.compiled, "コンパイルできずにインタプリタで動いた: $stats")
         assertTrue(stats.compiled > 0 && stats.fuelUnwinds > 0, "$stats")
         assertEquals(emptyMap<String, String>(), failures)
+    }
+
+    /** メモリの持ち主と import した側が、同じ大きさのパッシブなデータをそれぞれ持つ形（#1346。公式の仕様のテストにはない） */
+    @Test
+    fun `メモリをimportしたインスタンスがいても、memory_initとdata_dropはどの動かし方でも自分のセグメントに効く`() {
+        fun module(memory: String, data: String) = wat(
+            """
+            (module
+              $memory
+              (data %d "$data")
+              (func (export "init") (param i32) (memory.init %d (local.get 0) (i32.const 0) (i32.const 1)))
+              (func (export "drop") (data.drop %d))
+              (func (export "load") (param i32) (result i32) (i32.load8_u (local.get 0))))
+            """,
+        )
+        var line = 0
+        fun call(instance: String, name: String, arg: Int?, expected: Expected) =
+            ScriptCommand.Action("call ${++line} $instance.$name", name, listOfNotNull(arg).map(::i32), expected, instance)
+        val nothing = Expected.Returns(emptyList())
+        val imported = "(import \"a\" \"mem\" (memory 1))"
+        val script = WasmScript(
+            "imported-memory",
+            listOf(
+                ScriptCommand.Module("a", module("(memory (export \"mem\") 1)", "A"), "a"),
+                ScriptCommand.Register("register a", "a", "a"),
+                ScriptCommand.Module("b", module(imported, "B"), "b"),
+                ScriptCommand.Module("c", module(imported, "C"), "c"),
+                call("a", "init", 0, nothing),
+                call("b", "init", 1, nothing),
+                call("b", "drop", null, nothing),
+                call("b", "init", 2, Expected.Traps(WasmTrapKind.MEMORY_OUT_OF_BOUNDS)),
+                call("a", "init", 2, nothing),
+                call("c", "init", 3, nothing),
+            ) + "ABAC".mapIndexed { i, c -> call("c", "load", i, Expected.Returns(listOf(i32(c.code)))) },
+        )
+        val r = TransformComparator(script, listOf(RunForm.PLAIN_COMPILED) + RunForm.ALL).compare()
+        assertEquals(emptyMap<String, String>(), r.failures)
+        assertEquals(r.stats.compileTried, r.stats.compiled, "${r.stats}")
+        assertTrue(r.stats.compiled > 0 && r.stats.fuelUnwinds > 0, "${r.stats}")
     }
 
     @Test
