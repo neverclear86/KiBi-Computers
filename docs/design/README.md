@@ -15,6 +15,8 @@
 | デバイスと画面 | [devices-screen.md](devices-screen.md) | [0031](../adr/0031-screen-sync.md)・[0065](../adr/0065-device-model.md)・[0355](../adr/0355-display-device.md)・[1187](../adr/1187-drive-media-path.md) | #62・#119・#134・#152 |
 | 検証（確かめ方と進め方） | [verification.md](verification.md) | [1202](../adr/1202-wasi-p1-testsuite.md) | #1 |
 
+網と大型サーバーには領域の文書がないので、次の機能が守る約束は、[devices-screen.md](devices-screen.md) の「次の機能が守る約束」に置く（約束 2 と 5）。
+
 ## 領域の文書の作り方
 
 - 領域の文書がまだない所は、stage1-basic-os.md の節が今の決まり。
