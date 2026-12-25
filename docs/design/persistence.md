@@ -257,7 +257,7 @@
 
 | マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
 | --- | --- | --- | --- | --- |
-| S01×E10, S02×E10 | `turnOn`: 部品がそろっていればマシンを作り、結線してから `boot` → S08。足りなければ S02（`MISSING_PARTS`）。マシンを作れなければ S02（`UNAVAILABLE`）。起動するプレイヤーの言語を覚える（#661） | 作れたら真、部品不足なら偽 | — | `ComputerCase.turnOn`・`load`、`CaseWiring.connect` |
+| S01×E10, S02×E10 | `turnOn`: 部品がそろっていればマシンを作り、前の走りの世代を全部消す仕事を W に入れ（X01。#1284）、結線してから `boot` → S08。足りなければ S02（`MISSING_PARTS`）。マシンを作れなければ S02（`UNAVAILABLE`）。起動するプレイヤーの言語を覚える（#661） | 作れたら真、部品不足なら偽 | — | `ComputerCase.turnOn`・`load`、`MachineSaveStore.beginNewRun`、`CaseWiring.connect` |
 | S14×E10 | `status` が OFF なので S01 と同じ `turnOn`（復元はせず、新しく起動する → S08）。FULL でないチャンクのブロックは、ふつうはプレイヤーが触れない | 真のまま（部品不足なら偽） | — | `ComputerCase.turnOn` |
 | S03×E10 | 効かない（ID のないまま動かさない。#869） | — | — | `CaseBlockEntity.pressPowerButton` |
 | S04×E10 | `status` が RUNNING なので `turnOff`: 印を下ろして OFF。印が下りたので列からも外す（#1222 で D2 を解消） | 偽 | — | `ComputerCase.turnOff`、`CaseBlockEntity.pressPowerButton`（`leaveRestoreQueueIfDropped` → `ServerMachines.cancelRestore`） |
@@ -282,7 +282,7 @@
 
 | マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
 | --- | --- | --- | --- | --- |
-| S10×E12 | 全プロセスが止まったら `rebootNotified` を立て、遅らせなければ通知を積む。遅らせるなら `rebootDueTick` を置き、期限に `wakeDeferredReboot` が積む。配ると `onRebootRequested` → `boot(lastBootConfig)` → S08（戻した台の再起動・冷えた起動も、復元の求めの `BootConfig`） | — | — | `Machine.maybePostRebootLocked`・`wakeDeferredReboot`、`MachineHost.onRebootRequested` |
+| S10×E12 | 全プロセスが止まったら `rebootNotified` を立て、遅らせなければ通知を積む。遅らせるなら `rebootDueTick` を置き、期限に `wakeDeferredReboot` が積む。配ると `onRebootRequested` → 前の走りの世代を全部消す仕事を W に入れる（X02。#1284）→ `boot(lastBootConfig)` → S08（戻した台の再起動・冷えた起動も、復元の求めの `BootConfig`） | — | — | `Machine.maybePostRebootLocked`・`wakeDeferredReboot`、`ComputerCase.host`（`onRebootRequested`）、`MachineSaveStore.beginNewRun` |
 | S10×E12（外した後） | 外したマシンの通知は捨てる（起動し直さない） | — | — | `ManagedHost.onRebootRequested` |
 | そのほかの状態 × E12 | 起きない（`stop`・`boot`・`coldBootAfterRestore` が印と期限を下ろす） | — | — | `Machine.stop`・`boot` |
 
@@ -382,7 +382,7 @@
 | マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
 | --- | --- | --- | --- | --- |
 | S04×E21（その ID の書き込みが終わっていない） | 後回しにして S04 のまま。期限はなく、書き込みが成功・失敗・断りのどれで終わっても、次に順番が来たときに始める（書けなければ規則 9 で直下の世代。#1273）。10 秒を超えて待つ台があれば、台数・最長の秒数・列が進んでいるかを 1 分に 1 本まで WARN に出す。2 秒を超えて待つ台は、隣の空いている画面に知らせを待ち 1 回につき 1 回書く（書ける画面がなければ間を置いて探し直す。#1351） | — | — | `RestoreQueue.tick`、`CaseBlockEntity.noticeWaitingForSave` |
-| S04×E21（保存元あり） | マシンを作り `Machine.restore` → S05 | 真 | — | `CaseBlockEntity.startRestore`、`ComputerCase.startRestore`、`Machine.restore` |
+| S04×E21（保存元あり） | マシンを作り、今の基準を忘れ（消す世代かもしれないため。#1284）、`Machine.restore` → S05 | 真 | — | `CaseBlockEntity.startRestore`、`ComputerCase.startRestore`、`MachineSaveStore.prepareRestore`、`Machine.restore` |
 | S04×E21（保存元なし: ID がない・新しい ID の世代 0、または `restore` が断った） | マシンの復元の経路は通さず（`quiesce` を取らない）、`onReady` で結線 → `boot` → `finished`（COLD_BOOT。理由は `NO_IDENTITY`・`NEW_ID`、`restore` が断ったときは `RESTORE_FAILED`）→ S08。順は E24 にそろえ、`startRestore` の中から同期で知らせる。どれかが投げても後の手順は走らせる（#677。#1221 で D1 を解消） | 真 | — | `CaseBlockEntity.startRestore`（理由は `ColdBootCause.forColdStart`）、`ComputerCase.startRestore` |
 | S04×E21（部品が足りない） | S02（`MISSING_PARTS`） | 偽 | — | `ComputerCase.load` |
 | S04×E21（用意・マシンを作る処理が投げた） | 印を下ろして S02（`UNAVAILABLE`）。積み直さない（#785・#808） | —（真のまま） | — | `ComputerCase.abandonRestore`・`load`、`RestoreQueue.tick` |
@@ -390,12 +390,12 @@
 
 ### E22 復元の前段の成否
 
-スレッド: B（外）。モジュールの読み込みは起動用のスレッドを持たずに待つ（#577）。
+スレッド: B（外）。モジュールの読み込みと、G より大きい世代を消す仕事（W。#1284）は、起動用のスレッドを持たずに待つ（#577）。大きい世代がない普通の台では、消す仕事を入れない。
 
 | マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
 | --- | --- | --- | --- | --- |
 | S05×E22（成功） | 後段へ（E23） | — | — | `MachineRestore.run` |
-| S05×E22（失敗） | 作ったものを返し、`restoringValue` を下ろして `coldBootPending` を立て、COLD_BOOT（理由つき）を積む → S06 | — | — | `Machine.restoreFellBack` |
+| S05×E22（失敗） | 作ったものを返し、`restoringValue` を下ろして `coldBootPending` を立て、COLD_BOOT（理由つき）を積む → S06。世代を全部捨てると決めたか（X10・V10）も覚える（`coldBootDiscardsSaves`） | — | — | `Machine.restoreFellBack` |
 | S05×E22（取り消し: `stop`・`close`） | 作ったものを返す。CANCELLED を積む（`StateChanged` は出さない）。台は外された後 | — | — | `Machine.stopLocked` |
 | S06×E22（配る前の取り消し） | 配るときに CANCELLED に替える（#576） | — | — | `Machine.postRestoreFinishedLocked` |
 
@@ -405,17 +405,17 @@
 | --- | --- | --- | --- |
 | `NO_IDENTITY` | 電源は入っていたが ID がない（ID を確かめる置き場がないときも） | E21（`ColdBootCause.forColdStart`。#1221） | X03 |
 | `NEW_ID` | claim が新しい ID を振った直後 | E21（同上） | X04 |
-| `NO_GENERATION` | 戻せる世代がない（規則 9） | `MachineRestore` | X05・X06 |
+| `NO_GENERATION` | 戻せる世代がない（規則 9）。世代を列挙できない | `MachineRestore` | X05・X06 |
 | `MOD_VERSION` | MOD の版が違う（ADR 0088。要約のログ） | `MachineRestore` | X07 |
 | `KILLED_SECTION` | `KILLED` 節の理由が 0 以外（`BOOTING`・`REBOOT_PENDING`・`INIT_KILLED`） | `MachineRestore` | X08〜X10 |
-| `UNREADABLE` | 読めない・壊れている・差分の基準がない | `MachineRestore` | X11〜X13 |
+| `UNREADABLE` | 読めない・G 以下の世代が全部壊れている（差分の基準がないのを含む）・版が違う | `MachineRestore` | X11〜X13 |
 | `MODULE_MISSING` | モジュールが置き場にない | `MachineRestore` | X14・X15 |
 | `MODULE_MISMATCH` | モジュールのハッシュ・変換器の版が合わない・読み込めない（時間切れは 2 回やり直し、使い切ったとき。#1214） | `MachineRestore` | X16・X17 |
 | `UNSUPPORTED_PROCESS` | 戻せないプロセス（p1 でない層・入口と状態の組・BLOCKING のドライバー。p2 は #269） | `MachineRestore` | X18 |
 | `NO_LIVE_INIT` | init が終わっている・表にない | `MachineRestore` | X19 |
 | `MOUNT` | 根・`/home`・イメージが開けない、`/tmp` の節がない | `MachineRestore` | X20・X21 |
 | `NO_MEMORY` | RAM の勘定が断った | `MachineRestore` | X22・X23 |
-| `RESTORE_FAILED` | そのほか（インスタンスを作り直せない・内部の例外・読み込みが混み続けた）。E21 で `restore` が断ったとき（スケジューラが閉じたなど）も | `MachineRestore`、E21（`ComputerCase.startRestore`。#1221） | X24・X25（今は X15 の IO 失敗も） |
+| `RESTORE_FAILED` | そのほか（インスタンスを作り直せない・内部の例外・読み込みが混み続けた・大きい世代を消せない）。E21 で `restore` が断ったとき（スケジューラが閉じたなど）も | `MachineRestore`、E21（`ComputerCase.startRestore`。#1221） | X24・X25（今は X15 の IO 失敗も） |
 | `OVER_LIMIT` | 設定・部品で上限（プロセスの数・RAM）を下げた後で、保存データが収まらない（#719。要約のログ） | `MachineRestore` | X26 |
 
 ### E23 復元の後段の成否
@@ -435,7 +435,7 @@
 | マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
 | --- | --- | --- | --- | --- |
 | S07×E24（RESTORED、今のマシン） | `onReady` で結線（画面の大きさがコンソールに入る）→ 実行していないデバイスの呼び出しを回し直す → `finished` → `restoreHandle` を閉じて S09。表にない挿さったディスクを自動マウント | — | — | `ComputerCase.startRestore`（`RestoreListener`）、`Machine.redispatchRestoredDeviceCalls`・`postRestoreFinishedLocked` |
-| S06×E24（COLD_BOOT、今のマシン） | `onReady` で結線 → `coldBootAfterRestore`（`INIT_KILLED` ならコンソールに知らせ。ADR 0086）→ S08 | — | — | `Machine.coldBootAfterRestore` |
+| S06×E24（COLD_BOOT、今のマシン） | `onReady` で結線 → 世代を全部捨てると決めていれば（X10・V10）、消す仕事を W に入れる（#1284）→ `coldBootAfterRestore`（`INIT_KILLED` ならコンソールに知らせ。ADR 0086）→ S08 | — | — | `ComputerCase.startRestore`、`MachineSaveStore.beginNewRun`、`Machine.coldBootAfterRestore` |
 | `onReady` が投げた | 後の手順（回し直し・冷えた起動・`finished`）は必ず走らせ、例外は `Machine` が受け手の失敗としてログに出す（#677） | — | — | `ComputerCase.RestoreSteps` |
 | 今のマシンでない・CANCELLED | 何もしない（`finished` だけ） | — | — | `ComputerCase.startRestore` |
 
@@ -445,7 +445,7 @@
 
 | マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
 | --- | --- | --- | --- | --- |
-| S04×E25（NBT の世代のファイルがある） | ふつうの復元（E21）。V03・V04 | — | — | `MachineSaveStore.restorableGeneration`（選ぶのは `SaveRules.generationToRestore`） |
+| S04×E25（NBT の世代のファイルがある） | ふつうの復元（E21）。V03・V04。中身が壊れていれば V09・V10 | — | — | `MachineRestore`（選ぶのは `SaveRules.planRestore`） |
 | S04×E25（NBT の世代のファイルがない。アンロードで予約を載せた後に落ちたなど） | それより小さい世代のうちディスクにある最大のものから戻す（warn）。なければ `NO_GENERATION` で冷えた起動。V05〜V08 | — | — | 同上（規則 9） |
 | S04×E25（`owner.bin` を書く前に落ちた） | 次の読み込みで同じ claim の判定に戻る | — | — | `MachineSaveStore.claim`（判定は `SaveRules.decideClaim`） |
 | 全状態 × E25（残った `*.tmp`） | このサーバーで初めて書くディレクトリで、書く前に消す（W で） | — | — | `MachineSaveStore.prepareDirectory`（→ `StoreFiles.deleteStaleTemps`）（規則 8） |
@@ -526,15 +526,15 @@ V03〜V08 は、列挙の結果だけで決まる「選び方」。V09〜V12 は
 | --- | --- | --- | --- | --- | --- |
 | V01 | 電源が切れている | 戻さない | なし。次に電源ボタンで始めるときは X01。切った記録が NBT に載る前に落ちたときは、V03 以降を通る（[電源を切った記録が届く前の後戻り](#電源を切った記録が届く前の後戻り)） | X01 と同じ | `ComputerCase.beginRestore` |
 | V02 | 電源が入っていて、ID がない（X03）。または、今のサーバーで claim が新しい ID を振り、G が 0（X04） | 冷えた起動（X03・X04） | なし | なし。新しい ID でも、保存や予約の後に FULL に戻った台は G が 1 以上なので V03 以降を通る。サーバーの再起動の後に世代 0 のまま読み込んだ台は `KEPT` なので V07・V08 | `ColdBootCause.forColdStart` |
-| V03 | G があり、より大きい世代はない | G | なし | なし | `SaveRules.generationToRestore` |
-| V04 | G と、より大きい世代がある | G | 大きい世代を、動き出す前に全部 | 今は残し、後で番号を使い回して上書きする。#1284 | `SaveRules.generationToRestore` |
-| V05 | G がなく、小さい世代がある。同じサーバーの中でも、FULL でなくなったときの予約が書けず、失敗の完了を受け取る前に順番が来たときは、ここを通る | G より小さい最大の世代 | なし | なし | `SaveRules.generationToRestore` |
-| V06 | V05 で、大きい世代もある | V05 と同じ | 大きい世代を、動き出す前に全部 | V04 と同じ。#1284 | `SaveRules.generationToRestore` |
-| V07 | G も、それより小さい世代もなく、大きい世代だけがある（G が 0 の `KEPT`・`TAKEN_OVER` も含む） | 冷えた起動（X05） | 大きい世代を、動き出す前に全部 | 今は残し、番号を使い回す。#1284 | `SaveRules.generationToRestore` |
-| V08 | 世代が 1 つもない（G が 0 の `KEPT`・`TAKEN_OVER` も含む） | 冷えた起動（X05） | なし | なし | `SaveRules.generationToRestore` |
-| V09 | 選んだ世代が壊れているか、差分の基準がない・合わない。前に読める世代がある | 1 つずつ前へ進み、読めて基準もそろう最大の世代 | 選んだ世代より大きいもの（壊れたものを含む） | 今は進まずに冷えた起動。#1284 | `MachineRestore.begin`・`prepare` |
-| V10 | V09 で、読める世代がない | 冷えた起動（X11） | 全部。候補がどれも**中身の理由で**戻せないと確かめたときだけ | 今は消さない。#1284 | `MachineRestore.begin`・`prepare` |
-| V11 | 列挙・読み・大きい世代を消す仕事のどれかが IO で失敗 | 決めずに、間隔を空けてやり直す | G 以下の世代は消さない | 今は列挙なら X06、読みなら X12。#1312。消す仕事は #1284 で作り、その失敗のやり直しは #1312 | `MachineSaveStore.generationsOnDisk`、`MachineRestore.read` |
+| V03 | G があり、より大きい世代はない | G | なし | なし | `SaveRules.planRestore` |
+| V04 | G と、より大きい世代がある | G | 大きい世代を、動き出す前に全部 | なし | `SaveRules.planRestore`、`MachineRestore.begin`、`MachineSaveStore.discardNewer` |
+| V05 | G がなく、小さい世代がある。同じサーバーの中でも、FULL でなくなったときの予約が書けず、失敗の完了を受け取る前に順番が来たときは、ここを通る | G より小さい最大の世代 | なし | なし | `SaveRules.planRestore` |
+| V06 | V05 で、大きい世代もある | V05 と同じ | 大きい世代を、動き出す前に全部 | なし | V04 と同じ |
+| V07 | G も、それより小さい世代もなく、大きい世代だけがある（G が 0 の `KEPT`・`TAKEN_OVER` も含む） | 冷えた起動（X05） | 大きい世代を、動き出す前に全部 | なし | V04 と同じ |
+| V08 | 世代が 1 つもない（G が 0 の `KEPT`・`TAKEN_OVER` も含む） | 冷えた起動（X05） | なし | なし | `SaveRules.planRestore` |
+| V09 | 選んだ世代が壊れているか、差分の基準がない・合わない。前に読める世代がある | 1 つずつ前へ進み、読めて基準もそろう最大の世代 | 選んだ世代より大きいもの（壊れたものを含む） | なし | `MachineRestore.advancing`・`prepare`、`MachineSaveStore.discardNewer` |
+| V10 | V09 で、読める世代がない | 冷えた起動（X11） | 全部。候補がどれも**中身の理由で**戻せないと確かめたときだけ | 全部消す仕事が IO で失敗すると残る（下の「全部消す仕事が失敗したとき」）。#1312 | `MachineRestore.step`、`MachineSaveStore.beginNewRun` |
+| V11 | 列挙・読み・大きい世代を消す仕事のどれかが IO で失敗 | 決めずに、間隔を空けてやり直す | G 以下の世代は消さない | 今はやり直さずに冷えた起動にする: 列挙なら X06、読みなら X12、消す仕事なら X27。#1312 | `MachineSaveStore.listGenerations`・`discardNewer`、`MachineRestore.read` |
 | V12 | 選んだ世代は読めるが、ほかの理由で戻せない | 下の理由の表のとおり。前の世代へは進まない | 理由の表のとおり | 理由の表のとおり | `MachineRestore` |
 
 **G より大きい世代を先に消す**（V04・V06・V07）:
@@ -542,35 +542,42 @@ V03〜V08 は、列挙の結果だけで決まる「選び方」。V09〜V12 は
 - G より大きい世代は、[捨てた時間線](#捨てた時間線)のもの。列挙が成功したら、世代を読む前・動き出す前に、書き込みの列の仕事で消し終える。この後にどの理由で冷えた起動になっても同じ。
 - 引き取り（C09）の `owner.bin` を書く仕事が先に並んでいるので、消すのはその後になる。その ID が「使えない」（ADR 0084 の規則 7b）なら消さない。
 - 今の走りの予約の世代は消す対象に入らない。#1315 の予約の世代は、C06・C09 で claim が先に G を進める。FULL に戻った台の予約の世代は、それ自体が G。
-- 進めた G のファイルがあれば V03、書けていなければ V05（小さい世代もなければ V08）になる。#1284 は #1315 より先に入り、その間の C06・C09 は NBT の世代を返す。今のコードも同じ世代から戻すので、戻る先は今より悪くならない。
+- 進めた G のファイルがあれば V03、書けていなければ V05（小さい世代もなければ V08）になる。#1315 が入るまでは、C06・C09 は NBT の世代を返すので、同じサーバーの中で書けていた、それより大きい世代は消える（戻る先は #1284 の前と同じ）。
+- 復元が取り消されていたら（電源を切ったなど）、仕事は何も消さない。後から始まった新しい走りの世代を消さないため。見るのは仕事が走り始めるとき（`MachineSaveStore.discardNewer`）。
 
 **V07 で消す理由。** 新しい台の NBT が世代 0 のまま、自動保存が 1.bin を書き、チャンクの保存の前に落ちたとする。次の起動は `KEPT`・世代 0 で、V07 の冷えた起動になる。ここで 1.bin を残して次の番号を 2 にしても、アンロードが予約の世代 2 を NBT に載せ、書く前に落ちるか書けなければ、V05 で 1.bin（前の走り）に戻る。番号を上から振るだけではこの道は閉じず、消せば閉じる。1.bin は NBT が一度も指していないので、残しても戻す先にならない。
 
 **壊れているときの順**（V09・V10）: 先に前の世代へ進み、候補のどれも中身の理由で戻せないと確かめたときだけ全部消す。1 つでも IO で読めなければ、消さずにやり直す（V11）。前へ進むのは壊れているときだけで、版違いや上限超えでは進まない（V12）。
 
-掃除（印が進んだときの間引き。ADR 0084 の規則 10）が残す世代も、V03〜V08 と同じ `SaveRules.generationToRestore` で選ぶ。
+「壊れている」のは、途中で切れた・magic・節の中身・pid 表・`KILLED` 節がないか読めない・差分の基準が列挙にないか合わないとき（`isBrokenSnapshot` と `MachineRestore.broken`）。版を知らない（X13）・上限超え（X26）・そのほかの I/O の失敗（X12）は、壊れているとは言えないので、消さない側に置く。`KILLED` 節の版や理由の値を知らないときも X13。
+
+**全部消す順**: 番号の小さい順に消し、1 つ失敗したら止める（`MachineSaveStore.beginNewRun`）。途中で落ちても、残るのは新しい側だけなので、もっと古い、とうに捨てた世代には戻らない。ブロックを壊したときのディレクトリの削除は逆に大きい順で、差分より先に基準を消さない。
+
+**全部消す仕事が失敗したとき**（X01・X02・X10・V10）: 削除か列挙が IO で失敗した、または書き込みの列が閉じていて走らなかったときは、WARNING を出すだけで、新しい走りはそのまま動き出す。前の走りの世代が残るので、新しい走りの世代を指す NBT がディスクに届く前に落ちると、前の走りに戻る。消す仕事が終わった後でも起きるので、「新しい起動の直後の窓」には当たらず、許さない。#1312 で、消し終えるまでやり直す（列挙のテストの既知の差）。
+
+掃除（印が進んだときの間引き。ADR 0084 の規則 10）が残す世代も、V03〜V08 と同じ選び方（`SaveRules.generationToRestore`）で選ぶ。
 
 ### 冷えた起動の理由の表
 
 E22 の理由を、答えが分かれる所で枝に割る。「前の世代」は G 以下の世代のこと。G より大きい世代は、理由に関係なく V04・V06・V07 で先に消える（列挙できなかった X06 を除く）。
 
-今のコードは、どの理由でも冷えた起動そのものでは世代を消さず、印が進んだときの間引き（ADR 0084 の規則 10・11）だけが消す。「消さない」の世代も、NBT が新しい走りを指した後は、同じ間引きが消す。
+「消す」のは、書き込みの列に入れる 1 つの仕事（`MachineSaveStore.beginNewRun`。#1284）で、`owner.bin` と番号の続きは残す。「消さない」の世代も、NBT が新しい走りを指した後は、印が進んだときの間引き（ADR 0084 の規則 10・11）が消す。
 
 | ID | 理由と枝 | 前の世代を消すか（規則） | 直す Issue | 実装の場所 |
 | --- | --- | --- | --- | --- |
-| X01 | 電源ボタンで新しい走りを始める（`ColdBootCause` ではない） | 消す（電源を切った時点でなく、新しい走りの始まりで） | #1284 | `ComputerCase.turnOn` |
-| X02 | ゲストの再起動（`ColdBootCause` ではない） | 消す（再起動を求めた時点でなく、新しい走りの始まりで） | #1284 | `MachineHost.onRebootRequested` |
+| X01 | 電源ボタンで新しい走りを始める（`ColdBootCause` ではない） | 消す（電源を切った時点でなく、新しい走りの始まりで） | #1312（消す仕事の失敗） | `ComputerCase.turnOn` |
+| X02 | ゲストの再起動（`ColdBootCause` ではない） | 消す（再起動を求めた時点でなく、新しい走りの始まりで） | #1312（消す仕事の失敗） | `ComputerCase.host`（`onRebootRequested`） |
 | X03 | `NO_IDENTITY` | 消すものがない | — | `ColdBootCause.forColdStart` |
 | X04 | `NEW_ID` | 元の ID の分は消さない | — | `ColdBootCause.forColdStart` |
-| X05 | `NO_GENERATION`: 列挙は成功し、G 以下にない | 大きい世代があれば消す（V07）。なければ消すものがない（V08） | #1284 | `MachineRestore.begin` |
-| X06 | `NO_GENERATION`: 列挙の IO 失敗 | 消さない（何が残っているか分からない）。やり直す | #1312 | `MachineSaveStore.generationsOnDisk` |
+| X05 | `NO_GENERATION`: 列挙は成功し、G 以下にない | 大きい世代があれば消す（V07）。なければ消すものがない（V08） | — | `MachineRestore.begin`・`tryCandidate` |
+| X06 | `NO_GENERATION`: 列挙の IO 失敗 | 消さない（何が残っているか分からない）。やり直す | #1312 | `MachineRestore.begin` |
 | X07 | `MOD_VERSION` | 消さない | #1320 | `MachineRestore.checkModVersion` |
-| X08 | `KILLED_SECTION`: `BOOTING` | 消さない | — | `MachineRestore.begin` |
-| X09 | `KILLED_SECTION`: `INIT_KILLED` | 消さない | — | `MachineRestore.begin` |
-| X10 | `KILLED_SECTION`: `REBOOT_PENDING` | 消す（ゲストの再起動の途中） | #1284 | `MachineRestore.begin` |
-| X11 | `UNREADABLE`: 中身が壊れている（途中で切れた・節や pid 表が不正・基準がない・`KILLED` 節が読めない） | 前へ進み、V10 と確かめたら消す | #1284 | `MachineRestore.begin`・`prepare`・`validate` |
+| X08 | `KILLED_SECTION`: `BOOTING` | 消さない | — | `MachineRestore.tryCandidate` |
+| X09 | `KILLED_SECTION`: `INIT_KILLED` | 消さない | — | `MachineRestore.tryCandidate` |
+| X10 | `KILLED_SECTION`: `REBOOT_PENDING` | 消す（ゲストの再起動の途中） | #1312（消す仕事の失敗） | `MachineRestore.step` |
+| X11 | `UNREADABLE`: 中身が壊れている（途中で切れた・節や pid 表が不正・基準がない・`KILLED` 節が読めない） | 前へ進み、V10 と確かめたら消す | — | `MachineRestore.tryCandidate`・`prepare`・`validate` |
 | X12 | `UNREADABLE`: IO 失敗 | 消さない。やり直す | #1312 | `MachineRestore.peekModVersion`・`read` |
-| X13 | `UNREADABLE`: 外枠・節の版が違う | 消さない | #1284 が X11 と見分ける。#1320 | `MachineRestore.peekModVersion`・`read`・`prepare` |
+| X13 | `UNREADABLE`: 外枠・節の版が違う、`KILLED` 節の版か理由の値を知らない | 消さない | #1320 | `MachineRestore.peekModVersion`・`read`・`prepare` |
 | X14 | `MODULE_MISSING`: ファイルがない・中身のハッシュが違う | 消さない | — | `MachineRestore.startLoad` |
 | X15 | `MODULE_MISSING`: 確かめられない（読みの IO 失敗は、今は `RESTORE_FAILED`） | 消さない。やり直す | #1312 | `MachineRestore.startLoad` |
 | X16 | `MODULE_MISMATCH`: ハッシュ・変換器の版が違う、読み込めない | 消さない | — | `MachineRestore.startLoad`・`loaded`・`prepare` |
@@ -583,9 +590,10 @@ E22 の理由を、答えが分かれる所で枝に割る。「前の世代」�
 | X23 | `NO_MEMORY`: 総枠か自分の上限を超える | 消さない | — | `MachineRestore.openMounts`・`restoreInstanceFailureCause` |
 | X24 | `RESTORE_FAILED`: 読み込みの混雑 | 消さない。やり直す（60 秒の上限をなくす） | #1312 | `MachineRestore.loaded` |
 | X25 | `RESTORE_FAILED`: インスタンスを作り直せない・内部の例外・復元を受け付けない | 消さない | — | `MachineRestore.prepare`・`step`、`ComputerCase.startRestore` |
-| X26 | `OVER_LIMIT` | 消さない | — | `MachineRestore.begin`・`prepare` |
+| X26 | `OVER_LIMIT` | 消さない | — | `MachineRestore.tryCandidate`・`prepare` |
+| X27 | `RESTORE_FAILED`: 大きい世代か、飛ばした壊れた世代を消せない | 消さない。やり直す | #1312 | `MachineRestore.discardNewer` |
 
-`ColdBootCause` の値は枝ごとには割らない。枝を見分けるコードは、使う側の #1284・#1312 で足す。
+`ColdBootCause` の値は枝ごとには割らない。枝を見分けるコードは、使う側で足す（#1284 は `RestoreFallbackException.broken`。#1312 が続ける）。
 
 ### 状態を捨てる・前の状態に戻る、残っている道
 
@@ -601,8 +609,8 @@ E22 の理由を、答えが分かれる所で枝に割る。「前の世代」�
 
 - **保存できないプロセス**: 待っても保存できないものを、写しの中で落とす。古さの上限は #1311。
 - **アンロード・停止の時間切れ**: 予算の中で待機点に着かなかったプロセスを、写しの中で落とす。#1314 で消す。停止で書き込みが時間切れになった台も、続くアンロード（E07）で予約の世代が NBT に載る。書けなければ V05 になる（固定するテストは #1316）。
-- **新しい起動の直後の窓**: 電源ボタン（X01）かゲストの再起動（X02）で新しい走りを始めた直後、前の世代を消す仕事の前に落ちると、前の走りに戻る。捨てた時間線に戻るのを許すのはこれだけで、#1284 の後もこの 1 場面だけが残る（#1283 が名前を付けて許す）。
-  - X10 は、消す前に落ちても同じ写しを読んでまた X10 になるので当たらない。
+- **新しい起動の直後の窓**: 電源ボタン（X01）かゲストの再起動（X02、再起動の途中の写しから続けた X10）で新しい走りを始めた直後、前の世代を消す仕事の前に落ちると、前の走りに戻る。捨てた時間線に戻るのを許すのはこれだけ（`SaveCrashEnumerationTest` が名前を付けて許す）。
+  - X10 は、NBT が同じ写しを指していれば、消す前に落ちてもまた X10 になるので当たらない。当たるのは、写しを指す NBT がディスクに届いておらず、1 つ前の NBT から開き直したときだけ。
   - 切る → 入れる → 消す仕事が済んだ後に落ちて NBT が古いままなら、G 以下に世代がないので V07・V08 の冷えた起動になる。
 - **電源を切った記録が届く前の後戻り**と、**消さない冷えた起動の後戻り**: 許す。下に範囲を書く。
 - ほかの道は Issue を見る: 混雑・RAM・IO（#1312）、運搬（#1315）、停止の 30 秒（#1316）、MOD の版（#1320）。
@@ -626,7 +634,7 @@ E22 の理由を、答えが分かれる所で枝に割る。「前の世代」�
 
 | 組 | X の ID | 後戻りした先で起きること | 扱い |
 | --- | --- | --- | --- |
-| (ア) 待てば直る理由 | X06・X12・X15・X17・X20・X22・X24 | 原因が消えていれば、冷えた起動の前の状態から続く | 許す（[foundation-review.md](foundation-review.md) で承認済み）。#1312 で冷えた起動そのものがほぼなくなる（残るのは回数の上限を使い切った X17） |
+| (ア) 待てば直る理由 | X06・X12・X15・X17・X20・X22・X24・X27 | 原因が消えていれば、冷えた起動の前の状態から続く | 許す（[foundation-review.md](foundation-review.md) で承認済み）。#1312 で冷えた起動そのものがほぼなくなる（残るのは回数の上限を使い切った X17） |
 | (イ) 待っても直らない理由 | X07・X08・X09・X13・X14・X16・X18・X19・X21・X23・X25・X26 | ふつうは同じ理由でまた冷えた起動になる。人が原因を直していれば（MOD の版・上限・モジュールを戻したなど）、冷えた起動の前の状態から続く | 許す。直す Issue はない |
 
 起き方は次の 4 つで、どれも (ア)・(イ) の両方で許す。冷えた起動の前の世代を P と書く（落ちた後の読み込みでは、G は claim が返す世代なので、b・c では N になる）。
@@ -647,8 +655,9 @@ E22 の理由を、答えが分かれる所で枝に割る。「前の世代」�
 #1283 の不変条件「捨てた時間線に戻らない」は、上の 3 つの定義（始まりの時点つき）で数える。
 
 - 2 つの後戻り（許すもの）はどちらも 3 つに当たらず、表の期待値どおりの動きなので、既知の差には載せない。
-- 既知の差のうち #1284 の後も残してよいのは「新しい起動の直後の窓」の 1 つ。
-- 例外は、列挙（X06）か消す仕事が IO で失敗した後の冷えた起動。大きい世代が残ったまま動き出すので、捨てた時間線に戻りうる。これは許さず、#1312 の既知の差にする（V11 のやり直しで直る）。
+- 直さずに残してよい既知の差は「新しい起動の直後の窓」の 1 つ。
+- 例外は、列挙（X06）か消す仕事（X27）が IO で失敗した後の冷えた起動。大きい世代が残ったまま動き出すので、捨てた時間線に戻りうる。これは許さず、#1312 の既知の差にする（V11 のやり直しで直る）。
+- もう 1 つの例外は、新しい走りの始まり（X01・X02・X10・V10）の全部消す仕事が失敗した後（[世代の表](#世代の表)の「全部消す仕事が失敗したとき」）。同じく許さず、#1312 の既知の差にする。
 
 ### Issue ごとの、変える規則と増える欄
 
@@ -661,7 +670,7 @@ E22 の理由を、答えが分かれる所で枝に割る。「前の世代」�
 | #1285 | モジュールを書く時機、総量と空きの上限で新しい世代を断る | なし |
 | #1287・#1288・#1313 | なし（置き場所と写し方だけ） | なし |
 | #1311・#1314 | 自動保存の古さの上限、時間切れの引き渡し | なし |
-| #1312 | C05・C12〜C14、V11、X06・X12・X15・X17・X20・X22・X24 | なし |
+| #1312 | C05・C12〜C14、V10・V11、X01・X02・X10（消す仕事の失敗）、X06・X12・X15・X17・X20・X22・X24・X27 | なし |
 | #1315 | C03・C11 の電源、C06・C09 の予約の世代 | なし |
 | #1316・#1317・#1318 | 停止の打ち切り、復元を始めない設定、掃除の「判定できない」 | なし |
 | #1320 | X07・X13、台が動くときの epoch | 承認済みの 5 つ: 外枠の番号 2 つ、節の「知らなければ戻さない」の印、同梱ファイルの長さと CRC、`owner.bin` 版 2 の種類、末尾の CRC32C |
@@ -971,5 +980,10 @@ GameTest のサーバーでは自動保存を切っているので、GameTest �
 | V01・V02 | E04 の S01 の行、`ColdBootCauseTest` |
 | V03〜V08（選び方） | `SaveRulesTest`。置き場を通すものは `MachineSaveStoreAsyncTest`「NBTの世代がないときは直下の世代に戻し、再起動の後の掃除でも残す」 |
 | V03（FULL に戻った台の G） | `MachineRestoreGameTests.restoresTheDemotionSaveWhenTheChunkIsFullAgain`（完了を受け取った後。新しい ID の台が V02 でなく V03 を通ることも見る）、`restoresTheReservedGenerationBeforeTheCompletionArrives`（受け取る前）、`waitsForTheWriteAndRestoresTheReservedGeneration`（書き込みを待った後） |
-| V03〜V09、X01・X02・X06・X10・X24（落ちた後に、どの世代へ戻るか） | `SaveCrashEnumerationTest`。今のコードとの差は、その既知の差の一覧（マスごと）にある |
-| V09〜V12、X01〜X26 | 冷えた起動になることは E22 の行。消すもの・やり直しは、まだ規則どおりでない（#1284・#1312） |
+| V03〜V10、X01・X02・X06・X10・X24（落ちた後に、どの世代へ戻るか） | `SaveCrashEnumerationTest`。今のコードとの差は、その既知の差の一覧（マスごと）にある。本物の `Machine.restore` では `SaveCrashScenesRestoreTest` |
+| V04・V06・V07（消す仕事） | `MachineRunBoundaryTest`「大きい世代だけを消し、消し終えたことを知らせる」、「復元が取り消された後に走る仕事は、新しい走りの世代を消さない」。普通の台で仕事が 0 件なことは `SaveCrashScenesRestoreTest`「大きい世代のない普通の復元では、書き込みの列に仕事を入れない」 |
+| V09・V10、X11 | `SaveCrashScenesRestoreTest`「壊れた世代は飛ばし、読めて基準もそろう最大の世代に戻して、壊れたものを消す」、「差分の基準がなければ、前の世代に戻す」、「どの世代も壊れていれば、冷えた起動の前に全部捨てる」 |
+| X12・X13（消さない） | `SaveCrashScenesRestoreTest`「壊れているとは言えない世代では、前へ進まず、1つも消さない」 |
+| X01・X02・X08〜X10（消すか） | `ComputerCaseTest`「新しい走りの始まりを、電源を入れてマシンを作った後と、今のマシンの再起動でだけ知らせる」、`ComputerCaseRestoreStepsTest`「前の世代を全部捨てる冷えた起動でだけ、起動の前に新しい走りの始まりを知らせる」、`MachineRunBoundaryTest`（消す仕事）、`MachineRestoreGameTests.powerCycledCaseDoesNotReturnToTheDiscardedRun` |
+| X27 | `SaveCrashScenesRestoreTest`「大きい世代を消せなければ、今の世代は残して冷えた起動にする」、`MachineRunBoundaryTest`「列挙か削除に失敗した、または列が閉じていれば、例外で終わる」 |
+| V11・V12、そのほかの X | 冷えた起動になることは E22 の行。やり直しは、まだ規則どおりでない（#1312） |

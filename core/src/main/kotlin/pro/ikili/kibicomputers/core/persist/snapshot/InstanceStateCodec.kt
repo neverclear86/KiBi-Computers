@@ -1,6 +1,7 @@
 package pro.ikili.kibicomputers.core.persist.snapshot
 
 import pro.ikili.kibicomputers.core.persist.SnapshotFormatException
+import pro.ikili.kibicomputers.core.persist.SnapshotVersionException
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceState
 import pro.ikili.kibicomputers.core.runtime.WasmMemory
 import pro.ikili.kibicomputers.core.runtime.WasmValueType
@@ -96,7 +97,7 @@ internal object InstanceStateCodec {
      */
     @Throws(SnapshotFormatException::class)
     fun read(input: SnapshotReader, version: Int = VERSION_2, budget: ChunkReadBudget = ChunkReadBudget.unlimited()): WasmInstanceState {
-        if (version != VERSION_1 && version != VERSION_2) throw SnapshotFormatException("インスタンスの状態の版 $version を知らない")
+        if (version != VERSION_1 && version != VERSION_2) throw SnapshotVersionException("インスタンスの状態の版 $version を知らない")
         var pages = -1
         var indices = IntArray(0)
         var chunks: List<ByteArray> = emptyList()

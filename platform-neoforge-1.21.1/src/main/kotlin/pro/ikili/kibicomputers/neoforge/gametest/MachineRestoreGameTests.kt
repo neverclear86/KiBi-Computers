@@ -658,6 +658,42 @@ object MachineRestoreGameTests {
         }.thenSucceed()
     }
 
+    /**
+     * 電源を切って入れ直した後に、入れ直す前のチャンクの NBT（電源が入っていて、前の走りの世代を指す）を読み直すと、前の走りには戻らず、
+     * 戻せる世代がない冷えた起動になる（#1284。入れ直した直後にサーバーが落ち、チャンクが保存されていなかったのと同じ）
+     */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = BOOT_TIMEOUT_TICKS)
+    fun powerCycledCaseDoesNotReturnToTheDiscardedRun(helper: GameTestHelper) {
+        val first = placeComputer(helper)
+        var copy: CaseBlockEntity? = null
+        val save = ReadySave()
+        helper.startSequence().thenWaitUntil { assertPrompt(helper, first) }.thenExecute {
+            typeLine(helper, helper.getBlockEntity(KEYBOARD), "echo old-run > /tmp/m1284; cat /tmp/m1284")
+        }.thenWaitUntil { assertScreenShows(helper, first, "old-run") }.thenWaitUntil {
+            saveWhenReady(helper, first, save)
+        }.thenExecute {
+            val tag = save.take(helper)
+            helper.assertTrue(tag.getBoolean(CaseBlockEntity.POWERED_ON_TAG), "a running case should save PoweredOn: $tag")
+            helper.assertTrue(first.pressPowerButton() == ComputerStatus.OFF, "the case should turn off: ${first.computer}")
+            helper.assertTrue(first.pressPowerButton() == ComputerStatus.RUNNING, "the case should turn on again: ${first.computer}")
+            copy = reload(helper, tag)
+        }.thenWaitUntil {
+            helper.assertTrue(copy!!.lastRestoreOutcome != null, "the restore should finish: ${copy!!.computer}")
+        }.thenExecute {
+            val be = copy!!
+            helper.assertTrue(
+                be.lastRestoreOutcome == RestoreOutcome.COLD_BOOT && be.lastColdBootCause == ColdBootCause.NO_GENERATION,
+                "the discarded run should be gone but was ${be.lastRestoreOutcome} (${be.lastColdBootCause}), source=${be.lastRestoreSource}",
+            )
+        }.thenWaitUntil { assertPrompt(helper, copy!!) }.thenExecute {
+            typeLine(helper, helper.getBlockEntity(KEYBOARD), "cat /tmp/m1284 || echo $NO_MARKER")
+        }.thenWaitUntil { assertScreenShows(helper, copy!!, NO_MARKER) }.thenExecute {
+            copy!!.pressPowerButton()
+            helper.setBlock(CASE, Blocks.AIR)
+        }.thenSucceed()
+    }
+
     /** 電源を切った台の NBT は PoweredOn が偽で、置き直しても戻さない。タグのない古いセーブデータも電源が切れている */
     @JvmStatic
     @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = 400)

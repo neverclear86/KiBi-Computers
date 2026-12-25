@@ -10,6 +10,7 @@ import java.io.DataOutput
 import java.io.DataOutputStream
 import java.io.EOFException
 import java.io.IOException
+import java.io.UTFDataFormatException
 import java.util.UUID
 
 /**
@@ -148,6 +149,9 @@ public class MachineSnapshot @JvmOverloads constructor(
     /** 冷えた起動が要る理由。知らない値なら `null`（[requiresColdBoot] は真） */
     public val coldBootReason: ColdBootReason? get() = ColdBootReason.fromCode(coldBootCode)
 
+    /** `KILLED` 節がないか、中身が読めなかった（壊れている）。版や理由の値を知らないだけなら偽（#1284） */
+    internal val isKilledSectionBroken: Boolean get() = coldBootCode == BROKEN_KILLED_CODE
+
     /** 状態を復元せず、冷えた起動にする */
     public val requiresColdBoot: Boolean get() = ColdBootReason.requiresColdBoot(coldBootCode)
 
@@ -189,9 +193,10 @@ public class MachineSnapshot @JvmOverloads constructor(
         private val MAGIC = byteArrayOf('K'.code.toByte(), 'I'.code.toByte(), 'B'.code.toByte(), 'S'.code.toByte())
 
         /**
-         * 読む。magic・形式の版が違う・途中で切れている・節の長さが上限を超えるなら [IOException]。
-         * [input] の終わりまで節を読む（節の始まりでちょうど終わっていれば、そこまで）。
-         * 節の頭・中身が途中で切れている、`DELTA_BASE` 節が先頭以外にある・2つある・版か長さが違うなら [SnapshotFormatException]（#83）
+         * 読む。[input] の終わりまで節を読む（節の始まりでちょうど終わっていれば、そこまで）。
+         * magic が違う・途中で切れている・節の長さが上限を超える・`DELTA_BASE` 節が先頭以外にある・2つある・長さが違うなら
+         * [SnapshotFormatException]（#83）、形式か `DELTA_BASE` 節の版が違うなら [SnapshotVersionException]（#1284）。
+         * それ以外の [IOException] は [input] の読みの失敗
          */
         @JvmStatic
         @Throws(IOException::class)
@@ -209,7 +214,7 @@ public class MachineSnapshot @JvmOverloads constructor(
                     break
                 }
                 val (kind, sectionVersion, length) = truncatedAsFormat { readSectionHead(high, input) }
-                if (length > MAX_SECTION_BYTES) throw IOException("節 $kind の長さ $length が上限を超える")
+                if (length > MAX_SECTION_BYTES) throw SnapshotFormatException("節 $kind の長さ $length が上限を超える")
                 val isFirst = first
                 first = false
                 if (kind == SnapshotSection.DELTA_BASE) {
@@ -219,18 +224,23 @@ public class MachineSnapshot @JvmOverloads constructor(
                 }
                 val payload = ByteArray(length.toInt())
                 truncatedAsFormat { input.readFully(payload) }
-                if (kind == SnapshotSection.KILLED && sectionVersion == SnapshotSection.KILLED_VERSION) {
-                    parseKilled(payload)?.let { (pids, code) ->
-                        killed = pids
-                        coldBoot = code
+                if (kind == SnapshotSection.KILLED) {
+                    if (sectionVersion == SnapshotSection.KILLED_VERSION) {
+                        parseKilled(payload)?.let { (pids, code) ->
+                            killed = pids
+                            coldBoot = code
+                        }
+                    } else if (coldBoot < 0) {
+                        // 版を知らない節は、壊れているのとは分ける（#1284）
+                        coldBoot = UNKNOWN_KILLED_VERSION_CODE
                     }
                     continue
                 }
-                // 知らない節・版の違う KILLED 節は、中身をそのまま持つ（読み飛ばす）
-                if (kind != SnapshotSection.KILLED) sections += SnapshotSection.wrap(kind, sectionVersion, payload)
+                // 知らない節は、中身をそのまま持つ（読み飛ばす）
+                sections += SnapshotSection.wrap(kind, sectionVersion, payload)
             }
             // KILLED 節がない・読めないなら、冷えた起動が要る側に倒す
-            val code = if (coldBoot < 0) UNREADABLE_KILLED_CODE else coldBoot
+            val code = if (coldBoot < 0) BROKEN_KILLED_CODE else coldBoot
             return MachineSnapshot(header.id, header.generation, header.modVersion, sections, killed.orEmpty(), code, deltaBase)
         }
 
@@ -238,7 +248,7 @@ public class MachineSnapshot @JvmOverloads constructor(
          * 差分の世代の基準だけを読む（#83。残す世代を決めるときに、ファイル全体を読まずに基準を引く）。
          * 外枠と、最初の節の頭（種類・版・長さ）と、`DELTA_BASE` 節ならその中身 20 バイトだけを読む。
          * 最初の節が `DELTA_BASE` 節（版 1・長さ 20）ならその中身（UUID は外枠のもの）、ほかの節か節なしで終わっていれば `null`。
-         * 途中で切れている・`DELTA_BASE` 節の版か長さが違うなら [SnapshotFormatException]、magic・形式の版が違うなら [IOException]。
+         * 途中で切れている・magic か `DELTA_BASE` 節の長さが違うなら [SnapshotFormatException]、版が違うなら [SnapshotVersionException]。
          * 2つ目以降の節は見ない（2つ目以降に `DELTA_BASE` 節があるファイルは [readFrom] が拒むので、読める保存データにならない）
          */
         @JvmStatic
@@ -257,7 +267,7 @@ public class MachineSnapshot @JvmOverloads constructor(
 
         /**
          * 外枠の MOD のバージョンだけを読む（#88。戻すときに、版の違うファイルの中身を解釈する前に比べる。ファイル全体を読まない）。
-         * magic・形式の版が違うなら [IOException]、外枠の途中で切れているなら [SnapshotFormatException]
+         * magic が違う・外枠の途中で切れているなら [SnapshotFormatException]、形式の版が違うなら [SnapshotVersionException]
          */
         @JvmStatic
         @Throws(IOException::class)
@@ -271,7 +281,7 @@ public class MachineSnapshot @JvmOverloads constructor(
          *
          * 今の読み手より甘くしない: `PROCESS_ABI` 節の版、p1 の層の版、層の ID（p1 とテスト用の 0 のほか）を知らなければ
          * [SnapshotFormatException]（呼び出し側は、その回はモジュールを1つも消さない。#269 の層が増えたときもここで止まる）。
-         * magic・形式の版が違えば [IOException]、途中で切れていれば [SnapshotFormatException]
+         * magic・形式の版が違う・途中で切れているときも [SnapshotFormatException]
          */
         @JvmSynthetic
         @Throws(IOException::class)
@@ -284,7 +294,7 @@ public class MachineSnapshot @JvmOverloads constructor(
                     return
                 }
                 val (kind, sectionVersion, length) = truncatedAsFormat { readSectionHead(high, input) }
-                if (length > MAX_SECTION_BYTES) throw IOException("節 $kind の長さ $length が上限を超える")
+                if (length > MAX_SECTION_BYTES) throw SnapshotFormatException("節 $kind の長さ $length が上限を超える")
                 if (kind != SnapshotSection.PROCESS_ABI) {
                     truncatedAsFormat { skipFully(input, length) }
                     continue
@@ -339,9 +349,9 @@ public class MachineSnapshot @JvmOverloads constructor(
         private fun readHeader(input: DataInput): Header = truncatedAsFormat {
             val magic = ByteArray(4)
             input.readFully(magic)
-            if (!magic.contentEquals(MAGIC)) throw IOException("保存データの magic が違う")
+            if (!magic.contentEquals(MAGIC)) throw SnapshotFormatException("保存データの magic が違う")
             val version = input.readUnsignedShort()
-            if (version != FORMAT_VERSION) throw IOException("保存データの形式の版 $version は読めない")
+            if (version != FORMAT_VERSION) throw SnapshotVersionException("保存データの形式の版 $version は読めない")
             val modVersion = input.readUTF()
             val id = UUID(input.readLong(), input.readLong())
             val generation = input.readLong()
@@ -357,23 +367,27 @@ public class MachineSnapshot @JvmOverloads constructor(
         }
 
         private fun readDeltaBasePayload(id: UUID, version: Int, length: Long, input: DataInput): DeltaBase {
-            if (version != SnapshotSection.DELTA_BASE_VERSION || length != SnapshotSection.DELTA_BASE_LENGTH.toLong()) {
-                throw SnapshotFormatException("DELTA_BASE 節の版 $version・長さ $length が違う")
-            }
+            if (version != SnapshotSection.DELTA_BASE_VERSION) throw SnapshotVersionException("DELTA_BASE 節の版 $version を知らない")
+            if (length != SnapshotSection.DELTA_BASE_LENGTH.toLong()) throw SnapshotFormatException("DELTA_BASE 節の長さ $length が違う")
             val payload = ByteArray(SnapshotSection.DELTA_BASE_LENGTH)
             truncatedAsFormat { input.readFully(payload) }
             return DeltaBaseCodec.read(id, payload)
         }
 
-        /** 途中で切れていたら（[EOFException]）、壊れた保存データにする */
+        /** 途中で切れている（[EOFException]）・文字列が読めない（[UTFDataFormatException]）なら、壊れた保存データにする */
         private inline fun <T> truncatedAsFormat(block: () -> T): T = try {
             block()
         } catch (e: EOFException) {
             throw SnapshotFormatException("保存データが途中で切れている", e)
+        } catch (e: UTFDataFormatException) {
+            throw SnapshotFormatException("保存データの文字列が読めない", e)
         }
 
-        /** KILLED 節が読めなかったときの理由（どの理由でもない値。冷えた起動が要る） */
-        private const val UNREADABLE_KILLED_CODE = 0xFF
+        /** KILLED 節がない・中身が読めなかったときの理由（どの理由でもない値。冷えた起動が要る） */
+        private const val BROKEN_KILLED_CODE = 0xFF
+
+        /** KILLED 節の版を知らないときの理由（知らない理由の値と同じ扱いになる。冷えた起動が要る。#1284） */
+        private const val UNKNOWN_KILLED_VERSION_CODE = 0xFE
 
         /** 長さが合わなければ `null`（読み飛ばす） */
         private fun parseKilled(payload: ByteArray): Pair<List<Int>, Int>? {
