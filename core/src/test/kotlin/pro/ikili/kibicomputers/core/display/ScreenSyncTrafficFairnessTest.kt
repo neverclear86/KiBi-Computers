@@ -73,14 +73,14 @@ class ScreenSyncTrafficFairnessTest {
         assertEquals(1, hostB.sent)
         assertEquals(1L, tr.totalThrottled)
         // キーフレームを試す見込みも、組の予算で見る
-        assertFalse(tr.hasBudget(player, 60, a))
-        assertTrue(tr.hasBudget(player, 30, a))
+        assertFalse(tr.tryReserve(player, 60, a, 1.0))
+        assertTrue(tr.tryReserve(player, 30, a, 1.0))
         assertEquals(2, tr.trackedGroups)
         // 1 tick に 5 バイトずつ戻る。満タンになった組は消す
         repeat(20) { tr.endTick() }
         assertEquals(0, tr.trackedGroups)
         assertEquals(100L, tr.remainingGroupBudget(a))
-        assertTrue(tr.hasBudget(player, 60, a))
+        assertTrue(tr.tryReserve(player, 60, a, 1.0))
     }
 
     @Test

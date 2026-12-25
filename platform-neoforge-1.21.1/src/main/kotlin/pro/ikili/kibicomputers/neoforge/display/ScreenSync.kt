@@ -37,8 +37,9 @@ import java.util.IdentityHashMap
  * 2. 見ている人がいる画面だけ、その tick の分を [traffic] に積む。新しく見に来た人には画面全体（キーフレーム）を積む。
  *    全部の画面の後で [ScreenSyncTraffic.endTick] が、プレイヤーごと・サーバー全体の送信量の予算の中で、
  *    近い画面・変化の少ない画面から送る（#352）。送れなかった画面は、次にキーフレームを送る
- * 3. クライアントは受け取った分を画面バッファに再生する。壊れたデータを受け取ったら、[ScreenResyncPayload] で
- *    送り直しをお願いする。サーバーは、送り直しをプレイヤーと画面の組ごとに一定の間隔に1回までにする
+ * 3. クライアントは受け取った分を画面バッファに再生する。壊れたデータを受け取ったときと、キーフレームを受けていない画面に
+ *    描画命令が来た・描こうとして待っても届かないときは、[ScreenResyncPayload] で送り直しをお願いする（#1300）。
+ *    サーバーは、送り直しをプレイヤーと画面の組ごとに一定の間隔に1回までにする
  *
  * 見ている人と送信量の勘定は `ServerPlayer` のオブジェクトで数える。ログアウトしたとき、リスポーンで
  * オブジェクトが替わったとき（[PlayerEvent.Clone]）、ディメンションを移ったときに外す（#382）。
@@ -312,8 +313,8 @@ object ScreenSync {
             LOGGER.debug("Dropped screen sync data at {}: no screen block entity on the client", payload.pos)
             return
         }
-        if (!screen.receiveSync(payload.data)) {
-            LOGGER.debug("Malformed screen sync data at {}; requesting a keyframe", payload.pos)
+        if (screen.receiveSync(payload.data)) {
+            LOGGER.debug("Malformed screen sync data or no keyframe yet at {}; requesting a keyframe", payload.pos)
             context.reply(ScreenResyncPayload(payload.pos))
         }
     }

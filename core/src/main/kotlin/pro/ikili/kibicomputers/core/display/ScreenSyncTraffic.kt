@@ -13,16 +13,20 @@ import pro.ikili.kibicomputers.core.kernel.sched.FairShareGroup
  *   全画面から、全プレイヤーへの合計。0 なら置かない。満タンの組は勘定から消す
  * - サーバー全体の予算（[serverBytesPerSecond]）: すべてのプレイヤーの合計
  *
+ * プレイヤーごとの予算と送る順は、バイト数に再生の重さの分を足した「勘定の値」で見る（[DrawLog]。#1300。クライアントの
+ * メインスレッドが再生で固まらないように）。組ごと・サーバー全体の予算と統計は、実際のバイト数で見る。
+ *
  * [ScreenWatchers.tick] は、送るもの（画面とプレイヤーの組ごとの、その tick のメッセージ）をすぐには送らず、ここに積む。
  * すべての画面の tick の後に [endTick] を1回呼ぶと、積んだものを送る。まず公平の組の間で1つずつ順番に回し（#738）、組の中は
  * 優先度の順にする（組が1つだけなら、優先度の順そのもの）。組の巡回は tick をまたいで続ける（#896）: 組の間は、最後に送れたのが
  * 古い組から回すので、1 tick の予算が組の数より少ないメッセージしか通さない状態が続いても、どの組にも順番が来る。
  * 送れなかった組は、キーフレームを試し直すまで何 tick か積まないことがあるので、巡回の位置は積まなくなってからも
  * [ROTATION_RETAIN_TICKS] の間は残す。優先度は、画面までの距離と
- * メッセージの大きさの積で、近い画面・変化の少ない画面ほど先に送る。プレイヤー（または組・サーバー全体）の予算の残りに
+ * メッセージの勘定の値の積で、近い画面・変化の少ない画面ほど先に送る。プレイヤー（または組・サーバー全体）の予算の残りに
  * 収まらないメッセージは送らず、その画面とプレイヤーの組は、次の送信をキーフレームにする（ADR 0031）。
  * キーフレームを試すのは、予算の残りにそのキーフレームが収まり、前に試してから一定の間隔
- * （[ScreenWatchers.DEFAULT_THROTTLE_RETRY_TICKS]）が過ぎたときだけ。
+ * （[ScreenWatchers.DEFAULT_THROTTLE_RETRY_TICKS]）が過ぎたときだけ。試すと決めたキーフレームの大きさの上限は、その tick の
+ * 間だけ押さえる（[tryReserve]。止められた画面が一斉に符号化して、ほとんどを捨てないように。#1300）。
  * 遠い画面・変化の多い画面から、送る頻度が落ちる。
  *
  * 1秒分の予算より大きなメッセージ（大きな画面のキーフレームなど）は、予算が満タンのときだけ送る（残りは負になり、
@@ -55,8 +59,14 @@ public constructor(
         var keyframes = 0L
         var throttled = 0L
 
-        // 送ってよいバイト数の残り。1秒分より大きなメッセージを送ったときだけ負になる
+        // 送ってよい勘定の値の残り。1秒分より大きなメッセージを送ったときだけ負になる
         var budget = playerBytesPerSecond.toLong()
+
+        // この tick にキーフレームを試すために押さえた分
+        var reserved = 0L
+
+        // この tick に押さえた画面のうち、組ごとの、いちばん近いものまでの距離の2乗
+        val nearestReserved = HashMap<FairShareGroup, Double>()
     }
 
     /** 積んだ、まだ送っていないメッセージ（画面とプレイヤーの組ごとに、1 tick に1つ）。 */
@@ -67,6 +77,7 @@ public constructor(
         val group: FairShareGroup,
         val fragments: List<ByteArray>,
         val bytes: Int,
+        val charge: Int,
         val keyframe: Boolean,
         val priority: Double,
     )
@@ -77,6 +88,10 @@ public constructor(
 
     /** 公平の組ごとの予算の残り（満タンでない組だけ。満タンに戻ったら消す。#738） */
     private val groupBudgets = HashMap<FairShareGroup, Long>()
+
+    // この tick に押さえた分の、サーバー全体の合計と組ごとの合計
+    private var serverReserved = 0L
+    private val groupReserved = HashMap<FairShareGroup, Long>()
 
     /** 組の巡回の位置（#896）。[stamp] は最後に送れた番号（[serveCount]）、[lastSeen] は最後に積んだ tick（[tickCount]） */
     private class Rotation(var stamp: Long, var lastSeen: Long)
@@ -105,9 +120,14 @@ public constructor(
 
     /** [player] に [bytes] バイト送ったことを記録する。予算からも引く。 */
     public fun recordBytes(player: P, bytes: Int) {
+        record(player, bytes, charge = bytes)
+    }
+
+    // [bytes] バイト送ったことを記録する。プレイヤーの予算からは勘定の値 [charge] を引く
+    private fun record(player: P, bytes: Int, charge: Int) {
         val c = counter(player)
         c.bytes += bytes
-        c.budget -= bytes
+        c.budget -= charge
         totalBytes += bytes
         serverBudget -= bytes
     }
@@ -129,7 +149,7 @@ public constructor(
     /** これまでに、予算が足りずに [player] に送らなかったメッセージの数。 */
     public fun throttled(player: P): Long = counters[player]?.throttled ?: 0L
 
-    /** [player] の予算の残り（バイト）。 */
+    /** [player] の予算の残り（勘定の値。再生の重さがなければバイト数と同じ）。 */
     public fun remainingBudget(player: P): Long = counters[player]?.budget ?: playerBytesPerSecond.toLong()
 
     /** サーバー全体の予算の残り（バイト）。 */
@@ -155,11 +175,9 @@ public constructor(
             if (pending.size > 1) pending.sortWith(BY_PRIORITY)
             for (d in fairOrder()) {
                 val c = counter(d.player)
-                if (fits(c.budget, playerBytesPerSecond, d.bytes) && fitsGroup(d.group, d.bytes) &&
-                    fits(serverBudget, serverBytesPerSecond, d.bytes)
-                ) {
+                if (fitsAll(c.budget, remainingGroupBudget(d.group), serverBudget, d.charge, d.bytes)) {
                     for (f in d.fragments) d.host.send(d.player, f)
-                    recordBytes(d.player, d.bytes)
+                    record(d.player, d.bytes, d.charge)
                     chargeGroup(d.group, d.bytes)
                     rotation[d.group]?.stamp = ++serveCount
                     if (d.keyframe) c.keyframes++
@@ -181,7 +199,11 @@ public constructor(
         val playerRefill = maxOf(1L, playerCap / ScreenSyncSender.TICKS_PER_SECOND)
         for (c in counters.values) {
             if (c.budget < playerCap) c.budget = minOf(playerCap, c.budget + playerRefill)
+            c.reserved = 0L
+            c.nearestReserved.clear()
         }
+        serverReserved = 0L
+        groupReserved.clear()
         val serverCap = serverBytesPerSecond.toLong()
         serverBudget = minOf(serverCap, serverBudget + maxOf(1L, serverCap / ScreenSyncSender.TICKS_PER_SECOND))
         if (groupBudgets.isNotEmpty()) {
@@ -226,9 +248,6 @@ public constructor(
         return r
     }
 
-    // 組の予算の残りに [bytes] が収まるか（組ごとの上限がなければ、いつも収まる）
-    private fun fitsGroup(group: FairShareGroup, bytes: Int): Boolean =
-        groupBytesPerSecond == 0 || fits(groupBudgets[group] ?: groupBytesPerSecond.toLong(), groupBytesPerSecond, bytes)
 
     private fun chargeGroup(group: FairShareGroup, bytes: Int) {
         if (groupBytesPerSecond == 0) return
@@ -250,15 +269,40 @@ public constructor(
         totalBytes = 0L
         totalThrottled = 0L
         serverBudget = serverBytesPerSecond.toLong()
+        serverReserved = 0L
+        groupReserved.clear()
     }
 
     /**
-     * いま [player] に、公平の組 [group] の画面から [bytes] バイトのキーフレームを送ってみる余裕があるか（[endTick] で送れる見込みがあるか）。
-     * 組の予算も見る（見ないと、組の予算で断られるキーフレームを毎回試して空振りし続ける。#738）
+     * いま [player] に、公平の組 [group] の画面から [bytes] バイトのキーフレームを送ってみる余裕があれば（[endTick] で送れる見込みがあれば）、
+     * その分を今の tick の間だけ押さえて true を返す。組の予算も見る（見ないと、組の予算で断られるキーフレームを毎回試して空振りし続ける。#738）。
+     *
+     * 押さえた分を引いた残りに収まらなくても、同じ組でこの人に押さえたどの画面よりも近ければ（[distanceSquared]）通す。
+     * 呼ぶ順が後の画面でも、組の順番（#896）と、近い画面を先に送ることが保たれるように。
      */
-    internal fun hasBudget(player: P, bytes: Int, group: FairShareGroup = FairShareGroup.NONE): Boolean =
-        fits(remainingBudget(player), playerBytesPerSecond, bytes) && fitsGroup(group, bytes) &&
-            fits(serverBudget, serverBytesPerSecond, bytes)
+    internal fun tryReserve(player: P, bytes: Int, group: FairShareGroup, distanceSquared: Double): Boolean {
+        val c = counter(player)
+        val groupLeft = remainingGroupBudget(group)
+        // キーフレームの勘定の値は、バイト数と同じ
+        if (!fitsAll(c.budget, groupLeft, serverBudget, bytes, bytes)) return false
+        val nearest = c.nearestReserved[group]
+        if (nearest != null && distanceSquared >= nearest &&
+            !fitsAll(c.budget - c.reserved, groupLeft - (groupReserved[group] ?: 0L), serverBudget - serverReserved, bytes, bytes)
+        ) {
+            return false
+        }
+        c.reserved += bytes
+        serverReserved += bytes
+        groupReserved[group] = (groupReserved[group] ?: 0L) + bytes
+        if (nearest == null || distanceSquared < nearest) c.nearestReserved[group] = distanceSquared
+        return true
+    }
+
+    // 3 つの予算の残りに収まるか。プレイヤーの予算は勘定の値 [charge]、組とサーバー全体の予算は実バイト [bytes] で見る。
+    // 組ごとの上限がなければ、[groupLeft] は Long.MAX_VALUE 近くで、いつも収まる
+    private fun fitsAll(playerLeft: Long, groupLeft: Long, serverLeft: Long, charge: Int, bytes: Int): Boolean =
+        fits(playerLeft, playerBytesPerSecond, charge) && fits(groupLeft, groupBytesPerSecond, bytes) &&
+            fits(serverLeft, serverBytesPerSecond, bytes)
 
     // 残り [remaining] に [bytes] が収まるか。1秒分 [perSecond] より大きいものは、満タンなら収まるものとする
     private fun fits(remaining: Long, perSecond: Int, bytes: Int): Boolean =
@@ -272,11 +316,14 @@ public constructor(
         fragments: List<ByteArray>,
         keyframe: Boolean,
         distanceSquared: Double,
+        workCharge: Int = 0,
     ) {
         var bytes = 0
         for (f in fragments) bytes += f.size
+        val charge = bytes + workCharge
         val distance = if (distanceSquared.isFinite()) Math.sqrt(maxOf(0.0, distanceSquared)) else Double.MAX_VALUE
-        pending += Delivery(watchers, host, player, host.fairShareGroup(), fragments, bytes, keyframe, (distance + 1.0) * bytes)
+        val priority = (distance + 1.0) * charge
+        pending += Delivery(watchers, host, player, host.fairShareGroup(), fragments, bytes, charge, keyframe, priority)
     }
 
     private fun counter(player: P): Counter = counters.getOrPut(player) { Counter() }

@@ -50,7 +50,7 @@ public constructor(width: Int, height: Int) {
     public fun set(x: Int, y: Int, rgb: Int) {
         revision++
         if (x !in 0 until width || y !in 0 until height) return
-        log?.record {
+        log?.record(0) {
             byte(SyncOps.PIXEL_SET)
             uint(x)
             uint(y)
@@ -69,7 +69,7 @@ public constructor(width: Int, height: Int) {
         val y0 = Rects.start(y, height)
         val y1 = Rects.end(y, h, height)
         if (y0 >= y1) return 0
-        log?.record {
+        log?.record((x1 - x0) * (y1 - y0) * DrawLog.PIXEL_WEIGHT) {
             byte(SyncOps.PIXEL_FILL)
             uint(x0)
             uint(y0)
@@ -93,7 +93,11 @@ public constructor(width: Int, height: Int) {
      */
     public fun copy(x: Int, y: Int, w: Int, h: Int, dx: Int, dy: Int): Int {
         revision++
-        log?.record {
+        val touched = Rects.copy(width, height, x, y, w, h, dx, dy) { sourceX, sourceY, targetX, targetY, length ->
+            // 同じ配列の中の重なりは System.arraycopy が正しく扱う
+            System.arraycopy(pixels, sourceY * width + sourceX, pixels, targetY * width + targetX, length)
+        }
+        log?.record(touched * DrawLog.PIXEL_WEIGHT) {
             byte(SyncOps.PIXEL_COPY)
             sint(x)
             sint(y)
@@ -102,10 +106,7 @@ public constructor(width: Int, height: Int) {
             sint(dx)
             sint(dy)
         }
-        return Rects.copy(width, height, x, y, w, h, dx, dy) { sourceX, sourceY, targetX, targetY, length ->
-            // 同じ配列の中の重なりは System.arraycopy が正しく扱う
-            System.arraycopy(pixels, sourceY * width + sourceX, pixels, targetY * width + targetX, length)
-        }
+        return touched
     }
 
     /**
@@ -132,7 +133,7 @@ public constructor(width: Int, height: Int) {
             for (col in x0 until x1) pixels[to + col] = src[from + col - x0] and RGB_MASK
         }
         // 画面の内側に切り取った部分だけを、書いたあとの値で記録する
-        log?.record {
+        log?.record(0) {
             byte(SyncOps.PIXEL_IMAGE)
             uint(x0)
             uint(y0)
@@ -167,7 +168,7 @@ public constructor(width: Int, height: Int) {
     @JvmOverloads
     public fun clear(rgb: Int = DEFAULT_COLOR): Int {
         revision++
-        log?.record {
+        log?.record(pixels.size * DrawLog.PIXEL_WEIGHT) {
             byte(SyncOps.PIXEL_CLEAR)
             rgb(rgb)
         }
@@ -185,14 +186,14 @@ public constructor(width: Int, height: Int) {
     public fun resize(newWidth: Int, newHeight: Int): Int {
         Rects.area(newWidth, newHeight)
         revision++
-        log?.record {
+        pixels = Rects.resize(pixels, width, height, newWidth, newHeight, DEFAULT_COLOR)
+        width = newWidth
+        height = newHeight
+        log?.record(pixels.size * DrawLog.PIXEL_WEIGHT) {
             byte(SyncOps.PIXEL_RESIZE)
             uint(newWidth)
             uint(newHeight)
         }
-        pixels = Rects.resize(pixels, width, height, newWidth, newHeight, DEFAULT_COLOR)
-        width = newWidth
-        height = newHeight
         return pixels.size
     }
 

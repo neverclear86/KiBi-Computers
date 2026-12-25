@@ -103,6 +103,24 @@ class ScreenWatchersTest {
     }
 
     @Test
+    fun `screens with different phases scan on different ticks after the first one`() {
+        fun scanTicks(phase: Int): List<Long> {
+            val w = ScreenWatchers<Player>(scanIntervalTicks = 10, scanPhase = phase)
+            val h = Host()
+            val s = ScreenSyncSender(TextBuffer(10, 3))
+            return (3L..30L).filter { now ->
+                val before = h.candidateCalls
+                w.tick(now, s, h, null)
+                h.candidateCalls > before
+            }
+        }
+        // 最初の tick は、位相に関係なくすぐ探す
+        assertEquals(listOf(3L, 10L, 20L, 30L), scanTicks(0))
+        assertEquals(listOf(3L, 7L, 17L, 27L), scanTicks(3))
+        assertEquals(listOf(3L, 4L, 14L, 24L), scanTicks(-4))
+    }
+
+    @Test
     fun `needsTick is false only between scans while nobody watches`() {
         val w = watchers(scan = 10)
         val p = Player("p", 20.0)

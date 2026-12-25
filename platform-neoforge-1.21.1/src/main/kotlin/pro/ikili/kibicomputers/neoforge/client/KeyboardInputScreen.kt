@@ -97,6 +97,7 @@ class KeyboardInputScreen(val session: Int, val keyboardPos: BlockPos, initialSc
 
     // 画面の中身を、ウィンドウに収まる大きさに拡大して描く。描く順（奥から）: 地 → ピクセル画面 → 文字の背景 → 文字 → カーソル
     private fun drawScreen(graphics: GuiGraphics, be: ScreenBlockEntity) {
+        ScreenRenderer.requestKeyframeIfMissing(be)
         val text = be.text
         val palette = be.display.palette
         val contentWidth = text.width * ScreenLayout.CELL_WIDTH
