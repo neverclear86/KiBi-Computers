@@ -161,15 +161,21 @@ class AsyncFuelP2Test {
         }
     }
 
-    @ParameterizedTest(name = "native={0}")
-    @ValueSource(booleans = [false, true])
-    fun `計算し続ける2つのプロセスは、巻き戻してスレッドを持たずに譲り合い、出力は正しい`(nativeBuild: Boolean) = timeout(limit) {
+    // スライス 7,000 は、起動の途中の realloc の中でマシンの燃料が尽きることがある組（#1382）
+    @ParameterizedTest(name = "native={0}, fuelSlice={1}")
+    @CsvSource("false, 20000", "true, 20000", "false, 7000")
+    fun `計算し続ける2つのプロセスは、巻き戻してスレッドを持たずに譲り合い、出力は正しい`(nativeBuild: Boolean, fuelSlice: Long) = timeout(limit) {
         Harness(execRuntime = EndiveRuntime()).use { h ->
-            val m = h.machine(fuelPerTick = 200_000, fuelSlice = 20_000)
-            val yields0 = h.scheduler.fuelYields.get()
-            val blocking0 = h.scheduler.fuelBlockingWaits.get()
+            val m = h.machine(fuelPerTick = 200_000, fuelSlice = fuelSlice)
             val a = Spin(h, m, listOf("main", "4", "100000"), bytes(nativeBuild))
             val b = Spin(h, m, listOf("main", "4", "100000"), bytes = null)
+            // 2 本とも燃料待ちに並んでから最初の tick を進め、同じ tick から走らせる
+            eventually(30_000, "2 本が燃料待ちに並ばない") { m.fuelWaiterCount == 2 }
+            // 起動の途中（引数を受け取る realloc の中）は巻き戻せず、スレッドを持って譲ったり待ったりする。2 本とも起動が済んだ後だけを数える（#1382）
+            a.awaitStartup(h)
+            val blocking0 = b.awaitStartup(h)
+            val yields0 = h.scheduler.fuelYields.get()
+            assertFalse(m.stateOf(a.pid).isTerminal || m.stateOf(b.pid).isTerminal, "譲り合いを測る前に終わった")
             eventually(60_000, "終わらない") {
                 h.scheduler.tick()
                 a.drain()
