@@ -98,8 +98,14 @@ class MemoryAccountStackExhaustionTest {
                 // ホストの関数の包み: 確かめが通らなければ、本体に入らずにプロセスが終わる（確保は呼ばれない）
                 if (!lacks(StackHeadroom.HOST_CALL_FRAMES)) {
                     val f = run.pool[run.next++]
-                    // 組の数が overflowBodyAfter を超えたら、本体の再帰が尽きるまで深くする（掃引の打ち切りを作る。ふつうは超えない）
-                    body(run, f, if (run.next > run.overflowBodyAfter) Int.MAX_VALUE else BODY_FRAMES)
+                    // 掃引の打ち切りを作るとき（overflowBodyAfter を指定したとき）は、その数の組までは本体で深くせずに確保し（窓の浅い側なので、
+                    // フレームの大きさにかかわらず通る）、超えたら本体の再帰が尽きるまで深くする
+                    val depth = when {
+                        run.overflowBodyAfter == Int.MAX_VALUE -> BODY_FRAMES
+                        run.next > run.overflowBodyAfter -> Int.MAX_VALUE
+                        else -> 0
+                    }
+                    body(run, f, depth)
                 }
             } else {
                 operate(run, run.pool[run.next++])
@@ -258,7 +264,10 @@ class MemoryAccountStackExhaustionTest {
     /**
      * #1399 の形を作って、打ち切られた掃引を「確かめた」と数えないことを確かめる（#1408）: 掃引の途中で本体の再帰のフレームが大きくなった
      * 代わりに、1 回目の掃引だけ、9 個目の組から本体の再帰が尽きるまで深くする。通った深さはあるのに断られた深さが 0 のまま打ち切られ、
-     * やり直した掃引が窓に届く
+     * やり直した掃引が窓に届く。
+     *
+     * 1 回目はやり直せないので、8 個目の組までは本体で深くしない。本体の段数を残すと、「通った深さがあり、断られた深さがない」形に
+     * なるかが、本体のフレームの大きさに頼る（形 F）
      */
     @Test
     fun `本体の再帰の途中で打ち切られた掃引は、窓に届いたと数えずにやり直す`() {
