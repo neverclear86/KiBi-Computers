@@ -92,11 +92,12 @@ object LoadGameTests {
         2 * (ServerMachines.schedulerConfig ?: SchedulerConfig.DEFAULT).maxConcurrentMachines + CI_MAX_IDLE_KERNEL_THREADS
 
     /**
-     * 起動（上限 15,000 tick）と出力を待つ間（上限 10,000 tick）、ほかの段階を足しても収まる長さ。
+     * 起動（上限 15,000 tick）と出力を待つ間（上限 10,000 tick）、1 台に複数の計算の測る区間を延ばす間（上限 10,000 tick。#1376）、
+     * ほかの段階を足しても収まる長さ。
      * 書き込みの終わりの待ちを tick で数えるようにした分（1 つの段階で多くて 6,000 tick。待つ段階は多くて AUTOSAVE と UNLOAD の 2 つなので 12,000 tick。#854）と、
      * UNLOAD の測る区間の後にアンロードの列を流す上限（[LoadRun.UNLOAD_DRAIN_TIMEOUT_TICKS] の 2,000 tick。#872）を足してある
      */
-    private const val CI_TIMEOUT_TICKS = 44_000
+    private const val CI_TIMEOUT_TICKS = 54_000
     private const val MEASURE_TIMEOUT_TICKS = 200_000
 
     /** 実際のサーバーの1 tick（20 TPS） */
@@ -211,7 +212,8 @@ object LoadGameTests {
             helper.assertTrue(compute.fuel!!.consumed > 0 && compute.fuel.permits > 0, "the computing machines should use fuel: ${compute.fuel}")
             // 1台に計算するプロセスが複数（#740）: 標準 OS のシェルだけで動かす。同じ台の中でスライスごとに譲り合う。
             // 「譲った」（fuelYields）は、tick をそろえない CI ではプロセスが1本の台でも増える（手持ちを渡した tick が進んだので許可を回した分）ので、
-            // 譲り合いの検査にならない。測りはじめにあった計算するシェルが1本残らず、測った区間にスライスを受け取ったか（飢えていないか）で見る
+            // 譲り合いの検査にならない。測りはじめにあった計算するシェルが1本残らず、測った区間にスライスを受け取ったか（飢えていないか）で見る。
+            // 測る区間は、全部が受け取るか、飢えていると数えた値で分かるまで延びる（LoadRun.awaitsFirstGrants。#1376）
             val multi = report.phaseOrNull(LoadPhase.COMPUTE_MULTI)
             if (os.backgroundCommand != null) {
                 helper.assertTrue(multi != null, "the multi-process phase should run with ${os.id}")

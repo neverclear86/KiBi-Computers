@@ -10,6 +10,7 @@ import org.junit.jupiter.api.io.TempDir
 import pro.ikili.kibicomputers.core.kernel.joinOrFail
 import java.nio.file.Path
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -163,7 +164,7 @@ class MachineSideOwnerReadTest {
         val store = store(manual)
         val opened = CountDownLatch(1)
         val release = CountDownLatch(1)
-        val reads = java.util.Collections.synchronizedList(ArrayList<UUID>())
+        val reads = CopyOnWriteArrayList<UUID>()
         store.sideOwnerReader = { path ->
             val id = UUID.fromString(path.parent.fileName.toString())
             reads += id
@@ -207,7 +208,7 @@ class MachineSideOwnerReadTest {
         val store = store(manual)
         val opened = CountDownLatch(1)
         val release = CountDownLatch(1)
-        val reads = java.util.Collections.synchronizedList(ArrayList<UUID>())
+        val reads = CopyOnWriteArrayList<UUID>()
         store.sideOwnerReader = { path ->
             val id = UUID.fromString(path.parent.fileName.toString())
             reads += id
@@ -266,7 +267,7 @@ class MachineSideOwnerReadTest {
         val store = store(manual)
         val opened = CountDownLatch(1)
         val release = CountDownLatch(1)
-        val reads = java.util.Collections.synchronizedList(ArrayList<UUID>())
+        val reads = CopyOnWriteArrayList<UUID>()
         store.sideOwnerReader = { path ->
             val id = UUID.fromString(path.parent.fileName.toString())
             reads += id
@@ -409,7 +410,7 @@ class MachineSideOwnerReadTest {
         val store = store(manual)
         val opened = CountDownLatch(1)
         val release = CountDownLatch(1)
-        val reads = java.util.Collections.synchronizedList(ArrayList<UUID>())
+        val reads = CopyOnWriteArrayList<UUID>()
         store.sideOwnerReader = { path ->
             val id = UUID.fromString(path.parent.fileName.toString())
             reads += id
@@ -460,7 +461,7 @@ class MachineSideOwnerReadTest {
         val store = store(manual)
         val opened = CountDownLatch(1)
         val release = CountDownLatch(1)
-        val reads = java.util.Collections.synchronizedList(ArrayList<UUID>())
+        val reads = CopyOnWriteArrayList<UUID>()
         store.sideOwnerReader = { path ->
             val id = UUID.fromString(path.parent.fileName.toString())
             val first = id == blocker && blocker !in reads

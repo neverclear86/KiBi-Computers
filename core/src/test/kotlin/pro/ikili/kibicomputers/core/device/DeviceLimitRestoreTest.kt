@@ -39,7 +39,7 @@ import pro.ikili.kibicomputers.core.persist.RestoreSource
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.concurrent.withLock
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
@@ -106,10 +106,10 @@ class DeviceLimitRestoreTest {
 
             // 戻す先: 上限は1
             val m = h.machine(fuelPerTick = 10_000_000, maxDevices = 1)
-            val outcomes = Collections.synchronizedList(ArrayList<RestoreOutcome>())
-            val errors = Collections.synchronizedList(ArrayList<Throwable>())
-            val attached = Collections.synchronizedList(ArrayList<Boolean>())
-            val dispatched = Collections.synchronizedList(ArrayList<Int>())
+            val outcomes = CopyOnWriteArrayList<RestoreOutcome>()
+            val errors = CopyOnWriteArrayList<Throwable>()
+            val attached = CopyOnWriteArrayList<Boolean>()
+            val dispatched = CopyOnWriteArrayList<Int>()
             val listener = RestoreListener { machine, outcome, _ ->
                 try {
                     if (outcome == RestoreOutcome.RESTORED) {

@@ -19,7 +19,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmMemory
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -194,7 +194,7 @@ class MemoryLimitTest {
         Harness().use { h ->
             val host = ConsoleRecorder()
             val m = h.machine(memoryBytes = page, host = host)
-            val results = Collections.synchronizedList(mutableListOf<Int>())
+            val results = CopyOnWriteArrayList<Int>()
             val pid = m.spawnNamed(
                 "/bin/grow",
                 h.program(memoryModule(1)),

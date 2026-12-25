@@ -26,7 +26,8 @@ import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import java.io.ByteArrayOutputStream
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
@@ -37,7 +38,7 @@ class StdioTest {
 
     private class ConsoleHost : MachineHost {
         val out = ByteArrayOutputStream()
-        val threads: MutableSet<Thread> = Collections.synchronizedSet(HashSet())
+        val threads: MutableSet<Thread> = ConcurrentHashMap.newKeySet()
 
         override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) = Unit
 
@@ -80,7 +81,7 @@ class StdioTest {
         Harness().use { h ->
             val host = ConsoleHost()
             val m = h.machine(host = host)
-            val results = Collections.synchronizedList(ArrayList<Any>())
+            val results = CopyOnWriteArrayList<Any>()
             val pid = m.spawnTest(h.program(emptyModule()), TestDriver(ProcessKind.BLOCKING) { ctx ->
                 results += write(ctx, 1, "hello ")
                 results += write(ctx, 2, "err ")
@@ -124,7 +125,7 @@ class StdioTest {
     fun `Ctrl+Cは入力がいっぱいでもシグナルの受け口に届く`() = timeout(limit) {
         Harness().use { h ->
             val m = h.machine()
-            val got = Collections.synchronizedList(ArrayList<Pair<TtySignal, Int>>())
+            val got = CopyOnWriteArrayList<Pair<TtySignal, Int>>()
             m.ttySignalHandler = TtySignalHandler { machine, signal, fg ->
                 assertTrue(machine.lock.isHeldByCurrentThread, "カーネルロックの中で呼ぶ")
                 got += signal to fg

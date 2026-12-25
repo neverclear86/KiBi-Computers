@@ -38,7 +38,7 @@ import pro.ikili.kibicomputers.core.persist.SnapshotSection
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
@@ -170,7 +170,7 @@ class LuaCoroutineRestoreTest {
     /** [identity] の世代から新しいマシンに戻し、`RESTORED` の知らせが来るまで tick を回す。戻したマシンにデバイスをつなぎ直し、列の呼び出しを積み直す。戻した状態が、保存した台と同じことも確かめる（[states]） */
     private fun restore(h: Harness, store: MachineSaveStore, identity: MachineIdentity, calls: AtomicInteger, fuelPerTick: Long = FUEL, maxHostCallsPerTick: Int = 64): Machine {
         val r = h.machine(fuelPerTick = fuelPerTick, maxHostCallsPerTick = maxHostCallsPerTick)
-        val outcomes = Collections.synchronizedList(ArrayList<RestoreOutcome>())
+        val outcomes = CopyOnWriteArrayList<RestoreOutcome>()
         val listener = RestoreListener { machine, outcome, _ ->
             if (outcome == RestoreOutcome.RESTORED) {
                 machine.devices.attach(address, Dev(calls))

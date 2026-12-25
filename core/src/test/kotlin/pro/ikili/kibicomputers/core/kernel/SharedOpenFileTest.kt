@@ -15,7 +15,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
@@ -51,7 +51,7 @@ class SharedOpenFileTest {
     // [threads] 本のスレッドで、同じ ctx（同じ fd）から同時に [body] を行う（ふつうのスレッドは CPU を持たないので、本当に重なる）
     private fun ProcessContext.concurrently(threads: Int, body: (Int) -> Unit) {
         val start = CountDownLatch(1)
-        val errors = Collections.synchronizedList(ArrayList<Throwable>())
+        val errors = CopyOnWriteArrayList<Throwable>()
         val ts = (0 until threads).map { t ->
             Thread {
                 try {
@@ -77,7 +77,7 @@ class SharedOpenFileTest {
             val id = m.lock.withLockValue { m.kernel.objects.add(file) }
             val writers = 3
             val rounds = 60
-            val failures = Collections.synchronizedList(ArrayList<IoResult>())
+            val failures = CopyOnWriteArrayList<IoResult>()
             val pid = m.spawnTest(h.program(emptyModule()), TestDriver(ProcessKind.BLOCKING) { ctx ->
                 val fd = ctx.installShared(id)
                 ctx.concurrently(writers) { w ->
@@ -112,7 +112,7 @@ class SharedOpenFileTest {
             val data = ByteArray(total) { (it % 251).toByte() }
             m.vfs.pwrite(file, 0, data, 0, total)
             val id = m.lock.withLockValue { m.kernel.objects.add(file) }
-            val read = Collections.synchronizedList(ArrayList<Int>())
+            val read = CopyOnWriteArrayList<Int>()
             val pid = m.spawnTest(h.program(emptyModule()), TestDriver(ProcessKind.BLOCKING) { ctx ->
                 val fd = ctx.installShared(id)
                 ctx.concurrently(3) {

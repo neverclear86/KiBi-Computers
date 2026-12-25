@@ -24,7 +24,7 @@ import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
@@ -43,7 +43,7 @@ class MainThreadBudgetTest {
             schedulerConfig = SchedulerConfig.builder().maxConcurrentMachines(4).maxBlockingProcesses(64).mainThreadBudgetNanos(budgetNanos).build(),
             nanoTime = { clock.get() },
         )
-        val log: MutableList<String> = Collections.synchronizedList(ArrayList())
+        val log: MutableList<String> = CopyOnWriteArrayList()
 
         fun machine(maxHostCallsPerTick: Int = 64, fuelPerTick: Long = 100): Machine =
             h.machine(host = { _, _, _ -> }, maxHostCallsPerTick = maxHostCallsPerTick, fuelPerTick = fuelPerTick)
@@ -65,7 +65,7 @@ class MainThreadBudgetTest {
         fun tick(): List<String> {
             val before = log.size
             h.scheduler.tick()
-            return log.subList(before, log.size).toList()
+            return log.drop(before)
         }
 
         override fun close() = h.close()

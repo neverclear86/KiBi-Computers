@@ -29,7 +29,7 @@ import pro.ikili.kibicomputers.core.kernel.withLockValue
 import pro.ikili.kibicomputers.core.runtime.FakeModule
 import pro.ikili.kibicomputers.core.runtime.WasmMemory
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
@@ -163,7 +163,7 @@ class WasiP1PathTest {
                     5 to StdioSource.Object(fileId, HandleRights.ALL),
                 ),
             )
-            val errors = Collections.synchronizedList(ArrayList<Throwable>())
+            val errors = CopyOnWriteArrayList<Throwable>()
             val driver = TestDriver(ProcessKind.BLOCKING, onConfigure = { ctx, b -> WasiP1.register(ctx, b, module, true) }) { ctx ->
                 try {
                     val mem = ctx.instance.memory!!

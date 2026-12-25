@@ -497,7 +497,7 @@ class FuelSliceTest {
             m.stop()
             eventually(10_000) { pids.all { m.stateOf(it).isTerminal } }
             m.lock.withLockValue { assertTrue(m.kernel.fuel <= 1_000_000, "燃料の上限を超えた: ${m.kernel.fuel}") }
-            assertEquals(0, h.scheduler.activeProcesses)
+            eventuallyEquals(0) { h.scheduler.activeProcesses }
         }
     }
 

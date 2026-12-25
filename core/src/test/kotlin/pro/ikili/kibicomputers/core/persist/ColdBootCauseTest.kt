@@ -4,7 +4,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Test
 
-/** 保存元のない冷えた起動の理由の決め方（#1221、ADR 1188 の S04×E21） */
+/** 保存元のない冷えた起動の理由の決め方（#1221、状態表の S04×E21） */
 class ColdBootCauseTest {
     private fun cause(store: Boolean = true, identity: Boolean = true, newId: Boolean = false) =
         ColdBootCause.forColdStart(hasStore = store, hasIdentity = identity, newIdUnwritten = newId)

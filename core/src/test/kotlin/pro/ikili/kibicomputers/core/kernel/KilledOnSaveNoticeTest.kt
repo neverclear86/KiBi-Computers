@@ -40,7 +40,7 @@ import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -82,7 +82,7 @@ class KilledOnSaveNoticeTest {
 
     /** 知らせの記録。受け手の中で、その時点までにコンソールに配られた出力を取る */
     private class Finished(private val console: Console, private val onFinished: (Machine, RestoreOutcome) -> Unit = { _, _ -> }) {
-        val outcomes: MutableList<Pair<RestoreOutcome, ColdBootCause?>> = Collections.synchronizedList(ArrayList())
+        val outcomes: MutableList<Pair<RestoreOutcome, ColdBootCause?>> = CopyOnWriteArrayList()
 
         @Volatile
         var consoleInListener: String? = null

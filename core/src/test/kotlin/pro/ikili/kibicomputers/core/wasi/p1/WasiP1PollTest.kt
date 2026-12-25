@@ -39,7 +39,7 @@ import pro.ikili.kibicomputers.core.runtime.FakeModule
 import pro.ikili.kibicomputers.core.runtime.HostFuel
 import pro.ikili.kibicomputers.core.runtime.WasmMemory
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
@@ -146,7 +146,7 @@ class WasiP1PollTest {
     private fun Env.start(
         options: SpawnOptions = SpawnOptions(),
         blocking: Boolean = true,
-        errors: MutableList<Throwable> = Collections.synchronizedList(ArrayList()),
+        errors: MutableList<Throwable> = CopyOnWriteArrayList(),
         body: Guest.() -> Unit,
     ): Pair<Int, MutableList<Throwable>> {
         val mod = module()

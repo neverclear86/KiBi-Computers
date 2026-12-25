@@ -43,7 +43,7 @@ import pro.ikili.kibicomputers.core.wasi.p1.WasiP1Kibi
 import java.io.ByteArrayOutputStream
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
@@ -193,7 +193,7 @@ class StandardOsRestoreTest {
     ): Pair<Machine, ScreenHost> {
         val host = ScreenHost()
         val m = h.machine(fuelPerTick = 10_000_000, host = host, memoryBytes = 16L * 1024 * 1024)
-        val outcomes = Collections.synchronizedList(ArrayList<RestoreOutcome>())
+        val outcomes = CopyOnWriteArrayList<RestoreOutcome>()
         val listener = RestoreListener { machine, outcome, _ ->
             onReady?.invoke(machine)
             if (pid != null && probe != null) {

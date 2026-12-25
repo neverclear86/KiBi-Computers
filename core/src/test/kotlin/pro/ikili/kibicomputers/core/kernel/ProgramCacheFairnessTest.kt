@@ -11,9 +11,9 @@ import pro.ikili.kibicomputers.core.kernel.process.ProgramLoadBusyException
 import pro.ikili.kibicomputers.core.kernel.sched.FairShareGroup
 import pro.ikili.kibicomputers.core.runtime.TestModules
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
-import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
@@ -40,7 +40,7 @@ class ProgramCacheFairnessTest {
         try {
             val cache = ProgramCache(100, Long.MAX_VALUE, pool, maxPendingPerOwner = 100)
             val gate = CountDownLatch(1)
-            val order = Collections.synchronizedList(ArrayList<Int>())
+            val order = CopyOnWriteArrayList<Int>()
             val started = CountDownLatch(1)
             val tracking = { n: Int -> { by: ByteArray -> started.countDown(); gate.await(); order += n; loader(by) } }
             // 持ち主 a の台 1 が読み込み始めて止まってから、a の台 2〜10 が 1 つずつ、後から b の台が 1 つ。
@@ -97,7 +97,7 @@ class ProgramCacheFairnessTest {
         try {
             val cache = ProgramCache(100, Long.MAX_VALUE, pool, maxPendingPerOwner = 8)
             val gate = CountDownLatch(1)
-            val started = Collections.synchronizedList(ArrayList<Int>())
+            val started = CopyOnWriteArrayList<Int>()
             val tracking = { n: Int -> { by: ByteArray -> started += n; gate.await(); loader(by) } }
             val running = cache.load(9, b, 9, tracking(9))
             eventually { started.isNotEmpty() }

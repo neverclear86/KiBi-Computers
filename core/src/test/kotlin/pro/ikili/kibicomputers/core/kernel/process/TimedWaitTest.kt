@@ -21,7 +21,7 @@ import pro.ikili.kibicomputers.core.kernel.time.TimerLimits
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import pro.ikili.kibicomputers.core.kernel.withLockValue
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
@@ -38,7 +38,7 @@ class TimedWaitTest {
         val h = Harness(timers = timers)
         val env: MachineEnvironment = MachineEnvironment.builder().clock(clock).build()
         val m: Machine = h.machine(environment = env)
-        val errors: MutableList<Throwable> = Collections.synchronizedList(ArrayList())
+        val errors: MutableList<Throwable> = CopyOnWriteArrayList()
 
         /** マシンにあるタイマーのオブジェクトの数（ハンドルのタイマーも数える） */
         fun timerObjects(): Int {

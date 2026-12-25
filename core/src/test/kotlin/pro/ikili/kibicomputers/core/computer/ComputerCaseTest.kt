@@ -47,8 +47,8 @@ import pro.ikili.kibicomputers.core.kernel.boot.BootVolumeOpener
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import java.nio.file.Path
-import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -58,7 +58,7 @@ import kotlin.concurrent.withLock
 @Timeout(10, unit = TimeUnit.MINUTES) // 止まったときの保険（合否の基準ではない。#916）
 class ComputerCaseTest {
     /** マネージャーのエラーの出し先に出たもの（#698） */
-    private val managerErrors: MutableList<Pair<String, Throwable>> = Collections.synchronizedList(ArrayList())
+    private val managerErrors: MutableList<Pair<String, Throwable>> = CopyOnWriteArrayList()
     private val manager = MachineManager<String>(
         SchedulerConfig.builder().maxConcurrentMachines(1).build(),
         MachineErrorListener { message, error -> managerErrors += message to error },
@@ -763,7 +763,7 @@ class ComputerCaseTest {
 
     /** 状態の変化を記録する（ケースの events） */
     private class States : MachineHost {
-        val states: MutableList<MachineState> = Collections.synchronizedList(ArrayList())
+        val states: MutableList<MachineState> = CopyOnWriteArrayList()
         val reboots = AtomicInteger()
 
         override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) {
@@ -778,9 +778,9 @@ class ComputerCaseTest {
 
     /** 起動の失敗の中継を記録する（ケースの events）。届いたときのケースのマシンも覚える */
     private class BootFailures(private val case: () -> ComputerCase<String>) : MachineHost {
-        val failures: MutableList<BootFailure> = Collections.synchronizedList(ArrayList())
-        val machineAtFailure: MutableList<Machine?> = Collections.synchronizedList(ArrayList())
-        val statusAtFailure: MutableList<ComputerStatus> = Collections.synchronizedList(ArrayList())
+        val failures: MutableList<BootFailure> = CopyOnWriteArrayList()
+        val machineAtFailure: MutableList<Machine?> = CopyOnWriteArrayList()
+        val statusAtFailure: MutableList<ComputerStatus> = CopyOnWriteArrayList()
 
         override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) = Unit
 
@@ -1027,7 +1027,7 @@ class ComputerCaseTest {
     }
 
     /**
-     * ADR 1188 の S11×E10・S12×E10: 止まった・CRASHED の知らせがケースに届く前は、表示が RUNNING のままなので、電源ボタンは `turnOff`。
+     * 状態表の S11×E10・S12×E10: 止まった・CRASHED の知らせがケースに届く前は、表示が RUNNING のままなので、電源ボタンは `turnOff`。
      * CRASHED でも ERROR でなく OFF になり、後で届く知らせは外したマシンのものなので捨てる
      */
     @Test
@@ -1056,7 +1056,7 @@ class ComputerCaseTest {
     }
 
     /**
-     * ADR 1188 の S11×E18・S12×E18: 止まった・CRASHED の知らせがケースに届く前は、表示が RUNNING のままなので、起動に要る部品を抜くと
+     * 状態表の S11×E18・S12×E18: 止まった・CRASHED の知らせがケースに届く前は、表示が RUNNING のままなので、起動に要る部品を抜くと
      * `partsChanged` は同じ判定を通る。マシンを外して `MISSING_PARTS`（足りない部品はそのまま）にし、電源を切る。
      * 後で届く知らせは外したマシンのものなので捨てる（表示は ERROR のまま、CRASHED・OFF に変わらない）
      */
@@ -1091,7 +1091,7 @@ class ComputerCaseTest {
     }
 
     /**
-     * ADR 1188 の S14×E10: FULL でないチャンクで休止した台（`chunkUnloaded` が印と表示だけを下ろし、`poweredOn` は真のまま）は、
+     * 状態表の S14×E10: FULL でないチャンクで休止した台（`chunkUnloaded` が印と表示だけを下ろし、`poweredOn` は真のまま）は、
      * 表示が OFF なので電源ボタンは `turnOn`。復元はせず、新しく起動する。部品が足りなければ S02 にして電源を切る
      */
     @Test
@@ -1265,7 +1265,7 @@ class ComputerCaseTest {
             // 口は閉じていないが、取り消しで待ちが解け、init を作らずに起動を終える
             tickUntil("起動の取り消しで止まらない") { !machine.isBooting }
             assertEquals(MachineState.STOPPED, machine.state)
-            // 取り消した起動は失敗の知らせを出さない（ADR 1188 の E14「`stop` で取り消した起動」）
+            // 取り消した起動は失敗の知らせを出さない（状態表の E14「`stop` で取り消した起動」）
             deliverBootEndNotifications(machine)
             assertNull(case.error, "取り消した起動を失敗として知らせた")
             assertTrue(managerErrors.isEmpty(), "$managerErrors")

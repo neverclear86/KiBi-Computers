@@ -227,7 +227,7 @@ class ComponentExecTest {
             val other = machine(h)
             write(other, "/bin/hello", hello)
             assertEquals("Hello from WASI\n" to 0, execAndWait(h, other, "/bin/hello"))
-            assertEquals(0, h.scheduler.blockingProcesses)
+            h.assertNoThreadHolds()
         }
     }
 

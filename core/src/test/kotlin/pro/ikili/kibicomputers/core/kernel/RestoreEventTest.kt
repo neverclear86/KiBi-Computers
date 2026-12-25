@@ -36,7 +36,7 @@ import pro.ikili.kibicomputers.core.persist.SaveReadiness
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
@@ -132,8 +132,8 @@ class RestoreEventTest {
         keep: (Machine) -> Unit = { it.close() },
     ): Result {
         val m = h.machine(fuelPerTick = 10_000_000, environment = env(clock))
-        val results = Collections.synchronizedList(ArrayList<Result>())
-        val errors = Collections.synchronizedList(ArrayList<Throwable>())
+        val results = CopyOnWriteArrayList<Result>()
+        val errors = CopyOnWriteArrayList<Throwable>()
         val listener = RestoreListener { machine, outcome, _ ->
             try {
                 results += Result(outcome, queues(machine), machine.isQuiesced, probe?.invoke(machine))
@@ -268,7 +268,7 @@ class RestoreEventTest {
                 }
             }
             val m = h.machine(fuelPerTick = 10_000_000, environment = env(ManualClock(realtime = 9_000_000_000L, world = 500)))
-            val outcomes = Collections.synchronizedList(ArrayList<RestoreOutcome>())
+            val outcomes = CopyOnWriteArrayList<RestoreOutcome>()
             val listener = RestoreListener { machine, outcome, _ ->
                 outcomes += outcome
                 if (outcome == RestoreOutcome.COLD_BOOT) machine.coldBootAfterRestore()
@@ -308,7 +308,7 @@ class RestoreEventTest {
             }
             h.releaseOnClose { release.countDown() }
             val m = h.machine(fuelPerTick = 10_000_000, environment = env(ManualClock(realtime = 9_000_000_000L, world = 500)))
-            val outcomes = Collections.synchronizedList(ArrayList<RestoreOutcome>())
+            val outcomes = CopyOnWriteArrayList<RestoreOutcome>()
             val listener = RestoreListener { _, outcome, _ -> outcomes += outcome }
             assertTrue(m.restore(RestoreRequest(RestoreSource(store, saved.id, saved.generation), bootConfig(), listener)))
             entered.awaitOrFail("後段の手前まで来ない")

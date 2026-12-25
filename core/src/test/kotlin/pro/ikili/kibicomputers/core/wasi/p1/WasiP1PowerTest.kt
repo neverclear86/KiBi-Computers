@@ -38,7 +38,7 @@ import pro.ikili.kibicomputers.core.runtime.FakeModule
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.wasi.kibi.KibiErrors
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
@@ -64,7 +64,7 @@ class WasiP1PowerTest {
 
     /** 通知を記録する接続層 */
     private class Recorder : MachineHost {
-        val log: MutableList<String> = Collections.synchronizedList(ArrayList())
+        val log: MutableList<String> = CopyOnWriteArrayList()
         val console = StringBuffer()
         val reboots = AtomicInteger()
 
@@ -82,7 +82,7 @@ class WasiP1PowerTest {
             super.onRebootRequested(machine)
         }
 
-        fun states(): List<String> = synchronized(log) { log.filter { it.startsWith("state:") } }
+        fun states(): List<String> = log.filter { it.startsWith("state:") }
     }
 
     private inner class Env(val h: Harness, val m: Machine, val host: Recorder) {

@@ -18,7 +18,7 @@ import pro.ikili.kibicomputers.core.kernel.eventuallyDescribe
 import pro.ikili.kibicomputers.core.kernel.shutdownInCleanup
 import pro.ikili.kibicomputers.core.machine.MachineManager
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /** テスト用コンピューターの仮の結線（#307）: 同梱イメージ testboot（init は Lua の REPL。#315）からの起動と、画面・キーボードのデバイス（[ScreenDevice]・[KeyboardDevice]。#65） */
@@ -39,8 +39,8 @@ class TestComputerTest {
 
     /** ケースからの通知を記録する相手（コンソールの出力は、つないだ画面のデバイスに行く） */
     private class Recorder : MachineHost {
-        val states: MutableList<MachineState> = Collections.synchronizedList(ArrayList())
-        val failures: MutableList<BootFailure> = Collections.synchronizedList(ArrayList())
+        val states: MutableList<MachineState> = CopyOnWriteArrayList()
+        val failures: MutableList<BootFailure> = CopyOnWriteArrayList()
 
         override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) {
             states += state
@@ -116,7 +116,7 @@ class TestComputerTest {
         val manager = MachineManager<String>()
         try {
             for (disk in listOf("image:no-such-image", "image:../x", "image:", "testboot")) {
-                val failures = Collections.synchronizedList(ArrayList<BootFailure>())
+                val failures = CopyOnWriteArrayList<BootFailure>()
                 val machine = manager.attach(disk, object : MachineHost {
                     override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) = Unit
 

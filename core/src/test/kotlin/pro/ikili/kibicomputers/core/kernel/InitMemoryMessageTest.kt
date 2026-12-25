@@ -18,7 +18,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmValueType
 import pro.ikili.kibicomputers.core.wasi.p1.P1
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1Kibi
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
@@ -71,7 +71,7 @@ class InitMemoryMessageTest {
             SchedulerConfig.builder().maxConcurrentMachines(4).maxBlockingProcesses(64).apply { totalBytes?.let { totalMemoryBytes(it) } }.build(),
         ).use { h ->
             val host = ConsoleRecorder()
-            val results = Collections.synchronizedList(mutableListOf<Long>())
+            val results = CopyOnWriteArrayList<Long>()
             val module = FakeModule.builder()
                 .fuelMetered()
                 .memory(pages)

@@ -43,7 +43,8 @@ import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
@@ -85,8 +86,8 @@ class WasiP1KibiDeviceTest {
     /** テスト用のデバイス。メソッドごとの呼ばれた回数と、後で返すと決めた呼び出しを記録する */
     private inner class TestDev(private val m: Machine) : Device {
         override val kind: String = "test:dev"
-        val calls: MutableMap<String, AtomicInteger> = Collections.synchronizedMap(HashMap())
-        val deferred: MutableList<DeviceCompletion> = Collections.synchronizedList(ArrayList())
+        val calls: MutableMap<String, AtomicInteger> = ConcurrentHashMap()
+        val deferred: MutableList<DeviceCompletion> = CopyOnWriteArrayList()
         val other = OtherDev()
 
         private fun count(name: String) = calls.getOrPut(name) { AtomicInteger() }.incrementAndGet()

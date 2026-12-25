@@ -4,8 +4,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -20,8 +20,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class BootJavaTest {
     /** 起動の失敗と再起動の求めを上書きするクラス */
     static final class BootHost implements MachineHost {
-        final List<BootFailure> failures = Collections.synchronizedList(new ArrayList<>());
-        final List<String> details = Collections.synchronizedList(new ArrayList<>());
+        final List<BootFailure> failures = new CopyOnWriteArrayList<>();
+        final List<String> details = new CopyOnWriteArrayList<>();
         volatile int reboots;
 
         @Override
@@ -82,7 +82,7 @@ class BootJavaTest {
             tickUntil(scheduler, () -> host.reboots == 1 && host.failures.size() == 2);
 
             // ラムダの host は既定の onRebootRequested（前回の設定で起動）を使う
-            List<MachineState> states = Collections.synchronizedList(new ArrayList<>());
+            List<MachineState> states = new CopyOnWriteArrayList<>();
             Machine lambda = scheduler.createMachine((m, s, c) -> states.add(s), MachineConfig.DEFAULT);
             assertTrue(lambda.boot(config));
             tickUntil(scheduler, () -> !lambda.isBooting());

@@ -36,7 +36,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmMemory
 import pro.ikili.kibicomputers.core.runtime.WasmValueType
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
@@ -76,7 +76,7 @@ class WasiP1FdTest {
     }
 
     private fun runToEnd(h: Harness, m: Machine, module: FakeModule, options: SpawnOptions, blocking: Boolean = true, body: (ProcessContext, WasmMemory, Call) -> Unit) {
-        val errors = Collections.synchronizedList(ArrayList<Throwable>())
+        val errors = CopyOnWriteArrayList<Throwable>()
         val pid = m.spawn(h.program(module), driver(module, blocking) { c, mem, call ->
             try {
                 body(c, mem, call)

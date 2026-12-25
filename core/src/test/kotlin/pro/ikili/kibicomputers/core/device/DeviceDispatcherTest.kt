@@ -34,7 +34,8 @@ import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -73,7 +74,7 @@ class DeviceDispatcherTest {
     fun `直接のメソッドは呼んだスレッドでその場で実行し、メインスレッドのメソッドはtickの中で実行する`() = timeout(limit) {
         Harness().use { h ->
             val m = h.machine()
-            val threads = Collections.synchronizedMap(HashMap<String, Thread>())
+            val threads = ConcurrentHashMap<String, Thread>()
             val methods = DeviceMethods.builder()
                 .direct("d") { ctx, args ->
                     threads["d"] = Thread.currentThread()
@@ -176,7 +177,7 @@ class DeviceDispatcherTest {
     fun `後で返すメソッドは後のtickで終わり、2回目の終わりは無視し、ホスト呼び出しの件数を使わない`() = timeout(limit) {
         Harness().use { h ->
             val m = h.machine(maxHostCallsPerTick = 1)
-            val completions = Collections.synchronizedList(ArrayList<DeviceCompletion>())
+            val completions = CopyOnWriteArrayList<DeviceCompletion>()
             val methods = DeviceMethods.builder()
                 .mainThread("slow") { ctx, _ ->
                     completions += ctx.defer()
@@ -253,7 +254,7 @@ class DeviceDispatcherTest {
                 .direct("fail") { _, _ -> throw DeviceException("broken") }
                 .build()
             m.devices.attach(address, TestDevice(methods))
-            val out = Collections.synchronizedList(ArrayList<Any>())
+            val out = CopyOnWriteArrayList<Any>()
             val pid = m.spawnTest(
                 h.program(hostCallModule()),
                 runDriver(configure = { ctx, b ->
@@ -285,7 +286,7 @@ class DeviceDispatcherTest {
     fun `待機点型はメインスレッドの呼び出しをstartDeviceCallで積み、スレッドを持たずにfdを待ち、出した順に実行する`() = timeout(limit) {
         Harness().use { h ->
             val m = h.machine().also { it.fillFuel() }
-            val order = Collections.synchronizedList(ArrayList<Long>())
+            val order = CopyOnWriteArrayList<Long>()
             m.devices.attach(
                 address,
                 TestDevice(DeviceMethods.builder().mainThread("put") { _, args -> order += args.getLong(0); arrayOf(DeviceValue.of(args.getLong(0))) }.build()),

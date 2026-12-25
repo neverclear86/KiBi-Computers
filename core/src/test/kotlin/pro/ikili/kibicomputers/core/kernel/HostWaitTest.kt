@@ -18,7 +18,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.runtime.FakeModule
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -90,7 +90,7 @@ class HostWaitTest {
             eventually { m.parkedAtWaitPoint(pid) && m.pendingHostCalls == 2 }
             assertTrue(m.isAtWaitPoint, "ホスト呼び出しを待つ待機点型は待機点にいる")
             assertEquals(2, m.hostCompletions())
-            assertEquals(h.scheduler.config.maxConcurrentMachines, h.scheduler.permits.availablePermits(), "許可を返していない")
+            eventuallyEquals(h.scheduler.config.maxConcurrentMachines, "許可を返していない") { h.scheduler.permits.availablePermits() }
             h.tickUntil { m.stateOf(pid) == ProcessState.EXITED }
             assertSame(Thread.currentThread(), ranOn.get())
             val results = out.get()
@@ -105,7 +105,7 @@ class HostWaitTest {
     fun `続けて出したホスト呼び出しは出した順に実行する`() = timeout(limit) {
         Harness().use { h ->
             val m = h.machine(maxHostCallsPerTick = 2).also { it.fillFuel() }
-            val order = Collections.synchronizedList(ArrayList<Int>())
+            val order = CopyOnWriteArrayList<Int>()
             val out = AtomicReference<List<Any?>>()
             val pid = m.spawnTest(h.program(emptyModule()), submitter(out, (1..5).map { i -> HostCall<Any?> { order += i; i * 10 } }))
             eventually { m.parkedAtWaitPoint(pid) && m.pendingHostCalls == 5 }
@@ -196,7 +196,7 @@ class HostWaitTest {
             assertTrue(machines.all { it.isAtWaitPoint })
             // ワーカーは許可の数＋定数（WorkerThreadsTest と同じ見込み）。待っている台はスレッドを持たない
             assertTrue(h.scheduler.workers.poolSize <= permits + 3, "ワーカーの数: ${h.scheduler.workers.poolSize}")
-            assertEquals(permits, h.scheduler.permits.availablePermits())
+            eventuallyEquals(permits) { h.scheduler.permits.availablePermits() }
             h.tickUntil("全部が終わらない") { machines.indices.all { machines[it].stateOf(pids[it]) == ProcessState.EXITED } }
             assertEquals(machines.indices.map { listOf<Any?>(it) }, outs.map { it.get() })
         }

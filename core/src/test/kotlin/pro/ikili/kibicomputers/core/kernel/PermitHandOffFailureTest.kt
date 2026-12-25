@@ -14,9 +14,9 @@ import pro.ikili.kibicomputers.core.kernel.sched.FairShareGroup
 import pro.ikili.kibicomputers.core.kernel.sched.PermitPool
 import pro.ikili.kibicomputers.core.kernel.sched.WorkerPool
 import java.time.Duration
-import java.util.Collections
 import java.util.ResourceBundle
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -31,7 +31,7 @@ internal class PermitHandOffFailureTest {
     private class RecordingLogger : System.Logger {
         data class Line(val level: System.Logger.Level, val message: String, val thrown: Throwable?)
 
-        val lines: MutableList<Line> = Collections.synchronizedList(ArrayList())
+        val lines: MutableList<Line> = CopyOnWriteArrayList()
 
         override fun getName(): String = "test"
 
@@ -69,7 +69,7 @@ internal class PermitHandOffFailureTest {
         )
         val workers = WorkerPool(1L shl 20, 1_000, executor)
         val pool = PermitPool(permits, workers, summaryIntervalTicks, log)
-        val order: MutableList<String> = Collections.synchronizedList(ArrayList())
+        val order: MutableList<String> = CopyOnWriteArrayList()
 
         /** 動いたら名前を残し、許可を返す仕事 */
         fun task(name: String, done: CountDownLatch): Runnable = Runnable {

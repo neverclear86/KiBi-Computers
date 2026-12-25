@@ -26,7 +26,7 @@ p1 のテストは自作だけだった。実装とテストが同じ人の同�
 - `TRUNC` は `Vfs.open` で直すので、p2 の `open-at` も同じになる（ADR 1183）。**読み取り専用のマウントは、書く権利を求めない `TRUNC` でも、開く前に `ROFS`** にする。マウントだけが読み取り専用のファイルシステムでは、切り詰めを断る所がここしかない。
 - 書く権利なしの `APPEND` は `INVAL`、ディレクトリへの `TRUNC` は `ISDIR` のまま。
 
-今の決まりは `docs/syscalls/{ja,en}/wasi-p1.md`（振る舞い）と `docs/design/stage1-basic-os.md` の決定 2「T2 の確かめ方」（確かめ方）。
+今の決まりは `docs/syscalls/{ja,en}/wasi-p1.md`（振る舞い）と `docs/design/verification.md` の「T2 の確かめ方」（確かめ方）。
 
 ## 採らなかったもの
 

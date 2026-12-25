@@ -3,6 +3,7 @@ package pro.ikili.kibicomputers.core.design
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
 import pro.ikili.kibicomputers.core.kernel.MachineState
 import pro.ikili.kibicomputers.core.kernel.event.EventLimits
 import pro.ikili.kibicomputers.core.kernel.process.DEFAULT_HANDLE_LIMIT
@@ -13,30 +14,37 @@ import java.io.File
 import java.util.zip.ZipInputStream
 
 /**
- * 基本 OS の設計書（`docs/design/stage1-basic-os.md`。#1181）に書いた数と名前が、コードとずれていないこと（`SyscallDocTest` と同じ考え）。
+ * 設計書（`docs/design/` の全部の `.md`。#1181・#1281）に書いた数と名前が、コードとずれていないこと（`SyscallDocTest` と同じ考え）。
  *
  * 設計書の守りたい行の末尾に `<!-- check: <名前>=<値> -->` の印を付ける。値は数か、名前の並び（`,` 区切り。`-names` で終わる印。順序は問わない）。
  * - 印の名前は [actual] の名前とちょうど一致する（コード側にある値は、設計書のどこかに印がある。設計書の印は、どれもコードに対応がある）
- * - 印の値は、コードの定数・列挙・ファイルから数えた値と一致する（名前の並びは、同じ名前の印を何行かに分けて書いてよい。合わせてコードの集合とちょうど一致し、重複しない）
+ * - 印の値は、コードの定数・列挙・ファイルから数えた値と一致する（名前の並びは、同じ名前の印を何行かに分けて書いてよい。文書をまたいでもよい。
+ *   合わせてコードの集合とちょうど一致し、重複しない）
  * - 印の値は、その行の文にも出てくる（印だけ書き換えて、文の数を放っておくことはできない）。1 行に印が複数あるときは、同じ値の印の数だけ文にもその値が出てくることを求める
  *   （別の印の数に当たって通らないように。#1211）。`#` の後の数（Issue の番号）は数えない。ただし、文の中に印と関係のない同じ数がたまたまあれば、それには当たってしまう
  */
 class DesignDocTest {
-    private val doc = File("../docs/design/stage1-basic-os.md")
+    private val designDir = File("../docs/design")
 
-    private class Mark(val key: String, val value: String, val lineNumber: Int, val text: String)
+    /** [place] は `<設計書のディレクトリからの相対パス>:<行>` */
+    private class Mark(val key: String, val value: String, val place: String, val text: String)
 
     private val markPattern = Regex("""<!-- check: ([a-z0-9-]+)=(\S+) -->""")
 
-    private fun marks(): List<Mark> {
-        assertTrue(doc.isFile, "設計書がない: ${doc.path}")
+    /** [dir] の下の全部の `.md` の印 */
+    private fun marks(dir: File = designDir): List<Mark> {
+        val docs = dir.walkTopDown().filter { it.isFile && it.extension == "md" }.sorted().toList()
+        assertTrue(docs.isNotEmpty(), "設計書がない: ${dir.path}")
         val out = ArrayList<Mark>()
-        doc.readLines().forEachIndexed { i, line ->
-            val found = markPattern.findAll(line).toList()
-            if (found.isEmpty()) return@forEachIndexed
-            // 印を除いた文。数の「4,096」は「4096」と同じに見る
-            val text = markPattern.replace(line, "").replace(",", "")
-            for (m in found) out += Mark(m.groupValues[1], m.groupValues[2], i + 1, text)
+        for (doc in docs) {
+            val file = doc.relativeTo(dir).invariantSeparatorsPath
+            doc.readLines().forEachIndexed { i, line ->
+                val found = markPattern.findAll(line).toList()
+                if (found.isEmpty()) return@forEachIndexed
+                // 印を除いた文。数の「4,096」は「4096」と同じに見る
+                val text = markPattern.replace(line, "").replace(",", "")
+                for (m in found) out += Mark(m.groupValues[1], m.groupValues[2], "$file:${i + 1}", text)
+            }
         }
         return out
     }
@@ -103,7 +111,7 @@ class DesignDocTest {
         val all = marks()
         // 数の印は、1 つずつがコードの値と一致する
         for (mark in all.filterNot { it.key.endsWith("-names") }) {
-            assertEquals(actual.getValue(mark.key), values(mark), "${doc.name}:${mark.lineNumber} の ${mark.key}")
+            assertEquals(actual.getValue(mark.key), values(mark), "${mark.place} の ${mark.key}")
         }
     }
 
@@ -115,21 +123,30 @@ class DesignDocTest {
         for ((key, group) in byKey) {
             val listed = group.flatMap { values(it) }
             assertEquals(listed.size, listed.toSet().size, "$key の名前が重複している: ${listed.groupingBy { it }.eachCount().filterValues { it > 1 }.keys}")
-            assertEquals(actual.getValue(key), listed.toSet(), "${doc.name} の $key（行 ${group.map { it.lineNumber }}）")
+            assertEquals(actual.getValue(key), listed.toSet(), "$key（${group.map { it.place }}）")
         }
     }
 
     @Test
     fun `設計書の印の値は、その行の文にも出てくる`() {
-        val problems = marks().groupBy { it.lineNumber }.values.flatMap { lineMissing(it) }
+        val problems = marks().groupBy { it.place }.values.flatMap { lineMissing(it) }
         assertTrue(problems.isEmpty(), problems.joinToString("\n"))
+    }
+
+    @Test
+    fun `印は、設計書のディレクトリの全部の文書から集める`(@TempDir dir: File) {
+        dir.resolve("a.md").writeText("状態は 4 つ。 <!-- check: machine-states=4 -->\n")
+        dir.resolve("sub").mkdir()
+        dir.resolve("sub/b.md").writeText("見出し\n状態は 5 つ。 <!-- check: machine-states=5 -->\n")
+        dir.resolve("note.txt").writeText("<!-- check: machine-states=6 -->\n")
+        assertEquals(listOf("a.md:1=4", "sub/b.md:2=5"), marks(dir).map { "${it.place}=${it.value}" })
     }
 
     @Test
     fun `1 行に印が複数あっても、印の値は印の数だけ文に出てこなければならない`() {
         // #1211 のレビュー: 印が 3 つの行で、MachineState が 6 つに増えて印だけ直すと、同じ行の「6 パッケージ」に当たって通っていた
         val line = "・`MachineState` は 4 つ。<br>・冷えた起動の理由は 14 種。<br>・`kibi:*` は 6 パッケージ。<br>・#1029 の節"
-        fun marksOf(vararg kv: Pair<String, String>) = kv.map { (k, v) -> Mark(k, v, 1, line) }
+        fun marksOf(vararg kv: Pair<String, String>) = kv.map { (k, v) -> Mark(k, v, "doc.md:1", line) }
         assertEquals(emptyList<String>(), lineMissing(marksOf("machine-states" to "4", "cold-boot-causes" to "14", "kibi-wit-packages" to "6")))
         assertEquals(1, lineMissing(marksOf("machine-states" to "6", "cold-boot-causes" to "14", "kibi-wit-packages" to "6")).size)
         assertEquals(1, lineMissing(marksOf("machine-states" to "4", "cold-boot-causes" to "6", "kibi-wit-packages" to "6")).size)
@@ -151,7 +168,7 @@ class DesignDocTest {
             if (count >= owners.size) {
                 null
             } else {
-                "${doc.name}:${owners.first().lineNumber} の文に値 $value が ${owners.size} 回要る（${owners.joinToString { it.key }}）が $count 回しかない: ${text.trim()}"
+                "${owners.first().place} の文に値 $value が ${owners.size} 回要る（${owners.joinToString { it.key }}）が $count 回しかない: ${text.trim()}"
             }
         }
     }

@@ -16,7 +16,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.runtime.validation.LoadDeadline
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executor
@@ -155,7 +155,7 @@ class ProgramCacheTest {
         try {
             val cache = ProgramCache(100, Long.MAX_VALUE, pool, maxPendingPerOwner = 100)
             val gate = CountDownLatch(1)
-            val order = Collections.synchronizedList(ArrayList<Int>())
+            val order = CopyOnWriteArrayList<Int>()
             val tracking = { n: Int -> { b: ByteArray -> gate.await(); order += n; loader(b) } }
             // 台 1 が 20 個積む（最初の 1 つは読み込み始めて止まる）
             val heavy = (0 until 20).map { cache.load(1, bytes(it), true, emptySet(), tracking(it)) }
@@ -205,7 +205,7 @@ class ProgramCacheTest {
         try {
             val cache = ProgramCache(100, Long.MAX_VALUE, pool, maxPendingPerOwner = 2)
             val gate = CountDownLatch(1)
-            val started = Collections.synchronizedList(ArrayList<Int>())
+            val started = CopyOnWriteArrayList<Int>()
             val tracking = { n: Int -> { b: ByteArray -> started += n; gate.await(); loader(b) } }
             val running = cache.load(1, bytes(1), true, emptySet(), tracking(1))
             eventually { started.isNotEmpty() }
@@ -238,7 +238,7 @@ class ProgramCacheTest {
         try {
             val cache = ProgramCache(100, Long.MAX_VALUE, pool, maxPendingPerOwner = 2)
             val gate = CountDownLatch(1)
-            val order = Collections.synchronizedList(ArrayList<Int>())
+            val order = CopyOnWriteArrayList<Int>()
             val tracking = { n: Int -> { b: ByteArray -> order += n; gate.await(); loader(b) } }
             // 台 1 が 2 つ積む（1 は読み込み中、2 は待ち行列）。台 2 が両方に相乗りし、自分でも 1 つ積む
             val running1 = cache.load(1, bytes(1), true, emptySet(), tracking(1))

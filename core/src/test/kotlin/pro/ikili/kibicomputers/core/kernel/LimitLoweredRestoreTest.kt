@@ -33,7 +33,7 @@ import pro.ikili.kibicomputers.core.persist.RestoreSource
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.concurrent.withLock
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
@@ -98,7 +98,7 @@ class LimitLoweredRestoreTest {
     /** [config] の台に [saved] を戻し、結果と理由を返す */
     private fun restore(h: Harness, store: MachineSaveStore, saved: MachineIdentity, config: MachineConfig): Pair<Machine, Pair<RestoreOutcome, ColdBootCause?>> {
         val m = h.scheduler.createMachine({ _, _, _ -> }, config)
-        val outcomes = Collections.synchronizedList(ArrayList<Pair<RestoreOutcome, ColdBootCause?>>())
+        val outcomes = CopyOnWriteArrayList<Pair<RestoreOutcome, ColdBootCause?>>()
         val listener = RestoreListener { _, outcome, cause -> outcomes += outcome to cause }
         val boot = BootConfig.builder().addBootDisk("none").build()
         assertTrue(m.restore(RestoreRequest(RestoreSource(store, saved.id, saved.generation), boot, listener)))

@@ -12,7 +12,7 @@ import kotlin.io.path.listDirectoryEntries
 import kotlin.io.path.nameWithoutExtension
 
 /**
- * 公式の仕様テスト（`wasm-spec/`。設計書の決定 2 の「T2 の確かめ方」）のモジュールに、本番の構造の確認（[ModulePrescan]）を当てる。
+ * 公式の仕様テスト（`wasm-spec/`。`docs/design/verification.md` の「T2 の確かめ方」）のモジュールに、本番の構造の確認（[ModulePrescan]）を当てる。
  * 比較器（`WasmSpec*Test`）は構造の確認を通らないので、T2 の範囲のうち本番が WasmGC・型付き関数参照の断り（#1272）で断るものと、
  * ほかのモジュールがどれも断られないことを、ここで確かめる
  */
