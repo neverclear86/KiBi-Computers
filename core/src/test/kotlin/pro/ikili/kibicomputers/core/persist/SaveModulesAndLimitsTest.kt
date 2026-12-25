@@ -216,7 +216,7 @@ class SaveModulesAndLimitsTest {
 
             override fun plannedWrites(machine: MachineOwner): Int = 1
 
-            // 接続層（CaseBlockEntity.captureAndSubmitAttempt）と同じ順: 断られるなら写さない
+            // MachineResidence.captureAndSubmitAttempt と同じ順: 断られるなら写さない
             override fun writeIfReady(machine: MachineOwner, handle: QuiesceHandle): Int = AutosaveCapture.writeOrNotReady {
                 val group = groups.getValue(machine)
                 if (store.refusalFor(group) != null) return@writeOrNotReady CaptureAttempt.Declined
