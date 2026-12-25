@@ -5,13 +5,14 @@ package pro.ikili.kibicomputers.core.display
  * バッファにつなぐ。クライアントは同じ命令を同じ `core` の描画関数で再生する（[ScreenSyncReceiver]）。
  *
  * 十数バイトの塗りでも、クライアントは画面全体を塗り直す。そのため、命令はバイト数だけでなく再生の重さも数える（#1300）。
+ * 重さは、触った要素の数と行の数（[textWeight]・[pixelWeight]）。幅の狭い縦長の命令は、要素が少なくても行の数だけ手間がかかる。
  * 勘定の値（[charge]）が [limit] を超えたら、それ以上は記録せずに捨てる（[overflow]）。そのときは画面全体
  * （キーフレーム）を送るほうが軽いので、命令は要らない。
  */
 internal class DrawLog(var limit: Int) {
     val out = SyncWriter()
 
-    /** 記録した命令の再生の重さ（触った要素の数 × 要素の重み） */
+    /** 記録した命令の再生の重さ（[textWeight]・[pixelWeight] の合計） */
     var work: Long = 0L
         private set
 
@@ -31,10 +32,10 @@ internal class DrawLog(var limit: Int) {
         get() = size + workCharge
 
     /**
-     * 命令を1つ記録する。[weight] は、その命令の再生の重さ（塗り・コピーなどが触った要素の数 × [TEXT_WEIGHT] か
-     * [PIXEL_WEIGHT]。書いた内容の分だけバイト数が増える命令は 0）。
+     * 命令を1つ記録する。[weight] は、その命令の再生の重さ（塗り・コピーなどは [textWeight] か [pixelWeight]。
+     * 書いた内容の分だけバイト数が増える命令は 0）。
      */
-    inline fun record(weight: Int, block: SyncWriter.() -> Unit) {
+    inline fun record(weight: Long, block: SyncWriter.() -> Unit) {
         if (overflow) return
         out.block()
         work += weight
@@ -58,8 +59,20 @@ internal class DrawLog(var limit: Int) {
         /** ピクセル1つの重み */
         const val PIXEL_WEIGHT = 3
 
-        /** 重さをこの値で割って、バイト数に足す。1 人 1 tick 分の予算を塗りだけで使っても、再生が約 2 ms に収まる値（仮の値） */
+        /**
+         * 触った行1つの重み。行ごとの手間（行を引く、配列を写す・塗る）は、幅が 1 でもかかる。
+         * 1 行を 1 バイトと数える（仮の値）
+         */
+        const val ROW_WEIGHT = 512
+
+        /** 重さをこの値で割って、バイト数に足す。1 人 1 tick 分の予算を塗りやコピーだけで使っても、再生が約 2 ms に収まる値（仮の値） */
         const val WORK_PER_BYTE = 512
+
+        /** [rows] 行にわたる [cells] セルを触る、文字画面の命令の重さ */
+        fun textWeight(cells: Int, rows: Int): Long = cells.toLong() * TEXT_WEIGHT + rows.toLong() * ROW_WEIGHT
+
+        /** [rows] 行にわたる [pixels] ピクセルを触る、ピクセル画面の命令の重さ */
+        fun pixelWeight(pixels: Int, rows: Int): Long = pixels.toLong() * PIXEL_WEIGHT + rows.toLong() * ROW_WEIGHT
     }
 }
 

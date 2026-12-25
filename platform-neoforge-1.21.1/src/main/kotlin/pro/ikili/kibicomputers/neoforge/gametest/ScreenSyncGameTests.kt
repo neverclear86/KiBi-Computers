@@ -22,9 +22,11 @@ import net.minecraft.world.level.block.Blocks
 import net.minecraft.world.level.chunk.status.ChunkStatus
 import net.minecraft.world.level.portal.DimensionTransition
 import net.minecraft.world.phys.Vec3
+import net.neoforged.bus.api.EventPriority
 import net.neoforged.neoforge.common.NeoForge
 import net.neoforged.neoforge.event.EventHooks
 import net.neoforged.neoforge.event.level.ChunkWatchEvent
+import net.neoforged.neoforge.event.tick.ServerTickEvent
 import net.neoforged.neoforge.gametest.GameTestHolder
 import net.neoforged.neoforge.gametest.PrefixGameTestTemplate
 import pro.ikili.kibicomputers.core.KiBiComputers
@@ -44,6 +46,7 @@ import pro.ikili.kibicomputers.neoforge.registry.KiBiBlocks
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.concurrent.CompletableFuture
+import java.util.function.Consumer
 
 /** サーバーからクライアントへの画面の同期（#140、#359）の GameTest。 */
 @GameTestHolder(KiBiComputers.MOD_ID)
@@ -387,6 +390,97 @@ object ScreenSyncGameTests {
             .thenExecute {
                 multiClients.remove(player)
                 helper.level.server.playerList.remove(player)
+            }
+            .thenSucceed()
+    }
+
+    /** 受け手の画面ブロックは、キーフレームを受ける前の描画命令（1回だけ）と、壊れたデータでだけ、送り直しを頼むと返す（#1300）。 */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY)
+    fun screenAsksForResyncOnlyWhenItCannotApply(helper: GameTestHelper) {
+        helper.setBlock(POS, KiBiBlocks.SCREENS.getValue(ScreenTier.COLOR).get())
+        val be = helper.getBlockEntity<ScreenBlockEntity>(POS)
+        val source = ScreenTier.COLOR.createTextBuffer()
+        val sender = ScreenSyncSender(source)
+        val keyframe = sender.flush(hasWatchers = false, hasNewWatchers = true).forNewWatchers.single()
+        source.write(0, 0, "command", CellColor.rgb(0xFFFFFF), CellColor.DEFAULT)
+        val commands = sender.flush(hasWatchers = true, hasNewWatchers = false).forWatchers.single()
+
+        helper.assertTrue(be.receiveSync(commands), "commands before a keyframe should ask for a resync")
+        helper.assertTrue(!be.receiveSync(commands), "a resync should be asked only once")
+        helper.assertTrue(!be.text.contentEquals(source), "commands before a keyframe should not be applied")
+        helper.assertTrue(!be.receiveSync(keyframe), "a keyframe should not ask for a resync")
+        helper.assertTrue(!be.receiveSync(commands), "commands after a keyframe should not ask for a resync")
+        helper.assertTrue(be.text.contentEquals(source), "the screen should match after the keyframe and commands")
+        // 1バイト目は「最後のフラグメント」、2バイト目は知らないメッセージの種類
+        helper.assertTrue(be.receiveSync(byteArrayOf(1, 99)), "malformed data should ask for a resync")
+        helper.succeed()
+    }
+
+    /** 描こうとした画面は、キーフレームが届かないまま待ったときだけ、1回だけ送り直しを頼む（#1300）。 */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = 200)
+    fun screenWithoutKeyframeAsksForResyncWhileDrawn(helper: GameTestHelper) {
+        val blankPos = BlockPos(0, 1, 1)
+        val receivedPos = BlockPos(2, 1, 1)
+        helper.setBlock(blankPos, KiBiBlocks.SCREENS.getValue(ScreenTier.COLOR).get())
+        helper.setBlock(receivedPos, KiBiBlocks.SCREENS.getValue(ScreenTier.COLOR).get())
+        val blank = helper.getBlockEntity<ScreenBlockEntity>(blankPos)
+        val received = helper.getBlockEntity<ScreenBlockEntity>(receivedPos)
+        val sender = ScreenSyncSender(ScreenTier.COLOR.createTextBuffer())
+        received.receiveSync(sender.flush(hasWatchers = false, hasNewWatchers = true).forNewWatchers.single())
+        val wait = ScreenSyncReceiver.KEYFRAME_WAIT_TICKS
+        helper.assertTrue(!blank.takeResyncRequestOnDraw(), "the first draw should only start waiting")
+        helper.assertTrue(!received.takeResyncRequestOnDraw(), "a screen with a keyframe should not ask")
+        helper.startSequence()
+            .thenIdle(wait / 2)
+            .thenExecute { helper.assertTrue(!blank.takeResyncRequestOnDraw(), "should not ask before the wait is over") }
+            .thenIdle(wait)
+            .thenExecute {
+                helper.assertTrue(blank.takeResyncRequestOnDraw(), "should ask after waiting without a keyframe")
+                helper.assertTrue(!blank.takeResyncRequestOnDraw(), "a resync should be asked only once")
+                helper.assertTrue(!received.takeResyncRequestOnDraw(), "a screen with a keyframe should never ask")
+            }
+            .thenSucceed()
+    }
+
+    /** 画面ブロックが見はじめる人を探す tick は、座標のハッシュの分だけずれる（#1300）。 */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = 200)
+    fun screenShiftsScanTickByItsPosition(helper: GameTestHelper) {
+        val interval = ScreenWatchers.DEFAULT_SCAN_INTERVAL_TICKS
+        // ハッシュが間隔で割り切れる位置では、ずれがないのと見分けられない（x が隣の位置はハッシュが 1 違う）
+        val pos = (0..2).map { BlockPos(it, 1, 1) }
+            .first { Math.floorMod(helper.absolutePos(it).hashCode(), interval) != 0 }
+        helper.setBlock(pos, KiBiBlocks.SCREENS.getValue(ScreenTier.COLOR).get())
+        val be = helper.getBlockEntity<ScreenBlockEntity>(pos)
+        var player: ServerPlayer? = null
+        var startedAt: Long? = null
+        // 画面の同期（NORMAL）の後に呼ばれるので、見はじめた tick の時刻がそのまま取れる
+        val listener = Consumer<ServerTickEvent.Post> {
+            val p = player
+            if (p != null && startedAt == null && be.isWatchedBy(p)) startedAt = helper.level.gameTime
+        }
+        NeoForge.EVENT_BUS.addListener(EventPriority.LOWEST, false, ServerTickEvent.Post::class.java, listener)
+        whenTestEnds(helper) {
+            NeoForge.EVENT_BUS.unregister(listener)
+            player?.let { cleanUp(helper, it) }
+        }
+        helper.startSequence()
+            // 置いた直後の、ずらさずに探す tick を済ませてから近づく
+            .thenIdle(3)
+            .thenExecute {
+                val (p, _) = watcherAt(helper, ScreenTier.COLOR, 2.0)
+                deliverChunks(p, helper.absolutePos(pos))
+                player = p
+            }
+            .thenWaitUntil { helper.assertTrue(startedAt != null, "the player should start watching") }
+            .thenExecute {
+                val scanned = startedAt!! + helper.absolutePos(pos).hashCode()
+                helper.assertTrue(
+                    Math.floorMod(scanned, interval.toLong()) == 0L,
+                    "the screen should look for players on its own phase but started at $startedAt",
+                )
             }
             .thenSucceed()
     }

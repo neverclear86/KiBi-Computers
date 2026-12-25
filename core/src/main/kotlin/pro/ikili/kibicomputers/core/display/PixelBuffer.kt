@@ -69,7 +69,7 @@ public constructor(width: Int, height: Int) {
         val y0 = Rects.start(y, height)
         val y1 = Rects.end(y, h, height)
         if (y0 >= y1) return 0
-        log?.record((x1 - x0) * (y1 - y0) * DrawLog.PIXEL_WEIGHT) {
+        log?.record(DrawLog.pixelWeight((x1 - x0) * (y1 - y0), y1 - y0)) {
             byte(SyncOps.PIXEL_FILL)
             uint(x0)
             uint(y0)
@@ -93,11 +93,13 @@ public constructor(width: Int, height: Int) {
      */
     public fun copy(x: Int, y: Int, w: Int, h: Int, dx: Int, dy: Int): Int {
         revision++
+        var rowCount = 0
         val touched = Rects.copy(width, height, x, y, w, h, dx, dy) { sourceX, sourceY, targetX, targetY, length ->
             // 同じ配列の中の重なりは System.arraycopy が正しく扱う
             System.arraycopy(pixels, sourceY * width + sourceX, pixels, targetY * width + targetX, length)
+            rowCount++
         }
-        log?.record(touched * DrawLog.PIXEL_WEIGHT) {
+        log?.record(DrawLog.pixelWeight(touched, rowCount)) {
             byte(SyncOps.PIXEL_COPY)
             sint(x)
             sint(y)
@@ -168,7 +170,7 @@ public constructor(width: Int, height: Int) {
     @JvmOverloads
     public fun clear(rgb: Int = DEFAULT_COLOR): Int {
         revision++
-        log?.record(pixels.size * DrawLog.PIXEL_WEIGHT) {
+        log?.record(DrawLog.pixelWeight(pixels.size, height)) {
             byte(SyncOps.PIXEL_CLEAR)
             rgb(rgb)
         }
@@ -189,7 +191,7 @@ public constructor(width: Int, height: Int) {
         pixels = Rects.resize(pixels, width, height, newWidth, newHeight, DEFAULT_COLOR)
         width = newWidth
         height = newHeight
-        log?.record(pixels.size * DrawLog.PIXEL_WEIGHT) {
+        log?.record(DrawLog.pixelWeight(pixels.size, newHeight)) {
             byte(SyncOps.PIXEL_RESIZE)
             uint(newWidth)
             uint(newHeight)

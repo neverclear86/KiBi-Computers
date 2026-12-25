@@ -170,7 +170,7 @@ public class TextBuffer private constructor(
         val y0 = Rects.start(y, height)
         val y1 = Rects.end(y, h, height)
         if (y0 >= y1) return 0
-        log?.record((x1 - x0) * (y1 - y0) * DrawLog.TEXT_WEIGHT) {
+        log?.record(DrawLog.textWeight((x1 - x0) * (y1 - y0), y1 - y0)) {
             byte(SyncOps.TEXT_FILL)
             uint(x0)
             uint(y0)
@@ -195,10 +195,12 @@ public class TextBuffer private constructor(
      */
     public fun copy(x: Int, y: Int, w: Int, h: Int, dx: Int, dy: Int): Int {
         revision++
+        var rowCount = 0
         val touched = Rects.copy(width, height, x, y, w, h, dx, dy) { sourceX, sourceY, targetX, targetY, length ->
             writable(targetY).copyFrom(rowOf(sourceY), sourceX, targetX, length)
+            rowCount++
         }
-        log?.record(touched * DrawLog.TEXT_WEIGHT) {
+        log?.record(DrawLog.textWeight(touched, rowCount)) {
             byte(SyncOps.TEXT_COPY)
             sint(x)
             sint(y)
@@ -224,7 +226,7 @@ public class TextBuffer private constructor(
         val count = minOf(abs(n.toLong()), (to - from).toLong()).toInt()
         val fg = CellColor.normalize(foreground)
         val bg = CellColor.normalize(background)
-        log?.record(count * width * DrawLog.TEXT_WEIGHT) {
+        log?.record(DrawLog.textWeight(count * width, count)) {
             byte(SyncOps.TEXT_SCROLL)
             uint(from)
             uint(to - 1)
@@ -300,7 +302,7 @@ public class TextBuffer private constructor(
         )
         width = newWidth
         height = newHeight
-        log?.record(touched * DrawLog.TEXT_WEIGHT) {
+        log?.record(DrawLog.textWeight(touched, newHeight)) {
             byte(SyncOps.TEXT_RESIZE)
             uint(newWidth)
             uint(newHeight)

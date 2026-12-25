@@ -29,32 +29,59 @@ class ScreenSyncReplayCostTest {
     }
 
     @Test
-    fun `文字の命令は、触ったセルの数だけ重い`() {
+    fun `文字の命令は、触ったセルと行の数だけ重い`() {
         watch()
-        val full = 160 * 50 * 8 / 512
+        val full = (160 * 50 * 8 + 50 * 512) / 512
         assertEquals(full, workChargeOf { text.fill(0, 0, 160, 50, 'a'.code, white, CellColor.DEFAULT) })
         assertEquals(full, workChargeOf { text.copy(0, 0, 160, 50, 0, 0) })
-        assertEquals(2 * 160 * 8 / 512, workChargeOf { text.scroll(0, 49, 2, white, CellColor.DEFAULT) })
+        assertEquals((2 * 160 * 8 + 2 * 512) / 512, workChargeOf { text.scroll(0, 49, 2, white, CellColor.DEFAULT) })
         // 書いた内容の分だけバイト数が増える命令は、重さを足さない
         assertEquals(0, workChargeOf { text.write(0, 0, "x".repeat(160), white, CellColor.DEFAULT) })
         assertEquals(0, workChargeOf { text.set(0, 0, 'b'.code, white, CellColor.DEFAULT) })
         assertEquals(0, workChargeOf { text.setCursor(1, 1, true) })
         // 幅を変えると、全部の行を作り直す
-        assertEquals(128 * 50 * 8 / 512, workChargeOf { text.resize(128, 50) })
+        assertEquals((128 * 50 * 8 + 50 * 512) / 512, workChargeOf { text.resize(128, 50) })
     }
 
     @Test
-    fun `ピクセルの命令は、触ったピクセルの数だけ重い`() {
+    fun `ピクセルの命令は、触ったピクセルと行の数だけ重い`() {
         val pixels = ScreenTier.PIXEL.createPixelBuffer()
         sender.pixels = pixels
         watch()
-        val full = 320 * 200 * 3 / 512
+        val full = (320 * 200 * 3 + 200 * 512) / 512
         assertEquals(full, workChargeOf { pixels.fill(0, 0, 320, 200, 0xFF0000) })
         assertEquals(full, workChargeOf { pixels.copy(0, 0, 320, 200, 0, 0) })
         assertEquals(full, workChargeOf { pixels.clear(0x00FF00) })
         assertEquals(0, workChargeOf { pixels.set(1, 1, 0) })
         assertEquals(0, workChargeOf { pixels.setPixels(0, 0, 32, 32, IntArray(32 * 32), 0, 32) })
-        assertEquals(256 * 200 * 3 / 512, workChargeOf { pixels.resize(256, 200) })
+        assertEquals((256 * 200 * 3 + 200 * 512) / 512, workChargeOf { pixels.resize(256, 200) })
+    }
+
+    @Test
+    fun `幅が狭く縦に長い命令は、要素が少なくても行の数だけ重い`() {
+        val pixels = ScreenTier.PIXEL.createPixelBuffer()
+        sender.pixels = pixels
+        watch()
+        val textColumn = (50 * 8 + 50 * 512) / 512
+        assertEquals(textColumn, workChargeOf { text.fill(0, 0, 1, 50, 'a'.code, white, CellColor.DEFAULT) })
+        assertEquals(textColumn, workChargeOf { text.copy(0, 0, 1, 50, 1, 0) })
+        val pixelColumn = (200 * 3 + 200 * 512) / 512
+        assertEquals(pixelColumn, workChargeOf { pixels.fill(0, 0, 1, 200, 0xFF0000) })
+        assertEquals(pixelColumn, workChargeOf { pixels.copy(0, 0, 1, 200, 1, 0) })
+    }
+
+    @Test
+    fun `幅が1の縦長のコピーの連打は、キーフレームになる`() {
+        watch()
+        // 命令のバイト数の合計は 5 KB ほどで、セルの数（3 万）の重さを足しても半分に届かない
+        repeat(600) { text.copy(0, 0, 1, 50, 1, 0) }
+        assertTrue(isKeyframe(flush()), "narrow text copies should switch to a keyframe")
+
+        val pixels = ScreenTier.PIXEL.createPixelBuffer()
+        sender.pixels = pixels
+        flush()
+        repeat(1_500) { pixels.copy(0, 0, 1, 200, 1, 0) }
+        assertTrue(isKeyframe(flush()), "narrow pixel copies should switch to a keyframe")
     }
 
     @Test
