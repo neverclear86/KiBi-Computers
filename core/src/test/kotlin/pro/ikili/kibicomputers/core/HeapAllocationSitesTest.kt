@@ -280,9 +280,12 @@ class HeapAllocationSitesTest {
                 display/Rects.kt: val out = IntArray(newWidth * newHeight)
                 display/terminal/AnsiTerminal.kt: private fun customTabs(): BooleanArray = tabStops ?: BooleanArray(columns) { it % TAB_WIDTH == 0 }.also { tabStops = it }
                 display/terminal/AnsiTerminal.kt: tabStops = tabStops?.let { old -> BooleanArray(columns) { if (it < old.size) old[it] else it % TAB_WIDTH == 0 } }
-                display/TextBuffer.kt: codePoints = IntArray(n).also { it.fill(BLANK) }
-                display/TextBuffer.kt: foregrounds = IntArray(n).also { it.fill(DEFAULT_FOREGROUND) }
-                display/TextBuffer.kt: backgrounds = IntArray(n).also { it.fill(DEFAULT_BACKGROUND) }
+                display/TextBuffer.kt: private var order = IntArray(rows.size) { it }
+                display/TextBuffer.kt: order = IntArray(lines.size) { it }
+                display/TextBuffer.kt: Array(newHeight) { y ->
+                display/TextBuffer.kt: public fun copyOf(): TextBuffer = TextBuffer(Array(height) { rowOf(it).share() }, width, height).also {
+                display/TextBuffer.kt: return Array(height) { blankRow(width) }
+                display/TextRow.kt: this(IntArray(width), IntArray(width), IntArray(width)) {
                 """,
             )
             site(
@@ -294,9 +297,7 @@ class HeapAllocationSitesTest {
                 display/SyncBytes.kt: var bytes: ByteArray = ByteArray(initialCapacity.coerceAtLeast(16))
                 display/SyncBytes.kt: fun toByteArray(): ByteArray = bytes.copyOf(size)
                 display/SyncBytes.kt: bytes = bytes.copyOf(cap.coerceAtMost(Int.MAX_VALUE - 8L).toInt())
-                display/TextBuffer.kt: val cps = IntArray(n)
-                display/TextBuffer.kt: val fgs = IntArray(n)
-                display/TextBuffer.kt: val bgs = IntArray(n)
+                display/TextBuffer.kt: val read = Array(h) {
                 """,
             )
             site(

@@ -120,7 +120,7 @@ class ScreenDeviceOwnerTest {
             val b = caseB.machine!!
             val screen = TextBuffer(20, 5)
             val console = ScreenDevice(screen, 2)
-            // 1行送りは画面全体（100 セル）を写すので、1 tick に数行しか進まない
+            // 1行送りは消した行（20 セル）を触るので、1 tick に十数行しか進まない
             console.cellsPerTick = 300
             a.devices.attach(SCREEN_ADDRESS, console)
             console.write((1..60).joinToString("") { "$it\r\n" }.toByteArray())

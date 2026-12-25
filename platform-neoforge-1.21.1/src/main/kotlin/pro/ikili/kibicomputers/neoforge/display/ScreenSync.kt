@@ -48,7 +48,7 @@ object ScreenSync {
     private val LOGGER = LogUtils.getLogger()
 
     /** ネットワークのプロトコルの版。描画命令やパケットの形式を変えたら上げる。 */
-    private const val PROTOCOL_VERSION = "3"
+    private const val PROTOCOL_VERSION = "4"
 
     /** サーバーで読み込まれている画面。 */
     internal val serverScreens: MutableSet<ScreenBlockEntity> = Collections.newSetFromMap(IdentityHashMap())
