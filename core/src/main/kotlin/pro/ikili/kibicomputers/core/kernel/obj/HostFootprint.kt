@@ -25,8 +25,8 @@ internal enum class ObjectQuota(
     /** 1 台のパイプの数（仮の値。確定は #251）。片端だけ閉じても中身は残るので、端や fd でなく中身（`ByteStream`）を数える */
     PIPES(512, "Pipes.create"),
 
-    /** プロセスの fd 表と、p2 のホストの resource の表 */
-    HANDLES(null, "DEFAULT_HANDLE_LIMIT・HostResourceTable.LIMIT"),
+    /** プロセスの fd 表と、p2 のホストの resource の表。開いたファイルは、パスの重さの合計も 1 台で抑える（#1396） */
+    HANDLES(null, "DEFAULT_HANDLE_LIMIT・HostResourceTable.LIMIT・MachineLimits.OPEN_PATH_BYTES"),
 
     /** p2 のホストの resource の表 */
     HOST_RESOURCES(null, "HostResourceTable.LIMIT"),

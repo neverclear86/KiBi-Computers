@@ -8,7 +8,7 @@
 - 番号は Issue 番号にそろえている
 - 人が決めたこと（Q1〜Q6、公開 API の追加分、WIT の名前）は Issue #65 のコメントの回答による
 - 追記（#1301）: 下の表の `network-card`・`internet-card` の行（受信をイベントで、要求の終わりを Deferred で返す形）は改めた。データはソケットと HTTP の fd で流し、カードのデバイスは状態と設定だけを持つ。今の決まりは設計書（`docs/design/devices-screen.md`）の「次の機能が守る約束」の約束 2
-- 追記（#1396）: `start` に 1 台 64 個の上限（仮の値）を足した。超えたら 1 プロセスの上限と同じく `kernel(again)`。`invoke` は断らない
+- 追記（#1396）: `start` に 1 台の上限を足した。今の決まりは設計書（`docs/design/resources.md`）の「数の上限」
 
 ## 決めたこと（要約）
 
@@ -56,7 +56,7 @@
 ### 待つ・待たない（Q3）
 
 - `invoke`: 結果まで待つ。メインスレッドのメソッドは、プロセスが CPU を返して待つ（ADR 0043 の `awaitHost`）
-- `start` → `pending-call`: 待たずに積む。`pending-call` はカーネルのオブジェクトで、p1 では fd（終わると読める。`poll_oneoff` で待てる）。1プロセス 16 個、1 台の合計で 64 個まで（仮の値。1 台の数には、`pending-call` で待っている `invoke` も入る）。どちらも超えたら `kernel(again)`
+- `start` → `pending-call`: 待たずに積む。`pending-call` はカーネルのオブジェクトで、p1 では fd（終わると読める。`poll_oneoff` で待てる）。1プロセス 16 個まで（仮の値）。超えたら `kernel(again)`
 
 ### 値（Q2）
 

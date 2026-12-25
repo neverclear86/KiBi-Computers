@@ -6,6 +6,7 @@
 - 番号は Issue 番号にそろえている
 - ABI の選択（Q1〜Q6、タイマーと時計の置き場所）は、#73 のプランへのオーナーの回答で決めた（すべて推奨どおり）
 - 追記（#685）: `*-poll`・`pipe-streams` の仮置きを確定し、p2 のホスト（`KibiP2Host`）で出した。`wasi:*` の参照は `@0.2.12`。p2 で出す interface は各パッケージの `imports-p2` の world のもの（ADR 0685）
+- 追記（#1396）: 下の「エラー（Q4-A）」のマシン全体の上限の errno は、`nfile` でないものもある。今の決まりは設計書（`docs/design/resources.md`）の「数の上限」
 
 ## 決めたこと（要約）
 
@@ -67,7 +68,7 @@ WIT の関数を、Component Model の Canonical ABI で平らにした core の
 `kibi:kernel/types` の `enum error-code` は、p1 の errno から `success` を除いた 76 個を同じ順に並べた。名前は p1 の名前を読める形（kebab-case）にしたもの（`too-big`・`access`・…・`bad-descriptor`・…・`invalid`・…・`mfile`・…・`nfile`・…・`not-capable`）。
 
 - p1 の errno = 判別子 + 1。カーネルの `Errno` がそのまま写り、C では errno に直しやすい（`KibiErrors`）
-- プロセスのハンドル表が満杯なら `mfile`。マシン全体の上限は、ふつうは `nfile`（`ResourceLimitException`）。`again`・`mfile` を返すものもある（`docs/syscalls/ja/kibi-abi.md` と各関数の説明）
+- マシン全体の上限（`ResourceLimitException`）は `nfile`、プロセスのハンドル表が満杯なら `mfile`
 - ゲストの引数の誤り（上限・UTF-8）は `invalid`、範囲外のポインタは `fault` で返す（`result` を返す関数ではトラップにしない。ゲストが自分の誤りを受け取って続けられるように）。書き先（retptr）と `cabi_realloc` が返した場所の誤りは、書き先がないのでトラップ
 - 引数の `list` の ptr が要素の align に揃っていないときもトラップ（#430）。Component Model の lift（`load_list_from_range`）でもトラップになるので、それに合わせた（p1 の `P1Canonical` は Component Model の層に置き換えないことになった。ADR 0264）。長さ 0 でも、その list の長さ・範囲・中身の検査より先に確かめる。list を複数取る関数（`spawn`）は、引数の順（`path` → `args` → `env` → `cwd` → `fds`）に読むので、先に読む引数の error-code（`name-too-long`・`too-big`・`invalid`）は、あとの list の align のトラップより先に返る。待たない設定（`P1Wait.NONE`）の `again` は、引数を読む前に返る。Component Model の層は全引数を lift してからホストの検査に入るので、これらの組み合わせはトラップになる。p1 はこの順のまま揃えない（#616 で決めた。ADR 0616。p1 は範囲外・UTF-8・判別子の誤りを error-code で返し、個数の上限を要素を読む前に確かめるので、align だけ先にしても Component Model とは揃わず、ABI だけが変わる）。範囲外のほうは上のとおり `fault` のまま（Component Model ではトラップだが、Q4 で `fault` と決めた）。`string` の中身は align 1 なので確かめない
 

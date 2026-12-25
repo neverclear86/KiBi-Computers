@@ -4,8 +4,13 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import pro.ikili.kibicomputers.core.device.DeviceLimits
+import pro.ikili.kibicomputers.core.kernel.MachineConfig
+import pro.ikili.kibicomputers.core.kernel.MachineLimits
 import pro.ikili.kibicomputers.core.kernel.MachineState
 import pro.ikili.kibicomputers.core.kernel.event.EventLimits
+import pro.ikili.kibicomputers.core.kernel.openPathWorstBytes
+import pro.ikili.kibicomputers.core.kernel.pendingCallsWorstBytes
 import pro.ikili.kibicomputers.core.kernel.process.DEFAULT_HANDLE_LIMIT
 import pro.ikili.kibicomputers.core.kernel.tty.Tty
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
@@ -77,7 +82,18 @@ class DesignDocTest {
         val bin = osImageFiles("bin")
         val sbin = osImageFiles("sbin")
         fun n(value: Int) = setOf(value.toString())
+        // バイトを、0.5 MiB の単位に丸めた MiB の文字列にする（設計書の「約 16.5 MiB」の形）
+        fun mib(bytes: Long) = setOf((Math.round(bytes / (512.0 * 1024)) / 2.0).toString().removeSuffix(".0"))
+        val processes = MachineConfig.builder().build().maxProcesses
+        val openPathWorst = openPathWorstBytes(processes)
+        val pendingCallsWorst = pendingCallsWorstBytes(processes)
         return mapOf(
+            "open-path-limit-mib" to mib(MachineLimits.OPEN_PATH_BYTES),
+            "open-path-worst-mib" to mib(openPathWorst),
+            "pending-calls-per-process" to n(DeviceLimits.MAX_PENDING_CALLS),
+            "pending-calls-per-machine" to n(DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE),
+            "pending-calls-worst-mib" to mib(pendingCallsWorst),
+            "open-path-and-pending-calls-worst-mib" to mib(openPathWorst + pendingCallsWorst),
             "machine-states" to n(MachineState.entries.size),
             "machine-state-names" to MachineState.entries.map { it.name }.toSet(),
             "cold-boot-causes" to n(ColdBootCause.entries.size),

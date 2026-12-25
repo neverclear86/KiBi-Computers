@@ -1,17 +1,22 @@
 package pro.ikili.kibicomputers.core.kernel
 
 import org.junit.jupiter.api.Assertions.assertEquals
-import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
+import org.junit.jupiter.api.io.TempDir
 import pro.ikili.kibicomputers.core.device.DeviceLimits
 import pro.ikili.kibicomputers.core.device.PendingDeviceCall
+import pro.ikili.kibicomputers.core.kernel.boot.BootVolume
+import pro.ikili.kibicomputers.core.kernel.boot.BootVolumeOpener
+import pro.ikili.kibicomputers.core.kernel.fd.FdTable
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSource
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSpec
 import pro.ikili.kibicomputers.core.kernel.io.ByteStream
 import pro.ikili.kibicomputers.core.kernel.obj.HandleRights
 import pro.ikili.kibicomputers.core.kernel.obj.ObjectQuota
 import pro.ikili.kibicomputers.core.kernel.obj.ObjectTable
+import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
 import pro.ikili.kibicomputers.core.kernel.process.KillSignal
 import pro.ikili.kibicomputers.core.kernel.process.ProcessContext
 import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
@@ -28,10 +33,21 @@ import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
+import pro.ikili.kibicomputers.core.persist.CapturePolicy
+import pro.ikili.kibicomputers.core.persist.MachineIdIndex
+import pro.ikili.kibicomputers.core.persist.MachineIdentity
+import pro.ikili.kibicomputers.core.persist.MachineOwner
+import pro.ikili.kibicomputers.core.persist.MachineSaveStore
+import pro.ikili.kibicomputers.core.persist.RestoreListener
+import pro.ikili.kibicomputers.core.persist.RestoreOutcome
+import pro.ikili.kibicomputers.core.persist.RestoreRequest
+import pro.ikili.kibicomputers.core.persist.RestoreSource
 import pro.ikili.kibicomputers.core.runtime.FakeModule
+import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.wasi.kibi.KibiIo
 import pro.ikili.kibicomputers.core.wasi.p1.P1
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
+import java.nio.file.Path
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
@@ -49,8 +65,18 @@ internal fun fillOpenPaths(objects: ObjectTable, path: VfsPath): List<Int> = bui
     }
 }
 
+/** 開いたファイルのパスの、1 台の最悪（バイト）。確かめてから足すまでに、ほかのプロセスも足しうる（プロセスごとに 1 本。設計書の「数の上限」） */
+internal fun openPathWorstBytes(processes: Int): Long = MachineLimits.OPEN_PATH_BYTES + processes * OpenFile.pathCost(deepPath(VfsPath.MAX_PATH_BYTES / 2))
+
+/** 積んだデバイスの呼び出しの、1 台の最悪（バイト）。invoke の待ちは断らない（1 プロセスに 1 つ。設計書の「数の上限」） */
+internal fun pendingCallsWorstBytes(processes: Int): Long =
+    (DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE + processes) * PendingDeviceCall(PendingDeviceCall.State.Running).footprint.maxBytes
+
 /** 1 台で開いているパスの重さの合計と上限（#1396）。どれも数えた値で比べる */
 class OpenPathLimitTest {
+    @TempDir
+    lateinit var dir: Path
+
     private val deepest = deepPath(VfsPath.MAX_PATH_BYTES / 2)
 
     @Test
@@ -83,31 +109,98 @@ class OpenPathLimitTest {
         assertEquals(0, objects.pathBytes)
     }
 
+    /** 保存したときの、init の PID と、上限を超えて持たせた fd */
+    private class Saved(val identity: MachineIdentity, val pid: Int, val fileFds: List<Int>, val callFds: List<Int>)
+
     @Test
-    fun `上限を超えた表も復元でき、減るまで新しいものだけを断る`() {
+    fun `上限を超えた台を保存から戻せて、減るまで新しいパスと積んだ呼び出しだけを断り、invokeの待ちは通る`() = timeout(Duration.ofSeconds(120)) {
+        val modules = MemoryModuleStore()
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
         val cost = OpenFile.pathCost(deepest)
-        val fit = (MachineLimits.OPEN_PATH_BYTES / cost).toInt()
-        val files = (1..fit + 1).associateWith { openFile(deepest) to 1 }
-        val calls = (fit + 2..fit + 2 + DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE).associateWith { PendingDeviceCall(PendingDeviceCall.State.Running) to 1 }
-        val read = ObjectTable().apply { restoreFrom(1_000, files + calls) }
-        val objects = ObjectTable().apply { restoreFrom(read) }
-        assertEquals(0, read.pathBytes)
-        assertEquals((fit + 1) * cost, objects.pathBytes)
-        assertEquals(DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE + 1, objects.count(ObjectQuota.DEVICE_CALLS))
-        assertFalse(objects.hasPathRoom(cost))
-        objects.release(1, WakeSink.NONE)
-        assertFalse(objects.hasPathRoom(cost))
-        objects.release(2, WakeSink.NONE)
-        assertTrue(objects.hasPathRoom(cost))
+        val files = (MachineLimits.OPEN_PATH_BYTES / cost).toInt() + 1
+        val calls = DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE + 1
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
+            h.scheduler.hooks.bootVolumes = BootVolumeOpener { id -> if (id == "root") BootVolume(TestMemoryFileSystem(), readOnly = false) else null }
+            // 入力を待つ init の fd 表に、上限を超える数を直に入れてから保存する（ゲストの口は断るので）
+            val saved = run {
+                val m = h.machine(fuelPerTick = 10_000_000)
+                val bytes = requireNotNull(javaClass.getResourceAsStream("/kibicomputers/wasm/prompt-wasi.wasm")) { "prompt-wasi.wasm がない" }.use { it.readBytes() }
+                m.vfs.mount(VfsPath.ROOT, TestMemoryFileSystem(), readOnly = false, source = "disk:root")
+                m.vfs.createDirectory(VfsPath.parse("/bin"))
+                val f = m.vfs.open(VfsPath.parse("/bin/prompt"), OpenOptions(write = true, create = true))
+                m.vfs.write(f, bytes, 0, bytes.size)
+                val (input, output) = m.lock.withLockValue { m.kernel.objects.add(ByteStream(4096)) to m.kernel.objects.add(ByteStream(4096)) }
+                val stdio = StdioSpec(StdioSource.Object(input, HandleRights.READ), StdioSource.Object(output, HandleRights.WRITE), StdioSource.Closed)
+                val pid = m.exec("/bin/prompt", KernelDrivers.DEFAULT, SpawnOptions(args = listOf("prompt"), stdio = stdio))
+                m.lock.withLockValue { m.kernel.initPid = pid }
+                eventually(60_000, "入力を待たない") {
+                    h.scheduler.tick()
+                    m.stateOf(pid) == ProcessState.WAITING_EVENT && m.isAtWaitPoint
+                }
+                val (fileFds, callFds) = m.lock.withLockValue {
+                    val table = FdTable(m.kernel.processes[pid]!!, m.kernel.objects, m.wakeSink)
+                    List(files) { table.open(openFile(deepest), HandleRights.READ) } to
+                        List(calls) { m.openPendingDeviceCallLocked(pid, PendingDeviceCall.State.Running, countTowardLimit = false).first }
+                }
+                val identity = store.assignNewId(owner)!!
+                val written = store.write(identity, owner, m.captureSnapshot(CapturePolicy.SKIP_IF_TRANSIENT)!!).identity
+                m.close()
+                Saved(written, pid, fileFds, callFds)
+            }
+
+            val m = h.machine(fuelPerTick = 10_000_000)
+            val outcomes = CopyOnWriteArrayList<RestoreOutcome>()
+            val request = RestoreRequest(
+                RestoreSource(store, saved.identity.id, saved.identity.generation),
+                BootConfig.builder().addBootDisk("none").build(),
+                RestoreListener { _, outcome, _ -> outcomes += outcome },
+            )
+            assertTrue(m.restore(request))
+            eventually(60_000, "復元が終わらない") {
+                h.scheduler.tick()
+                outcomes.isNotEmpty()
+            }
+            assertEquals(listOf(RestoreOutcome.RESTORED), outcomes.toList())
+
+            // 積んでいない別のプロセス（1 プロセスの上限には当たらない。tick は回さないので動かない）
+            val other = m.spawnTest(h.program(emptyModule()), TestDriver(ProcessKind.WAIT_POINT) { error("動かさない") })
+            m.lock.withLockValue {
+                val objects = m.kernel.objects
+                val init = FdTable(m.kernel.processes[saved.pid]!!, objects, m.wakeSink)
+                fun start(limited: Boolean = true) = m.openPendingDeviceCallLocked(other, PendingDeviceCall.State.Running, countTowardLimit = limited).first
+                fun assertStartRefused() = assertEquals(Errno.AGAIN, assertThrows<FsException> { start() }.errno)
+                fun assertOpenRefused(path: VfsPath) = assertEquals(Errno.MFILE, assertThrows<FsException> { OpenFile.checkPathRoomLocked(objects, path) }.errno)
+
+                assertEquals(files * cost, objects.pathBytes)
+                assertEquals(calls, objects.count(ObjectQuota.DEVICE_CALLS))
+
+                // 積んだ呼び出し: start は断り、invoke の待ちは通る。上限より少なくなるまで断る
+                assertStartRefused()
+                FdTable(m.kernel.processes[other]!!, objects, m.wakeSink).close(start(limited = false))
+                init.close(saved.callFds[0])
+                assertStartRefused()
+                init.close(saved.callFds[1])
+                start()
+                assertStartRefused()
+
+                // パス: 上限に収まるまで、いちばん軽いものも断る
+                assertOpenRefused(VfsPath.ROOT)
+                init.close(saved.fileFds[0])
+                OpenFile.checkPathRoomLocked(objects, VfsPath.ROOT)
+                assertOpenRefused(deepest)
+                init.close(saved.fileFds[1])
+                OpenFile.checkPathRoomLocked(objects, deepest)
+            }
+            m.close()
+        }
     }
 
     @Test
     fun `パスと積んだ呼び出しの1台の最悪は、合わせても台のRAMに収まる`() {
         val config = MachineConfig.builder().build()
-        // 確かめてから足すまでに、ほかのプロセスも足しうる（プロセスごとに 1 本。設計書の「数の上限」）
-        val paths = MachineLimits.OPEN_PATH_BYTES + config.maxProcesses * OpenFile.pathCost(deepest)
-        // invoke の待ちは断らない（1 プロセスに 1 つ）
-        val calls = (DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE + config.maxProcesses) * PendingDeviceCall(PendingDeviceCall.State.Running).footprint.maxBytes
+        val paths = openPathWorstBytes(config.maxProcesses)
+        val calls = pendingCallsWorstBytes(config.maxProcesses)
         assertTrue(paths + calls <= config.memoryBytes, "$paths + $calls > ${config.memoryBytes}")
     }
 

@@ -61,11 +61,11 @@ p2 のホストの resource の行（指しているオブジェクトの分は�
 | 名前 | 抑えている所 | 上限 | 超えたら | 返す点 |
 | --- | --- | --- | --- | --- |
 | `PIPES` | `Pipes.create` | 1 台 512 本 | `MFILE`（何も作らない） | 両端が閉じて中身が表から消えたとき |
-| `HANDLES` | `DEFAULT_HANDLE_LIMIT`・`HostResourceTable.LIMIT` | 1 プロセスの fd 256 本と、p2 の resource 4,096 個。`OpenFile` は、パスの重さの合計も 1 台 8 MiB（`MachineLimits.OPEN_PATH_BYTES`） | `MFILE` | 最後の参照を閉じたとき |
+| `HANDLES` | `DEFAULT_HANDLE_LIMIT`・`HostResourceTable.LIMIT`・`MachineLimits.OPEN_PATH_BYTES` | 1 プロセスの fd 256 本と、p2 の resource 4,096 個。`OpenFile` は、パスの重さの合計も 1 台 8 MiB | `MFILE` | 最後の参照を閉じたとき <!-- check: open-path-limit-mib=8 --> |
 | `HOST_RESOURCES` | `HostResourceTable.LIMIT` | 1 プロセス 4,096 個 | `MFILE`（`kibi:*`）かトラップ | drop とプロセスの終わり |
 | `PROCESSES` | `MachineConfig.maxProcesses` | 1 台 64 個（と、終わったプロセスを指すハンドル） | `NFILE` | 刈り取りと、最後のハンドルを閉じたとき |
 | `EVENT_QUEUES` | `MachineConfig.maxEventQueues` | 1 台 64 個 | `NFILE` | 最後の参照を閉じたとき |
-| `DEVICE_CALLS` | `DeviceLimits.MAX_PENDING_CALLS`・`DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE` | 1 プロセス 16 個、1 台 64 個（と、1 プロセスに `invoke` の待ち 1 個） | `AGAIN` | 結果を取って閉じたとき |
+| `DEVICE_CALLS` | `DeviceLimits.MAX_PENDING_CALLS`・`DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE` | 1 プロセス 16 個、1 台 64 個（と、1 プロセスに `invoke` の待ち 1 個） | `AGAIN` | 結果を取って閉じたとき <!-- check: pending-calls-per-process=16 --> <!-- check: pending-calls-per-machine=64 --> |
 | `CONSOLE` | `Machine` | 1 台に 1 つ | （作るのはカーネルだけ） | 電源を切ったとき |
 | `HOST_WAITS` | `ProcessContext.submitHostCall` | 1 プロセスに 1 つずつ（待つ間は次を出せない） | （出せない） | 結果を受け取ったとき・プロセスの終わり |
 
@@ -73,8 +73,8 @@ p2 のホストの resource の行（指しているオブジェクトの分は�
   - パイプの数は `MFILE`（#1290）: 作る関数が、fd の満杯で返す値と同じ。数えるのは中身（`ByteStream`）で、端や fd ではない（片端だけ閉じても中身は残るため）。1 プロセスで持てる端は、p1 の fd と同じ 256 個まで。
   - 開いたファイルのパスは `MFILE`（#1396）: 開く関数が、fd の満杯・ホストのファイルの枠で返す値と同じ。p2 の `open-at` では `insufficient-memory` に写る（トラップにしない）。
   - 積んだデバイスの呼び出しは `AGAIN`（#1396）: 1 プロセスの上限と同じ値で、tick が進んで結果を受け取れば空く。Lua は、この値のときだけ `invoke` に切り替えてその場で待つ。
-- 開いたファイルのパスの合計は、`ObjectTable` が 1 つにつき 1 回数える（fd の複製・継承では増えない）。断るのは、ゲストが開く所（`path_open`・`open-at`）だけで、開く前に確かめる。起動・復元・子の preopen は、数えるが断らない。確かめてから足すまでにほかのプロセスが足した分は超えうるので、1 台の最悪は 8 MiB + 64 プロセス × 114,816 バイト = 約 15 MiB。
-- 積んだデバイスの呼び出しの 1 台の数には、`invoke` の待ちも入る。`invoke` は断らないので、1 台の最悪は (64 + 64) 個 × 135,296 バイト = 約 16.5 MiB。パスと合わせて約 31.5 MiB で、台の RAM（32 MiB）に収まる（計算）。
+- 開いたファイルのパスの合計は、`ObjectTable` が 1 つにつき 1 回数える（fd の複製・継承では増えない）。断るのは、ゲストが開く所（`path_open`・`open-at`）だけで、開く前に確かめる。起動・復元・子の preopen は、数えるが断らない。確かめてから足すまでにほかのプロセスが足した分は超えうるので、1 台の最悪は 8 MiB + 64 プロセス × 114,816 バイト = 約 15 MiB。 <!-- check: open-path-limit-mib=8 --> <!-- check: open-path-worst-mib=15 -->
+- 積んだデバイスの呼び出しの 1 台の数には、`invoke` の待ちも入る。`invoke` は断らないので、1 台の最悪は (64 + 64) 個 × 135,296 バイト = 約 16.5 MiB。パスと合わせて約 31.5 MiB で、台の RAM（32 MiB）に収まる（計算）。 <!-- check: pending-calls-per-machine=64 --> <!-- check: pending-calls-worst-mib=16.5 --> <!-- check: open-path-and-pending-calls-worst-mib=31.5 -->
 - 復元した表が上限を超えていても断らない。減るまで、新しく作るものだけを断る。
 - 全項目を見る操作（p2 の `pipe-streams.create`・`device.start`・`process` の drop）は、見る項目 1 つにつき燃料 1 を払う。
 
@@ -117,7 +117,7 @@ p2 のホストの resource の行（指しているオブジェクトの分は�
 ### まだ枠のないもの
 
 - **復元の復号**: 基準・差分・合わせたもので、台の RAM までの枠が別々に 3 つある。起動用のスレッドは許可の数だけあるので、最悪は許可の数 × 3 × 台の RAM（C）。サーバー全体の枠はない。読む世代のファイルも丸ごと持つ（本数を絞るのと余分な写しは #1326）。
-- **p2 の resource の項目と、それが指す小さいオブジェクト**: 1 つは軽いが、1 プロセス 4,096 個まで持てるので、64 プロセスだと台の RAM を超えうる（計算。`DirectoryStreamEntry` は約 160 MiB、`device.open` の `DeviceHandle` は約 80 MiB）。項目を台の RAM に数えるのは #1350。
+- **p2 の resource の項目と、それが指す小さいオブジェクト**: 1 つは軽いが、1 プロセス 4,096 個まで持てるので、64 プロセスだと台の RAM を超えうる（計算。`DirectoryStreamEntry` は約 160 MiB、`device.open` の `DeviceHandle` は約 80 MiB）。項目と表の配列を台の RAM に数えるのは #1350、指す先のカーネルのオブジェクトの 1 台の上限は #1421。
 
 ## ヒープの枠
 
