@@ -191,7 +191,7 @@ class AsyncFuelP2Test {
         // 燃料切れの巻き戻し・巻き直しと、書き込みの巻き戻し・巻き直しが交互に起きる
         Harness(execRuntime = EndiveRuntime()).use { h ->
             val m = h.machine(fuelPerTick = 7_000)
-            val unwinds0 = h.scheduler.fuelUnwinds.get()
+            val unwinds0 = m.fuelUnwindCount
             val s = Spin(h, m, listOf("main", "12", "20000"), outCapacity = 4)
             var sawWriteWait = false
             // 起動の途中の燃料切れは、巻き戻せないところ（realloc の中など）に当たるとスレッドを持って待つので、
@@ -210,7 +210,7 @@ class AsyncFuelP2Test {
             assertEquals(ProcessState.EXITED, m.stateOf(s.pid), "${s.rt.lastError}")
             assertEquals(expected(12, 20_000), s.drain())
             assertTrue(sawWriteWait, "書き込みで待っていない")
-            assertTrue(h.scheduler.fuelUnwinds.get() > unwinds0, "燃料切れで巻き戻していない")
+            assertTrue(m.fuelUnwindCount > unwinds0, "燃料切れで巻き戻していない")
             assertEquals(blocking0, h.scheduler.fuelBlockingWaits.get(), "スレッドを持ったまま燃料を待った")
         }
     }
@@ -219,7 +219,7 @@ class AsyncFuelP2Test {
     fun `葉の関数の中の燃料切れは前借りで先へ進み、止まりうる関数に戻ったところで巻き戻す`() = timeout(limit) {
         Harness(execRuntime = EndiveRuntime()).use { h ->
             val m = h.machine(fuelPerTick = 7_000)
-            val unwinds0 = h.scheduler.fuelUnwinds.get()
+            val unwinds0 = m.fuelUnwindCount
             val overdrafts0 = h.scheduler.fuelOverdrafts.get()
             val s = Spin(h, m, listOf("leaf", "300", "500"))
             // 起動（アダプターの初期化など）は巻き戻せないところで燃料を使い切ることがあり、tick との前後でスレッドを持って待つことがある。
@@ -232,7 +232,7 @@ class AsyncFuelP2Test {
             assertEquals(expected(300, 500), s.finish())
             val overdrafts = h.scheduler.fuelOverdrafts.get() - overdrafts0
             assertTrue(overdrafts > 0, "前借りしていない")
-            assertTrue(h.scheduler.fuelUnwinds.get() - unwinds0 >= overdrafts, "前借りの後に巻き戻していない")
+            assertTrue(m.fuelUnwindCount - unwinds0 >= overdrafts, "前借りの後に巻き戻していない")
             assertEquals(blocking0, h.scheduler.fuelBlockingWaits.get(), "スレッドを持ったまま燃料を待った")
             m.lock.withLockValue { assertTrue(m.kernel.fuel > -FUEL_OVERDRAFT_LIMIT * 2, "借りが大きすぎる: ${m.kernel.fuel}") }
         }
@@ -317,7 +317,7 @@ class AsyncFuelP2Test {
             val m = h.machine(fuelPerTick = 5_000)
             val blocking0 = h.scheduler.fuelBlockingWaits.get()
             val overdrafts0 = h.scheduler.fuelOverdrafts.get()
-            val unwinds0 = h.scheduler.fuelUnwinds.get()
+            val unwinds0 = m.fuelUnwindCount
             // 1 回の spin は前借りの上限（FUEL_OVERDRAFT_LIMIT）より十分小さく、1 tick の燃料より大きい
             val s = Spin(h, m, emptyList(), guestToGuestSpin(calls = 60, n = 1_000))
             assertEquals(ProcessKind.WAIT_POINT, s.process.kind)
@@ -326,7 +326,7 @@ class AsyncFuelP2Test {
             assertTrue(program.fuelYield, "燃料切れを待ち点にしていない: ${program.fuelYieldRejection}")
             assertEquals("", s.finish())
             assertTrue(h.scheduler.fuelOverdrafts.get() > overdrafts0, "ゲストからゲストへの呼び出しの下で前借りしていない")
-            assertTrue(h.scheduler.fuelUnwinds.get() > unwinds0, "callee から戻った後に巻き戻していない")
+            assertTrue(m.fuelUnwindCount > unwinds0, "callee から戻った後に巻き戻していない")
             assertEquals(blocking0, h.scheduler.fuelBlockingWaits.get(), "スレッドを持ったまま燃料を待った")
             h.assertNoThreadHolds()
         }
