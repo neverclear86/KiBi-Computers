@@ -296,6 +296,53 @@ class MachineResidencesTest : ResidenceTestBase() {
         assertNull(a.residence.pendingSave)
     }
 
+    @Test
+    fun `1件のclaimの確定の配りが投げても、残りを配る`() {
+        val first = unreadId(p)
+        val second = unreadId(q)
+        val (a, b) = listOf(p to first, q to second).map { (at, id) ->
+            Rig(at).also {
+                it.load(id.toString(), 0, 0, poweredOn = true)
+                enter(it)
+                assertTrue(it.residence.isClaimDeferred)
+            }
+        }
+        a.host.failMayRun = IllegalStateException("動かしてよいか")
+        jobs.runAll()
+        residences.tick(manager)
+        assertEquals(0, a.residence.restoreStarts)
+        assertEquals(ClaimResult.KEPT, b.residence.lastClaim)
+        assertEquals(1, b.residence.restoreStarts)
+    }
+
+    @Test
+    fun `自動保存で1台の取り出しが投げても、残りの台を書き、投げた台は次の周期に書く（S09×E08）`() {
+        openStore()
+        residences.saveConfig = MachineSaveConfig(autosaveQuiesceTicks = Int.MAX_VALUE)
+        val a = running()
+        val b = running(q)
+        a.host.failPosition = IllegalStateException("位置")
+
+        fun cycle() {
+            residences.alignAutosaveCounter(1)
+            residences.tick(manager)
+            while (!residences.isAutosaveCycleDone) {
+                residences.tick(manager)
+                failOnInterrupt({ "周期が終わらない" }) { Thread.sleep(1) }
+            }
+            jobs.runAll()
+            residences.tick(manager)
+        }
+        cycle()
+        assertEquals(1L to 1L, stats.autosaveWritten to stats.autosaveSkipped)
+        assertNull(a.residence.currentIdentity)
+        assertEquals(1, b.residence.identity?.generation)
+
+        a.host.failPosition = null
+        cycle()
+        assertEquals(1, a.residence.identity?.generation)
+    }
+
     // ---- 待ちの予算 ----
 
     @Test

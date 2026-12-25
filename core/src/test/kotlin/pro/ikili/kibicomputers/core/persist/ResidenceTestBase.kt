@@ -69,7 +69,11 @@ abstract class ResidenceTestBase {
         override val position: MachineOwner? = position
             get() = failPosition?.let { throw it } ?: field
         override var isGone = false
+
+        /** 動かしてよいかを聞かれたら投げる */
+        var failMayRun: Throwable? = null
         override var mayRun = true
+            get() = failMayRun?.let { throw it } ?: field
 
         /** 未保存の印を付けようとしたら投げる */
         var failMark: Throwable? = null

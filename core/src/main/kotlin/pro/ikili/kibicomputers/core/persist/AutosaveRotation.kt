@@ -56,6 +56,9 @@ public interface AutosaveTarget<T> {
  *
  * その tick の残りの予算が 1 以上なら次の台を書き始め、超えた分は次の tick の予算から引く（1 tick の書き込みは最大で予算 + 1）。
  *
+ * 台の処理（[AutosaveTarget] の 3 つ）が例外を投げたら、その台は止めていれば `close` して飛ばし、次の周期の先頭に回して、ほかの台を
+ * 続ける（#1288。`Error` は捕まえない）。ログは 1 tick に 1 本。
+ *
  * @param T 接続層の台の参照。`equals`・`hashCode` で同じ台を見分ける
  */
 @ApiStatus.Internal
@@ -85,6 +88,11 @@ public class AutosaveRotation<T : Any>(config: MachineSaveConfig) {
 
     /** 前の tick で予算を超えた分 */
     private var debt = 0
+
+    /** この tick に例外を投げた台の数と、最初の台・例外（ログ用） */
+    private var failures = 0
+    private var firstFailed: T? = null
+    private var firstFailure: Exception? = null
 
     /** 最後の [tick] で書いた回数（数え口） */
     public var lastTickWrites: Int = 0
@@ -150,7 +158,12 @@ public class AutosaveRotation<T : Any>(config: MachineSaveConfig) {
             if (!q.handle.readiness.isCapturable) continue
             // 取り出せる台は追い越さない（予算が尽きたら、後ろの台も次の tick）
             if (budget <= 0) break
-            val writes = target.writeIfReady(machine, q.handle)
+            val writes = isolated(machine) { target.writeIfReady(machine, q.handle) }
+            if (writes == null) {
+                q.handle.close()
+                iterator.remove()
+                continue
+            }
             if (writes == AutosaveTarget.NOT_READY) {
                 // 取り出せると見た後の窓に当たった（#1035）。この tick の飛ばす段で外さず、次の tick に取り直させる
                 q.hitWindow = true
@@ -193,13 +206,43 @@ public class AutosaveRotation<T : Any>(config: MachineSaveConfig) {
         var held = quiescedWrites.toLong()
         while (pending.isNotEmpty()) {
             val machine = pending.first()
-            val planned = target.plannedWrites(machine).coerceAtLeast(1)
-            if (held + planned > cap && quiesced.isNotEmpty()) break
+            val planned = isolated(machine) { target.plannedWrites(machine).coerceAtLeast(1) }
+            if (planned != null && held + planned > cap && quiesced.isNotEmpty()) break
             pending.removeFirst()
-            val handle = target.quiesce(machine) ?: continue
+            if (planned == null) continue
+            val handle = isolated(machine) { target.quiesce(machine) } ?: continue
             quiesced[machine] = Quiesced(handle, planned)
             held += planned
         }
+        logFailures()
+    }
+
+    /** [machine] の処理をする。例外を投げたら、次の周期の先頭に回して `null`（呼び手が列から外す） */
+    private inline fun <R> isolated(machine: T, action: () -> R): R? = try {
+        action()
+    } catch (e: Exception) {
+        if (e is InterruptedException) Thread.currentThread().interrupt()
+        carry += machine
+        skippedInCycle++
+        if (failures++ == 0) {
+            firstFailed = machine
+            firstFailure = e
+        }
+        null
+    }
+
+    private fun logFailures() {
+        val failure = firstFailure ?: return
+        // 例外を投げた台は、書き方を聞いても投げることがある
+        val first = try {
+            firstFailed.toString()
+        } catch (e: Exception) {
+            "unknown"
+        }
+        LOG.log(System.Logger.Level.ERROR, "Failed to autosave $failures computers (first: $first)", failure)
+        failures = 0
+        firstFailed = null
+        firstFailure = null
     }
 
     /**
@@ -230,4 +273,8 @@ public class AutosaveRotation<T : Any>(config: MachineSaveConfig) {
     }
 
     override fun toString(): String = "AutosaveRotation(pending=${pending.size}, quiesced=${quiesced.size}, carry=${carry.size})"
+
+    private companion object {
+        val LOG: System.Logger = System.getLogger("kibicomputers.persist")
+    }
 }

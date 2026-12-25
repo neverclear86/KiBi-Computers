@@ -54,7 +54,7 @@
 - **MOD の版**が文字列で違えば、全台が冷えた起動になる（ADR 0088）。更新をまたいで続きから動かすために、公開の前に #1320 で 1 回だけ保存の形を上げる。
 - **台の保存の状態の置き場所**（#1287）: ID・`claim`・書き込み中の予約・完了の採用・戻す世代（G）の判断は、core の `MachineResidence` が 1 台に 1 つ持つ。電源と部品は `ComputerCase`。
   - 宿主（今はケースのブロックエンティティ）は小さな口（`ResidenceHost`）で見せる: 今の位置、消えたか、動かしてよいか、未保存の印、復元の用意、結線。core はチャンクを知らない。サーバーに 1 つのもの（置き場・復元の列・後で付ける印・数え口）は、別の口（`ResidenceServices`）にする。
-  - 全台の順序は core の `MachineResidences`（サーバーに 1 つ。#1288）が持つ。毎 tick は、完了 → claim の確定 → マシンの tick → 復元の順番待ち → 後で付ける印 → 自動保存 の順。取り出しの手順（そろえる → 止める → 待つ → 取り出す → もう一度そろえる）は共通で、入口は次の 3 つに分ける。台ごとの処理と完了 1 件ごとの配りは、例外を投げてもほかの台を続ける。
+  - 全台の順序は core の `MachineResidences`（サーバーに 1 つ。#1288）が持つ。毎 tick は、完了 → claim の確定 → マシンの tick → 復元の順番待ち → 後で付ける印 → 自動保存 の順。取り出しの手順（そろえる → 止める → 待つ → 取り出す → もう一度そろえる）は共通で、入口は次の 3 つに分ける。台ごとの処理と完了 1 件ごとの配りは、例外を投げてもほかの台を続ける。自動保存の途中で投げた台は、止めていれば閉じて、次の周期の先頭に回す（`AutosaveRotation.tick`）。
     - `unload`（アンロード）: 待機点の待ちは `unloadWaitBudgetMillis` まで（同じ tick のアンロードと降格の全部で）。予約の世代をその場で載せる（規則 4）
     - `demote`（FULL でなくなった）: 待ちは同じ予算。世代は完了を受け取ってから進める（規則 5）
     - `saveForStop`（停止）: 待ちは全台で `stopQuiesceMillis` まで。書き終わりを待ち、完了を受け取って世代を進める（規則 3）
@@ -162,7 +162,7 @@
 | --- | --- | --- | --- | --- |
 | S01×E01, S02×E01, S14×E01 | 外すものはない。`onChunkUnloaded` で OFF、索引・追跡から外す。S14 は NBT の `PoweredOn` が真のまま、次の読み込みで戻す。W があれば予約の世代を NBT に載せる（規則 4） | — | しない | `CaseBlockEntity.onChunkUnloaded`、`MachineResidence.leave`・`adoptPendingSave` |
 | S03×E01 | claim の待ちを取り消す（`cancelDeferredClaim`）。OFF | — | しない（ID が未確定） | `CaseBlockEntity.onChunkUnloaded`、`MachineResidence.leave`（`cancelDeferredClaim`） |
-| S04×E01 | 順番待ちから外し（`cancelRestore`）、印を下ろして OFF。NBT は前の世代と `PoweredOn` 真のまま、次の読み込みで戻す | — | しない（マシンなし） | `MachineResidences.cancelRestore`、`ComputerCase.chunkUnloaded` |
+| S04×E01 | 順番待ちから外し（`untrack` の中の `restoreQueue.remove`）、印を下ろして OFF。NBT は前の世代と `PoweredOn` 真のまま、次の読み込みで戻す | — | しない（マシンなし） | `CaseBlockEntity.onChunkUnloaded`（`leaveServer`）、`MachineResidences.untrack`、`ComputerCase.chunkUnloaded` |
 | S05×E01, S06×E01, S07×E01 | 取り出さない（`isRestoring`）。外すと `close` → `stopLocked` が復元を取り消す（S05 は CANCELLED、S06 は配るときに CANCELLED、S07 は RESTORED の知らせが届いても今のマシンでないので何もしない）。NBT は前の世代のまま | — | しない | `MachineResidences.unload`、`Machine.stopLocked` |
 | S08×E01 | Q を立てて待つ（`isSettlingForSave` が真。予算 `unloadWaitBudgetMillis`）。起動が終われば S09 の行。終わらなければ `KILL_TRANSIENT` で写し、理由 `BOOTING`（次は冷えた起動） | — | `KILL_TRANSIENT` → `Captured`（`BOOTING`） | `MachineResidences.unload`・`anySettling`、`Machine.captureCopyAttempt` |
 | S09×E01 | Q を立て、TRANSIENT なら予算まで待ち、`KILL_TRANSIENT` で写す（TRANSIENT・UNSAVEABLE のプロセスは写しの中で殺し、`KILLED` 節に書く。ADR 0086）。予約の世代を NBT に載せて `isUnsaved`。外して OFF | —（真のまま） | `KILL_TRANSIENT` → `Captured` | `MachineResidences.unload`、`MachineResidence.captureAndSubmitAttempt`・`adoptPendingSave` |
@@ -758,7 +758,7 @@ E22 の理由を、答えが分かれる所で枝に割る。「前の世代」�
 | --- | --- |
 | S01×E01, S02×E01, S14×E01 | `ComputerCaseTest`「アンロード・破壊でマシンを外してOFFにする」、`ComputerCaseTest`「電源の状態は表のとおりに変わり、変わったら知らせる」（アンロードで `poweredOn` を変えない）、`AsyncSaveGameTests.unloadDuringWriteAdoptsTheReservation`（W の予約を NBT に載せる） |
 | S03×E01 | `ClaimIoGameTests.deferredClaimCaseIsInertAndUnloadCancelsIt` |
-| S04×E01 | `MachineRestoreGameTests.unloadWhileQueuedLeavesTheRestoreQueue`（`onChunkUnloaded` が列から外す `cancelRestore`。印を下ろして OFF・`poweredOn` は真のまま。#1189）、`ComputerCaseTest`「FULLでないチャンクで休止した台は、電源ボタンで復元せずに新しく起動し、部品が足りなければ電源を切る」（印を下ろして OFF・`poweredOn` は真のまま。#1189） |
+| S04×E01 | `MachineRestoreGameTests.unloadWhileQueuedLeavesTheRestoreQueue`（`onChunkUnloaded` → `MachineResidences.untrack` が列から外す。印を下ろして OFF・`poweredOn` は真のまま。#1189）、`ComputerCaseTest`「FULLでないチャンクで休止した台は、電源ボタンで復元せずに新しく起動し、部品が足りなければ電源を切る」（印を下ろして OFF・`poweredOn` は真のまま。#1189） |
 | S05×E01, S06×E01, S07×E01 | `ComputerCaseTest`「知らせが届く前に電源を切ったら、古いマシンにはつながない」（外すと取り消し、CANCELLED が 1 回）、`MachineRestoreTest`「後段の後も、知らせ（RESTORED）が返るまでは保存しない」（取り出さない） |
 | S08×E01 | `KilledOnSaveNoticeTest`「起動の途中・再起動の待ちの写しの冷えた起動では、initを殺した1行を出さない」（`BOOTING` で写す）、`RebootBackoffMachineTest`「起動の途中と、rebootを受け付けて止まり切る前は、保存を待つ価値がある」（`isSettlingForSave`） |
 | S09×E01 | `MachineSaveGameTests.chunkUnloadSavesTheMachine`、`AsyncSaveGameTests.unloadDuringWriteAdoptsTheReservation`、`KilledOnSaveNoticeTest`「写しの中で殺したブロッキング型の子は、戻すとKILLEDのゾンビで親に数えてあり、受け手の後にコンソールへ1行ずつ出る」 |
