@@ -21,8 +21,8 @@ internal class Blob(val bytes: ByteArray) {
     /** [modelSource] が書いた世代なら、その印。読めなければ `null` */
     val mark: Int? by lazy { read()?.let(::markOf) }
 
-    /** 差分の世代か（読めなければ偽） */
-    val isDelta: Boolean by lazy { read()?.deltaBase != null }
+    /** 差分の基準の世代。差分でないか、読めなければ `null` */
+    val baseGeneration: Long? by lazy { read()?.deltaBase?.generation }
 
     private fun read(): MachineSnapshot? = try {
         DataInputStream(bytes.inputStream()).use { MachineSnapshot.readFrom(it) }
@@ -128,12 +128,14 @@ internal data class CaseNbt(val id: UUID?, val generation: Long, val epoch: Long
  * @property machines 印 → 書いた ID
  * @property discarded 捨てた時間線の印 → 捨てた理由のマス（`docs/design/persistence.md` の「捨てた時間線」）
  * @property nextId 次に振る ID（UUID を決まった並びにする）
+ * @property damaged ディスクの破損で戻せなくなったファイル（壊した世代と、それを基準にする差分。[SaveCrashServer.damage]）
  */
 internal data class Ledger(
     val parents: Map<Int, Int?> = emptyMap(),
     val machines: Map<Int, UUID> = emptyMap(),
     val discarded: Map<Int, String> = emptyMap(),
     val nextId: Long = 1,
+    val damaged: Set<Blob> = emptySet(),
 ) {
     fun discard(marks: Collection<Int>, cell: String): Ledger = copy(discarded = marks.associateWith { cell } + discarded)
 
@@ -169,7 +171,8 @@ internal data class CrashPoint(
     val torn: Boolean = false,
 ) {
     /** 開き直した結果を決めるもの（落ちた事象と、ディスクにない印は入らない） */
-    val key: Any get() = listOf(image, chunks, ledger.discarded.filterKeys { it in image.marks }, windows)
+    val key: Any
+        get() = listOf(image, chunks, ledger.discarded.filterKeys { it in image.marks }, ledger.damaged.intersect(image.entries.values.toSet()), windows)
 
     /** NBT の候補を 1 つずつ選んだ組（チャンクごとに独立） */
     fun choices(): List<CrashPoint> = chunks.entries.fold(listOf(emptyMap<MachineOwner, List<CaseNbt?>>())) { combinations, (owner, history) ->
@@ -312,6 +315,8 @@ internal class RestoreCheck(
     val violations: Map<Invariant, Pair<String, String>>,
     /** 選んだ世代の、冷えた起動の印（`KILLED` 節。なければ `null`） */
     val coldBoot: ColdBootReason? = null,
+    /** 壊れていて飛ばした世代の数（V09・V10） */
+    val skipped: Int = 0,
 )
 
 /** 「新しい起動の直後の窓」のマスの代わりの名前。#1284 の後も残る、許す唯一の後戻り */
@@ -326,6 +331,18 @@ internal enum class Transient {
 
     /** 読み込みが混んでいる（X24。モジュールの読み込みの段の失敗なので、世代は選べている） */
     BUSY,
+}
+
+/** ディスクの破損で壊す世代（[SaveCrashServer.damage]） */
+internal enum class Damage {
+    /** NBT の世代以下で最大の世代の基準（差分でなければ、その世代） */
+    BASE,
+
+    /** NBT の世代以下で最大の世代 */
+    NEWEST,
+
+    /** ディスクにある世代の全部 */
+    ALL,
 }
 
 // ---- 取り出し ----
@@ -406,7 +423,7 @@ internal class SaveCrashServer(
     /** ブロックがなくなって、まだチャンクを保存していない位置（停止のチャンクの保存に含める） */
     private val removedBlocks = HashSet<MachineOwner>()
 
-    private var failure: ((Path) -> Boolean)? = null
+    private var failure: ((StoreChange, Path) -> Boolean)? = null
 
     /** NBT にケースがある位置 */
     val placed: List<MachineOwner> get() = chunks.filterValues { it.first() != null }.keys.toList()
@@ -431,7 +448,7 @@ internal class SaveCrashServer(
     private fun beforeChange(change: StoreChange, path: Path) {
         changes += change
         snap(change, path)
-        if (change == StoreChange.RENAME && failure?.invoke(path) == true) throw IOException("No space left on device")
+        if (failure?.invoke(change, path) == true) throw IOException("No space left on device")
     }
 
     /** 今のディスクを「そこで落ちた」位置として渡す。口から呼ぶときは、これから起きる変更を添える */
@@ -513,18 +530,50 @@ internal class SaveCrashServer(
         machine.last = mark
     }
 
-    /** 書き込みの列の仕事を全部進める。[fail] に当たるファイルは、置き換えに失敗する */
-    fun runJobs(fail: ((Path) -> Boolean)? = null): Unit = event(if (fail == null) "書き込みの仕事" else "書き込みの失敗") {
+    /** 書き込みの列の仕事を全部進める。[fail] に当たる変更は失敗する */
+    fun runJobs(name: String = "書き込みの仕事", fail: ((StoreChange, Path) -> Boolean)? = null): Unit = event(name) {
         failure = fail
         while (jobs.runNext()) snap()
         failure = null
         windows = emptySet()
     }
 
-    /** 世代のファイルの書き込みを失敗させて、列を進める */
-    fun failGenerationWrites(): Unit = runJobs { it.fileName.toString() != OwnerRecord.FILE_NAME }
+    /** 世代のファイルの書き込み（置き換え）を失敗させて、列を進める */
+    fun failGenerationWrites(): Unit = runJobs("書き込みの失敗") { change, path ->
+        change == StoreChange.RENAME && path.fileName.toString() != OwnerRecord.FILE_NAME
+    }
 
-    fun failOwnerWrites(): Unit = runJobs { it.fileName.toString() == OwnerRecord.FILE_NAME }
+    fun failOwnerWrites(): Unit = runJobs("書き込みの失敗") { change, path ->
+        change == StoreChange.RENAME && path.fileName.toString() == OwnerRecord.FILE_NAME
+    }
+
+    /** 削除を失敗させて、列を進める */
+    fun failDeletes(): Unit = runJobs("削除の失敗") { change, _ -> change == StoreChange.DELETE }
+
+    /**
+     * [owner] の NBT が指す台の世代のファイルを、途中で切って壊す（ディスクの破損）。口（[StoreChangeHook]）を通らない変更なので、
+     * 変わるファイルはここで知らせる。壊した世代を基準にする差分も、戻せなくなったものとして台帳に覚える
+     */
+    fun damage(owner: MachineOwner, damage: Damage): Unit = event("世代が壊れる") {
+        val nbt = chunks.getValue(owner).first()
+        val id = nbt?.id ?: return@event
+        val onDisk = DiskImage.of(root).generations(id)
+        val newest = onDisk.keys.lastOrNull { it <= nbt.generation } ?: return@event
+        val targets = when (damage) {
+            Damage.BASE -> listOf(onDisk.getValue(newest).baseGeneration ?: newest)
+            Damage.NEWEST -> listOf(newest)
+            Damage.ALL -> onDisk.keys.toList()
+        }
+        for (generation in targets) {
+            val blob = onDisk[generation] ?: continue
+            val file = store.generationFile(id, generation)
+            snap(StoreChange.WRITE_TEMP, file)
+            val cut = blob.bytes.copyOf(blob.bytes.size / 2)
+            Files.write(file, cut)
+            val dependents = onDisk.values.filter { it.baseGeneration == generation }
+            ledger = ledger.copy(damaged = ledger.damaged + Blob.of(cut) + dependents)
+        }
+    }
 
     /** 完了を受け取る */
     fun receive(): Unit = event("完了の受け取り") {
@@ -709,12 +758,21 @@ internal class SaveCrashServer(
         ledger = ledger.discard(larger, largerCell)
         // 大きい世代は、読む前に消し終える。列挙できなければ何も消さない
         val hasNewer = transient != Transient.LISTING && onDisk.keys.any { it > g }
-        val cleared = !hasNewer || finish(store.discardNewer(id.id, g) { false })
-        val judged = withTransient(transient) { judgeRestore(store, modules, id.id, g) }
+        var cleared = !hasNewer || finish(store.discardNewer(id.id, g) { false })
+        // 大きい世代を消せなければ、候補を 1 つも読まずに冷えた起動にする（X27。`MachineRestore.discardNewer`）
+        val judged = if (cleared) {
+            withTransient(transient) { judgeRestore(store, modules, id.id, g) }
+        } else {
+            RestoreVerdict(null, GenerationVerdict(ColdBootCause.RESTORE_FAILED), emptyMap())
+        }
         val selected = judged.selected
         val verdict = judged.verdict
+        // 壊れていて飛ばした世代は、動き出す前に消し終える。消せなければ、これも X27（`MachineRestore.prepare`）
+        if (verdict.cause == null && transient != Transient.BUSY && judged.skipped.isNotEmpty()) {
+            cleared = finish(store.discardNewer(id.id, selected!!) { false })
+        }
         val mark = selected?.let { onDisk.getValue(it).mark }
-        val cause = verdict.cause ?: ColdBootCause.RESTORE_FAILED.takeIf { transient == Transient.BUSY || !cleared }
+        val cause = if (cleared) verdict.cause ?: ColdBootCause.RESTORE_FAILED.takeIf { transient == Transient.BUSY } else ColdBootCause.RESTORE_FAILED
         val restored = cause == null
 
         val violations = LinkedHashMap<Invariant, Pair<String, String>>()
@@ -725,27 +783,31 @@ internal class SaveCrashServer(
         } else {
             val expected = expectedGeneration(id.id, onDisk, g)
             if (expected != null) {
-                val cell = when (transient) {
-                    Transient.LISTING -> "X06"
-                    Transient.BUSY -> "X24"
-                    Transient.NONE -> if (!cleared) "X27" else if (verdict.cause == ColdBootCause.MODULE_MISSING) "X14" else "V09"
+                val cell = when {
+                    !cleared -> "X27"
+                    transient == Transient.LISTING -> "X06"
+                    transient == Transient.BUSY -> "X24"
+                    verdict.cause == ColdBootCause.MODULE_MISSING -> "X14"
+                    else -> "V09"
                 }
                 violations[Invariant.NO_NEEDLESS_COLD_BOOT] = cell to "冷えた起動にした（$cause）"
             }
         }
-        // 捨てた時間線の世代は、全部消す途中で落ちると、基準を失って壊れて見える。戻してはいけないものなので、数えない
-        val lost = judged.skipped.entries.firstOrNull { (generation, _) -> onDisk.getValue(generation).mark !in before.discarded }
+        // 捨てた時間線の世代は、全部消す途中で落ちると、基準を失って壊れて見える。戻してはいけないものなので、数えない。
+        // わざと壊した世代（[damage]）も、壊れていて当然なので数えない
+        val lost = judged.skipped.entries.firstOrNull { (generation, _) ->
+            val blob = onDisk.getValue(generation)
+            blob.mark !in before.discarded && blob !in before.damaged
+        }
         if (lost != null) {
             violations[Invariant.REFERENCES_EXIST] = "V09" to lost.value
         } else if (verdict.cause == ColdBootCause.MODULE_MISSING) {
             violations[Invariant.REFERENCES_EXIST] = "X14" to verdict.detail
         }
-        val isDelta = selected != null && onDisk.getValue(selected).isDelta
-        onCheck(RestoreCheck(g, selected, restored, isDelta, violations, verdict.coldBoot))
+        val isDelta = selected != null && onDisk.getValue(selected).baseGeneration != null
+        onCheck(RestoreCheck(g, selected, restored, isDelta, violations, verdict.coldBoot, judged.skipped.size))
 
         if (restored) {
-            // 壊れていて飛ばした世代は、動き出す前に消し終える
-            if (judged.skipped.isNotEmpty()) finish(store.discardNewer(id.id, selected!!) { false })
             if (before.discarded[mark] in NEW_RUN_CELLS) ledger = before.undoNewRun(id.id).discard(larger, largerCell)
             ledger = ledger.revive(mark!!)
             case.machine = ModelMachine(mark, modulesOf(store.readGeneration(id.id, selected!!).snapshot).single())

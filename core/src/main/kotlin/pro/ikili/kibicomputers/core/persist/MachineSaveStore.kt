@@ -1657,7 +1657,10 @@ public class MachineSaveStore @JvmOverloads constructor(
      * `owner.bin` とディレクトリ、予約した最大の世代（番号を使い回さないため）は残す。
      *
      * 前の走りの書き込みは、列の前にあるので消す仕事より先に終わり、その完了は、登録が替わっているので最新の世代・基準を進めない。
-     * [submit] と同じく、覚えている持ち主・epoch が [self]・[current] と合わなければ、何もせずに `false`
+     * [submit] と同じく、覚えている持ち主・epoch が [self]・[current] と合わなければ、何もせずに `false`。
+     *
+     * 消せなかった（IO の失敗・列が閉じている）ときは、WARNING を出すだけで新しい走りは止めない。残った前の走りの世代へは戻りうる
+     * （`persistence.md` の「全部消す仕事が失敗したとき」。やり直すのは #1312）
      */
     public fun beginNewRun(current: MachineIdentity, self: MachineOwner): Boolean {
         drainCompleted()

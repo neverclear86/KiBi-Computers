@@ -17,8 +17,13 @@ import java.util.UUID
 import java.util.logging.Level
 import java.util.logging.Logger
 
-/** 名前を付けた、保存の事象の列 */
-internal class CrashSequence(val name: String, val start: CrashPoint = CrashPoint.EMPTY, val run: SaveCrashServer.() -> Unit)
+/**
+ * 名前を付けた、保存の事象の列。
+ *
+ * @property followed この列の写しから、2 回目の列を流すか。捨てた世代がディスクに残る列は流さない（同じ穴が 2 回目の列の名前で出て、
+ *   その行に載せると、同じ名前の本物の後戻りが隠れる）
+ */
+internal class CrashSequence(val name: String, val start: CrashPoint = CrashPoint.EMPTY, val followed: Boolean = true, val run: SaveCrashServer.() -> Unit)
 
 private val A = MachineOwner("minecraft:overworld", 0, 64, 0)
 private val B = MachineOwner("minecraft:overworld", 16, 64, 0)
@@ -146,7 +151,7 @@ class SaveCrashEnumerationTest {
         fun run(first: List<CrashSequence>, second: List<CrashSequence>): Enumeration = apply {
             for (sequence in first) {
                 val starts = crashPoints(sequence.name, sequence.start, sequence.run).flatMap { reopen(sequence.name, it) }
-                for (next in second) {
+                for (next in second.takeIf { sequence.followed }.orEmpty()) {
                     for (start in starts) {
                         if (!secondDone.add(next.name to start.key)) continue
                         for (point in crashPoints("→ ${next.name}", start, next.run)) reopen("→ ${next.name}", point)
@@ -210,6 +215,18 @@ class SaveCrashEnumerationTest {
                 run.any("入れ直し", crashed = true) { it.cell(Invariant.NO_DISCARDED) == WINDOW_CELL },
             "入れ直して、消す仕事が済んだ後に落ちると、冷えた起動になる" to
                 run.any("入れ直し", crashed = true) { !it.restored && it.selected == null && it.g > 0 && it.violations.isEmpty() },
+            "壊れた基準と差分を飛ばして、前の世代に戻す（V09）" to
+                run.any("差分の基準が壊れる", crashed = false) { it.restored && it.skipped == 2 && it.violations.isEmpty() },
+            "飛ばした世代を消す途中で落ちても、前の世代に戻す（V09）" to
+                run.any("差分の基準が壊れる", crashed = true) { it.restored && it.skipped == 1 && it.violations.isEmpty() },
+            "どの落ちた位置から開き直しても、壊れた世代を飛ばす（V09）" to
+                run.any("→ 世代が壊れてから読み込んでアンロードの予約", crashed = false) { it.restored && it.skipped > 0 },
+            "どの世代も壊れていれば、冷えた起動になる（V10）" to
+                run.any("どの世代も壊れる", crashed = false) { !it.restored && it.selected == null && it.skipped > 1 && it.violations.isEmpty() },
+            "全部消す途中で落ちても、また冷えた起動になる（V10）" to
+                run.any("どの世代も壊れる", crashed = true) { !it.restored && it.selected == null && it.skipped == 1 && it.violations.isEmpty() },
+            "遅れた完了で NBT が消した番号を指しても、前の走りに戻らず冷えた起動になる" to
+                run.any("書き込みが残ったまま入れ直し", crashed = true) { !it.restored && it.selected == null && it.g == 2L && it.violations.isEmpty() },
         )
         assertEquals(emptySet<String>(), scenes.filterValues { !it }.keys, "列挙が見つけなかった場面")
     }
@@ -328,7 +345,7 @@ class SaveCrashEnumerationTest {
         /** 列に必ず入っているはずの事象（Issue #1283 の一覧） */
         private val EVENTS = setOf(
             "自動保存", "完了の受け取り", "チャンクの保存", "アンロードの予約", "電源を入れる", "引き取り", "写し", "壊す", "書き込みの失敗", "読み込み",
-            "電源を切る", "再起動を求める", "再起動する", "FULLでなくなる", "FULLに戻る", "掃除", "停止",
+            "電源を切る", "再起動を求める", "再起動する", "FULLでなくなる", "FULLに戻る", "掃除", "停止", "世代が壊れる", "削除の失敗",
         )
 
         private fun failureName(sequence: String, crashed: Boolean, cell: String, invariant: Invariant) =
@@ -346,7 +363,13 @@ class SaveCrashEnumerationTest {
                 rows(
                     Invariant.NO_DISCARDED, back, crashed = true, listOf(WINDOW_CELL),
                     "入れ直し", "再起動", "掃除", "→ 入れ直してアンロードの予約", "再起動を求めてアンロード", "再起動を求めてFULLでなくなる",
+                    "書き込みが残ったまま入れ直し", "入れ直しで前の世代を消せない",
+                    "→ 世代が壊れてから読み込んでアンロードの予約",
                 ),
+            )
+            differAt(
+                "新しい走りの始まりで前の世代を消せないと、そのまま動き出す", 1312,
+                rows(Invariant.NO_DISCARDED, back, crashed = true, listOf("X01"), "入れ直しで前の世代を消せない"),
             )
             differAt(
                 "列挙の失敗で、やり直さずに冷えた起動にする", 1312,
@@ -406,6 +429,41 @@ class SaveCrashEnumerationTest {
                 runJobs()
                 saveToChunk(A)
                 unloadAndWrite(A)
+            },
+            // 前の走りの書き込みが列に残ったまま入れ直す。遅れた完了は、ケースの世代を消した番号に進める
+            CrashSequence("書き込みが残ったまま入れ直し") {
+                start(A)
+                autosave(A)
+                powerOff(A)
+                powerOn(A)
+                runJobs()
+                receive()
+                chunkSave(A)
+                saveToChunk(A)
+            },
+            CrashSequence("入れ直しで前の世代を消せない", followed = false) {
+                start(A)
+                saveToChunk(A)
+                powerOff(A)
+                powerOn(A)
+                failDeletes()
+                saveToChunk(A)
+            },
+            CrashSequence("差分の基準が壊れる") {
+                start(A)
+                saveToChunk(A, full = true)
+                unloadAndWrite(A)
+                damage(A, Damage.BASE)
+                load(A)
+                saveToChunk(A)
+            },
+            CrashSequence("どの世代も壊れる") {
+                start(A)
+                saveToChunk(A, full = true)
+                unloadAndWrite(A)
+                damage(A, Damage.ALL)
+                load(A)
+                saveToChunk(A)
             },
             CrashSequence("切って入れ直さない") {
                 start(A)
@@ -629,6 +687,13 @@ class SaveCrashEnumerationTest {
             },
             second("混雑で冷えた起動の後にアンロードの予約", Transient.BUSY) { unload(it) },
             second("列挙の失敗で冷えた起動の後にアンロードの予約", Transient.LISTING) { unload(it) },
+            // 読み込む前に壊すので、[second] を使わない
+            CrashSequence("世代が壊れてから読み込んでアンロードの予約") {
+                val owners = placed
+                owners.forEach { damage(it, Damage.NEWEST) }
+                owners.forEach { load(it) }
+                for (owner in owners) if (isRunning(owner)) unload(owner)
+            },
         )
     }
 }

@@ -63,13 +63,17 @@ class SaveCrashScenesRestoreTest {
     private class Loaded(val m: Machine, val selected: Long?, val outcome: RestoreOutcome, val cause: ColdBootCause?, val mark: String?)
 
     private inner class World(val h: Harness) {
-        /** 最後に開いた置き場の、書き込みの列（復元の待ちは [load] が進める） */
-        var manual = ManualSaveExecutor()
-            private set
+        /**
+         * 開いた置き場ごとの、書き込みの列。進めるのは渡した置き場の列だけ: 後から開いた置き場の列には、走らせてはいけない仕事
+         * （落ちて書けなかった予約）が残っていることがある
+         */
+        private val executors = HashMap<MachineSaveStore, ManualSaveExecutor>()
+
+        val MachineSaveStore.manual: ManualSaveExecutor get() = executors.getValue(this)
 
         fun openStore(): MachineSaveStore {
-            manual = ManualSaveExecutor()
-            return MachineSaveStore(dir, MachineIdIndex(), "test", manual)
+            val executor = ManualSaveExecutor()
+            return MachineSaveStore(dir, MachineIdIndex(), "test", executor).also { executors[it] = executor }
         }
 
         /** 新しく起動した台（入力を待つ prompt） */
@@ -129,7 +133,7 @@ class SaveCrashScenesRestoreTest {
             assertTrue(m.restore(RestoreRequest(RestoreSource(store, nbt.id, nbt.generation), BootConfig.builder().addBootDisk("none").build(), listener)))
             eventually(60_000, "知らせが来ない") {
                 // 大きい世代を消す仕事を、復元が待つ（#1284）
-                manual.runAll()
+                store.manual.runAll()
                 h.scheduler.tick()
                 outcomes.isNotEmpty()
             }
@@ -235,7 +239,7 @@ class SaveCrashScenesRestoreTest {
         store.changeHook = StoreChangeHook { change, path ->
             if (change == StoreChange.RENAME && path == store.generationFile(nbt.id, 2)) throw IOException("No space left on device")
         }
-        manual.runAll()
+        store.manual.runAll()
         assertFalse(store.pollCompleted().single().succeeded)
         store.index.removeIfOwner(nbt.id, owner)
         val second = load(store, pending.identity)
@@ -249,7 +253,7 @@ class SaveCrashScenesRestoreTest {
         val b = load(store, nbt)
         mark(b.m, "B2")
         val two = store.submit(nbt, owner, capture(b.m), null).identity
-        manual.runAll()
+        store.manual.runAll()
         assertTrue(store.pollCompleted().single().succeeded)
         val three = store.submit(two, owner, capture(b.m), null).identity
         assertEquals(3, three.generation)
@@ -279,7 +283,7 @@ class SaveCrashScenesRestoreTest {
         assertTrue(store.beginNewRun(nbt, owner))
         val b = boot("B2")
         store.submit(nbt, owner, capture(b), null)
-        manual.runAll()
+        store.manual.runAll()
         b.close()
         // 世代 2 は書けたが、チャンクの NBT は 1 のまま落ちた
         val second = load(openStore(), nbt)
@@ -384,13 +388,64 @@ class SaveCrashScenesRestoreTest {
 
     @Test
     fun `大きい世代を消せなければ、今の世代は残して冷えた起動にする`() = world {
-        val nbt = timelineA("A2" to false)
-        val store = openStore()
-        store.changeHook = StoreChangeHook { change, _ -> if (change == StoreChange.DELETE) throw IOException("Permission denied") }
-        val (m, finished) = restore(store, nbt)
-        assertEquals(RestoreOutcome.COLD_BOOT to ColdBootCause.RESTORE_FAILED, finished)
-        assertFalse(m.coldBootDiscardsSaves)
-        assertEquals(listOf(1L, 2L), store.generationsOnDisk(nbt.id))
+        // 候補が壊れていても、読む前にやめるので、全部は捨てない（列挙の模型も同じ）
+        for (brokenCandidate in listOf(false, true)) {
+            val nbt = timelineA("A2" to false)
+            val store = openStore()
+            if (brokenCandidate) store.corrupt(nbt.id, 1) { it.copyOf(it.size / 2) }
+            store.changeHook = StoreChangeHook { change, _ -> if (change == StoreChange.DELETE) throw IOException("Permission denied") }
+            val (m, finished) = restore(store, nbt)
+            assertEquals(RestoreOutcome.COLD_BOOT to ColdBootCause.RESTORE_FAILED, finished, "壊れた候補 $brokenCandidate")
+            assertFalse(m.coldBootDiscardsSaves, "壊れた候補 $brokenCandidate")
+            assertEquals(listOf(1L, 2L), store.generationsOnDisk(nbt.id), "壊れた候補 $brokenCandidate")
+            m.close()
+        }
+    }
+
+    // ---- 消す仕事を待つ間の取り消し ----
+
+    /**
+     * [nbt] の復元が、世代を消す仕事を列に入れて起動用のスレッドを返すまで待ってから止める。遅れて走る仕事は何も消さず、
+     * CANCELLED が 1 回だけ届く
+     */
+    private fun World.stopWhileWaitingForDiscard(store: MachineSaveStore, nbt: MachineIdentity) {
+        val before = store.generationsOnDisk(nbt.id)
+        val outcomes = CopyOnWriteArrayList<Pair<RestoreOutcome, ColdBootCause?>>()
+        val m = h.machine(fuelPerTick = 10_000_000)
+        val listener = RestoreListener { _, outcome, cause -> outcomes += outcome to cause }
+        assertTrue(m.restore(RestoreRequest(RestoreSource(store, nbt.id, nbt.generation), BootConfig.builder().addBootDisk("none").build(), listener)))
+        val boot = h.scheduler.bootExecutor
+        eventually(60_000, "消す仕事を待たない") {
+            h.scheduler.tick()
+            store.manual.size == 1 && boot.activeCount == 0 && boot.queue.isEmpty()
+        }
+        assertTrue(m.isRestoring)
+        m.stop()
+        store.manual.runAll()
+        eventually(10_000, "知らせが来ない") {
+            h.scheduler.tick()
+            outcomes.isNotEmpty() && boot.activeCount == 0 && boot.queue.isEmpty()
+        }
+        repeat(5) { h.scheduler.tick() }
+        assertEquals(listOf(RestoreOutcome.CANCELLED to null), outcomes.toList())
+        assertEquals(before, store.generationsOnDisk(nbt.id), "取り消した後の仕事は何も消さない")
+        assertEquals(MachineState.STOPPED, m.state)
+        assertEquals(0, m.lock.withLockValue { m.kernel.processes.size })
         m.close()
+    }
+
+    @Test
+    fun `大きい世代を消すのを待つ間に止めると、何も消さず、CANCELLEDが1回だけ届く`() = world {
+        val nbt = timelineA("A2" to false)
+        stopWhileWaitingForDiscard(openStore(), nbt)
+    }
+
+    @Test
+    fun `飛ばした壊れた世代を消すのを待つ間に止めると、何も消さず、CANCELLEDが1回だけ届く`() = world {
+        // NBT より大きい世代はないので、仕事は復号の後（前段の終わり）の 1 つだけ
+        val nbt = timelineA("A2" to false).copy(generation = 2)
+        val store = openStore()
+        store.corrupt(nbt.id, 2) { it.copyOf(it.size / 2) }
+        stopWhileWaitingForDiscard(store, nbt)
     }
 }
