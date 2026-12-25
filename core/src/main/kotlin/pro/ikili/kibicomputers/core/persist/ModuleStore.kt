@@ -2,14 +2,11 @@ package pro.ikili.kibicomputers.core.persist
 
 import org.jetbrains.annotations.ApiStatus
 import java.io.IOException
-import java.nio.ByteBuffer
 import java.nio.channels.ClosedByInterruptException
-import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption
-import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
@@ -102,6 +99,10 @@ public class FileModuleStore(private val root: Path) : ModuleStore {
     /** 作った時刻（ミリ秒。これより後に更新されたファイルは掃除しない。#564） */
     private val createdMillis = System.currentTimeMillis()
 
+    /** 置き場のファイルを変える直前に呼ぶ口（#1283。[MachineSaveStore.changeHook] と同じ）。既定は `null`（何もしない）。試験だけが使う */
+    @Volatile
+    internal var changeHook: StoreChangeHook? = null
+
     init {
         // 置き場にあるファイルの名前を集合の種にする（中身は get で確かめる）
         try {
@@ -166,21 +167,18 @@ public class FileModuleStore(private val root: Path) : ModuleStore {
             known += hex
             return true
         }
-        Files.createDirectories(root)
-        val tmp = Files.createTempFile(root, "$hex.", ".tmp")
+        val hook = changeHook
+        StoreFiles.createDirectories(root, hook)
+        val tmp = StoreFiles.createTemp(root, "$hex.", hook)
         try {
-            FileChannel.open(tmp, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING).use { ch ->
-                val buf = ByteBuffer.wrap(bytes)
-                while (buf.hasRemaining()) ch.write(buf)
-                ch.force(true)
-            }
+            StoreFiles.writeTemp(tmp, bytes, hook)
             try {
-                Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                StoreFiles.renameAtomically(tmp, file, hook)
             } catch (e: AtomicMoveNotSupportedException) {
-                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING)
+                StoreFiles.rename(tmp, file, hook)
             }
         } finally {
-            Files.deleteIfExists(tmp)
+            StoreFiles.deleteIfExists(tmp, hook)
         }
         verified += hex
         known += hex
@@ -245,7 +243,7 @@ public class FileModuleStore(private val root: Path) : ModuleStore {
                     val size = Files.size(file)
                     known -= hex
                     verified -= hex
-                    Files.delete(file)
+                    if (!StoreFiles.deleteIfExists(file, changeHook)) throw NoSuchFileException("$file")
                     swept += hex
                     size
                 } catch (e: IOException) {
@@ -269,7 +267,8 @@ public class FileModuleStore(private val root: Path) : ModuleStore {
             Files.newDirectoryStream(root, "*.tmp").use { stream ->
                 for (path in stream) {
                     try {
-                        if (Files.isRegularFile(path) && Files.getLastModifiedTime(path).toMillis() < createdMillis && Files.deleteIfExists(path)) count++
+                        if (!Files.isRegularFile(path) || Files.getLastModifiedTime(path).toMillis() >= createdMillis) continue
+                        if (StoreFiles.deleteIfExists(path, changeHook)) count++
                     } catch (e: IOException) {
                         LOG.log(System.Logger.Level.WARNING, "置き場の一時ファイル $path を消せない: $e")
                     }
