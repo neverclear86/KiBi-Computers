@@ -448,7 +448,7 @@
 | S04×E25（NBT の世代のファイルがある） | ふつうの復元（E21）。V03・V04 | — | — | `MachineSaveStore.restorableGeneration`（選ぶのは `SaveRules.generationToRestore`） |
 | S04×E25（NBT の世代のファイルがない。アンロードで予約を載せた後に落ちたなど） | それより小さい世代のうちディスクにある最大のものから戻す（warn）。なければ `NO_GENERATION` で冷えた起動。V05〜V08 | — | — | 同上（規則 9） |
 | S04×E25（`owner.bin` を書く前に落ちた） | 次の読み込みで同じ claim の判定に戻る | — | — | `MachineSaveStore.claim`（判定は `SaveRules.decideClaim`） |
-| 全状態 × E25（残った `*.tmp`） | このサーバーで初めて書くディレクトリで、書く前に消す（W で） | — | — | `MachineSaveStore.prepareDirectory`（→ `deleteStaleTemps`。`OwnerRecord.kt`）（規則 8） |
+| 全状態 × E25（残った `*.tmp`） | このサーバーで初めて書くディレクトリで、書く前に消す（W で） | — | — | `MachineSaveStore.prepareDirectory`（→ `StoreFiles.deleteStaleTemps`）（規則 8） |
 | S01×E25・S04×E25・S14×E25（`PoweredOn` が古い） | 電源を切った後のチャンクの NBT がディスクに行く前に落ちると、前の値（真）と前の世代に戻る（許す。範囲は[電源を切った記録が届く前の後戻り](#電源を切った記録が届く前の後戻り)） | 前の値 | — | `CaseBlockEntity.loadAdditional` |
 | 全状態 × E25（ディスクの中身） | ディスクはその場で書いたもの、プロセスは世代に戻る（上の「原則」） | — | — | — |
 
@@ -478,7 +478,7 @@
 
 - 表は 3 つに分ける。claim は世代ファイルを見ず、世代の選択は `owner.bin` を見ないので、ID と世代は独立に決まる。冷えた起動の理由は、前の世代を消すかどうかだけを決める。
 - マスの ID は `C`（ID）・`V`（世代）・`X`（冷えた起動の理由）で、**振り直さない**。足すときは末尾に足し、消すときは欠番にする。
-- 各マスに**規則**と、**今のコードとの差**（直す Issue）を並べて書く。差が「なし」でないマスは、まだ規則どおりに動かない。落ちる位置を全部試すテスト（#1283）は、規則を期待値に、差を既知の差に使う。
+- 各マスに**規則**と、**今のコードとの差**（直す Issue）を並べて書く。差が「なし」でないマスは、まだ規則どおりに動かない。落ちる位置を全部試すテスト（`SaveCrashEnumerationTest`。#1283）は、規則を期待値に、差を既知の差に使う。
 - `C`・`V` を足したら `SaveRulesTest` に足す（足し忘れるとこのテストが落ちる）。
 
 根拠は [foundation-review.md](foundation-review.md) の原則 17: 状態を捨てるのは、中身が戻せないと確かめたときと、人が電源を切ったときだけ。戻すのは、NBT の世代以下で読める最大のもの。下の表は、この「NBT の世代」を G（[世代の表](#世代の表)）として当てる。読み込んだ直後はふつう同じ値で、FULL でなくなって戻った台などでは、G は NBT にまだ載っていない予約の世代になる。
@@ -936,6 +936,7 @@ GameTest のサーバーでは自動保存を切っているので、GameTest �
 | --- | --- |
 | S04×E25（NBT の世代のファイルがある） | `MachineRestoreGameTests.restoresARunningComputerOnLoad` |
 | S04×E25（NBT の世代のファイルがない） | `MachineSaveStoreAsyncTest`「NBTの世代がないときは直下の世代に戻し、再起動の後の掃除でも残す」、`MachineRestoreGameTests.restoresTheReservedGenerationBeforeTheCompletionArrives` |
+| 保存の手順のどこかで落ちた（S01・S04 × E25 の全部。2 回続けて落ちる場面も） | `SaveCrashEnumerationTest`「落ちる位置を全部試しても、既知の差のほかに不変条件を破らない」 |
 | S04×E25（`owner.bin` を書く前に落ちた） | `MachineClaimTest`「引き取りのowner_binを書く前に落ちても、次の起動で引き取り直し、原本は古い写しになる」、「KEPTや新しいIDのowner_binを書く前に落ちても、次の起動でまたKEPTになる」 |
 | 全状態 × E25（残った `*.tmp`） | `MachineSaveStoreAsyncTest`「初めて書くディレクトリの残ったtmpを片付け、世代のファイルは消さない」、`MachineSaveStoreTest`「tmpが残っても世代として読まない」 |
 | S01×E25・S04×E25・S14×E25（`PoweredOn` が古い） | `MachineClaimTest`「引き取った後、チャンクの保存の前に落ちたとき（NBTのepochが古く持ち主が自分）はKEPTで直す」（チャンクの NBT が前の値のまま読まれる場面の代表）。`PoweredOn` そのものは E04 の行のテスト |
@@ -970,4 +971,5 @@ GameTest のサーバーでは自動保存を切っているので、GameTest �
 | V01・V02 | E04 の S01 の行、`ColdBootCauseTest` |
 | V03〜V08（選び方） | `SaveRulesTest`。置き場を通すものは `MachineSaveStoreAsyncTest`「NBTの世代がないときは直下の世代に戻し、再起動の後の掃除でも残す」 |
 | V03（FULL に戻った台の G） | `MachineRestoreGameTests.restoresTheDemotionSaveWhenTheChunkIsFullAgain`（完了を受け取った後。新しい ID の台が V02 でなく V03 を通ることも見る）、`restoresTheReservedGenerationBeforeTheCompletionArrives`（受け取る前）、`waitsForTheWriteAndRestoresTheReservedGeneration`（書き込みを待った後） |
+| V03〜V09、X01・X02・X06・X10・X24（落ちた後に、どの世代へ戻るか） | `SaveCrashEnumerationTest`。今のコードとの差は、その既知の差の一覧（マスごと）にある |
 | V09〜V12、X01〜X26 | 冷えた起動になることは E22 の行。消すもの・やり直しは、まだ規則どおりでない（#1284・#1312） |

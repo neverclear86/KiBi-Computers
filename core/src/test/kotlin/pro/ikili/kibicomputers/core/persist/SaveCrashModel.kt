@@ -1,0 +1,694 @@
+package pro.ikili.kibicomputers.core.persist
+
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.attribute.FileTime
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+// 落ちる位置の列挙（SaveCrashEnumerationTest。#1283）の部品: ディスクの写し、時間線の台帳、復元の判定、接続層の手順をまねたサーバー。
+
+/** 中身で比べるバイト列。世代のファイルなら、時間線の印を読める */
+internal class Blob(val bytes: ByteArray) {
+    private val hash = bytes.contentHashCode()
+
+    /** [modelSource] が書いた世代なら、その印。読めなければ `null` */
+    val mark: Int? by lazy { read()?.let(::markOf) }
+
+    /** 差分の世代か（読めなければ偽） */
+    val isDelta: Boolean by lazy { read()?.deltaBase != null }
+
+    private fun read(): MachineSnapshot? = try {
+        DataInputStream(bytes.inputStream()).use { MachineSnapshot.readFrom(it) }
+    } catch (_: IOException) {
+        null
+    }
+
+    override fun equals(other: Any?): Boolean = other is Blob && hash == other.hash && bytes.contentEquals(other.bytes)
+
+    override fun hashCode(): Int = hash
+
+    companion object {
+        private val interned = ConcurrentHashMap<Blob, Blob>()
+
+        /** 同じ中身なら同じもの（同じ世代のファイルを何千回も解釈しない） */
+        fun of(bytes: ByteArray): Blob = Blob(bytes).let { interned.putIfAbsent(it, it) ?: it }
+    }
+}
+
+/**
+ * 置き場（`machines/`・`modules/`）のディスクの写し。[entries] は根からの相対パス → 中身（ディレクトリは `null`）。
+ * モジュールの一時ファイルの乱数の名前は、比べられるようにそろえる
+ */
+internal data class DiskImage(val entries: Map<String, Blob?>) {
+    fun writeTo(root: Path) {
+        // 名前の順なので、親のディレクトリが先に来る
+        for ((name, blob) in entries.toSortedMap()) {
+            val path = root.resolve(name)
+            if (blob == null) Files.createDirectory(path) else Files.write(path, blob.bytes)
+        }
+        age(root)
+    }
+
+    /** [id] の世代 → ファイル（小さい順。tmp は含めない） */
+    fun generations(id: UUID): Map<Long, Blob> = entries.entries.mapNotNull { (name, blob) ->
+        val generation = GENERATION.matchEntire(name)?.takeIf { it.groupValues[1] == id.toString() }?.groupValues?.get(2)?.toLong()
+        if (generation == null || blob == null) null else generation to blob
+    }.sortedBy { it.first }.toMap()
+
+    /** ディスクにある世代の印の全部 */
+    val marks: Set<Int> by lazy { entries.filterKeys(GENERATION::matches).values.mapNotNullTo(HashSet()) { it?.mark } }
+
+    /** 一時ファイル（[target] に置き換えるもの）を書いている途中（前半だけ書けた）の写し */
+    fun torn(target: String): DiskImage? {
+        val prefix = target.removeSuffix(".wasm") + "."
+        val (name, blob) = entries.entries.lastOrNull { it.key.startsWith(prefix) && it.key.endsWith(".tmp") } ?: return null
+        return DiskImage(entries + (name to Blob((blob ?: return null).bytes.copyOf(blob.bytes.size / 2))))
+    }
+
+    /** [next] までに変わった項目のうち、[announced]（口が知らせた変更）でないもの。空でなければ、口を通らない変更があった */
+    fun unannounced(next: DiskImage, announced: Announced?): List<String> {
+        val changed = (entries.keys + next.entries.keys).filter { (it in entries) != (it in next.entries) || entries[it] != next.entries[it] }
+        return changed.filterNot { name ->
+            when (announced?.change) {
+                null -> false
+                // 名前は作るまで決まらないので、知らせるのはディレクトリ
+                StoreChange.CREATE_TEMP -> name.startsWith("${announced.name}/") && name.endsWith(".tmp") && name !in entries
+                // 置き換え元は、置き換え先と同じ中身の一時ファイル
+                StoreChange.RENAME ->
+                    name == announced.name || (name.endsWith(".tmp") && name !in next.entries && entries[name] == next.entries[announced.name])
+                else -> name == announced.name
+            }
+        }
+    }
+
+    companion object {
+        private val GENERATION = Regex("machines/([0-9a-f-]{36})/([0-9]+)\\.bin")
+        private val MODULE_TEMP = Regex("(modules/[0-9a-f]{64})\\.\\d{4,}\\.tmp")
+
+        /** [path] の、写しの中での名前。モジュールの一時ファイルの乱数の部分は、前に落ちたときに残ったものと重ならない番号にする */
+        fun nameOf(root: Path, path: Path): String {
+            val name = root.relativize(path).joinToString("/")
+            val temp = MODULE_TEMP.matchEntire(name)?.groupValues?.get(1) ?: return name
+            return generateSequence(0) { it + 1 }.map { "$temp.$it.tmp" }.first { !Files.exists(root.resolve(it)) }
+        }
+
+        fun of(root: Path): DiskImage {
+            val entries = sortedMapOf<String, Blob?>()
+            Files.walk(root).use { walk ->
+                for (path in walk) {
+                    if (path != root) entries[nameOf(root, path)] = if (Files.isDirectory(path)) null else Blob.of(Files.readAllBytes(path))
+                }
+            }
+            return DiskImage(entries)
+        }
+
+        /** 掃除（`SaveCleanup`・モジュール）が比べる更新時刻を、置き場を開く前のものにそろえる */
+        fun age(root: Path): Unit = Files.walk(root).use { walk -> walk.forEach { Files.setLastModifiedTime(it, FileTime.fromMillis(1000)) } }
+    }
+}
+
+/** 口（[StoreChangeHook]）が知らせた変更。[name] は [DiskImage] の中での名前 */
+internal data class Announced(val change: StoreChange, val name: String)
+
+/** ケースの NBT のうち、保存の規則が見るもの */
+internal data class CaseNbt(val id: UUID?, val generation: Long, val epoch: Long, val poweredOn: Boolean)
+
+/**
+ * 時間線の台帳。写しを取るたびに新しい印を振るので、印 1 つが 1 つの時点を指す。
+ *
+ * @property parents 印 → 続いてきた前の印（新しい起動なら `null`）
+ * @property machines 印 → 書いた ID
+ * @property discarded 捨てた時間線の印 → 捨てた理由のマス（`docs/design/persistence.md` の「捨てた時間線」）
+ * @property nextId 次に振る ID（UUID を決まった並びにする）
+ */
+internal data class Ledger(
+    val parents: Map<Int, Int?> = emptyMap(),
+    val machines: Map<Int, UUID> = emptyMap(),
+    val discarded: Map<Int, String> = emptyMap(),
+    val nextId: Long = 1,
+) {
+    fun discard(marks: Collection<Int>, cell: String): Ledger = copy(discarded = marks.associateWith { cell } + discarded)
+
+    /** [id] の、これまでの時間線を全部捨てる */
+    fun discardMachine(id: UUID, cell: String): Ledger = discard(machines.filterValues { it == id }.keys, cell)
+
+    /** [id] が、新しい走りを始める前（X01・X02）へ戻った。始めたこと自体がなかったことになる */
+    fun undoNewRun(id: UUID): Ledger = copy(discarded = discarded.filterNot { (mark, by) -> by in NEW_RUN_CELLS && machines[mark] == id })
+
+    /** [mark] へ戻った。その台の時間線は、戻った先に続くものになる */
+    fun revive(mark: Int): Ledger = copy(discarded = discarded - generateSequence(mark) { parents[it] }.toSet())
+}
+
+/** 人が新しい走りを始めるマス（電源ボタンと、ゲストの再起動） */
+private val NEW_RUN_CELLS = setOf("X01", "X02")
+
+/**
+ * 「そこで落ちた」時点。
+ *
+ * @property event 落ちた事象
+ * @property chunks 位置 → ディスクの NBT の候補（書いた値、あればその 1 つ前。`null` はケースのないチャンク）
+ * @property windows 「新しい起動の直後の窓」の中の ID（前の世代を消す仕事が、まだ終わっていない）
+ * @property announced この直後に起きる変更（口が知らせたもの。事象や仕事の終わりなら `null`）
+ * @property torn 一時ファイルを書いている途中（口が呼ばれた位置そのものではない）
+ */
+internal data class CrashPoint(
+    val event: String,
+    val image: DiskImage,
+    val chunks: Map<MachineOwner, List<CaseNbt?>>,
+    val ledger: Ledger,
+    val windows: Set<UUID>,
+    val announced: Announced? = null,
+    val torn: Boolean = false,
+) {
+    /** 開き直した結果を決めるもの（落ちた事象と、ディスクにない印は入らない） */
+    val key: Any get() = listOf(image, chunks, ledger.discarded.filterKeys { it in image.marks }, windows)
+
+    /** NBT の候補を 1 つずつ選んだ組（チャンクごとに独立） */
+    fun choices(): List<CrashPoint> = chunks.entries.fold(listOf(emptyMap<MachineOwner, List<CaseNbt?>>())) { combinations, (owner, history) ->
+        combinations.flatMap { chosen -> history.map { chosen + (owner to listOf(it)) } }
+    }.map { copy(chunks = it) }
+
+    companion object {
+        val EMPTY = CrashPoint("", DiskImage(mapOf("machines" to null, "modules" to null)), emptyMap(), Ledger(), emptySet())
+    }
+}
+
+// ---- 保存データ ----
+
+private const val ABI_HEAD = 8
+
+/** 印 [mark] を持つ、小さな写し。モジュール [module] を参照する */
+internal fun modelSource(mark: Int, module: ByteArray, base: DeltaBase?, coldBoot: ColdBootReason): MachineSnapshotSource =
+    object : MachineSnapshotSource {
+        override val deltaBase: DeltaBase? get() = base
+
+        override fun build(id: UUID, generation: Long, modVersion: String): MachineSnapshot {
+            val kernel = ByteBuffer.allocate(Int.SIZE_BYTES).putInt(mark).array()
+            val abi = ByteArrayOutputStream()
+            DataOutputStream(abi).use { out ->
+                out.writeInt(1)
+                out.writeShort(SnapshotSection.ABI_LAYER_P1)
+                out.writeShort(SnapshotSection.P1_LAYER_VERSION)
+                out.write(module)
+            }
+            return MachineSnapshot(
+                id, generation, modVersion,
+                listOf(
+                    SnapshotSection(SnapshotSection.KERNEL, SnapshotSection.KERNEL_VERSION, kernel),
+                    SnapshotSection(SnapshotSection.PROCESS_ABI, SnapshotSection.PROCESS_ABI_VERSION, abi.toByteArray()),
+                ),
+                coldBootCode = coldBoot.code,
+                deltaBase = base,
+            )
+        }
+    }
+
+private fun markOf(snapshot: MachineSnapshot): Int =
+    ByteBuffer.wrap(snapshot.sections.first { it.kind == SnapshotSection.KERNEL }.payload).getInt()
+
+/** [snapshot] の `PROCESS_ABI` 節が指すモジュール（元のハッシュ） */
+private fun modulesOf(snapshot: MachineSnapshot): List<ByteArray> = snapshot.sections.filter { it.kind == SnapshotSection.PROCESS_ABI }
+    .map { it.payload.copyOfRange(ABI_HEAD, ABI_HEAD + 32) }
+
+// ---- 復元の判定 ----
+
+/**
+ * 世代 1 つを戻せるか。[cause] が `null` なら戻せる。
+ *
+ * @property broken 中身が壊れている・基準がない・合わない（V09 で前へ進む理由）
+ */
+internal class GenerationVerdict(
+    val cause: ColdBootCause?,
+    val coldBoot: ColdBootReason? = null,
+    val broken: Boolean = false,
+    val detail: String = "",
+)
+
+/**
+ * [id] の世代 [generation] を戻せるか。`MachineRestore` の順（読む → 冷えた起動の印 → 基準 → モジュール）の写しで、基準の照合は
+ * `SnapshotDecoder.decode` と同じ条件。写しがずれていないことは `SaveCrashScenesRestoreTest` が本物の `Machine.restore` で確かめる
+ */
+internal fun judgeGeneration(store: MachineSaveStore, modules: ModuleStore, id: UUID, generation: Long): GenerationVerdict {
+    fun broken(detail: String) = GenerationVerdict(ColdBootCause.UNREADABLE, broken = true, detail = detail)
+    val snapshot = try {
+        store.readGeneration(id, generation).snapshot
+    } catch (e: IOException) {
+        return broken("世代が読めない")
+    }
+    if (snapshot.requiresColdBoot) return GenerationVerdict(ColdBootCause.KILLED_SECTION, coldBoot = snapshot.coldBootReason)
+    snapshot.deltaBase?.let { ref ->
+        val base = try {
+            store.readGeneration(ref.id, ref.generation)
+        } catch (e: IOException) {
+            return broken("差分の基準がない")
+        }
+        if (base.asDeltaBase() != ref) return broken("差分の基準が合わない")
+        if (base.snapshot.deltaBase != null || base.snapshot.requiresColdBoot) return broken("差分の基準が基準にならない")
+    }
+    if (modulesOf(snapshot).any { modules.get(it) == null }) return GenerationVerdict(ColdBootCause.MODULE_MISSING, detail = "モジュールがない")
+    return GenerationVerdict(null)
+}
+
+/** 今の世代が [g] の台 [id] の復元: 選ぶ世代（なければ `null`）と、それを戻せるか */
+internal fun judgeRestore(store: MachineSaveStore, modules: ModuleStore, id: UUID, g: Long): Pair<Long?, GenerationVerdict> {
+    val selected = store.restorableGeneration(id, g)
+    if (!selected.isPresent) return null to GenerationVerdict(ColdBootCause.NO_GENERATION)
+    return selected.asLong to judgeGeneration(store, modules, id, selected.asLong)
+}
+
+// ---- 不変条件 ----
+
+/** 列挙が確かめる不変条件（#1283） */
+internal enum class Invariant(val title: String) {
+    /** 捨てた時間線に戻らない */
+    NO_DISCARDED("捨てた時間線に戻らない"),
+
+    /** 戻せる世代と基準があれば冷えた起動にしない（中身が壊れている世代からは、前へ進む） */
+    NO_NEEDLESS_COLD_BOOT("戻せるなら冷えた起動にしない"),
+
+    /** 同じ ID を 2 台が持たない */
+    UNIQUE_ID("同じIDを2台が持たない"),
+
+    /** 復元が選ぶ世代の、基準とモジュールがある */
+    REFERENCES_EXIST("基準とモジュールがある"),
+}
+
+/** 復元（か読み込み）1 回の結果。[violations] は、破った不変条件 → 表のマスと、何が起きたか */
+internal class RestoreCheck(
+    /** ケースの今の世代（表の G） */
+    val g: Long,
+    /** 選んだ世代。なければ `null` */
+    val selected: Long?,
+    val restored: Boolean,
+    val selectedIsDelta: Boolean,
+    val violations: Map<Invariant, Pair<String, String>>,
+)
+
+/** 「新しい起動の直後の窓」のマスの代わりの名前。#1284 の後も残る、許す唯一の後戻り */
+internal const val WINDOW_CELL = "新しい起動の直後の窓"
+
+/** 復元のときに差し込む一時的な失敗 */
+internal enum class Transient {
+    NONE,
+
+    /** 世代の列挙が IO で失敗する（X06） */
+    LISTING,
+
+    /** 読み込みが混んでいる（X24。モジュールの読み込みの段の失敗なので、世代は選べている） */
+    BUSY,
+}
+
+// ---- サーバー ----
+
+/**
+ * 接続層（1.21.1 の `CaseBlockEntity`・`ServerMachines`）の保存の手順をまねたサーバー 1 回分。置き場・索引・判定
+ * （`claim`・`adoptsCompletion`・`ColdBootCause.forColdStart`・`restorableGeneration`・掃除）は本物を呼び、ここが持つのは
+ * ケースの印（`identity`・`pendingSave`・`poweredOn`・`lastClaim`）と NBT の履歴、時間線の台帳だけ。
+ * 書き込みの列は溜めて [runJobs] で進める。
+ *
+ * @param start 開くディスク（NBT の候補は 1 つずつに決めてあること）
+ * @param onPoint 落ちる位置ごとに呼ぶ（変更の直前・仕事と事象の終わり）。`null` なら写しを取らない
+ * @param onCheck 読み込み・復元ごとの不変条件の結果
+ * @param sabotage 開いた置き場をわざと壊す（検査器の確かめ用）
+ */
+internal class SaveCrashServer(
+    private val root: Path,
+    start: CrashPoint,
+    private val onPoint: ((CrashPoint) -> Unit)?,
+    private val onCheck: (RestoreCheck) -> Unit,
+    private val sabotage: (MachineSaveStore) -> Unit = {},
+) {
+    /** 動いているマシン。[last] は最後に写した（戻した）印、[module] は実行中のモジュール */
+    private class ModelMachine(var last: Int?, val module: ByteArray) {
+        var rebooting = false
+    }
+
+    private class Case(val owner: MachineOwner) {
+        var identity: MachineIdentity? = null
+        var pendingSave: PendingSave? = null
+        var poweredOn = false
+        var lastClaim: ClaimResult? = null
+        var machine: ModelMachine? = null
+
+        val currentIdentity: MachineIdentity? get() = pendingSave?.identity ?: identity
+
+        fun toNbt() = CaseNbt(identity?.id, identity?.generation ?: 0, identity?.epoch ?: 0, poweredOn)
+    }
+
+    private val cases = LinkedHashMap<MachineOwner, Case>()
+    private val chunks = LinkedHashMap<MachineOwner, List<CaseNbt?>>(start.chunks)
+    private var ledger = start.ledger
+
+    /** 「新しい起動の直後の窓」の中の ID。[reopenedInWindow] は、窓の中で落ちて開き直し、まだ復元していないもの */
+    private var windows = emptySet<UUID>()
+    private var reopenedInWindow = start.windows
+    private var event = "開く"
+
+    private lateinit var jobs: ManualSaveExecutor
+    private lateinit var index: MachineIdIndex
+    private lateinit var store: MachineSaveStore
+    private lateinit var modules: FileModuleStore
+
+    /** 起きた事象の名前・口が呼ばれた変更の種類・claim の判定（列挙が空振りしていないかを確かめる） */
+    val events = LinkedHashSet<String>()
+    val changes = HashSet<StoreChange>()
+    val claims = HashSet<ClaimResult>()
+
+    private var failure: ((Path) -> Boolean)? = null
+
+    /** NBT にケースがある位置 */
+    val placed: List<MachineOwner> get() = chunks.filterValues { it.first() != null }.keys.toList()
+
+    init {
+        start.image.writeTo(root)
+        open()
+    }
+
+    private fun open() {
+        jobs = ManualSaveExecutor()
+        index = MachineIdIndex()
+        store = MachineSaveStore(root.resolve("machines"), index, "test", jobs)
+        store.uuidSource = { UUID(1, ledger.nextId).also { ledger = ledger.copy(nextId = ledger.nextId + 1) } }
+        modules = FileModuleStore(root.resolve("modules"))
+        val hook = StoreChangeHook(::beforeChange)
+        store.changeHook = hook
+        modules.changeHook = hook
+        sabotage(store)
+    }
+
+    private fun beforeChange(change: StoreChange, path: Path) {
+        changes += change
+        snap(change, path)
+        if (change == StoreChange.RENAME && failure?.invoke(path) == true) throw IOException("No space left on device")
+    }
+
+    /** 今のディスクを「そこで落ちた」位置として渡す。口から呼ぶときは、これから起きる変更を添える */
+    private fun snap(change: StoreChange? = null, path: Path? = null) {
+        val sink = onPoint ?: return
+        val announced = if (change != null && path != null) Announced(change, DiskImage.nameOf(root, path)) else null
+        val point = CrashPoint(event, DiskImage.of(root), LinkedHashMap(chunks), ledger, windows + reopenedInWindow, announced)
+        // 置き換えの直前なら、その一時ファイルを書いている途中で落ちた位置も渡す
+        if (change == StoreChange.RENAME) point.image.torn(announced!!.name)?.let { sink(point.copy(image = it, torn = true)) }
+        sink(point)
+    }
+
+    private inline fun event(name: String, body: () -> Unit) {
+        event = name
+        events += name
+        body()
+        snap()
+    }
+
+    private fun caseAt(owner: MachineOwner): Case = checkNotNull(cases[owner]) { "$owner に読み込んだケースがない" }
+
+    fun isRunning(owner: MachineOwner): Boolean = cases[owner]?.machine != null
+
+    // ---- 事象 ----
+
+    fun place(owner: MachineOwner): Unit = event("置く") { cases[owner] = Case(owner) }
+
+    /** 電源ボタンで入れる（X01） */
+    fun powerOn(owner: MachineOwner): Unit = event("電源を入れる") {
+        val case = caseAt(owner)
+        case.poweredOn = true
+        startRun(case, "X01")
+    }
+
+    fun powerOff(owner: MachineOwner): Unit = event("電源を切る") {
+        val case = caseAt(owner)
+        case.poweredOn = false
+        case.machine = null
+    }
+
+    /** ゲストが再起動を求める（新しい走りはまだ始まらない） */
+    fun requestReboot(owner: MachineOwner): Unit = event("再起動を求める") { caseAt(owner).machine!!.rebooting = true }
+
+    /** 求められた再起動で起動する（X02） */
+    fun reboot(owner: MachineOwner): Unit = event("再起動する") { startRun(caseAt(owner), "X02") }
+
+    /** 新しい走りを始める。[cell] があれば、人が捨てた走り: それまでの時間線を捨て、前の世代を消す仕事が終わるまでを「窓」にする */
+    private fun startRun(case: Case, cell: String?) {
+        val id = case.currentIdentity?.id
+        if (cell != null && id != null && id in ledger.machines.values) {
+            ledger = ledger.discardMachine(id, cell)
+            windows = windows + id
+        }
+        // 走りごとに別のモジュールを使う（前の走りのモジュールは、その世代が消えたら掃除の対象になる）
+        val bytes = "module-${ledger.machines.size}-${case.owner.x}".toByteArray()
+        val hash = ModuleStore.sha256(bytes)
+        check(modules.put(hash, bytes)) { "モジュールを置けない" }
+        case.machine = ModelMachine(null, hash)
+    }
+
+    /** 自動保存の取り出しと予約。[full] なら、基準があっても全体の写しにする */
+    fun autosave(owner: MachineOwner, full: Boolean = false): Unit = event("自動保存") { submit(caseAt(owner), full) }
+
+    private fun submit(case: Case, full: Boolean = false) {
+        val machine = case.machine ?: return
+        // 前の世代を消す仕事が終わってから書くのと、窓の中で書くのを混ぜない（窓の終わりは列が空になったときにしか分からない）
+        check(case.currentIdentity?.id !in windows) { "新しい走りを始めたら、保存の前に書き込みの仕事を進める" }
+        val mark = ledger.parents.size + 1
+        val coldBoot = if (machine.rebooting) ColdBootReason.REBOOT_PENDING else ColdBootReason.NONE
+        val capturer = SnapshotCapturer { base, _ -> CaptureAttempt.Captured(modelSource(mark, machine.module, base.takeUnless { full }, coldBoot)) }
+        val pending = store.captureAndSubmit(case.currentIdentity, case.owner, capturer, case)!!.pending
+        case.pendingSave = pending
+        ledger = ledger.copy(parents = ledger.parents + (mark to machine.last), machines = ledger.machines + (mark to pending.identity.id))
+        machine.last = mark
+    }
+
+    /** 書き込みの列の仕事を全部進める。[fail] に当たるファイルは、置き換えに失敗する */
+    fun runJobs(fail: ((Path) -> Boolean)? = null): Unit = event(if (fail == null) "書き込みの仕事" else "書き込みの失敗") {
+        failure = fail
+        while (jobs.runNext()) snap()
+        failure = null
+        windows = emptySet()
+    }
+
+    /** 世代のファイルの書き込みを失敗させて、列を進める */
+    fun failGenerationWrites(): Unit = runJobs { it.fileName.toString() != OwnerRecord.FILE_NAME }
+
+    fun failOwnerWrites(): Unit = runJobs { it.fileName.toString() == OwnerRecord.FILE_NAME }
+
+    /** 完了を受け取る */
+    fun receive(): Unit = event("完了の受け取り") {
+        for (completion in store.pollCompleted()) {
+            val case = completion.pending.tag as Case
+            completion.result?.let { if (adoptsCompletion(case.identity, case.currentIdentity, it.identity)) case.identity = it.identity }
+            if (case.pendingSave === completion.pending) case.pendingSave = null
+        }
+    }
+
+    /** チャンクを保存する: 印を付けて（`ChunkDataEvent.Save`）から、NBT がディスクに行く */
+    fun chunkSave(owner: MachineOwner): Unit = event("チャンクの保存") { saveChunk(owner) }
+
+    private fun saveChunk(owner: MachineOwner) {
+        val nbt = cases[owner]?.toNbt()
+        if (nbt?.id != null) store.markChunkGeneration(nbt.id, nbt.generation, owner)
+        chunks[owner] = listOf(nbt) + chunks[owner].orEmpty().ifEmpty { listOf(null) }.take(1)
+    }
+
+    /** アンロード: 取り出して予約 → 予約の世代を NBT に載せる → チャンクの保存。書き終わりは待たない（ADR 0084 の規則 4） */
+    fun unload(owner: MachineOwner) {
+        event("アンロードの予約") {
+            val case = caseAt(owner)
+            submit(case)
+            case.pendingSave?.let { case.identity = it.identity }
+        }
+        event("アンロードのチャンクの保存") { saveChunk(owner) }
+        event("アンロード") { leave(caseAt(owner)) }
+    }
+
+    private fun leave(case: Case) {
+        case.currentIdentity?.let { index.removeIfOwner(it.id, case.owner) }
+        cases.remove(case.owner)
+    }
+
+    /** ディスクの NBT から読み込む。電源が入っていれば復元する */
+    fun load(owner: MachineOwner, transient: Transient = Transient.NONE): Unit = event("読み込み") {
+        val nbt = checkNotNull(chunks.getValue(owner).first())
+        enter(owner, nbt, transient)
+    }
+
+    private fun enter(owner: MachineOwner, nbt: CaseNbt, transient: Transient = Transient.NONE) {
+        val case = Case(owner)
+        cases[owner] = case
+        if (nbt.id != null) {
+            val claim = store.claim(nbt.id.toString(), nbt.generation, nbt.epoch, owner)
+            case.identity = claim.identity
+            case.lastClaim = claim.result
+            claims += claim.result
+        }
+        case.poweredOn = nbt.poweredOn
+        val id = case.currentIdentity?.id
+        if (id != null && cases.values.count { it.currentIdentity?.id == id } > 1) {
+            onCheck(RestoreCheck(0, null, false, false, mapOf(Invariant.UNIQUE_ID to ("C03" to "$id を 2 台が持つ"))))
+        }
+        if (case.poweredOn) restore(case, transient)
+    }
+
+    /** FULL でなくなった: 取り出して予約し、マシンを外す。NBT には載せない（規則 5） */
+    fun demote(owner: MachineOwner): Unit = event("FULLでなくなる") {
+        val case = caseAt(owner)
+        submit(case)
+        case.machine = null
+    }
+
+    /** FULL に戻った: claim は呼び直さず、今の ID から復元する */
+    fun promote(owner: MachineOwner): Unit = event("FULLに戻る") { restore(caseAt(owner), Transient.NONE) }
+
+    /** プレイヤーが壊す */
+    fun breakBlock(owner: MachineOwner): Unit = event("壊す") {
+        val case = caseAt(owner)
+        case.currentIdentity?.let { store.delete(it.id) }
+        leave(case)
+    }
+
+    /** ブロックが NBT ごと [to] へ動く（E17。取り出さずに外し、動いた先が引き取る） */
+    fun carry(from: MachineOwner, to: MachineOwner): Unit = event("引き取り") {
+        val case = caseAt(from)
+        leave(case)
+        enter(to, case.toNbt())
+    }
+
+    /** [from] の NBT を写したブロックを [to] に置く */
+    fun paste(from: MachineOwner, to: MachineOwner): Unit = event("写し") { enter(to, checkNotNull(cases[from]?.toNbt() ?: chunks.getValue(from).first())) }
+
+    /** ほかの MOD などがブロックを消した（保存データは残り、掃除が拾う） */
+    fun vanish(owner: MachineOwner): Unit = event("ブロックだけ消える") { leave(caseAt(owner)) }
+
+    /** わざと壊す: 読み込んだ台を索引が忘れる */
+    fun forgetIndex(owner: MachineOwner): Unit = index.removeIfOwner(caseAt(owner).currentIdentity!!.id, owner)
+
+    /** 掃除（ADR 0564）を最後まで進める */
+    fun cleanUp(): Unit = event("掃除") {
+        val probe = MachineReferenceProbe { _, owner, answer ->
+            answer.accept(if (chunks[owner]?.first() != null) MachineReference.PRESENT else MachineReference.ABSENT)
+        }
+        val cleanup = SaveCleanup(store, modules, probe) { CLEANUP_NOW }
+        var ticks = 0
+        while (!cleanup.finished) {
+            check(++ticks < 1_000) { "掃除が終わらない" }
+            cleanup.tick()
+            while (jobs.runNext()) snap()
+        }
+        store.pollCompleted()
+    }
+
+    /** サーバーを正しく止めて開き直す。読み込みはしない */
+    fun restart() {
+        for (owner in cases.keys.toList()) autosave(owner)
+        event("停止") {
+            while (jobs.runNext()) snap()
+        }
+        receive()
+        for (owner in (cases.keys + chunks.keys).toList()) chunkSave(owner)
+        runJobs()
+        cases.clear()
+        chunks.replaceAll { _, history -> history.take(1) }
+        DiskImage.age(root)
+        open()
+    }
+
+    // ---- 復元 ----
+
+    /** 復元の順番が来た（`CaseBlockEntity.startRestore`）。G は [Case.currentIdentity] の世代 */
+    private fun restore(case: Case, transient: Transient) {
+        val id = case.currentIdentity
+        // その ID の書き込みの仕事が終わるまで、順番は来ない（#1273）
+        while (id != null && !store.awaitRestorable(id.id, 0)) {
+            check(jobs.runNext())
+            snap()
+        }
+        if (ColdBootCause.forColdStart(true, id != null, case.lastClaim?.isNewId == true && id?.generation == 0L) != null) {
+            startRun(case, null)
+            return
+        }
+        id!!
+        val g = id.generation
+        val onDisk = DiskImage.of(root).generations(id.id)
+        // その ID の仕事は終わったので、このサーバーで始めた走りの窓は閉じている。残るのは、窓の中で落ちて開き直したときだけで、
+        // 新しい走りを始めたことはどこにも残っていないので、前の走りがその台の時間線に戻る
+        windows = windows - id.id
+        val inWindow = id.id in reopenedInWindow
+        reopenedInWindow = reopenedInWindow - id.id
+        val before = ledger
+        if (inWindow) ledger = ledger.undoNewRun(id.id)
+        val larger = onDisk.filterKeys { it > g }.values.mapNotNull { it.mark }
+        val largerCell = when {
+            transient == Transient.LISTING -> "X06"
+            g in onDisk -> "V04"
+            onDisk.keys.any { it < g } -> "V06"
+            else -> "V07"
+        }
+        ledger = ledger.discard(larger, largerCell)
+        val (selected, verdict) = withTransient(transient) { judgeRestore(store, modules, id.id, g) }
+        val mark = selected?.let { onDisk.getValue(it).mark }
+        val cause = verdict.cause ?: ColdBootCause.RESTORE_FAILED.takeIf { transient == Transient.BUSY }
+        val restored = cause == null
+
+        val violations = LinkedHashMap<Invariant, Pair<String, String>>()
+        if (restored) {
+            before.discarded[mark]?.let { cell ->
+                violations[Invariant.NO_DISCARDED] = (if (inWindow && cell in NEW_RUN_CELLS) WINDOW_CELL else cell) to "捨てた世代に戻した"
+            }
+        } else {
+            val expected = expectedGeneration(id.id, onDisk, g)
+            if (expected != null) {
+                val cell = when (transient) {
+                    Transient.LISTING -> "X06"
+                    Transient.BUSY -> "X24"
+                    Transient.NONE -> if (verdict.cause == ColdBootCause.MODULE_MISSING) "X14" else "V09"
+                }
+                violations[Invariant.NO_NEEDLESS_COLD_BOOT] = cell to "冷えた起動にした（$cause）"
+            }
+        }
+        if (verdict.broken || verdict.cause == ColdBootCause.MODULE_MISSING) {
+            violations[Invariant.REFERENCES_EXIST] = (if (verdict.broken) "V09" else "X14") to verdict.detail
+        }
+        onCheck(RestoreCheck(g, selected, restored, selected != null && onDisk.getValue(selected).isDelta, violations))
+
+        if (restored) {
+            if (before.discarded[mark] in NEW_RUN_CELLS) ledger = before.undoNewRun(id.id).discard(larger, largerCell)
+            ledger = ledger.revive(mark!!)
+            case.machine = ModelMachine(mark, modulesOf(store.readGeneration(id.id, selected).snapshot).single())
+            return
+        }
+        // 冷えた起動。再起動の途中の写し（X10）と、中身が全部戻せないと確かめた世代（V10）は、捨てた時間線になる
+        if (verdict.coldBoot == ColdBootReason.REBOOT_PENDING) ledger = ledger.discardMachine(id.id, "X10")
+        if (verdict.broken && violations[Invariant.NO_NEEDLESS_COLD_BOOT] == null) ledger = ledger.discardMachine(id.id, "V10")
+        startRun(case, null)
+    }
+
+    private fun <T> withTransient(transient: Transient, body: () -> T): T {
+        val lister = store.generationLister
+        if (transient == Transient.LISTING) store.generationLister = { throw IOException("Input/output error") }
+        return try {
+            body()
+        } finally {
+            store.generationLister = lister
+        }
+    }
+
+    /**
+     * 規則（V03〜V09）が戻す世代: G 以下を大きい順に見て、中身が壊れているものだけ前へ進む。戻せる世代がない・捨てた時間線のものなら `null`。
+     * 読めるがほかの理由で戻せない（V12）なら、前へ進まずに `null`
+     */
+    private fun expectedGeneration(id: UUID, onDisk: Map<Long, Blob>, g: Long): Long? {
+        for (generation in onDisk.keys.filter { it <= g }.sortedDescending()) {
+            val verdict = judgeGeneration(store, modules, id, generation)
+            if (verdict.broken) continue
+            return generation.takeIf { verdict.cause == null && onDisk.getValue(it).mark !in ledger.discarded }
+        }
+        return null
+    }
+
+    private companion object {
+        const val CLEANUP_NOW = 100L * 24 * 60 * 60 * 1000
+    }
+}

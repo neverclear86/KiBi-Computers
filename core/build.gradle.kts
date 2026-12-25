@@ -151,6 +151,8 @@ val heavyTestClassSeconds = mapOf(
     // #1202 で足したクラス。これも CI の測定がまだなく、手元の Windows で、触ったほかのクラスと一緒に回した秒数
     "wasi.p1.WasiTestsuiteRustTest" to 18,
     "wasi.p1.WasiTestsuiteTest" to 5,
+    // #1283 で足したクラス。これも手元の Windows で単独で回した秒数
+    "persist.SaveCrashEnumerationTest" to 13,
 ).mapKeys { "pro.ikili.kibicomputers.core.${it.key}" }
 
 // -Pkibi.test.shard=k/N（1 ≤ k ≤ N）。書式の誤りは構成の段階で落とす（黙って全部や 0 件を回さない）
