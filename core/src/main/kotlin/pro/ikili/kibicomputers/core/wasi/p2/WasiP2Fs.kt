@@ -1,9 +1,11 @@
 package pro.ikili.kibicomputers.core.wasi.p2
 
 import pro.ikili.kibicomputers.core.kernel.fd.FdTable
+import pro.ikili.kibicomputers.core.kernel.fd.FdTarget
 import pro.ikili.kibicomputers.core.kernel.fd.descriptorFileType
 import pro.ikili.kibicomputers.core.kernel.obj.HandleEntry
 import pro.ikili.kibicomputers.core.kernel.obj.HandleRights
+import pro.ikili.kibicomputers.core.kernel.obj.KernelObject
 import pro.ikili.kibicomputers.core.kernel.process.ProcessContext
 import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.vfs.FileStat
@@ -35,6 +37,8 @@ import pro.ikili.kibicomputers.core.wasi.p2.P2.body
  * - 開くのは `FdTable.openObject` を通す（`/dev/tty`・`/dev/device/<address>` の差し替えは p1 と同じ口。ADR 0054）
  * - シンボリックリンク・ハードリンクはない（ADR 0051）: `symlink-at`・`link-at` は `unsupported`、`readlink-at` は `invalid`。
  *   `path-flags` の `symlink-follow` は受けて無視する
+ * - descriptor そのものへの操作（`read`・`write`・`set-size`・`set-times`・`advise`・`sync`・`read-directory`）の対象の検査は、p1 の `fd_*` と
+ *   共有の [FdTarget]（ファイル以外の descriptor のエラーは操作ごとに違う。#1220）
  * - descriptor の `read`・`write` と、`read-via-stream` などの stream は、自分の位置で読み書きする（`OpenFile.position` は使わない）
  */
 internal object WasiP2Fs {
@@ -118,7 +122,7 @@ internal object WasiP2Fs {
             "[method]descriptor.write-via-stream" to fs(HostCost.CALL) { ctx, a -> stream(ctx, a[0], input = false, offset = P2.u64(a[1]), append = false) },
             "[method]descriptor.append-via-stream" to fs(HostCost.CALL) { ctx, a -> stream(ctx, a[0], input = false, offset = 0, append = true) },
             "[method]descriptor.advise" to fs(HostCost.CALL) { ctx, a ->
-                file(ctx, a[0])
+                unlocked(ctx, a[0]) { _, obj -> FdTarget.seekable(obj) }
                 null
             },
             "[method]descriptor.sync-data" to fs(HostCost.CALL) { ctx, a -> sync(ctx, a[0]) },
@@ -129,34 +133,38 @@ internal object WasiP2Fs {
                 typeOf(ctx.withKernelLock { descriptorFileType(ctx.kernel.objects[e.objectId]) })
             },
             "[method]descriptor.set-size" to fs(HostCost.CALL) { ctx, a ->
-                ctx.vfs.setSize(file(ctx, a[0]), P2.u64(a[1]))
+                unlocked(ctx, a[0]) { entry, obj -> ctx.vfs.setSize(FdTarget.resizable(entry, obj), P2.u64(a[1])) }
                 null
             },
             "[method]descriptor.set-times" to fs(HostCost.CALL) { ctx, a ->
-                ctx.vfs.setTimes(openFile(ctx, a[0]), timestamp(ctx, a[1]), timestamp(ctx, a[2]))
+                // 時刻の誤りは、対象の検査より先（p1 の fd_filestat_set_times と同じ順）
+                val accessed = timestamp(ctx, a[1])
+                val modified = timestamp(ctx, a[2])
+                unlocked(ctx, a[0]) { _, obj -> ctx.vfs.setTimes(FdTarget.timestamped(obj), accessed, modified) }
                 null
             },
             "[method]descriptor.read" to fs(HostCost.CALL) { ctx, a ->
-                val f = file(ctx, a[0])
+                val f = unlocked(ctx, a[0]) { entry, obj -> FdTarget.positioned(entry, obj, HandleRights.READ) }
                 val n = minOf(P2.u64(a[1]), P2.MAX_IO.toLong()).toInt()
                 ctx.hostWork.add(HostFuel.bytes(n))
                 val buf = ByteArray(n)
-                val got = if (n == 0) 0 else ctx.vfs.pread(f, P2.u64(a[2]), buf, 0, n)
+                val got = ctx.vfs.pread(f, P2.u64(a[2]), buf, 0, n)
                 CanonValue.Fields(listOf(CanonValue.Bytes(if (got == n) buf else buf.copyOf(got)), CanonValue.Bool(n > 0 && got == 0)))
             },
             "[method]descriptor.write" to fs(HostCost.CALL) { ctx, a ->
-                val f = file(ctx, a[0])
+                val f = unlocked(ctx, a[0]) { entry, obj -> FdTarget.positioned(entry, obj, HandleRights.WRITE) }
                 val data = (a[1] as CanonValue.Bytes).bytes
                 // 1 回に 64 KiB までの部分の書き（書けた数を返す関数。#1268）
                 val len = minOf(data.size, P2.MAX_IO)
                 ctx.hostWork.add(HostFuel.bytes(len))
-                CanonValue.I64(if (len == 0) 0 else ctx.vfs.pwrite(f, P2.u64(a[2]), data, 0, len).toLong())
+                CanonValue.I64(ctx.vfs.pwrite(f, P2.u64(a[2]), data, 0, len).toLong())
             },
             "[method]descriptor.read-directory" to fs(HostCost.CALL) { ctx, a ->
                 // 中身は持たない（ストリームは開いたディレクトリの参照だけ持ち、読むたびに読み直す）
                 ctx.withKernelLock {
-                    directoryLocked(ctx, a[0])
-                    val id = P2.entryLocked<DescriptorEntry>(ctx, a[0]).objectId
+                    val (entry, obj) = targetLocked(ctx, a[0])
+                    FdTarget.directory(obj)
+                    val id = entry.objectId
                     ctx.kernel.objects.retain(id)
                     try {
                         P2.ownLocked(ctx, DirectoryStreamEntry(id))
@@ -287,29 +295,32 @@ internal object WasiP2Fs {
         return if (obj is OpenFile) ctx.vfs.stat(obj) else FileStat(0, descriptorFileType(obj))
     }
 
-    /** descriptor [self] が指す [OpenFile]（差し替えた `/dev` のものは `bad-descriptor`） */
-    private fun openFile(ctx: ProcessContext, self: CanonValue): OpenFile = ctx.withKernelLock {
-        val e = P2.entryLocked<DescriptorEntry>(ctx, self)
-        ctx.kernel.objects[e.objectId] as? OpenFile ?: fsError(Errno.BADF)
+    /** descriptor [self] のハンドルのエントリと、それが指すオブジェクト（カーネルロックの中。オブジェクトがなければ `bad-descriptor`） */
+    private fun targetLocked(ctx: ProcessContext, self: CanonValue): Pair<HandleEntry, KernelObject> {
+        val handle = P2.entryLocked<DescriptorEntry>(ctx, self).handle
+        return handle to (ctx.kernel.objects[handle.objectId] ?: fsError(Errno.BADF))
+    }
+
+    /**
+     * カーネルロックの中で descriptor [self] のエントリとオブジェクトを取り出し、ロックの外で [block] を実行する
+     * （VFS の操作。ADR 0052。p1 の `WasiP1Fd.unlocked` と同じ形）。種類と権利は [FdTarget] で確かめる
+     */
+    private inline fun <T> unlocked(ctx: ProcessContext, self: CanonValue, block: (HandleEntry, KernelObject) -> T): T {
+        val (entry, obj) = ctx.withKernelLock { targetLocked(ctx, self) }
+        return block(entry, obj)
     }
 
     /** `descriptor.sync`・`sync-data`。ホストの fsync をしたときだけ重い燃料を足すのは、p1 の `fd_sync` と共有（[WasiP1Fd.sync]） */
     private fun sync(ctx: ProcessContext, self: CanonValue): CanonValue? {
-        WasiP1Fd.sync(ctx, openFile(ctx, self))
+        unlocked(ctx, self) { _, obj -> WasiP1Fd.sync(ctx, FdTarget.syncable(obj)) }
         return null
     }
 
-    /** descriptor [self] が指す普通のファイル（ディレクトリは `is-directory`） */
-    private fun file(ctx: ProcessContext, self: CanonValue): OpenFile = openFile(ctx, self).also { if (it.isDirectory) fsError(Errno.ISDIR) }
-
-    /** descriptor [self] が指すディレクトリ（ほかは `not-directory`） */
-    private fun directory(ctx: ProcessContext, self: CanonValue): OpenFile = ctx.withKernelLock { directoryLocked(ctx, self) }
-
-    private fun directoryLocked(ctx: ProcessContext, self: CanonValue): OpenFile {
-        val e = P2.entryLocked<DescriptorEntry>(ctx, self)
-        val obj = ctx.kernel.objects[e.objectId]
+    /** パスの基点の descriptor [self] が指すディレクトリ（ファイル以外も `not-directory`。p1 の `path_*` の基点と同じ） */
+    private fun directory(ctx: ProcessContext, self: CanonValue): OpenFile = ctx.withKernelLock {
+        val (_, obj) = targetLocked(ctx, self)
         if (obj !is OpenFile || !obj.isDirectory) fsError(Errno.NOTDIR)
-        return obj
+        obj
     }
 
     /** 基点 [self] から [path] を辿る（基点の解決はカーネルロックの中。辿り方は p1 と共有の [PathTarget.resolve]。#1216） */
