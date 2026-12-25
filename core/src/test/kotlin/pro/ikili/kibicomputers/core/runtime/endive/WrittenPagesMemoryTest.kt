@@ -764,18 +764,18 @@ class WrittenPagesMemoryTest {
 
     @Test
     fun `import したメモリの同じ区画に2つ目のインスタンスがデータを置いても、1つ目のデータが残る`() {
-        // #1265: Endive は、メモリを import したインスタンスごとに initialize を呼ぶ（データがなくても空の並びで呼ぶ）
+        // #1265: Endive は、メモリを import したインスタンスごとに、渡した包み（#1346）の initialize を呼ぶ（データがなくても空の並びで呼ぶ）
         val budget = Budget(Long.MAX_VALUE)
         val m = WrittenPagesMemory(MemoryLimits(1, 1), budget)
         m.initialize(emptyInstance(), arrayOf(activeData(0, "A".toByteArray()), activeData(chunk, "C".toByteArray())))
         assertEquals(2, m.romChunks)
-        m.initialize(emptyInstance(), arrayOf(activeData(16, "B".toByteArray()), activeData(2 * chunk, "D".toByteArray())))
+        ImportedMemory(m).initialize(emptyInstance(), arrayOf(activeData(16, "B".toByteArray()), activeData(2 * chunk, "D".toByteArray())))
         assertEquals(3, m.romChunks, "既にある区画は数え直さず、新しい区画だけを足す")
-        m.initialize(emptyInstance(), emptyArray())
+        ImportedMemory(m).initialize(emptyInstance(), emptyArray())
         assertEquals(3, m.romChunks, "データのないインスタンスで 0 に戻さない")
         for ((addr, c) in listOf(0 to 'A', 16 to 'B', chunk to 'C', 2 * chunk to 'D')) assertEquals(c, m.read(addr).toInt().toChar(), "番地 $addr")
         // 後のインスタンスの 0 は、前のインスタンスのデータを消す（後のものが勝つ。#413 と同じ）
-        m.initialize(emptyInstance(), arrayOf(activeData(0, ByteArray(1))))
+        ImportedMemory(m).initialize(emptyInstance(), arrayOf(activeData(0, ByteArray(1))))
         assertEquals(0, m.read(0).toInt())
         assertEquals('B', m.read(16).toInt().toChar())
         assertEquals(0 to 0, m.chunkCounts(), "初期データの区画は、保存する区画（書き換えた区画）に入らない")
@@ -796,16 +796,17 @@ class WrittenPagesMemoryTest {
                 val m = WrittenPagesMemory(MemoryLimits(1, 1), budget)
                 if (existing) m.initialize(emptyInstance(), arrayOf(activeData(0, "A".toByteArray())))
                 assertEquals(before, budget.used)
+                val target = if (existing) ImportedMemory(m) else m
                 val segments = arrayOf<DataSegment>(
                     activeData(16, "B".toByteArray()),
                     activeData(chunk, "C".toByteArray()),
                     activeData(lastOffset, "DE".toByteArray()),
                 )
                 if (budget === refused) {
-                    val e = assertThrows<MemoryLimitFailure> { m.initialize(emptyInstance(), segments) }
+                    val e = assertThrows<MemoryLimitFailure> { target.initialize(emptyInstance(), segments) }
                     assertTrue("RAM が足りない" in e.message!!, e.message)
                 } else {
-                    assertThrows<UninstantiableException> { m.initialize(emptyInstance(), segments) }
+                    assertThrows<UninstantiableException> { target.initialize(emptyInstance(), segments) }
                 }
                 assertEquals(before, budget.used)
                 assertEquals(if (existing) 1 else 0, m.romChunks)
@@ -834,7 +835,7 @@ class WrittenPagesMemoryTest {
                 activeData(chunk, "C".toByteArray()),
                 activeData(page - 1, "DE".toByteArray()),
             )
-            assertThrows<UninstantiableException> { m.initialize(emptyInstance(), segments) }
+            assertThrows<UninstantiableException> { ImportedMemory(m).initialize(emptyInstance(), segments) }
             assertEquals('B', m.read(16).toInt().toChar(), "書き換えた区画（parked=$parked）")
             assertEquals(0, m.read(chunk).toInt(), "ゼロの区画")
             assertEquals(1 to 1, m.chunkCounts())
