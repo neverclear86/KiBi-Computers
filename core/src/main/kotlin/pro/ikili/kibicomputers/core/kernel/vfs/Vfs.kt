@@ -393,9 +393,10 @@ internal class Vfs(
 
     /**
      * 時刻を変える（`null` は変えない）。書く権利は要らない（POSIX の `futimens` と同じ）。
-     * 読み取り専用のマウントと、マウントの祖先のディレクトリ（どの FS にもない）は `ROFS`
+     * 読み取り専用のマウントと、マウントの祖先のディレクトリ（どの FS にもない）は `ROFS`。両方 `null` なら、何もせず成功する
      */
     fun setTimes(file: OpenFile, accessedNanos: Long?, modifiedNanos: Long?) {
+        if (accessedNanos == null && modifiedNanos == null) return
         if (file.mountId == 0) fsError(Errno.ROFS)
         val fs = fsOf(file)
         if (view.table[file.mountId]?.readOnly != false || fs.readOnly) fsError(Errno.ROFS)
