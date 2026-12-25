@@ -92,7 +92,7 @@
 ... -PloadTestVanillaSaveOffset=200
 ```
 
-- 自動保存の段階で、周期を止めず（試験の前のコンフィグの `autosavePeriodTicks`。既定 6000）、数え口を合わせて本物の経路（`ServerMachines.autosaveTick` の `% autosavePeriodTicks`）で一巡を始める。
+- 自動保存の段階で、周期を止めず（試験の前のコンフィグの `autosavePeriodTicks`。既定 6000）、数え口を合わせて本物の経路（`MachineResidences.tick` の `% autosavePeriodTicks`）で一巡を始める。
   バニラの `MinecraftServer.ticksUntilAutosave`（反射で書く。試験のコードの中だけで、AT は足さない）を合わせ、同じ tick（`-PloadTestVanillaSaveOffset` を足した tick）の `tickServer` の終わりに `saveEverything` を走らせる。
   本番（起動から 6000 tick 目の `ServerTickEvent.Pre` で KiBi の一巡が始まり、同じ tick の終わりにバニラの自動保存が走る）と同じ重なり方
 - 狙った重なり方になったかは、実行時に確かめる。数え口が一巡を始めた回数（`ServerMachines.Stats.autosaveCycleStarts`）の増え方から、一巡が始まった tick の番号を取り、
@@ -1004,7 +1004,7 @@ claim（ケースの読み込み）は、#585 の前はメインスレッドで 
 - 復元を始めるのは tick ごとに 16 台（`restoresPerTick` の仮の値。ADR 0085）なので、900 台は 57 tick かかり、測った 58 tick はほぼその下限。
   全台が復元を始めた次の tick に全台が戻り終わった（59 tick）ので、終わりの時点では前段・本体が復元を始める速さに追いついている
 - 強制読み込みを戻す呼び出し（250〜720 ms。ここまでの回は 249 / 261 / 304 / 722 / 330 / 266 / 315 ms で、ディスクのキャッシュ次第でばらつく）は、ディスクからのチャンクの読み込みまで。`setChunkForced` はその場でチャンクを読み込むが、
-  ブロックエンティティの `onLoad`（claim と復元の順番待ちに入る）は次の tick のブロックエンティティの処理で呼ばれる（`ServerMachines.restorePromotedCase` の KDoc、#653）。
+  ブロックエンティティの `onLoad`（claim と復元の順番待ちに入る）は次の tick のブロックエンティティの処理で呼ばれる（`MachineResidences.promote` の KDoc、#653）。
   2,700 個のブロックエンティティの `onLoad` と 900 台の claim は、測る区間の最初の tick に入る。その tick は 17〜26 ms（MSPT の最大ではない）。
   全台が復元を始めるまでが 16 台/tick の下限（57 tick）より 1 tick 遅いのは、この最初の tick で順番待ちに入ることと合う（測定では、始めた台の数を tick ごとには取っていない）
 - 本物のサーバーでプレイヤーが近づいて読み込むときは、チャンクの読み込みは別のスレッドで進み、この 1 tick の形にはならない（`/forceload` で一度に戻すときは、この形になる。そのときは tick の予定も遅れる）

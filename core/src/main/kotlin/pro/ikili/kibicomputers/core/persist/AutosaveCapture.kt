@@ -3,7 +3,7 @@ package pro.ikili.kibicomputers.core.persist
 import org.jetbrains.annotations.ApiStatus
 
 /**
- * 自動保存の取り出しの受け止め（#1035、#1098）。接続層の [AutosaveTarget.writeIfReady] が、取り出せる判定（[SaveReadiness.isCapturable]）を見た後に呼ぶ。
+ * 自動保存の取り出しの受け止め（#1035、#1098）。[MachineResidences.writeIfReady] が、取り出せる判定（[SaveReadiness.isCapturable]）を見た後に呼ぶ。
  *
  * 取り出せる判定を見てから取り出すまでの間に、止めた後に起こされた待機点型が step を1回だけ始めて燃料待ちへ戻る一瞬
  * （#1020。その間はスレッドを持つので TRANSIENT）に当たると、`SKIP_IF_TRANSIENT` の取り出しは写さずに断る。
