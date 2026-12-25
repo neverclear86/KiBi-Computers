@@ -398,7 +398,7 @@ internal interface ProcessContext {
 
     /**
      * 費用を今の holder の手持ちからその場で引く（ADR 0028）。燃料を計測しないプロセスでは何もしない。
-     * ホスト関数の本体の仕事は、これでなく [hostWork] に足す（#1268）。これを使うのは、ホスト関数の外で走る lift・lower と、`mount`
+     * ホスト関数の本体の仕事は、これでなく [hostWork] に足す（#1268）。lift・lower の分も同じ（#1371）。これを使うのは `mount` だけ
      */
     fun chargeFuel(amount: Long)
 
@@ -692,6 +692,8 @@ internal abstract class KernelLinkEnv(val ctx: ProcessContext) : LinkEnv {
     val suspend: ComponentSuspend = ComponentSuspend(ctx)
 
     override fun onRewound() = suspend.onArrived()
+
+    override fun addWork(fuel: Long) = ctx.hostWork.add(fuel)
 }
 
 /** 作っている途中の記録（実行時だけ。[ProcessRuntime.loading]） */

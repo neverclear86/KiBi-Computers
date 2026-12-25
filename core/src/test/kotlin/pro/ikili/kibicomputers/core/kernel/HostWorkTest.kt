@@ -5,6 +5,9 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.assertThrows
+import pro.ikili.kibicomputers.api.device.Device
+import pro.ikili.kibicomputers.api.device.DeviceMethods
+import pro.ikili.kibicomputers.api.device.DeviceValue
 import pro.ikili.kibicomputers.core.kernel.fd.FdPlacement
 import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
 import pro.ikili.kibicomputers.core.kernel.process.KernelHostFunction
@@ -22,6 +25,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.runtime.FakeModule
 import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.HostFuel
+import pro.ikili.kibicomputers.core.runtime.WasmInstance
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonType
 import pro.ikili.kibicomputers.core.runtime.component.link.ComponentHost
 import pro.ikili.kibicomputers.core.runtime.component.link.HostFunction
@@ -32,12 +36,18 @@ import java.time.Duration
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
-/** ホスト関数の仕事の燃料の支払い口（#1268。`ProcessRunner.payHostWork`）: 出口で 1 回だけ、例外で抜けるときも払う */
+/** ホスト関数の仕事の燃料の支払い口（#1268。`ProcessRunner.payingHostWork`）: 出口で 1 回だけ、例外で抜けるときも払う */
 @Timeout(10, unit = TimeUnit.MINUTES) // 止まったときの保険（合否の基準ではない。#916）
 class HostWorkTest {
     private val limit = Duration.ofSeconds(60)
+
+    private companion object {
+        /** コンソールに書いたことにするセルの数（1 セルが 1 燃料） */
+        const val DIRECT = 100_000L
+    }
 
     /** import `env.h` を [cost] と [host] で登録し、[body] を動かして最後まで進める */
     private fun run(
@@ -303,6 +313,95 @@ class HostWorkTest {
 
     /** 使った燃料 [consumed] が、乱数 1 MiB の分を 1 回だけ含む */
     private fun assertOnce(consumed: Long) = assertTrue(consumed >= 1L shl 20 && consumed < 2L shl 20, "使った燃料: $consumed")
+
+    // ---- その場で引く道（コンソール・デバイス） ----
+
+    /** 前借りの上限（`FUEL_OVERDRAFT_LIMIT`）と 1 tick の燃料より大きい燃料を、その場で引く呼び出し */
+    private class DirectCharge(val name: String, val charge: (ProcessContext) -> Unit)
+
+    /** [m] につなぐ: コンソールの書く先（[DIRECT] セル書いたことにする）と、直接のメソッド `d` を持つデバイス */
+    private fun directCharges(m: Machine): List<DirectCharge> {
+        m.consoleSink = object : ConsoleSink {
+            override val lock = ReentrantLock()
+
+            override fun write(bytes: ByteArray): Long = DIRECT
+        }
+        val address = "00000000-0000-4000-8000-000000001371"
+        m.devices.attach(
+            address,
+            object : Device {
+                override val kind = "test:device"
+                override val methods = DeviceMethods.builder().direct("d") { _, _ -> emptyArray() }.build()
+            },
+        )
+        val tty = m.lock.withLockValue { m.consoleTtyLocked() }
+        return listOf(
+            DirectCharge("コンソール") { ctx ->
+                ctx.withKernelLock {
+                    tty.write(byteArrayOf('x'.code.toByte()), 0, 1, ctx.wakeSink)
+                    ctx.reserveConsoleFlushLocked()
+                }
+                ctx.flushConsole()
+            },
+            // 引数のバイト数（64 KiB）の分を引く
+            DirectCharge("デバイス") { ctx -> ctx.invokeDevice(address, "d", listOf(DeviceValue.of(ByteArray(64 * 1024)))) },
+        )
+    }
+
+    /** ホスト関数 `env.h` の本体が [host] のプロセスを 1 つ、終わるまで進める（1 tick の燃料は 1 万） */
+    private fun runDirect(expected: ProcessState, host: (DirectCharge, ProcessContext, WasmInstance) -> Unit, verify: (Harness) -> Unit) =
+        timeout(limit) {
+            for (i in 0..1) {
+                Harness().use { h ->
+                    val m = h.machine(fuelPerTick = 10_000)
+                    val direct = directCharges(m)[i]
+                    h.scheduler.tick()
+                    val driver = runDriver { ctx, b ->
+                        b.hostFunction("env", "h", VOID, ctx.hostFunction(HostCost.CALL) { c, caller, _ ->
+                            host(direct, c, caller)
+                            LongArray(0)
+                        })
+                    }
+                    val pid = m.spawnTest(h.program(hostCallModule()), driver)
+                    eventually(30_000, "${direct.name}: 終わらない") {
+                        h.scheduler.tick()
+                        m.stateOf(pid).isTerminal
+                    }
+                    assertEquals(expected, m.stateOf(pid), "${direct.name}: ${m.rt(pid).lastError}")
+                    verify(h)
+                }
+            }
+        }
+
+    @Test
+    fun `コンソールとデバイスがその場で引いた燃料も、直後にトラップしたら払う`() {
+        runDirect(ProcessState.CRASHED, { direct, c, _ ->
+            direct.charge(c)
+            throw IllegalStateException("本体の失敗")
+        }) { h ->
+            val used = h.scheduler.fuelConsumedTotal
+            assertTrue(used >= 64 * 1024, "使った燃料: $used")
+        }
+    }
+
+    @Test
+    fun `コンソールとデバイスがその場で作った借りが上限に届いていれば、次のホスト関数の入口で燃料を待つ`() {
+        val depth = AtomicLong()
+        val hand = AtomicLong()
+        runDirect(ProcessState.EXITED, { direct, c, caller ->
+            if (depth.getAndIncrement() % 2 == 0L) {
+                direct.charge(c)
+                // 外の出口で払う前に、次のホスト関数の入口へ来る（`cabi_realloc` の中のゲストが import を呼ぶ形）
+                c.callGuest { caller.call("run") }
+            } else {
+                hand.set(c.fuelHolder.fuel)
+            }
+        }) { _ ->
+            // 待てば、新しい手持ち（正）を受け取ってから本体に入る
+            assertTrue(hand.get() > 0, "入口で待たなかった（手持ち ${hand.get()}）")
+            hand.set(0)
+        }
+    }
 
     // ---- 大きな借り ----
 
