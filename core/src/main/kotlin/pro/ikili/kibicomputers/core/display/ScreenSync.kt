@@ -119,10 +119,11 @@ public constructor(
 
     private fun keyframeSize(): Int = text.snapshotSize + (pixels?.snapshotSize ?: 0)
 
-    /** いまキーフレームを送ると、フラグメントの合計で何バイトになるか（目安）。 */
+    /** いまキーフレームを送ると、フラグメントの合計で何バイトになるかの上限。 */
     internal val keyframeBytes: Int
         get() {
-            val message = keyframeSize() + 2
+            // ピクセル画面の snapshotSize は、そのまま上限
+            val message = text.maxSnapshotSize + (pixels?.snapshotSize ?: 0) + 2
             return message + (message + maxFragmentSize - 2) / (maxFragmentSize - 1)
         }
 

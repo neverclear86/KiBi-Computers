@@ -371,11 +371,18 @@ public class TextBuffer private constructor(
     }
 
     /**
-     * [writeSnapshot] が書く大きさの上限の見積もり（バイト）。実際の大きさは中身で変わる（ほぼ空白の画面はずっと小さい）。
-     * 描画命令をキーフレームに切り替える境目（半分）と、止められた人に送り直すときの予算の確かめに使う。
+     * 描画命令をキーフレームに切り替える境目（半分）を決める、[writeSnapshot] が書く大きさの目安（バイト）。
+     * 上限ではない（色がすべて RGB の画面は超える）。上限は [maxSnapshotSize]。
      */
     internal val snapshotSize: Int
         get() = width * height * 8 + 21
+
+    /**
+     * [writeSnapshot] が書く大きさの上限（バイト）。止められた人に送り直すときの予算の確かめに使う。
+     * 実際の大きさは中身で変わる（ほぼ空白の画面はずっと小さい）。
+     */
+    internal val maxSnapshotSize: Int
+        get() = width * height * MAX_CELL_BYTES + MAX_SNAPSHOT_FRAME_BYTES
 
     private fun rowAt(x: Int, y: Int): TextRow {
         Rects.checkIndex(x, y, width, height)
@@ -415,6 +422,12 @@ public class TextBuffer private constructor(
         // キーフレームの形の番号
         internal const val SNAPSHOT_CELLS = 0
         internal const val SNAPSHOT_RUNS = 1
+
+        // 生の形の1セルの上限: コードポイント 3 バイトと、RGB の色の語 4 バイトが2つ
+        private const val MAX_CELL_BYTES = 3 + 4 + 4
+
+        // セル以外の上限: 幅・高さ・カーソルの列と行（可変長で各 5 バイト）と、形の番号・カーソルを表示するか
+        private const val MAX_SNAPSHOT_FRAME_BYTES = 4 * 5 + 2
 
         // キーフレームで受け付けるセルの数の上限（今いちばん大きい画面は 160x50。#138 で足りなければ上げる）
         private const val MAX_SNAPSHOT_CELLS = 1 shl 20

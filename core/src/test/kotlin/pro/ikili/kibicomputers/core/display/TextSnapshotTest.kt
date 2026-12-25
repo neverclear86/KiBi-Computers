@@ -159,6 +159,37 @@ class TextSnapshotTest {
         ScreenSyncSender(buffer).flush(hasWatchers = false, hasNewWatchers = true).forNewWatchers.sumOf { it.size }
 
     @Test
+    fun `大きさの上限は、いちばん長いセルとカーソルの画面も超えない`() {
+        val b = TextBuffer(160, 50)
+        for (y in 0 until 50) {
+            for (x in 0 until 160) b.set(x, y, Character.MAX_CODE_POINT, CellColor.rgb(y * 160 + x), CellColor.rgb(x))
+        }
+        b.setCursor(Int.MAX_VALUE, Int.MAX_VALUE, true)
+        val size = encode(b).size
+        // すべてのセルが上限の長さ。余るのは、幅と高さが 5 バイトに満たない分だけ
+        assertEquals(b.maxSnapshotSize - (5 - uintSize(160)) - (5 - uintSize(50)), size)
+
+        // 予算の確かめに使う値は、ピクセル画面の有無と分割の数を含めて、実際に送る量以上
+        for (pixels in listOf(null, PixelBuffer(32, 16))) {
+            val sender = ScreenSyncSender(b, maxFragmentSize = 1000)
+            sender.pixels = pixels
+            val expected = sender.keyframeBytes
+            val sent = sender.flush(hasWatchers = false, hasNewWatchers = true).forNewWatchers.sumOf { it.size }
+            assertTrue(sent <= expected, "$sent > $expected (pixels=${pixels != null})")
+        }
+    }
+
+    @Test
+    fun `乱数の画面も大きさの上限を超えない`() {
+        val rnd = Random(12991)
+        repeat(1000) { i ->
+            val b = random(rnd)
+            val size = encode(b).size
+            assertTrue(size <= b.maxSnapshotSize, "case $i: $size > ${b.maxSnapshotSize}")
+        }
+    }
+
+    @Test
     fun `プロンプトだけの 160x50 は 1 KB 未満で、ls の並ぶ画面は 5 KB 未満`() {
         val prompt = DisplayDevice.forTier(ScreenTier.PIXEL)
         prompt.writeNotice("\u001b[1;32mroot@kibi\u001b[0m:\u001b[1;34m/home\u001b[0m$ ")
