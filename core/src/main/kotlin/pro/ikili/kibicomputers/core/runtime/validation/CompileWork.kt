@@ -2,16 +2,16 @@ package pro.ikili.kibicomputers.core.runtime.validation
 
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.endive.ClassPoolWork
-import run.endive.wasm.WasmModule
-import run.endive.wasm.types.AnnotatedInstruction
-import run.endive.wasm.types.BlockType
-import run.endive.wasm.types.ExternalType
-import run.endive.wasm.types.FunctionImport
-import run.endive.wasm.types.FunctionType
-import run.endive.wasm.types.GlobalImport
-import run.endive.wasm.types.OpCode
-import run.endive.wasm.types.TableImport
-import run.endive.wasm.types.ValType
+import pro.ikili.kibicomputers.engine.endive.wasm.WasmModule
+import pro.ikili.kibicomputers.engine.endive.wasm.types.AnnotatedInstruction
+import pro.ikili.kibicomputers.engine.endive.wasm.types.BlockType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ExternalType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.FunctionImport
+import pro.ikili.kibicomputers.engine.endive.wasm.types.FunctionType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.GlobalImport
+import pro.ikili.kibicomputers.engine.endive.wasm.types.OpCode
+import pro.ikili.kibicomputers.engine.endive.wasm.types.TableImport
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ValType
 
 /**
  * Endive 1.3.1 のコンパイル（`WasmAnalyzer` と `Emitters`、ASM のフレームの計算）の手間の見積もり（#1079）。

@@ -3,6 +3,7 @@
 - 状態: 採用
 - Issue: #262（Epic #259）。前提は ADR 0260（Component Model は `core` に自前で実装）、ADR 0261（layer で p1 とコンポーネントを見分ける）、#40（読み込むモジュールの検証）
 - 番号は Issue 番号にそろえている
+- 追記（#1302）: 検証器（wasi・wasm-tools・log）は、名前を移して 1 つにまとめた jar（`:engine`。ADR 1302）で同梱する。下の、部品ごとに Jar-in-Jar に入れる書き方はもう使わない
 
 ## 背景
 

@@ -8,10 +8,10 @@ import org.junit.jupiter.api.assertThrows
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmMemoryBudget
 import pro.ikili.kibicomputers.core.runtime.WasmTableBudget
-import run.endive.wasm.types.MemoryLimits
-import run.endive.wasm.types.Table
-import run.endive.wasm.types.TableLimits
-import run.endive.wasm.types.ValType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.MemoryLimits
+import pro.ikili.kibicomputers.engine.endive.wasm.types.Table
+import pro.ikili.kibicomputers.engine.endive.wasm.types.TableLimits
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ValType
 
 /**
  * テーブル・メモリを作った後の登録（`created` への追加）が失敗したときに、数えた分を返すこと（#946）。

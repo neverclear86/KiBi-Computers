@@ -10,7 +10,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.ImageFileSystem
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
-import run.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
 import java.io.ByteArrayInputStream
 import java.util.zip.ZipInputStream
 

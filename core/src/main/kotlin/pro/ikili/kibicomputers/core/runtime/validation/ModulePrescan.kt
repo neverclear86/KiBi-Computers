@@ -1,20 +1,20 @@
 package pro.ikili.kibicomputers.core.runtime.validation
 
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
-import run.endive.wasm.InvalidException
-import run.endive.wasm.Parser
-import run.endive.wasm.WasmModule
-import run.endive.wasm.types.ActiveDataSegment
-import run.endive.wasm.types.ActiveElement
-import run.endive.wasm.types.BlockType
-import run.endive.wasm.types.FunctionImport
-import run.endive.wasm.types.GlobalImport
-import run.endive.wasm.types.Instruction
-import run.endive.wasm.types.OpCode
-import run.endive.wasm.types.TableImport
-import run.endive.wasm.types.TagImport
-import run.endive.wasm.types.TypeSection
-import run.endive.wasm.types.ValType
+import pro.ikili.kibicomputers.engine.endive.wasm.InvalidException
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.WasmModule
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ActiveDataSegment
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ActiveElement
+import pro.ikili.kibicomputers.engine.endive.wasm.types.BlockType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.FunctionImport
+import pro.ikili.kibicomputers.engine.endive.wasm.types.GlobalImport
+import pro.ikili.kibicomputers.engine.endive.wasm.types.Instruction
+import pro.ikili.kibicomputers.engine.endive.wasm.types.OpCode
+import pro.ikili.kibicomputers.engine.endive.wasm.types.TableImport
+import pro.ikili.kibicomputers.engine.endive.wasm.types.TagImport
+import pro.ikili.kibicomputers.engine.endive.wasm.types.TypeSection
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ValType
 import java.io.ByteArrayInputStream
 
 /**

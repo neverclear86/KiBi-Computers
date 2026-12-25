@@ -6,7 +6,7 @@ import org.junit.jupiter.api.Test
 import pro.ikili.kibicomputers.core.kernel.process.StackHeadroom
 import pro.ikili.kibicomputers.core.runtime.endive.WrittenPagesMemory
 import pro.ikili.kibicomputers.core.testing.STACK_CHECK_SLACK_FRAMES
-import run.endive.wasm.types.MemoryLimits
+import pro.ikili.kibicomputers.engine.endive.wasm.types.MemoryLimits
 import java.time.Duration
 import java.util.concurrent.atomic.AtomicReference
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout

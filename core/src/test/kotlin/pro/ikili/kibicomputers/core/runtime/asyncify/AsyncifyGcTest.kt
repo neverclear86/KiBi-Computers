@@ -20,6 +20,7 @@ import pro.ikili.kibicomputers.core.runtime.endive.recountGcObjectsIfDue
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelInjector
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
 
 /**
  * 止まりうる関数の中の GC の命令と、待ち点をまたぐ参照（#1059。ADR 0329 の「追記（#1059）」）。
@@ -123,7 +124,7 @@ class AsyncifyGcTest {
 
     @Test
     fun `参照の退避のimportは、anyとexternの階層の参照を退避するモジュールにだけ足す`() {
-        val parsed = run.endive.wasm.Parser.parse(Asyncify.transform(structModule, setOf("w.wait")).bytes)
+        val parsed = Parser.parse(Asyncify.transform(structModule, setOf("w.wait")).bytes)
         val names = (0 until parsed.importSection().importCount()).map { parsed.importSection().getImport(it).name() }
         assertTrue(WasmAsync.PUSH_REF in names && WasmAsync.POP_REF in names, "$names")
     }
@@ -159,7 +160,7 @@ class AsyncifyGcTest {
                 } else {
                     Asyncify.transform(bytes, WasiP1.WAIT_IMPORTS).bytes
                 }
-                val parsed = run.endive.wasm.Parser.parse(out)
+                val parsed = Parser.parse(out)
                 val names = (0 until parsed.importSection().importCount()).map { parsed.importSection().getImport(it).name() }
                 assertTrue(WasmAsync.PUSH_REF !in names && WasmAsync.POP_REF !in names, "$name fuel=$fuel: $names")
                 // 関数の参照の退避の import も足さない（#1090）
@@ -215,7 +216,7 @@ class AsyncifyGcTest {
             assertEquals(1, unwinds, name)
             assertEquals(0, maxRefs, name)
         }
-        val names = run.endive.wasm.Parser.parse(Asyncify.transform(wasm, setOf("w.wait")).bytes).importSection().let { s ->
+        val names = Parser.parse(Asyncify.transform(wasm, setOf("w.wait")).bytes).importSection().let { s ->
             (0 until s.importCount()).map { s.getImport(it).name() }
         }
         assertTrue(WasmAsync.PUSH_FUNC in names && WasmAsync.PUSH_REF !in names, "$names")
@@ -739,7 +740,7 @@ class AsyncifyGcTest {
             return Asyncify.transform(metered.bytes, setOf("w.wait"), Instrumentation.YIELD_IMPORT, metered::originalFunc, fuelSites = metered.sites)
         }
         fun imports(bytes: ByteArray): List<String> {
-            val parsed = run.endive.wasm.Parser.parse(bytes)
+            val parsed = Parser.parse(bytes)
             return (0 until parsed.importSection().importCount()).map { parsed.importSection().getImport(it).name() }
         }
         val twice = transformed("anyref")

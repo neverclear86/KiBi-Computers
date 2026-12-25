@@ -18,6 +18,7 @@ KiBi Computers（MOD ID `kibicomputers`）は、WebAssembly（[Endive](https://g
 | パス | 内容 |
 | --- | --- |
 | `core/` | Minecraft 非依存のコア（WASMランタイム、カーネル、VFS、状態保存など）。Java 17 ターゲット |
+| `engine/` | 同梱する WASM ランタイム（#1302、ADR 1302）。公式の Endive と ASM の jar の名前を `pro.ikili.kibicomputers.engine` の下に移し、1 つの jar にまとめる（変換は `build-logic` の `RelocateEngineJar`）。ソースはなく、ライセンスの表示（`engine/licenses/`）だけを持つ |
 | `platform-neoforge-1.21.1/` | 1.21.1 / NeoForge の接続層（ブロック、GUI、ネットワークなど）。Java 21 |
 | `platform-forge-1.20.1/` | 1.20.1 / Forge の接続層。Java 17。ModDevGradle の Legacy Forge プラグイン、KFF 4.x |
 | `os/` | 標準 OS のソース（Zig。#98、ADR 0098）。`lib/kibi/` が共通ライブラリ、`bin/`・`sbin/` の `.zig` が1つずつコマンドになる（大きなものは同じ名前のディレクトリにソースを分ける。例: `bin/sh/`）。`core` のビルドが同梱イメージ `os.zip`（`image:os`）にまとめる |
@@ -75,7 +76,8 @@ Windows では Git Bash から `./gradlew`、PowerShell から `.\gradlew.bat` �
 - **`platform-*` は薄く保つ。** ロジックは `core` に置き、接続層はブロック・アイテム・GUI・パケットなどの登録と橋渡しに留める。接続層はバージョンごとに書く（#16 で決定。共通化のための共通モジュールやプリプロセッサは使わない）ので、厚くなるほど重複が増える。
 - 機能を足すときは、まず 1.21.1 NeoForge で作り、1.20.1 への移植は #224 の配下で行う。
 - **`core` は Kotlin 2.2 の API 範囲で書く。** 1.20.1 用の KFF 4.x が同梱する Kotlin が 2.2 系のため、`apiVersion`/`languageVersion` を 2.2 に固定している。それより新しい標準ライブラリ API はコンパイルエラーになる。
-- 新しい実行時ライブラリを追加するときは、`core` の `api`/`implementation` に加えて、`platform-*` の `jarJar` と `"additionalRuntimeClasspath"` にも追加する（開発環境の実行時に見えなくなるため）。
+- 新しい実行時ライブラリを追加するときは、`core` の `api`/`implementation` に加えて、`platform-*` の `jarJar` と `"additionalRuntimeClasspath"` にも追加する（開発環境の実行時に見えなくなるため）。`checkBundledLibraries` は `engine` のほかの同梱を失敗にするので、足したらその検査も直す。
+- **Endive と ASM は、移した名前（`pro.ikili.kibicomputers.engine.endive`・`.asm`）で使う**（#1302）。公式の名前（`run.endive`・`org.objectweb.asm`）を core・接続層から参照すると `checkBundledLibraries` が落ちる。`poc/` は公式の名前のまま、自分で依存を宣言する。
 
 ## 設計の原則（11〜14）
 
@@ -191,7 +193,7 @@ Gradle を動かす段階（実装・実装の通しの確認・衝突の取り�
 - リポジトリはルート `build.gradle.kts` の `subprojects {}` で宣言している（ModDevGradle がプロジェクト側にリポジトリを足すため、settings 側の宣言は無視される）。
 - 1.20.1（Forge）は 1.21.1 と細部が違う: GameTest の構造物は `data/kibicomputers/structures/`（複数形）に置く。データを読ませるには `pack.mcmeta` が必要。`mods.toml` は `META-INF/mods.toml` で、依存の指定は `mandatory = true`。jar は `reobfJar` で SRG 名に変換される。
 - core のログ（`System.getLogger`、名前は `kibicomputers.*`）は、`CoreLogRouting`（JUL の `kibicomputers` ロガーに付けたハンドラー）から接続層の `CoreLogBridge` を通って SLF4J（`latest.log`・`debug.log`）に出る（#673）。JUL 側のレベルは log4j の設定（`kibicomputers` とその下の `LoggerConfig`）を写したもので、設定の読み直しに追従する。`kibicomputers` の JUL ロガーのレベル・ハンドラーをいじらない（`Configurator.setLevel` で変えたら `CoreLogBridge.refresh()` を呼ぶ）。GameTest でログを確かめるときは、log4j の root の設定にアペンダーを付けて名前で絞る（`Logger.addAppender` だと、その名前の行がファイルに出なくなる）。
-- Endive の `System.Logger`（名前 `endive`）も同じ経路で流す（#680）。Endive は標準エラーに直に書く箇所がある（GameTest のサーバーでは `latest.log` に出ず、プロセスの標準エラーにだけ出る）ので、**Endive を上げたら `System.err`・`System.out`・`run.endive.log` を使う箇所を grep し直し、ADR 0088 の「追記（#680）」の表を直す。**
+- Endive の `System.Logger`（名前 `kibicomputers.endive`。同梱するときに `endive` から移す。#1302）も同じ経路で流れる（#680）。Endive は標準エラーに直に書く箇所がある（GameTest のサーバーでは `latest.log` に出ず、プロセスの標準エラーにだけ出る）ので、**Endive を上げたら `System.err`・`System.out`・`run.endive.log` を使う箇所を grep し直し、ADR 0088 の「追記（#680）」の表を直す。** 上げるときの手順（ASM の版、ライセンスの表示、文字列の数）は、設計書 `stage1-basic-os.md` の 3.10 節。
 - GameTest の run のワールドは `run/gametest-world`（負荷試験は `run/loadtest-world`、jar の GameTest は `run/jar-gametest/world`、強制終了の試験は `run/crashtest-world`）で、Gradle が起動の前に消す（#792。強制終了の試験は 1 回目の起動の前だけ消す。残すときは `-PkeepGameTestWorld=true`）。消せないときは前の GameTest サーバーのプロセスが残っている。`run/world` は `runServer` のもので、GameTest は使わない。IDE の起動設定から動かすと消されない。
 - **GameTest のサーバー（`runGameTestServer`・`runJarGameTestServer`・`runLoadTestServer`・`runCrashTestServer`・`runCrashRestartTestServer`）は、マシンの中で同時に 1 本だけ動く**（#855。ルートに適用した build-logic の `kibicomputers.gametest-lock`）。同じ起動の中では両バージョンが直列になり、worktree・起動をまたぐ分は Gradle のユーザーホームの `kibicomputers/locks/gametest.lock`（OS のロック。プロセスが死ねば外れる）で待つ。待つ間は 30 秒ごとに `Waiting for the GameTest lock ... Held by: <タスク> in <worktree> (Gradle pid ..., since ...)` を出す。持ち主は同じ場所の `gametest.owner` で分かる。終わると `GameTest lock released by <タスク> after holding it for N s` を出す。待ちの上限は既定 90 分（`-PgameTestLockTimeoutMinutes=<分>`）、`-PgameTestLock=false` でロックを使わない。デーモンは worktree をまたいで共有しているので、片付けに `./gradlew --stop` を使わない。
 - 並列の JVM と CPU を取り合うと落ちやすい core のテスト（壁時計の期限・スタックの余裕・公平さを測るもの）を足したら、`core/build.gradle.kts` の `serialTestClasses` に入れる（#984）。

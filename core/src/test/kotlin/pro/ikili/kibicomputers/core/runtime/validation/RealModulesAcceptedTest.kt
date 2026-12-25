@@ -12,8 +12,8 @@ import pro.ikili.kibicomputers.core.runtime.component.WasmBinaryHeader
 import pro.ikili.kibicomputers.core.runtime.component.WasmBinaryKind
 import pro.ikili.kibicomputers.core.wasi.p1.WasiTestsuite
 import pro.ikili.kibicomputers.core.wasi.p2.P2Testing
-import run.endive.wasm.Parser
-import run.endive.wasm.types.OpCode
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.types.OpCode
 import java.util.zip.ZipInputStream
 import kotlin.io.path.readBytes
 

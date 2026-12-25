@@ -1,16 +1,16 @@
 package pro.ikili.kibicomputers.core.runtime.validation
 
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
-import run.endive.wasm.WasmModule
-import run.endive.wasm.types.ActiveDataSegment
-import run.endive.wasm.types.ActiveElement
-import run.endive.wasm.types.BlockType
-import run.endive.wasm.types.GlobalImport
-import run.endive.wasm.types.Instruction
-import run.endive.wasm.types.OpCode
-import run.endive.wasm.types.TableImport
-import run.endive.wasm.types.ValType
-import run.endive.wasm.types.ValType.TypeIdxCode
+import pro.ikili.kibicomputers.engine.endive.wasm.WasmModule
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ActiveDataSegment
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ActiveElement
+import pro.ikili.kibicomputers.engine.endive.wasm.types.BlockType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.GlobalImport
+import pro.ikili.kibicomputers.engine.endive.wasm.types.Instruction
+import pro.ikili.kibicomputers.engine.endive.wasm.types.OpCode
+import pro.ikili.kibicomputers.engine.endive.wasm.types.TableImport
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ValType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ValType.TypeIdxCode
 
 /**
  * WasmGC と型付き関数参照の提案を使うモジュールを断る（#1272）。保存できる方式がまだないため。何を断るかの決まりは

@@ -10,14 +10,14 @@ import pro.ikili.kibicomputers.core.runtime.InterpreterReason
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
-import run.endive.wasm.Parser
-import run.endive.wasm.WasmModule
-import run.endive.wasm.types.ExternalType
-import run.endive.wasm.types.FieldType
-import run.endive.wasm.types.FunctionImport
-import run.endive.wasm.types.SubType
-import run.endive.wasm.types.TypeSection
-import run.endive.wasm.types.ValType
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.WasmModule
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ExternalType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.FieldType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.FunctionImport
+import pro.ikili.kibicomputers.engine.endive.wasm.types.SubType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.TypeSection
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ValType
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 

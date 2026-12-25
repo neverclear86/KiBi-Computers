@@ -3,7 +3,7 @@ package pro.ikili.kibicomputers.core.runtime.endive
 import pro.ikili.kibicomputers.core.runtime.WasmLinkException
 import pro.ikili.kibicomputers.core.runtime.WasmTableBudget
 import java.util.concurrent.atomic.AtomicLong
-import run.endive.wasm.WasmModule as EndiveModule
+import pro.ikili.kibicomputers.engine.endive.wasm.WasmModule as EndiveModule
 
 /**
  * インスタンス 1 つの固定費（#1290）: 線形メモリ・テーブルの外で、関数・グローバル・セグメント・import の数に比例してインスタンスごとに

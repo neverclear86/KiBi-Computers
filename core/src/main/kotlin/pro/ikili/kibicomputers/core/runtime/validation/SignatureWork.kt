@@ -1,11 +1,11 @@
 package pro.ikili.kibicomputers.core.runtime.validation
 
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
-import run.endive.wasm.types.BlockType
-import run.endive.wasm.types.CatchOpCode
-import run.endive.wasm.types.Instruction
-import run.endive.wasm.types.OpCode
-import run.endive.wasm.types.ValType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.BlockType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.CatchOpCode
+import pro.ikili.kibicomputers.engine.endive.wasm.types.Instruction
+import pro.ikili.kibicomputers.engine.endive.wasm.types.OpCode
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ValType
 
 /**
  * Endive の検証の手間のうち、関数の型の引数・戻り値の数とサブタイプの比べに比例する分を数える（#1038。[ModuleLimits.maxSignatureValidationWork]）。

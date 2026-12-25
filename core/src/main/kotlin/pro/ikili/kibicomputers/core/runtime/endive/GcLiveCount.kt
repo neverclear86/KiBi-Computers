@@ -1,11 +1,11 @@
 package pro.ikili.kibicomputers.core.runtime.endive
 
 import pro.ikili.kibicomputers.core.runtime.fuel.GcCosts
-import run.endive.runtime.Instance
-import run.endive.runtime.WasmArray
-import run.endive.runtime.WasmExternRef
-import run.endive.runtime.WasmI31Ref
-import run.endive.runtime.WasmStruct
+import pro.ikili.kibicomputers.engine.endive.runtime.Instance
+import pro.ikili.kibicomputers.engine.endive.runtime.WasmArray
+import pro.ikili.kibicomputers.engine.endive.runtime.WasmExternRef
+import pro.ikili.kibicomputers.engine.endive.runtime.WasmI31Ref
+import pro.ikili.kibicomputers.engine.endive.runtime.WasmStruct
 
 /**
  * インスタンスのグローバルとテーブルから辿れる GC のオブジェクト（struct・array）の大きさを数える（#1002。ADR 0048 の「GC のオブジェクト」）。

@@ -3,11 +3,11 @@ package pro.ikili.kibicomputers.core.runtime.fuel
 import pro.ikili.kibicomputers.core.runtime.WasmFuel
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.validation.LoadFailureMessages
-import run.endive.wasm.Parser
-import run.endive.wasm.types.AnnotatedInstruction
-import run.endive.wasm.types.ExternalType
-import run.endive.wasm.types.FunctionImport
-import run.endive.wasm.types.OpCode
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.types.AnnotatedInstruction
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ExternalType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.FunctionImport
+import pro.ikili.kibicomputers.engine.endive.wasm.types.OpCode
 import java.io.ByteArrayOutputStream
 
 /**

@@ -64,6 +64,8 @@ MOD を更新して初めてワールドを読み込むと、電源の入って�
 
 ## 追記（#680）: Endive の実行時ログ
 
+（注: #1302 で、同梱の Endive のパッケージは `pro.ikili.kibicomputers.engine.endive`、ロガーの名前は `kibicomputers.endive` になった。`kibicomputers` の経路に入るので、下の `endive` の根の経路と `CoreLogRouting.ENDIVE_ROOT` はない。ADR 1302）
+
 #673 で `kibicomputers.*` のログは `latest.log` に流れるようになったが、Endive（WASM ランタイム）のログは対象の外だった。Endive 1.2.0 のソースを洗い出した結果、Issue の前提（Endive は `System.getLogger("endive")` で出す）は半分しか合っていなかった。
 
 ### 洗い出し（Endive 1.3.1）

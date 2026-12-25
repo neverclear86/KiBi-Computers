@@ -1,13 +1,13 @@
 package pro.ikili.kibicomputers.core.runtime.endive
 
-import run.endive.runtime.ConstantEvaluators
-import run.endive.runtime.Instance
-import run.endive.wasm.UninstantiableException
-import run.endive.wasm.WasmEngineException
-import run.endive.wasm.types.ActiveDataSegment
-import run.endive.wasm.types.DataSegment
-import run.endive.wasm.types.PassiveDataSegment
-import run.endive.runtime.Memory as EndiveMemory
+import pro.ikili.kibicomputers.engine.endive.runtime.ConstantEvaluators
+import pro.ikili.kibicomputers.engine.endive.runtime.Instance
+import pro.ikili.kibicomputers.engine.endive.wasm.UninstantiableException
+import pro.ikili.kibicomputers.engine.endive.wasm.WasmEngineException
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ActiveDataSegment
+import pro.ikili.kibicomputers.engine.endive.wasm.types.DataSegment
+import pro.ikili.kibicomputers.engine.endive.wasm.types.PassiveDataSegment
+import pro.ikili.kibicomputers.engine.endive.runtime.Memory as EndiveMemory
 
 /**
  * メモリを import するインスタンスに渡す、[inner]（ほかのインスタンスが定義したメモリ）の薄い包み（#1346）。

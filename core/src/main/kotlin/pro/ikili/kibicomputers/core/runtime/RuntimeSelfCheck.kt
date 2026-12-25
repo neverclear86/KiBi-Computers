@@ -20,6 +20,8 @@ import pro.ikili.kibicomputers.core.runtime.validation.ModuleLimits
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
 import pro.ikili.kibicomputers.core.wasi.p2.WasiP2Driver
 import pro.ikili.kibicomputers.core.wasi.p2.WasiP2Host
+import pro.ikili.kibicomputers.engine.asm.ClassTooLargeException
+import pro.ikili.kibicomputers.engine.asm.MethodTooLargeException
 
 /**
  * WASMランタイム（Endive）が読み込めて実行できるかを確かめる最小のチェック。
@@ -55,8 +57,8 @@ public object RuntimeSelfCheck {
      * 同梱の `lua.wasm`（大きいモジュール）に、`exec` と同じく燃料の計測コードの挿入と p1 の待機点への変換をかけて読み込み、
      * ランタイムコンパイラでコンパイルできた（インタプリタに切り替わらなかった）なら `true`（#344・#341）。
      *
-     * コンパイラは実行時の ASM でクラスを作るので、ローダーが同梱する ASM の版によっては大きい関数で落ち、
-     * 黙ってインタプリタに切り替わる（ログに警告が出るだけ）。それを GameTest で確かめるために使う。重い（1 秒ほど）。
+     * コンパイラは MOD に同梱した ASM（#1302）でクラスを作る。同梱の漏れや名前の移し忘れがあると大きい関数で落ち、
+     * 黙ってインタプリタに切り替わりうる（ログに警告が出るだけ）。それを GameTest で確かめるために使う。重い（1 秒ほど）。
      * 同梱の WASM の一覧（[BundledModules]。#1267）が読めて `lua.wasm` が載っていることも、ここで確かめる（製品の jar でも読めるか）。
      *
      * @throws WasmLoadException 読み込めない
@@ -74,14 +76,14 @@ public object RuntimeSelfCheck {
     /**
      * コンパイルの失敗の例外から、JVM のメソッドの上限を超えた関数の番号を読む処理（#446）が、実行環境で動くなら `true`。
      * この処理は ASM の `MethodTooLargeException` を直接参照するが、参照は SIMD を使う関数と大きすぎる関数があるモジュールの
-     * コンパイルが失敗したときにしか解決されず、ふつうの GameTest は通らない。ローダーの ASM から解決できることを、ここで確かめる
+     * コンパイルが失敗したときにしか解決されず、ふつうの GameTest は通らない。同梱の ASM（#1302）から解決できることを、ここで確かめる
      * （解決できないと `NoClassDefFoundError`。本番では特定できない失敗として扱われ、黙って別の経路になる）。
      * クラスの定数プールの溢れ（ASM の `ClassTooLargeException`。#1136）を見分ける処理も、同じく確かめる。
      */
     @JvmStatic
     public fun readsTooLargeFunction(): Boolean {
-        val failure = RuntimeException(org.objectweb.asm.MethodTooLargeException("Machine", "func_7", "()I", 70_000))
-        val classFailure = RuntimeException(org.objectweb.asm.ClassTooLargeException("Machine", 70_000))
+        val failure = RuntimeException(MethodTooLargeException("Machine", "func_7", "()I", 70_000))
+        val classFailure = RuntimeException(ClassTooLargeException("Machine", 70_000))
         return EndiveRuntime.readTooLargeFunction(failure, 0..9) == 7 && EndiveRuntime.readClassTooLarge(classFailure) &&
             !EndiveRuntime.readClassTooLarge(failure)
     }
@@ -143,7 +145,7 @@ public object RuntimeSelfCheck {
 
     /**
      * コンポーネントの検証器（wasm-tools を WASM にしたもの。#262）を、最小のコンポーネント（ヘッダーだけ）に当てて、
-     * 読み込んで動かせたなら `true`。検証器の jar（`run.endive:wasi`・`wasm-tools`）が実行環境から見えるかを GameTest で確かめるために使う。
+     * 読み込んで動かせたなら `true`。検証器のクラス（同梱の jar の Endive の WASI と wasm-tools）が実行環境から見えるかを GameTest で確かめるために使う。
      * 重い（初回は 1 秒ほど）ので、起動時には呼ばない。
      *
      * @throws WasmLoadException 検証器を読み込めない、または最小のコンポーネントが通らない

@@ -361,6 +361,12 @@ KiBi のコンピューターは、Minecraft の中のブロック（ケース�
 
 **Endive の版に合わせた今の決まり**（版は 1.3.1。#1271。ADR 0029・0048・0088・0329 は決めた時点の記録で、下が今の扱い）
 
+- 同梱の形（#1302。[ADR 1302](../adr/1302-relocated-engine.md)）:
+  - Endive と ASM は、公式の jar の名前を `pro.ikili.kibicomputers.engine.endive`・`.asm` に移し、1 つの jar（サブプロジェクト `:engine`）にまとめて同梱する。変えるのは名前だけ。ほかの MOD が同梱する Endive や、ローダーの ASM とは混ざらない。
+  - core と接続層は、移した名前だけを使う。ローダーの ASM を使ってよいのは、ゲームのクラスファイルを読む `ChunkReferenceProbe`（1.21.1）だけ（`checkBundledLibraries` が確かめる）。
+  - `pro.ikili.kibicomputers.engine` の下に、KiBi のクラスを置かない（モジュールのパッケージが割れて、起動できない）。
+  - Endive のロガーの名前は `kibicomputers.endive`。
+  - Endive を上げるときは、`gradle/libs.versions.toml` の `asm` を Endive の compiler の pom の版にそろえ、`engine/licenses/`（wasm-tools の Rust の部品も）を見直す。`relocateEngine` が文字列の数の違いで落ちたら、名前を文字列で持つ箇所を確かめてから `expectedStrings` を直す。
 - コンパイルに回すもの・回さないもの:
   - 引数や戻り値の多い関数の型は、避けずに全部コンパイルする。1.2.0 向けの回避（`InterpreterReason.MANY_PARAMETERS`。#1139）はない。
   - 定数式の型の合否は、Endive の `ValType.matches` で決める。1.2.0 向けの `EndiveRuntime.valTypeMatches`（#942）はない。

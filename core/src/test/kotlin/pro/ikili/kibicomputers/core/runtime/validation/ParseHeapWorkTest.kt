@@ -13,8 +13,8 @@ import pro.ikili.kibicomputers.core.runtime.component.ComponentLoader
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
-import run.endive.wasm.Parser
-import run.endive.wasm.WasmModule
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.WasmModule
 import java.io.ByteArrayInputStream
 import java.util.zip.ZipInputStream
 

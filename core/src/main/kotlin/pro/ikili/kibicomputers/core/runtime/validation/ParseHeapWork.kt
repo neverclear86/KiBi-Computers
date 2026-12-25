@@ -1,9 +1,9 @@
 package pro.ikili.kibicomputers.core.runtime.validation
 
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
-import run.endive.wasm.types.OpCode
-import run.endive.wasm.types.ValType
-import run.endive.wasm.types.WasmEncoding
+import pro.ikili.kibicomputers.engine.endive.wasm.types.OpCode
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ValType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.WasmEncoding
 
 /**
  * Endive 1.2.0 の parse（`Parser.parse`。検証の前）が使うヒープの見積もり（#1110）。
