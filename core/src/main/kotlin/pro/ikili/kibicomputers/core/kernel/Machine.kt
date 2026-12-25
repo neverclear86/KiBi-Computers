@@ -114,7 +114,9 @@ import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.WasmMemory
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
+import pro.ikili.kibicomputers.core.runtime.component.WasmBinaryHeader
 import pro.ikili.kibicomputers.core.runtime.validation.ModuleLimits
+import pro.ikili.kibicomputers.core.runtime.validation.UserReasons
 import java.io.ByteArrayOutputStream
 import java.nio.file.Path
 import java.util.UUID
@@ -2217,7 +2219,8 @@ public class Machine private constructor(
             loader.load(runtime, bytes, limits, metered, waitImports, host)
         }
         // 元のバイト列は待つ側に持たせない（読み込むまでは ProgramCache の読み込み 1 つが、読み込んだ後は Program が、1 個だけ持つ。#1267）
-        return PendingExec(executable.path.toString(), executable.args, drivers, options, parentPid, future)
+        val wasmMagic = WasmBinaryHeader.hasMagic(executable.bytes)
+        return PendingExec(executable.path.toString(), wasmMagic, executable.args, drivers, options, parentPid, future)
     }
 
     /**
@@ -2243,17 +2246,31 @@ public class Machine private constructor(
      */
     @Throws(FsException::class)
     internal fun finishExec(pending: PendingExec, asInit: Boolean = false): Int {
-        val program = loadedProgram(pending)
-        val driver = pending.drivers.create(program)
+        val (program, driver) = programAndDriver(pending)
         return spawn(program, driver, pending.options.copy(args = pending.args), pending.parentPid, asInit)
     }
 
     /** [finishExec] と同じだが、子のハンドルを親の fd 表に入れて返す（[spawnWithHandle]。#74） */
     @Throws(FsException::class)
     internal fun finishExecWithHandle(pending: PendingExec, place: HandlePlacement? = null): ProcessHandle {
-        val program = loadedProgram(pending)
-        val driver = pending.drivers.create(program)
+        val (program, driver) = programAndDriver(pending)
         return spawnWithHandle(program, driver, pending.options.copy(args = pending.args), pending.parentPid, place)
+    }
+
+    /**
+     * 読み込みの終わった [pending] の [Program] とドライバー。ゲストの spawn はどれもここを通る（[finishExec]・[finishExecWithHandle]）。
+     * WASM の印で始まるのに動かせない（`NOEXEC`）ときは、理由の 1 行をコンソールに書いてから、同じ例外を投げ直す（#1333。
+     * spawn が親に返すのは errno だけで、理由を受け取る口がないため）。起動の init（親がない）は、起動の失敗として別に知らせる
+     */
+    @Throws(FsException::class)
+    private fun programAndDriver(pending: PendingExec): Pair<Program, ProcessDriver> = try {
+        val program = loadedProgram(pending)
+        program to pending.drivers.create(program)
+    } catch (e: FsException) {
+        if (e.errno == Errno.NOEXEC && pending.wasmMagic && pending.parentPid != 0) {
+            writeConsoleLine(UserReasons.consoleLine(pending.path, e.userReason))
+        }
+        throw e
     }
 
     /**
@@ -2267,8 +2284,10 @@ public class Machine private constructor(
         return try {
             awaitProgram(future, null)
         } catch (e: WasmLoadException) {
-            Program.unsuspendableReason(e)?.let { fsError(Errno.NOEXEC, "${pending.path} は待機点に変換できない作りなので動かせない: $it") }
-            fsError(Errno.NOEXEC, "${pending.path} は WASM として読めない: ${e.message}")
+            Program.unsuspendableReason(e)?.let {
+                fsError(Errno.NOEXEC, "${pending.path} は待機点に変換できない作りなので動かせない: $it", UserReasons.UNSUSPENDABLE)
+            }
+            fsError(Errno.NOEXEC, "${pending.path} は WASM として読めない: ${e.message}", e.userReason)
         } catch (e: ProgramLoadBusyException) {
             fsError(Errno.AGAIN, "${pending.path} を読み込めない: ${e.message}")
         } catch (e: WasmTrapException) {

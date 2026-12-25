@@ -23,11 +23,29 @@ pub const Opened = enum {
     failed,
 };
 
-/// [path] をバッファに読む。ない名前は [Opened.new]。ディレクトリ・読めない・大きすぎる（[buffer.MAX_LEN]）・メモリ不足は、
-/// 標準エラーに知らせて [Opened.failed]
+/// 新しい `.lua` のファイルの 1 行目（#19。`./名前.lua` でそのまま動く）
+const LUA_SHEBANG = "#!/bin/lua\n";
+
+/// [path]（ない名前）のバッファを始める。`.lua` なら 1 行目にシバンを入れて、カーソルを 2 行目に置く。
+/// 「変えた」の印は付けない（何も打たずに終われば、保存を聞かずにファイルもできない）
+pub fn newBuffer(path: []const u8) void {
+    buffer.clear();
+    if (!cli.isLuaName(path)) return;
+    // 2 行目は空の行にする（vi は、最後の改行の後ろを行に数えないので、改行を 2 つ入れる）
+    buffer.insert(0, LUA_SHEBANG ++ "\n") catch return;
+    ed.cur = LUA_SHEBANG.len;
+    ed.cur_line = 1;
+    ed.want_dirty = true;
+}
+
+/// [path] をバッファに読む。ない名前は [newBuffer] で始めて [Opened.new]。ディレクトリ・読めない・大きすぎる（[buffer.MAX_LEN]）・
+/// メモリ不足は、標準エラーに知らせて [Opened.failed]
 pub fn open(path: []const u8) Opened {
     const s = fs.stat(path) catch |e| {
-        if (e == error.NOENT) return .new;
+        if (e == error.NOENT) {
+            newBuffer(path);
+            return .new;
+        }
         cli.warnErr(path, e);
         return .failed;
     };

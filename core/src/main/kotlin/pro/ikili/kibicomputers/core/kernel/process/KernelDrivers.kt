@@ -4,6 +4,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.vfs.fsError
 import pro.ikili.kibicomputers.core.runtime.WasmExternKind
 import pro.ikili.kibicomputers.core.runtime.component.link.ComponentHost
+import pro.ikili.kibicomputers.core.runtime.validation.UserReasons
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1Driver
 import pro.ikili.kibicomputers.core.wasi.p2.WasiP2Driver
@@ -36,7 +37,7 @@ internal object KernelDrivers {
             program.component?.let { return WasiP2Driver.create(it) }
             val module = program.module
             val isCommand = module.exports.any { it.name == WasiP1Driver.START && it.kind == WasmExternKind.FUNCTION }
-            if (!isCommand) fsError(Errno.NOEXEC, "動かせる形でない（${WasiP1Driver.START} がない）")
+            if (!isCommand) fsError(Errno.NOEXEC, "動かせる形でない（${WasiP1Driver.START} がない）", UserReasons.NO_START)
             WasiP1.checkImports(module)
             return WasiP1Driver(module)
         }

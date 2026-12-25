@@ -838,7 +838,11 @@ fn spawnProgram(argv: []const []const u8, env: []const process.EnvEntry, map: *F
     defer util.err_fd = saved_err;
     var buf: [fs.MAX_PATH]u8 = undefined;
     const path = findProgram(argv[0], &buf) orelse {
-        util.complain(&.{ argv[0], ": not found" });
+        if (state.interactive and isFileHere(argv[0])) {
+            util.complain(&.{ argv[0], ": not found (try ./", argv[0], ")" });
+        } else {
+            util.complain(&.{ argv[0], ": not found" });
+        }
         state.status = 127;
         return null;
     };
@@ -853,38 +857,44 @@ fn spawnProgram(argv: []const []const u8, env: []const process.EnvEntry, map: *F
     return child;
 }
 
-/// WASM でないファイル: `#!` の行があればそのプログラムで、なければシェルのスクリプトとして動かす
+/// WASM でないファイル（と、動かせない WASM）は、`kibi.cli.interpreterFor` のプログラムに渡す（`#!` → `.lua` は Lua → このシェル）。
+/// 動かせない WASM をシェルに渡しても、読む側（[binaryRefusal]）が文として読まずに断る
 fn spawnScript(path: []const u8, argv: []const []const u8, env: []const process.EnvEntry, fds: []const process.FdAssign) ?process.Child {
-    var head: [256]u8 = undefined;
-    var n: usize = 0;
-    if (fs.open(path, .{})) |fd| {
-        n = io.readAll(fd, &head) catch 0;
-        io.close(fd) catch {};
-    } else |_| {}
-    var interp: []const u8 = self_path;
-    var interp_arg: ?[]const u8 = null;
-    if (n >= 2 and head[0] == '#' and head[1] == '!') {
-        const line_end = util.indexOf(head[2..n], '\n') orelse n - 2;
-        const line = util.trim(head[2 .. 2 + line_end]);
-        var j: usize = 0;
-        while (j < line.len and line[j] != ' ' and line[j] != '\t') j += 1;
-        if (j > 0) {
-            interp = line[0..j];
-            const rest = util.trim(line[j..]);
-            if (rest.len > 0) interp_arg = rest;
-        }
+    var head: [kibi.cli.SCRIPT_HEAD]u8 = undefined;
+    const interp = kibi.cli.interpreterFor(path, kibi.cli.readHead(path, &head), self_path);
+    // カーネルがもうたどったシバンの先で断られたもの。起こし直さずに知らせる
+    if (interp.followed) {
+        util.complain(&.{ argv[0], ": ", interp.path, ": ", kibi.errno.describe(error.NOEXEC) });
+        state.status = 126;
+        return null;
     }
     var list = mem.List([]const u8).init(&mem.ast);
-    list.append(interp) catch return null;
-    if (interp_arg) |a| list.append(a) catch return null;
+    list.append(interp.path) catch return null;
+    if (interp.arg) |a| list.append(a) catch return null;
     list.append(path) catch return null;
     if (argv.len > 1) list.appendSlice(argv[1..]) catch return null;
-    const child = process.spawn(interp, list.items, .{ .env = env, .fds = fds }) catch |e| {
-        util.complain(&.{ argv[0], ": ", interp, ": ", kibi.errno.describe(e) });
+    const child = process.spawn(interp.path, list.items, .{ .env = env, .fds = fds }) catch |e| {
+        util.complain(&.{ argv[0], ": ", interp.path, ": ", kibi.errno.describe(e) });
         state.status = if (e == error.NOENT) 127 else 126;
         return null;
     };
     return child;
+}
+
+/// スクリプトの先頭 [head] に NUL があれば（バイナリ。文として読むと、中の `>` でファイルができる）、断る理由。なければ null（#1333）
+pub fn binaryRefusal(head: []const u8) ?[]const u8 {
+    for (head[0..@min(head.len, kibi.cli.SCRIPT_HEAD)]) |c| {
+        if (c != 0) continue;
+        return if (util.startsWith(head, "\x00asm")) "cannot run this WebAssembly program" else "cannot execute binary file";
+    }
+    return null;
+}
+
+/// [name] が `/` を含まず、今のディレクトリのファイルの名前か（`./name` を試すよう教える。今のディレクトリは探さない。#19）
+noinline fn isFileHere(name: []const u8) bool {
+    if (util.indexOf(name, '/') != null) return false;
+    const st = fs.stat(name) catch return false;
+    return st.kind == .file;
 }
 
 /// パイプライン・後ろ・コマンド置換の段の標準入出力
@@ -2194,6 +2204,17 @@ pub const Reader = struct {
             },
         }
         return true;
+    }
+
+    /// スクリプトのファイルの先頭を読み、バイナリなら断る理由（[binaryRefusal]）を返す。読んだ分は残して [runAll] が使う。
+    /// 見るのは普通のファイルだけ（TTY やパイプは少しずつ届くので、先頭がたまるまで待つと、打った行がすぐに動かない）
+    pub fn refuseBinary(self: *Reader) Error!?[]const u8 {
+        const st = fs.fstat(self.fd) catch return null;
+        if (st.kind != .file) return null;
+        while (!self.eof and self.len < kibi.cli.SCRIPT_HEAD) {
+            if (!(try self.fill())) break;
+        }
+        return binaryRefusal(self.buf[0..self.len]);
     }
 
     /// 入力が尽きるまで動かす
