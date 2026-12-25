@@ -7,6 +7,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.kernel.vfs.fsError
 import pro.ikili.kibicomputers.core.runtime.HostCost
+import pro.ikili.kibicomputers.core.runtime.HostFuel
 import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
 import pro.ikili.kibicomputers.core.runtime.WasmInstance
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
@@ -80,7 +81,7 @@ import pro.ikili.kibicomputers.core.wasi.kibi.KibiTty
  * `kibi:process` の `[static]process.spawn` と `kibi:device` の `[method]device.invoke` だけが待つ（[WasiP1.WAIT_IMPORTS]。
  * [WasiP1KibiProcess]・[WasiP1KibiDevice]）。ほかは待たない。
  * 燃料（仮の値。確定は #251）: 呼び出しごとの基本料金（[HostCost.CALL]）、引数の文字列・list を読む関数は加えて要素の数とバイト数
- * （[P1Canonical]）、`take` は加えて渡したイベントの数、
+ * （[P1Canonical]）、`take` は加えて渡したイベントの数と、中身の大きさ（`KernelEvent.footprint`）のバイト数、
  * `kibi:process` の `list-processes` は加えて件数 × [KibiProcess.PROCESS_LIST_FUEL_PER_ENTRY]（#452）、
  * `kibi:fs/mounts` の `list-mounts`・`list-disks` は加えて件数 × [KibiFs.MOUNT_LIST_FUEL_PER_ENTRY]（#453）。
  * `list-mounts`・`list-disks` は待たず、`cabi_realloc` の中からも呼べる（一覧はカーネルロックの中で写し、ロックを放してから `cabi_realloc` を呼ぶ）。
@@ -182,7 +183,7 @@ internal object WasiP1Kibi {
                 P1Canonical.lowerBatchResult(memory, realloc(ctx, caller), a[2].i(), null, KibiErrors.code(e))
                 return@Fn NONE
             }
-            ctx.hostWork.add(batch.events.size.toLong())
+            ctx.hostWork.add(batch.events.size + HostFuel.bytes(batch.events.sumOf { it.footprint.toLong() }))
             P1Canonical.lowerBatchResult(memory, realloc(ctx, caller), a[2].i(), batch, 0)
             NONE
         },

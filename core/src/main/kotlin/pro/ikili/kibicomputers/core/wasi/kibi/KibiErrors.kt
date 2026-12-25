@@ -8,6 +8,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.FsException
  *
  * `error-code` は p1 の errno から success を除いた名前を同じ順に並べたもので、判別子 = p1 の errno - 1。
  * マシン全体の上限（`ResourceLimitException`）は `nfile`、プロセスのハンドル表が満杯なら `mfile`（カーネルが `MFILE` で投げる）。
+ * 1 台のパイプの数の上限だけは、マシン全体の上限でも `mfile`（#1290）。
  */
 internal object KibiErrors {
     /**

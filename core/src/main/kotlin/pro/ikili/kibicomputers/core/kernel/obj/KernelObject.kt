@@ -1,5 +1,6 @@
 package pro.ikili.kibicomputers.core.kernel.obj
 
+import pro.ikili.kibicomputers.core.kernel.ResourceLimitException
 import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
 
@@ -13,6 +14,9 @@ internal abstract class KernelObject {
     /** [ObjectTable] が割り当てる ID。表に入る前は 0 */
     var id: Int = 0
         internal set
+
+    /** このオブジェクトのホストの費用（#1290）。保存する状態を増やさないよう、フィールドを持たない getter にする */
+    abstract val footprint: HostFootprint
 
     /** その条件を待てるか（待てなければ ABI 層はエラーにする） */
     open fun canWait(condition: WaitCondition): Boolean = false
@@ -49,6 +53,13 @@ internal class ObjectTable {
 
     private var entries: HashMap<Int, Entry>? = null
 
+    /** [ObjectQuota] ごとの、表にある数（中身から数え直せるので保存しない。#1290） */
+    private val counts = IntArray(ObjectQuota.entries.size)
+
+    /** 全項目を見る操作が触った項目の数の合計（テスト用の数え口。#1290） */
+    var visited: Long = 0
+        private set
+
     /** 次に割り当てる ID */
     var nextObjectId: Int = 1
         private set
@@ -56,15 +67,28 @@ internal class ObjectTable {
     /** 表にあるオブジェクトの数 */
     val size: Int get() = entries?.size ?: 0
 
-    /** ID を割り当てて表に足す。参照カウントは 1 */
+    /** [quota] に数えるオブジェクトの数 */
+    fun count(quota: ObjectQuota): Int = counts[quota.ordinal]
+
+    /** [quota] に、あと 1 つ足せるか */
+    fun hasRoom(quota: ObjectQuota): Boolean = quota.perMachine == null || count(quota) < quota.perMachine
+
+    /**
+     * ID を割り当てて表に足す。参照カウントは 1。1 台の数の上限（[ObjectQuota.perMachine]）に届いていれば [ResourceLimitException]
+     * （ゲストに errno を返す所は、何かを作る前に [hasRoom] で確かめる）
+     */
     fun add(obj: KernelObject): Int {
         require(obj.id == 0) { "別の表に入っているオブジェクト" }
+        val quota = obj.footprint.quota
+        val slot = quota.ordinal
+        if (!hasRoom(quota)) throw ResourceLimitException("$quota の数が上限（${quota.perMachine}）")
         val map = entries ?: HashMap<Int, Entry>().also { entries = it }
         var id = nextObjectId
         while (id <= 0 || map.containsKey(id)) id = if (id == Int.MAX_VALUE || id <= 0) 1 else id + 1
         nextObjectId = if (id == Int.MAX_VALUE) 1 else id + 1
         obj.id = id
         map[id] = Entry(obj)
+        counts[slot]++
         return id
     }
 
@@ -72,6 +96,7 @@ internal class ObjectTable {
 
     /** 表にあるオブジェクトをすべて渡す（ID の順は決めない。中で表を変えない） */
     fun forEachObject(action: (KernelObject) -> Unit) {
+        visited += size
         entries?.values?.forEach { action(it.obj) }
     }
 
@@ -88,11 +113,14 @@ internal class ObjectTable {
     fun release(id: Int, sink: WakeSink) {
         val map = entries
         val e = requireNotNull(map?.get(id)) { "オブジェクト $id がない" }
+        // 表から外した後にスタックが尽きて数がずれないように、先に求める
+        val slot = if (e.refCount == 1) e.obj.footprint.quota.ordinal else -1
         e.refCount--
         if (e.refCount > 0) return
         e.obj.onLastClose(sink)
         sink.wakeObject(id)
         map!!.remove(id)
+        counts[slot]--
         e.obj.releaseReferences(this, sink)
     }
 
@@ -111,11 +139,13 @@ internal class ObjectTable {
             map[id] = Entry(obj).also { it.refCount = e.refCount }
         }
         copy.entries = map
+        counts.copyInto(copy.counts)
         return copy
     }
 
     /**
-     * 読んだ保存データから表を組み立てる（#82。戻すのは #85）。[objects] は ID → (実体, 参照の数)。実体の ID は 0 であること
+     * 読んだ保存データから表を組み立てる（#82。戻すのは #85）。[objects] は ID → (実体, 参照の数)。実体の ID は 0 であること。
+     * 数が上限を超えていても断らない（減るまで、新しく足すものだけを断る。#1290）
      */
     fun restoreFrom(nextObjectId: Int, objects: Map<Int, Pair<KernelObject, Int>>) {
         check(entries.isNullOrEmpty()) { "空の表にだけ戻す" }
@@ -128,6 +158,7 @@ internal class ObjectTable {
         }
         entries = map
         this.nextObjectId = nextObjectId
+        recount()
     }
 
     /**
@@ -138,6 +169,13 @@ internal class ObjectTable {
         entries = other.entries
         nextObjectId = other.nextObjectId
         other.entries = null
+        recount()
+        other.recount()
+    }
+
+    private fun recount() {
+        counts.fill(0)
+        entries?.values?.forEach { counts[it.obj.footprint.quota.ordinal]++ }
     }
 
     /** ID → 参照の数を ID の順に渡す（保存の書き出し用） */

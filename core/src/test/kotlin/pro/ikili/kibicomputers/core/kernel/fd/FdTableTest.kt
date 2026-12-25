@@ -13,7 +13,9 @@ import pro.ikili.kibicomputers.core.kernel.RecordingSink
 import pro.ikili.kibicomputers.core.kernel.io.ByteStream
 import pro.ikili.kibicomputers.core.kernel.obj.HandleEntry
 import pro.ikili.kibicomputers.core.kernel.obj.HandleRights
+import pro.ikili.kibicomputers.core.kernel.obj.HostFootprint
 import pro.ikili.kibicomputers.core.kernel.obj.KernelObject
+import pro.ikili.kibicomputers.core.kernel.obj.ObjectQuota
 import pro.ikili.kibicomputers.core.kernel.process.DEFAULT_HANDLE_LIMIT
 import pro.ikili.kibicomputers.core.kernel.process.ModuleHash
 import pro.ikili.kibicomputers.core.kernel.process.Process
@@ -34,6 +36,7 @@ import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
 /** fd 表の操作（#58）: いちばん小さい番号、dup・dup2・renumber・close と参照カウント、上限、読み書きの振り分け、`/dev/tty`（#485） */
 class FdTableTest {
     private class Obj : KernelObject() {
+        override val footprint: HostFootprint get() = HostFootprint.counted(ObjectQuota.HANDLES)
         var closed = 0
 
         override fun copyForSnapshot(): KernelObject = Obj()

@@ -12,6 +12,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.kernel.vfs.fsError
 import pro.ikili.kibicomputers.core.runtime.HostCost
+import pro.ikili.kibicomputers.core.runtime.HostFuel
 import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
 import pro.ikili.kibicomputers.core.runtime.WasmInstance
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
@@ -52,7 +53,7 @@ import pro.ikili.kibicomputers.core.wasi.kibi.KibiProcess
  * 取り消す）に任せる。`finishExecWithHandle` を呼ばないので子は作られない。
  * 不正なハンドル（`pid`・`[resource-drop]`）はトラップ（結果に error-code がない。Component Model と同じ）。
  * 燃料（仮の値。確定は #251）: 呼び出しごとの基本料金（[HostCost.CALL]。巻き直して着いた `spawn` も1回と数える）。
- * `spawn`・`set-cwd` は加えて読んだ引数の要素の数とバイト数（[P1Canonical]）。`list-processes` は加えて件数 × [KibiProcess.PROCESS_LIST_FUEL_PER_ENTRY]。
+ * `spawn`・`set-cwd` は加えて読んだ引数の要素の数とバイト数（[P1Canonical]）。`list-processes` は加えて件数 × [KibiProcess.PROCESS_LIST_FUEL_PER_ENTRY] と、書き出す `args` の数とバイト数。
  * `list-processes` は待たず、`cabi_realloc` の中からも呼べる。一覧はカーネルロックの中で写し、ロックを放してから `cabi_realloc` を呼ぶ
  * （`cabi_realloc` の中でほかのプロセスが変わっても、返すのは呼んだ時点の写し）。
  */
@@ -252,6 +253,8 @@ internal class WasiP1KibiProcess(
             Fn("list-processes", type(1), HostCost.CALL, needsRealloc = true, mayWait = false) { caller, a ->
                 val memory = WasiP1Kibi.memoryOf(caller)
                 val entries = KibiProcess.list(ctx)
+                // 書き出す args の分（p2 では lower が払う。#1290）
+                ctx.hostWork.add(entries.sumOf { e -> e.args.sumOf { HostFuel.LIST_ELEMENT + HostFuel.bytes(it.size) } })
                 P1Canonical.lowerProcessListResult(memory, WasiP1Kibi.realloc(ctx, caller), a[0].i(), entries)
                 NONE
             },
