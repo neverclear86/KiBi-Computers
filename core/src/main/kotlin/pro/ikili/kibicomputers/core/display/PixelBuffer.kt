@@ -8,6 +8,8 @@ import org.jetbrains.annotations.ApiStatus
  * 1ピクセルは `0xRRGGBB` の 24 ビット RGB で、上位 8 ビットは捨てる（透明度は持たない）。
  * 画面のティアに応じた色の丸めはこのバッファではしない。
  *
+ * [fill]・[copy]・[setPixels]・[clear]・[resize] は触ったピクセルの数を返す（書く側の重さはこの数で数える。#1298）。
+ *
  * 座標は左上が `(0, 0)`。1ピクセルを読む関数は画面の外を指すと例外を投げ、書き込む関数は
  * 画面の内側だけに切り取って書く。描画は整数演算だけで行う。線などの図形の描画は #141 で足す。
  *
@@ -57,16 +59,16 @@ public constructor(width: Int, height: Int) {
         pixels[y * width + x] = rgb and RGB_MASK
     }
 
-    /** 矩形 `(x, y, w, h)` を [rgb] で塗る。画面の外の部分は無視する。 */
-    public fun fill(x: Int, y: Int, w: Int, h: Int, rgb: Int) {
+    /** 矩形 `(x, y, w, h)` を [rgb] で塗る。画面の外の部分は無視する。触ったピクセルの数を返す。 */
+    public fun fill(x: Int, y: Int, w: Int, h: Int, rgb: Int): Int {
         revision++
         val c = rgb and RGB_MASK
         val x0 = Rects.start(x, width)
         val x1 = Rects.end(x, w, width)
-        if (x0 >= x1) return
+        if (x0 >= x1) return 0
         val y0 = Rects.start(y, height)
         val y1 = Rects.end(y, h, height)
-        if (y0 >= y1) return
+        if (y0 >= y1) return 0
         log?.record {
             byte(SyncOps.PIXEL_FILL)
             uint(x0)
@@ -78,6 +80,7 @@ public constructor(width: Int, height: Int) {
         for (row in y0 until y1) {
             pixels.fill(c, row * width + x0, row * width + x1)
         }
+        return (x1 - x0) * (y1 - y0)
     }
 
     /**
@@ -85,8 +88,10 @@ public constructor(width: Int, height: Int) {
      *
      * 写し元・写し先とも画面の内側に切り取る。重なっていても写す前の内容が写る。
      * 写し先にならなかったピクセルは元のまま残る。
+     *
+     * @return 触ったピクセルの数（写し先のピクセル）
      */
-    public fun copy(x: Int, y: Int, w: Int, h: Int, dx: Int, dy: Int) {
+    public fun copy(x: Int, y: Int, w: Int, h: Int, dx: Int, dy: Int): Int {
         revision++
         log?.record {
             byte(SyncOps.PIXEL_COPY)
@@ -97,26 +102,30 @@ public constructor(width: Int, height: Int) {
             sint(dx)
             sint(dy)
         }
-        Rects.copy(arrayOf(pixels), width, height, x, y, w, h, dx, dy)
+        return Rects.copy(width, height, x, y, w, h, dx, dy) { sourceX, sourceY, targetX, targetY, length ->
+            // 同じ配列の中の重なりは System.arraycopy が正しく扱う
+            System.arraycopy(pixels, sourceY * width + sourceX, pixels, targetY * width + targetX, length)
+        }
     }
 
     /**
      * [src] の画像（幅 [w]・高さ [h]）を `(x, y)` に書く（画像の転送）。
      * 画像の `(i, j)` のピクセルは `src[offset + j * stride + i]`。画面の外の部分は捨てる。
      *
+     * @return 触ったピクセルの数
      * @throws IllegalArgumentException [w] か [h] が負、または [stride] が [w] より小さいとき
      * @throws IndexOutOfBoundsException [src] に画像の全体が入っていないとき
      */
     @Throws(IllegalArgumentException::class, IndexOutOfBoundsException::class)
-    public fun setPixels(x: Int, y: Int, w: Int, h: Int, src: IntArray, offset: Int, stride: Int) {
+    public fun setPixels(x: Int, y: Int, w: Int, h: Int, src: IntArray, offset: Int, stride: Int): Int {
         checkImage(w, h, src.size, offset, stride)
         revision++
         val x0 = Rects.start(x, width)
         val x1 = Rects.end(x, w, width)
-        if (x0 >= x1) return
+        if (x0 >= x1) return 0
         val y0 = Rects.start(y, height)
         val y1 = Rects.end(y, h, height)
-        if (y0 >= y1) return
+        if (y0 >= y1) return 0
         for (row in y0 until y1) {
             val from = offset + (row - y) * stride + (x0 - x)
             val to = row * width
@@ -133,6 +142,7 @@ public constructor(width: Int, height: Int) {
                 for (col in x0 until x1) rgb(pixels[row * width + col])
             }
         }
+        return (x1 - x0) * (y1 - y0)
     }
 
     /**
@@ -153,24 +163,26 @@ public constructor(width: Int, height: Int) {
         }
     }
 
-    /** 画面全体を [rgb] で塗る。 */
+    /** 画面全体を [rgb] で塗る。触ったピクセルの数を返す。 */
     @JvmOverloads
-    public fun clear(rgb: Int = DEFAULT_COLOR) {
+    public fun clear(rgb: Int = DEFAULT_COLOR): Int {
         revision++
         log?.record {
             byte(SyncOps.PIXEL_CLEAR)
             rgb(rgb)
         }
         pixels.fill(rgb and RGB_MASK)
+        return pixels.size
     }
 
     /**
      * 大きさを変える。左上の重なる部分の内容は残し、増えた部分は [DEFAULT_COLOR] にする。
      *
+     * @return 触ったピクセルの数（作り直した画面の全部）
      * @throws IllegalArgumentException 大きさが正でないとき、または大きすぎるとき
      */
     @Throws(IllegalArgumentException::class)
-    public fun resize(newWidth: Int, newHeight: Int) {
+    public fun resize(newWidth: Int, newHeight: Int): Int {
         Rects.area(newWidth, newHeight)
         revision++
         log?.record {
@@ -181,6 +193,7 @@ public constructor(width: Int, height: Int) {
         pixels = Rects.resize(pixels, width, height, newWidth, newHeight, DEFAULT_COLOR)
         width = newWidth
         height = newHeight
+        return pixels.size
     }
 
     /** 大きさとすべてのピクセルが [other] と同じか。 */

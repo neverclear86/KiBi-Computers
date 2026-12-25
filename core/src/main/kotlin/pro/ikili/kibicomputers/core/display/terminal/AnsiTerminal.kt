@@ -28,10 +28,10 @@ internal interface TerminalListener {
  * 色は [maxColors]（画面と GPU の色数の低い方）に合わせて丸める（[TerminalColors]）。
  * 代替画面（エディタ用）に入っている間は、元の画面の中身を写しとして持ち、出るときに [buffer] に書き戻す。
  *
- * 続けて来たスクロール（LF・`ESC [ S` など、同じ領域を上へ送るもの）は、[buffer] に書く前にまとめて1回の写しにする
- * （領域の高さ以上なら消すだけにする。#357）。[buffer] には、[write] から戻るまでに必ず書く。
+ * 続けて来たスクロール（LF・`ESC [ S` など、同じ領域を上へ送るもの）は、[buffer] に書く前にまとめて1回の
+ * [TextBuffer.scroll] にする（消す行は領域の高さまで。#357）。[buffer] には、[write] から戻るまでに必ず書く。
  *
- * 処理の重さは「触ったセルの数」（書いた・消した・写したセル。読んだバイトも1つずつ数える）で [cost] に数える。
+ * 処理の重さは「触ったセルの数」（[buffer] の操作が返す数の和。読んだバイトも1つずつ数える）で [cost] に数える。
  * [write] に上限を渡すと、上限に届いたところで読むのを止める（続きは次の [write] に渡す）。
  *
  * 状態は番号・真偽・配列だけで持つ。スレッドセーフではない。
@@ -134,7 +134,7 @@ internal class AnsiTerminal(
     private var runFg = 0
     private var runBg = 0
 
-    // まだバッファに写していない、続けて来た上へのスクロール（行 scrollFrom〜scrollBottom を scrollLines 行。#357）
+    // まだバッファに書いていない、続けて来た上へのスクロール（行 scrollFrom〜scrollBottom を scrollLines 行。#357）
     private var scrollLines = 0
     private var scrollFrom = 0
     private var scrollBottom = 0
@@ -624,8 +624,7 @@ internal class AnsiTerminal(
         if (insertMode) {
             flushRun()
             flushScroll()
-            cost += columns - cursorX
-            buffer.copy(cursorX, cursorY, columns - cursorX - width, 1, width, 0)
+            cost += buffer.copy(cursorX, cursorY, columns - cursorX - width, 1, width, 0)
         }
         appendRun(cursorX, cursorY, cp)
         if (width == 2) appendRun(cursorX + 1, cursorY, TextBuffer.BLANK)
@@ -664,7 +663,6 @@ internal class AnsiTerminal(
     private fun flushRun() {
         if (runCells == 0) return
         flushScroll()
-        cost += runCells
         // 全角の文字の右半分に書くときは、左の全角の文字を消す（描画で右半分が隠れないように）
         if (runX > 0 && runX - 1 < buffer.width && runY < buffer.height) {
             val left = buffer.getCodePoint(runX - 1, runY)
@@ -672,7 +670,7 @@ internal class AnsiTerminal(
                 buffer.set(runX - 1, runY, TextBuffer.BLANK, buffer.getForeground(runX - 1, runY), buffer.getBackground(runX - 1, runY))
             }
         }
-        buffer.write(runX, runY, run.toString(), runFg, runBg)
+        cost += buffer.write(runX, runY, run.toString(), runFg, runBg)
         run.setLength(0)
         runCells = 0
     }
@@ -758,15 +756,13 @@ internal class AnsiTerminal(
         val x1 = to.coerceIn(0, columns)
         if (x0 >= x1) return
         flushScroll()
-        cost += x1 - x0
-        buffer.fill(x0, y, x1 - x0, 1, TextBuffer.BLANK, eraseFg, eraseBg)
+        cost += buffer.fill(x0, y, x1 - x0, 1, TextBuffer.BLANK, eraseFg, eraseBg)
     }
 
     private fun fillRows(from: Int, to: Int) {
         if (from >= to) return
         flushScroll()
-        cost += (to - from).toLong() * columns
-        buffer.fill(0, from, columns, to - from, TextBuffer.BLANK, eraseFg, eraseBg)
+        cost += buffer.fill(0, from, columns, to - from, TextBuffer.BLANK, eraseFg, eraseBg)
     }
 
     private fun eraseInDisplay(n: Int) {
@@ -796,8 +792,7 @@ internal class AnsiTerminal(
     private fun insertChars(n: Int) {
         val count = minOf(n, columns - cursorX)
         flushScroll()
-        cost += columns - cursorX
-        buffer.copy(cursorX, cursorY, columns - cursorX - count, 1, count, 0)
+        cost += buffer.copy(cursorX, cursorY, columns - cursorX - count, 1, count, 0)
         fillRow(cursorY, cursorX, cursorX + count)
         wrapPending = false
     }
@@ -805,8 +800,7 @@ internal class AnsiTerminal(
     private fun deleteChars(n: Int) {
         val count = minOf(n, columns - cursorX)
         flushScroll()
-        cost += columns - cursorX
-        buffer.copy(cursorX + count, cursorY, columns - cursorX - count, 1, -count, 0)
+        cost += buffer.copy(cursorX + count, cursorY, columns - cursorX - count, 1, -count, 0)
         fillRow(cursorY, columns - count, columns)
         wrapPending = false
     }
@@ -829,7 +823,7 @@ internal class AnsiTerminal(
 
     private fun scrollDown(n: Int) = scrollRegionDown(top, n)
 
-    // 行 from〜bottom を n 行上へずらし、下に空いた行を消す。すぐには写さず、続けて来た分とまとめる（#357）
+    // 行 from〜bottom を n 行上へずらし、下に空いた行を消す。すぐには書かず、続けて来た分とまとめる（#357）
     private fun scrollRegionUp(from: Int, n: Int) {
         val height = bottom - from + 1
         if (scrollLines > 0 && (from != scrollFrom || bottom != scrollBottom || eraseFg != scrollFg || eraseBg != scrollBg)) {
@@ -841,34 +835,24 @@ internal class AnsiTerminal(
             scrollFg = eraseFg
             scrollBg = eraseBg
         }
-        // 領域の高さ以上は、全部を消すのと同じ
+        // 領域の高さ以上は、全部を消すのと同じ（消す行は領域の高さまで）
         scrollLines = (scrollLines.toLong() + n).coerceAtMost(height.toLong()).toInt()
     }
 
-    // まとめておいた上へのスクロールを書くと触るセルの数
-    private fun pendingScrollCost(): Long = if (scrollLines == 0) 0 else (scrollBottom - scrollFrom + 1).toLong() * columns
+    // まとめておいた上へのスクロールを書くと触るセルの数（消す行のセル）。書く前に上限と比べるための見込み
+    private fun pendingScrollCost(): Long = scrollLines.toLong() * columns
 
-    // まとめておいた上へのスクロールを、1回の写しと消去でバッファに書く
+    // まとめておいた上へのスクロールを、1回でバッファに書く
     private fun flushScroll() {
-        val count = scrollLines
-        if (count == 0) return
-        cost += pendingScrollCost()
+        if (scrollLines == 0) return
+        cost += buffer.scroll(scrollFrom, scrollBottom, scrollLines, scrollFg, scrollBg)
         scrollLines = 0
-        val height = scrollBottom - scrollFrom + 1
-        if (count < height) buffer.copy(0, scrollFrom + count, columns, height - count, 0, -count)
-        buffer.fill(0, scrollBottom - count + 1, columns, count, TextBuffer.BLANK, scrollFg, scrollBg)
     }
 
     // 行 from〜bottom を n 行下へずらし、上に空いた行を消す
     private fun scrollRegionDown(from: Int, n: Int) {
-        val height = bottom - from + 1
-        val count = minOf(n, height)
-        if (count < height) {
-            flushScroll()
-            cost += (height - count).toLong() * columns
-            buffer.copy(0, from, columns, height - count, 0, count)
-        }
-        fillRows(from, from + count)
+        flushScroll()
+        cost += buffer.scroll(from, bottom, -n, eraseFg, eraseBg)
     }
 
     private fun setMargins(t: Int, b: Int) {
@@ -884,8 +868,7 @@ internal class AnsiTerminal(
         top = 0
         bottom = rows - 1
         flushScroll()
-        cost += columns.toLong() * rows
-        buffer.fill(0, 0, columns, rows, 'E'.code, TextBuffer.DEFAULT_FOREGROUND, TextBuffer.DEFAULT_BACKGROUND)
+        cost += buffer.fill(0, 0, columns, rows, 'E'.code, TextBuffer.DEFAULT_FOREGROUND, TextBuffer.DEFAULT_BACKGROUND)
         cursorX = 0
         cursorY = 0
         wrapPending = false
@@ -925,7 +908,7 @@ internal class AnsiTerminal(
     private fun enterAlternate() {
         if (alternateScreen) return
         flushScroll()
-        cost += columns.toLong() * rows
+        // 写しは行の参照だけなので数えない。重さは消すセルで数える
         savedMain = buffer.copyOf()
         fillRows(0, rows)
     }
@@ -939,7 +922,6 @@ internal class AnsiTerminal(
     // 写しの中身を、同じ色が続くセルをまとめて書き戻す（描画命令の記録を小さくするため）
     private fun restoreBuffer(from: TextBuffer) {
         flushScroll()
-        cost += columns.toLong() * rows
         val sb = StringBuilder()
         for (y in 0 until minOf(rows, from.height)) {
             var x = 0
@@ -953,7 +935,7 @@ internal class AnsiTerminal(
                     sb.appendCodePoint(from.getCodePoint(end, y))
                     end++
                 }
-                buffer.write(x, y, sb.toString(), fg, bg)
+                cost += buffer.write(x, y, sb.toString(), fg, bg)
                 x = end
             }
         }
@@ -985,10 +967,9 @@ internal class AnsiTerminal(
         cursorX = 0
         cursorY = 0
         state = GROUND
-        // 画面全体を消すので、まとめておいたスクロールは写さずに捨てる
+        // 画面全体を消すので、まとめておいたスクロールは書かずに捨てる
         scrollLines = 0
-        cost += columns.toLong() * rows
-        buffer.clear()
+        cost += buffer.clear()
     }
 
     // バッファの大きさが外から変わっていたら合わせる

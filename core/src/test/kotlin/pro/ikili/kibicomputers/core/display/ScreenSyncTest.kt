@@ -87,11 +87,12 @@ class ScreenSyncTest {
         for (tick in 0 until 200) {
             repeat(rnd.nextInt(6)) {
                 val t = server.text
-                when (rnd.nextInt(10)) {
+                when (rnd.nextInt(11)) {
                     0 -> t.set(rnd.nextInt(-2, 42), rnd.nextInt(-2, 14), 'a'.code + rnd.nextInt(26), rnd.nextInt(), rnd.nextInt())
                     1 -> t.write(rnd.nextInt(-5, 40), rnd.nextInt(-1, 13), "x\uD800yあ😀", rnd.nextInt(), rnd.nextInt())
                     2 -> t.fill(rnd.nextInt(-5, 40), rnd.nextInt(-5, 12), rnd.nextInt(-1, 20), rnd.nextInt(-1, 8), '#'.code, rnd.nextInt(), rnd.nextInt())
                     3 -> t.copy(rnd.nextInt(-5, 40), rnd.nextInt(-5, 12), rnd.nextInt(30), rnd.nextInt(10), rnd.nextInt(-5, 5), rnd.nextInt(-3, 3))
+                    4 -> t.scroll(rnd.nextInt(-2, 12), rnd.nextInt(-2, 14), rnd.nextInt(-14, 14), rnd.nextInt(), rnd.nextInt())
                     else -> {
                         if (sender.pixels == null) sender.pixels = server.pixels()
                         val p = server.pixels()!!

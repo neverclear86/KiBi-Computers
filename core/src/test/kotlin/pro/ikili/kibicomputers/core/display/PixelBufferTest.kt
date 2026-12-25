@@ -71,6 +71,19 @@ class PixelBufferTest {
     }
 
     @Test
+    fun `書く操作は触ったピクセルの数を返す`() {
+        val b = PixelBuffer(3, 3)
+        assertEquals(2, b.fill(1, -1, 5, 2, 7))
+        assertEquals(0, b.fill(3, 0, 1, 1, 7))
+        assertEquals(4, b.copy(0, 0, 2, 2, 1, 1))
+        assertEquals(0, b.copy(0, 0, 2, 2, 3, 0))
+        assertEquals(1, b.setPixels(2, -1, 2, 2, intArrayOf(1, 2, 3, 4), 0, 2))
+        assertEquals(0, b.setPixels(3, 0, 1, 1, intArrayOf(1), 0, 1))
+        assertEquals(9, b.clear())
+        assertEquals(8, b.resize(4, 2))
+    }
+
+    @Test
     fun `clearとresizeとcopyOf`() {
         val b = PixelBuffer(2, 1)
         b.clear(0xABCDEF)
