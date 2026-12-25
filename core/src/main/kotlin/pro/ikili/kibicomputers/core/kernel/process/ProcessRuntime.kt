@@ -120,7 +120,7 @@ internal class ProcessRuntime(
     @JvmField
     var consolePumpReserved: Boolean = false
 
-    /** 一時停止の数え（スケジューラの「実行中」）に入っている */
+    /** スケジューラの「実行中」の数えに入っている。カーネルロックの中で読み書きする */
     var active: Boolean = false
 
     /** WASM のスタックがある（step の途中、専用スレッドが動いている間）。待機点かの判定に使う */
@@ -194,7 +194,10 @@ internal class ProcessRuntime(
      */
     var restoreWake: Boolean = false
 
-    /** 燃料待ち（・一時停止の解除待ち）から起こされた */
+    /**
+     * 燃料待ち（・quiesce の解除待ち）から起こされた。燃料待ちの列に入れるときに下ろす。立ったまま列に残っているものは、CPU の待ち行列へ
+     * 入れ終えた後の例外で列から外しそこねたもの（[Machine.wakeFuelWaitersLocked] が、起こし直さずに外す。#1327）。カーネルロックの中で読み書きする
+     */
     var fuelReady: Boolean = false
 
     /** 燃料待ちの列に、スレッドを持たない待ち手として入っている */

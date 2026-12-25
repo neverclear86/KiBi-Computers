@@ -23,6 +23,7 @@ import pro.ikili.kibicomputers.core.kernel.process.ProcessContext
 import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.kernel.process.StepResult
+import pro.ikili.kibicomputers.core.kernel.quiesceAndAwait
 import pro.ikili.kibicomputers.core.kernel.spawnTest
 import pro.ikili.kibicomputers.core.kernel.stateOf
 import pro.ikili.kibicomputers.core.kernel.tickUntilTrue
@@ -185,19 +186,20 @@ class EventWaitTest {
     }
 
     @Test
-    fun `待っている間のstopでKILLED、pauseAllは成功し、一時停止中のイベントは再開後に届く`() = timeout(limit) {
+    fun `待っている間のstopでKILLED、quiesceは待機点で止まり、止めている間のイベントは再開後に届く`() = timeout(limit) {
         Harness().use { h ->
             val m = h.machine()
             val handle = AtomicInteger(-1)
             val pid = m.spawnTest(h.program(emptyModule()), waitPointDriver(handle))
             h.tickUntilTrue { m.stateOf(pid) == ProcessState.WAITING_EVENT }
-            val pause = h.scheduler.pauseAll(5_000)
+            val pause = h.quiesceAndAwait(m)
             assertEquals(1, m.postEvent(ev(value = 11)))
             repeat(3) { h.scheduler.tick() }
             Thread.sleep(20)
-            // 起こされて CPU の待ち行列に入る（RUNNABLE）が、一時停止の間は resume されない
+            // 起こされて CPU の待ち行列に入る（RUNNABLE）が、止めている間は resume されない
             assertTrue(m.stateOf(pid) == ProcessState.WAITING_EVENT || m.stateOf(pid) == ProcessState.RUNNABLE, "${m.stateOf(pid)}")
-            assertTrue(m.isAtWaitPoint, "一時停止の間は待機点のまま")
+            // 起こされた step は 1 回だけ始まって戻る（#1020）ので、戻るのを待つ
+            eventually(message = "止めている間に待機点へ戻らない") { m.isAtWaitPoint }
             pause.close()
             h.tickUntilTrue { m.stateOf(pid).isTerminal }
             assertEquals(11, m.exited(pid))

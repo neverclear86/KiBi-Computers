@@ -57,12 +57,12 @@ class MachineManagerSaveTest {
     }
 
     @Test
-    fun `quiesceAllで全台を止め、endQuiesceで続けて取り出し済みの印も消す`() = timeout(limit) {
+    fun `beginQuiesceで全台を止め、endQuiesceで続けて取り出し済みの印も消す`() = timeout(limit) {
         Harness().use { h ->
             val manager = MachineManager<String>(h.scheduler, MachineErrorListener.IGNORE)
             val a = manager.attach("a", host, config)
             val b = manager.attach("b", host, config)
-            manager.quiesceAll()
+            assertTrue(manager.beginQuiesce("a") && manager.beginQuiesce("b"))
             assertTrue(a.isQuiesced && b.isQuiesced)
             assertNotNull(manager.capture("a", CapturePolicy.SKIP_IF_TRANSIENT))
             assertTrue(manager.isCaptured("a"))
