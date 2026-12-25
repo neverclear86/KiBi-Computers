@@ -16,6 +16,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 import run.endive.runtime.ByteBufferMemory
 import run.endive.runtime.Memory
+import run.endive.wasm.types.MemoryLimits
 import java.lang.reflect.Method
 
 /**
@@ -154,13 +155,19 @@ class ImportedMemoryTest {
     }
 
     @Test
-    fun `包みは、元のメモリが上書きしているdefaultメソッドを、すべて上書きしている`() {
+    fun `どの包みも、元のメモリが上書きしているdefaultメソッドを、すべて上書きしている`() {
         // Kotlin の by は Java の default メソッドを渡さない。Endive を上げて増えたら、ここで落ちる
         fun signatures(methods: List<Method>) = methods.mapTo(HashSet()) { m -> "${m.name}(${m.parameterTypes.joinToString { it.name }})" }
         val defaults = signatures(Memory::class.java.methods.filter { it.isDefault })
         val overridden = listOf(WrittenPagesMemory::class.java, LazyMemory::class.java, ByteBufferMemory::class.java)
             .flatMapTo(HashSet()) { signatures(it.declaredMethods.toList()) } intersect defaults
         assertTrue(overridden.any { it.startsWith("copy(") }, "$overridden")
-        assertEquals(emptySet<String>(), overridden - signatures(ImportedMemory::class.java.declaredMethods.toList()))
+        // ページで数える包み（private なので、作ったものから型を取る）
+        val config = WasmInstanceConfig.builder().memoryLimit(8, pageBudget).build()
+        val budgeted = createMemory(MemoryLimits(1, 8), config, ArrayList()).javaClass
+        assertEquals("BudgetedMemory", budgeted.simpleName)
+        for (wrapper in listOf(ImportedMemory::class.java, budgeted)) {
+            assertEquals(emptySet<String>(), overridden - signatures(wrapper.declaredMethods.toList()), wrapper.simpleName)
+        }
     }
 }

@@ -66,6 +66,7 @@ import run.endive.wasm.UnlinkableException
 import run.endive.wasm.WasmEngineException
 import run.endive.wasm.types.ActiveDataSegment
 import run.endive.wasm.types.ActiveElement
+import run.endive.wasm.types.DataSegment
 import run.endive.wasm.types.ExternalType
 import run.endive.wasm.types.FunctionImport
 import run.endive.wasm.types.FunctionType
@@ -1039,6 +1040,8 @@ internal class MemoryLimitFailure(message: String) : RuntimeException(message, n
 
 /**
  * `grow` を [budget] で数える Endive のメモリ（#39）。ほかの操作は [inner] にそのまま渡す。
+ * `by inner` は Java の default メソッドを渡さないので、[inner] の側が上書きしているもの（[copy] と 3 引数の [initialize]）は
+ * ここでも書く（漏れは `ImportedMemoryTest` が落とす。#1346）。
  *
  * [reserved] は [budget] から確保したページ数。インスタンスを閉じたときに [releaseAll] で返す。
  */
@@ -1067,6 +1070,11 @@ private class BudgetedMemory(
         reserved += size
         return previous
     }
+
+    override fun initialize(instance: Instance, dataSegments: Array<DataSegment>?, memoryIndex: Int) =
+        inner.initialize(instance, dataSegments, memoryIndex)
+
+    override fun copy(dest: Int, src: Int, size: Int) = inner.copy(dest, src, size)
 
     /** 確保した分をすべて返す。以後 `grow` は数えない（閉じたインスタンスのメモリ）。2回呼んでもよい */
     @Synchronized
