@@ -1183,24 +1183,40 @@ public class Machine private constructor(
         deltaBase: DeltaBase? = null,
         fullSaveRule: FullSaveRule = FullSaveRule.DEFAULT,
     ): CaptureAttempt<KernelStateCopy> {
-        // 写しの中で止めたプロセスのログは、カーネルロックを放してから、1 回の写しにつき 1 件にまとめて出す（#1198）
-        val unsaveable = ArrayList<String>()
-        val attempt = captureCopyAttempt(policy, deltaBase, fullSaveRule, unsaveable)
-        if (unsaveable.isNotEmpty()) {
+        // 写しの中で止めたプロセスのログは、カーネルロックを放してから、種類ごとに 1 回の写しにつき 1 件にまとめて出す（#1198）
+        val stopped = CaptureStops()
+        val attempt = captureCopyAttempt(policy, deltaBase, fullSaveRule, stopped)
+        val blocked = stopped.blocked
+        if (blocked.isNotEmpty()) {
             reportGuestLog(GuestLogLimiter.Kind.UNSAVEABLE_PROCESS) {
-                val shown = unsaveable.joinToString("、", limit = LOGGED_UNSAVEABLE, truncated = "ほか ${unsaveable.size - LOGGED_UNSAVEABLE} 個")
-                "マシン $id のプロセス ${unsaveable.size} 個は保存できないので、保存データの中では止める: $shown"
+                val shown = blocked.joinToString("、", limit = LOGGED_UNSAVEABLE, truncated = "ほか ${blocked.size - LOGGED_UNSAVEABLE} 個")
+                "マシン $id のプロセス ${blocked.size} 個は保存できないので、保存データの中では止める: $shown"
+            }
+        }
+        stopped.failed.firstOrNull()?.let { (pid, failure) ->
+            reportGuestLog(GuestLogLimiter.Kind.CAPTURE_FAILED, failure) {
+                val others = if (stopped.failed.size > 1) "（ほか ${stopped.failed.size - 1} 個も）" else ""
+                "マシン $id の pid $pid の状態を取り出せないので、保存データの中では止める$others: $failure"
             }
         }
         return attempt
     }
 
-    /** [captureCopyAttempt] の本体。保存できないので写しの中で止めたプロセスの pid と理由を [unsaveable] に足す（ログは出さない） */
+    /** 写しの中で止めたプロセス（ログ用。#1198） */
+    private class CaptureStops {
+        /** 保存できないもの（pid と理由） */
+        val blocked = ArrayList<String>()
+
+        /** 状態の取り出しが例外を投げたもの（pid と例外） */
+        val failed = ArrayList<Pair<Int, Exception>>()
+    }
+
+    /** [captureCopyAttempt] の本体。写しの中で止めたプロセスを [stopped] に足す（ログは出さない） */
     private fun captureCopyAttempt(
         policy: CapturePolicy,
         deltaBase: DeltaBase?,
         fullSaveRule: FullSaveRule,
-        unsaveable: MutableList<String>,
+        stopped: CaptureStops,
     ): CaptureAttempt<KernelStateCopy> = lock.withLockValue {
         // 復元の途中（知らせが返るまで）・冷えた起動待ちは写さない（表が空か、入れたばかりで、前の世代を残す。#85、#589）
         // CRASHED の台は写さない（#698）。ケースが知らせを受けて外すまでの間に呼ばれうる。CRASHED は抜けないので、ここで見れば足りる
@@ -1227,7 +1243,7 @@ public class Machine private constructor(
                     SaveReadiness.UNSAVEABLE -> copy.killInCopy(process.pid)
                     SaveReadiness.TRANSIENT -> if (policy == CapturePolicy.KILL_TRANSIENT) copy.killInCopy(process.pid)
                     SaveReadiness.READY -> captureBlockerLocked(process)?.let {
-                        unsaveable += "pid ${process.pid}（$it）"
+                        stopped.blocked += "pid ${process.pid}（$it）"
                         copy.killInCopy(process.pid)
                     }
                 }
@@ -1242,7 +1258,7 @@ public class Machine private constructor(
         copy.deltaBase = if (full) null else deltaBase
         copy.onCommitted = { c, id, generation -> commitCapture(c, id, generation) }
         // ② 理由が NONE のときだけ中身を取る（NONE でなければ、待機点にいないプロセスのインスタンスを読まない。#82 の 12.）
-        if (copy.coldBootReason == ColdBootReason.NONE) captureContentLocked(copy, unsaveable)
+        if (copy.coldBootReason == ColdBootReason.NONE) captureContentLocked(copy, stopped)
         // 写しの中で殺したプロセスは基準なし（古い基準を残さない。#83）
         for (pid in copy.killedPids) runtimes[pid]?.memoryBase = MemoryBase.None
         // ③ ②で init を殺して冷えた起動になったら、取った中身を捨てる。この写しで読み取り専用に戻したプロセスは基準なしに戻す
@@ -1334,9 +1350,9 @@ public class Machine private constructor(
 
     /**
      * 写しの中身を取る（#82 の 11. ②。カーネルロックの中）: 生きているプロセスのホスト側の処理の待ちを外し、ABI 層の写しを取り
-     * （取れなければ写しの中で殺し、pid と理由を [unsaveable] に足す）、`/tmp` の写しと、開いたファイルの FS の中のパスを取る
+     * （取れなければ写しの中で殺し、[stopped] に足す）、`/tmp` の写しと、開いたファイルの FS の中のパスを取る
      */
-    private fun captureContentLocked(copy: KernelStateCopy, unsaveable: MutableList<String>) {
+    private fun captureContentLocked(copy: KernelStateCopy, stopped: CaptureStops) {
         val live = kernel.processes.all().filter { copy.processes[it.pid]?.state?.isTerminal == false }.map { it.pid }
         for (pid in live) copy.dropHostWaitsInCopy(pid)
         for (pid in live) {
@@ -1368,7 +1384,8 @@ public class Machine private constructor(
                 }
             }
             if (payload == null || driver == null) {
-                unsaveable += "pid $pid（状態を取り出せない${failure?.let { ": $it" } ?: ""}）"
+                val cause = failure
+                if (cause != null) stopped.failed += pid to cause else stopped.blocked += "pid $pid（状態を取り出せない）"
                 copy.killInCopy(pid)
                 if (copy.coldBootReason != ColdBootReason.NONE) return
             } else {
@@ -2238,27 +2255,29 @@ public class Machine private constructor(
 
     /**
      * [program] が燃料切れを待ち点にできないもの（段2。[Program.fuelYieldRejection]）なら、段1を断った理由をログに出す（#396・#803）。
-     * 燃料待ちの間スレッドを持ち続ける（台数が多いとスレッドを使う）ので、運用の側から気付けるようにする。同じプログラムは
-     * サーバー全体で 1 回だけ（[MachineScheduler.fuelYieldRejected]）。読み込みは台をまたいで共有するので、読み込みの層でなく、
+     * 燃料待ちの間スレッドを持ち続ける（台数が多いとスレッドを使う）ので、運用の側から気付けるようにする。同じプログラムの理由は
+     * サーバー全体で 1 回だけ出す（[MachineScheduler.fuelYieldRejected]）。間引かれて出せなかったプログラムは覚えず、要約に数えて、
+     * 次に使う台で出せるようにする。読み込みは台をまたいで共有するので、読み込みの層でなく、
      * 読み込んだものを使う側（`exec` と復元）が、カーネルロックの外で呼ぶ（#1198）
      */
     internal fun reportFuelYieldRejection(program: Program) {
         val reason = program.fuelYieldRejection ?: return
         if (!scheduler.fuelYieldRejected.add(program.hash)) return
-        reportGuestLog(GuestLogLimiter.Kind.FUEL_YIELD_REJECTED) {
+        val shown = reportGuestLog(GuestLogLimiter.Kind.FUEL_YIELD_REJECTED) {
             if (program.component != null) {
                 "マシン $id の WASM コンポーネント ${program.hash} には燃料切れを待ち点にできない core モジュールがあるので、その中で燃料を待つ間はスレッドを持つ: $reason"
             } else {
                 "マシン $id の WASM モジュール ${program.hash} は燃料切れを待ち点にできないので、燃料を待つ間スレッドを持つ（入力待ちだけを待ち点にした）: $reason"
             }
         }
+        if (!shown) scheduler.fuelYieldRejected.remove(program.hash)
     }
 
     /** この台のログの出どころ（詳しい行をもう出した種類を持つ。#1198。保存しない） */
     private val guestLogSource = GuestLogLimiter.Source(id)
 
     /** ゲストの操作がきっかけのログを、間引いて出す（#1198。[GuestLogLimiter]）。カーネルロックの外で呼ぶ */
-    internal fun reportGuestLog(kind: GuestLogLimiter.Kind, thrown: Throwable? = null, message: () -> String) =
+    internal fun reportGuestLog(kind: GuestLogLimiter.Kind, thrown: Throwable? = null, message: () -> String): Boolean =
         scheduler.guestLogs.report(guestLogSource, kind, scheduler.now, thrown, message)
 
     /**

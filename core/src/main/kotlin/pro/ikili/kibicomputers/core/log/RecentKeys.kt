@@ -12,6 +12,11 @@ internal class RecentKeys<K : Any>(private val limit: Int = DEFAULT_LIMIT) {
     /** [key] を覚える。もう覚えていれば `false` */
     fun add(key: K): Boolean = synchronized(keys) { keys.put(key, Unit) == null }
 
+    /** [key] を忘れる（覚えた後で、ログを出せなかったとき。次の [add] がまた `true` を返す） */
+    fun remove(key: K) {
+        synchronized(keys) { keys.remove(key) }
+    }
+
     companion object {
         /** 覚えておく数の既定 */
         const val DEFAULT_LIMIT: Int = 1024

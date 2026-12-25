@@ -72,8 +72,13 @@ internal class TestDriver(
     /** [captureAbi] に来たインスタンスの状態の取り方（#83） */
     val modes: MutableList<StateCaptureMode> = java.util.concurrent.CopyOnWriteArrayList()
 
+    /** `null` でなければ、[captureAbi] がこれを投げる（状態の取り出しの失敗。#1198） */
+    @Volatile
+    var abiFailure: Exception? = null
+
     override fun captureAbi(rt: ProcessRuntime, mode: StateCaptureMode): ByteArray? {
         modes += mode
+        abiFailure?.let { throw it }
         return abiPayload
     }
 

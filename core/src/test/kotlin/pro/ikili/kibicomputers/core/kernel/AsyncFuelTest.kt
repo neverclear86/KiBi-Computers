@@ -7,6 +7,9 @@ import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import pro.ikili.kibicomputers.core.kernel.boot.BootVolume
+import pro.ikili.kibicomputers.core.kernel.boot.BootVolumeOpener
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSource
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSpec
 import pro.ikili.kibicomputers.core.kernel.io.ByteStream
@@ -23,6 +26,14 @@ import pro.ikili.kibicomputers.core.kernel.vfs.ImageFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
+import pro.ikili.kibicomputers.core.persist.CapturePolicy
+import pro.ikili.kibicomputers.core.persist.MachineIdIndex
+import pro.ikili.kibicomputers.core.persist.MachineOwner
+import pro.ikili.kibicomputers.core.persist.MachineSaveStore
+import pro.ikili.kibicomputers.core.persist.RestoreListener
+import pro.ikili.kibicomputers.core.persist.RestoreOutcome
+import pro.ikili.kibicomputers.core.persist.RestoreRequest
+import pro.ikili.kibicomputers.core.persist.RestoreSource
 import pro.ikili.kibicomputers.core.persist.SaveReadiness
 import pro.ikili.kibicomputers.core.log.GuestLogLimiter
 import pro.ikili.kibicomputers.core.log.LogRecorder
@@ -30,6 +41,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmBinary
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelCosts
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
+import java.nio.file.Path
 import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -1042,7 +1054,7 @@ class AsyncFuelTest {
      * その中の SIMD の命令の型を追えずに断られる。段2では、loop の中に待ち点がないので変換できる
      * （#425 の前は、引数を持つブロックで断られる形にしていた。今は引数を持つブロックは変換できる）
      */
-    private fun fallbackModule(n: Int, exportName: String? = null): ByteArray {
+    private fun fallbackModule(n: Int, exportName: String? = null, waits: Boolean = false): ByteArray {
         val i32 = WasmBinary.I32
         val b = WasmBinary()
         val poll = b.importFunc("wasi_snapshot_preview1", "poll_oneoff", listOf(i32, i32, i32, i32), listOf(i32))
@@ -1051,7 +1063,10 @@ class AsyncFuelTest {
         val body = WasmBinary.code(
             0x41, WasmBinary.sleb(n.toLong()), 0x21, 0,
             0x02, 0x40, 0x03, 0x40, simd, 0x20, 0, 0x45, 0x0D, 1, 0x20, 0, 0x41, 1, 0x6B, 0x21, 0, 0x0C, 0, 0x0B, 0x0B, // 0 になるまで減らす loop
-            0x41, 0, 0x04, 0x40, 0x41, 0, 0x41, 0, 0x41, 0, 0x41, 0, 0x10, poll, 0x1A, 0x0B, // (if (i32.const 0) (drop (call poll_oneoff ...)))
+            // waits なら、1 時間の時計の待ちを 1 つ置いて poll_oneoff する（待ち点で待つ。そうでなければ通らない）
+            0x41, 24, 0x42, WasmBinary.sleb(3_600_000_000_000L), 0x37, 3, 0, // 購読（番地 0）の期限（番地 24）
+            0x41, if (waits) 1 else 0, 0x04, 0x40,
+            0x41, 0, 0x41, WasmBinary.sleb(64), 0x41, 1, 0x41, WasmBinary.sleb(128), 0x10, poll, 0x1A, 0x0B, // (if (drop (call poll_oneoff ...)))
         )
         val start = b.func(emptyList(), emptyList(), body, locals = listOf(i32))
         exportName?.let { b.exportFunc(it, start) }
@@ -1166,19 +1181,76 @@ class AsyncFuelTest {
                 assertEquals(emptyList<String>(), log.messages())
                 // export の名前に改行と巨大な名前を入れても、1行で決まった長さに収まる
                 val hostile = "x\n[Server thread/INFO]: fake\n" + "y".repeat(20_000)
-                for (n in 1..5) {
+                val perMachine = GuestLogLimiter.FUEL_YIELD_PROGRAMS
+                for (n in 1..perMachine + 1) {
                     m.put("/bin/fallback", fallbackModule(n, hostile))
-                    // 同じモジュールの 2 回目は、要約にも数えない
+                    // 出したモジュールの 2 回目は、要約にも数えない。出せなかったモジュールは覚えないので、毎回数える
                     repeat(2) { exec() }
                 }
-                val first = log.messages().single()
-                assertTrue(first.contains("マシン ${m.id} の WASM モジュール"), first)
-                assertFalse(first.contains('\n'), first)
-                assertTrue(first.length < GuestLogLimiter.MAX_MESSAGE_CHARS + 100, "${first.length} 文字")
+                // 違うプログラムは、1台の上限まで、それぞれの理由を出す
+                val detailed = log.messages()
+                assertEquals(perMachine, detailed.size, "$detailed")
+                assertEquals(perMachine, detailed.map { it.substringBefore(" は燃料切れ") }.toSet().size, "$detailed")
+                for (line in detailed) {
+                    assertTrue(line.contains("マシン ${m.id} の WASM モジュール"), line)
+                    assertFalse(line.contains('\n'), line)
+                    assertTrue(line.length <= GuestLogLimiter.MAX_MESSAGE_CHARS, "${line.length} 文字")
+                }
                 h.scheduler.guestLogs.flushPending()
-                val lines = log.messages()
-                assertEquals(2, lines.size, "$lines")
-                assertTrue(lines[1].contains("燃料切れを待ち点にできないプログラム 4 回"), lines[1])
+                val summary = log.messages().drop(perMachine).single()
+                assertTrue(summary.contains("燃料切れを待ち点にできないプログラム 2 回"), summary)
+                // 台の上限で出せなかったプログラムは、ほかの台で使えば出る
+                val other = h.machine(fuelPerTick = 50_000)
+                other.installBin("fallback", fallbackModule(perMachine + 1, hostile))
+                other.exec("/bin/fallback", KernelDrivers.DEFAULT, SpawnOptions(args = listOf("fallback"), stdio = stdio))
+                val last = log.messages().last()
+                assertTrue(last.contains("マシン ${other.id} の WASM モジュール"), last)
+                assertEquals(perMachine + 2, log.messages().size)
+            }
+        }
+    }
+
+    @Test
+    fun `#1198 復元した段2のプログラムも、段1を断った理由をログに出す`(@TempDir dir: Path) = timeout(limit) {
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val modules = MemoryModuleStore()
+        val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
+        fun open(h: Harness) {
+            h.scheduler.hooks.bootVolumes = BootVolumeOpener { id -> if (id == "root") BootVolume(TestMemoryFileSystem(), readOnly = false) else null }
+        }
+        val identity = Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
+            open(h)
+            val m = h.machine(fuelPerTick = 50_000)
+            m.vfs.mount(VfsPath.ROOT, TestMemoryFileSystem(), readOnly = false, source = "disk:root")
+            m.put("/fallback", fallbackModule(1, waits = true))
+            val stdio = StdioSpec(StdioSource.Closed, StdioSource.Closed, StdioSource.Closed)
+            val pid = m.exec("/fallback", KernelDrivers.DEFAULT, SpawnOptions(args = listOf("fallback"), stdio = stdio))
+            m.lock.withLockValue { m.kernel.initPid = pid }
+            eventually(60_000, "待ち点で待たない") {
+                h.scheduler.tick()
+                m.stateOf(pid) == ProcessState.WAITING_EVENT && m.isAtWaitPoint
+            }
+            store.write(store.assignNewId(owner)!!, owner, m.captureSnapshot(CapturePolicy.SKIP_IF_TRANSIENT)!!).identity
+                .also { m.close() }
+        }
+        // サーバーを立て直した後: exec を通らず、復元の読み込みだけがプログラムを使う
+        LogRecorder.capture("kibicomputers.guest").use { log ->
+            Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
+                open(h)
+                val m = h.machine(fuelPerTick = 50_000)
+                val outcomes = ConcurrentLinkedQueue<RestoreOutcome>()
+                val source = RestoreSource(store, identity.id, identity.generation)
+                val bootConfig = BootConfig.builder().addBootDisk("none").build()
+                assertTrue(m.restore(RestoreRequest(source, bootConfig, RestoreListener { _, outcome, _ -> outcomes += outcome })))
+                eventually(60_000, "復元が終わらない") {
+                    h.scheduler.tick()
+                    outcomes.isNotEmpty()
+                }
+                assertEquals(listOf(RestoreOutcome.RESTORED), outcomes.toList())
+                val line = log.messages().single()
+                assertTrue(line.contains("マシン ${m.id} の WASM モジュール"), line)
+                assertTrue(line.contains("燃料切れを待ち点にできない"), line)
+                m.close()
             }
         }
     }

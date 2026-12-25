@@ -61,8 +61,9 @@ public fun interface MachineErrorListener {
  * - [attach] で作り、[release] で止めて一覧から外す。ブロックエンティティの読み込み・破壊・チャンクのアンロードに合わせて呼ぶ
  *   （[MachineSlot] がその手順をまとめている）
  * - [tick] は毎 tick メインスレッドから呼ぶ。中の例外はサーバーに伝えず、[MachineErrorListener] に知らせる
- * - [MachineHost] は包んで渡す。接続層の例外を [MachineErrorListener] に知らせ（カーネルはそのまま捨てるため）、
- *   [release] の後の通知は届けない。マシンが [MachineState.CRASHED] になったときも知らせる
+ * - [MachineHost] は包んで渡す。[release] の後の通知は届けない。マシンが [MachineState.CRASHED] になったときは
+ *   [MachineErrorListener] に知らせる。通知の中の接続層の例外は、ここでは捕まえず、カーネルが台と通知の種類ごとに間引いて
+ *   ログに出して捨てる（#674。コンソールの出力の通知はゲストの出力の速さで呼ぶので、毎回は出さない。#1198）
  *
  * スレッド: メインスレッドから呼ぶ（[shutdown] を除き、待たない）。
  *
@@ -324,7 +325,10 @@ public class MachineManager<K : Any> internal constructor(
     }
 }
 
-/** [MachineManager] が [MachineScheduler] に渡す [MachineHost]。接続層の例外を知らせ、外した後の通知を捨てる */
+/**
+ * [MachineManager] が [MachineScheduler] に渡す [MachineHost]。CRASHED の原因を知らせ、外した後の通知を捨てる。
+ * [delegate] の例外はそのまま投げる（呼ぶ側の [Machine] が間引いてログに出す。ここで [errors] に毎回渡すと、行数が間引かれない。#1198）
+ */
 internal class ManagedHost<K : Any>(
     val key: K,
     private val delegate: MachineHost,
@@ -350,32 +354,23 @@ internal class ManagedHost<K : Any>(
         // 外した後も出す（外した理由が CRASHED でなくても、原因はここでしか分からない）。ケースが先に出していれば重ねない
         if (state == MachineState.CRASHED) reportCrash(cause)
         if (released) return
-        guarded("onStateChanged") { delegate.onStateChanged(machine, state, cause) }
+        delegate.onStateChanged(machine, state, cause)
     }
 
     override fun onConsoleOutput(machine: Machine, bytes: ByteArray) {
         if (released) return
-        guarded("onConsoleOutput") { delegate.onConsoleOutput(machine, bytes) }
+        delegate.onConsoleOutput(machine, bytes)
     }
 
     override fun onBootFailed(machine: Machine, failure: BootFailure, detail: String) {
         if (released) return
-        guarded("onBootFailed") { delegate.onBootFailed(machine, failure, detail) }
+        delegate.onBootFailed(machine, failure, detail)
     }
 
     override fun onRebootRequested(machine: Machine) {
         // 外した後は起動し直さない
         if (released) return
-        guarded("onRebootRequested") { delegate.onRebootRequested(machine) }
-    }
-
-    private inline fun guarded(what: String, block: () -> Unit) {
-        try {
-            block()
-        } catch (t: Throwable) {
-            if (isFatal(t)) throw t
-            report(errors, "マシン $key の $what で例外が起きた", t)
-        }
+        delegate.onRebootRequested(machine)
     }
 }
 

@@ -7,11 +7,14 @@ import java.util.EnumMap
  * ゲスト（WASM のプロセス）の操作がきっかけで出るサーバーのログを間引く（#1198、ADR 1198。形は `DeviceFailureLog` にそろえる）。
  * スケジューラに1つ。
  *
- * - 詳しい行は、1台（[Source]）・1種類（[Kind]）につき1回だけ。サーバー全体でも [windowTicks] tick の間に [detailLimit] 行まで
+ * - 詳しい行は、1台（[Source]）・1種類（[Kind]）につき [Kind.perSource] 回まで（ほとんどは1回）。サーバー全体でも [windowTicks] tick の間に
+ *   [detailLimit] 行まで
  * - それを超えた分は数えるだけにし、最初に数えてから [windowTicks] tick が過ぎたら、サーバー全体で1行の要約に出して数え直す（[tick]）。
  *   スケジューラを閉じるときは、間を待たずに残りを出す（[flushPending]）
  * - サーバー全体の上限で詳しい行を出せなかった台は、次に同じことが起きたときに出せる
- * - 種類は決まった数しかなく、ゲストが変えられる値（ハッシュ・パス・理由）は見分けに使わない。本文は [oneLine] で1行・決まった長さに収める
+ * - 種類は決まった数しかなく、ゲストが変えられる値（ハッシュ・パス・理由）は見分けに使わない
+ * - 本文は [oneLine] で1行にし、後ろの決まった文まで含めて [MAX_MESSAGE_CHARS] 文字に収める。例外を付けるときは、例外の1行と
+ *   スタックの上の [MAX_STACK_FRAMES] 個までにする（原因の連なりは付けない）
  *
  * どのスレッドから呼んでもよい。ログを書くのは内部のロックの外。ログはファイルに書き終わるまで戻らないことがあるので、
  * カーネルロックの中からは呼ばない。ログに出す処理は投げない（JVM の致命的なエラーだけ投げ直す）
@@ -21,13 +24,19 @@ internal class GuestLogLimiter(
     private val detailLimit: Int = DETAIL_LIMIT,
     private val log: System.Logger = LOG,
 ) {
-    /** ログの種類（[label] は要約に出す名前、[level] は詳しい行のレベル） */
-    enum class Kind(val label: String, val level: System.Logger.Level) {
+    /** ログの種類（[label] は要約に出す名前、[level] は詳しい行のレベル、[perSource] は1台で出す詳しい行の数） */
+    enum class Kind(val label: String, val level: System.Logger.Level, val perSource: Int = 1) {
         /** 保存の写しの中で、保存できないプロセスを止めた */
         UNSAVEABLE_PROCESS("保存できないプロセスのある保存", System.Logger.Level.WARNING),
 
-        /** 燃料切れを待ち点にできないプログラムを読み込んだ */
-        FUEL_YIELD_REJECTED("燃料切れを待ち点にできないプログラム", System.Logger.Level.INFO),
+        /**
+         * 保存の写しの中で、状態の取り出しが例外を投げた。カーネルやドライバーの不具合でありうるので、ゲストの作りで決まる
+         * [UNSAVEABLE_PROCESS] とは分ける（分けないと、先にそちらを出した台では例外がどこにも出ない）
+         */
+        CAPTURE_FAILED("状態の取り出しの失敗", System.Logger.Level.WARNING),
+
+        /** 燃料切れを待ち点にできないプログラムを読み込んだ。どのプログラムかを知らせるので、1台で [FUEL_YIELD_PROGRAMS] 個まで出す */
+        FUEL_YIELD_REJECTED("燃料切れを待ち点にできないプログラム", System.Logger.Level.INFO, FUEL_YIELD_PROGRAMS),
 
         /** 実行ファイルをモジュールの置き場に書けない */
         MODULE_STORE("モジュールの置き場への書き込みの失敗", System.Logger.Level.WARNING),
@@ -41,8 +50,8 @@ internal class GuestLogLimiter(
 
     /** ログの出どころの台（[machineId]）。`Machine` が1つ持つ（台の Map を持たないので、台が消えれば一緒に消える） */
     class Source(val machineId: Long) {
-        /** 詳しい行をもう出した種類（[Kind] の ordinal のビット）。[GuestLogLimiter] の内部のロックの中で触る */
-        internal var detailed = 0
+        /** 種類（[Kind] の ordinal）ごとの、詳しい行をもう出した数。[GuestLogLimiter] の内部のロックの中で触る */
+        internal val detailed = IntArray(Kind.entries.size)
     }
 
     /** 下の数を守る。末端のロックで、中ではログを出さず、ほかのロックも取らない */
@@ -60,33 +69,42 @@ internal class GuestLogLimiter(
     @Volatile
     private var pendingSince = NONE
 
-    /** [source] の台で [kind] のことが起きた（[now] は今の tick の番号）。[message] は、詳しい行を出すときだけロックの外で作る */
-    fun report(source: Source, kind: Kind, now: Long, thrown: Throwable? = null, message: () -> String) {
-        if (!claimDetail(source, kind, now)) return
+    /**
+     * [source] の台で [kind] のことが起きた（[now] は今の tick の番号）。[message] は、詳しい行を出すときだけロックの外で作る。
+     * 詳しい行を出すことにしたら `true`、数えただけなら `false`
+     */
+    fun report(source: Source, kind: Kind, now: Long, thrown: Throwable? = null, message: () -> String): Boolean {
+        val left = claimDetail(source, kind, now)
+        if (left < 0) return false
         quietly {
-            val text = oneLine(message()) + "（この台の同じ種類の記録は、この後は数だけを要約に出す）"
-            if (thrown == null) log.log(kind.level, text) else log.log(kind.level, text, thrown)
+            val suffix = if (left == 0) LAST_DETAIL else ""
+            val text = oneLine(message(), MAX_MESSAGE_CHARS - suffix.length) + suffix
+            if (thrown == null) log.log(kind.level, text) else log.log(kind.level, text, shortened(thrown))
         }
+        return true
     }
 
-    /** 詳しい行を出してよければ `true`。だめなら数える */
-    private fun claimDetail(source: Source, kind: Kind, now: Long): Boolean = synchronized(monitor) {
-        val bit = 1 shl kind.ordinal
-        if (source.detailed and bit == 0) {
+    /** 詳しい行を出してよければ、この台があと何回出せるか（0 以上）。だめなら数えて -1 */
+    private fun claimDetail(source: Source, kind: Kind, now: Long): Int = synchronized(monitor) {
+        if (source.detailed[kind.ordinal] < kind.perSource) {
             if (windowStart == NONE || now - windowStart >= windowTicks) {
                 windowStart = now
                 details = 0
             }
             if (details < detailLimit) {
                 details++
-                source.detailed = source.detailed or bit
-                return@synchronized true
+                return@synchronized kind.perSource - ++source.detailed[kind.ordinal]
             }
         }
         omittedByKind.merge(kind, 1L, Long::plus)
         omittedByMachine.merge(source.machineId, 1L, Long::plus)
         if (pendingSince == NONE) pendingSince = now
-        false
+        -1
+    }
+
+    /** ログに付ける [t] の写し。例外の1行（[oneLine]）と、スタックの上の [MAX_STACK_FRAMES] 個だけを持つ */
+    private fun shortened(t: Throwable): Throwable = RuntimeException(oneLine(t.toString())).also {
+        it.stackTrace = t.stackTrace.take(MAX_STACK_FRAMES).toTypedArray()
     }
 
     /** 要約を出す時が来ていたら出す（`MachineScheduler.tick()` の頭で呼ぶ。来ていなければ volatile を1回読むだけ） */
@@ -141,18 +159,29 @@ internal class GuestLogLimiter(
         /** 詳しい行の本文の長さの上限（文字） */
         const val MAX_MESSAGE_CHARS: Int = 500
 
+        /** 詳しい行に付ける例外の、スタックのフレームの数の上限（運用の値） */
+        const val MAX_STACK_FRAMES: Int = 16
+
+        /** 1台で詳しい行を出す、燃料切れを待ち点にできないプログラムの数（運用の値） */
+        const val FUEL_YIELD_PROGRAMS: Int = 4
+
+        /** この台がこの種類の詳しい行を出し切ったときに、本文の後ろに付ける文 */
+        private const val LAST_DETAIL = "（この台の同じ種類の記録は、この後は数だけを要約に出す）"
+
         /** 要約に並べる台の数 */
         const val TOP_MACHINES: Int = 5
 
         private const val NONE = Long.MIN_VALUE
 
         /**
-         * [text] を [MAX_MESSAGE_CHARS] 文字で切り、制御文字と改行（U+2028・U+2029 も）を `?` にする。
+         * [text] を [max] 文字までにし（切ったら最後の1文字を `…` にする）、制御文字と改行（U+2028・U+2029 も）を `?` にする。
          * 理由にはゲストが決めた export の名前などが入るので、改行や巨大な名前で行数・長さの上限を破らせない
          */
-        fun oneLine(text: String): String {
-            val shown = text.take(MAX_MESSAGE_CHARS).map { if (it.isISOControl() || it == '\u2028' || it == '\u2029') '?' else it }.joinToString("")
-            return if (text.length > MAX_MESSAGE_CHARS) "$shown…" else shown
+        fun oneLine(text: String, max: Int = MAX_MESSAGE_CHARS): String {
+            val cut = text.length > max
+            val shown = text.take(if (cut) max - 1 else max)
+                .map { if (it.isISOControl() || it == '\u2028' || it == '\u2029') '?' else it }.joinToString("")
+            return if (cut) "$shown…" else shown
         }
     }
 }

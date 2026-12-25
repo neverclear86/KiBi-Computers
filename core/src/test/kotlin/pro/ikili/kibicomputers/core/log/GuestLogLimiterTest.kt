@@ -71,30 +71,64 @@ class GuestLogLimiterTest {
         limiter.flushPending()
         assertEquals(0, rec.records().size)
         val a = Source(1)
-        repeat(3) { limiter.report(a, Kind.FUEL_YIELD_REJECTED, now = 0) { "x" } }
+        val n = Kind.FUEL_YIELD_REJECTED.perSource
+        repeat(n + 1) { limiter.report(a, Kind.FUEL_YIELD_REJECTED, now = 0) { "x" } }
         limiter.flushPending()
-        assertEquals(listOf(Level.INFO, Level.INFO), rec.records().map { it.level })
+        assertEquals(List(n + 1) { Level.INFO }, rec.records().map { it.level })
         val boom = IllegalStateException("x")
         repeat(2) {
             limiter.report(a, Kind.FUEL_YIELD_REJECTED, now = 0) { "x" }
             limiter.report(a, Kind.LOCK_LEAK, now = 0, thrown = boom) { "漏れ" }
         }
         limiter.flushPending()
-        val (leak, summary) = rec.records().drop(2)
+        val (leak, summary) = rec.records().drop(n + 1)
         assertEquals(Level.SEVERE, leak.level)
-        assertSame(boom, leak.thrown)
+        assertEquals("java.lang.IllegalStateException: x", leak.thrown.message)
         assertEquals(Level.WARNING, summary.level)
         assertTrue(summary.message.contains("${Kind.FUEL_YIELD_REJECTED.label} 2 回、${Kind.LOCK_LEAK.label} 1 回"), summary.message)
     }
 
     @Test
-    fun `改行・制御文字・巨大な本文でも、1行で長さの上限に収まる`() {
+    fun `改行・制御文字・巨大な本文でも、後ろの文まで含めて1行で長さの上限に収まる`() {
         assertEquals("a?b?c?d?e?f", GuestLogLimiter.oneLine("a\nb\rc\u001bd\u2028e\u0085f"))
         assertEquals("x".repeat(500), GuestLogLimiter.oneLine("x".repeat(500)))
-        assertEquals("x".repeat(500) + "…", GuestLogLimiter.oneLine("x".repeat(1_000_000)))
+        assertEquals("x".repeat(499) + "…", GuestLogLimiter.oneLine("x".repeat(1_000_000)))
         val limiter = GuestLogLimiter(log = rec.logger)
         limiter.report(Source(1), Kind.AUTO_MOUNT, now = 0) { "\n".repeat(100_000) }
-        assertFalse(rec.messages().single().contains('\n'))
+        val line = rec.messages().single()
+        assertFalse(line.contains('\n'))
+        assertEquals(GuestLogLimiter.MAX_MESSAGE_CHARS, line.length, line)
+    }
+
+    @Test
+    fun `付ける例外は、1行にした例外の名前と、スタックの上の決まった数だけにする`() {
+        val limiter = GuestLogLimiter(log = rec.logger)
+        val deep = StackOverflowError("a\nb".repeat(1000)).also {
+            it.stackTrace = Array(1024) { i -> StackTraceElement("C", "m", "C.kt", i) }
+            it.addSuppressed(IllegalStateException("付けない"))
+            it.initCause(IllegalStateException("付けない"))
+        }
+        limiter.report(Source(1), Kind.LOCK_LEAK, now = 0, thrown = deep) { "漏れ" }
+        val thrown = rec.records().single().thrown
+        assertEquals(GuestLogLimiter.MAX_STACK_FRAMES, thrown.stackTrace.size)
+        assertEquals(deep.stackTrace.first(), thrown.stackTrace.first())
+        assertTrue(thrown.message!!.startsWith("java.lang.StackOverflowError: a?b"), thrown.message)
+        assertEquals(GuestLogLimiter.MAX_MESSAGE_CHARS, thrown.message!!.length)
+        assertEquals(null, thrown.cause)
+        assertEquals(0, thrown.suppressed.size)
+    }
+
+    @Test
+    fun `1台で複数回出す種類は、上限まで詳しく出して、最後の1回にだけそのことを書く`() {
+        val limiter = GuestLogLimiter(log = rec.logger)
+        val a = Source(1)
+        val n = Kind.FUEL_YIELD_REJECTED.perSource
+        val shown = List(n + 2) { limiter.report(a, Kind.FUEL_YIELD_REJECTED, now = 0) { "p$it" } }
+        assertEquals(List(n) { true } + listOf(false, false), shown)
+        val lines = rec.messages()
+        assertEquals(n, lines.size, "$lines")
+        assertEquals(listOf("p0", "p1", "p2"), lines.take(n - 1))
+        assertTrue(lines.last().startsWith("p3（この台の同じ種類の記録は"), lines.last())
     }
 
     @Test
