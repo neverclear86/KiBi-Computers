@@ -68,6 +68,26 @@ class DiskSpaceGuardTest {
     }
 
     @Test
+    fun `足りない間は、断る伸びを繰り返しても、間隔でしか測らない`() {
+        free = 0
+        assertFalse(guard.allowsGrowth(1))
+        assertEquals(1, measured)
+        repeat(100) { assertFalse(guard.allowsGrowth(8 * mib)) }
+        repeat(3) { assertFalse(guard.allowsGrowth(DiskSpaceGuard.MEASURE_BYTES)) }
+        assertEquals(1, measured, "断った分は足した量に数えない")
+        pass()
+        repeat(100) { assertFalse(guard.allowsGrowth(8 * mib)) }
+        assertEquals(2, measured, "間隔ごとに 1 回")
+        free = 10 * floor
+        pass()
+        assertTrue(guard.allowsGrowth(1), "空きが戻れば気付く")
+        assertEquals(3, measured)
+        // 戻った後は、足した量でも測り直す
+        guard.allowsGrowth(DiskSpaceGuard.MEASURE_BYTES)
+        assertEquals(4, measured)
+    }
+
+    @Test
     fun `測れなければ断らない`(@TempDir dir: Path) {
         assertTrue(DiskSpaceGuard({ throw IOException("Input/output error") }).allowsGrowth(1))
         assertTrue(DiskSpaceGuard({ null }).allowsGrowth(1))

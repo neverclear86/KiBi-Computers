@@ -25,8 +25,8 @@ public class DiskSpace(public val usableBytes: Long, public val totalBytes: Long
  * 新しい世代と、ゲストのディスクの伸びを断らせる。
  *
  * 測るのは、前に測ってから [INTERVAL_NANOS] か、足したバイト数が [MEASURE_BYTES] を過ぎたときだけで、そのとき来た 1 本のスレッドが測る
- * （専用のスレッドも tick ごとの仕事も持たない）。足りない間も時間で測り直すので、空きが戻れば気付く。メインスレッドは [isLow] を読むだけにし、
- * 測らない。測れないときは、断らない側に倒す。
+ * （専用のスレッドも tick ごとの仕事も持たない）。足りない間は何も足させないので、量は数えず、時間でだけ測り直す（空きが戻れば気付く）。
+ * メインスレッドは [isLow] を読むだけにし、測らない。測れないときは、断らない側に倒す。
  *
  * スレッド: どのスレッドから呼んでもよい。
  *
@@ -53,8 +53,9 @@ public class DiskSpaceGuard @JvmOverloads constructor(private val probe: DiskSpa
      * [bytes] は実際に足す量にする（ほかの理由で断る分は、呼ぶ側が先に断る。数に入れると、測る間隔が守れない）
      */
     public fun allowsGrowth(bytes: Long): Boolean {
+        // 足りない間は断るので数えない。数えると、断られる伸びを繰り返すだけで、呼ぶスレッドが間隔の前に何度も測る。
         // 1 回で測る量を超える分は要らない。そのまま足すと、大きな量で数があふれて負になる
-        grown.addAndGet(bytes.coerceIn(0, MEASURE_BYTES))
+        if (!isLow) grown.addAndGet(bytes.coerceIn(0, MEASURE_BYTES))
         if (claimMeasure()) measure()
         return !isLow
     }

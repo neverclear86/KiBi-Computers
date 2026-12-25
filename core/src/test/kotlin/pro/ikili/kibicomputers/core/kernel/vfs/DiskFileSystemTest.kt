@@ -380,8 +380,9 @@ class DiskFileSystemTest {
         val floor = DiskSpaceGuard.MIN_FREE_BYTES
         var now = 0L
         var free = 2 * floor
-        val space = DiskSpaceGuard({ DiskSpace(free, 10 * floor) }, { now })
-        val fs = DiskFileSystem.open(dir.resolve("disk"), space = space).also { opened += it }
+        var measured = 0
+        val space = DiskSpaceGuard({ measured++; DiskSpace(free, 10 * floor) }, { now })
+        val fs = DiskFileSystem.open(dir.resolve("disk"), DiskQuota(maxBytes = 16L * 1024 * 1024), space = space).also { opened += it }
         val node = fs.createFile(p("/f"))
         val bytes = ByteArray(100) { 1 }
         assertEquals(100, fs.write(node, 0, bytes, 0, 100))
@@ -392,6 +393,13 @@ class DiskFileSystemTest {
         errno(Errno.NOSPC) { fs.allocate(node, 101) }
         errno(Errno.NOSPC) { fs.createFile(p("/g")) }
         errno(Errno.NOSPC) { fs.createDirectory(p("/d")) }
+        // 容量に収まる大きな伸びを断られ続けても、測り直さない
+        val before = measured
+        repeat(20) {
+            errno(Errno.NOSPC) { fs.setSize(node, 8L * 1024 * 1024) }
+            errno(Errno.NOSPC) { fs.allocate(node, 8L * 1024 * 1024) }
+        }
+        assertEquals(before, measured)
         // 上書き・縮小・名前の変更・削除は通す（空きを作る操作を塞がない）。はみ出す書き込みは、伸ばさない分だけ書く
         assertEquals(100, fs.write(node, 0, bytes, 0, 100))
         assertEquals(10, fs.write(node, 90, bytes, 0, 100))
