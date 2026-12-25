@@ -204,7 +204,7 @@ internal enum class LoadPhase(val label: String) {
  * @property quietProgress 試験の間、GameTest のサーバーの進み具合のログを止めるか（#600）
  * @property devicesEvery この台数に1台の割合で、ケースの北隣に他 MOD 役のデバイス（樽。#153）を置く（`-PloadTestDevices`。0 なら置かない）
  * @property productionAutosave 自動保存の段階を本番の形で測るか（`-PloadTestProductionAutosave`。#834）。周期を止めずに、数え口を合わせて
- *   本物の経路（`ServerMachines.autosaveTick` の `% autosavePeriodTicks`）で一巡を始め、バニラの自動保存（`MinecraftServer.tickServer` の
+ *   本物の経路（`MachineResidences.tick` の `% autosavePeriodTicks`）で一巡を始め、バニラの自動保存（`MinecraftServer.tickServer` の
  *   `saveEverything`）を同じ tick（[vanillaSaveOffset] が 0 のとき）に走らせる。一巡の終わりはメインスレッドを止めずに毎 tick 見る。
  *   この段階で試験を終える（計算・出力・アンロードは測らない）
  * @property vanillaSaveOffset [productionAutosave] のとき、バニラの自動保存を一巡の始めの tick から何 tick 後にするか（`-PloadTestVanillaSaveOffset`）。
@@ -2761,7 +2761,7 @@ internal class LoadRun(
                 for (c in computers) own += c.case
                 val others = ServerMachines.trackedCases().filter { it !in own && it.computer.machine != null }
                 if (others.isNotEmpty() && settings.productionAutosave) {
-                    // 本番の形は本物の経路（ServerMachines.autosaveTick）で一巡を始めるので、よその台を周期から外せない。
+                    // 本番の形は本物の経路（MachineResidences.tick）で一巡を始めるので、よその台を周期から外せない。
                     // 台数が合わずに後で落ちるより、ここで理由を書いて落とす
                     fail(
                         "${others.size} running machines that this load test did not place are loaded; the production-shaped autosave " +

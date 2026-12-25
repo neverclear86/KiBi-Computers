@@ -1,6 +1,5 @@
 package pro.ikili.kibicomputers.core.persist
 
-import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
@@ -11,84 +10,23 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.assertThrows
-import org.junit.jupiter.api.io.TempDir
-import pro.ikili.kibicomputers.core.computer.CaseTier
-import pro.ikili.kibicomputers.core.computer.ComputerCase
 import pro.ikili.kibicomputers.core.computer.ComputerError
 import pro.ikili.kibicomputers.core.computer.ComputerStatus
-import pro.ikili.kibicomputers.core.computer.InstalledParts
-import pro.ikili.kibicomputers.core.kernel.BootConfig
-import pro.ikili.kibicomputers.core.kernel.DiskSnapshot
-import pro.ikili.kibicomputers.core.kernel.Machine
-import pro.ikili.kibicomputers.core.kernel.MachineConfig
-import pro.ikili.kibicomputers.core.kernel.MachineEnvironment
-import pro.ikili.kibicomputers.core.kernel.MemoryModuleStore
-import pro.ikili.kibicomputers.core.kernel.ResolvedDisk
-import pro.ikili.kibicomputers.core.kernel.SchedulerConfig
-import pro.ikili.kibicomputers.core.kernel.boot.BootVolume
-import pro.ikili.kibicomputers.core.kernel.boot.BootVolumeOpener
-import pro.ikili.kibicomputers.core.kernel.failOnInterrupt
-import pro.ikili.kibicomputers.core.kernel.shutdownInCleanup
-import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
-import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
-import pro.ikili.kibicomputers.core.machine.MachineErrorListener
-import pro.ikili.kibicomputers.core.machine.MachineManager
 import java.io.IOException
 import java.nio.file.Files
-import java.nio.file.Path
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /**
- * 台の保存の状態（[MachineResidence]。#1287）を、偽の宿主と本物の置き場・本物のマシンで動かす。
- * 書き込みは [ManualSaveExecutor] で手で進め、順は状態だけで作る。マスの ID は `docs/design/persistence.md`
+ * 台の保存の状態（[MachineResidence]。#1287）を、偽の宿主と本物の置き場・本物のマシンで動かす（[ResidenceTestBase]）。
+ * マスの ID は `docs/design/persistence.md`
  */
 @Timeout(10, unit = TimeUnit.MINUTES) // 止まったときの保険（合否の基準ではない。#916）
-class MachineResidenceTest {
-    @TempDir
-    lateinit var dir: Path
+class MachineResidenceTest : ResidenceTestBase() {
+    override val services = FakeServices()
 
-    private val p = MachineOwner("minecraft:overworld", 0, 64, 0)
-    private val q = MachineOwner("minecraft:overworld", 16, 64, 0)
-
-    /** スケジューラと保存の置き場で共有する、モジュールの置き場（#1285） */
-    private val modules = MemoryModuleStore()
-    private var jobs = ManualSaveExecutor()
-    private val services = FakeServices()
-    private val managerCreated = lazy(::newManager)
-    private val manager by managerCreated
-
-    @AfterEach
-    fun tearDown() {
-        if (managerCreated.isInitialized()) manager.shutdownInCleanup()
-    }
-
-    // ---- 偽の宿主とサーバー ----
-
-    private class FakeHost(override val position: MachineOwner?, private val starter: () -> RestoreStarter) : ResidenceHost {
-        override var isGone = false
-        override var mayRun = true
-        var marks = 0
-        val connected = ArrayList<Boolean>()
-        var disconnects = 0
-
-        override fun markUnsaved() {
-            marks++
-        }
-
-        override fun prepareRestore(): RestoreStarter = starter()
-
-        override fun connect(machine: Machine, fromSave: Boolean) {
-            connected += fromSave
-        }
-
-        override fun disconnect() {
-            disconnects++
-        }
-    }
-
-    private class FakeServices : ResidenceServices {
-        override var store: MachineSaveStore? = null
+    inner class FakeServices : ResidenceServices {
+        override val store: MachineSaveStore? get() = currentStore
         override val saveConfig: MachineSaveConfig = MachineSaveConfig.DEFAULT
         val queue = LinkedHashSet<MachineResidence>()
         val later = LinkedHashSet<MachineResidence>()
@@ -121,110 +59,15 @@ class MachineResidenceTest {
         }
     }
 
-    /** 宿主 1 つと、その台 */
-    private inner class Rig(val at: MachineOwner) {
-        var failPreparation: Throwable? = null
-        val case: ComputerCase<MachineOwner> = ComputerCase(CaseTier.BASIC, null, ::startNewRun)
-        val host = newHost()
-        val residence: MachineResidence = MachineResidence(host, case, services)
-
-        private fun startNewRun() = residence.discardPreviousRun()
-
-        fun newHost(position: MachineOwner = at) = FakeHost(position) {
-            failPreparation?.let { throw it }
-            RestoreStarter { source, cause, onReady, finished ->
-                case.startRestore(manager, at, ALL_PARTS, true, MachineConfig.DEFAULT, environment, boot, source, cause, onReady, finished)
-            }
-        }
-
-        fun load(id: String?, generation: Long?, epoch: Long?, poweredOn: Boolean = false) {
-            case.loadPoweredOn(poweredOn)
-            residence.load(SavedReference(id, generation, epoch))
-        }
-
-        /** 電源を入れて、init が待機点で眠るまで待つ */
-        fun powerOn(): Machine {
-            assertEquals(ComputerStatus.RUNNING, case.turnOn(manager, at, ALL_PARTS, true, MachineConfig.DEFAULT, environment))
-            val machine = case.machine!!
-            assertTrue(machine.boot(boot))
-            awaitReady()
-            return machine
-        }
-
-        fun awaitReady() = tickUntil("待機点に来ない: ${case.saveReadiness()}") { !case.machine!!.isBooting && case.saveReadiness() == SaveReadiness.READY }
-
-        fun save(): PendingSave = residence.captureAndSubmitAttempt(CapturePolicy.KILL_TRANSIENT).valueOrNull!!
-
-        /** 予約して、書いて、受け取る */
-        fun saveAndReceive(): MachineIdentity {
-            save()
-            jobs.runAll()
-            receive()
-            return residence.identity!!
-        }
-
-        /** 宿主が世界から外れる（取り出さない） */
-        fun remove() {
-            host.isGone = true
-            residence.leave()
-            services.cancelRestore(residence)
-            case.chunkUnloaded()
-        }
-    }
-
-    private val boot = BootConfig.builder().addBootDisk(DISK).build()
-    private val environment by lazy {
-        MachineEnvironment.builder().disks(DiskSnapshot.of(mapOf(DISK to ResolvedDisk(dir.resolve(DISK), 1L shl 20, 64)))).build()
-    }
-
-    private fun newManager(): MachineManager<MachineOwner> {
-        val config = SchedulerConfig.builder().maxConcurrentMachines(1).moduleStore(modules).build()
-        val manager = MachineManager<MachineOwner>(config, MachineErrorListener { _, _ -> })
-        // /sbin/init を kibi-power-wasi（#306）の hold（眠り続ける）にする
-        val wasm = requireNotNull(javaClass.getResourceAsStream("/kibicomputers/wasm/kibi-power-wasi.wasm")).use { it.readBytes() }
-        val fs = TestMemoryFileSystem()
-        fs.createDirectory(VfsPath.parse("/sbin"))
-        for ((path, bytes) in listOf(BootConfig.INIT_PATH to wasm, "/kpw-mode" to "hold".toByteArray())) {
-            fs.createFile(VfsPath.parse(path)).also { fs.write(it, 0, bytes, 0, bytes.size) }
-        }
-        manager.scheduler.hooks.bootVolumes = BootVolumeOpener { disk -> if (disk == DISK) BootVolume(fs, readOnly = false) else null }
-        return manager
-    }
-
-    /** 書き込みの仕事を進めながら tick して [condition] を待つ（期限なし。止まったときはクラスの @Timeout が割り込む） */
-    private fun tickUntil(message: String, condition: () -> Boolean) {
-        while (!condition()) {
-            jobs.runAll()
-            manager.tick()
-            failOnInterrupt({ message }) { Thread.sleep(1) }
-        }
-    }
-
-    /** 置き場を開く（もう開いていれば、同じ根で開き直す。書いていない仕事は捨てる） */
-    private fun openStore(): MachineSaveStore {
-        jobs = ManualSaveExecutor()
-        return MachineSaveStore(dir.resolve("machines"), MachineIdIndex(), "test", jobs, modules = modules).also { services.store = it }
-    }
-
-    /** 終わった書き込みを、台に返す（接続層の `processCompletions`） */
-    private fun receive() {
+    /** 終わった書き込みを、台に返す（[MachineResidences.processCompletions] の代わり） */
+    override fun receive() {
         for (completion in services.store!!.pollCompleted()) (completion.pending.tag as MachineResidence).onSaveCompleted(completion)
     }
 
-    /** 確定した claim を、台に返す（接続層の `processDeferredClaims`） */
+    /** 確定した claim を、台に返す（[MachineResidences.tick] の代わり） */
     private fun decideClaims() {
         for (deferred in services.store!!.pollDeferredClaims()) (deferred.key as MachineResidence).onDeferredClaim(deferred.claim)
     }
-
-    /** [owner] の台のディレクトリを作ってから置き場を開く（claim が `owner.bin` の読みを待つ） */
-    private fun unreadId(owner: MachineOwner = p): UUID {
-        val id = UUID.randomUUID()
-        OwnerRecord.write(dir.resolve("machines").resolve(id.toString()).resolve(OwnerRecord.FILE_NAME), OwnerRecord(0, owner))
-        openStore()
-        return id
-    }
-
-    private fun exists(identity: MachineIdentity) = Files.exists(services.store!!.generationFile(identity.id, identity.generation))
 
     // ---- 保存 → 完了 → 引き取り → 復元 ----
 
@@ -627,12 +470,5 @@ class MachineResidenceTest {
 
         assertThrows<IllegalStateException> { a.residence.replaceHost(a.newHost(q)) }
         assertSame(third, a.residence.host)
-    }
-
-    private companion object {
-        const val DISK = "disk-a"
-        val ALL_PARTS = object : InstalledParts {
-            override fun isInstalled(slot: Int): Boolean = true
-        }
     }
 }

@@ -1189,7 +1189,7 @@ object MachineSaveGameTests {
         val inner = ServerMachines.autosaveTarget
         val target = object : AutosaveTarget<CaseBlockEntity> by inner {
             override fun writeIfReady(machine: CaseBlockEntity, handle: QuiesceHandle): Int {
-                val writes = ServerMachines.writeIfReady(machine, handle) {
+                val writes = ServerMachines.writeIfReady(handle) {
                     if (fakedCaptures < 2) {
                         // 窓に当たった取り出し（2回。別々の窓）: 写さず TRANSIENT で断る。handle は READY のまま
                         fakedCaptures++

@@ -394,7 +394,7 @@ internal class LateModuleStore(private val inner: ModuleStore) : ModuleStore by 
 // ---- サーバー ----
 
 /**
- * [MachineResidence] と接続層（1.21.1 の `ServerMachines`）の保存の手順をまねたサーバー 1 回分。置き場・索引・判定
+ * [MachineResidence] と [MachineResidences] の保存の手順をまねたサーバー 1 回分。置き場・索引・判定
  * （`claim`・`adoptsCompletion`・`ColdBootCause.forColdStart`・`SaveRules`・走りの区切り・掃除）は本物を呼び、ここが持つのは
  * ケースの印（`identity`・`pendingSave`・`poweredOn`・`lastClaim`）と NBT の履歴、時間線の台帳だけ。
  * 書き込みの列は溜めて [runJobs] で進める。ディスクの空き（[lowDisk]）と持ち主ごとの総量の上限（[limitOwner]）で、保存を断らせられる。

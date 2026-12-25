@@ -47,11 +47,11 @@ import pro.ikili.kibicomputers.core.persist.SaveCleanupSettings
 import pro.ikili.kibicomputers.core.persist.SaveWriter
 import pro.ikili.kibicomputers.neoforge.computer.CaseAccess
 import pro.ikili.kibicomputers.neoforge.computer.CaseBlockEntity
+import pro.ikili.kibicomputers.neoforge.machine.ChunkInternals
 import pro.ikili.kibicomputers.neoforge.machine.ChunkReferenceProbe
 import pro.ikili.kibicomputers.neoforge.machine.MixinRecord
 import pro.ikili.kibicomputers.neoforge.machine.MixinRegistry
 import pro.ikili.kibicomputers.neoforge.machine.SaveCleanups
-import pro.ikili.kibicomputers.neoforge.machine.ServerMachines
 import pro.ikili.kibicomputers.neoforge.machine.TransformActivity
 import pro.ikili.kibicomputers.neoforge.machine.TransformAudit
 import pro.ikili.kibicomputers.neoforge.registry.KiBiBlocks
@@ -364,7 +364,7 @@ object SaveCleanupGameTests {
             slot.setFull(false)
         }.thenWaitUntil {
             // keeper がアンロードを止めるので、holder は残ったまま FULL でなくなる
-            val holder = ServerMachines.findHolder(level, chunk.toLong())
+            val holder = ChunkInternals.findHolder(level, chunk.toLong())
             helper.assertTrue(holder != null && !holder.fullStatus.isOrAfter(FullChunkStatus.FULL), "the chunk should drop below FULL: ${holder?.fullStatus}")
             helper.assertTrue(holder!!.latestChunk is LevelChunk, "the holder should keep the LevelChunk: ${holder.latestChunk}")
         }.thenExecute {
@@ -373,7 +373,7 @@ object SaveCleanupGameTests {
             slot.releaseKeeper()
         }.thenWaitUntil {
             // アンロードが終わるまで（アンロード待ちの表に入っている間も）、tick ごとに問い、ずっと「判定できない」
-            if (ServerMachines.findHolder(level, chunk.toLong()) != null) {
+            if (ChunkInternals.findHolder(level, chunk.toLong()) != null) {
                 val answer = ask(probe, id, dimension, pos).get()
                 helper.assertTrue(answer == MachineReference.UNKNOWN, "a chunk with a holder below FULL should be undetermined: $answer")
                 unloadingProbes++
@@ -417,12 +417,12 @@ object SaveCleanupGameTests {
         var otherType: AtomicReference<MachineReference?>? = null
         helper.startSequence().thenWaitUntil {
             helper.assertTrue(absent.get() != null, "the probe of the regionless position should answer")
-            helper.assertTrue(ServerMachines.findHolder(level, slot.chunk.toLong()) == null, "the far chunk should unload")
+            helper.assertTrue(ChunkInternals.findHolder(level, slot.chunk.toLong()) == null, "the far chunk should unload")
             helper.assertTrue(Files.exists(region), "the region file $region should be written")
         }.thenExecute {
             helper.assertTrue(absent.get() == MachineReference.ABSENT, "a position without a region file should be absent: ${absent.get()}")
             helper.assertTrue(!Files.exists(emptyRegion), "the probe should not create the region file $emptyRegion")
-            helper.assertTrue(ServerMachines.findHolder(level, pending.toLong()) == null, "the pending chunk $pending should not be loaded")
+            helper.assertTrue(ChunkInternals.findHolder(level, pending.toLong()) == null, "the pending chunk $pending should not be loaded")
             val caseTag = CompoundTag().apply {
                 putString("id", BlockEntityType.getKey(KiBiBlocks.CASE_BLOCK_ENTITY.get()).toString())
                 putInt("x", pos.x)

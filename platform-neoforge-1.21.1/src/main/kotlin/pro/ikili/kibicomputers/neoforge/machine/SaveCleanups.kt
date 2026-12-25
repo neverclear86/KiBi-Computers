@@ -245,7 +245,7 @@ interface MachineReferrer {
  * `owner.bin` の位置のチャンクに、その ID のケースがあるかを答える（#564。[MachineReferenceProbe]）。メインスレッドで問われ、答えはどのスレッドからでも返る。
  *
  * - ディメンションが今のサーバーにない（MOD を外しただけかもしれない）: [MachineReference.UNKNOWN]
- * - チャンクの `ChunkHolder` がある（見える表・更新中の表・アンロード待ち。[ServerMachines.findHolder]）: ディスクの NBT は古いかもしれないので、ディスクは読まない（[referenceInHolder]）。
+ * - チャンクの `ChunkHolder` がある（見える表・更新中の表・アンロード待ち。[ChunkInternals.findHolder]）: ディスクの NBT は古いかもしれないので、ディスクは読まない（[referenceInHolder]）。
  *   - holder が FULL のチャンク（`fullStatus` が FULL 以上で、最新のチャンクが `LevelChunk`）を持っていれば、メモリのブロックエンティティで判定する:
  *     その座標にその ID のケースがあれば [MachineReference.PRESENT]、なければ [MachineReference.ABSENT]（ディレクトリを消す側）。
  *     読み込まれたケースは claim するので、ふつうは「このサーバーで見た ID」として先に外れる（ここで ABSENT になるのは、その位置にもうケースがない ID）
@@ -283,7 +283,7 @@ internal class ChunkReferenceProbe(
         }
         val pos = BlockPos(owner.x, owner.y, owner.z)
         val chunk = ChunkPos(pos)
-        val holder = ServerMachines.findHolder(level, chunk.toLong())
+        val holder = ChunkInternals.findHolder(level, chunk.toLong())
         if (holder != null) {
             answer.accept(referenceInHolder(holder, id, pos))
             return

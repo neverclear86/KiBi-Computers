@@ -485,7 +485,7 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
 
     /**
      * マシンの写しを取る（[MachineSlot.capture]）。マシンがない・CRASHED の台（#698）なら `null`。
-     * 写す前と後に [settleStoppedMachine] を呼ぶのは呼び手（接続層のアンロード・停止の経路）
+     * 写す前と後に [settleStoppedMachine] を呼ぶのは呼び手（`MachineResidences` のアンロード・降格・停止の経路）
      */
     @JvmOverloads
     public fun capture(

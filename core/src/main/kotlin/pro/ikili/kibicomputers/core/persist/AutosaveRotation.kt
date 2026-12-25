@@ -3,7 +3,7 @@ package pro.ikili.kibicomputers.core.persist
 import org.jetbrains.annotations.ApiStatus
 
 /**
- * 自動保存で、台を止めて書く相手（接続層が実装する。#81）。
+ * 自動保存で、台を止めて書く相手（[MachineResidences.autosaveTarget]。#81）。
  *
  * @param T 接続層の台の参照（ブロックエンティティなど）
  */
