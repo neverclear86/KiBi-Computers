@@ -294,6 +294,11 @@ fun Test.coreTestDefaults(classFilter: (FileTreeElement) -> Boolean = { true }) 
         systemProperty("kibi.luaReplMachines", it)
         maxHeapSize = "4g"
     }
+    // RAM を埋める台を、既定の枠（最大ヒープの 1/2）で何台動かすか（#1290。GuestRamFillTest。`-Pkibi.ramFillMachines=100`。ヒープは 4 GiB）
+    providers.gradleProperty("kibi.ramFillMachines").orNull?.let {
+        systemProperty("kibi.ramFillMachines", it)
+        maxHeapSize = "4g"
+    }
 }
 
 val testSerial = tasks.register<Test>("testSerial") {
