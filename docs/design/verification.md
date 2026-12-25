@@ -47,6 +47,7 @@
 | `WasiTestsuiteTest`・`WasiTestsuiteRustTest`（#1202） | WASI p1 の準拠（下の「T2 の確かめ方」） | テストの数を、ちょうどの数で比べる |
 | `RealModulesAcceptedTest`・`WasmSpecRejectionTest`（#1272） | T1・T2 の実物を読み込みで断らない。仕様テストで断るモジュールは一覧のとおり | 当てた core モジュールの数も確かめる |
 | `KernelStateRoundTripTest`（#1263） | 保存の対象のカーネルの状態を、書き忘れない | 全フィールドが 2 通り以上の値で往復する。`StateTableTest` が、書き忘れで落ちることを確かめる |
+| `DescriptorOperationParityTest`（#1220） | 開いた descriptor への操作の結果が、p1 の `fd_*` と p2 の `descriptor.*` で同じ（ADR 1183） | 対象 × 権利のどの組が開けるかを固定し、開けた組は全部の操作が動いたことを確かめる。片方の層の結果を壊した表と、両方の層で組が開けなくなった表を、検査が落とすことを確かめる |
 | `runCrashRestartTestServer`（`CrashRestartGameTests`。#1264） | サーバーを強制終了して開き直すと、台が書けた世代から続く | 1 回目のサーバーを保存の途中で落とし、別の JVM で開き直す |
 | `TestOrderRulesTest`（#1376） | 順と時間に頼るテストの、ソースから見分けられる形が増えない（上の形 A・C） | 読むソースの数の下限を確かめる。悪い書き方の例で落ちることを確かめる |
 | `DesignDocTest`（#1181） | 設計書の数と名前が、コードと一致する | 印のない値、コードに対応のない印の両方で落ちる |
