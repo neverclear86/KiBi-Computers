@@ -137,7 +137,9 @@ class ScreenSyncReplayCostTest {
         val tr = ScreenSyncTraffic<String>(playerBytesPerSecond = 100, serverBytesPerSecond = 1 shl 30)
         assertTrue(tr.tryReserve("p", 60, a, 100.0))
         assertFalse(tr.tryReserve("p", 60, a, 100.0), "the rest is reserved")
-        // 押さえたどれよりも近い画面は、呼ぶ順が後でも通す
+        // 押さえたどれと比べても距離が半分未満の画面は、呼ぶ順が後でも通す。少し近いだけでは通さない
+        assertFalse(tr.tryReserve("p", 60, a, 81.0), "only slightly nearer")
+        assertFalse(tr.tryReserve("p", 60, a, 25.0), "exactly half the distance")
         assertTrue(tr.tryReserve("p", 60, a, 4.0))
         assertFalse(tr.tryReserve("p", 60, a, 25.0))
         // ほかの組の最初の1つと、ほかのプレイヤーの分は通す
@@ -151,8 +153,31 @@ class ScreenSyncReplayCostTest {
     }
 
     @Test
+    fun `遠い順に呼んでも、押さえた分を超えて通る数は画面の数で増えない`() {
+        val tr = ScreenSyncTraffic<String>(playerBytesPerSecond = 100, serverBytesPerSecond = 1 shl 30)
+        // 距離 64 から 1 まで、遠い順の 1000 画面。押さえられるのは 1 つで、ほかは距離が半分になるたびの 1 つだけ
+        val passed = (0 until 1000).map { 64.0 - it * 63.0 / 999 }.filter { tr.tryReserve("p", 60, a, it * it) }
+        assertEquals(6, passed.size, "passed at $passed")
+    }
+
+    @Test
     fun `止められた多数の画面は、届く分だけを符号化する`() {
-        class Screen {
+        deliverThrottledScreens { 2.0 }
+    }
+
+    @Test
+    fun `距離の違う止められた画面を遠い順に呼んでも、届く分だけを符号化する`() {
+        deliverThrottledScreens { 64.0 - it * 0.6 }
+    }
+
+    @Test
+    fun `距離の違う止められた画面を近い順に呼んでも、届く分だけを符号化する`() {
+        deliverThrottledScreens { 4.0 + it * 0.6 }
+    }
+
+    // 100 枚の画面を [distanceOf] の距離に置いて番号の順に呼び、全部が届くまで、止められた後の符号化を捨てないことを確かめる
+    private fun deliverThrottledScreens(distanceOf: (Int) -> Double) {
+        class Screen(private val distance: Double) {
             val buffer = TextBuffer(40, 10)
             val sender = ScreenSyncSender(buffer)
             val watchers = ScreenWatchers<String>()
@@ -160,7 +185,7 @@ class ScreenSyncReplayCostTest {
             val host = object : ScreenSyncHost<String> {
                 override fun candidates(): Iterable<String> = listOf("p")
 
-                override fun distanceSquared(player: String): Double = 4.0
+                override fun distanceSquared(player: String): Double = distance * distance
 
                 override fun send(player: String, fragment: ByteArray) {
                     received++
@@ -168,9 +193,9 @@ class ScreenSyncReplayCostTest {
             }
         }
         val screens = List(100) { n ->
-            Screen().also { s -> repeat(10) { s.buffer.write(0, it, "screen $n line $it", white, CellColor.DEFAULT) } }
+            Screen(distanceOf(n)).also { s ->repeat(10) { s.buffer.write(0, it, "screen $n line $it", white, CellColor.DEFAULT) } }
         }
-        val tr = ScreenSyncTraffic<String>(playerBytesPerSecond = 20_000, serverBytesPerSecond = 1 shl 30)
+        val tr = ScreenSyncTraffic<String>(playerBytesPerSecond = 5_000, serverBytesPerSecond = 1 shl 30)
         var tick = 0L
         fun step() {
             for (s in screens) s.watchers.tick(tick, s.sender, s.host, tr)
@@ -180,10 +205,10 @@ class ScreenSyncReplayCostTest {
         step()
         // 見はじめた tick は全部の画面を符号化するので、予算に収まらない分は捨てる
         val first = tr.totalThrottled
-        assertTrue(first > 0, "the first keyframes should exceed the budget")
+        assertTrue(first > 50, "most of the first keyframes should exceed the budget: $first")
         while (screens.any { it.received == 0 }) {
             step()
-            assertTrue(tick < 200, "not delivered after $tick ticks")
+            assertTrue(tick < 400, "not delivered after $tick ticks")
         }
         // 止められた後に試す分は、予算に収まるものだけ（符号化して捨てない）
         assertEquals(first, tr.totalThrottled)

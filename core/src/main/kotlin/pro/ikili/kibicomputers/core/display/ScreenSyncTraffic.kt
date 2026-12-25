@@ -277,8 +277,11 @@ public constructor(
      * いま [player] に、公平の組 [group] の画面から [bytes] バイトのキーフレームを送ってみる余裕があれば（[endTick] で送れる見込みがあれば）、
      * その分を今の tick の間だけ押さえて true を返す。組の予算も見る（見ないと、組の予算で断られるキーフレームを毎回試して空振りし続ける。#738）。
      *
-     * 押さえた分を引いた残りに収まらなくても、同じ組でこの人に押さえたどの画面よりも近ければ（[distanceSquared]）通す。
-     * 呼ぶ順が後の画面でも、組の順番（#896）と、近い画面を先に送ることが保たれるように。
+     * 組の最初の1つは、ほかの組が押さえた分で残りが足りなくても通す（呼ぶ順で組の順番（#896）が崩れないように）。
+     * 同じ組の2つ目からは、押さえた分を引いた残りに収まらなければ、この人に押さえたどの画面と比べても距離
+     * （[distanceSquared] の平方根）が半分未満のときだけ通す（呼ぶ順が後の近い画面を、先に送れるように）。
+     * 近いだけで通すと、遠い順に呼んだときに全部の画面が通る。半分未満に限れば、押さえた分を超えて通る数は、
+     * 画面の数でなく距離の比の対数までになる。
      */
     internal fun tryReserve(player: P, bytes: Int, group: FairShareGroup, distanceSquared: Double): Boolean {
         val c = counter(player)
@@ -286,7 +289,7 @@ public constructor(
         // キーフレームの勘定の値は、バイト数と同じ
         if (!fitsAll(c.budget, groupLeft, serverBudget, bytes, bytes)) return false
         val nearest = c.nearestReserved[group]
-        if (nearest != null && distanceSquared >= nearest &&
+        if (nearest != null && distanceSquared >= nearest / OVERRIDE_DISTANCE_RATIO_SQUARED &&
             !fitsAll(c.budget - c.reserved, groupLeft - (groupReserved[group] ?: 0L), serverBudget - serverReserved, bytes, bytes)
         ) {
             return false
@@ -341,6 +344,9 @@ public constructor(
          * サーバー全体の予算が空いたまま遅くならないように）
          */
         public const val DEFAULT_GROUP_BYTES_PER_SECOND: Int = 0
+
+        // 押さえた残りに収まらない画面を通すのに要る、距離の比（半分未満）の2乗（[tryReserve]）
+        private const val OVERRIDE_DISTANCE_RATIO_SQUARED: Double = 4.0
 
         private const val ROTATION_RETAIN_FACTOR: Int = 8
 
