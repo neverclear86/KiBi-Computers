@@ -14,8 +14,18 @@ import kotlin.random.Random
  * 写し（[TextBuffer.copyOf]）も残して操作し続け、片方への書き込みがもう片方に出ないことを確かめる。
  */
 class TextBufferModelTest {
-    /** セル1つ分の中身（文字・前景色・背景色） */
-    private data class Cell(val cp: Int = ' '.code, val fg: Int = 0xFFFFFF, val bg: Int = 0)
+    /** セル1つ分の中身（文字・前景と背景の色の語） */
+    private data class Cell(val cp: Int = ' '.code, val fg: Int = CellColor.DEFAULT, val bg: Int = CellColor.DEFAULT)
+
+    /** 種類（既定・番号・RGB）と属性を混ぜた色の語。同じ値がよく出るように、値の幅は狭くする */
+    private fun Random.colorWord(): Int {
+        val color = when (nextInt(3)) {
+            0 -> CellColor.DEFAULT
+            1 -> CellColor.indexed(nextInt(4))
+            else -> CellColor.rgb(nextInt(4))
+        }
+        return if (nextInt(4) == 0) color or CellColor.BOLD else color
+    }
 
     /** 素直な平らな配列の実装。どの操作も、触ったセルの数を返す */
     private class Flat(var width: Int, var height: Int, var cells: Array<Cell> = Array(width * height) { Cell() }) {
@@ -117,8 +127,8 @@ class TextBufferModelTest {
             val real = target.real
             val model = target.model
             val cp = 'a'.code + rnd.nextInt(26)
-            val fg = rnd.nextInt(4)
-            val bg = rnd.nextInt(4)
+            val fg = rnd.colorWord()
+            val bg = rnd.colorWord()
             val x = coordinate()
             val y = coordinate()
             val w = rnd.nextInt(-1, 14)

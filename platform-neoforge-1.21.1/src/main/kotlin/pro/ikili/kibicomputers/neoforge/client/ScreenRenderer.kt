@@ -16,6 +16,7 @@ import net.minecraft.util.FormattedCharSequence
 import net.minecraft.world.phys.Vec3
 import org.joml.Matrix4f
 import pro.ikili.kibicomputers.core.KiBiComputers
+import pro.ikili.kibicomputers.core.display.Palette
 import pro.ikili.kibicomputers.core.display.PixelBuffer
 import pro.ikili.kibicomputers.core.display.ScreenCells
 import pro.ikili.kibicomputers.core.display.ScreenDetail
@@ -27,8 +28,8 @@ import pro.ikili.kibicomputers.neoforge.display.ScreenBlockEntity
 /**
  * 画面ブロックの正面に、画面バッファの中身を描く（#139）。
  *
- * 描く順（奥から）: 画面の地（黒。正面の枠の内側全体を塗り、中身の外の余白にテクスチャが透けないようにする。#714）→ ピクセル画面（3段目で、使われているときだけ）→ 文字の背景 → 文字。
- * 既定の背景色（黒）のセルは地と同じなので描かず、ピクセル画面が透けて見える。
+ * 描く順（奥から）: 画面の地（パレットの既定の背景色。正面の枠の内側全体を塗り、中身の外の余白にテクスチャが透けないようにする。#714）→ ピクセル画面（3段目で、使われているときだけ）→ 文字の背景 → 文字。
+ * 背景が既定のセル（反転していないもの）は描かず、ピクセル画面が透けて見える。セルの色は `core` の [ScreenCells] で求める（#1299）。
  *
  * 負荷を下げるために、次のことをする。
  * - カメラが画面の裏側にいるときは描かない。
@@ -51,6 +52,7 @@ class ScreenRenderer(context: BlockEntityRendererProvider.Context) : BlockEntity
         val detail = ScreenDetail.forDistance(Vec3.atCenterOf(be.blockPos).distanceToSqr(camera))
         if (detail == ScreenDetail.NONE) return
         val text = be.text
+        val palette = be.display.palette
         val layout = ScreenLayout.fit(text.width, text.height)
 
         poseStack.pushPose()
@@ -60,16 +62,16 @@ class ScreenRenderer(context: BlockEntityRendererProvider.Context) : BlockEntity
         val h = layout.contentHeight.toFloat()
 
         val quads = bufferSource.getBuffer(RenderType.textBackground())
-        quad(quads, pose, layout.innerLeft, layout.innerTop, layout.innerRight, layout.innerBottom, Z_BASE, TextBuffer.DEFAULT_BACKGROUND)
+        quad(quads, pose, layout.innerLeft, layout.innerTop, layout.innerRight, layout.innerBottom, Z_BASE, palette.background)
         if (be.hasPixels) be.pixels?.let { drawPixels(be, it, pose, bufferSource, w, h) }
         // 別の描画の種類のバッファを取ると前のバッファは使えなくなるので、取り直す
         val backgrounds = bufferSource.getBuffer(RenderType.textBackground())
-        ScreenCells.forEachBackgroundRun(text, TextBuffer.DEFAULT_BACKGROUND) { x, y, length, rgb ->
+        ScreenCells.forEachBackgroundRun(text, palette) { x, y, length, rgb ->
             val x0 = (x * ScreenLayout.CELL_WIDTH).toFloat()
             val y0 = (y * ScreenLayout.CELL_HEIGHT).toFloat()
             quad(backgrounds, pose, x0, y0, x0 + length * ScreenLayout.CELL_WIDTH, y0 + ScreenLayout.CELL_HEIGHT, Z_BACKGROUND, rgb)
         }
-        if (detail == ScreenDetail.FULL) drawGlyphs(text, poseStack, bufferSource)
+        if (detail == ScreenDetail.FULL) drawGlyphs(text, palette, poseStack, bufferSource)
         poseStack.popPose()
     }
 
@@ -83,11 +85,11 @@ class ScreenRenderer(context: BlockEntityRendererProvider.Context) : BlockEntity
         poseStack.scale(layout.scale, -layout.scale, layout.scale)
     }
 
-    private fun drawGlyphs(text: TextBuffer, poseStack: PoseStack, bufferSource: MultiBufferSource) {
+    private fun drawGlyphs(text: TextBuffer, palette: Palette, poseStack: PoseStack, bufferSource: MultiBufferSource) {
         poseStack.pushPose()
         poseStack.translate(0f, 0f, Z_GLYPH)
         val pose = poseStack.last().pose()
-        ScreenCells.forEachGlyph(text) { x, y, codePoint, foreground, cells ->
+        ScreenCells.forEachGlyph(text, palette) { x, y, codePoint, foreground, cells ->
             val glyph = FormattedCharSequence.codepoint(codePoint, STYLE)
             // フォントの文字は幅がまちまちなので、セルの真ん中に置く
             val advance = font.width(glyph)

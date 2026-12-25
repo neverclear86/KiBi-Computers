@@ -35,6 +35,7 @@ import net.neoforged.neoforge.client.event.ClientTickEvent
 import net.neoforged.neoforge.client.event.InputEvent
 import net.neoforged.neoforge.common.NeoForge
 import pro.ikili.kibicomputers.devdriver.DevDriverServer
+import pro.ikili.kibicomputers.core.display.CellColor
 import pro.ikili.kibicomputers.core.display.CharWidth
 import pro.ikili.kibicomputers.neoforge.display.ScreenBlockEntity
 import pro.ikili.kibicomputers.devdriver.DevRequest
@@ -364,8 +365,9 @@ object DevDriver {
     }
 
     private fun drawOnScreenLocked(be: ScreenBlockEntity, body: JsonObject): DevResponse {
-        val fg = body.get("fg")?.asInt ?: 0xFFFFFF
-        val bg = body.get("bg")?.asInt ?: 0x000000
+        // fg・bg は 0xRRGGBB。省略は既定色
+        val fg = body.get("fg")?.asInt?.let(CellColor::rgb) ?: CellColor.DEFAULT
+        val bg = body.get("bg")?.asInt?.let(CellColor::rgb) ?: CellColor.DEFAULT
         if (body.get("clear")?.asBoolean != false) be.text.clear()
         val col = body.get("col")?.asInt ?: 0
         val row = body.get("row")?.asInt ?: 0

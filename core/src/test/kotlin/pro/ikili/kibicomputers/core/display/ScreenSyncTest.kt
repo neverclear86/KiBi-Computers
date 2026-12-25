@@ -44,7 +44,7 @@ class ScreenSyncTest {
     fun `no watchers sends nothing and records nothing`() {
         val server = Screen(10, 4)
         val sender = ScreenSyncSender(server.text)
-        server.text.write(0, 0, "hello", 0xFFFFFF, 0)
+        server.text.write(0, 0, "hello", CellColor.rgb(0xFFFFFF), CellColor.DEFAULT)
         val f = sender.flush(hasWatchers = false, hasNewWatchers = false)
         assertTrue(f.isEmpty)
         assertFalse(sender.isRecording)
@@ -54,7 +54,7 @@ class ScreenSyncTest {
     fun `new watcher gets keyframe and then commands`() {
         val server = Screen(20, 5)
         val sender = ScreenSyncSender(server.text)
-        server.text.write(1, 1, "before", 0x00FF00, 0)
+        server.text.write(1, 1, "before", CellColor.rgb(0x00FF00), CellColor.DEFAULT)
         val client = Client(20, 5)
         val first = sender.flush(hasWatchers = false, hasNewWatchers = true)
         assertTrue(first.forWatchers.isEmpty())
@@ -63,10 +63,10 @@ class ScreenSyncTest {
         assertSame(server, client)
         assertTrue(sender.isRecording)
 
-        server.text.write(0, 0, "日本語 ok", 0xFF0000, 0x000080)
+        server.text.write(0, 0, "日本語 ok", CellColor.rgb(0xFF0000), CellColor.rgb(0x000080))
         server.text.copy(0, 1, 20, 4, 0, -1)
-        server.text.fill(0, 4, 20, 1, TextBuffer.BLANK, 0xFFFFFF, 0)
-        server.text.set(19, 4, '$'.code, 0x123456, 0x654321)
+        server.text.fill(0, 4, 20, 1, TextBuffer.BLANK, CellColor.rgb(0xFFFFFF), CellColor.DEFAULT)
+        server.text.set(19, 4, '$'.code, CellColor.rgb(0x123456), CellColor.rgb(0x654321))
         val next = sender.flush(hasWatchers = true, hasNewWatchers = false)
         assertFalse(isKeyframe(next.forWatchers))
         assertTrue(next.forNewWatchers.isEmpty())
@@ -121,7 +121,7 @@ class ScreenSyncTest {
         val sender = ScreenSyncSender(server.text)
         val client = Client(20, 5)
         client.receive(sender.flush(false, true).forNewWatchers)
-        for (y in 0 until 5) for (x in 0 until 20) server.text.set(x, y, 'a'.code + x, x * 1000, y * 1000)
+        for (y in 0 until 5) for (x in 0 until 20) server.text.set(x, y, 'a'.code + x, CellColor.rgb(x * 1000), CellColor.rgb(y * 1000))
         val f = sender.flush(hasWatchers = true, hasNewWatchers = false)
         assertTrue(isKeyframe(f.forWatchers))
         client.receive(f.forWatchers)
@@ -134,7 +134,7 @@ class ScreenSyncTest {
         val sender = ScreenSyncSender(server.text)
         val old = Client(20, 5)
         old.receive(sender.flush(false, true).forNewWatchers)
-        server.text.write(0, 0, "abc", 0xFFFFFF, 0)
+        server.text.write(0, 0, "abc", CellColor.rgb(0xFFFFFF), CellColor.DEFAULT)
         server.text.copy(0, 0, 20, 5, 0, 1)
         val f = sender.flush(hasWatchers = true, hasNewWatchers = true)
         assertFalse(isKeyframe(f.forWatchers))
@@ -154,7 +154,7 @@ class ScreenSyncTest {
         client.receive(sender.flush(false, true).forNewWatchers)
         assertTrue(sender.flush(false, false).isEmpty)
         assertFalse(sender.isRecording)
-        server.text.write(0, 0, "unseen", 0xFFFFFF, 0)
+        server.text.write(0, 0, "unseen", CellColor.rgb(0xFFFFFF), CellColor.DEFAULT)
         val back = sender.flush(false, true)
         assertTrue(isKeyframe(back.forNewWatchers))
         client.receive(back.forNewWatchers)
@@ -164,11 +164,12 @@ class ScreenSyncTest {
     @Test
     fun `throttles when over the byte budget and catches up with a keyframe`() {
         val server = Screen(20, 5)
+        server.text.fillWithDistinctColors()
         // 1 tick に 20 バイトしか増えない
         val sender = ScreenSyncSender(server.text, bytesPerSecond = 400)
         val client = Client(20, 5)
         client.receive(sender.flush(false, true).forNewWatchers) // キーフレームで残りが負になる
-        server.text.write(0, 0, "hello", 0xFFFFFF, 0)
+        server.text.write(0, 0, "hello", CellColor.rgb(0xFFFFFF), CellColor.DEFAULT)
         val throttled = sender.flush(hasWatchers = true, hasNewWatchers = false)
         assertTrue(throttled.forWatchers.isEmpty(), "should not send while over budget")
         var caughtUp: List<ByteArray> = emptyList()
@@ -190,7 +191,7 @@ class ScreenSyncTest {
         val sender = ScreenSyncSender(server.text, maxFragmentSize = 1000)
         sender.pixels = server.pixels()
         server.pixels()!!.fill(3, 3, 40, 40, 0xABCDEF)
-        server.text.write(2, 2, "fragmented", 0xFFFFFF, 0)
+        server.text.write(2, 2, "fragmented", CellColor.rgb(0xFFFFFF), CellColor.DEFAULT)
         val f = sender.flush(false, true).forNewWatchers
         assertTrue(f.size > 1)
         assertTrue(f.all { it.size <= 1000 })
