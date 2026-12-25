@@ -589,19 +589,22 @@ class AsyncFuelP2Test {
                 Thread.sleep(5)
             }
             val blocking0 = h.scheduler.fuelBlockingWaits.get()
-            val unwinds0 = h.scheduler.fuelUnwinds.get()
+            val machines = spins.map { it.m }.distinct()
+            // step の間に tick が進むと、巻き戻しは燃料待ち（fuelUnwinds）でなく譲り（fuelYields）に数える。どちらも数える台の数え口で見る
+            fun unwound() = machines.sumOf { it.fuelUnwindCount }
+            val unwinds0 = unwound()
             var maxThreads = 0
             // 遅い CI では 1 tick に回せる台が少ないので、tick の回数を決め打ちせず、全員分より多く巻き戻すまで（最低 40 tick）測る
             val deadline = System.nanoTime() + Duration.ofSeconds(90).toNanos()
             var ticks = 0
-            while (ticks < 40 || (h.scheduler.fuelUnwinds.get() - unwinds0 <= spins.size && System.nanoTime() < deadline)) {
+            while (ticks < 40 || (unwound() - unwinds0 <= spins.size && System.nanoTime() < deadline)) {
                 h.scheduler.tick()
                 Thread.sleep(5)
                 ticks++
                 val threads = spins.count { s -> s.m.lock.withLockValue { s.rt.thread != null } }
                 if (threads > maxThreads) maxThreads = threads
             }
-            val unwinds = h.scheduler.fuelUnwinds.get() - unwinds0
+            val unwinds = unwound() - unwinds0
             val blocking = h.scheduler.fuelBlockingWaits.get() - blocking0
             println("多数台の p2 の燃料切れ: $ticks tick で巻き戻し $unwinds 回、スレッドを持って待った $blocking 回、スレッドを持つプロセスの最大 $maxThreads（${spins.size} 本）")
             assertTrue(unwinds > spins.size, "燃料切れで巻き戻していない")
@@ -622,9 +625,8 @@ class AsyncFuelP2Test {
             // 台ごとの巻き戻しの数（接続層の負荷試験が、台ごとに起動が済んだかを見る）は、巻き戻した燃料切れ（燃料待ちの fuelUnwinds と、
             // 巻き戻して譲った分）を数える。fuelYields には、巻き戻せないところ（起動の途中の realloc の中など）でスレッドを持ったまま
             // 譲った分も入るので、合計は fuelUnwinds 以上、fuelUnwinds + fuelYields 以下になる（等しいとは限らない）
-            val perMachine = spins.map { it.m }.distinct()
-            assertTrue(perMachine.all { it.fuelUnwindCount > 0 }, "巻き戻していない台がある")
-            val perMachineSum = perMachine.sumOf { it.fuelUnwindCount }
+            assertTrue(machines.all { it.fuelUnwindCount > 0 }, "巻き戻していない台がある")
+            val perMachineSum = unwound()
             val unwindTotal = h.scheduler.fuelUnwinds.get()
             val yieldTotal = h.scheduler.fuelYields.get()
             assertTrue(
