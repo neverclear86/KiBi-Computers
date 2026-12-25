@@ -1,6 +1,7 @@
 package pro.ikili.kibicomputers.core.persist
 
 import org.jetbrains.annotations.ApiStatus
+import pro.ikili.kibicomputers.core.kernel.sched.FairShareGroup
 import pro.ikili.kibicomputers.core.util.CanonicalUuid
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -48,6 +49,10 @@ internal var openRootEntries: (Path) -> DirectoryStream<Path> = { Files.newDirec
  * 差分の世代（#83、ADR 0083）: 全体の世代を書けたら（完了を受け取ったら）、それを今の基準として覚える（メモリだけ。再起動の後の最初の保存は全体）。
  * 差分の世代は今の基準を指す（[deltaBaseFor] → 取り出し → [submit]。まとめたものが [captureAndSubmit]）。
  *
+ * モジュールと総量（#1285。今の決まりは `docs/design/persistence.md`）: 世代が指すモジュールは、世代のファイルより先に `modules` に書き、指す世代が
+ * なくなったら消す。1 人の持ち主の総量（[maxSavedBytesPerOwner]）かディスクの空き（[space]）の上限に当たる世代は書かない（[SaveRefusal]。
+ * 前の世代は残る）。数えるのは [SaveLedger]。
+ *
  * 書き込みのスレッド（#84、ADR 0084）: 世代の符号化（圧縮を含む）と書き込み、`owner.bin`、古い世代の掃除、
  * ディレクトリの削除は、`executor` の列に入れて順に走らせる。メインスレッドは予約（[submit]。世代を決め、持ち主を確かめる）と、
  * 完了の受け取り（[pollCompleted]）だけをする。[claim] もメインスレッドでは書かない（#585。ADR 0084 の規則 7a）: 引き取りの `owner.bin` は
@@ -70,6 +75,9 @@ internal var openRootEntries: (Path) -> DirectoryStream<Path> = { Files.newDirec
  *   既定は偽で、テストは [startOwnerPrefetch] で走らせ方を決める）
  * @param sideOwnerReads 待ちにした claim の `owner.bin` を、その ID の仕事が列に残っていなければ、書き込みの列の外の読み手
  *   （置き場に 1 本のスレッド）で読むか（#877。サーバーの置き場は真。偽なら今までどおり書き込みの列の後ろで読む）
+ * @param modules 世代が指すモジュールの置き場（#1285。スケジューラに渡したものと同じもの）。既定の [ModuleStore.NONE] では、
+ *   モジュールを指す世代は書けない
+ * @param space ワールドのディスクの空きの番人（#1285）。既定は、空きを見ない
  */
 @ApiStatus.Internal
 public class MachineSaveStore @JvmOverloads constructor(
@@ -81,10 +89,16 @@ public class MachineSaveStore @JvmOverloads constructor(
     claimWaitMillis: Long = MachineSaveConfig.DEFAULT_WRITER_FLUSH_MILLIS,
     prefetchOwners: Boolean = false,
     private val sideOwnerReads: Boolean = false,
+    modules: ModuleStore = ModuleStore.NONE,
+    private val space: DiskSpaceGuard = DiskSpaceGuard.UNLIMITED,
 ) {
     /** 書き込み待ちの写しの見積もりの合計の上限（バイト。GameTest が差し替える） */
     @Volatile
     public var maxPendingBytes: Long = maxPendingBytes
+
+    /** 1 人の持ち主（公平の組）の台の、世代のファイルとモジュールの合計の上限（バイト。0 は上限なし。#1285）。接続層がコンフィグの値を入れる */
+    @Volatile
+    public var maxSavedBytesPerOwner: Long = 0
 
     /** [claim] が `owner.bin` を読む前に、その UUID の仕事を待つ上限（ミリ秒）。待ちにした claim の待ちの上限も兼ねる（#869） */
     public var claimWaitMillis: Long = claimWaitMillis
@@ -168,6 +182,9 @@ public class MachineSaveStore @JvmOverloads constructor(
      */
     private val baseOf = ConcurrentHashMap<UUID, HashMap<Long, Long?>>()
 
+    /** どの世代がどのモジュールを指すかと、持ち主ごとの総量（#1285） */
+    private val ledger = SaveLedger(modules)
+
     /** このサーバーで書いたディレクトリ（初めて書く前に、残った `*.tmp` を片付ける。#84 の規則 8） */
     private val initialized: MutableSet<UUID> = ConcurrentHashMap.newKeySet()
 
@@ -187,6 +204,9 @@ public class MachineSaveStore @JvmOverloads constructor(
     private val unreceivedUnusable = ConcurrentHashMap<UUID, Int>()
 
     // ---- 両方が触る ----
+
+    /** 総量の上限で断り始めたことをログに出した持ち主（#1285。上限の中に戻ったら外す） */
+    private val overLimitLogged: MutableSet<FairShareGroup> = ConcurrentHashMap.newKeySet()
 
     /** UUID → 列に入れて終わっていない仕事の数 */
     private val outstanding = ConcurrentHashMap<UUID, Int>()
@@ -1437,6 +1457,11 @@ public class MachineSaveStore @JvmOverloads constructor(
                 forgetUnusable(id)
                 fileWriteNanos += System.nanoTime() - start
             }
+            // 断るのは owner.bin の後（書く予定から外してあるので、ここで書かないと二度と書かれない）、符号化とモジュールの前（#1285）
+            val group = snapshot.fairShareGroup
+            adoptGenerations(id, group)
+            val refusal = if (space.allowsGrowth(0)) overLimit(group) else SaveRefusal.LOW_DISK
+            if (refusal != null) return failed(SaveRefusedException(refusal, "generation $generation of $id is refused ($refusal)"))
             val encodeStart = System.nanoTime()
             val built = snapshot.build(id, generation, modVersion)
             check(built.deltaBase == pending.deltaBase) { "写しの基準と保存データの基準が違う" }
@@ -1446,7 +1471,20 @@ public class MachineSaveStore @JvmOverloads constructor(
             val encodeNanos = System.nanoTime() - encodeStart
             val tmpfsBytes = built.sections.sumOf { if (it.kind == SnapshotSection.TMPFS) it.size else 0 }
             val writeStart = System.nanoTime()
-            StoreFiles.writeAtomically(generationFile(id, generation), data, changeHook)
+            val file = generationFile(id, generation)
+            val placed: Long
+            try {
+                // モジュール → 世代の順。逆だと、間で落ちたときに、モジュールのない世代が残る（X14）
+                placed = ledger.place(snapshot.modules)
+                StoreFiles.writeAtomically(file, data, changeHook)
+            } catch (e: Throwable) {
+                // 残すと、失敗を繰り返すたびに増える。世代が残っているかもしれなければ、消さない側に倒す
+                if (Files.notExists(file)) ledger.discardUnused(snapshot.modules)
+                throw e
+            }
+            ledger.add(id, group, generation, SaveLedger.Generation(data.size.toLong(), snapshot.modules.mapTo(HashSet()) { it.hex }))
+            // 足した分を知らせる（多ければ測り直し、次の世代の判定に使う）
+            space.allowsGrowth(placed + data.size)
             fileWriteNanos += System.nanoTime() - writeStart
             baseOf.getOrPut(id) { HashMap() }[generation] = built.deltaBase?.generation
             // 全体の世代（冷えた起動の写しでないもの）を、次の差分の基準にする（覚えるのは完了を受け取ったとき。規則 12）
@@ -1464,6 +1502,72 @@ public class MachineSaveStore @JvmOverloads constructor(
         } catch (e: Throwable) {
             return failed(IOException("failed to write generation $generation of $id: $e", e))
         }
+    }
+
+    // ---- 総量と空きの上限（#1285） ----
+
+    /**
+     * 自動保存の取り出しの前に、[group] の台の世代を今は断るかを見る（メインスレッド。無駄な写しと符号化を省くため）。断らなければ `null`。
+     * 最後の判定は書き込みのスレッドがする。離れるとき（アンロード・停止）は、保存する最後の機会なので、これを見ずに取り出して任せる。
+     * 空きはここでは測らない。測る時機なら、書き込みの列に測る仕事を入れる（書く台がいなくなっても、空きが戻ったのに気付くように）
+     */
+    public fun refusalFor(group: FairShareGroup): SaveRefusal? {
+        if (!space.isLow) return overLimit(group)
+        if (space.claimMeasure()) runOnWriter { space.measure() }
+        return SaveRefusal.LOW_DISK
+    }
+
+    /**
+     * [group] の今の総量が上限を超えていれば [SaveRefusal.OWNER_LIMIT]。これから書く世代の大きさは見ない（符号化の前に決めるため。
+     * はみ出すのは 1 世代の分まで）。ログには、断り始めたときと、戻ったときだけ出す
+     */
+    private fun overLimit(group: FairShareGroup): SaveRefusal? {
+        val limit = maxSavedBytesPerOwner
+        val used = ledger.bytesOf(group)
+        if (limit > 0 && used > limit) {
+            if (overLimitLogged.add(group)) {
+                LOG.log(System.Logger.Level.WARNING, "Saves of $group use $used bytes (limit $limit); refusing new saves of its computers")
+            }
+            return SaveRefusal.OWNER_LIMIT
+        }
+        if (overLimitLogged.remove(group)) {
+            LOG.log(System.Logger.Level.INFO, "Saves of $group are within the limit again ($used of $limit bytes)")
+        }
+        return null
+    }
+
+    /** [group] の台の保存データの合計（バイト。このサーバーで書いた台の分。テスト用） */
+    internal fun savedBytesOf(group: FairShareGroup): Long = ledger.bytesOf(group)
+
+    /**
+     * 書き込みのスレッドで、このサーバーで初めて書く台の、前のサーバーが残した世代を台帳に載せる（#1285。起動のときに全部の台は読まない）。
+     * 指すモジュールが読めない世代は、大きさだけを数える（前のサーバーのモジュールは、台帳でなく掃除が消すので、数え漏らしても消えない）
+     */
+    private fun adoptGenerations(id: UUID, group: FairShareGroup) {
+        if (ledger.knows(id)) return
+        val found = HashMap<Long, SaveLedger.Generation>()
+        for (generation in generationsOnDisk(id)) {
+            val file = generationFile(id, generation)
+            try {
+                val hashes = HashSet<String>()
+                try {
+                    readReferences(file, hashes)
+                } catch (e: IOException) {
+                    LOG.log(System.Logger.Level.DEBUG, "Cannot read the module references of $file; counting only its size", e)
+                }
+                found[generation] = SaveLedger.Generation(Files.size(file), hashes)
+            } catch (e: IOException) {
+                LOG.log(System.Logger.Level.WARNING, "Cannot read the size of $file; not counting it", e)
+            }
+        }
+        ledger.adopt(id, group, found)
+    }
+
+    /** 書き込みのスレッドで、[id] の世代 [generation] のファイルを消し、消えたら台帳から引く（指す世代がなくなったモジュールも消える） */
+    @Throws(IOException::class)
+    private fun deleteGeneration(id: UUID, generation: Long) {
+        StoreFiles.deleteIfExists(generationFile(id, generation), changeHook)
+        ledger.remove(id, generation)
     }
 
     /** 書き込みのスレッドで、このサーバーで初めて書くディレクトリの残った `*.tmp` を片付ける（規則 8） */
@@ -1740,7 +1844,7 @@ public class MachineSaveStore @JvmOverloads constructor(
         val gone = listGenerations(id).filter(which)
         val known = baseOf[id]
         for (generation in gone) {
-            StoreFiles.deleteIfExists(generationFile(id, generation), changeHook)
+            deleteGeneration(id, generation)
             known?.remove(generation)
         }
         if (gone.isNotEmpty()) LOG.log(System.Logger.Level.DEBUG, "Deleted discarded generations $gone of $id")
@@ -1872,9 +1976,14 @@ public class MachineSaveStore @JvmOverloads constructor(
             // 世代は大きい順に消す（名前の順だと 9 が 10 より先に消え、途中で落ちると、基準のない差分が残る。#1284）
             val order = compareByDescending<Path> { parseGeneration(it.fileName.toString()) ?: -1L }.then(Comparator.reverseOrder())
             val paths = Files.walk(dir).use { walk -> walk.sorted(order).toList() }
-            for (path in paths) if (path != dir && path != ownerFile) StoreFiles.deleteIfExists(path, changeHook)
+            for (path in paths) {
+                if (path == dir || path == ownerFile) continue
+                val generation = if (path.parent == dir) parseGeneration(path.fileName.toString()) else null
+                if (generation != null) deleteGeneration(id, generation) else StoreFiles.deleteIfExists(path, changeHook)
+            }
             StoreFiles.deleteIfExists(ownerFile, changeHook)
             StoreFiles.deleteIfExists(dir, changeHook)
+            ledger.forget(id)
         } catch (e: Exception) {
             LOG.log(System.Logger.Level.WARNING, "Failed to delete the directory of $id", e)
         }
@@ -2103,9 +2212,7 @@ public class MachineSaveStore @JvmOverloads constructor(
         }
         for (file in files) {
             try {
-                DataInputStream(BufferedInputStream(Files.newInputStream(file), 8192)).use { input ->
-                    MachineSnapshot.readModuleReferences(input) { hash -> result += ModuleStore.hex(hash) }
-                }
+                readReferences(file, result)
             } catch (_: NoSuchFileException) {
                 // 読む前に消えた世代（世代の掃除）は、もう参照しない
             } catch (e: IOException) {
@@ -2117,6 +2224,14 @@ public class MachineSaveStore @JvmOverloads constructor(
             }
         }
         return result
+    }
+
+    /** 世代のファイル [file] が指すモジュールを [into] に足す */
+    @Throws(IOException::class)
+    private fun readReferences(file: Path, into: MutableSet<String>) {
+        DataInputStream(BufferedInputStream(Files.newInputStream(file), 8192)).use { input ->
+            MachineSnapshot.readModuleReferences(input) { hash -> into += ModuleStore.hex(hash) }
+        }
     }
 
     // ---- 印と掃除 ----
@@ -2206,7 +2321,7 @@ public class MachineSaveStore @JvmOverloads constructor(
         for (generation in onDisk) {
             if (generation >= current || generation in keep) continue
             try {
-                StoreFiles.deleteIfExists(generationFile(id, generation), changeHook)
+                deleteGeneration(id, generation)
                 gone += generation
             } catch (e: IOException) {
                 LOG.log(System.Logger.Level.WARNING, "Failed to delete generation $generation of $id", e)

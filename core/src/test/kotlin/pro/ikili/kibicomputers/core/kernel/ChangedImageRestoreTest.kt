@@ -123,8 +123,8 @@ class ChangedImageRestoreTest {
 
     /** ワールドのフォルダーを開いたもの（本番と同じ作り。開き直すと、メモリ上の状態は新しくなる） */
     private inner class World : AutoCloseable {
-        val store = MachineSaveStore(dir.resolve("machines"), MachineIdIndex(), "test")
         val modules: ModuleStore = FileModuleStore(dir.resolve("modules"))
+        val store = MachineSaveStore(dir.resolve("machines"), MachineIdIndex(), "test", modules = modules)
         private val opened = CopyOnWriteArrayList<DiskFileSystem>()
 
         /** `/home` のディスクを開く（本番と同じに、台を起こすたびに開き直す。前に開いたものは古い世代になる） */

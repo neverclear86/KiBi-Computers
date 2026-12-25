@@ -36,6 +36,9 @@ class RebootBackoffRestoreTest {
     @TempDir
     lateinit var dir: Path
 
+    /** スケジューラと保存の置き場で共有する、モジュールの置き場（#1285） */
+    private val modules = MemoryModuleStore()
+
     private val limit = Duration.ofSeconds(120)
     private val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
     private val backoff = RebootBackoff(freeReboots = 1, baseDelayTicks = 3, maxDelayTicks = 1000, decayTicks = 1000, capLevels = 4)
@@ -47,8 +50,8 @@ class RebootBackoffRestoreTest {
 
     @Test
     fun `復元で戻したinitは、戻したtickから動いたと数える`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore(), rebootBackoff = backoff).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules, rebootBackoff = backoff).use { h ->
             // 入力を待つ init を動かして、待機点で書く
             h.scheduler.hooks.bootVolumes = BootVolumeOpener { id -> if (id == "root") BootVolume(TestMemoryFileSystem(), readOnly = false) else null }
             val first = h.machine(fuelPerTick = 10_000_000)

@@ -56,6 +56,20 @@ private fun SaveCrashServer.unloadAndWrite(owner: MachineOwner) {
     receive()
 }
 
+/** 保存を断らせた（[refuse]）ままアンロードと読み直しをして、[allow] の後にもう一度保存する */
+private fun SaveCrashServer.refusedUnload(refuse: SaveCrashServer.() -> Unit, allow: SaveCrashServer.() -> Unit) {
+    start(A)
+    saveToChunk(A)
+    refuse()
+    saveOnly(A) // 自動保存は写さない
+    unloadAndWrite(A) // NBT が予約の世代を指した後に断る
+    load(A)
+    unloadAndWrite(A) // 前の世代に戻した台の保存も断る
+    load(A)
+    allow()
+    saveToChunk(A)
+}
+
 /**
  * 保存の手順の、落ちる位置を全部試す（#1283。原則 13）。
  *
@@ -79,6 +93,7 @@ class SaveCrashEnumerationTest {
 
     private class Enumeration(
         private val newRoot: () -> Path,
+        private val wrapModules: (FileModuleStore) -> ModuleStore = { it },
         private val sabotage: (MachineSaveStore, FileModuleStore) -> Unit = { _, _ -> },
     ) {
         val findings = ArrayList<Finding>()
@@ -88,6 +103,8 @@ class SaveCrashEnumerationTest {
         val images = HashSet<DiskImage>()
         var removedDirectories = 0
         var removedModules = 0
+        var releasedModules = 0
+        val refusals = HashSet<SaveRefusal>()
 
         /** 開き直した結果。同じディスク・NBT・捨てた時間線からは同じ結果になるので、1 回だけ開く */
         private val reopened = HashMap<Any, List<RestoreCheck>>()
@@ -112,13 +129,16 @@ class SaveCrashEnumerationTest {
         /** [start] から [body] を流し、落ちる位置を全部返す */
         private fun crashPoints(name: String, start: CrashPoint, body: SaveCrashServer.() -> Unit): List<CrashPoint> {
             val points = ArrayList<CrashPoint>()
-            val server = SaveCrashServer(newRoot(), start, points::add, { findings += Finding(name, null, it) }, sabotage)
+            val server = SaveCrashServer(newRoot(), start, points::add, { findings += Finding(name, null, it) }, sabotage, wrapModules)
             server.body()
+            server.checkNoOrphanModules()
             events += server.events
             changes += server.changes
             claims += server.claims
             removedDirectories += server.removedDirectories
             removedModules += server.removedModules
+            releasedModules += server.releasedModules
+            refusals += server.refusals
             for ((before, after) in points.filterNot { it.torn }.zipWithNext()) {
                 val unannounced = before.image.unannounced(after.image, before.announced)
                 check(unannounced.isEmpty()) { "$name: 「${after.event}」で、口（${before.announced}）を通らずに変わった: $unannounced" }
@@ -137,7 +157,7 @@ class SaveCrashEnumerationTest {
                     val owners = choice.chunks.filterValues { it.first() != null }.keys.toList()
                     listOf(owners, owners.reversed()).distinct().flatMap { order ->
                         val checks = ArrayList<RestoreCheck>()
-                        val server = SaveCrashServer(newRoot(), choice, null, checks::add, sabotage)
+                        val server = SaveCrashServer(newRoot(), choice, null, checks::add, sabotage, wrapModules)
                         order.forEach { server.load(it) }
                         claims += server.claims
                         checks
@@ -187,6 +207,8 @@ class SaveCrashEnumerationTest {
         assertTrue(run.findings.count { it.check.restored } > 5_000, "戻せた回数が少なすぎる")
         assertTrue(run.removedDirectories > 0, "掃除が台のディレクトリを1つも消していない")
         assertTrue(run.removedModules > 0, "掃除がモジュールを1つも消していない")
+        assertTrue(run.releasedModules > 0, "指す世代がなくなったモジュールを1つも消していない")
+        assertEquals(SaveRefusal.entries.toSet(), run.refusals, "保存を断った理由")
         // 掃除の後に、読み込んでいなかった台を戻せている（残すべきディレクトリとモジュールが残っている）
         assertTrue(run.any("掃除の後に読み込む", crashed = false) { it.restored }, "掃除の後に戻せた台がない")
         // 再起動を待つ台は、アンロード・FULL でなくなる・停止が写し、自動保存は写さない
@@ -227,6 +249,14 @@ class SaveCrashEnumerationTest {
                 run.any("どの世代も壊れる", crashed = true) { !it.restored && it.selected == null && it.skipped == 1 && it.violations.isEmpty() },
             "遅れた完了で NBT が消した番号を指しても、前の走りに戻らず冷えた起動になる" to
                 run.any("書き込みが残ったまま入れ直し", crashed = true) { !it.restored && it.selected == null && it.g == 2L && it.violations.isEmpty() },
+            "空きが足りずに断った番号を NBT が指しても、前の世代に戻す" to
+                run.any("空きが足りない間のアンロードと読み直し", crashed = false) { it.fellBack() },
+            "総量の上限で断った番号を NBT が指しても、前の世代に戻す" to
+                run.any("総量の上限を超えた間のアンロードと読み直し", crashed = false) { it.fellBack() },
+            "最初の世代を断られた台は、冷えた起動になる" to
+                run.any("空きが足りないまま最初の保存", crashed = false) { !it.restored && it.g == 1L && it.violations.isEmpty() },
+            // owner.bin を書かずに断ると、新しい ID になって戻らない
+            "引き取った台の保存を断っても、前の世代に戻す" to run.any("引き取りの後の保存を断る", crashed = false) { it.fellBack() },
         )
         assertEquals(emptySet<String>(), scenes.filterValues { !it }.keys, "列挙が見つけなかった場面")
     }
@@ -270,6 +300,26 @@ class SaveCrashEnumerationTest {
     }
 
     @Test
+    fun `わざと壊す - 世代をモジュールより先に書くと落ちる`() {
+        val sequence = "起動してすぐアンロード"
+        val run = Enumeration(memory(), wrapModules = ::LateModuleStore).run(pick(FIRST, sequence), emptyList())
+        assertTrue(run.any(sequence, crashed = true) { it.cell(Invariant.REFERENCES_EXIST) == "X14" }) { "${run.failures}" }
+    }
+
+    @Test
+    fun `わざと壊す - 指す世代がなくなったモジュールを消し忘れると落ちる`() {
+        val forgetful = { store: FileModuleStore ->
+            object : ModuleStore by store {
+                override fun remove(hex: String): Boolean = true
+            }
+        }
+        for (sequence in listOf("入れ直し", "削除", "最初の書き込みの失敗")) {
+            val run = Enumeration(memory(), wrapModules = forgetful).run(pick(FIRST, sequence), emptyList())
+            assertTrue(run.any(sequence, crashed = false) { Invariant.NO_ORPHAN_MODULE in it.violations }) { "$sequence: ${run.failures}" }
+        }
+    }
+
+    @Test
     fun `わざと壊す - 掃除がケースのある台を消すと落ちる`() {
         val broken = CrashSequence("ケースを見ない掃除") {
             start(A)
@@ -297,7 +347,7 @@ class SaveCrashEnumerationTest {
         fun without(hook: StoreChangeHook, missing: StoreChange) =
             StoreChangeHook { change, path -> if (change != missing) hook.beforeChange(change, path) }
         fun assertFails(label: String, sequence: String, sabotage: (MachineSaveStore, FileModuleStore) -> Unit) {
-            val enumeration = Enumeration(memory(), sabotage)
+            val enumeration = Enumeration(memory(), sabotage = sabotage)
             val error = assertThrows<IllegalStateException>(label) { enumeration.run(pick(FIRST, sequence), emptyList()) }
             assertTrue("口" in error.message!!, error.message)
         }
@@ -346,6 +396,7 @@ class SaveCrashEnumerationTest {
         private val EVENTS = setOf(
             "自動保存", "完了の受け取り", "チャンクの保存", "アンロードの予約", "電源を入れる", "引き取り", "写し", "壊す", "書き込みの失敗", "読み込み",
             "電源を切る", "再起動を求める", "再起動する", "FULLでなくなる", "FULLに戻る", "掃除", "停止", "世代が壊れる", "削除の失敗",
+            "空きが足りなくなる", "空きが戻る", "総量の上限を変える",
         )
 
         private fun failureName(sequence: String, crashed: Boolean, cell: String, invariant: Invariant) =
@@ -381,6 +432,14 @@ class SaveCrashEnumerationTest {
             differAt(
                 "列挙の失敗の後の冷えた起動では、大きい世代が残ったまま動き出す", 1312,
                 rows(Invariant.NO_DISCARDED, back, crashed = true, listOf("V04", "X06"), "→ 列挙の失敗で冷えた起動の後にアンロードの予約"),
+            )
+            differAt(
+                "運んだ台を書く前に落ちると、元の位置の古いケースが、運んだ先の続きの世代を大きい世代として消せる", 1407,
+                rows(
+                    Invariant.NO_DISCARDED, back, crashed = true, listOf("V04"),
+                    "→ アンロードの予約だけ", "→ 書いてからアンロードの予約", "→ 書き込みの失敗と読み直し", "→ 入れ直してアンロードの予約",
+                    "→ 自動保存をNBTに載せる", "→ 空きが足りない間のアンロードと読み直し", "→ 混雑で冷えた起動の後にアンロードの予約",
+                ),
             )
             differAt(
                 "読み込みの混雑で、やり直さずに冷えた起動にする", 1312,
@@ -567,6 +626,47 @@ class SaveCrashEnumerationTest {
                 load(A)
                 saveToChunk(A)
             },
+            // 総量か空きの上限で、世代を書かずに断る（owner.bin は書く。#1285）
+            CrashSequence("空きが足りない間のアンロードと読み直し") { refusedUnload({ lowDisk(true) }) { lowDisk(false) } },
+            CrashSequence("総量の上限を超えた間のアンロードと読み直し") { refusedUnload({ limitOwner(1) }) { limitOwner(0) } },
+            CrashSequence("空きが足りないまま最初の保存") {
+                lowDisk(true)
+                place(A)
+                powerOn(A)
+                unloadAndWrite(A)
+                load(A)
+                unloadAndWrite(A)
+                lowDisk(false)
+                load(A)
+                saveToChunk(A)
+            },
+            CrashSequence("引き取りの後の保存を断る") {
+                start(A)
+                saveToChunk(A)
+                lowDisk(true)
+                carry(A, B)
+                unloadAndWrite(B)
+                chunkSave(A)
+                load(B)
+                lowDisk(false)
+                saveToChunk(B)
+            },
+            // 新しいモジュールの最初の世代を、NBT が予約だけ指している間に書く（モジュール → 世代の順が見える）
+            CrashSequence("起動してすぐアンロード") {
+                place(A)
+                powerOn(A)
+                unloadAndWrite(A)
+                load(A)
+            },
+            // 新しく置いたモジュールを、どの世代も指さないまま終わる
+            CrashSequence("最初の書き込みの失敗") {
+                place(A)
+                powerOn(A)
+                unload(A)
+                failGenerationWrites()
+                receive()
+                load(A)
+            },
             CrashSequence("混雑で冷えた起動") {
                 start(A)
                 unloadAndWrite(A)
@@ -684,6 +784,11 @@ class SaveCrashEnumerationTest {
             second("自動保存をNBTに載せる") {
                 saveToChunk(it, full = true)
                 saveToChunk(it)
+            },
+            second("空きが足りない間のアンロードと読み直し") {
+                lowDisk(true)
+                unloadAndWrite(it)
+                load(it)
             },
             second("混雑で冷えた起動の後にアンロードの予約", Transient.BUSY) { unload(it) },
             second("列挙の失敗で冷えた起動の後にアンロードの予約", Transient.LISTING) { unload(it) },

@@ -15,6 +15,7 @@ import pro.ikili.kibicomputers.core.kernel.SchedulerConfig
 import pro.ikili.kibicomputers.core.kernel.event.EventLimits
 import pro.ikili.kibicomputers.core.kernel.tty.Tty
 import pro.ikili.kibicomputers.core.persist.snapshot.KernelLimits
+import pro.ikili.kibicomputers.core.persist.DiskSpaceGuard
 import pro.ikili.kibicomputers.core.persist.MachineSaveConfig
 import pro.ikili.kibicomputers.core.persist.ModuleStore
 
@@ -439,6 +440,16 @@ public object KiBiConfig {
         "書き込み待ちの保存の大きさの合計の上限（MiB）。これ以上なら、自動保存を先に延ばす。",
     )
 
+    /** 1人の持ち主（公平の組。#738）のコンピューターの、保存データの合計の上限（MiB。#1285）。0 は上限なし */
+    @JvmField
+    public val MAX_SAVED_MIB_PER_OWNER: IntEntry = serverInt(
+        "save", "maxSavedMiBPerOwner", (MachineSaveConfig.DEFAULT_MAX_SAVED_BYTES_PER_OWNER / MIB).toInt(), 0, Int.MAX_VALUE,
+        ConfigApply.RELOAD,
+        "Maximum total size of the saved states and programs of one owner's computers, in MiB. Above this, their new saves are refused and the previous ones are kept. Turning a computer off and on, or breaking it, frees its saves. 0 = no limit.",
+        "1人の持ち主のコンピューターの、保存した状態とプログラムの大きさの合計の上限（MiB）。超えている間は新しい保存を断り、前の保存を残す。コンピューターの電源を入れ直すか壊すと、その分が減る。0 は上限なし。",
+        ownerScoped = true,
+    )
+
     /** 書き込みのスレッドを待つ上限（ミリ秒） */
     @JvmField
     public val WRITER_FLUSH_MILLIS: IntEntry = serverInt(
@@ -623,10 +634,16 @@ public object KiBiConfig {
      * 持たない接続層では全台が `FairShareGroup.NONE` の1組になり、組ごとの上限がサーバー全体の上限として効いてしまうため。
      * そのときは [values] の組ごとの項目を読まない（コンフィグに出していないので、読むと既定の 64 が入る）。
      * 全体の上限（許可・スレッドを持つ待ちの枠・読み込みの1台ごとの上限）はそのまま効く。
+     * [diskSpace] は、ワールドのディスクの空きの番人（#1285。既定は、空きを見ない）
      */
     @JvmStatic
     @JvmOverloads
-    public fun schedulerConfig(values: ConfigValues, moduleStore: ModuleStore, ownerGroups: Boolean = true): SchedulerConfig {
+    public fun schedulerConfig(
+        values: ConfigValues,
+        moduleStore: ModuleStore,
+        ownerGroups: Boolean = true,
+        diskSpace: DiskSpaceGuard = DiskSpaceGuard.UNLIMITED,
+    ): SchedulerConfig {
         val builder = SchedulerConfig.builder()
             .threadStackBytes(values[THREAD_STACK_KIB] * KIB)
             .workerStackBytes(values[WORKER_STACK_KIB] * KIB)
@@ -640,6 +657,7 @@ public object KiBiConfig {
             .programCacheEntries(values[PROGRAM_CACHE_ENTRIES])
             .programCacheBytes(values[PROGRAM_CACHE_MIB] * MIB)
             .moduleStore(moduleStore)
+            .diskSpace(diskSpace)
             .mainThreadBudgetNanos(values[MAIN_THREAD_BUDGET_MICROS] * 1000L)
             .hostFilesTotal(values[HOST_FILES_TOTAL])
             .rebootBackoff(rebootBackoff(values))
@@ -703,9 +721,10 @@ public object KiBiConfig {
         return MachineProfile(base, specs).also { lastProfile = values to it }
     }
 
-    /** [values] から待機点保存の設定を作る */
+    /** [values] から待機点保存の設定を作る。[ownerGroups] が false なら、持ち主ごとの総量の上限を掛けない（0。理由は [schedulerConfig] と同じ） */
     @JvmStatic
-    public fun machineSaveConfig(values: ConfigValues): MachineSaveConfig = MachineSaveConfig(
+    @JvmOverloads
+    public fun machineSaveConfig(values: ConfigValues, ownerGroups: Boolean = true): MachineSaveConfig = MachineSaveConfig(
         autosavePeriodTicks = maxOf(
             values[AUTOSAVE_PERIOD_TICKS].toLong(),
             values[AUTOSAVE_QUIESCE_TICKS].toLong() + AUTOSAVE_PERIOD_MARGIN_TICKS,
@@ -719,6 +738,7 @@ public object KiBiConfig {
         writerMaxPendingBytes = values[WRITER_MAX_PENDING_MIB] * MIB,
         writerFlushMillis = values[WRITER_FLUSH_MILLIS].toLong(),
         restoresPerTick = values[RESTORES_PER_TICK],
+        maxSavedBytesPerOwner = if (ownerGroups) values[MAX_SAVED_MIB_PER_OWNER] * MIB else 0,
     )
 
     /**

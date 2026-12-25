@@ -610,13 +610,22 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
     /**
      * [captureAndSubmit] と同じで、取り出さなかった理由を分けて返す（#1098。自動保存が使う）。[CaptureAttempt.Transient] は
      * [CapturePolicy.SKIP_IF_TRANSIENT] でカーネルの判定が TRANSIENT だったときだけ。claim の待ち（#869）・置き場がない・
-     * 持ち主がない・init が保存できない（#1274）は、待っても（この周期の中では）写せないので [CaptureAttempt.Declined]
+     * 持ち主がない・init が保存できない（#1274）は、待っても（この周期の中では）写せないので [CaptureAttempt.Declined]。
+     * 自動保存では、総量か空きの上限で断られると分かっている台も、写さずに [CaptureAttempt.Declined]（#1285。アンロードと停止は、
+     * 写して書き込みのスレッドの判定に任せる）
      */
     internal fun captureAndSubmitAttempt(policy: CapturePolicy): CaptureAttempt<PendingSave> {
         // claim が待っている台は取り出さない（取り出すと置き場が新しい ID を振り、元の ID の状態を失う。#869）
         if (isClaimDeferred) return CaptureAttempt.Declined
         val store = WorldMachineSaves.current ?: return CaptureAttempt.Declined
         val self = owner ?: return CaptureAttempt.Declined
+        if (policy == CapturePolicy.SKIP_IF_TRANSIENT) {
+            val machine = computer.machine ?: return CaptureAttempt.Declined
+            store.refusalFor(machine.fairShareGroup)?.let {
+                machine.noteSaveRefused(it)
+                return CaptureAttempt.Declined
+            }
+        }
         val capturer = computer.capturer(policy, ServerMachines.saveConfig.fullSaveRule)
         return store.captureAndSubmitAttempt(currentIdentity, self, capturer, this).map { submitted ->
             pendingSave = submitted.pending
@@ -627,7 +636,8 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
 
     /**
      * 書き込みの完了を受け取る（#84。[ServerMachines] がメインスレッドで呼ぶ）。書けた世代を採るかは [adoptsCompletion] で決める。
-     * 書けなければ NBT は変えない（前の世代のまま）。最後の予約の完了なら [pendingSave] を外す
+     * 書けなければ NBT は変えない（前の世代のまま）。最後の予約の完了なら [pendingSave] を外す。
+     * 総量か空きの上限で断られたなら（#1285）、理由を台のコンソールに出す（サーバーのログは、置き場が持ち主・ディスクごとにまとめて出す）
      *
      * @return [identity] を進めた（呼び出し側が `setChanged` する）
      */
@@ -639,11 +649,12 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
                 identity = result.identity
                 adopted = true
             }
-        } else {
+        } else if (completion.refusal == null) {
             LOGGER.warn(
                 "Failed to save the computer at {} as {} (keeping the previous generation)", blockPos, completion.pending.identity, completion.error,
             )
         }
+        if (result != null || completion.refusal != null) computer.machine?.noteSaveRefused(completion.refusal)
         if (pendingSave === completion.pending) pendingSave = null
         return adopted
     }

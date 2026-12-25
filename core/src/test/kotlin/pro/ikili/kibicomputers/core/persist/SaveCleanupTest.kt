@@ -2,6 +2,7 @@ package pro.ikili.kibicomputers.core.persist
 
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
@@ -266,7 +267,7 @@ class SaveCleanupTest {
     private fun putModule(store: FileModuleStore, content: String): String {
         val bytes = content.toByteArray()
         val hash = ModuleStore.sha256(bytes)
-        assertTrue(store.put(hash, bytes))
+        assertEquals(ModulePut.ADDED, store.put(hash, bytes))
         return ModuleStore.hex(hash)
     }
 
@@ -291,8 +292,6 @@ class SaveCleanupTest {
         assertTrue(Files.exists(modulesRoot.resolve("$referenced.wasm")))
         assertTrue(Files.exists(modulesRoot.resolve("$used.wasm")))
         assertFalse(Files.exists(modulesRoot.resolve("$unused.wasm")))
-        assertFalse(modules.contains(hashOf(unused)))
-        assertTrue(modules.contains(hashOf(used)))
         assertEquals(3, report.moduleCandidates)
         assertEquals(1, report.modulesReferenced)
         assertEquals(1, report.modulesTouched)
@@ -383,16 +382,15 @@ class SaveCleanupTest {
         val (hex) = oldModules("module")
         val modules = FileModuleStore(modulesRoot)
         val bytes = "module".toByteArray()
-        assertTrue(modules.put(hashOf(hex), bytes))
+        assertNotEquals(ModulePut.FAILED, modules.put(hashOf(hex), bytes))
         assertEquals(-1, modules.deleteIfUnused(hex))
 
         val (other) = oldModules("other")
         val fresh = FileModuleStore(modulesRoot)
         assertTrue(fresh.deleteIfUnused(other) > 0)
-        assertFalse(fresh.contains(hashOf(other)))
-        assertTrue(fresh.put(hashOf(other), "other".toByteArray()))
+        assertNull(fresh.get(hashOf(other)))
+        assertEquals(ModulePut.ADDED, fresh.put(hashOf(other), "other".toByteArray()))
         assertTrue(Files.exists(modulesRoot.resolve("$other.wasm")))
-        assertTrue(fresh.contains(hashOf(other)))
     }
 
     // ---- 参照の読み手 ----
@@ -709,12 +707,11 @@ class SaveCleanupTest {
                 val fresh = FileModuleStore(modulesRoot)
                 val latch = java.util.concurrent.CountDownLatch(1)
                 val deleter = pool.submit<Long> { latch.await(); fresh.deleteIfUnused(hex) }
-                val putter = pool.submit<Boolean> { latch.await(); fresh.put(hashOf(hex), content.toByteArray()) }
+                val putter = pool.submit<ModulePut> { latch.await(); fresh.put(hashOf(hex), content.toByteArray()) }
                 latch.countDown()
                 deleter.get()
-                assertTrue(putter.get())
-                // put が来たら、消す仕事との順によらず、ファイルがあり contains が真
-                assertTrue(fresh.contains(hashOf(hex)), "round $round")
+                assertNotEquals(ModulePut.FAILED, putter.get())
+                // put が来たら、消す仕事との順によらず、ファイルがある
                 assertTrue(Files.exists(modulesRoot.resolve("$hex.wasm")), "round $round")
             }
         } finally {

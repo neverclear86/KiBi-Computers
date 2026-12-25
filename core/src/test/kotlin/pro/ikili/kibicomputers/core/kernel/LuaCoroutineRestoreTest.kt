@@ -62,6 +62,9 @@ class LuaCoroutineRestoreTest {
     @TempDir
     lateinit var dir: Path
 
+    /** スケジューラと保存の置き場で共有する、モジュールの置き場（#1285） */
+    private val modules = MemoryModuleStore()
+
     private val limit = Duration.ofSeconds(180)
     private val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
     private val address = "00000000-0000-4000-8000-0000000000c9"
@@ -210,9 +213,9 @@ class LuaCoroutineRestoreTest {
         return output(m, s.output).also { m.close() }
     }
 
-    private fun store(name: String = "machines"): MachineSaveStore = MachineSaveStore(dir.resolve(name), MachineIdIndex(), "test")
+    private fun store(name: String = "machines"): MachineSaveStore = MachineSaveStore(dir.resolve(name), MachineIdIndex(), "test", modules = modules)
 
-    private fun harness(modules: ModuleStore = MemoryModuleStore()): Harness = Harness(execRuntime = EndiveRuntime(), moduleStore = modules)
+    private fun harness(modules: ModuleStore = this.modules): Harness = Harness(execRuntime = EndiveRuntime(), moduleStore = modules)
 
     @Test
     fun `ユーザーのコルーチン・上位値・メタテーブル・弱いテーブル・__gc・乱数の状態が、保存しなかった実行と同じに続く`() = timeout(limit) {
@@ -528,8 +531,8 @@ class LuaCoroutineRestoreTest {
 
     /** ワールドのフォルダーを開いたもの（本番と同じ作り。開き直すと、メモリ上の状態は新しくなる） */
     private inner class World : AutoCloseable {
-        val store = MachineSaveStore(dir.resolve("world-machines"), MachineIdIndex(), "test")
         val modules: ModuleStore = FileModuleStore(dir.resolve("world-modules"))
+        val store = MachineSaveStore(dir.resolve("world-machines"), MachineIdIndex(), "test", modules = modules)
 
         override fun close() = Unit
     }

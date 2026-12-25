@@ -321,7 +321,7 @@ class HeapAllocationSitesTest {
             site(
                 "C: 読み書き 1 件 × 16 MiB（置くときに確かめた実行ファイルの上限）",
                 """
-                persist/ModuleStore.kt: if (Files.isRegularFile(file) && ModuleStore.sha256(Files.readAllBytes(file)).contentEquals(sha256)) {
+                persist/ModuleStore.kt: if (exists && ModuleStore.sha256(Files.readAllBytes(file)).contentEquals(sha256)) {
                 persist/ModuleStore.kt: val bytes = Files.readAllBytes(file)
                 """,
             )

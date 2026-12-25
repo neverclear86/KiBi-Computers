@@ -58,6 +58,9 @@ class SaveCrashScenesRestoreTest {
     @TempDir
     lateinit var dir: Path
 
+    /** スケジューラと保存の置き場で共有する、モジュールの置き場（#1285） */
+    private val modules = MemoryModuleStore()
+
     private val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
 
     private class Loaded(val m: Machine, val selected: Long?, val outcome: RestoreOutcome, val cause: ColdBootCause?, val mark: String?)
@@ -73,7 +76,7 @@ class SaveCrashScenesRestoreTest {
 
         fun openStore(): MachineSaveStore {
             val executor = ManualSaveExecutor()
-            return MachineSaveStore(dir, MachineIdIndex(), "test", executor).also { executors[it] = executor }
+            return MachineSaveStore(dir, MachineIdIndex(), "test", executor, modules = modules).also { executors[it] = executor }
         }
 
         /** 新しく起動した台（入力を待つ prompt） */
@@ -173,7 +176,7 @@ class SaveCrashScenesRestoreTest {
     }
 
     private fun world(block: World.() -> Unit) = timeout(Duration.ofSeconds(240)) {
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h -> World(h).block() }
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h -> World(h).block() }
     }
 
     /** NBT から戻した時間線 B が、次の世代を予約して NBT に載せ、書く前に落ちる。返すのはその NBT */

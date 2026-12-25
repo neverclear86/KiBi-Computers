@@ -66,6 +66,9 @@ class DeviceEventTest {
     @TempDir
     lateinit var dir: Path
 
+    /** スケジューラと保存の置き場で共有する、モジュールの置き場（#1285） */
+    private val modules = MemoryModuleStore()
+
     private val limit = Duration.ofSeconds(30)
 
     private val a = "00000000-0000-4000-8000-00000000067a"
@@ -381,8 +384,8 @@ class DeviceEventTest {
     @Test
     fun `復元では、restoredの後につなぎ直したデバイスのdevice-attachedが並び、消えた分のdevice-detachedは出ない`() = timeout(Duration.ofSeconds(120)) {
         val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             h.scheduler.hooks.bootVolumes = BootVolumeOpener { id -> if (id == "root") BootVolume(TestMemoryFileSystem(), readOnly = false) else null }
             // 保存するマシン: a・b をつないでから、全部を受けるキューを開いて書く
             val saved = run {

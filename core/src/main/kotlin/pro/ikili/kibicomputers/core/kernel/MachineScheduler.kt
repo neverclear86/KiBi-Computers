@@ -3,6 +3,7 @@ package pro.ikili.kibicomputers.core.kernel
 import org.jetbrains.annotations.ApiStatus
 import pro.ikili.kibicomputers.core.device.DeviceFailureLog
 import pro.ikili.kibicomputers.core.kernel.process.ProcessRuntime
+import pro.ikili.kibicomputers.core.persist.DiskSpaceGuard
 import pro.ikili.kibicomputers.core.persist.ModuleStore
 import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.kernel.process.PendingBytesLimits
@@ -1043,6 +1044,9 @@ public class SchedulerConfig private constructor(builder: Builder) {
      */
     public val moduleStore: ModuleStore = builder.moduleStore
 
+    /** ホストのディスクの空きの番人（#1285。ワールドごと。接続層が渡す）。足りない間は、ゲストのディスクの伸びを断る。既定は、空きを見ない */
+    public val diskSpace: DiskSpaceGuard = builder.diskSpace
+
     /**
      * メインスレッドで行うカーネルの処理（通知の配布とホスト呼び出し）の、サーバー全体の tick ごとの時間の予算（ナノ秒。#356、ADR 0356）。
      * 通知は半分まで、ホスト呼び出しは通知の残りを含めて全部まで使う。超えた分は次の tick 以降に持ち越す（捨てない・断らない）。
@@ -1076,6 +1080,7 @@ public class SchedulerConfig private constructor(builder: Builder) {
         internal var programCacheBytes: Long = 32L * 1024 * 1024
         internal var totalMemoryBytes: Long? = null
         internal var moduleStore: ModuleStore = ModuleStore.NONE
+        internal var diskSpace: DiskSpaceGuard = DiskSpaceGuard.UNLIMITED
         internal var mainThreadBudgetNanos: Long = DEFAULT_MAIN_THREAD_BUDGET_NANOS
         internal var hostFilesTotal: Int = DEFAULT_HOST_FILES_TOTAL
         internal var rebootBackoff: RebootBackoff = RebootBackoff.DEFAULT
@@ -1163,6 +1168,9 @@ public class SchedulerConfig private constructor(builder: Builder) {
 
         /** 待機点保存が指すモジュールの置き場（#82） */
         public fun moduleStore(value: ModuleStore): Builder = apply { moduleStore = value }
+
+        /** ホストのディスクの空きの番人（#1285） */
+        public fun diskSpace(value: DiskSpaceGuard): Builder = apply { diskSpace = value }
 
         /** メインスレッドの tick ごとの時間の予算（ナノ秒。1 以上。`Long.MAX_VALUE` で実質なし。#356） */
         public fun mainThreadBudgetNanos(value: Long): Builder = apply {

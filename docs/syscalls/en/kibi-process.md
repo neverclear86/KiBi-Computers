@@ -179,6 +179,7 @@ Checked in parameter order (`path` → `args` → `env` → `cwd` → `fds`); th
 | The executable is missing, not a regular file, or not in a runnable form, or a shebang was followed more than 4 times | `no-entry`, `access`, `no-exec`, `loop`, and so on |
 | The number of loads in progress and waiting is at the limit for this machine or for the same owner (provisional) | `again` |
 | The total size of the executables being loaded or waiting to load would go over the limit for this machine, for the same owner, or for the whole server (provisional) | `again` |
+| The total size of the files of the programs running on this machine would go over the limit (32 MiB; provisional). The same content counts once, and the programs of the standard OS do not count | `again` |
 | `cwd` missing or not a directory | `no-entry`, `not-directory` |
 | The parent's working directory changed while the executable was loading (when `cwd` or a preopen in `fds` is given) | `again` |
 | An `fd` in `fds` of 256 or more (only 0 to 2 and 3 to 255 can be given), or a `parent` fd that is not open | `bad-descriptor` |

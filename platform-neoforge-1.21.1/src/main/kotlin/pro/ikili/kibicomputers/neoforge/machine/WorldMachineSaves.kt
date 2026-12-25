@@ -53,7 +53,13 @@ object WorldMachineSaves {
         val config = ServerMachines.saveConfig
         val w = SaveWriter()
         writer = w
-        store = MachineSaveStore(machines, MachineIdIndex(), version, w, config.writerMaxPendingBytes, config.writerFlushMillis, prefetchOwners = true, sideOwnerReads = true)
+        // モジュールの置き場と空きの番人は、同じイベントで先に ServerMachines が作っている（KiBiComputersNeoForge での登録の順）
+        store = MachineSaveStore(
+            machines, MachineIdIndex(), version, w, config.writerMaxPendingBytes, config.writerFlushMillis,
+            prefetchOwners = true, sideOwnerReads = true,
+            modules = checkNotNull(ServerMachines.moduleStore) { "ServerMachines must be registered before WorldMachineSaves" },
+            space = ServerMachines.diskSpace,
+        ).apply { maxSavedBytesPerOwner = config.maxSavedBytesPerOwner }
     }
 
     /**

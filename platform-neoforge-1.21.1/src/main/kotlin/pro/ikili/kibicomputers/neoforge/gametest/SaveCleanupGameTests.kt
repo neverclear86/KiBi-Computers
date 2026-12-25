@@ -39,6 +39,7 @@ import pro.ikili.kibicomputers.core.persist.MachineIdIndex
 import pro.ikili.kibicomputers.core.persist.MachineOwner
 import pro.ikili.kibicomputers.core.persist.MachineReference
 import pro.ikili.kibicomputers.core.persist.MachineSaveStore
+import pro.ikili.kibicomputers.core.persist.ModulePut
 import pro.ikili.kibicomputers.core.persist.ModuleStore
 import pro.ikili.kibicomputers.core.persist.OwnerRecord
 import pro.ikili.kibicomputers.core.persist.SaveCleanup
@@ -271,7 +272,7 @@ object SaveCleanupGameTests {
         // 前のセッションのモジュール（どの世代も参照しない）と、古い一時ファイル
         val bytes = "unused-${UUID.randomUUID()}".toByteArray()
         val hash = ModuleStore.sha256(bytes)
-        helper.assertTrue(FileModuleStore(modulesRoot).put(hash, bytes), "the module should be written")
+        helper.assertTrue(FileModuleStore(modulesRoot).put(hash, bytes) == ModulePut.ADDED, "the module should be written")
         val module = modulesRoot.resolve("${ModuleStore.hex(hash)}.wasm")
         val stale = modulesRoot.resolve("stale.tmp")
         Files.writeString(stale, "x")
