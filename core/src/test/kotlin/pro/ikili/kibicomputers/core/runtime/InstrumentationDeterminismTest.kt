@@ -37,7 +37,7 @@ class InstrumentationDeterminismTest {
                 "52020700200010006a0b4803017e017d017c0340200120004100110000ac7c21012002430000803f92210220032002bba02103410020004104fc0b0020012400200041016b22000d000b" +
                 "2001a72003fc026a0b0033046e616d65010702000177010166020f01020400016e010161020162030163030601020100016c040401000174070401000167",
             fuelYield = true,
-            transformed = "5bbbf26f51a7bc6ac38af5884fd6a620059c34af7134ac4b7100e22010e037bd",
+            transformed = "d635faeb37e4cbca733deff1af75d1f898c7e8ab34e0a43a6b85c9b9b91808c8",
             metered = "799f9c82da4a8c2215c635e79cfbae182d0e838c3079288cba0823bb97bf9210",
         ),
         // (module (import "w" "wait" (func $w (result i32)))
@@ -51,7 +51,7 @@ class InstrumentationDeterminismTest {
             "0061736d01000000010a026000017f60017f017f020a01017704776169740000030201010707010372756e00010a280126000340fd0c00000000000000000000000000000000fd1b001a20" +
                 "0041016b22000d000b10000b001b046e616d65010401000177020601010100016e030601010100016c",
             fuelYield = false,
-            transformed = "f2ef6f316e7d454fa61600cca59abc393e0576db7659d4f2d4ed0b1a3c16d48a",
+            transformed = "de1f83575624e49ee4041f2d8da7595793cced2176deff79e4563a2e75c3ef0d",
             metered = "fc93287d8f9e755090d76e443567bac45d08afb6064217a796a6f846d8beb705",
         ),
         // (module (import "w" "wait" (func $w (result i32))) (tag $e (param i32))
@@ -70,7 +70,7 @@ class InstrumentationDeterminismTest {
             "0061736d01000000010e036000017f60017f006000027f69020a01017704776169740000030201000d030100010707010372756e00010a29012701016902021f4001010000100008000b" +
                 "000b210010006a027f1f400100000020000a0b000b6a0b0025046e616d650104010001770206010101000178030a010102000168020268320b0401000165",
             fuelYield = true,
-            transformed = "dbaa3cd5f3737b1273fa658988ed29cf0e6394f8d05d56634fb0a4eb63059f57",
+            transformed = "34679fb46aa3dc5f2777d5acedde5aaf37bba548873cc19ab4075117e76802f7",
             metered = "09629d883380e4ff31b37a9aa94179af89d88162415568891aaf71b7fc7ae786",
         ),
         // (module (import "w" "wait" (func $w (result i32)))
@@ -84,7 +84,7 @@ class InstrumentationDeterminismTest {
             "0061736d010000000112036000017f60017f027f7f60027f7f027f7f020a01017704776169740000030201010707010372756e00010a1701150041014102030210006a200041016b2200" +
                 "0d000b0b001b046e616d65010401000177020601010100016e030601010100016c",
             fuelYield = true,
-            transformed = "5aa75588281ba03dd49838f8222108b4f8cbd876316725ffba9291993c92b688",
+            transformed = "44243b16101d6fa2745fae1e1c9314f8cdfd9b5afb3e14825001c9e1b540a06a",
             metered = "e32022214e1f55616244a9ebdb810bc6ac01d9702803a8bcbc6658b7843e63ba",
         ),
         // (module (func (export "run") (param $n i32) (loop $l (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))))
@@ -92,10 +92,36 @@ class InstrumentationDeterminismTest {
             "待つ import を使わない（止まりうる関数がない）",
             "0061736d0100000001050160017f00030201000707010372756e00000a10010e000340200041016b22000d000b0b0015046e616d65020601000100016e030601000100016c",
             fuelYield = true,
-            transformed = "3c767b835d766e41681633f224479beb001ae18980e36f5820cf9bb06d07d680",
+            transformed = "d77c83854494cf03e185c195839d77b5f63c755c0068983b5d4e5487cc509657",
             metered = "a3ec2289475bd71e8631f004b2e4607b2b8c9f6059b20ac7cc29138c663fbf07",
         ),
+        // (module (import "w" "wait" (func $w (result i32)))
+        //   (func (export "run") (drop (call $w)) (nop)…3943 個)
+        //   (func (drop (call $w)) (nop)…3944 個))
+        // 変換の出力に入る、待ち点の単価（async_push_site の引数。#1279）は、関数の大きさで分かれる。境い目（FuelCosts.ASYNC_HUGE_BODY_BYTES）の
+        // すぐ下とちょうどの 2 つを置くので、単価（ASYNC_SITE・ASYNC_SITE_HUGE）と境い目のどれを変えてもハッシュが変わる
+        Shape(
+            "段1: 待ち点の単価が分かれる大きさの関数",
+            nopFunctions(3_943, 3_944),
+            fuelYield = true,
+            transformed = "61c576175d4aaeda122e5d7dec320c73aaf4f37b82cb0ca657db79741b87624f",
+            metered = "a1875a4d74689e73177c792ea622f60761474ff0b77581bb08003b16196488ab",
+        ),
     )
+
+    /** `w.wait` を呼んで捨てた後に `nop` が並ぶ関数を [nops] の数だけ持つモジュールの 16 進（最初の関数を `run` で export する） */
+    private fun nopFunctions(vararg nops: Int): String {
+        fun leb(n: Int): List<Int> = if (n < 0x80) listOf(n) else listOf(n and 0x7F or 0x80) + leb(n ushr 7)
+        fun section(id: Int, body: List<Int>) = listOf(id) + leb(body.size) + body
+        val bodies = nops.map { listOf(0, 0x10, 0, 0x1A) + List(it) { 0x01 } + 0x0B }
+        val module = listOf(0, 0x61, 0x73, 0x6D, 1, 0, 0, 0) +
+            section(1, listOf(2, 0x60, 0, 1, 0x7F, 0x60, 0, 0)) +
+            section(2, listOf(1, 1, 'w'.code, 4, 'w'.code, 'a'.code, 'i'.code, 't'.code, 0, 0)) +
+            section(3, listOf(nops.size) + List(nops.size) { 1 }) +
+            section(7, listOf(1, 3, 'r'.code, 'u'.code, 'n'.code, 0, 1)) +
+            section(10, listOf(nops.size) + bodies.flatMap { leb(it.size) + it })
+        return module.joinToString("") { "%02x".format(it) }
+    }
 
     private fun bytes(hex: String): ByteArray = hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 
@@ -129,6 +155,6 @@ class InstrumentationDeterminismTest {
 
     private companion object {
         /** [shapes] のハッシュを測ったときの [Instrumentation.VERSION] */
-        const val RECORDED_VERSION = 15
+        const val RECORDED_VERSION = 16
     }
 }

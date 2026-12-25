@@ -344,7 +344,7 @@ internal data class TickStats(val ticks: Int, val avg: Double, val p50: Double, 
  * スケジューラの燃料と許可の数え口（サーバー全体の累計。#821・#740）: 巻き戻してスレッドを持たずに待った回数、スレッドを持ったまま待った回数、
  * 止まりうる関数でない関数の中で前借りした回数（`MachineScheduler` の `fuelUnwinds`・`fuelBlockingWaits`・`fuelOverdrafts`）と、
  * 許可を取った回数・スライスをその場で足した回数・譲った回数（`permitAcquisitions`・`fuelSliceRenewals`・`fuelYields`）、
- * 使った燃料の合計とそのうちの巻き戻しの費用（`fuelConsumed`・`fuelUnwindCost`）。
+ * 使った燃料の合計とそのうちの巻き戻しの費用（`fuelConsumed`。費用は、燃料切れの分の `fuelUnwindCost` と入出力の待ちなどの分の `waitUnwindCost` の和。#1279）。
  * 値は1つずつ読むので、動いている間に読むと互いに少しずれる（段階の区切りで差を取るぶんには問題にならない）
  */
 internal data class FuelCounts(
@@ -379,7 +379,7 @@ internal data class FuelCounts(
         fun current(): FuelCounts = ServerMachines.current?.scheduler?.let {
             FuelCounts(
                 it.fuelUnwindCount, it.fuelBlockingWaitCount, it.fuelOverdraftCount,
-                it.permitAcquisitionCount, it.fuelSliceRenewalCount, it.fuelYieldCount, it.fuelConsumedTotal, it.fuelUnwindCostTotal,
+                it.permitAcquisitionCount, it.fuelSliceRenewalCount, it.fuelYieldCount, it.fuelConsumedTotal, it.fuelUnwindCostTotal + it.waitUnwindCostTotal,
                 it.threadHoldRefusalCount,
             )
         } ?: ZERO

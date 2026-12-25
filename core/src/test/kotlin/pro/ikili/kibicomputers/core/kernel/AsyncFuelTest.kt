@@ -151,21 +151,23 @@ class AsyncFuelTest {
     }
 
     @Test
-    fun `巻き戻しの費用は、退避した値の数 x ASYNC_VALUE だけ巻き戻しの数え口に足され、使った燃料にも入る`() = timeout(limit) {
+    fun `巻き戻しの費用は、退避した値と確かめる待ち点の分だけ巻き戻しの数え口に足され、使った燃料にも入る`() = timeout(limit) {
         Harness(execRuntime = EndiveRuntime()).use { h ->
             val m = h.machine(fuelPerTick = 20_000)
             val s = Spin(h, m, listOf("main", "3", "100000"))
             val unwinds0 = h.scheduler.fuelUnwinds.get()
             val cost0 = h.scheduler.fuelUnwindCost.get()
             val consumed0 = h.scheduler.fuelConsumedTotal
+            val siteCost = AtomicLong()
+            h.scheduler.hooks.beforeFuelUnwound = { mm, pid -> siteCost.set(mm.rt(pid).rewindSiteCost) }
             h.scheduler.tick()
             eventually(30_000, "燃料切れで巻き戻さない") { s.waitingFuelThreadless() }
             // 巻き戻した後は燃料が 0 以下で、次の tick まで巻き戻さない（1 tick に 1 回）
             assertEquals(1L, h.scheduler.fuelUnwinds.get() - unwinds0)
             m.lock.withLockValue {
                 val cost = h.scheduler.fuelUnwindCost.get() - cost0
-                assertEquals(s.process.asyncStack!!.size.toLong() * FuelCosts.ASYNC_VALUE, cost, "巻き戻しの費用が退避した値の数と合わない")
-                assertTrue(cost > 0, "費用が 0")
+                assertTrue(siteCost.get() > 0, "確かめる待ち点の分が 0")
+                assertEquals(s.process.asyncStack!!.size * FuelCosts.ASYNC_VALUE + siteCost.get(), cost, "巻き戻しの費用が退避した値の数と合わない")
                 // 使った燃料 = 補充した 20,000 - 残り。残りは費用の分だけ借りになるので、費用も使ったに入る
                 assertEquals(20_000L - m.kernel.fuel, h.scheduler.fuelConsumedTotal - consumed0)
                 assertTrue(h.scheduler.fuelConsumedTotal - consumed0 >= cost, "使った燃料に費用が入っていない")

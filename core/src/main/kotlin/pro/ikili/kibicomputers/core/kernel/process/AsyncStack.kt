@@ -2,7 +2,10 @@ package pro.ikili.kibicomputers.core.kernel.process
 
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 
-/** 退避する値が上限（[AsyncStack.MAX_VALUES]）を超えた。プロセスは `CRASHED` になる */
+/**
+ * 呼び出しが深すぎて中断できない: 退避する値の数の上限（[AsyncStack.MAX_VALUES]）か、1 回の巻き戻し・巻き直しの費用の上限
+ * （`FuelCosts.ASYNC_MAX_COST`。#1279）を超えた。プロセスは、巻き直す前に `CRASHED` になる
+ */
 internal class AsyncStackOverflowException(message: String) : RuntimeException(message)
 
 /**
@@ -20,6 +23,9 @@ internal class AsyncStackOverflowException(message: String) : RuntimeException(m
  * ADR 0329 の「追記（#1059）」）。参照は保存できない（GC のオブジェクトは保存をまたがない）ので、参照を持つ間のプロセスは保存の写しで殺す
  * （[heldRefs]。`WasiP1Driver.capturePayload`）。待ち点では、GC のオブジェクトの勘定を数え直すときの根になる（[refRoots]）。
  * 上限（[MAX_VALUES]）は値と参照で別々に数える（参照 1 つには印が 1 つあるので、参照の数は値の数を超えない）
+ *
+ * 配列を [UNCOUNTED_CAPACITY] より大きくするときは、伸ばす前に、増えるバイト数を [AsyncStackBudget] に数える（#1279。台の RAM。断るなら例外）。
+ * 取り出しても配列は縮めないので、数えた分はプロセスの終わりまで持つ。勘定は実行時のものなので、ここには持たず、積むときに受け取る
  */
 internal class AsyncStack {
     private var values = LongArray(INITIAL_CAPACITY)
@@ -40,11 +46,13 @@ internal class AsyncStack {
     val heldRefs: Int
         get() = synchronized(this) { refCount }
 
-    /** null でない参照 [value] を積む（#1059）。上限を超えたら [AsyncStackOverflowException] */
-    fun pushRef(value: Any): Unit = synchronized(this) {
+    /** null でない参照 [value] を積む（#1059）。上限を超えたら [AsyncStackOverflowException]。配列が伸びる分は [budget] に数える */
+    fun pushRef(value: Any, budget: AsyncStackBudget? = null): Unit = synchronized(this) {
         if (refCount == refs.size) {
             if (refCount >= MAX_VALUES) throw AsyncStackOverflowException("退避する参照が上限（$MAX_VALUES 個）を超えた")
-            refs = refs.copyOf(minOf(maxOf(refs.size * 2, INITIAL_CAPACITY), MAX_VALUES))
+            val capacity = minOf(maxOf(refs.size * 2, INITIAL_CAPACITY), MAX_VALUES)
+            reserveGrowth(refs.size, capacity, budget)
+            refs = refs.copyOf(capacity)
         }
         refs[refCount++] = value
     }
@@ -61,13 +69,21 @@ internal class AsyncStack {
     /** 積んでいる参照の写し（#1059。下から順。GC のオブジェクトの勘定を数え直すときの根） */
     fun refRoots(): Array<Any?> = synchronized(this) { refs.copyOf(refCount) }
 
-    /** [value] を積む。上限を超えたら [AsyncStackOverflowException] */
-    fun push(value: Long): Unit = synchronized(this) {
+    /** [value] を積む。上限を超えたら [AsyncStackOverflowException]。配列が伸びる分は [budget] に数える */
+    fun push(value: Long, budget: AsyncStackBudget? = null): Unit = synchronized(this) {
         if (count == values.size) {
             if (count >= MAX_VALUES) throw AsyncStackOverflowException("退避する値が上限（$MAX_VALUES 個）を超えた")
-            values = values.copyOf(minOf(values.size * 2, MAX_VALUES))
+            val capacity = minOf(values.size * 2, MAX_VALUES)
+            reserveGrowth(values.size, capacity, budget)
+            values = values.copyOf(capacity)
         }
         values[count++] = value
+    }
+
+    /** 配列を [from] 個から [to] 個に伸ばす分のうち、[UNCOUNTED_CAPACITY] を超える分を [budget] に数える */
+    private fun reserveGrowth(from: Int, to: Int, budget: AsyncStackBudget?) {
+        val slots = to - maxOf(from, UNCOUNTED_CAPACITY)
+        if (slots > 0) budget?.reserve(slots.toLong() * SLOT_BYTES)
     }
 
     /** 最後に積んだ値を取り出す。空なら [IllegalStateException] */
@@ -111,8 +127,23 @@ internal class AsyncStack {
 
         private const val INITIAL_CAPACITY = 64
 
+        /**
+         * RAM に数えない大きさ（4 KiB。値と参照の配列のそれぞれ。仮の値）。浅いところで待つだけのプロセス（標準のシェル、Lua のイベント待ち）は
+         * ここに収まるので、RAM がほとんど残っていない台でも、待つだけでメモリ不足にならない
+         */
+        const val UNCOUNTED_CAPACITY: Int = 512
+
+        /** 配列の要素 1 つのバイト数（値は i64。参照も、圧縮しないときの 8 バイトで数える） */
+        private const val SLOT_BYTES = 8L
+
         private val EMPTY_REFS = arrayOfNulls<Any>(0)
     }
+}
+
+/** [AsyncStack] の配列が伸びる分の勘定（#1279） */
+internal fun interface AsyncStackBudget {
+    /** [bytes] バイト（正）を数える。数えられなければ例外を投げる（配列は伸ばさない） */
+    fun reserve(bytes: Long)
 }
 
 /**

@@ -47,9 +47,9 @@ class AsyncifyTest {
             val module = EndiveRuntime().load(Instrumentation.apply(resource(name), WasiP1.WAIT_IMPORTS))
             assertTrue(module.isAsyncified, name)
             assertTrue(module.isFuelMetered, name)
-            // 退避の import（kibi.async_push・async_pop）は残さない。lua.wasm は kibi:computer/memory@0.1.0（#408・#73）を import する
+            // 退避の import（kibi.async_push・async_pop・async_push_site）は残さない。lua.wasm は kibi:computer/memory@0.1.0（#408・#73）を import する
             assertTrue(
-                module.imports.none { it.module == WasmAsync.IMPORT_MODULE && it.name in setOf(WasmAsync.PUSH, WasmAsync.POP) },
+                module.imports.none { it.module == WasmAsync.IMPORT_MODULE && it.name in setOf(WasmAsync.PUSH, WasmAsync.POP, WasmAsync.PUSH_SITE) },
                 "$name: ${module.imports}",
             )
             assertTrue(module.exports.none { it.name == WasmAsync.STATE_EXPORT }, name)
@@ -154,6 +154,13 @@ class AsyncifyTest {
         assertThrows<WasmLoadException> { Asyncify.transform(importsPush, emptySet()) }
         // 変換の名前の一部しかないモジュールは、ランタイムも断る
         assertThrows<WasmLoadException> { EndiveRuntime().load(importsPush) }
+
+        val importsPushSite = WasmBinary().apply {
+            importFunc(WasmAsync.IMPORT_MODULE, WasmAsync.PUSH_SITE, listOf(WasmBinary.I64, WasmBinary.I64), emptyList())
+            exportFunc("f", func(emptyList(), emptyList(), ByteArray(0)))
+        }.build()
+        assertThrows<WasmLoadException> { Asyncify.transform(importsPushSite, emptySet()) }
+        assertThrows<WasmLoadException> { EndiveRuntime().load(importsPushSite) }
 
         assertThrows<WasmLoadException> { Asyncify.transform(byteArrayOf(0, 1, 2, 3), emptySet()) }
     }
@@ -475,9 +482,9 @@ class AsyncifyTest {
         assertEquals(1, r.instrumented)
         val out = sections(r.bytes)
         assertEquals(listOf(1, 2, 3, 4, 6, 7, 8, 9, 10), out.map { it.first })
-        // 定義済みの関数の番号は、足した import 2つの分ずれる（init は 3、run は 4）
-        assertArrayEquals(bytes(0x03), out.single { it.first == 8 }.second)
-        assertArrayEquals(bytes(0x01, 0x00, 0x41, 0x00, 0x0B, 0x01, 0x04), out.single { it.first == 9 }.second)
+        // 定義済みの関数の番号は、足した import 3つの分ずれる（init は 4、run は 5）
+        assertArrayEquals(bytes(0x04), out.single { it.first == 8 }.second)
+        assertArrayEquals(bytes(0x01, 0x00, 0x41, 0x00, 0x0B, 0x01, 0x05), out.single { it.first == 9 }.second)
         assertTrue(EndiveRuntime().load(r.bytes).isAsyncified)
     }
 

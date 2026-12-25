@@ -279,20 +279,29 @@ public class MachineScheduler private constructor(
      */
     internal val fuelConsumed = AtomicLong()
 
-    /** 燃料切れで巻き戻したときに、マシンの燃料から引いた巻き戻し・巻き直しの費用の合計（数え口。#740。[fuelConsumed] にも含む） */
+    /**
+     * 燃料切れで巻き戻したときに、マシンの燃料から引いた巻き戻し・巻き直しの費用（退避した値と、巻き直しで確かめる待ち点の分）の合計
+     * （数え口。#740。[fuelConsumed] にも含む）
+     */
     internal val fuelUnwindCost = AtomicLong()
 
     /**
+     * [fuelUnwindCost] に数えない道で引いた、巻き戻し・巻き直しの費用の合計（数え口。#1279。[fuelConsumed] にも含む）: 入出力の待ちで巻き戻した分と、
+     * 巻き戻しの途中か待ちを登録する前にプロセスが終わった（上限・kill。燃料切れの巻き戻しの途中も）分
+     */
+    internal val waitUnwindCost = AtomicLong()
+
+    /**
      * 巻き戻すときに、マシンの燃料から引いた巻き直しの型の比べの燃料の合計（数え口。#1155。[fuelConsumed] にも含む）。燃料切れと入出力の待ちの
-     * 両方の巻き戻しで数える。[fuelUnwindCost]（退避した値の数 × `ASYNC_VALUE`）とは別に数える
+     * 両方の巻き戻しで数える。[fuelUnwindCost]・[waitUnwindCost] とは別に数える
      */
     internal val rewindCompareFuel = AtomicLong()
 
     /**
-     * 入出力の待ちで条件が最初からそろっていたが、巻き直しの型の比べの燃料を引いた後のマシンの燃料が 0 以下だったので、巻き直さずに
+     * 入出力の待ちで条件が最初からそろっていたが、巻き戻し・巻き直しの費用を引いた後のマシンの燃料が 0 以下だったので、巻き直さずに
      * 燃料待ちの列へ並んだ回数（数え口。#1155）。燃料が正に戻ってから巻き直す（燃料切れの巻き戻しと同じ）
      */
-    internal val rewindCompareParks = AtomicLong()
+    internal val rewindDebtParks = AtomicLong()
 
     /** 待ち点で GC のオブジェクトの勘定を生きている量で数え直した回数（数え口。#1002。下がらなかった・途中でやめたものも数える） */
     internal val gcRecounts = AtomicLong()
@@ -436,6 +445,9 @@ public class MachineScheduler private constructor(
 
     /** [fuelUnwindCost] の今の値（接続層の負荷試験が読む。#740） */
     public val fuelUnwindCostTotal: Long get() = fuelUnwindCost.get()
+
+    /** [waitUnwindCost] の今の値（接続層の負荷試験が読む。#1279） */
+    public val waitUnwindCostTotal: Long get() = waitUnwindCost.get()
 
     /** 実行ファイルを実際に読み込んだ回数（共有に当たった分は数えない。接続層の負荷試験が読む。#1203） */
     public val programLoadCount: Long get() = programs.loads.get()
