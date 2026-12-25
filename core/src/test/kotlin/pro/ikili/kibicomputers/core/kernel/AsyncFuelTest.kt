@@ -904,14 +904,14 @@ class AsyncFuelTest {
         // 葉の1回の呼び出しは前借りの上限より小さい（500 回 × 十数命令）
         Harness(execRuntime = EndiveRuntime()).use { h ->
             val m = h.machine(fuelPerTick = 7_000)
-            val unwinds0 = h.scheduler.fuelUnwinds.get()
+            val unwinds0 = m.fuelUnwindCount
             val blocking0 = h.scheduler.fuelBlockingWaits.get()
             val overdrafts0 = h.scheduler.fuelOverdrafts.get()
             val s = Spin(h, m, listOf("leaf", "300", "500"))
             assertEquals(expected(300, 500), s.finish())
             val overdrafts = h.scheduler.fuelOverdrafts.get() - overdrafts0
             assertTrue(overdrafts > 0, "前借りしていない")
-            assertTrue(h.scheduler.fuelUnwinds.get() - unwinds0 >= overdrafts, "前借りの後に巻き戻していない")
+            assertTrue(m.fuelUnwindCount - unwinds0 >= overdrafts, "前借りの後に巻き戻していない")
             assertEquals(blocking0, h.scheduler.fuelBlockingWaits.get(), "スレッドを持ったまま燃料を待った")
             // 前借りした分は借りになり、後の補充で返す（使った燃料が配った燃料を大きく超えない）
             m.lock.withLockValue { assertTrue(m.kernel.fuel > -FUEL_OVERDRAFT_LIMIT * 2, "借りが大きすぎる: ${m.kernel.fuel}") }
@@ -938,14 +938,14 @@ class AsyncFuelTest {
                 val stdio = StdioSpec(StdioSource.Closed, StdioSource.Object(output, HandleRights.WRITE), StdioSource.Closed)
                 val pid = m.exec("/bin/sh", KernelDrivers.DEFAULT, SpawnOptions(args = listOf("sh", "-c", script), stdio = stdio))
                 assertTrue(m.rt(pid).program.fuelYield, "${m.rt(pid).program.fuelYieldRejection}")
-                val unwinds0 = h.scheduler.fuelUnwinds.get()
+                val unwinds0 = m.fuelUnwindCount
                 val blocking0 = h.scheduler.fuelBlockingWaits.get()
                 eventually(60_000, "終わらない: $script") {
                     h.scheduler.tick()
                     m.stateOf(pid).isTerminal
                 }
                 assertEquals(ProcessState.EXITED, m.stateOf(pid), "${m.rt(pid).lastError}")
-                val unwinds = h.scheduler.fuelUnwinds.get() - unwinds0
+                val unwinds = m.fuelUnwindCount - unwinds0
                 val blocking = h.scheduler.fuelBlockingWaits.get() - blocking0
                 println("シェルの燃料切れ（$script）: 巻き戻し $unwinds 回、スレッドを持って待った $blocking 回")
                 assertTrue(unwinds > 0, script)
@@ -1021,14 +1021,14 @@ class AsyncFuelTest {
                 "local u = '' for i = 1, 300 do u = string.format('%s%d', string.sub(u, -20), i) end print(s, t[1], #u)"
             val pid = m.exec("/bin/lua", KernelDrivers.DEFAULT, SpawnOptions(args = listOf("lua", "-e", script), stdio = stdio))
             assertTrue(m.rt(pid).program.fuelYield, "${m.rt(pid).program.fuelYieldRejection}")
-            val unwinds0 = h.scheduler.fuelUnwinds.get()
+            val unwinds0 = m.fuelUnwindCount
             val blocking0 = h.scheduler.fuelBlockingWaits.get()
             eventually(60_000, "終わらない") {
                 h.scheduler.tick()
                 m.stateOf(pid).isTerminal
             }
             assertEquals(ProcessState.EXITED, m.stateOf(pid), "${m.rt(pid).lastError}")
-            val unwinds = h.scheduler.fuelUnwinds.get() - unwinds0
+            val unwinds = m.fuelUnwindCount - unwinds0
             val blocking = h.scheduler.fuelBlockingWaits.get() - blocking0
             println("Lua の燃料切れ: 巻き戻し $unwinds 回、スレッドを持って待った $blocking 回")
             assertTrue(unwinds > 0)
