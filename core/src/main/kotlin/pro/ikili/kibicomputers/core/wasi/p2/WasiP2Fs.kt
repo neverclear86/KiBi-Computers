@@ -396,7 +396,7 @@ internal object WasiP2Fs {
     /**
      * `open-at(path-flags, path, open-flags, descriptor-flags)`。読み書きは `read`・`write` の flags で決める。基点が `mutate-directory`
      * を持たないのに、作る・切り詰める・書く・`mutate-directory` を求めたら `read-only`。開いたディレクトリは、求めたかに依らず
-     * 基点の `mutate-directory` を引き継ぐ。ホストの resource の表が満杯なら、開く前にトラップ。`file-integrity-sync`・`data-integrity-sync`・`requested-write-sync` は p1 の `DSYNC` などと同じく `unsupported`
+     * 基点の `mutate-directory` を引き継ぐ。ホストの resource の表が満杯なら、開く前にトラップ。1 台で開いているパスの合計が上限なら、開く前に `insufficient-memory`（#1396）。`file-integrity-sync`・`data-integrity-sync`・`requested-write-sync` は p1 の `DSYNC` などと同じく `unsupported`
      */
     private fun openAt(ctx: ProcessContext, a: List<CanonValue>, openFlags: CanonType.Flags): CanonValue {
         val requested = (a[4] as CanonValue.Flags).bits
@@ -418,7 +418,11 @@ internal object WasiP2Fs {
             directory = openFlags.has(of, "directory"),
         )
         // 表が満杯なら、開く前に断る（作る・切り詰めるを済ませてから失敗しないように。p1 の path_open が開く前に MFILE を確かめるのと同じ）
-        ctx.withKernelLock { P2.checkRoomLocked(ctx) }
+        // 1 台のパスの合計が上限なら `insufficient-memory`（`MFILE` の写し。トラップにしない。#1396）
+        ctx.withKernelLock {
+            P2.checkRoomLocked(ctx)
+            OpenFile.checkPathRoomLocked(ctx.kernel.objects, target.path)
+        }
         val file = ctx.vfs.open(target.path, options, target.trailingSlash)
         return try {
             ctx.withKernelLock {

@@ -7,8 +7,8 @@ import pro.ikili.kibicomputers.core.kernel.vfs.FsException
  * 独自拡張の共通のエラー `kibi:kernel/types.error-code`（#73。ADR 0073 の Q4-A）と、カーネルの [Errno] の写し方。
  *
  * `error-code` は p1 の errno から success を除いた名前を同じ順に並べたもので、判別子 = p1 の errno - 1。
- * マシン全体の上限（`ResourceLimitException`）は `nfile`、プロセスのハンドル表が満杯なら `mfile`（カーネルが `MFILE` で投げる）。
- * 1 台のパイプの数の上限だけは、マシン全体の上限でも `mfile`（#1290）。
+ * プロセスのハンドル表が満杯なら `mfile`（カーネルが `MFILE` で投げる）。マシン全体の上限は、ふつうは `nfile`（`ResourceLimitException`）。
+ * `again`・`mfile` を返すものもある（`docs/syscalls/ja/kibi-abi.md` と各関数の説明）。
  */
 internal object KibiErrors {
     /**

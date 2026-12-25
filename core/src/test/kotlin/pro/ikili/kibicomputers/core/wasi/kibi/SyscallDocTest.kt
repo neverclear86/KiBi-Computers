@@ -3,7 +3,11 @@ package pro.ikili.kibicomputers.core.wasi.kibi
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import pro.ikili.kibicomputers.core.device.DeviceLimits
+import pro.ikili.kibicomputers.core.kernel.MachineLimits
 import pro.ikili.kibicomputers.core.kernel.vfs.Errno
+import pro.ikili.kibicomputers.core.kernel.vfs.OpenFile
+import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.runtime.WasmValueType
 import pro.ikili.kibicomputers.core.wasi.p1.P1
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
@@ -237,6 +241,30 @@ class SyscallDocTest {
 
     /** コメントと空行を除き、行末の空白を落とす */
     private fun normalize(lines: List<String>): List<String> = lines.map { it.substringBefore("//").trimEnd() }.filter { it.isNotBlank() }
+
+    @Test
+    fun `1台の上限の数は、コードの定数と一致する`() {
+        val mib = MachineLimits.OPEN_PATH_BYTES / (1024 * 1024)
+        // 4,096 バイトまで深いパスだけを開いたときの本数
+        val deepest = MachineLimits.OPEN_PATH_BYTES / OpenFile.pathCost(VfsPath.parse("/a".repeat(VfsPath.MAX_PATH_BYTES / 2)))
+        val calls = DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE
+        val perProcess = DeviceLimits.MAX_PENDING_CALLS
+        val phrases = mapOf(
+            "ja/wasi-p1.md" to listOf("ホストでの重さで $mib MiB", "深いパスだけなら $deepest 本ほど"),
+            "en/wasi-p1.md" to listOf("provisionally $mib MiB of host memory", "it is about $deepest of them"),
+            "ja/kibi-abi.md" to listOf("待たずに積めるデバイスの呼び出し（仮の値 $calls 個）"),
+            "en/kibi-abi.md" to listOf("device calls queued without waiting per machine (provisionally $calls)"),
+            "ja/kibi-device.md" to listOf("1 プロセスに $perProcess 個まで、1 台の合計で $calls 個まで"),
+            "en/kibi-device.md" to listOf("Up to $perProcess per process and $calls per machine"),
+            "ja/p2-p3.md" to listOf("1 台の合計は $calls 個まで", "1 プロセス $perProcess 個・1 台 $calls 個"),
+            "en/p2-p3.md" to listOf("at most $calls in total", "$perProcess `pending-call`s per process and $calls per machine"),
+        )
+        val missing = phrases.flatMap { (page, list) ->
+            val text = textOf(File(root, page))
+            list.filterNot { it in text }.map { "$page: $it" }
+        }
+        assertEquals(emptyList<String>(), missing)
+    }
 
     @Test
     fun `日本語と英語で同じページがある`() {

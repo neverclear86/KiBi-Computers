@@ -67,7 +67,7 @@ interface bus {
 - `device.open`: an address that is not 36 bytes, or that is not found, returns `detached`. The opened handle has the read right only
 - `device.info` keeps returning the original values after the device is removed. `methods` is empty if the device is removed or its kind changed
 - `device.invoke` is an **import that may block**. It waits until the result is ready (until the next tick for main-thread methods). A method that runs right away on the process's thread returns its result at once
-- `device.start` queues a call without waiting and returns a `pending-call`. Up to 16 per process (provisional); more returns `kernel(again)`. `invoke` does not count toward this
+- `device.start` queues a call without waiting and returns a `pending-call`. Up to 16 per process and 64 per machine (both provisional); beyond either, `kernel(again)`. `invoke` is never refused by these limits, but an `invoke` waiting for its result may count toward the 64 (not toward the 16)
 - A `pending-call` becomes ready for `FD_READ` in `poll_oneoff` when it finishes. `take` returns the result without waiting (`none` if not finished) and does not close it; every call returns the same result. Closing it before it finishes cancels the call
 - A handle stays after its device is removed. Calls through it return `detached`
 
