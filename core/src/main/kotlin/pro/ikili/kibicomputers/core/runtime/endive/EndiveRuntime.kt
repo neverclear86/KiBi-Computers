@@ -66,6 +66,7 @@ import run.endive.wasm.UnlinkableException
 import run.endive.wasm.WasmEngineException
 import run.endive.wasm.types.ActiveDataSegment
 import run.endive.wasm.types.ActiveElement
+import run.endive.wasm.types.DataSegment
 import run.endive.wasm.types.ExternalType
 import run.endive.wasm.types.FunctionImport
 import run.endive.wasm.types.FunctionType
@@ -1039,6 +1040,8 @@ internal class MemoryLimitFailure(message: String) : RuntimeException(message, n
 
 /**
  * `grow` を [budget] で数える Endive のメモリ（#39）。ほかの操作は [inner] にそのまま渡す。
+ * `by inner` は Java の default メソッドを渡さないので、[inner] の側が上書きしているもの（[copy] と 3 引数の [initialize]）は
+ * ここでも書く（漏れは `ImportedMemoryTest` が落とす。#1346）。
  *
  * [reserved] は [budget] から確保したページ数。インスタンスを閉じたときに [releaseAll] で返す。
  */
@@ -1067,6 +1070,11 @@ private class BudgetedMemory(
         reserved += size
         return previous
     }
+
+    override fun initialize(instance: Instance, dataSegments: Array<DataSegment>?, memoryIndex: Int) =
+        inner.initialize(instance, dataSegments, memoryIndex)
+
+    override fun copy(dest: Int, src: Int, size: Int) = inner.copy(dest, src, size)
 
     /** 確保した分をすべて返す。以後 `grow` は数えない（閉じたインスタンスのメモリ）。2回呼んでもよい */
     @Synchronized
@@ -1957,7 +1965,8 @@ private class EndiveWasmModule(
                 if (actual != imp.functionType) throw WasmLinkException("import の型が違う: $imp に $actual")
                 values.addFunction(ImportFunction.exportAsImport(imp.module, imp.name, raw, name))
             }
-            WasmExternKind.MEMORY -> values.addMemory(ImportMemory(imp.module, imp.name, raw.exports().memory(name)))
+            // 元のメモリをそのまま渡すと、持ち主の memory.init がこのインスタンスのデータを引く（#1346）
+            WasmExternKind.MEMORY -> values.addMemory(ImportMemory(imp.module, imp.name, ImportedMemory(raw.exports().memory(name).withoutImport())))
             WasmExternKind.TABLE -> values.addTable(ImportTable(imp.module, imp.name, raw.exports().table(name)))
             WasmExternKind.GLOBAL -> values.addGlobal(ImportGlobal(imp.module, imp.name, raw.exports().global(name)))
             WasmExternKind.TAG -> values.addTag(ImportTag(imp.module, imp.name, raw.exports().tag(name)))
@@ -2318,7 +2327,7 @@ private class EndiveWasmInstance(override val module: EndiveWasmModule, private 
 
     override fun exportedMemory(name: String): WasmMemory? {
         if (module.exportKind(name) != WasmExternKind.MEMORY) return null
-        return exportMemories.getOrPut(name) { EndiveWasmMemory(instance().exports().memory(name)) }
+        return exportMemories.getOrPut(name) { EndiveWasmMemory(instance().exports().memory(name).withoutImport()) }
     }
 
     fun attach(instance: Instance) {

@@ -1,11 +1,8 @@
 package pro.ikili.kibicomputers.core.runtime.endive
 
-import run.endive.runtime.ConstantEvaluators
 import run.endive.runtime.Instance
 import run.endive.runtime.WasmRuntimeException
-import run.endive.wasm.UninstantiableException
 import run.endive.wasm.WasmEngineException
-import run.endive.wasm.types.ActiveDataSegment
 import run.endive.wasm.types.DataSegment
 import run.endive.wasm.types.MemoryLimits
 import run.endive.wasm.types.PassiveDataSegment
@@ -92,22 +89,10 @@ internal class LazyMemory(private val limits: MemoryLimits) : EndiveMemory {
 
     override fun initialize(instance: Instance, dataSegments: Array<DataSegment>?) = initialize(instance, dataSegments, 0)
 
+    /** このメモリを定義したインスタンスだけが呼ぶ。import したインスタンスは [ImportedMemory] が受ける（#1346） */
     override fun initialize(instance: Instance, dataSegments: Array<DataSegment>?, memoryIndex: Int) {
         this.dataSegments = dataSegments
-        if (dataSegments == null) return
-        for (s in dataSegments) {
-            when (s) {
-                is ActiveDataSegment -> {
-                    if (s.index() != memoryIndex.toLong()) continue
-                    val data = s.bytes()
-                    val offset = ConstantEvaluators.computeConstantValue(instance, s.offsetInstructions())[0].toInt()
-                    checkBounds(offset, data.size, sizeInBytes()) { UninstantiableException(it) }
-                    write(offset, data, 0, data.size)
-                }
-                is PassiveDataSegment -> Unit
-                else -> throw WasmEngineException("Data segment should be active or passive: $s")
-            }
-        }
+        if (dataSegments != null) writeActiveSegments(this, instance, dataSegments, memoryIndex)
     }
 
     override fun initPassiveSegment(segmentId: Int, dest: Int, offset: Int, size: Int) {

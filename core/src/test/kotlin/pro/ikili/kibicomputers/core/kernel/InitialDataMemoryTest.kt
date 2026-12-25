@@ -148,13 +148,46 @@ class InitialDataMemoryTest {
             (core instance %main (instantiate %m (with "a" (instance %ai))))
             """,
         )
-        Harness(execRuntime = EndiveRuntime()).use { h ->
-            val m = h.machine(fuelPerTick = 1_000_000)
-            m.install(wasm)
-            val pid = m.start()
-            h.tickUntil({ "終わらない: ${m.stateOf(pid)}" }) { m.stateOf(pid).isTerminal }
-            assertEquals(ProcessState.EXITED, m.stateOf(pid), "${m.rt(pid).lastError}")
-            assertEquals(0, m.lock.withLockValue { m.kernel.processes[pid]!!.exitCode })
+        assertSucceeds(wasm)
+    }
+
+    @Test
+    fun `メモリの持ち主と import したモジュールが、それぞれ自分のデータを memory_init で読める`() = timeout(limit) {
+        // #1346: b にデータがない形、大きさが同じ形（取り違えると、黙って別のデータを読む）、b が先に data.drop する形
+        fun init(body: String) = "(func (export \"init\") (param i32) $body)"
+        val copyData = "(memory.init 0 (local.get 0) (i32.const 0) (i32.const 1))"
+        for ((name, b) in listOf(
+            "データなし" to init("(i32.store8 (local.get 0) (i32.const 66))"),
+            "同じ大きさ" to "(data \"B\") ${init(copyData)}",
+            "data.drop" to "(data \"B\") ${init("$copyData (data.drop 0)")}",
+        )) {
+            val wasm = runComponent(
+                """
+                (core module %a (memory (export "mem") 1) (data "A") ${init(copyData)})
+                (core module %b (import "a" "mem" (memory 1)) $b)
+                (core module %m (import "a" "mem" (memory 1))
+                  (import "a" "init" (func %a (param i32)))
+                  (import "b" "init" (func %b (param i32)))
+                  (func (export "run") (result i32)
+                    (call %b (i32.const 1))
+                    (call %a (i32.const 0))
+                    (i32.ne (i32.load16_u (i32.const 0)) (i32.const 0x4241))))
+                (core instance %ai (instantiate %a))
+                (core instance %bi (instantiate %b (with "a" (instance %ai))))
+                (core instance %main (instantiate %m (with "a" (instance %ai)) (with "b" (instance %bi))))
+                """,
+            )
+            assertSucceeds(wasm, name)
         }
+    }
+
+    /** [wasm] が、終了コード 0 で終わる */
+    private fun assertSucceeds(wasm: ByteArray, label: String = "") = Harness(execRuntime = EndiveRuntime()).use { h ->
+        val m = h.machine(fuelPerTick = 1_000_000)
+        m.install(wasm)
+        val pid = m.start()
+        h.tickUntil({ "終わらない: $label ${m.stateOf(pid)}" }) { m.stateOf(pid).isTerminal }
+        assertEquals(ProcessState.EXITED, m.stateOf(pid), "$label ${m.rt(pid).lastError}")
+        assertEquals(0, m.lock.withLockValue { m.kernel.processes[pid]!!.exitCode }, label)
     }
 }
