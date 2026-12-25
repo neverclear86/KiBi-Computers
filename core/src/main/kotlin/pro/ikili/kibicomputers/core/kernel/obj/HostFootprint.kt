@@ -25,8 +25,8 @@ internal enum class ObjectQuota(
     /** 1 台のパイプの数（仮の値。確定は #251）。片端だけ閉じても中身は残るので、端や fd でなく中身（`ByteStream`）を数える */
     PIPES(512, "Pipes.create"),
 
-    /** プロセスの fd 表と、p2 のホストの resource の表 */
-    HANDLES(null, "DEFAULT_HANDLE_LIMIT・HostResourceTable.LIMIT"),
+    /** プロセスの fd 表と、p2 のホストの resource の表。開いたファイルは、パスの重さの合計も 1 台で抑える（#1396） */
+    HANDLES(null, "DEFAULT_HANDLE_LIMIT・HostResourceTable.LIMIT・MachineLimits.OPEN_PATH_BYTES"),
 
     /** p2 のホストの resource の表 */
     HOST_RESOURCES(null, "HostResourceTable.LIMIT"),
@@ -37,8 +37,11 @@ internal enum class ObjectQuota(
     /** 1 台のイベントキューの数 */
     EVENT_QUEUES(null, "MachineConfig.maxEventQueues"),
 
-    /** 1 プロセスの、待たずに積んだデバイスの呼び出し */
-    DEVICE_CALLS(null, "DeviceLimits.MAX_PENDING_CALLS"),
+    /**
+     * 待たずに積んだデバイスの呼び出し。1 プロセスと 1 台の両方に上限がある（#1396）。[perMachine] に書かないのは、
+     * [ObjectTable.add] で断ると、上限と関係なく通す `invoke` の待ちまで断るため
+     */
+    DEVICE_CALLS(null, "DeviceLimits.MAX_PENDING_CALLS・DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE"),
 
     /** 1 台に 1 つのコンソール */
     CONSOLE(null, "Machine"),

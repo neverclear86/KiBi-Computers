@@ -39,6 +39,7 @@ import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import pro.ikili.kibicomputers.core.persist.ClaimResult
 import pro.ikili.kibicomputers.core.persist.ColdBootCause
 import pro.ikili.kibicomputers.core.persist.MachineIdentity
+import pro.ikili.kibicomputers.core.persist.MachineResidences
 import pro.ikili.kibicomputers.core.persist.PendingSave
 import pro.ikili.kibicomputers.core.persist.RestoreOutcome
 import pro.ikili.kibicomputers.core.persist.SaveReadiness
@@ -1365,8 +1366,8 @@ object MachineRestoreGameTests {
     }
 
     /**
-     * 復元の数え口（#708）: [ServerMachines.recordRestoreStart]・[ServerMachines.countRestoreFinished] が、結果ごとに決まった口だけを1つずつ増やす。
-     * 1回の tick の中で前後を比べるので、並行するほかのテストの復元は混ざらない。終わりの側は、ログを出す [ServerMachines.recordRestoreFinished]
+     * 復元の数え口（#708）: [ServerMachines.Stats.recordRestoreStart]・[ServerMachines.Stats.recordRestoreFinished] が、結果ごとに決まった口だけを1つずつ増やす。
+     * 1回の tick の中で前後を比べるので、並行するほかのテストの復元は混ざらない。終わりの側は、ログを出す [MachineResidences.recordRestoreFinished]
      * ではなく数えるだけの口を呼ぶ（作り物の冷えた起動をログに出さず、「起動ごとに1回の要約」（#88）も使い切らない。ログの出し方は core の
      * `ColdBootLogTest` が受け持つ）
      */
@@ -1379,32 +1380,32 @@ object MachineRestoreGameTests {
         }
 
         var before = RestoreStats.now()
-        ServerMachines.recordRestoreStart(fromSave = true)
+        ServerMachines.Stats.recordRestoreStart(fromSave = true)
         expect("from save", before, before.copy(fromSave = before.fromSave + 1))
 
         before = RestoreStats.now()
-        ServerMachines.recordRestoreStart(fromSave = false)
+        ServerMachines.Stats.recordRestoreStart(fromSave = false)
         expect("cold start", before, before.copy(coldStarts = before.coldStarts + 1))
 
         before = RestoreStats.now()
-        ServerMachines.countRestoreFinished(RestoreOutcome.RESTORED, null)
+        ServerMachines.Stats.recordRestoreFinished(RestoreOutcome.RESTORED, null)
         expect("restored", before, before.copy(restored = before.restored + 1))
 
         before = RestoreStats.now()
-        ServerMachines.countRestoreFinished(RestoreOutcome.COLD_BOOT, ColdBootCause.RESTORE_FAILED)
+        ServerMachines.Stats.recordRestoreFinished(RestoreOutcome.COLD_BOOT, ColdBootCause.RESTORE_FAILED)
         expect("fallback", before, before.copy(fallbacks = before.fallbacks + 1))
 
         // 保存元のない冷えた起動の理由も同じ口に入る（#1221）
         before = RestoreStats.now()
-        ServerMachines.countRestoreFinished(RestoreOutcome.COLD_BOOT, ColdBootCause.NO_IDENTITY)
+        ServerMachines.Stats.recordRestoreFinished(RestoreOutcome.COLD_BOOT, ColdBootCause.NO_IDENTITY)
         expect("no identity", before, before.copy(fallbacks = before.fallbacks + 1))
 
         before = RestoreStats.now()
-        ServerMachines.countRestoreFinished(RestoreOutcome.COLD_BOOT, ColdBootCause.MOD_VERSION)
+        ServerMachines.Stats.recordRestoreFinished(RestoreOutcome.COLD_BOOT, ColdBootCause.MOD_VERSION)
         expect("version mismatch", before, before.copy(fallbacks = before.fallbacks + 1, versionMismatches = before.versionMismatches + 1))
 
         before = RestoreStats.now()
-        ServerMachines.countRestoreFinished(RestoreOutcome.CANCELLED, null)
+        ServerMachines.Stats.recordRestoreFinished(RestoreOutcome.CANCELLED, null)
         expect("cancelled", before, before)
         helper.succeed()
     }

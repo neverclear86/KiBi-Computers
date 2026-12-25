@@ -49,7 +49,7 @@ internal object KernelComponentHost : ComponentHost {
  * - 状態を持たない（[WasiP2Host] と同じ）。実体はプロセスの [HostResourceTable] に [KernelEntry] として置き、中身は p1 と同じ
  *   カーネルのオブジェクト。デバイスがあるかは呼び出しのときに見る
  * - 燃料は関数ごとに宣言する（[P2Function]。量は p1 と同じ。#1268）。エラーは `kibi:kernel/types.error-code`（[KibiErrors]）。ハンドル表が満杯なら
- *   `mfile`、マシン全体の上限（[ResourceLimitException]）は `nfile`。どちらもトラップにしない
+ *   `mfile`。[ResourceLimitException] は `nfile`、`FsException` はその errno のまま写る。どれもトラップにしない
  */
 internal object KibiP2Host : ComponentHost {
     private class Built(val interfaces: Map<String, HostInterface>, val wit: Map<String, WitInterface>)

@@ -132,7 +132,7 @@ An executable that is not a regular file returns `ACCES`; one that is too large 
 - If the base fd is not open, `BADF`; if it is not a directory, `NOTDIR`
 - There are no links. The `SYMLINK_FOLLOW` bit of `lookupflags` is accepted and ignored; unknown bits return `INVAL`
 - A trailing `/` means "`NOTDIR` if it is not a directory"
-- `path_open`: `oflags` uses `CREAT`, `DIRECTORY`, `EXCL`, and `TRUNC`. `rights_base` is looked at only for `FD_READ` (read) and `FD_WRITE` (write). `TRUNC` empties the file even without `FD_WRITE` (the opened fd still cannot write; a read-only mount returns `ROFS`). `APPEND` without `FD_WRITE` returns `INVAL`. `fdflags` uses `APPEND` and `NONBLOCK`; `DSYNC`, `RSYNC`, and `SYNC` return `NOTSUP`, unknown bits `INVAL`. If the fd table is full, `MFILE` is returned before opening (so `TRUNC` never empties a file and then fails)
+- `path_open`: `oflags` uses `CREAT`, `DIRECTORY`, `EXCL`, and `TRUNC`. `rights_base` is looked at only for `FD_READ` (read) and `FD_WRITE` (write). `TRUNC` empties the file even without `FD_WRITE` (the opened fd still cannot write; a read-only mount returns `ROFS`). `APPEND` without `FD_WRITE` returns `INVAL`. `fdflags` uses `APPEND` and `NONBLOCK`; `DSYNC`, `RSYNC`, and `SYNC` return `NOTSUP`, unknown bits `INVAL`. If the fd table is full, or the paths open on the machine reach the limit (provisionally 8 MiB of host memory; with short paths the fd table fills up first, with only paths nested to 4,096 bytes it is about 73 of them), `MFILE` is returned before opening (so `TRUNC` never empties a file and then fails)
 
 ## poll_oneoff
 

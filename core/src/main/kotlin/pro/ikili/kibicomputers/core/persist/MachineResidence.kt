@@ -38,6 +38,23 @@ public interface ResidenceHost {
 
     /** 復元を始めたがマシンがない: 結線を外す（部品が足りないなどの知らせも、ここで出す） */
     public fun disconnect()
+
+    /**
+     * 復元が、前の保存の書き込みの終わりを長く待っている（#1351）。プレイヤーに見せたら `true`、今は見せる先がなければ `false`
+     * （[RestoreQueue] が間を置いてもう一度呼ぶ）
+     */
+    public fun noticeWaitingForSave(): Boolean
+
+    /**
+     * アンロード・降格の途中で、止まった台を知らせの前にそろえる（[ComputerCase.settleStoppedMachine]。#698）。電源の状態が変わっても、
+     * 宿主の変更の知らせを出さない（ブロックなら、隣のブロックがそのチャンクを読み直すことがあるため）。印は呼び手が付ける
+     *
+     * @return 電源の状態を変えた
+     */
+    public fun settleStoppedQuietly(): Boolean
+
+    /** 停止のときに、止まった台をそろえる。電源の状態が変わったら、宿主のセーブデータに未保存の印まで付ける（#698・#653） */
+    public fun settleStoppedForStop()
 }
 
 /**

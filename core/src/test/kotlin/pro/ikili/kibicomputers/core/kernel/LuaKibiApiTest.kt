@@ -11,6 +11,8 @@ import pro.ikili.kibicomputers.api.device.DeviceContext
 import pro.ikili.kibicomputers.api.device.DeviceException
 import pro.ikili.kibicomputers.api.device.DeviceMethods
 import pro.ikili.kibicomputers.api.device.DeviceValue
+import pro.ikili.kibicomputers.core.device.DeviceLimits
+import pro.ikili.kibicomputers.core.device.PendingDeviceCall
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSource
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSpec
 import pro.ikili.kibicomputers.core.kernel.io.ByteStream
@@ -1066,8 +1068,10 @@ class LuaKibiApiTest {
         }
     }
 
-    @Test
-    fun `startがagainを返したら、コルーチンの中でもinvokeでその場で待つ`() = timeout(limit) {
+    /** 表は空のまま、カーネルの上限に当てる。[perMachine] なら 1 台の合計（ほかのプロセスが積んだ分。#1396）、そうでなければ 1 プロセス 16 個 */
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun `startがagainを返したら、コルーチンの中でもinvokeでその場で待つ`(perMachine: Boolean) = timeout(limit) {
         Run(
             """
             local p = peripheral.wrap("$ADDRESS")
@@ -1076,9 +1080,12 @@ class LuaKibiApiTest {
             print(coroutine.status(co))
             """.trimIndent(),
         ).use { r ->
-            // 表は空のまま、カーネルの上限（1 プロセス 16 個）に当てる
             r.m.lock.withLockValue {
-                repeat(16) { r.m.openPendingDeviceCallLocked(r.pid, pro.ikili.kibicomputers.core.device.PendingDeviceCall.State.Running) }
+                if (perMachine) {
+                    repeat(DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE) { r.m.kernel.objects.add(PendingDeviceCall(PendingDeviceCall.State.Running)) }
+                } else {
+                    repeat(DeviceLimits.MAX_PENDING_CALLS) { r.m.openPendingDeviceCallLocked(r.pid, PendingDeviceCall.State.Running) }
+                }
             }
             assertEquals("true\t5\t6\ndead\n", r.finish())
             assertEquals(2, r.dev.mainCalls.get())

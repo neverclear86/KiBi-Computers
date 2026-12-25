@@ -19,6 +19,7 @@ import org.junit.jupiter.api.assertThrows
 import pro.ikili.kibicomputers.api.device.DeviceValue
 import pro.ikili.kibicomputers.api.device.Device
 import pro.ikili.kibicomputers.core.device.DeviceLimits
+import pro.ikili.kibicomputers.core.device.PendingDeviceCall
 import pro.ikili.kibicomputers.api.device.DeviceMethods
 import pro.ikili.kibicomputers.core.kernel.Harness
 import pro.ikili.kibicomputers.core.kernel.Machine
@@ -886,6 +887,17 @@ class KibiP2BehaviourTest {
                     for (c in fdCalls) table.close(c)
                     table.close(fd)
                 }
+
+                // 1 台の合計が上限なら（ほかのプロセスが積んだ分の代わり）、自分が 1 つも積んでいなくても kernel(again)。invoke は通る（#1396）
+                val others = ctx.withKernelLock {
+                    List(DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE) { ctx.kernel.objects.add(PendingDeviceCall(PendingDeviceCall.State.Running)) }
+                }
+                val start = { ctx.call("kibi:device/bus", "[method]device.start", d, CanonValue.str("w"), CanonValue.Items(emptyList())) as CanonValue.Case }
+                assertEquals(CanonValue.Case(0, CanonValue.Case(KibiErrors.code(Errno.AGAIN), null)), start().payload)
+                ok(ctx.call("kibi:device/bus", "[method]device.invoke", d, CanonValue.str("w"), CanonValue.Items(emptyList())))
+                ctx.withKernelLock { ctx.kernel.objects.release(others[0], ctx.wakeSink) }
+                ctx.drop(ok(start()))
+                ctx.withKernelLock { others.drop(1).forEach { ctx.kernel.objects.release(it, ctx.wakeSink) } }
                 ctx.drop(d)
                 assertEquals(base, hostSize(ctx))
             }

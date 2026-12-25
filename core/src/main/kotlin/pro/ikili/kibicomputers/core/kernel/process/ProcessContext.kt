@@ -502,8 +502,9 @@ internal interface ProcessContext {
 
     /**
      * [invokeDevice] と同じ呼び出しを待たずに積み、`pending-call` の fd（読む権利だけ。終わると `READABLE`）を返す（WIT の `start`）。
-     * 出した順に実行する。燃料を払う。1プロセス [pro.ikili.kibicomputers.core.device.DeviceLimits.MAX_PENDING_CALLS] 個までで、
-     * 超えたら `FsException(AGAIN)`。ハンドル表が満杯なら `FsException(MFILE)`。カーネルロックを持たずに呼ぶ
+     * 出した順に実行する。燃料を払う。1プロセス [pro.ikili.kibicomputers.core.device.DeviceLimits.MAX_PENDING_CALLS] 個、1 台の合計で
+     * [pro.ikili.kibicomputers.core.device.DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE] 個（#1396）までで、どちらも超えたら `FsException(AGAIN)`。
+     * ハンドル表が満杯なら `FsException(MFILE)`。カーネルロックを持たずに呼ぶ
      */
     @Throws(FsException::class)
     fun startDeviceCall(address: String, method: String, args: List<DeviceValue>): Int
@@ -645,7 +646,7 @@ internal interface ProcessContext {
 
     /**
      * [startDeviceCall] と同じだが、`pending-call` のハンドルを [place] に置いてその番号を返す。
-     * 上限 `MAX_PENDING_CALLS` は fd 表と p2 のハンドルを合わせて数える
+     * 上限 `MAX_PENDING_CALLS` は fd 表と p2 のハンドルを合わせて数える（1 台の合計の上限も [startDeviceCall] と同じ）
      */
     @Throws(FsException::class)
     fun startDeviceCall(device: HandleEntry, method: String, args: List<DeviceValue>, place: HandlePlacement): Int

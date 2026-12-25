@@ -52,7 +52,7 @@ import pro.ikili.kibicomputers.core.persist.RestoreSource
 import pro.ikili.kibicomputers.core.persist.RestoreStarter
 import pro.ikili.kibicomputers.core.persist.SavedReference
 import pro.ikili.kibicomputers.neoforge.display.ScreenBlockEntity
-import pro.ikili.kibicomputers.neoforge.machine.CaseResidenceServices
+import pro.ikili.kibicomputers.neoforge.machine.ChunkInternals
 import pro.ikili.kibicomputers.neoforge.machine.MachineKey
 import pro.ikili.kibicomputers.neoforge.machine.MachineReferrer
 import pro.ikili.kibicomputers.neoforge.machine.ServerMachines
@@ -260,7 +260,7 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
      * マシンの ID・claim・書き込み中の予約・戻す世代の判断（core。#1287）。書き込みの完了・claim の確定・復元の知らせはこれに届く。
      * 下の [identity] などは、これを見せるだけ
      */
-    internal val residence: MachineResidence = MachineResidence(Host(), computer, CaseResidenceServices)
+    internal val residence: MachineResidence = MachineResidence(Host(), computer, ServerMachines.residences)
 
     /** 確定したマシンの ID（[MachineResidence.identity]） */
     val identity: MachineIdentity? get() = residence.identity
@@ -296,7 +296,7 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
     override fun onLoad() {
         super.onLoad()
         if (level !is ServerLevel) return
-        ServerMachines.track(this)
+        ServerMachines.residences.track(residence)
         residence.enter()
     }
 
@@ -327,7 +327,7 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
     /** 最後に始めた復元の、冷えた起動の理由（[MachineResidence.lastColdBootCause]。テスト用） */
     internal val lastColdBootCause: ColdBootCause? get() = residence.lastColdBootCause
 
-    /** 復元の順番が来た（[MachineResidence.startRestore]。[ServerMachines] の tick から） */
+    /** 復元の順番が来た（[MachineResidence.startRestore]。GameTest が直接呼んで確かめる） */
     internal fun startRestore() {
         if (level is ServerLevel) residence.startRestore()
     }
@@ -346,7 +346,7 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
         override fun markUnsaved() {
             ServerMachines.markChunkUnsaved(this@CaseBlockEntity)
             // FULL でなくなったときのチャンク（#545。規則 5）。markChunkUnsaved が FULL でないチャンクにも付けるが、ここは前からの印として残す
-            demotedChunk?.let(ServerMachines::markDemotedChunkUnsaved)
+            demotedChunk?.let(ChunkInternals::markDemotedChunkUnsaved)
         }
 
         override fun prepareRestore(): RestoreStarter {
@@ -383,6 +383,24 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
             wiring.disconnect()
             noticeMissingPartsOnScreens()
         }
+
+        override fun noticeWaitingForSave(): Boolean = this@CaseBlockEntity.noticeWaitingForSave()
+
+        override fun settleStoppedQuietly(): Boolean = settleStopped(quiet = true)
+
+        /**
+         * FULL のチャンクなら `setChanged` で NBT に載せる。FULL でないチャンク（1人プレイの「保存してタイトルに戻る」で、プレイヤーの
+         * チケットが先に外れたときなど）では `setChanged` が届かず、隣のブロックにも触らせたくない（#698）ので `quiet` でそろえ、
+         * 変わったらチャンクに直接印を付ける（アンロード待ちで holder が見えないときは、続くアンロードが付ける。#653）
+         */
+        override fun settleStoppedForStop() {
+            val level = level
+            if (level == null || level.hasChunkAt(blockPos)) {
+                settleStopped(quiet = false)
+            } else if (settleStopped(quiet = true)) {
+                ServerMachines.markChunkUnsaved(this@CaseBlockEntity)
+            }
+        }
     }
 
     /**
@@ -396,7 +414,7 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
     }
 
     /**
-     * 復元が、前の保存の書き込みの終わりを長く待っていることを隣の画面に書く（#1351。[ServerMachines] の順番待ちから呼ぶ）。
+     * 復元が、前の保存の書き込みの終わりを長く待っていることを隣の画面に書く（#1351。[ResidenceHost.noticeWaitingForSave]）。
      * 待つ間は表示が RUNNING のまま画面が空なので、故障と思って電源を切ると状態を捨ててしまう。復元が終わって画面をつなぐと、知らせは消える。
      * 順番を待っていて書ける画面がなければ `false`（順番待ちが間を置いてもう一度呼ぶ）
      */
@@ -463,7 +481,7 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
 
     /**
      * 動いているマシンの写しを取って書き込みに回す（[MachineResidence.captureAndSubmitAttempt]）。取り出さなければ `null`（#589）。
-     * CRASHED の台の電源を切るのは呼び手（[ServerMachines] のアンロード・停止の経路。#698）
+     * CRASHED の台の電源を切るのは呼び手（core の `MachineResidences` のアンロード・停止の経路。#698）
      *
      * @return 予約した書き込み（[PendingSave.writes] が書き込みの回数の見積もり）
      */
@@ -585,7 +603,7 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
     }
 
     /**
-     * 順番待ちの印（[ComputerCase.isRestorePending]）が下りていたら、復元の列（[ServerMachines]）からも外す（#1222。ADR 1188 の
+     * 順番待ちの印（[ComputerCase.isRestorePending]）が下りていたら、復元の列（core の `MachineResidences`）からも外す（#1222。ADR 1188 の
      * 食い違い D2）。電源ボタン・部品の変更の後に呼ぶ。印が立ったまま（部品がそろったままの変更など）なら列に残す。
      * #128 で [ComputerCase.powerLost] を呼ぶときも、その後にこれを通す
      */
@@ -593,11 +611,16 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
         if (!computer.isRestorePending) ServerMachines.cancelRestore(this)
     }
 
+    /** 保存の進行役から外す。進行役はサーバーのメインスレッドだけで使うので、クライアントのブロックエンティティは触らない（#1288） */
+    private fun leaveServer() {
+        if (level !is ServerLevel) return
+        residence.leave()
+        ServerMachines.residences.untrack(residence)
+    }
+
     override fun onChunkUnloaded() {
         super.onChunkUnloaded()
-        residence.leave()
-        ServerMachines.untrack(this)
-        ServerMachines.cancelRestore(this)
+        leaveServer()
         computer.chunkUnloaded()
         wiring.disconnect()
     }
@@ -616,9 +639,7 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
 
     override fun setRemoved() {
         super.setRemoved()
-        residence.leave()
-        ServerMachines.untrack(this)
-        ServerMachines.cancelRestore(this)
+        leaveServer()
         computer.removed()
         wiring.disconnect()
     }
