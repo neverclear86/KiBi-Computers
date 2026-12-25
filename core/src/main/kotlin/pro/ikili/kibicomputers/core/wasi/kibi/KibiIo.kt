@@ -16,10 +16,10 @@ import pro.ikili.kibicomputers.core.kernel.vfs.fsError
  *
  * fd は WIT の `u32` を符号なしで広げた値で受け、`Int` に入らない（2^31 以上）ものは `BADF` にする。
  * 失敗は [FsException]（`BADF`・`MFILE`）。どれもカーネルの fd 表（[FdTable]）の操作そのままで、表を変えずに失敗する。
- * パイプの数は fd の上限で抑えられる（ADR 0059）ので、`NFILE` は返さない。
+ * パイプの数は 1 台の上限（#1290）でも抑えるが、これも `MFILE` で返す（`NFILE` は返さない）。
  */
 internal object KibiIo {
-    /** パイプを作り、両端の fd を返す（読む端は `READ`、書く端は `WRITE`、フラグは 0）。空き番号が2つなければ、何も作らずに `MFILE` */
+    /** パイプを作り、両端の fd を返す（読む端は `READ`、書く端は `WRITE`、フラグは 0）。空き番号が2つないか、1 台のパイプが上限なら、何も作らずに `MFILE` */
     @Throws(FsException::class)
     fun pipe(ctx: ProcessContext): PipeFds = ctx.withKernelLock { table(ctx).pipe() }
 

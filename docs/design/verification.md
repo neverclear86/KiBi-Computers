@@ -55,6 +55,9 @@
 | `StoreFilesTest`（#1283） | 置き場のファイルを変える呼び出しが、口（`StoreChangeHook`）を通る `StoreFiles` の外にない | 読んだソースの数の下限を確かめる。悪い例で落ちることを確かめる |
 | `runCrashRestartTestServer`（`CrashRestartGameTests`。#1264） | サーバーを強制終了して開き直すと、台が書けた世代から続く | 1 回目のサーバーを保存の途中で落とし、別の JVM で開き直す |
 | `TestOrderRulesTest`（#1376） | 順と時間に頼るテストの、ソースから見分けられる形が増えない（上の形 A・C） | 読むソースの数の下限を確かめる。悪い書き方の例で落ちることを確かめる |
+| `HostFunctionWorkTest`（#1290） | どのホスト関数も、最大の引数・満杯の表で呼んだときの確保と触った項目が、払った燃料に見合う（[resources.md](resources.md) の「確保の置き場」） | 登録の側から挙げた関数と例が、ちょうど一致する。見合わない関数をわざと足して落ちることを確かめる |
+| `HeapAllocationSitesTest`（#1290） | 大きさが変数の配列を作る所が、抑えている上限を書いた一覧とちょうど一致する | 読んだソースと見つけた確保の数の下限を確かめる。悪い例で落ちることを確かめる |
+| `HostFootprintTest`（#1290） | カーネルのオブジェクトと p2 の resource の費用の宣言が、[resources.md](resources.md) の表と一致する | 具象の型を全部クラスファイルから挙げ、例のない型も落とす |
 | `DesignDocTest`（#1181） | 設計書の数と名前が、コードと一致する | 印のない値、コードに対応のない印の両方で落ちる |
 | `SyscallDocTest`（#79） | `docs/syscalls/` が、実装と WIT からずれない | |
 | `InternalMarkerTest`（#366） | `api` 以外の公開の宣言に `@ApiStatus.Internal` がある | |

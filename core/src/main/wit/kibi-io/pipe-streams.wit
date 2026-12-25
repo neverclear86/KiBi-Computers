@@ -8,6 +8,6 @@ interface pipe-streams {
 
     /// パイプを作り、読む端を input-stream、書く端を output-stream で返す。大きさは既定（仮の値 4096 バイト。確定は #251）。
     /// 書く端をすべて捨てると読む側は残りを読んだ後に stream-error.closed、読む端をすべて捨てると書く側は stream-error.closed。
-    /// 待つのは各 stream の subscribe() の pollable で。マシン全体の上限なら nfile、ハンドル表が満杯なら mfile。
+    /// 待つのは各 stream の subscribe() の pollable で。ハンドル表が満杯か、1 台のパイプが上限（仮の値 512 本。確定は #251）なら mfile。
     create: func() -> result<tuple<input-stream, output-stream>, error-code>;
 }

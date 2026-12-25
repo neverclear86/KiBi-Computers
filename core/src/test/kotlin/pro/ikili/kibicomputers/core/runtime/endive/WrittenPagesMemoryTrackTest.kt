@@ -14,6 +14,7 @@ class WrittenPagesMemoryTrackTest {
     private val chunk = WrittenPagesMemory.CHUNK_SIZE
 
     private class Budget : WasmTableBudget {
+        override val instanceOverheadBytes = java.util.concurrent.atomic.AtomicLong()
         var used = 0L
 
         override fun tryReserveBytes(bytes: Long): Boolean = tryReserveBytes(bytes, 0)

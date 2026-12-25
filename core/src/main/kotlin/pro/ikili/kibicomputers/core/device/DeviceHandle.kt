@@ -1,12 +1,17 @@
 package pro.ikili.kibicomputers.core.device
 
+import pro.ikili.kibicomputers.core.kernel.obj.HostFootprint
 import pro.ikili.kibicomputers.core.kernel.obj.KernelObject
+import pro.ikili.kibicomputers.core.kernel.obj.ObjectQuota
 
 /**
  * プロセスが開いたデバイス（#65。WIT の `device` resource、`/dev/device/<address>` #54）。カーネルオブジェクト。
  * address と種類だけを持つ（デバイスの中身は持ち主が保存する）。外れた後もハンドルは残り、呼び出しは `detached` になる。
  */
 internal class DeviceHandle(val address: String, val kind: String) : KernelObject() {
+    // address は UUID の 36 文字、種類は DeviceKind.MAX_BYTES まで（どちらも ASCII）
+    override val footprint: HostFootprint get() = HostFootprint.counted(ObjectQuota.HANDLES, HostFootprint.OBJECT_BYTES + DeviceKind.MAX_BYTES)
+
     /** `info` が返す値（変わらないので1回だけ作る） */
     val info: DeviceInfo = DeviceInfo(address, kind)
 

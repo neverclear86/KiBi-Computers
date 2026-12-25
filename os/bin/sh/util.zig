@@ -23,7 +23,7 @@ pub const STACK_RESERVE = 32 * 1024;
 pub const HOST_STACK_BUDGET = 46_500;
 
 /// 再帰する所ごとの、1 段のホストのスタックの見積もり（約 100 バイト単位）。フレームがいちばん大きい JVM の設定（C1 だけ）で測って
-/// 決めた（値は設計書の 3.2 節、測るのは `WorkerStackMeasurementTest`）
+/// 決めた（値は `docs/design/resources.md` の「ワーカーのスタック」、測るのは `WorkerStackMeasurementTest`）
 pub const Frame = enum(usize) {
     /// `test` の `!`・`(`
     test_expr = 10,

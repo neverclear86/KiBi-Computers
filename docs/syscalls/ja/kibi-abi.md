@@ -32,7 +32,7 @@ WIT の元のファイル（説明のコメントつき）は、リポジトリ�
 - resource のハンドルは、**カーネルの fd 番号**です。p1 の fd と同じ番号空間なので、`fd_close` で閉じたり、`poll_oneoff` の `FD_READ` で待ったり、`kibi:process` の `spawn` で子に渡したりできます
 - `[resource-drop]<resource>` は `fd_close` と同じく閉じます。そのハンドルが開いていない・違う種類なら、Component Model と同じくトラップです
 - 結果に `error-code` を持たない関数（例: `[method]process.pid`）に不正なハンドルを渡すと、トラップです。`error-code` を返す関数は、`bad-descriptor` を返します
-- fd の表が満杯なら `mfile`、マシン全体の上限（キューの数、動いているタイマーの数、プロセスの数など）に当たれば `nfile` です
+- fd の表が満杯なら `mfile`、マシン全体の上限（キューの数、動いているタイマーの数、プロセスの数など）に当たれば `nfile` です。1 台のパイプの数の上限（仮の値 512 本）だけは `mfile` です
 
 ## エラー
 

@@ -28,8 +28,10 @@ import pro.ikili.kibicomputers.core.kernel.event.EventLimits
 import pro.ikili.kibicomputers.core.kernel.fd.FdTable
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSource
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSpec
+import pro.ikili.kibicomputers.core.kernel.io.ByteStream
 import pro.ikili.kibicomputers.core.kernel.obj.HandleEntry
 import pro.ikili.kibicomputers.core.kernel.obj.HandleRights
+import pro.ikili.kibicomputers.core.kernel.obj.ObjectQuota
 import pro.ikili.kibicomputers.core.kernel.process.KernelLinkEnv
 import pro.ikili.kibicomputers.core.kernel.process.DEFAULT_HANDLE_LIMIT
 import pro.ikili.kibicomputers.core.kernel.process.HostResourceTable
@@ -44,6 +46,7 @@ import pro.ikili.kibicomputers.core.kernel.rt
 import pro.ikili.kibicomputers.core.kernel.stateOf
 import pro.ikili.kibicomputers.core.kernel.tty.Tty
 import pro.ikili.kibicomputers.core.kernel.vfs.Errno
+import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
@@ -54,6 +57,7 @@ import pro.ikili.kibicomputers.core.runtime.component.canon.CanonValue
 import pro.ikili.kibicomputers.core.runtime.component.link.ComponentCall
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.wasi.kibi.KibiErrors
+import pro.ikili.kibicomputers.core.wasi.kibi.KibiIo
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import java.time.Duration
 import java.util.concurrent.CountDownLatch
@@ -625,6 +629,30 @@ class KibiP2BehaviourTest {
             failure.get()?.let { throw it }
             assertEquals(ProcessState.EXITED, m.stateOf(pid), "${m.rt(pid).lastError}")
             m.stop()
+        }
+    }
+
+    @Test
+    fun `1台のパイプが上限なら、p2もp1もmfileで、何も作らない`() = timeout(limit) {
+        Harness().use { h ->
+            val m = machine(h)
+            scenario(h, m) { ctx ->
+                // 使っている分を足して、ちょうど上限まで埋める
+                val limit = checkNotNull(ObjectQuota.PIPES.perMachine)
+                val streams = ctx.withKernelLock {
+                    List(limit - ctx.kernel.objects.count(ObjectQuota.PIPES)) { ctx.kernel.objects.add(ByteStream(1)) }
+                }
+                val before = ctx.withKernelLock { ctx.kernel.objects.size }
+                val base = hostSize(ctx)
+                assertEquals(name(Errno.MFILE), errName(ctx.call("kibi:io/pipe-streams", "create")))
+                assertEquals(Errno.MFILE, assertThrows<FsException> { KibiIo.pipe(ctx) }.errno)
+                assertEquals(before, ctx.withKernelLock { ctx.kernel.objects.size })
+                assertEquals(base, hostSize(ctx))
+                ctx.withKernelLock { ctx.kernel.objects.release(streams.first(), ctx.wakeSink) }
+                ok(ctx.call("kibi:io/pipe-streams", "create"))
+                assertEquals(name(Errno.MFILE), errName(ctx.call("kibi:io/pipe-streams", "create")))
+                ctx.withKernelLock { streams.drop(1).forEach { ctx.kernel.objects.release(it, ctx.wakeSink) } }
+            }
         }
     }
 
