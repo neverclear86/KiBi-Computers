@@ -27,6 +27,7 @@ import pro.ikili.kibicomputers.core.config.ConfigValues
 import pro.ikili.kibicomputers.core.config.ConfigSide
 import pro.ikili.kibicomputers.core.config.KiBiConfig
 import pro.ikili.kibicomputers.core.config.OverridableValue
+import pro.ikili.kibicomputers.core.kernel.HeapBudgets
 import pro.ikili.kibicomputers.core.kernel.SchedulerConfig
 import pro.ikili.kibicomputers.core.machine.MachineErrorListener
 import pro.ikili.kibicomputers.core.machine.MachineManager
@@ -493,6 +494,10 @@ object ServerMachines {
         val scheduler = schedulerConfigFromConfig(modules)
         schedulerConfig = scheduler
         manager = MachineManager(scheduler, ERRORS)
+        // ヒープの枠の内訳（#1290）。書き込み待ちの上限は読み直しで変わるので、起動時の値
+        val budgets = HeapBudgets(Runtime.getRuntime().maxMemory(), scheduler)
+        val savePending = saveConfig.writerMaxPendingBytes
+        if (budgets.exceedsHeap(savePending)) LOGGER.warn(budgets.summary(savePending)) else LOGGER.info(budgets.summary(savePending))
     }
 
     // ---- ケースの出入り ----

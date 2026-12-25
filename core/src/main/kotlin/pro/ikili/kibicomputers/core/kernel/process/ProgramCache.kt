@@ -47,7 +47,7 @@ import java.util.concurrent.atomic.AtomicLong
  *   超えたら [ProgramLoadBusyException] の失敗をすぐに返す（`Machine.exec` は `AGAIN` にする）。
  *   数えるのは自分が始めた読み込みだけで、ほかの台の読み込みに相乗りしたものは数えない（組の数も同じ）
  * - 同じ増減の点で、読み込みが持つ元のバイト列の大きさも、持ち主・組・全体の 3 段で数えて抑える（[PendingBytesLimits]。#1267。
- *   今の決まりは設計書 `docs/design/stage1-basic-os.md` の 3.2 節）。断るのは `refusable` を立てたものだけ。段に何も数えていなければ
+ *   今の決まりは設計書 `docs/design/resources.md`）。断るのは `refusable` を立てたものだけ。段に何も数えていなければ
  *   1 件は許す。同梱の WASM（[BundledModules]）は 0 と数える。全体の段だけは、持ち主がいなくなった読み込み中のものも、終わるまで数える
  * - 読み込みの持ち主が待つのをやめたら（その持ち主の future がすべて取り消されたら）、持ち主の数・バイト数から外す（#383）。
  *   始まる前で、相乗りした台が残っていれば、残った台のうち最も早く頼んだ台を新しい持ち主にし、その台の列の末尾に移して

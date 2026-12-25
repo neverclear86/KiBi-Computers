@@ -4,7 +4,7 @@
 - Issue: #719（task）。前提: ADR 0202（コンフィグ）、0066（接続数の上限）、0635（再起動の待ち）、0356（メインスレッドの予算）、0453（ディスクの使用量）
 - 後続: #251（仮の値の確定）、#205（サーバー全体のリソースの上限）、#122・#123（CPU・RAM の正式なティア）
 - 追記（#1182）: `machine.maxBlockingProcesses` はコンフィグから外した（ブロッキング型はテスト専用。`MachineConfig` のフィールドはテストのために残す。ADR 1182）
-- 追記（#1266）: `MachineConfig.maxBlockingProcesses` は、1 台のスレッドを持つ待ちの枠として `machine.maxBusyThreads`（仮 8）でコンフィグに出した。設計書の 3.2 節
+- 追記（#1266）: `MachineConfig.maxBlockingProcesses` は、1 台のスレッドを持つ待ちの枠として `machine.maxBusyThreads`（仮 8）でコンフィグに出した。今の決まりは `docs/design/resources.md` の「スレッドを持つ待ちの枠」
 
 ## 背景
 

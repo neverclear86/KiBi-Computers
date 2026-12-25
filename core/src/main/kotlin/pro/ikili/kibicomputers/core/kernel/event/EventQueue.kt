@@ -1,6 +1,8 @@
 package pro.ikili.kibicomputers.core.kernel.event
 
+import pro.ikili.kibicomputers.core.kernel.obj.HostFootprint
 import pro.ikili.kibicomputers.core.kernel.obj.KernelObject
+import pro.ikili.kibicomputers.core.kernel.obj.ObjectQuota
 import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
@@ -59,6 +61,13 @@ internal class EventQueue(
     init {
         require(capacity in 1..EventLimits.MAX_CAPACITY) { "キューの件数は 1..${EventLimits.MAX_CAPACITY}（$capacity）" }
     }
+
+    // フィルターと並びの分。溜めたイベントの中身は、マシン全体で MachineConfig.maxPendingEventBytes まで（EventHub）
+    override val footprint: HostFootprint
+        get() = HostFootprint.counted(
+            ObjectQuota.EVENT_QUEUES,
+            EventLimits.MAX_FILTER_TYPES * (HostFootprint.OBJECT_BYTES + 2L * EventLimits.MAX_TYPE_BYTES) + 16L * capacity,
+        )
 
     private var events: ArrayDeque<KernelEvent>? = null
 

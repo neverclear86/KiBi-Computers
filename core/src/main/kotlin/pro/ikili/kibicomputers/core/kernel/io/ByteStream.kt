@@ -1,6 +1,8 @@
 package pro.ikili.kibicomputers.core.kernel.io
 
+import pro.ikili.kibicomputers.core.kernel.obj.HostFootprint
 import pro.ikili.kibicomputers.core.kernel.obj.KernelObject
+import pro.ikili.kibicomputers.core.kernel.obj.ObjectQuota
 import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
@@ -40,6 +42,8 @@ internal class ByteStream(val capacity: Int) : KernelObject() {
     init {
         require(capacity > 0) { "容量は 1 以上" }
     }
+
+    override val footprint: HostFootprint get() = HostFootprint.counted(ObjectQuota.PIPES, capacity.toLong())
 
     private var buffer: ByteArray? = null
     private var head = 0

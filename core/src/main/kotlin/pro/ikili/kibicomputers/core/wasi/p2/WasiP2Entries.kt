@@ -1,8 +1,11 @@
 package pro.ikili.kibicomputers.core.wasi.p2
 
 import pro.ikili.kibicomputers.core.kernel.obj.HandleEntry
+import pro.ikili.kibicomputers.core.kernel.obj.HostFootprint
+import pro.ikili.kibicomputers.core.kernel.obj.ObjectQuota
 import pro.ikili.kibicomputers.core.kernel.process.HostResourceEntry
 import pro.ikili.kibicomputers.core.kernel.vfs.Errno
+import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 
 // p2 のホストの resource の実体（#267。ADR 0267）。プロセスの `HostResourceTable` に rep で置く。
@@ -47,6 +50,8 @@ internal class StreamEntry(
     /** 巻き戻して待っている `splice`・`blocking-splice` の、入力から読んだバイト（#757。出力の stream だけ。待っていなければ `null`） */
     var pendingSplice: ByteArray? = null
 
+    // splice の途中のバイト（待つのは 1 プロセスに 1 つなので、同時に持つのは 1 項目だけ）
+    override val footprint: HostFootprint get() = HostFootprint.counted(ObjectQuota.HOST_RESOURCES, P2.MAX_IO.toLong())
     override val objectId: Int get() = handle?.objectId ?: 0
     override val label: String get() = if (input) "input-stream" else "output-stream"
 
@@ -66,6 +71,7 @@ internal class StreamEntry(
 internal class DescriptorEntry(val handle: HandleEntry, val flags: Int) : P2Entry() {
     override val objectId: Int get() = handle.objectId
     override val label: String get() = "descriptor"
+    override val footprint: HostFootprint get() = HostFootprint.counted(ObjectQuota.HOST_RESOURCES)
 
     override fun copyForSnapshot(): HostResourceEntry = DescriptorEntry(handle, flags).also { it.children = children }
 }
@@ -81,6 +87,9 @@ internal class DirectoryStreamEntry(override val objectId: Int) : P2Entry() {
 
     override val label: String get() = "directory-entry-stream"
 
+    // 名前は JVM で UTF-8 の 2 倍までになる
+    override val footprint: HostFootprint get() = HostFootprint.counted(ObjectQuota.HOST_RESOURCES, 2L * VfsPath.MAX_NAME_BYTES)
+
     override fun copyForSnapshot(): HostResourceEntry = DirectoryStreamEntry(objectId).also {
         it.last = last
         it.children = children
@@ -94,6 +103,8 @@ internal class DirectoryStreamEntry(override val objectId: Int) : P2Entry() {
  */
 internal class KernelEntry(val handle: HandleEntry, override val label: String) : P2Entry() {
     override val objectId: Int get() = handle.objectId
+
+    override val footprint: HostFootprint get() = HostFootprint.counted(ObjectQuota.HOST_RESOURCES)
 
     override fun copyForSnapshot(): HostResourceEntry = KernelEntry(handle, label).also { it.children = children }
 }
@@ -109,6 +120,7 @@ internal class KernelEntry(val handle: HandleEntry, override val label: String) 
 internal sealed class PollableEntry(val parent: Int) : P2Entry() {
     override val objectId: Int get() = 0
     override val label: String get() = "pollable"
+    override val footprint: HostFootprint get() = HostFootprint.counted(ObjectQuota.HOST_RESOURCES)
 
     class Deadline(val nanos: Long) : PollableEntry(0) {
         override fun copyForSnapshot(): HostResourceEntry = this
@@ -127,6 +139,7 @@ internal sealed class PollableEntry(val parent: Int) : P2Entry() {
 internal class ErrorEntry(val errno: Errno) : P2Entry() {
     override val objectId: Int get() = 0
     override val label: String get() = "error"
+    override val footprint: HostFootprint get() = HostFootprint.counted(ObjectQuota.HOST_RESOURCES)
 
     override fun copyForSnapshot(): HostResourceEntry = this
 }
@@ -134,6 +147,7 @@ internal class ErrorEntry(val errno: Errno) : P2Entry() {
 /** 中身のない resource（`terminal-input`・`terminal-output`・`network`）。[label] で種類を見分ける */
 internal class MarkerEntry(override val label: String) : P2Entry() {
     override val objectId: Int get() = 0
+    override val footprint: HostFootprint get() = HostFootprint.counted(ObjectQuota.HOST_RESOURCES)
 
     override fun copyForSnapshot(): HostResourceEntry = this
 }

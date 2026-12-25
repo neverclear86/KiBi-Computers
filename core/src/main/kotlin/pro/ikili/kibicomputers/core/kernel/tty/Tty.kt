@@ -4,7 +4,9 @@ import pro.ikili.kibicomputers.core.display.CharWidth
 import pro.ikili.kibicomputers.core.input.KeyboardText
 import pro.ikili.kibicomputers.core.kernel.io.ReadResult
 import pro.ikili.kibicomputers.core.kernel.io.WriteResult
+import pro.ikili.kibicomputers.core.kernel.obj.HostFootprint
 import pro.ikili.kibicomputers.core.kernel.obj.KernelObject
+import pro.ikili.kibicomputers.core.kernel.obj.ObjectQuota
 import pro.ikili.kibicomputers.core.persist.SnapshotFormatException
 import pro.ikili.kibicomputers.core.persist.snapshot.SnapshotReader
 import pro.ikili.kibicomputers.core.persist.snapshot.SnapshotWriter
@@ -39,6 +41,13 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
         require(inputCapacity >= 2) { "入力の上限は 2 以上" }
         require(outputCapacity >= 2) { "出力の上限は 2 以上" }
     }
+
+    // 入力の側は、読める入力・編集中の行・その桁の覚え・呼び戻す前の行がそれぞれ上限まで。区切りは 1 つ 4 バイトで、倍に伸びる
+    override val footprint: HostFootprint
+        get() = HostFootprint.counted(
+            ObjectQuota.CONSOLE,
+            (4L + 8) * inputCapacity + outputCapacity + ECHO_SLACK_BYTES + HISTORY_MAX_BYTES + (1L + 8) * PENDING_INPUT_BYTES,
+        )
 
     /** モード（既定は [TtyMode.COOKED]。[setMode] で変える） */
     var mode: TtyMode = TtyMode.COOKED

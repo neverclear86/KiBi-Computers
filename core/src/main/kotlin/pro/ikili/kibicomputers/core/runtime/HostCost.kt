@@ -4,7 +4,7 @@ package pro.ikili.kibicomputers.core.runtime
  * ホスト関数 1 回の費用の宣言（#1268）。登録に必ず要り、省ける形は置かない。
  *
  * 基本料金（[HostFuel.CALL]）は、どの作り方でも入る（テスト専用の [exactForTest] を除く）。引数だけで決まらない量（iovec の合計・
- * ファイルの大きさ・件数）は、関数の本体が [HostWork] に足す。今の決まりは `docs/design/stage1-basic-os.md` の 3.8
+ * ファイルの大きさ・件数）は、関数の本体が [HostWork] に足す。今の決まりは `docs/design/resources.md`
  */
 internal class HostCost private constructor(private val base: Long, private val extra: (LongArray) -> Long) {
     /** core の引数 [args] で呼んだときの燃料（基本料金を含む） */

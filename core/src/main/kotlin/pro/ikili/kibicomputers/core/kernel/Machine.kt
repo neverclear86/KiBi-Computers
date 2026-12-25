@@ -39,6 +39,7 @@ import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
 import pro.ikili.kibicomputers.core.kernel.process.KillResult
 import pro.ikili.kibicomputers.core.kernel.process.KillSignal
 import pro.ikili.kibicomputers.core.kernel.process.PendingExec
+import pro.ikili.kibicomputers.core.kernel.process.HostResourceTable
 import pro.ikili.kibicomputers.core.kernel.process.Process
 import pro.ikili.kibicomputers.core.kernel.process.ProcessArgs
 import pro.ikili.kibicomputers.core.kernel.process.ProcessDriver
@@ -2706,6 +2707,7 @@ public class Machine private constructor(
         if (countTowardLimit) {
             // fd 表と p2 のハンドル（ホストの resource の表）の両方を数える（#685。p2 の `start` で上限を素通りさせない）
             var open = process.handles.entries().values.count { kernel.objects[it.objectId] is PendingDeviceCall }
+            payHostResourceVisitLocked(process)
             process.hostResources.forEach { _, e -> if (e.objectId != 0 && kernel.objects[e.objectId] is PendingDeviceCall) open++ }
             if (open >= DeviceLimits.MAX_PENDING_CALLS) {
                 fsError(Errno.AGAIN, "待たずに積んだデバイスの呼び出しは ${DeviceLimits.MAX_PENDING_CALLS} 個まで")
@@ -2714,6 +2716,14 @@ public class Machine private constructor(
         val obj = PendingDeviceCall(state)
         val slot = (place ?: FdPlacement(process, kernel.objects, wakeSink)).openLocked(kernel.objects, wakeSink, obj, HandleRights.READ)
         return slot to obj
+    }
+
+    /**
+     * [process] のホストの resource の表を全部見る分を、そのプロセスのホストの仕事の燃料に足す（#1290。項目がなければ 0）。
+     * ホスト関数の中で、そのプロセスのスレッドから、カーネルロックの中で呼ぶ（払うのは関数の出口）
+     */
+    internal fun payHostResourceVisitLocked(process: Process) {
+        runtimes[process.pid]?.hostWork?.add(process.hostResources.size * HostResourceTable.VISIT_FUEL)
     }
 
     /**

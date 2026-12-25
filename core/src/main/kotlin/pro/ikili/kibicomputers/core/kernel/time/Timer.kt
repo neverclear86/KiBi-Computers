@@ -1,6 +1,8 @@
 package pro.ikili.kibicomputers.core.kernel.time
 
+import pro.ikili.kibicomputers.core.kernel.obj.HostFootprint
 import pro.ikili.kibicomputers.core.kernel.obj.KernelObject
+import pro.ikili.kibicomputers.core.kernel.obj.ObjectQuota
 import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
@@ -35,6 +37,8 @@ internal class Timer(
     /** イベントに入れる値（プログラムがタイマーを見分けるため） */
     val eventTag: Long = 0,
 ) : KernelObject() {
+    override val footprint: HostFootprint get() = HostFootprint.counted(ObjectQuota.HANDLES)
+
     /** 期限を待っているか */
     var armed: Boolean = false
         private set
