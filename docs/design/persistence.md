@@ -151,7 +151,7 @@
 | S04×E01 | 順番待ちから外し（`cancelRestore`）、印を下ろして OFF。NBT は前の世代と `PoweredOn` 真のまま、次の読み込みで戻す | — | しない（マシンなし） | `ServerMachines.cancelRestore`、`ComputerCase.chunkUnloaded` |
 | S05×E01, S06×E01, S07×E01 | 取り出さない（`isRestoring`）。外すと `close` → `stopLocked` が復元を取り消す（S05 は CANCELLED、S06 は配るときに CANCELLED、S07 は RESTORED の知らせが届いても今のマシンでないので何もしない）。NBT は前の世代のまま | — | しない | `ServerMachines.saveForUnload`、`Machine.stopLocked` |
 | S08×E01 | Q を立てて待つ（`isSettlingForSave` が真。予算 `unloadWaitBudgetMillis`）。起動が終われば S09 の行。終わらなければ `KILL_TRANSIENT` で写し、理由 `BOOTING`（次は冷えた起動） | — | `KILL_TRANSIENT` → `Captured`（`BOOTING`） | `ServerMachines.saveForUnload`・`anySettling`、`Machine.captureCopyAttempt` |
-| S09×E01 | Q を立て、TRANSIENT なら予算まで待ち、`KILL_TRANSIENT` で写す（TRANSIENT・UNSAVEABLE のプロセスは写しの中で殺し、`KILLED` 節に書く。ADR 0086）。予約の世代を NBT に載せて `isUnsaved`。外して OFF | —（真のまま） | `KILL_TRANSIENT` → `Captured` | `ServerMachines.saveForUnload`、`MachineResidence.captureAndSubmit`・`adoptPendingSave` |
+| S09×E01 | Q を立て、TRANSIENT なら予算まで待ち、`KILL_TRANSIENT` で写す（TRANSIENT・UNSAVEABLE のプロセスは写しの中で殺し、`KILLED` 節に書く。ADR 0086）。予約の世代を NBT に載せて `isUnsaved`。外して OFF | —（真のまま） | `KILL_TRANSIENT` → `Captured` | `ServerMachines.saveForUnload`、`MachineResidence.captureAndSubmitAttempt`・`adoptPendingSave` |
 | S10×E01 | `rebootRequested` だけなら待つ。`rebootNotified`（遅らせている間を含む）なら待たない。写しの理由は `REBOOT_PENDING`（次は冷えた起動） | — | `KILL_TRANSIENT` → `Captured`（`REBOOT_PENDING`） | 同上、`Machine.isSettlingForSave` |
 | S11×E01 | 写す前に知らせを待たずにそろえる: 外して OFF（`quiet`。`setChanged` を呼ばずチャンクに `isUnsaved`） | 偽 | しない | `ServerMachines.settleStopped`、`ComputerCase.settleStoppedMachine` |
 | S12×E01 | 同じくそろえる: 原因を出し（`MachineSlot.reportCrash`）、外して ERROR（CRASHED） | 偽 | しない（`Declined`） | 同上 |
@@ -703,7 +703,8 @@ E22 の理由を、答えが分かれる所で枝に割る。「前の世代」�
 | #1283 | なし（この表を期待値に引き、差の列を既知の差に載せる） | なし |
 | #1284 | V04・V06・V07・V09・V10、X01・X02・X05・X10・X11・X13 | なし |
 | #1285 | モジュールを書く時機、総量と空きの上限で新しい世代を断る | なし |
-| #1287・#1288・#1313 | なし（置き場所と写し方だけ） | なし |
+| #1287 | 世代の印と、E26 の「読み込まれていない台」は、ブロックエンティティの種類を見ず、その座標の `MachineId` のタグで判定する（ほかは置き場所と写し方だけ） | なし |
+| #1288・#1313 | なし（置き場所と写し方だけ） | なし |
 | #1311・#1314 | 自動保存の古さの上限、時間切れの引き渡し | なし |
 | #1312 | C05・C12〜C14、V10・V11、X01・X02・X10（消す仕事の失敗）、X06・X12・X15・X17・X20・X22・X24・X27 | なし |
 | #1315 | C03・C11 の電源、C06・C09 の予約の世代 | なし |
