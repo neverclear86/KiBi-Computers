@@ -13,7 +13,6 @@ import net.minecraft.server.level.ServerLevel
 import net.minecraft.server.level.ServerPlayer
 import net.minecraft.world.level.ChunkPos
 import net.minecraft.world.level.Level
-import net.minecraft.world.level.block.entity.BlockEntityType
 import net.minecraft.world.level.chunk.LevelChunk
 import net.minecraft.world.level.storage.LevelResource
 import net.neoforged.neoforge.common.NeoForge
@@ -46,6 +45,7 @@ import pro.ikili.kibicomputers.core.persist.FileModuleStore
 import pro.ikili.kibicomputers.core.persist.MachineIdentity
 import pro.ikili.kibicomputers.core.persist.MachineIdentityLimits
 import pro.ikili.kibicomputers.core.persist.MachineOwner
+import pro.ikili.kibicomputers.core.persist.MachineResidence
 import pro.ikili.kibicomputers.core.persist.MachineSaveConfig
 import pro.ikili.kibicomputers.core.persist.ModuleStore
 import pro.ikili.kibicomputers.core.persist.MachineSaveStore
@@ -59,7 +59,6 @@ import pro.ikili.kibicomputers.core.util.CanonicalUuid
 import pro.ikili.kibicomputers.neoforge.computer.CaseAccess
 import pro.ikili.kibicomputers.neoforge.computer.CaseBlockEntity
 import pro.ikili.kibicomputers.neoforge.config.KiBiConfigs
-import pro.ikili.kibicomputers.neoforge.registry.KiBiBlocks
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.UUID
@@ -539,7 +538,7 @@ object ServerMachines {
     /** 復元の順番待ちの台数（テスト用） */
     internal val pendingRestores: Int get() = restoreQueue.size
 
-    /** 復元を始めた（[CaseBlockEntity.startRestore]）。数え口に入れる */
+    /** 復元を始めた（[MachineResidence.startRestore]）。数え口に入れる */
     internal fun recordRestoreStart(fromSave: Boolean) {
         if (fromSave) Stats.restoresFromSave++ else Stats.restoresColdStart++
     }
@@ -773,7 +772,7 @@ object ServerMachines {
             .sortedBy { it.value.submittedAtNanos }
             .take(limit)
             .map { (pending, info) ->
-                OutstandingSave(pending.identity, (pending.tag as? CaseBlockEntity)?.blockPos, info.submittedAtNanos, info.submittedAtTick)
+                OutstandingSave(pending.identity, (pending.tag as? MachineResidence)?.case?.blockPos, info.submittedAtNanos, info.submittedAtTick)
             }
             .toList()
 
@@ -783,7 +782,7 @@ object ServerMachines {
         if (submitted.retried) Stats.deltaRetries++
         if (Stats.recordSaves) {
             submitOf[submitted.pending] = SubmitInfo(
-                submitted.captureNanos, Stats.window, System.nanoTime(), (submitted.pending.tag as? CaseBlockEntity)?.level?.server?.tickCount ?: -1,
+                submitted.captureNanos, Stats.window, System.nanoTime(), (submitted.pending.tag as? MachineResidence)?.case?.level?.server?.tickCount ?: -1,
             )
             Stats.windowSubmits++
         }
@@ -794,7 +793,7 @@ object ServerMachines {
 
     /**
      * 書き込みのスレッドで終わった書き込みを受け取り、ケースに返す（メインスレッド。毎 tick の始めと [drainSaves]）。
-     * ケースが世代を採ったら（[CaseBlockEntity.onSaveCompleted]）`setChanged` し、FULL でなくなったチャンクなら `setUnsaved(true)` を付ける。
+     * ケースが世代を採ったら（[MachineResidence.onSaveCompleted]）チャンクに未保存の印を付ける（[CaseBlockEntity.Host.markUnsaved]）。
      * 消えたケースへの完了は数えるだけ。[Stats.recordSaves] の間は、今の区間に予約した完了だけを数え口に入れる（#614。
      * ケースへは、区間によらずすべての完了を返す）
      */
@@ -802,26 +801,18 @@ object ServerMachines {
         val store = WorldMachineSaves.current ?: return
         for (completion in store.pollCompleted()) {
             Stats.completionsReceived++
-            val be = completion.pending.tag as? CaseBlockEntity
+            val residence = completion.pending.tag as? MachineResidence
             val info = submitOf.remove(completion.pending)
             val result = completion.result
             if (Stats.recordSaves && (info == null || info.window != Stats.window)) {
                 Stats.staleCompletions++
             } else {
                 if (Stats.recordSaves) Stats.windowCompletions++
-                if (result != null) Stats.recordSave(be?.blockPos ?: BlockPos.ZERO, info?.captureNanos ?: 0L, result) else Stats.saveFailures++
+                if (result != null) Stats.recordSave(residence?.case?.blockPos ?: BlockPos.ZERO, info?.captureNanos ?: 0L, result) else Stats.saveFailures++
             }
-            if (be == null) continue
-            val adopted = be.onSaveCompleted(completion)
-            if (be.isRemoved) {
-                Stats.completionsForGone++
-                continue
-            }
-            if (adopted) {
-                markChunkUnsaved(be)
-                // FULL でなくなったときのチャンク（#545。規則 5）。markChunkUnsaved が FULL でないチャンクにも付けるが、ここは前からの印として残す
-                be.demotedChunk?.let(::markDemotedChunkUnsaved)
-            }
+            if (residence == null) continue
+            residence.onSaveCompleted(completion)
+            if (residence.host.isGone) Stats.completionsForGone++
         }
     }
 
@@ -832,8 +823,7 @@ object ServerMachines {
     internal fun processDeferredClaims() {
         val store = WorldMachineSaves.current ?: return
         for (deferred in store.pollDeferredClaims()) {
-            val be = deferred.key as? CaseBlockEntity ?: continue
-            be.onDeferredClaim(deferred.claim)
+            (deferred.key as? MachineResidence)?.onDeferredClaim(deferred.claim)
         }
     }
 
@@ -1146,7 +1136,8 @@ object ServerMachines {
     }
 
     /**
-     * チャンクの NBT [data]（`ChunkSerializer.write` の結果）の `block_entities` のうち、ケースのタグの世代を記録する。
+     * チャンクの NBT [data]（`ChunkSerializer.write` の結果）の `block_entities` のうち、マシンの ID のタグの世代を記録する
+     * （ブロックエンティティの種類は見ない。#1287）。
      * タグの座標（`x`・`y`・`z`）と [dimension] を持ち主の照合に使う（ブロックエンティティのインスタンスは見ない。
      * タグに入った値だけがディスクに行く値）。持ち主でない位置のタグは debug でログに残して無視する
      *
@@ -1156,11 +1147,9 @@ object ServerMachines {
         val store = WorldMachineSaves.current ?: return 0
         val list = data.getList("block_entities", Tag.TAG_COMPOUND.toInt())
         if (list.isEmpty()) return 0
-        val caseId = BlockEntityType.getKey(KiBiBlocks.CASE_BLOCK_ENTITY.get())?.toString() ?: return 0
         var marked = 0
         for (i in 0 until list.size) {
             val tag = list.getCompound(i)
-            if (tag.getString("id") != caseId) continue
             if (!tag.contains(CaseBlockEntity.MACHINE_ID_TAG, Tag.TAG_STRING.toInt())) continue
             if (!tag.contains(CaseBlockEntity.SAVE_GENERATION_TAG, Tag.TAG_LONG.toInt())) continue
             if (!tag.contains("x", Tag.TAG_INT.toInt()) || !tag.contains("y", Tag.TAG_INT.toInt()) || !tag.contains("z", Tag.TAG_INT.toInt())) continue

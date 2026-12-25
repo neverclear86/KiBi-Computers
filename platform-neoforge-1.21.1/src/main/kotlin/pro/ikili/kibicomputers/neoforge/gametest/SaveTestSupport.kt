@@ -298,7 +298,7 @@ internal fun claimDecideDiagnostics(
     wait: WallClockWait,
     cases: List<CaseBlockEntity>,
     helper: GameTestHelper? = null,
-) = "waited $wait; deferred in store=${cases.map { store.isClaimDeferred(it) }}, waitingClaims=${store.waitingClaims}, " +
+) = "waited $wait; deferred in store=${cases.map { store.isClaimDeferred(it.residence) }}, waitingClaims=${store.waitingClaims}, " +
     "sideOwnerReadRequests=${store.sideOwnerReadRequests}, sideOwnerReadRetries=${store.sideOwnerReadRetries}, " +
     "writerOwnerReadRequests=${store.writerOwnerReadRequests}, deferredClaimTimeouts=${store.deferredClaimTimeouts}, " +
     "claimWaitMillis=${store.claimWaitMillis}" + (helper?.let { ", tick=${it.tick}" } ?: "")
