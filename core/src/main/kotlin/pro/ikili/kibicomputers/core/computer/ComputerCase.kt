@@ -94,7 +94,7 @@ public enum class ComputerError {
  * @property tier ケースのティア
  * @param events マシンからの通知（状態、コンソールの出力、起動の失敗、再起動）をそのまま受け取る相手。
  *   ケース自身の処理（CRASHED・起動の失敗でエラーにする、ゲストが止めたら外す）の後に呼ぶ。`null` なら渡さない（再起動の求めは、既定どおり前回の設定で起動し直す）
- * @param newRunStarting 前の走りを捨てて、新しい走りを始める直前に呼ぶ（#1284。接続層が、保存した世代を消す仕事を入れる）。呼ぶのは、
+ * @param newRunStarting 前の走りを捨てて、新しい走りを始める直前に呼ぶ（#1284。[pro.ikili.kibicomputers.core.persist.MachineResidence.discardPreviousRun] が、保存した世代を消す仕事を入れる）。呼ぶのは、
  *   電源を入れてマシンを作った後（[turnOn]）、ゲストの再起動で起動し直す前、前の世代を全部捨てると決めた冷えた起動の前だけ。
  *   混雑・RAM・I/O・版の違いなど、ほかの理由の冷えた起動では呼ばない（前の世代に戻れるように残す）
  */

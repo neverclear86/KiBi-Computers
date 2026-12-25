@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import pro.ikili.kibicomputers.core.kernel.process.StackHeadroom
+import pro.ikili.kibicomputers.core.kernel.vfs.sweepToWindow
 import pro.ikili.kibicomputers.core.runtime.endive.WrittenPagesMemory
 import pro.ikili.kibicomputers.core.testing.STACK_CHECK_SLACK_FRAMES
 import run.endive.wasm.types.MemoryLimits
@@ -28,6 +29,9 @@ import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
  *
  * ホストの関数の本体から入る道（[hostBody]）は、包みの確かめ（[StackHeadroom.HOST_CALL_FRAMES]）が通った後、本体が深くなってから確保に入る。
  * 包みの確かめを通ったのに本体の途中で断られる深さがあること（ADR 0043）と、その深さでも勘定がずれないことを確かめる。
+ *
+ * 掃引の途中で JIT がフレームの大きさを変えると、掃引が窓（断られる深さ）の手前で打ち切られうるので、窓に届かなかった掃引は確かめたと
+ * 数えずにやり直す（[sweepToWindow]。#1408）。
  *
  * ここは勘定の組だけを直接組み、Kotlin の再帰から呼ぶ（深さごとに、確かめが通らない深さで必ず断られることまで見るため）。
  * カーネルのプロセス（`ProcessRunner`・`ctx.hostFunction` の包み・`finishLocked`）と本物の Endive（ROM の区画の写し、`commitRange`、
@@ -75,7 +79,7 @@ class MemoryAccountStackExhaustionTest {
         var reservedPages = 0
     }
 
-    private class Run(val op: Op, val hostBody: Boolean, val pool: Array<Fixture>) {
+    private class Run(val op: Op, val hostBody: Boolean, val pool: Array<Fixture>, val overflowBodyAfter: Int) {
         var next = 0
     }
 
@@ -92,7 +96,17 @@ class MemoryAccountStackExhaustionTest {
         if (run.next < run.pool.size && lacks(WINDOW_FRAMES)) {
             if (run.hostBody) {
                 // ホストの関数の包み: 確かめが通らなければ、本体に入らずにプロセスが終わる（確保は呼ばれない）
-                if (!lacks(StackHeadroom.HOST_CALL_FRAMES)) body(run, run.pool[run.next++], BODY_FRAMES)
+                if (!lacks(StackHeadroom.HOST_CALL_FRAMES)) {
+                    val f = run.pool[run.next++]
+                    // 掃引の打ち切りを作るとき（overflowBodyAfter を指定したとき）は、その数の組までは本体で深くせずに確保し（窓の浅い側なので、
+                    // フレームの大きさにかかわらず通る）、超えたら本体の再帰が尽きるまで深くする
+                    val depth = when {
+                        run.overflowBodyAfter == Int.MAX_VALUE -> BODY_FRAMES
+                        run.next > run.overflowBodyAfter -> Int.MAX_VALUE
+                        else -> 0
+                    }
+                    body(run, f, depth)
+                }
             } else {
                 operate(run, run.pool[run.next++])
             }
@@ -132,6 +146,9 @@ class MemoryAccountStackExhaustionTest {
         val completed = used.count { it.status == COMPLETED }
         val refused = used.count { it.status == REFUSED }
 
+        /** 確保に着く前に尽きた（組を取ったが呼んでいない）深さがある。掃引はそこで打ち切られている */
+        val truncated = used.any { it.status == NOT_RUN }
+
         /** 確保の前後で余裕を引いた確かめが通らなかった（フレームが変わっていない）深さの数と、そのうち確保が断られなかった深さ */
         val lacking = used.filter { it.lackedBefore && it.lackedAfter }
         val lackingButCompleted = lacking.count { it.status != REFUSED }
@@ -141,9 +158,9 @@ class MemoryAccountStackExhaustionTest {
         val excludedButCompleted = excluded.count { it.status != REFUSED }
     }
 
-    private fun sweep(op: Op, hostBody: Boolean): Result = timeout(Duration.ofSeconds(120)) {
+    private fun sweep(op: Op, hostBody: Boolean, overflowBodyAfter: Int = Int.MAX_VALUE): Result = timeout(Duration.ofSeconds(120)) {
         val pool = Array(POOL_SIZE) { Fixture(op) }
-        val run = Run(op, hostBody, pool)
+        val run = Run(op, hostBody, pool, overflowBodyAfter)
         val failure = AtomicReference<Throwable>()
         val thread = Thread(null, {
             try {
@@ -185,14 +202,35 @@ class MemoryAccountStackExhaustionTest {
     }
 
     private fun check(op: Op) {
-        val r = sweep(op, hostBody = false)
-        assertEquals(emptyList<String>(), r.drifts, "勘定がずれた")
-        // 試験が底をまたいでいること（どちらかが 0 だと、確かめられていない）
-        assertTrue(r.completed > 0, "確保が通った深さがない（試験の窓が底から遠い）")
-        assertTrue(r.refused > 0, "確保が断られた深さがない（試験の窓が底まで届かない）")
-        assertTrue(r.lacking.isNotEmpty(), "確かめが通らない深さがない（試験の窓が底まで届かない）")
-        // 入口の確かめがあるなら、通らない深さでは必ず断られる（なければ、通って数える）
-        assertEquals(0, r.lackingButCompleted, "確かめが通らない深さで、確保が数えられた（入口の確かめがない）")
+        sweepToWindow("$op", {
+            val r = sweep(op, hostBody = false)
+            assertEquals(emptyList<String>(), r.drifts, "勘定がずれた")
+            // 入口の確かめがあるなら、通らない深さでは必ず断られる（なければ、通って数える）
+            assertEquals(0, r.lackingButCompleted, "確かめが通らない深さで、確保が数えられた（入口の確かめがない）")
+            r
+        }, { r ->
+            // 試験が底をまたいでいること（どちらかが 0 だと、確かめられていない）
+            when {
+                r.completed == 0 -> "確保が通った深さがない（試験の窓が底から遠い）"
+                r.refused == 0 -> "確保が断られた深さがない（試験の窓が底まで届かない）"
+                r.lacking.isEmpty() -> "確かめが通らない深さがない（試験の窓が底まで届かない）"
+                else -> null
+            }
+        })
+    }
+
+    /** ホストの関数の本体から入る掃引を 1 回行い、ずれがないことを確かめる */
+    private fun sweepBody(op: Op, overflowBodyAfter: Int = Int.MAX_VALUE): Result {
+        val r = sweep(op, hostBody = true, overflowBodyAfter)
+        assertEquals(emptyList<String>(), r.drifts, "$op: 勘定がずれた")
+        return r
+    }
+
+    /** 本体からの掃引が、窓（包みを通った後の本体で確保が断られる深さ）に届かなかった理由。届いたら `null` */
+    private fun missedBodyWindow(r: Result): String? = when {
+        r.completed == 0 -> "本体からの確保が通った深さがない"
+        r.refused == 0 -> "包みを通った後に、本体からの確保が断られた深さがない（本体の途中で尽きる窓が確かめられていない）"
+        else -> null
     }
 
     @Test
@@ -219,11 +257,27 @@ class MemoryAccountStackExhaustionTest {
     @Test
     fun `ホストの関数の本体から入る確保が、包みの確かめを通った後に断られても、勘定はずれない`() {
         for (op in listOf(Op.WRITE, Op.RESERVE_BYTES)) {
-            val r = sweep(op, hostBody = true)
-            assertEquals(emptyList<String>(), r.drifts, "$op: 勘定がずれた")
-            assertTrue(r.completed > 0, "$op: 本体からの確保が通った深さがない")
-            assertTrue(r.refused > 0, "$op: 包みを通った後に、本体からの確保が断られた深さがない（本体の途中で尽きる窓が確かめられていない）")
+            sweepToWindow("$op（ホストの関数の本体）", { sweepBody(op) }, ::missedBodyWindow)
         }
+    }
+
+    /**
+     * #1399 の形を作って、打ち切られた掃引を「確かめた」と数えないことを確かめる（#1408）: 掃引の途中で本体の再帰のフレームが大きくなった
+     * 代わりに、1 回目の掃引だけ、9 個目の組から本体の再帰が尽きるまで深くする。通った深さはあるのに断られた深さが 0 のまま打ち切られ、
+     * やり直した掃引が窓に届く。
+     *
+     * 1 回目はやり直せないので、8 個目の組までは本体で深くしない。本体の段数を残すと、「通った深さがあり、断られた深さがない」形に
+     * なるかが、本体のフレームの大きさに頼る（形 F）
+     */
+    @Test
+    fun `本体の再帰の途中で打ち切られた掃引は、窓に届いたと数えずにやり直す`() {
+        val results = ArrayList<Result>()
+        sweepToWindow("WRITE（本体の再帰で打ち切る）", {
+            sweepBody(Op.WRITE, overflowBodyAfter = if (results.isEmpty()) 8 else Int.MAX_VALUE).also { results += it }
+        }, ::missedBodyWindow, {})
+        val first = results.first()
+        assertTrue(first.truncated && first.completed > 0 && first.refused == 0, "1 回目が打ち切られた形でない")
+        assertTrue(results.size >= 2, "打ち切られた掃引を、確かめたと数えた")
     }
 
     private companion object {

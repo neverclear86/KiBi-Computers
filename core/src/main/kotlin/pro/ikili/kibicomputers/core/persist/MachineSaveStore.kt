@@ -822,7 +822,7 @@ public class MachineSaveStore @JvmOverloads constructor(
      * 同じ ID に待ちがあれば、後ろに並ぶ（確定は ID ごとに来た順）。同じ [key] の待ちがあれば、取り消してから出し直す。
      * 待っている間は索引に入れず、`owner.bin` も書かない。待ちを取り消すときは [cancelDeferredClaim]
      *
-     * @param key 待ちの鍵（呼び手のブロックエンティティなど。参照で比べる）
+     * @param key 待ちの鍵（[MachineResidence]。参照で比べる）
      * @return 決まった結果。待ちにしたら `null`
      */
     public fun claimOrDefer(rawId: String?, rawGeneration: Long, rawEpoch: Long, self: MachineOwner, key: Any): Claim? {

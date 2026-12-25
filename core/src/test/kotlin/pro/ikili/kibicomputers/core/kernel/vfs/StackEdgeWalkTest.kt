@@ -163,6 +163,38 @@ class StackEdgeWalkTest {
         assertThrows(IllegalStateException::class.java) { model.walk() }
     }
 
+    // ---- sweepToWindow（深さを 1 段ずつ深くする掃引のやり直し。#1408） ----
+
+    @Test
+    fun `sweepToWindowは、窓に届かなかった掃引を捨てて、届いた掃引の結果を返す`() {
+        var sweeps = 0
+        val log = ArrayList<String>()
+        val result = sweepToWindow("model", { ++sweeps }, { if (it < 3) "届かない" else null }, { log += it })
+
+        assertEquals(3, result)
+        assertEquals(3, sweeps)
+        assertEquals(2, log.size, "届かなかった回を出していない: $log")
+    }
+
+    @Test
+    fun `sweepToWindowは、やり直しを使い切ったら、窓に届かなかったと落とす`() {
+        var sweeps = 0
+        val e = assertThrows(AssertionError::class.java) { sweepToWindow("model", { ++sweeps }, { "理由$sweeps" }, {}) }
+
+        assertEquals(EDGE_RETRIES + 1, sweeps)
+        assertTrue(e.message!!.contains("窓に届かなかった") && e.message!!.contains("理由$sweeps"), e.message)
+    }
+
+    @Test
+    fun `sweepToWindowは、掃引の中の確かめの失敗をやり直さない`() {
+        var sweeps = 0
+        assertThrows(IllegalStateException::class.java) {
+            sweepToWindow<Int>("model", { sweeps++; error("勘定がずれた") }, { null }, {})
+        }
+
+        assertEquals(1, sweeps)
+    }
+
     private companion object {
         const val WIDTH = 300
     }
