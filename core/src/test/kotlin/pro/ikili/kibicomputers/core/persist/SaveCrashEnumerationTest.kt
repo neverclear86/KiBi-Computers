@@ -10,6 +10,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
 import pro.ikili.kibicomputers.core.testing.KnownDifferences
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.UUID
@@ -192,27 +193,23 @@ class SaveCrashEnumerationTest {
     }
 
     /**
-     * 設計レビューの再現（G061 の 5 つの場面と、G070 の入れ直し）が、手で組み立てなくても列挙の結果に入っている。
-     * 直した PR（#1284）は、[KNOWN] の行と一緒に、ここの期待する結果を直す
+     * 設計レビューの再現（G061 の 5 つの場面と、G070 の入れ直し）を通る列が、直した後（#1284）の結果で列挙に入っている。
+     * 期待どおりなら破った不変条件に出ないので、その場面を本当に通ったことをここで確かめる
      */
     private fun assertScenesFound(run: Enumeration) {
+        fun RestoreCheck.fellBack() = restored && selected!! < g && violations.isEmpty()
         val scenes = mapOf(
-            "予約だけNBTに載せて落ちると、捨てた時間線の世代を戻す" to run.any("→ アンロードの予約だけ", crashed = true) {
-                it.restored && it.selected == it.g && it.cell(Invariant.NO_DISCARDED) == "V04"
-            },
-            "対照: 残りがなければ、直下の世代に戻す" to run.any("→ アンロードの予約だけ", crashed = true) {
-                it.restored && it.selected!! < it.g && it.violations.isEmpty()
-            },
-            "書き込みの失敗だけでも、同じサーバーの読み込み直しで捨てた世代を戻す" to run.any("→ 書き込みの失敗と読み直し", crashed = false) {
-                it.restored && it.cell(Invariant.NO_DISCARDED) == "V04"
-            },
-            "書けた世代があるのに、捨てた差分の基準が合わずに冷えた起動になる" to run.any("→ 書いてからアンロードの予約", crashed = true) {
-                !it.restored && it.selected == it.g && it.selectedIsDelta && it.cell(Invariant.NO_NEEDLESS_COLD_BOOT) == "V09"
-            },
-            "書けた世代より、捨てた時間線の全体の世代を選ぶ" to run.any("→ 書いてからアンロードの予約", crashed = true) {
-                it.restored && it.selected == it.g && !it.selectedIsDelta && it.cell(Invariant.NO_DISCARDED) == "V04"
-            },
-            "入れ直した後に落ちると、入れ直す前の走りに戻る" to run.any("入れ直し", crashed = true) { it.cell(Invariant.NO_DISCARDED) == "X01" },
+            "予約だけNBTに載せて落ちると、直下の世代に戻す" to run.any("→ アンロードの予約だけ", crashed = true) { it.fellBack() },
+            "書き込みの失敗の後の、同じサーバーの読み込み直しでも、直下の世代に戻す" to
+                run.any("→ 書き込みの失敗と読み直し", crashed = false) { it.fellBack() },
+            "書けた世代の次を予約だけして落ちると、書けた世代に戻す" to
+                run.any("→ 書いてからアンロードの予約", crashed = true) { it.fellBack() && it.selected == it.g - 1 },
+            "混雑で冷えた起動になった後に落ちても、前の世代に戻れる" to
+                run.any("→ 混雑で冷えた起動の後にアンロードの予約", crashed = true) { it.fellBack() },
+            "入れ直した直後、消す仕事の前に落ちると、入れ直す前の走りに戻る（許す窓）" to
+                run.any("入れ直し", crashed = true) { it.cell(Invariant.NO_DISCARDED) == WINDOW_CELL },
+            "入れ直して、消す仕事が済んだ後に落ちると、冷えた起動になる" to
+                run.any("入れ直し", crashed = true) { !it.restored && it.selected == null && it.g > 0 && it.violations.isEmpty() },
         )
         assertEquals(emptySet<String>(), scenes.filterValues { !it }.keys, "列挙が見つけなかった場面")
     }
@@ -233,6 +230,19 @@ class SaveCrashEnumerationTest {
             .run(pick(FIRST, "自動保存"), pick(SECOND, "自動保存をNBTに載せる"))
         assertTrue(run.any("→ 自動保存をNBTに載せる", crashed = true) { it.cell(Invariant.REFERENCES_EXIST) == "V09" }) { "${run.failures}" }
         assertThrows<AssertionError> { KNOWN.assertMatches(run.failures) }
+    }
+
+    @Test
+    fun `わざと壊す - 前の走りの世代を消さないと落ちる`() {
+        val run = Enumeration(memory()) { store, _ ->
+            val hook = store.changeHook!!
+            store.changeHook = StoreChangeHook { change, path ->
+                if (change == StoreChange.DELETE) throw IOException("Permission denied")
+                hook.beforeChange(change, path)
+            }
+        }.run(pick(FIRST, "入れ直し"), emptyList())
+        assertTrue(run.any("入れ直し", crashed = true) { it.cell(Invariant.NO_DISCARDED) == "X01" }) { "${run.failures}" }
+        assertTrue(run.any("入れ直し", crashed = true) { it.cell(Invariant.NO_NEEDLESS_COLD_BOOT) == "X27" }) { "${run.failures}" }
     }
 
     @Test
@@ -332,38 +342,10 @@ class SaveCrashEnumerationTest {
         private val KNOWN = KnownDifferences {
             val back = "捨てた世代に戻した"
             differAt(
-                "Gより大きい世代を消さず、番号を使い回した予約がそれを指す", 1284,
+                "許す（persistence.md の「名前を付ける道」）。前の世代を消す仕事の前に落ちた", null,
                 rows(
-                    Invariant.NO_DISCARDED, back, crashed = true, listOf("V04", "V06", "V07"),
-                    "→ アンロードの予約だけ", "→ 入れ直してアンロードの予約", "→ 混雑で冷えた起動の後にアンロードの予約", "→ 書き込みの失敗と読み直し",
-                ) + rows(Invariant.NO_DISCARDED, back, crashed = false, listOf("V04", "V06", "V07"), "→ 書き込みの失敗と読み直し") +
-                    rows(
-                        Invariant.NO_DISCARDED, back, crashed = true, listOf("V04"),
-                        "→ 書いてからアンロードの予約", "→ 列挙の失敗で冷えた起動の後にアンロードの予約",
-                    ),
-            )
-            differAt(
-                "壊れた世代から前へ進まない（捨てた差分の世代を選び、基準が今の走りのものに変わっている）", 1284,
-                rows(Invariant.NO_NEEDLESS_COLD_BOOT, "冷えた起動にした（UNREADABLE）", crashed = true, listOf("V09"), "→ 書いてからアンロードの予約") +
-                    rows(Invariant.REFERENCES_EXIST, "差分の基準が合わない", crashed = true, listOf("V09"), "→ 書いてからアンロードの予約"),
-            )
-            differAt(
-                "ディレクトリの削除は名前の順なので、9 の後に 10 が残り、差分の基準だけがなくなる（前へ進めば選ばない）", 1284,
-                rows(Invariant.REFERENCES_EXIST, "差分の基準がない", crashed = true, listOf("V09"), "世代の桁の境目"),
-            )
-            differAt(
-                "新しい走りを始めても、前の走りの世代を消さない", 1284,
-                rows(Invariant.NO_DISCARDED, back, crashed = true, listOf("X01"), "入れ直し", "掃除", "→ 入れ直してアンロードの予約") +
-                    rows(Invariant.NO_DISCARDED, back, crashed = true, listOf("X02"), "再起動") +
-                    rows(
-                        Invariant.NO_DISCARDED, back, crashed = true, listOf("X10"),
-                        "再起動を求めてアンロード", "再起動を求めてFULLでなくなる", "→ 書き込みの失敗と読み直し",
-                    ),
-            )
-            differAt(
-                "許す（persistence.md の「名前を付ける道」）。前の世代を消す仕事の前に落ちた。#1284 の後もこれだけが残る", null,
-                rows(
-                    Invariant.NO_DISCARDED, back, crashed = true, listOf(WINDOW_CELL), "入れ直し", "再起動", "掃除", "→ 入れ直してアンロードの予約",
+                    Invariant.NO_DISCARDED, back, crashed = true, listOf(WINDOW_CELL),
+                    "入れ直し", "再起動", "掃除", "→ 入れ直してアンロードの予約", "再起動を求めてアンロード", "再起動を求めてFULLでなくなる",
                 ),
             )
             differAt(
@@ -375,7 +357,7 @@ class SaveCrashEnumerationTest {
             )
             differAt(
                 "列挙の失敗の後の冷えた起動では、大きい世代が残ったまま動き出す", 1312,
-                rows(Invariant.NO_DISCARDED, back, crashed = true, listOf("X06"), "→ 列挙の失敗で冷えた起動の後にアンロードの予約"),
+                rows(Invariant.NO_DISCARDED, back, crashed = true, listOf("V04", "X06"), "→ 列挙の失敗で冷えた起動の後にアンロードの予約"),
             )
             differAt(
                 "読み込みの混雑で、やり直さずに冷えた起動にする", 1312,

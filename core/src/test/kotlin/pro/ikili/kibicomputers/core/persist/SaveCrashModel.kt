@@ -9,6 +9,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.FileTime
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 
 // 落ちる位置の列挙（SaveCrashEnumerationTest。#1283）の部品: ディスクの写し、時間線の台帳、復元の判定、接続層の手順をまねたサーバー。
@@ -139,15 +140,15 @@ internal data class Ledger(
     /** [id] の、これまでの時間線を全部捨てる */
     fun discardMachine(id: UUID, cell: String): Ledger = discard(machines.filterValues { it == id }.keys, cell)
 
-    /** [id] が、新しい走りを始める前（X01・X02）へ戻った。始めたこと自体がなかったことになる */
+    /** [id] が、新しい走りを始める前（X01・X02・X10）へ戻った。始めたこと自体がなかったことになる */
     fun undoNewRun(id: UUID): Ledger = copy(discarded = discarded.filterNot { (mark, by) -> by in NEW_RUN_CELLS && machines[mark] == id })
 
     /** [mark] へ戻った。その台の時間線は、戻った先に続くものになる */
     fun revive(mark: Int): Ledger = copy(discarded = discarded - generateSequence(mark) { parents[it] }.toSet())
 }
 
-/** 人が新しい走りを始めるマス（電源ボタンと、ゲストの再起動） */
-private val NEW_RUN_CELLS = setOf("X01", "X02")
+/** 人が新しい走りを始めるマス（電源ボタンと、ゲストの再起動。再起動の途中の写しから続けた X10 も、その再起動の走りの始まり） */
+private val NEW_RUN_CELLS = setOf("X01", "X02", "X10")
 
 /**
  * 「そこで落ちた」時点。
@@ -237,17 +238,23 @@ internal class GenerationVerdict(
  */
 internal fun judgeGeneration(store: MachineSaveStore, modules: ModuleStore, id: UUID, generation: Long): GenerationVerdict {
     fun broken(detail: String) = GenerationVerdict(ColdBootCause.UNREADABLE, broken = true, detail = detail)
+    fun unreadable(e: IOException, detail: String) = GenerationVerdict(ColdBootCause.UNREADABLE, broken = e.isBrokenSnapshot, detail = detail)
     val snapshot = try {
         store.readGeneration(id, generation).snapshot
     } catch (e: IOException) {
-        return broken("世代が読めない")
+        return unreadable(e, "世代が読めない")
     }
-    if (snapshot.requiresColdBoot) return GenerationVerdict(ColdBootCause.KILLED_SECTION, coldBoot = snapshot.coldBootReason)
+    if (snapshot.isKilledSectionBroken) return broken("KILLED 節が読めない")
+    if (snapshot.requiresColdBoot) {
+        val reason = snapshot.coldBootReason
+        return GenerationVerdict(if (reason == null) ColdBootCause.UNREADABLE else ColdBootCause.KILLED_SECTION, coldBoot = reason)
+    }
     snapshot.deltaBase?.let { ref ->
+        if (ref.generation !in store.listGenerations(id)) return broken("差分の基準がない")
         val base = try {
             store.readGeneration(ref.id, ref.generation)
         } catch (e: IOException) {
-            return broken("差分の基準がない")
+            return unreadable(e, "差分の基準が読めない")
         }
         if (base.asDeltaBase() != ref) return broken("差分の基準が合わない")
         if (base.snapshot.deltaBase != null || base.snapshot.requiresColdBoot) return broken("差分の基準が基準にならない")
@@ -256,11 +263,25 @@ internal fun judgeGeneration(store: MachineSaveStore, modules: ModuleStore, id: 
     return GenerationVerdict(null)
 }
 
-/** 今の世代が [g] の台 [id] の復元: 選ぶ世代（なければ `null`）と、それを戻せるか */
-internal fun judgeRestore(store: MachineSaveStore, modules: ModuleStore, id: UUID, g: Long): Pair<Long?, GenerationVerdict> {
-    val selected = store.restorableGeneration(id, g)
-    if (!selected.isPresent) return null to GenerationVerdict(ColdBootCause.NO_GENERATION)
-    return selected.asLong to judgeGeneration(store, modules, id, selected.asLong)
+/**
+ * 台 1 つの復元の判定。
+ *
+ * @property selected 選んだ世代。世代がない・どれも壊れているなら `null`
+ * @property verdict [selected] を戻せるか（どれも壊れているなら、最後に見た世代のもの）
+ * @property skipped 壊れていて飛ばした世代 → 壊れ方（大きい順）
+ */
+internal class RestoreVerdict(val selected: Long?, val verdict: GenerationVerdict, val skipped: Map<Long, String>)
+
+/** 今の世代が [g] の台 [id] の復元: 候補（[SaveRules.planRestore]）を順に見て、壊れているものだけ飛ばす（V09・V10） */
+internal fun judgeRestore(store: MachineSaveStore, modules: ModuleStore, id: UUID, g: Long): RestoreVerdict {
+    val skipped = LinkedHashMap<Long, String>()
+    var verdict = GenerationVerdict(ColdBootCause.NO_GENERATION)
+    for (generation in SaveRules.planRestore(store.generationsOnDisk(id), g).candidates) {
+        verdict = judgeGeneration(store, modules, id, generation)
+        if (!verdict.broken) return RestoreVerdict(generation, verdict, skipped)
+        skipped[generation] = verdict.detail
+    }
+    return RestoreVerdict(null, verdict, skipped)
 }
 
 // ---- 不変条件 ----
@@ -324,7 +345,7 @@ internal fun modelCapture(policy: CapturePolicy, rebooting: Boolean): ColdBootRe
 
 /**
  * 接続層（1.21.1 の `CaseBlockEntity`・`ServerMachines`）の保存の手順をまねたサーバー 1 回分。置き場・索引・判定
- * （`claim`・`adoptsCompletion`・`ColdBootCause.forColdStart`・`restorableGeneration`・掃除）は本物を呼び、ここが持つのは
+ * （`claim`・`adoptsCompletion`・`ColdBootCause.forColdStart`・`SaveRules`・走りの区切り・掃除）は本物を呼び、ここが持つのは
  * ケースの印（`identity`・`pendingSave`・`poweredOn`・`lastClaim`）と NBT の履歴、時間線の台帳だけ。
  * 書き込みの列は溜めて [runJobs] で進める。
  *
@@ -457,12 +478,18 @@ internal class SaveCrashServer(
     /** 求められた再起動で起動する（X02） */
     fun reboot(owner: MachineOwner): Unit = event("再起動する") { startRun(caseAt(owner), "X02") }
 
-    /** 新しい走りを始める。[cell] があれば、人が捨てた走り: それまでの時間線を捨て、前の世代を消す仕事が終わるまでを「窓」にする */
+    /**
+     * 新しい走りを始める。[cell] があれば、それまでの時間線を捨て、前の世代を消す仕事を入れる（本物の `beginNewRun`）。
+     * 人が捨てた走り（[NEW_RUN_CELLS]）では、その仕事が終わるまでを「窓」にする
+     */
     private fun startRun(case: Case, cell: String?) {
-        val id = case.currentIdentity?.id
-        if (cell != null && id != null && id in ledger.machines.values) {
-            ledger = ledger.discardMachine(id, cell)
-            windows = windows + id
+        val identity = case.currentIdentity
+        if (cell != null && identity != null) {
+            if (identity.id in ledger.machines.values) {
+                ledger = ledger.discardMachine(identity.id, cell)
+                if (cell in NEW_RUN_CELLS) windows = windows + identity.id
+            }
+            store.beginNewRun(identity, case.owner)
         }
         // 走りごとに別のモジュールを使う（前の走りのモジュールは、その世代が消えたら掃除の対象になる）
         val bytes = "module-${ledger.machines.size}-${case.owner.x}".toByteArray()
@@ -478,8 +505,6 @@ internal class SaveCrashServer(
     private fun submit(case: Case, policy: CapturePolicy, full: Boolean = false) {
         val machine = case.machine ?: return
         val coldBoot = modelCapture(policy, machine.rebooting) ?: return
-        // 前の世代を消す仕事が終わってから書くのと、窓の中で書くのを混ぜない（窓の終わりは列が空になったときにしか分からない）
-        check(case.currentIdentity?.id !in windows) { "新しい走りを始めたら、保存の前に書き込みの仕事を進める" }
         val mark = ledger.parents.size + 1
         val capturer = SnapshotCapturer { base, _ -> CaptureAttempt.Captured(modelSource(mark, machine.module, base.takeUnless { full }, coldBoot)) }
         val pending = store.captureAndSubmit(case.currentIdentity, case.owner, capturer, case)!!.pending
@@ -656,6 +681,7 @@ internal class SaveCrashServer(
             return
         }
         id!!
+        store.prepareRestore(id.id)
         val g = id.generation
         val onDisk = DiskImage.of(root).generations(id.id)
         // その ID の仕事は終わったので、このサーバーで始めた走りの窓は閉じている。残るのは、窓の中で落ちて開き直したときだけで、
@@ -664,7 +690,15 @@ internal class SaveCrashServer(
         val inWindow = id.id in reopenedInWindow
         reopenedInWindow = reopenedInWindow - id.id
         val before = ledger
-        if (inWindow) ledger = ledger.undoNewRun(id.id)
+        if (inWindow) {
+            ledger = ledger.undoNewRun(id.id)
+            // 全部消す途中で落ちて基準を失った差分は、始めなかったことにはならない（もう戻せない）
+            for ((generation, blob) in onDisk) {
+                val mark = blob.mark ?: continue
+                val cell = before.discarded[mark] ?: continue
+                if (judgeGeneration(store, modules, id.id, generation).broken) ledger = ledger.discard(listOf(mark), cell)
+            }
+        }
         val larger = onDisk.filterKeys { it > g }.values.mapNotNull { it.mark }
         val largerCell = when {
             transient == Transient.LISTING -> "X06"
@@ -673,9 +707,14 @@ internal class SaveCrashServer(
             else -> "V07"
         }
         ledger = ledger.discard(larger, largerCell)
-        val (selected, verdict) = withTransient(transient) { judgeRestore(store, modules, id.id, g) }
+        // 大きい世代は、読む前に消し終える。列挙できなければ何も消さない
+        val hasNewer = transient != Transient.LISTING && onDisk.keys.any { it > g }
+        val cleared = !hasNewer || finish(store.discardNewer(id.id, g) { false })
+        val judged = withTransient(transient) { judgeRestore(store, modules, id.id, g) }
+        val selected = judged.selected
+        val verdict = judged.verdict
         val mark = selected?.let { onDisk.getValue(it).mark }
-        val cause = verdict.cause ?: ColdBootCause.RESTORE_FAILED.takeIf { transient == Transient.BUSY }
+        val cause = verdict.cause ?: ColdBootCause.RESTORE_FAILED.takeIf { transient == Transient.BUSY || !cleared }
         val restored = cause == null
 
         val violations = LinkedHashMap<Invariant, Pair<String, String>>()
@@ -689,27 +728,45 @@ internal class SaveCrashServer(
                 val cell = when (transient) {
                     Transient.LISTING -> "X06"
                     Transient.BUSY -> "X24"
-                    Transient.NONE -> if (verdict.cause == ColdBootCause.MODULE_MISSING) "X14" else "V09"
+                    Transient.NONE -> if (!cleared) "X27" else if (verdict.cause == ColdBootCause.MODULE_MISSING) "X14" else "V09"
                 }
                 violations[Invariant.NO_NEEDLESS_COLD_BOOT] = cell to "冷えた起動にした（$cause）"
             }
         }
-        if (verdict.broken || verdict.cause == ColdBootCause.MODULE_MISSING) {
-            violations[Invariant.REFERENCES_EXIST] = (if (verdict.broken) "V09" else "X14") to verdict.detail
+        // 捨てた時間線の世代は、全部消す途中で落ちると、基準を失って壊れて見える。戻してはいけないものなので、数えない
+        val lost = judged.skipped.entries.firstOrNull { (generation, _) -> onDisk.getValue(generation).mark !in before.discarded }
+        if (lost != null) {
+            violations[Invariant.REFERENCES_EXIST] = "V09" to lost.value
+        } else if (verdict.cause == ColdBootCause.MODULE_MISSING) {
+            violations[Invariant.REFERENCES_EXIST] = "X14" to verdict.detail
         }
         val isDelta = selected != null && onDisk.getValue(selected).isDelta
         onCheck(RestoreCheck(g, selected, restored, isDelta, violations, verdict.coldBoot))
 
         if (restored) {
+            // 壊れていて飛ばした世代は、動き出す前に消し終える
+            if (judged.skipped.isNotEmpty()) finish(store.discardNewer(id.id, selected!!) { false })
             if (before.discarded[mark] in NEW_RUN_CELLS) ledger = before.undoNewRun(id.id).discard(larger, largerCell)
             ledger = ledger.revive(mark!!)
-            case.machine = ModelMachine(mark, modulesOf(store.readGeneration(id.id, selected).snapshot).single())
+            case.machine = ModelMachine(mark, modulesOf(store.readGeneration(id.id, selected!!).snapshot).single())
             return
         }
         // 冷えた起動。再起動の途中の写し（X10）と、中身が全部戻せないと確かめた世代（V10）は、捨てた時間線になる
-        if (verdict.coldBoot == ColdBootReason.REBOOT_PENDING) ledger = ledger.discardMachine(id.id, "X10")
-        if (verdict.broken && violations[Invariant.NO_NEEDLESS_COLD_BOOT] == null) ledger = ledger.discardMachine(id.id, "V10")
-        startRun(case, null)
+        val cell = when {
+            verdict.coldBoot == ColdBootReason.REBOOT_PENDING -> "X10"
+            verdict.broken -> "V10"
+            else -> null
+        }
+        startRun(case, cell)
+    }
+
+    /** 復元が待つ仕事 [work] が終わるまで、書き込みの列を進める。成功したら `true` */
+    private fun finish(work: CompletableFuture<Unit>): Boolean {
+        while (!work.isDone) {
+            check(jobs.runNext())
+            snap()
+        }
+        return !work.isCompletedExceptionally
     }
 
     private fun <T> withTransient(transient: Transient, body: () -> T): T {

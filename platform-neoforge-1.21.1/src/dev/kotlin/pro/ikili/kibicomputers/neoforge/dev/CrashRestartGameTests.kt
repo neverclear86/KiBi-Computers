@@ -51,7 +51,7 @@ object CrashRestartGameTests {
     /**
      * 2 回目で、世代 N から続く代わりに認める冷えた起動の理由（理由は画面にも出ること）。今の規則では、NBT が指す世代はそろっているので
      * 必ず続くため、空。どの理由も落とすので、別の JVM の変換が一致しない（[ColdBootCause.MODULE_MISMATCH]）のもここで落ちる。
-     * 保存の規則を変えてこの場面が冷えた起動になるなら（#1284）、その理由を足す
+     * 保存の規則を変えてこの場面が冷えた起動になるなら、その理由を足す
      */
     private val ACCEPTED_COLD_BOOTS: Set<ColdBootCause> = emptySet()
 
