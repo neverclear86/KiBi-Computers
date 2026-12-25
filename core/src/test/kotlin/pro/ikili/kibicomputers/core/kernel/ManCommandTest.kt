@@ -153,6 +153,8 @@ class ManCommandTest {
             assertTrue("`access`" in section(start), "intro(7) [$label] の「$start」の節に access の説明がない")
             val savingText = section(saving)
             assertTrue("/home" in savingText && "/tmp" in savingText, "intro(7) [$label] の「$saving」の節がない、または /home・/tmp の説明がない")
+            // ワールドの操作は巻き戻らないので、呼び直しの注意のある devcall(1) へ案内する（#1301）
+            assertTrue("devcall(1)" in savingText, "intro(7) [$label] の「$saving」の節に devcall(1) への案内がない")
             val seeAlso = text.substringAfter("## $see")
             val refs = Regex("""(\w+)\((\d)\)""").findAll(seeAlso).map { it.groupValues[1] to it.groupValues[2] }.toList()
             assertTrue(refs.size >= 5, "関連項目が $refs しかない")

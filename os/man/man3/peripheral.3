@@ -40,6 +40,8 @@ A call to a method that runs on the main thread of the server waits at least one
 
 Inside a coroutine, such a call yields, as in CC: Tweaked: it starts the method, yields `task_complete` until the `task_complete` event with its own id arrives (os(3)), and returns the results or raises the error. Other coroutines (parallel(3)) run meanwhile. Other events that reach the coroutine meanwhile are thrown away, and `terminate` raises `Terminated`. The Lua side does not cancel the call, but if the program ends with that error, the call is closed with the process, and a call that has not started yet does not run. Methods that do not run on the main thread return at once without yielding. A method that runs on the main thread may also return without yielding, if its result is already there right after it starts (when a game tick of the server comes in between). In the main program, which is not a coroutine, the call waits in place; events that arrive meanwhile are kept.
 
+What a call did to the world does not go back when the computer goes back to an earlier save, such as after a crash. The same call may then run again on the world: the system repeats a call that was waiting at the save, or the program makes it again. Read the state of the device before going on. See devcall(1).
+
 ## VALUES
 
 - nil: none
@@ -58,7 +60,7 @@ A failed call raises a Lua error:
 - `No such peripheral`: no device is connected at the address, or a different kind of device was connected there after `wrap`
 - `No such method NAME`: the device has no such method
 - the message of the device: the arguments were wrong, or the method failed
-- `interrupted`: the world was saved and loaded while the method was running
+- `interrupted`: the world was saved and loaded while the method was running. The method may already have run, so calling it again may do it twice
 - `not enough memory`: the result might not fit in the memory of the computer
 - `device call failed: ERROR`: another error of the system
 
@@ -74,4 +76,4 @@ A failed call raises a Lua error:
 
 ## SEE ALSO
 
-os(3), lua(1), kibi(7)
+os(3), lua(1), devcall(1), kibi(7)

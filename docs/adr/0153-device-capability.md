@@ -53,7 +53,7 @@
 - **他 MOD のデバイスも、内蔵と同じく1台のマシンにだけつなぐ。** 共有の口と「共有できる」印は足さない（印を足すかは #726）。
   根拠: 内蔵と同じ規則にそろえると、作者にとって `onAttached`・`onDetached` が交互に並ぶことを約束でき、他人の機械を隣のケースから乗っ取れない。
   後で印を足しても、既定（排他）を変えないので互換を壊さない
-  - 追記（#1295）: KiBi 自身の汎用のデバイス向けに、内部の共有の印（`DeviceHolder.shareable`）を足した。他 MOD のデバイスは排他のまま。今の決まりは設計書（`docs/design/stage1-basic-os.md`）の 3.7 節
+  - 追記（#1295）: KiBi 自身の汎用のデバイス向けに、内部の共有の印（`DeviceHolder.shareable`）を足した。他 MOD のデバイスは排他のまま。今の決まりは設計書（`docs/design/devices-screen.md`）の「デバイス」
 - 単位は位置ではなく実体。マルチブロックの各部が同じ実体を返すと、位置ごとの排他では、隣り合う2台のケースが同じ実体を別の位置からつなぎ、
   `onAttached` が2回続けて呼ばれる。`DeviceHolder.exclusionKey`（内部。既定 `null`）に、アダプターは能力が返した生の `Device` を返す
 - `DeviceRegistry` は `IdentityHashMap<実体, Group>` を持つ。`Group` は同じ実体の登録（キー）と、今つないでいる登録 `ownerEntry` を持つ。

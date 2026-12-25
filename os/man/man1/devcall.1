@@ -36,6 +36,8 @@ At most 32 arguments, 64 KiB of text and bytes in all, and a method name of 64 b
 
 A failed call is not retried. A method that runs on the main thread may already have run when the computer is saved and restored during the call; it then fails with `interrupted`. Stopping devcall with Ctrl+C cancels a call that has not run yet, but does not undo one that has.
 
+When the computer goes back to an earlier save, such as after a crash, the same call may run again on the world: the system repeats a call that was waiting at the save, or the program that ran devcall runs it again.
+
 ## SEE ALSO
 
 lsdev(1), kibi(7), peripheral(3)
