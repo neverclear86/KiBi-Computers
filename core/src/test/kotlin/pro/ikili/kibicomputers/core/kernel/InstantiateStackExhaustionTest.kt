@@ -1,9 +1,9 @@
 package pro.ikili.kibicomputers.core.kernel
 
 import org.junit.jupiter.api.Assertions.assertEquals
-import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import pro.ikili.kibicomputers.core.kernel.process.StackHeadroom
+import pro.ikili.kibicomputers.core.kernel.vfs.sweepToWindow
 import pro.ikili.kibicomputers.core.runtime.WasmBinary
 import pro.ikili.kibicomputers.core.runtime.WasmBinary.Companion.code
 import pro.ikili.kibicomputers.core.runtime.WasmInstance
@@ -26,6 +26,8 @@ import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
  * （[MemoryAccountStackExhaustionTest] と同じ形）。`ctx.instantiate` の入口の確かめ（[StackHeadroom.INSTANTIATE_FRAMES]）は、
  * 同じ段数の [lacks] で真似る。そのため、この試験は `ProcessRunner` の入口の確かめの有無・位置を見ない（確かめを固定しているのは
  * [InstantiateStackExhaustionKernelTest] の refusal の試験）。カーネルのプロセスを通した確かめも [InstantiateStackExhaustionKernelTest]。
+ *
+ * 掃引が窓（尽きる深さ）に届かなければ、確かめたと数えずにやり直す（[sweepToWindow]。#1408）。
  *
  * 作るのに失敗すると、Endive の `catch`（`EndiveWasmModule.instantiate`）が、作りかけのメモリ・テーブルの分を、失敗したのと同じ深さで
  * プロセス・マシン・サーバー全体に返す。返す側では確かめられないので、その途中でまた尽きると返らない。毎回の後に、浅いところで、
@@ -219,15 +221,22 @@ class InstantiateStackExhaustionTest {
     }
 
     private fun check(kind: Kind) {
-        val r = sweep(kind)
-        assertEquals(emptyList<String>(), r.drifts, "勘定がずれた")
-        // 試験が底をまたいでいること（どちらかが 0 だと、確かめられていない）
-        assertTrue(r.count(EXHAUSTED) > 0, "スタックが尽きた深さがない（試験の窓が底まで届かない）")
-        if (kind != Kind.START_RECURSION) {
+        sweepToWindow("$kind", {
+            val r = sweep(kind)
+            assertEquals(emptyList<String>(), r.drifts, "勘定がずれた")
+            if (kind != Kind.START_RECURSION) {
+                assertEquals(0, r.count(if (kind == Kind.SUCCESS) FAILED else CREATED), "型の期待と違う結果があった")
+            }
+            r
+        }, { r ->
+            // 試験が底をまたいでいること（どちらかが 0 だと、確かめられていない）
             val expected = if (kind == Kind.SUCCESS) CREATED else FAILED
-            assertTrue(r.count(expected) > 0, "底の近くで最後まで進んだ深さがない（試験の窓が底から遠い）")
-            assertEquals(0, r.count(if (kind == Kind.SUCCESS) FAILED else CREATED), "型の期待と違う結果があった")
-        }
+            when {
+                r.count(EXHAUSTED) == 0 -> "スタックが尽きた深さがない（試験の窓が底まで届かない）"
+                kind != Kind.START_RECURSION && r.count(expected) == 0 -> "底の近くで最後まで進んだ深さがない（試験の窓が底から遠い）"
+                else -> null
+            }
+        })
     }
 
     @Test
