@@ -151,7 +151,9 @@ class AsyncifyFuelEstimateTest {
         for (yield in listOf(true, false)) {
             val after = i64Consts(transform(AsyncifyFuelWeight.DEFAULT, yield, m))
             assertTrue(after.any { it in 64..126 }, "$after")
-            assertEquals(before.filter { it > 0 }.map { it * 2 }.sorted(), after.filter { it > 0 }.sorted())
+            // 変換した関数 1 つにつき、async_push_site の引数を作る定数（待ち点の単価と重み。#1279）が 2 つ増える
+            val added = listOf(FuelCosts.ASYNC_SITE, FuelCosts.ASYNC_SITE_UNITS)
+            assertEquals((before.filter { it > 0 }.map { it * 2 } + added).sorted(), after.filter { it > 0 }.sorted())
         }
     }
 

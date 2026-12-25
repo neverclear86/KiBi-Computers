@@ -14,7 +14,6 @@ import pro.ikili.kibicomputers.core.runtime.WasmBinary
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
-import pro.ikili.kibicomputers.core.runtime.asyncify.Asyncify
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelInjector
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
@@ -66,14 +65,16 @@ class EndiveCompilerTest {
     }
 
     @Test
-    fun `逆の順（変換 → 挿入）だとlua_wasmはコンパイルできず、モジュール全体をインタプリタで動かす`() {
-        // 変換で足した細かい if の分だけ燃料のセグメントが増え、luaV_execute が JVM のメソッドの上限を超える（ASM が落ちる）。
-        // 例外処理を使うモジュールなので、関数ごとに混ぜず全体をインタプリタにする（#37 で見つけた）
-        val lua = resource("lua.wasm")
-        val module = EndiveRuntime().load(FuelInjector.inject(Asyncify.transform(lua, WasiP1.WAIT_IMPORTS).bytes).bytes)
+    fun `例外処理を使うモジュールに大きすぎる関数があるときは、モジュール全体をインタプリタで動かす`() {
+        // 例外処理を使うモジュールは関数ごとに混ぜないので、1 つでもコンパイルできないと全体をインタプリタにする（#37 で見つけた）。
+        // lua.wasm を逆の順（変換 → 燃料の挿入）にした形では確かめない: その失敗は、長い分岐を書き直す ASM の不具合で起きていて、
+        // 出力の並びが変わるだけで通るようになる（#1279 で起きた）。製品の順（挿入 → 変換）は上のテストで確かめる
+        val add = "(local.set 0 (i32.add (local.get 0) (i32.const 100003)))\n".repeat(TOO_LARGE_GROUPS)
+        val bytes = WitTool.wat("(module (tag \$t) (func (export \"big\") (result i32) (local i32) $add (local.get 0)))")
+        val module = EndiveRuntime().load(bytes)
         assertFalse(isCompiled(module))
         assertUse(module, setOf(InterpreterReason.WHOLE_MODULE), wholeModules = 1, functions = 0)
-        assertTrue(module.isAsyncified && module.isFuelMetered)
+        assertEquals((100_003L * TOO_LARGE_GROUPS).toInt(), module.instantiate(WasmInstanceConfig.EMPTY).use { it.call("big")[0] }.toInt())
     }
 
     @Test

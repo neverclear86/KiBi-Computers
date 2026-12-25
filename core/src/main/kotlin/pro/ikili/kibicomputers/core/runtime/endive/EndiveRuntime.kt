@@ -1735,6 +1735,12 @@ private class EndiveWasmModule(
             }
         }
         isAsyncified = asyncParts == 3
+        // 待ち点の番号の退避（#1279）: 待機点に変換したモジュールだけが持てる。型は (i64, i64) -> ()
+        val pushSiteImport = rawImports.firstOrNull { it.module == WasmAsync.IMPORT_MODULE && it.name == WasmAsync.PUSH_SITE }
+        if (pushSiteImport != null) {
+            if (!isAsyncified) throw WasmLoadException("${WasmAsync.IMPORT_MODULE}.${WasmAsync.PUSH_SITE} は待機点に変換したモジュールだけが持てる")
+            if (pushSiteImport.functionType != WasmAsync.PUSH_SITE_TYPE) throw WasmLoadException("${WasmAsync.IMPORT_MODULE}.${WasmAsync.PUSH_SITE} の型が違う")
+        }
         // 参照の退避（#1059）: import 2 つは組で、待機点に変換したモジュールだけが持てる。型は (anyref) -> () と () -> (anyref)
         val (pushRefImport, popRefImport) = refStackImports(WasmAsync.PUSH_REF, WasmAsync.POP_REF, "参照の退避", ::isAnyRef)
         // 関数の参照の退避（#1090）: 参照の退避と同じく、import 2 つは組で、待機点に変換したモジュールだけが持てる。型は (funcref) -> () と () -> (funcref)
@@ -1764,7 +1770,7 @@ private class EndiveWasmModule(
         instantiateGcBytes = if (isFuelMetered) GcCosts.estimate(module).instantiateBytes else 0L
         val hidden = listOfNotNull(
             fuelImport, fuelExport, fuelGlobalImport, pushImport, popImport, stateExport, asyncFuelImport, gcImport, pushRefImport, popRefImport, pushFuncImport, popFuncImport,
-            rewindCostImport, pushExnImport, popExnImport,
+            rewindCostImport, pushExnImport, popExnImport, pushSiteImport,
         )
         imports = rawImports.filter { imp -> hidden.none { it === imp } }
         exports = rawExports.filter { exp -> hidden.none { it === exp } }
@@ -1873,6 +1879,11 @@ private class EndiveWasmModule(
                         NO_VALUES
                     },
                 )
+                continue
+            }
+            if (isAsyncified && imp.module == WasmAsync.IMPORT_MODULE && imp.name == WasmAsync.PUSH_SITE) {
+                val stack = config.asyncStack ?: throw WasmLinkException("待機点への変換をかけたモジュールに asyncStack がない")
+                values.addFunction(hostFunction(imp.module, imp.name, type, wrapper) { args -> stack.pushSite(args[0], args[1]); NO_VALUES })
                 continue
             }
             if (isAsyncified && imp.module == WasmAsync.IMPORT_MODULE && (imp.name == WasmAsync.PUSH || imp.name == WasmAsync.POP)) {
