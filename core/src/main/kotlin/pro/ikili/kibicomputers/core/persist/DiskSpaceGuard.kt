@@ -48,9 +48,13 @@ public class DiskSpaceGuard @JvmOverloads constructor(private val probe: DiskSpa
 
     private val failureLogged = AtomicBoolean()
 
-    /** これから [bytes] 足してよいか。測る時機なら、このスレッドで測ってから答える（メインスレッドから呼ばない） */
+    /**
+     * これから [bytes] 足してよいか。測る時機なら、このスレッドで測ってから答える（メインスレッドから呼ばない）。
+     * [bytes] は実際に足す量にする（ほかの理由で断る分は、呼ぶ側が先に断る。数に入れると、測る間隔が守れない）
+     */
     public fun allowsGrowth(bytes: Long): Boolean {
-        grown.addAndGet(bytes)
+        // 1 回で測る量を超える分は要らない。そのまま足すと、大きな量で数があふれて負になる
+        grown.addAndGet(bytes.coerceIn(0, MEASURE_BYTES))
         if (claimMeasure()) measure()
         return !isLow
     }

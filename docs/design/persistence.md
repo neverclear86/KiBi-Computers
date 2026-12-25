@@ -1017,4 +1017,4 @@ GameTest のサーバーでは自動保存を切っているので、GameTest �
 | X27 | `SaveCrashScenesRestoreTest`「大きい世代を消せなければ、今の世代は残して冷えた起動にする」、`MachineRunBoundaryTest`「列挙か削除に失敗した、または列が閉じていれば、例外で終わる」 |
 | V11・V12、そのほかの X | 冷えた起動になることは E22 の行。やり直しは、まだ規則どおりでない（#1312） |
 | モジュールを書く時機・消す時機 | `SaveCrashEnumerationTest`（X14 と、「指されないモジュールを残さない」）、`SaveModulesAndLimitsTest`、`ExecModuleSaveTest`「保存しなければ、中身の違うファイルを200回execしても置き場は0個」 |
-| 総量と空きの上限 | `SaveModulesAndLimitsTest`、`DiskSpaceGuardTest`、`DiskFileSystemTest`「ホストの空きが足りない間は、伸ばす操作だけをNOSPCで断る」、`DiskSpaceGameTests.lowDiskIsAnnouncedToOperatorsOnly` |
+| 総量と空きの上限 | `SaveCrashEnumerationTest`（断った世代の番号を NBT が指す列）、`SaveModulesAndLimitsTest`、`DiskSpaceGuardTest`、`DiskFileSystemTest`「ホストの空きが足りない間は、伸ばす操作だけをNOSPCで断る」・「容量で断る伸びは、空きの番人が足した量に数えない」、`MachineRestoreGameTests.refusedSavesTellTheConsoleAndKeepThePreviousGeneration`、`DiskSpaceGameTests.lowDiskIsAnnouncedToOperatorsOnly` |

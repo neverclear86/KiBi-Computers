@@ -197,7 +197,6 @@ WASM の元のバイト列は、サーバーの中で 1 つの中身につき 1 
 | --- | --- | --- | --- | --- | --- |
 | 読み込み待ち（`ProgramCache`） | 読み込み中・待ち行列にある元のバイト列 | 32 MiB | 全体の 1/2 | 最大ヒープの 1/8 | `exec`・`spawn` が `AGAIN` |
 | 使用中（`MachineScheduler.retainedCode`） | 使っているプログラムの元のバイト列 ＋ インタプリタで動く関数の命令の列の見積もり | 全体の 1/4 | （なし） | 最大ヒープの 1/8 | 子が `CRASHED`（`cannot instantiate module (out of memory, program memory limit reached)`） |
-
 | 生きているプロセスのモジュール（`Machine.checkModuleRoomLocked`。#1285） | 元のバイト列（中身の重複を除く） | 32 MiB | （なし） | （なし） | `exec`・`spawn` が `AGAIN` |
 
 - **その段に何も数えていなければ、上限より大きくても 1 件は許す**（段ごとに見る。ほかの段の判定は飛ばさない）。3 行目は、1 個の上限（16 MiB）より大きいので、いつも 1 個は入る。

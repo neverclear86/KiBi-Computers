@@ -1,5 +1,6 @@
 package pro.ikili.kibicomputers.core.persist
 
+import pro.ikili.kibicomputers.core.kernel.sched.FairShareGroup
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -396,7 +397,7 @@ internal class LateModuleStore(private val inner: ModuleStore) : ModuleStore by 
  * 接続層（1.21.1 の `CaseBlockEntity`・`ServerMachines`）の保存の手順をまねたサーバー 1 回分。置き場・索引・判定
  * （`claim`・`adoptsCompletion`・`ColdBootCause.forColdStart`・`SaveRules`・走りの区切り・掃除）は本物を呼び、ここが持つのは
  * ケースの印（`identity`・`pendingSave`・`poweredOn`・`lastClaim`）と NBT の履歴、時間線の台帳だけ。
- * 書き込みの列は溜めて [runJobs] で進める。
+ * 書き込みの列は溜めて [runJobs] で進める。ディスクの空き（[lowDisk]）と持ち主ごとの総量の上限（[limitOwner]）で、保存を断らせられる。
  *
  * @param start 開くディスク（NBT の候補は 1 つずつに決めてあること）
  * @param onPoint 落ちる位置ごとに呼ぶ（変更の直前・仕事と事象の終わり）。`null` なら写しを取らない
@@ -443,6 +444,13 @@ internal class SaveCrashServer(
     private lateinit var store: MachineSaveStore
     private lateinit var modules: FileModuleStore
     private lateinit var wrapped: ModuleStore
+    private lateinit var space: DiskSpaceGuard
+
+    /** ディスクの空きが下限を割っている（[lowDisk]。サーバーを開き直しても変わらない） */
+    private var isDiskLow = false
+
+    /** 断られた完了の理由（断る枝を通ったかを確かめる） */
+    val refusals = HashSet<SaveRefusal>()
 
     /** サーバーを開いたときにあったモジュール（消すのは掃除だけ） */
     private var oldModules = emptySet<String>()
@@ -481,7 +489,10 @@ internal class SaveCrashServer(
         modules = FileModuleStore(root.resolve("modules"))
         oldModules = DiskImage.of(root).modules
         wrapped = wrapModules(modules)
-        store = MachineSaveStore(root.resolve("machines"), index, "test", jobs, modules = wrapped)
+        // 時計は止める。空きは [lowDisk] が測り直させる
+        val total = 10 * DiskSpaceGuard.MIN_FREE_BYTES
+        space = DiskSpaceGuard({ DiskSpace(if (isDiskLow) 0 else total, total) }, { 0L })
+        store = MachineSaveStore(root.resolve("machines"), index, "test", jobs, modules = wrapped, space = space)
         store.uuidSource = { UUID(1, ledger.nextId).also { ledger = ledger.copy(nextId = ledger.nextId + 1) } }
         val hook = StoreChangeHook(::beforeChange)
         store.changeHook = hook
@@ -546,6 +557,15 @@ internal class SaveCrashServer(
         startRun(case, "X01")
     }
 
+    /** ディスクの空きが下限を割る・戻る（[SaveRefusal.LOW_DISK]。#1285） */
+    fun lowDisk(low: Boolean): Unit = event(if (low) "空きが足りなくなる" else "空きが戻る") {
+        isDiskLow = low
+        space.measure()
+    }
+
+    /** 持ち主ごとの総量の上限（バイト。0 は上限なし。[SaveRefusal.OWNER_LIMIT]。#1285）。開き直すと、なしに戻る */
+    fun limitOwner(bytes: Long): Unit = event("総量の上限を変える") { store.maxSavedBytesPerOwner = bytes }
+
     fun powerOff(owner: MachineOwner): Unit = event("電源を切る") {
         val case = caseAt(owner)
         case.poweredOn = false
@@ -583,6 +603,8 @@ internal class SaveCrashServer(
     private fun submit(case: Case, policy: CapturePolicy, full: Boolean = false) {
         val machine = case.machine ?: return
         val coldBoot = modelCapture(policy, machine.rebooting) ?: return
+        // 自動保存は、断られると分かっている台を写さない（`CaseBlockEntity.captureAndSubmitAttempt`）。モデルの台は持ち主なし
+        if (policy == CapturePolicy.SKIP_IF_TRANSIENT && store.refusalFor(FairShareGroup.NONE) != null) return
         val mark = ledger.parents.size + 1
         val capturer = SnapshotCapturer { base, _ -> CaptureAttempt.Captured(modelSource(mark, machine.module, base.takeUnless { full }, coldBoot)) }
         val pending = store.captureAndSubmit(case.currentIdentity, case.owner, capturer, case)!!.pending
@@ -641,6 +663,7 @@ internal class SaveCrashServer(
         for (completion in store.pollCompleted()) {
             val case = completion.pending.tag as Case
             completion.result?.let { if (adoptsCompletion(case.identity, case.currentIdentity, it.identity)) case.identity = it.identity }
+            completion.refusal?.let { refusals += it }
             if (case.pendingSave === completion.pending) case.pendingSave = null
         }
     }

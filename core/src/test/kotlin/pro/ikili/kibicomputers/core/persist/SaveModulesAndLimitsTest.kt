@@ -248,8 +248,15 @@ class SaveModulesAndLimitsTest {
         assertEquals(SaveRefusal.LOW_DISK, refused.refusal)
         assertEquals(listOf(1L), store.generationsOnDisk(identity.id))
         assertEquals(setOf(m.hex), stored())
-        // 断った世代の番号を NBT が指していても、前の世代に戻る（V05）
-        assertEquals(listOf(1L), SaveRules.planRestore(store.generationsOnDisk(identity.id), refused.pending.identity.generation).candidates)
+        // 断った世代の番号を NBT が指していても、開き直した置き場の claim は同じ ID を保ち、前の世代に戻る（V05。復元の通しは
+        // 列挙と MachineRestoreGameTests が確かめる）
+        val nbt = refused.pending.identity
+        val reopened = open(FileModuleStore(dir.resolve("modules")))
+        val claim = reopened.claim(nbt.id.toString(), nbt.generation, nbt.epoch, p)
+        assertEquals(ClaimResult.KEPT, claim.result)
+        assertEquals(nbt, claim.identity)
+        assertEquals(listOf(1L), SaveRules.planRestore(reopened.generationsOnDisk(nbt.id), nbt.generation).candidates)
+        reopened.readGeneration(nbt.id, 1)
         // 取り出しの前にも分かる。書く台がいなくても、間隔が過ぎれば書き込みの列が測り直す
         assertEquals(SaveRefusal.LOW_DISK, store.refusalFor(bob))
         free = 10 * floor

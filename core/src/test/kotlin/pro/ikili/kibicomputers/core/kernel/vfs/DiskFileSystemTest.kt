@@ -405,6 +405,26 @@ class DiskFileSystemTest {
     }
 
     @Test
+    fun `容量で断る伸びは、空きの番人が足した量に数えない`() {
+        var measured = 0
+        // 時計を止めて、足した量でだけ測り直させる
+        val space = DiskSpaceGuard({ measured++; DiskSpace(Long.MAX_VALUE, Long.MAX_VALUE) }, { 0L })
+        val fs = DiskFileSystem.open(dir.resolve("disk"), DiskQuota(maxBytes = 1024 * 1024), space = space).also { opened += it }
+        val node = fs.createFile(p("/f"))
+        assertEquals(1, measured)
+        val bytes = ByteArray(1)
+        repeat(3) {
+            errno(Errno.NOSPC) { fs.setSize(node, DiskSpaceGuard.MEASURE_BYTES) }
+            errno(Errno.NOSPC) { fs.allocate(node, Long.MAX_VALUE) }
+            // 32 ビットを超える位置（下の 32 ビットだけを見ると、容量の残りが正になる）
+            errno(Errno.NOSPC) { fs.write(node, 1L shl 32, bytes, 0, 1) }
+            errno(Errno.NOSPC) { fs.write(node, Long.MAX_VALUE / 2, bytes, 0, 1) }
+        }
+        assertEquals(1, measured)
+        assertEquals(0L, fs.statNode(node).size)
+    }
+
+    @Test
     fun `マウントのときに数え直し、外で上限を超えて置かれていても読める`() {
         val d = Files.createDirectories(dir.resolve("disk"))
         Files.createDirectories(d.resolve("sub"))

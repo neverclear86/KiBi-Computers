@@ -59,6 +59,15 @@ class DiskSpaceGuardTest {
     }
 
     @Test
+    fun `大きすぎる量を足しても、足した量で測り直すのは効き続ける`() {
+        guard.allowsGrowth(1)
+        guard.allowsGrowth(1)
+        assertEquals(1, measured)
+        guard.allowsGrowth(Long.MAX_VALUE)
+        assertEquals(2, measured)
+    }
+
+    @Test
     fun `測れなければ断らない`(@TempDir dir: Path) {
         assertTrue(DiskSpaceGuard({ throw IOException("Input/output error") }).allowsGrowth(1))
         assertTrue(DiskSpaceGuard({ null }).allowsGrowth(1))

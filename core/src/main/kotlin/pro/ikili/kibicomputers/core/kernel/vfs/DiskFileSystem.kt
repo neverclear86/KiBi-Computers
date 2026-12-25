@@ -760,7 +760,10 @@ internal class DiskFileSystem private constructor(
         val parent = resolveDirectory(parentPath)
         if (findChild(parent, path.name) != null) fsError(Errno.EXIST)
         DiskNames.check(path.name)
-        if (usedEntries >= quota.maxEntries || ENTRY_COST > roomFor(ENTRY_COST)) fsError(Errno.NOSPC, "ディスクがいっぱい")
+        // 空きの番人には、容量の判定を通った後で聞く（[writeAt] と同じ理由）
+        if (usedEntries >= quota.maxEntries || ENTRY_COST > quota.maxBytes - usedBytes || !space.allowsGrowth(ENTRY_COST)) {
+            fsError(Errno.NOSPC, "ディスクがいっぱい")
+        }
         val segs = parent.segments + path.name
         val target = hostPath(segs)
         host {
@@ -859,19 +862,23 @@ internal class DiskFileSystem private constructor(
         fsError(Errno.ACCES, "書けないファイル")
     }
 
-    /** [grow] バイト伸ばすときに使える、容量の残り。ホストの空きが足りなければ 0（#1285） */
-    private fun roomFor(grow: Long): Long = if (space.allowsGrowth(grow)) quota.maxBytes - usedBytes else 0
-
     private fun writeAt(node: Long, ch: FileChannel, position: Long, src: ByteArray, off: Int, len: Int): Int {
         if (position > Long.MAX_VALUE - len) fsError(Errno.FBIG)
         val before = ch.size()
         val grow = maxOf(0L, position + len - before)
         var count = len
         if (grow > 0) {
-            val room = roomFor(grow)
-            if (grow > room) {
-                count = (len - (grow - maxOf(0L, room))).coerceAtMost(len.toLong()).toInt()
-                if (count <= 0) fsError(Errno.NOSPC, "ディスクがいっぱい")
+            // 伸ばさずに書ける分（ファイルの終わりより後ろから書くなら、空く隙間の分だけ負）
+            val keep = len - grow
+            var added = minOf(grow, maxOf(0L, quota.maxBytes - usedBytes))
+            // ホストの空きの番人（#1285）には、容量の判定を通って実際に伸ばすときだけ、その量を聞く。容量で断る分まで足した量に数えると、
+            // 断られる書き込みを繰り返すだけで、書くスレッドが毎回空きを測る
+            if (added > 0 && (keep + added <= 0 || !space.allowsGrowth(added))) added = 0
+            if (added < grow) {
+                // Int にしてから比べない（大きな位置への書き込みは負の大きな値になり、下の 32 ビットだけを取ると正になる）
+                val fits = keep + added
+                if (fits <= 0) fsError(Errno.NOSPC, "ディスクがいっぱい")
+                count = fits.toInt()
             }
         }
         val buf = ByteBuffer.wrap(src, off, count)
@@ -886,7 +893,8 @@ internal class DiskFileSystem private constructor(
     private fun resize(node: Long, ch: FileChannel, size: Long) {
         val before = ch.size()
         if (size > before) {
-            if (size - before > roomFor(size - before)) fsError(Errno.NOSPC, "ディスクがいっぱい")
+            val grow = size - before
+            if (grow > quota.maxBytes - usedBytes || !space.allowsGrowth(grow)) fsError(Errno.NOSPC, "ディスクがいっぱい")
             ch.write(ByteBuffer.wrap(ByteArray(1)), size - 1)
         } else if (size < before) {
             ch.truncate(size)
