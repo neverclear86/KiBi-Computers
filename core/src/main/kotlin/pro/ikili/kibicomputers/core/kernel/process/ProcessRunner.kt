@@ -1544,10 +1544,10 @@ internal class ProcessRunner(private val machine: Machine) {
             rt.rewindCompareCost += fuel
         }
 
-        override fun pushSite(site: Long, siteFuel: Long) {
+        override fun pushSite(site: Long, frameFuel: Long) {
             push(site)
-            // 巻き直しは頭から順に、止まった待ち点までを確かめる
-            rt.rewindSiteCost += (site + 1) * siteFuel
+            // 巻き直しは頭から順に、止まった待ち点まで通る
+            rt.rewindSiteCost += frameFuel
             // 巻き直しは途中で止められないので、巻き戻しながら見積もって先に止める（#1279。燃料を計測しないプロセスにも掛ける）
             val cost = rewindCost(rt)
             if (cost > FuelCosts.ASYNC_MAX_COST) throw AsyncStackOverflowException("1 回の巻き戻し・巻き直しの費用（$cost）が上限（${FuelCosts.ASYNC_MAX_COST}）を超えた")

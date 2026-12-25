@@ -101,7 +101,8 @@ internal enum class AsyncifyDebug {
  * - import の関数 `kibi.async_push`（`(i64) -> ()`）・`kibi.async_pop`（`() -> (i64)`）。退避先はホスト（カーネル）で、
  *   線形メモリには書かない（モジュールのメモリの配置を変えない）。import の関数の最後に足す
  * - import の関数 `kibi.async_push_site`（`(i64, i64) -> ()`。#1279）。フレームの最後の値（止まった待ち点の番号）を積み、巻き直しでその関数の
- *   待ち点を 1 つ確かめる燃料（関数ごとの定数。[FunctionRewriter.siteFuel]）を知らせる。`async_pop` の後に並ぶので、定義済みの関数の番号は合わせて3つずれる
+ *   そのフレームを止まった待ち点まで巻き直す燃料（待ち点ごとの重み × 関数ごとの単価。[FunctionRewriter.siteFuel]）を知らせる。`async_pop` の後に並ぶので、
+ *   定義済みの関数の番号は合わせて3つずれる
  * - 可変の i32 のグローバル（状態。0 = NORMAL、1 = UNWINDING、2 = REWINDING）。`kibi_async_state` という名前で export する
  *
  * 1つの関数が巻き戻しで積む値の並び: 退避するローカル（番号の小さい順。i32・f32・f64 は 64 ビットに広げる。
@@ -1561,6 +1562,15 @@ private class Transformer(
         private var siteCount = 0
         private val kLocal: Int
 
+        /** 止まった待ち点までの巻き直しの重み（i32。#1279。[siteUnits]）を入れるローカル。[kLocal] と同じく、巻き戻しの出口へ跳ぶ直前に書く（退避しない） */
+        private val unitsLocal: Int
+
+        /**
+         * ここまでに書いたもののうち、後ろの待ち点への巻き直しが通る、待ち点の確かめのほかの手間の数（#1279）: ラン（`if (state == NORMAL)`）と
+         * 参照の上書きの確かめは 1、待ち点を含む構造は 1 に運ぶ値の数を足したもの
+         */
+        private var passes = 0L
+
         /** 待ち点にした燃料切れの呼び出しの数 */
         var yieldSites = 0
             private set
@@ -1589,6 +1599,7 @@ private class Transformer(
             for (i in list.indices) endOf[list[i]] = insEnd(list, i, bodyEnd)
             if (localTypes.any { it == V128 }) throw AsyncifyUnsupported("SIMD（v128）のローカル変数には対応していない")
             kLocal = newLocal(I32)
+            unitsLocal = newLocal(I32)
             fuelSites?.let { sites ->
                 val starts = HashSet<Int>(list.size * 2)
                 for (ins in list) starts += ins.address()
@@ -1724,7 +1735,7 @@ private class Transformer(
             // 巻き直しで書き直してから読む（#447）ので要らず、[clearTemp] が上書きしないので、退避すると使い終わった参照が後の待ち点で積まれる（#1059）
             val saved = localTypes.indices.filter { i ->
                 when {
-                    i == kLocal || i in dedicated -> false
+                    i == kLocal || i == unitsLocal || i in dedicated -> false
                     live == null -> true
                     i < origLocals -> live[i]
                     else -> i in savedTemps
@@ -1748,7 +1759,7 @@ private class Transformer(
             deadRefs?.sets?.forEach { set -> for (x in set) if (isNonNullParam(x) && x !in deadFlag) deadFlag[x] = newLocal(I32) }
             savedTotal += saved.size
             if (perSite != null) countPerSite(perSite, saved.size, if (live == null) null else liveAt)
-            localsTotal += localTypes.size - 1
+            localsTotal += localTypes.size - 2
 
             // ローカル変数の宣言
             val r = Reader(wasm, bodyStart, list.first().address())
@@ -1825,7 +1836,7 @@ private class Transformer(
                 // テスト用: 戻さないローカルにごみを入れる（生存の解析の漏れを、0 で初期化された値がたまたま合うことで見逃さないため）
                 for (i in localTypes.indices) {
                     // 印のローカル（#1151。isSaved の後に足した）も 0 のままにする（ごみが入ると、生きている引数を積まなくなる）
-                    if (i == kLocal || i >= isSaved.size || isSaved[i]) continue
+                    if (i == kLocal || i == unitsLocal || i >= isSaved.size || isSaved[i]) continue
                     when (localTypes[i]) {
                         I32 -> { out.u8(0x41); out.sleb(POISON.toInt().toLong()) }
                         I64 -> { out.u8(0x42); out.sleb(POISON) }
@@ -1891,7 +1902,12 @@ private class Transformer(
                 }
                 out.u8(0x10); out.leb(pushFunc)
             }
-            out.u8(0x20); out.leb(kLocal); out.u8(0xAD); out.u8(0x42); out.sleb(siteFuel(out.size())); out.u8(0x10); out.leb(pushSiteFunc)
+            val price = siteFuel(out.size())
+            out.u8(0x20); out.leb(kLocal); out.u8(0xAD)
+            // 重み × 待ち点の単価 ÷ 待ち点の重み
+            out.u8(0x20); out.leb(unitsLocal); out.u8(0xAD); out.u8(0x42); out.sleb(price); out.u8(0x7E)
+            out.u8(0x42); out.sleb(FuelCosts.ASYNC_SITE_UNITS); out.u8(0x80)
+            out.u8(0x10); out.leb(pushSiteFunc)
             dummies(out, sig.results)
             out.u8(0x0B)
             return siteCount to saved.size
@@ -1900,6 +1916,23 @@ private class Transformer(
         /** 巻き直しで待ち点 1 つを確かめる燃料（#1279）。[bodyBytes] は、書き換えた後の本体の大きさ */
         private fun siteFuel(bodyBytes: Int): Long =
             if (bodyBytes >= FuelCosts.ASYNC_HUGE_BODY_BYTES) FuelCosts.ASYNC_SITE_HUGE else FuelCosts.ASYNC_SITE
+
+        /**
+         * 待ち点 [k] まで巻き直す重み（#1279）。巻き直しは頭から順に通るので、[k] までの待ち点の確かめと、それより前に書いたランと構造（[passes]）を数える。
+         * 待ち点 1 つの重みは、手前のラン・構造の [FuelCosts.ASYNC_SITE_UNITS] 個分までを含むので、大きい方を取る。待ち点の数だけだと、ランを挟んで
+         * 深く入れ子にした構造の底の待ち点が、ほぼただになる。`if` の通らない側の分も数える（多めに見積もる）
+         */
+        private fun siteUnits(k: Int): Long = maxOf(FuelCosts.ASYNC_SITE_UNITS * (k + 1L), passes).coerceAtMost(Int.MAX_VALUE.toLong())
+
+        /** 待ち点の呼び出しの後で、巻き戻し中なら k = [k] と重みを置いて `$unwind` へ跳ぶ。[depth] は `$unwind` のラベル */
+        private fun emitUnwindBranch(out: Sink, k: Int, depth: Int) {
+            out.u8(0x23); out.leb(stateGlobal); out.u8(0x41); out.sleb(UNWINDING.toLong()); out.u8(0x46)
+            out.u8(0x04); out.u8(0x40)
+            out.u8(0x41); out.sleb(k.toLong()); out.u8(0x21); out.leb(kLocal)
+            out.u8(0x41); out.sleb(siteUnits(k)); out.u8(0x21); out.leb(unitsLocal)
+            out.u8(0x0C); out.leb(depth)
+            out.u8(0x0B)
+        }
 
         /** [i] が、型を替えていない関数の null を許さない参照の引数か（ローカルの型が関数の型で決まり、null を入れられない。#1059・#1151） */
         private fun isNonNullParam(i: Int): Boolean = i < sig.params.size && !paramsRetyped && isNonNull(localTypes[i])
@@ -2742,11 +2775,13 @@ private class Transformer(
                         resultTemps = emitCallSite(out, node.ins, args, argNonNull, keepArgs, callSig!!.results, m)
                     }
                     is Struct -> {
+                        val (params, res, btEnd) = blockSig(node.open)
+                        // 巻き直しが通る: 見出し 1 つと、積み直す引数（`if` は条件も）・受け取る結果（#1279）
+                        passes += 1 + args.size + res.size
                         for (a in args) {
                             out.u8(0x20); out.leb(a)
                             clearTemp(out, a, normalOnly = true)
                         }
-                        val (params, res, btEnd) = blockSig(node.open)
                         // 見出し（try_table の catch のラベルは外側から数えるので、そのままでよい）
                         val headerEnd = if (node.open.opcode() == OpCode.TRY_TABLE) endOf[node.open]!! else btEnd
                         if ((params + res).none(::isNonNull)) {
@@ -2790,6 +2825,7 @@ private class Transformer(
                 }
             } else {
                 normalRuns++
+                passes++
                 out.u8(0x23); out.leb(stateGlobal); out.u8(0x45)
                 out.u8(0x04); blockType(out, results)
                 for (p in pending) getForCode(out, p)
@@ -2824,6 +2860,7 @@ private class Transformer(
                 // 一時ローカルは使い回すので、止まった呼び出しより前の構造を巻き直しで通るときに上書きすると、入口で戻したばかりの
                 // 後ろの待ち点の keep（同じ一時ローカル）が null になってしまう。値が読まれたあとに残る分は、巻き戻しの時点で
                 // すでに null にしてあった値の写しなので、そのままでよい
+                passes++
                 out.u8(0x23); out.leb(stateGlobal); out.u8(0x45)
                 out.u8(0x04); out.u8(0x40)
             }
@@ -2846,6 +2883,7 @@ private class Transformer(
         private fun emitRun(out: Sink, prefix: List<Int>, nodes: List<Node>, suffix: List<Int>) {
             if (prefix.isEmpty() && nodes.isEmpty() && suffix.isEmpty()) return
             normalRuns++
+            passes++
             out.u8(0x23); out.leb(stateGlobal); out.u8(0x45)
             out.u8(0x04); out.u8(0x40)
             for (p in prefix) getForCode(out, p)
@@ -2864,6 +2902,7 @@ private class Transformer(
          */
         private fun emitCondRun(out: Sink, prefix: List<Int>, nodes: List<Node>, suffix: List<Int>, cond: Int) {
             normalRuns++
+            passes++
             out.u8(0x23); out.leb(stateGlobal); out.u8(0x45)
             out.u8(0x04); out.u8(I32)
             for (p in prefix) getForCode(out, p)
@@ -2902,11 +2941,7 @@ private class Transformer(
             emitPlain(out, get, 0)
             out.u8(0x10); out.leb(asyncFuelFunc)
             yieldSites++
-            out.u8(0x23); out.leb(stateGlobal); out.u8(0x41); out.sleb(UNWINDING.toLong()); out.u8(0x46)
-            out.u8(0x04); out.u8(0x40)
-            out.u8(0x41); out.sleb(k.toLong()); out.u8(0x21); out.leb(kLocal)
-            out.u8(0x0C); out.leb(m + 3)
-            out.u8(0x0B)
+            emitUnwindBranch(out, k, m + 3)
             emitPlain(out, set, 0)
             out.u8(0x0B)
             out.u8(0x0B)
@@ -2953,11 +2988,7 @@ private class Transformer(
             }
             args.forEach(::release)
             // 巻き戻し中なら k = K として $unwind へ
-            out.u8(0x23); out.leb(stateGlobal); out.u8(0x41); out.sleb(UNWINDING.toLong()); out.u8(0x46)
-            out.u8(0x04); out.u8(0x40)
-            out.u8(0x41); out.sleb(k.toLong()); out.u8(0x21); out.leb(kLocal)
-            out.u8(0x0C); out.leb(m + 3)
-            out.u8(0x0B)
+            emitUnwindBranch(out, k, m + 3)
             // 止まらずに戻ってきたら、使い終わった引数の参照を上書きする
             args.forEachIndexed { j, a -> if (keepArgs[j]) clearTemp(out, a) }
             val temps = results.map(::alloc)

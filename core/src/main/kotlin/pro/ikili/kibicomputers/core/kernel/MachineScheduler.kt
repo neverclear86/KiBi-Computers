@@ -285,7 +285,10 @@ public class MachineScheduler private constructor(
      */
     internal val fuelUnwindCost = AtomicLong()
 
-    /** [fuelUnwindCost] の、入出力の待ちで巻き戻したときの分（数え口。#1279。[fuelConsumed] にも含む） */
+    /**
+     * [fuelUnwindCost] に数えない道で引いた、巻き戻し・巻き直しの費用の合計（数え口。#1279。[fuelConsumed] にも含む）: 入出力の待ちで巻き戻した分と、
+     * 巻き戻しの途中か待ちを登録する前にプロセスが終わった（上限・kill。燃料切れの巻き戻しの途中も）分
+     */
     internal val waitUnwindCost = AtomicLong()
 
     /**
@@ -442,6 +445,9 @@ public class MachineScheduler private constructor(
 
     /** [fuelUnwindCost] の今の値（接続層の負荷試験が読む。#740） */
     public val fuelUnwindCostTotal: Long get() = fuelUnwindCost.get()
+
+    /** [waitUnwindCost] の今の値（接続層の負荷試験が読む。#1279） */
+    public val waitUnwindCostTotal: Long get() = waitUnwindCost.get()
 
     /** 実行ファイルを実際に読み込んだ回数（共有に当たった分は数えない。接続層の負荷試験が読む。#1203） */
     public val programLoadCount: Long get() = programs.loads.get()

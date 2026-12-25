@@ -235,7 +235,7 @@ internal class ProcessRuntime(
     var rewindCompareCost: Long = 0
 
     /**
-     * 巻き戻しで退避したフレームの、次の巻き直しで確かめる待ち点の燃料の和（#1279。`WasmAsyncStack.pushSite`）。扱いは [rewindCompareCost] と同じ。
+     * 巻き戻しで退避したフレームの、次の巻き直しで止まった待ち点まで通る燃料の和（#1279。`WasmAsyncStack.pushSite`）。扱いは [rewindCompareCost] と同じ。
      * フレーム 1 つにつき必ず正の値を足すので、0 なら「前に引いてから巻き戻していない」
      */
     var rewindSiteCost: Long = 0

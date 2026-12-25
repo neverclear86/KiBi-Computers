@@ -42,15 +42,29 @@ internal object FuelCosts {
 
     /**
      * 巻き直しで、止まった呼び出しに着くまでに確かめる待ち点 1 つあたりの燃料（#1279。約 10 ns）。変換が関数ごとに選んで埋める。
-     * 大きな関数（変換した後の本体が [ASYNC_HUGE_BODY_BYTES] 以上）は [ASYNC_SITE_HUGE]。仮の値（確定は #251）
+     * 大きな関数（変換した後の本体が [ASYNC_HUGE_BODY_BYTES] 以上）は [ASYNC_SITE_HUGE]。仮の値（確定は #251）。
+     *
+     * 変換の出力に入る値なので、変えるときは `Instrumentation.VERSION` も上げる（[ASYNC_SITE_HUGE]・[ASYNC_HUGE_BODY_BYTES]・[ASYNC_SITE_UNITS] も同じ）
      */
     const val ASYNC_SITE: Long = 2
 
-    /** [ASYNC_SITE] の、大きな関数の値（約 100〜280 ns。HotSpot は 8,000 バイトを超えるメソッドを JIT しないので、桁が変わる） */
+    /**
+     * [ASYNC_SITE] の、大きな関数の値（約 100〜280 ns。HotSpot は 8,000 バイトを超えるメソッドを JIT しないので、桁が変わる）。
+     * 変換の出力に入るので、変えるときは `Instrumentation.VERSION` も上げる
+     */
     const val ASYNC_SITE_HUGE: Long = 32
 
-    /** [ASYNC_SITE_HUGE] にする、変換した後の関数の本体の大きさ（WASM のバイト数） */
+    /** [ASYNC_SITE_HUGE] にする、変換した後の関数の本体の大きさ（WASM のバイト数）。変えるときは `Instrumentation.VERSION` も上げる */
     const val ASYNC_HUGE_BODY_BYTES: Int = 4_096
+
+    /**
+     * 待ち点 1 つの重み（#1279）。巻き直しが通るほかの確かめと構造（ラン、待ち点を含む構造とその運ぶ値、参照の上書きの確かめ）は 1 つが重み 1。
+     * フレームの燃料は、「止まった待ち点までの待ち点の数 × これ」と「その手前のほかの確かめと構造の数」の大きい方に、[ASYNC_SITE]（大きな関数は
+     * [ASYNC_SITE_HUGE]）を掛けてこれで割ったもの。待ち点 1 つの単価は、手前のラン・構造 4 つまでを含み、超える分はランなどが 1 つで単価の 1/4。
+     * lua.wasm の大きな関数は待ち点 1 つに約 5〜7 個で、その入れ子の限界の実測の時間（燃料 1 が約 6 ns）に合う。
+     * 変えるときは `Instrumentation.VERSION` も上げる
+     */
+    const val ASYNC_SITE_UNITS: Long = 4
 
     /**
      * 1 回の巻き戻し・巻き直しの費用（燃料）の上限（#1279）。巻き直しは途中で止められないので、これを超える深さで待とうとしたプロセスは、

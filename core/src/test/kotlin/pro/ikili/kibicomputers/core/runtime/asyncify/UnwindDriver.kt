@@ -38,7 +38,7 @@ internal class SaveStack(private val acceptRefs: Boolean = true) : WasmAsyncStac
     var rewindCalls = 0
         private set
 
-    /** [pushSite] で知らされた (待ち点の番号, 待ち点 1 つの燃料) */
+    /** [pushSite] で知らされた (待ち点の番号, そのフレームの巻き直しの燃料) */
     val sites = ArrayList<Pair<Long, Long>>()
 
     /** [refRoots] を空にする（数え直しの根を渡さない形と比べる） */
@@ -64,9 +64,9 @@ internal class SaveStack(private val acceptRefs: Boolean = true) : WasmAsyncStac
 
     override fun refRoots(): Array<Any?> = if (hideRoots) arrayOfNulls(0) else refs.toTypedArray()
 
-    override fun pushSite(site: Long, siteFuel: Long) {
+    override fun pushSite(site: Long, frameFuel: Long) {
         push(site)
-        sites += site to siteFuel
+        sites += site to frameFuel
     }
 
     override fun rewindCost(fuel: Long) {

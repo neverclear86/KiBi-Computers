@@ -482,9 +482,9 @@ public interface WasmAsyncStack {
 
     /**
      * 巻き戻しで退避した 1 つのフレームの最後の値として、止まった待ち点の番号 [site]（0 から）を積む（#1279）。取り出すのは [pop]。
-     * [siteFuel] は、巻き直しでこの関数の待ち点を 1 つ確かめる燃料（関数ごとの定数）。既定は積むだけ（燃料を数えない退避先）
+     * [frameFuel] は、このフレームを [site] まで巻き直す燃料（正。手前の待ち点の確かめと、通るラン・構造の分）。既定は積むだけ（燃料を数えない退避先）
      */
-    public fun pushSite(site: Long, siteFuel: Long) {
+    public fun pushSite(site: Long, frameFuel: Long) {
         push(site)
     }
 
@@ -530,11 +530,11 @@ public object WasmAsync {
 
     /**
      * フレームの最後の値（止まった待ち点の番号）を積む import の名前（#1279）。型は [PUSH_SITE_TYPE]。ランタイムは [WasmAsyncStack.pushSite] に
-     * つなぐ。[PUSH] と分けるのは、並びの中の番号を退避したローカルと見分けられず、巻き直しで飛ばす待ち点の手間を数えられないため
+     * つなぐ。[PUSH] と分けるのは、並びの中の番号を退避したローカルと見分けられず、番号で決まる巻き直しの手間を数えられないため
      */
     public const val PUSH_SITE: String = "async_push_site"
 
-    /** [PUSH_SITE] の型 `(i64 待ち点の番号, i64 待ち点 1 つの燃料) -> ()` */
+    /** [PUSH_SITE] の型 `(i64 待ち点の番号, i64 そのフレームの巻き直しの燃料) -> ()` */
     @JvmField
     public val PUSH_SITE_TYPE: WasmFunctionType = WasmFunctionType.of(listOf(WasmValueType.I64, WasmValueType.I64), emptyList())
 

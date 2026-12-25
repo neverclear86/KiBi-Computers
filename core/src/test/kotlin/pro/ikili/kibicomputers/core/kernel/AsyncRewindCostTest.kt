@@ -21,6 +21,7 @@ import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 import pro.ikili.kibicomputers.core.wasi.p2.P2Testing
 import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
@@ -38,10 +39,12 @@ class AsyncRewindCostTest {
 
     /**
      * [depth] 段再帰した底で「1 バイト読んで 1 バイト書く」を繰り返す（[spin] なら計算し続ける）。段ごとに、呼び出しをまたぐ i64 を [live] 個持ち、
-     * 頭に `br_if` で飛び越える待ち点（呼び出し）を [skipped] 個置く
+     * 頭に `br_if` で飛び越える待ち点（呼び出し）を [skipped] 個置く。[nest] が正なら、ランを挟んで [nest] 段入れ子にした構造の底に待ち点を
+     * 1 つ置き、それも丸ごと飛び越える
      */
-    private fun guest(depth: Int, live: Int = 0, skipped: Int = 0, spin: Boolean = false): ByteArray = guests.getOrPut(listOf(depth, live, skipped, spin)) {
+    private fun guest(depth: Int, live: Int = 0, skipped: Int = 0, spin: Boolean = false, nest: Int = 0): ByteArray = guests.getOrPut(listOf(depth, live, skipped, spin, nest)) {
         val each = 0 until live
+        val nested = if (nest > 0) "${"(block (nop) ".repeat(nest)}(call %never)${")".repeat(nest)}" else ""
         val bottom = if (spin) {
             // 止まりうる関数にするため、通らない待ち点を 1 つ置く
             "(if (i32.eqz (global.get %skip)) (then (call %never))) (global.set %g (i64.add (global.get %g) (i64.const 1)))"
@@ -59,7 +62,7 @@ class AsyncRewindCostTest {
               (func %never (drop (call %r (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8))))
               (func %bottom (loop %l $bottom (br %l)))
               (func %rec (param %d i32) ${each.joinToString(" ") { "(local %v$it i64)" }}
-                (block %s (br_if %s (global.get %skip)) ${"(call %never) ".repeat(skipped)})
+                (block %s (br_if %s (global.get %skip)) ${"(call %never) ".repeat(skipped)}$nested)
                 ${each.joinToString(" ") { "(local.set %v$it (i64.extend_i32_u (local.get %d)))" }}
                 (if (i32.eqz (local.get %d)) (then (call %bottom)) (else (call %rec (i32.sub (local.get %d) (i32.const 1)))))
                 ${each.joinToString(" ") { "(global.set %g (i64.add (global.get %g) (local.get %v$it)))" }})
@@ -99,6 +102,19 @@ class AsyncRewindCostTest {
             h.scheduler.tick()
             condition()
         }
+
+        fun runnable() = m.lock.withLockValue { rt.process.state == ProcessState.RUNNABLE }
+
+        fun waiting() = idle()
+
+        /** 入力のストリームに残っているバイトを、ゲストの代わりに読み捨てる */
+        fun drain() = m.lock.withLockValue {
+            val s = m.kernel.objects[input] as ByteStream
+            s.read(ByteArray(s.available), 0, s.available, m.wakeSink)
+            Unit
+        }
+
+        fun tickUntilTrue(message: String, condition: () -> Boolean) = tickUntil(message, condition)
 
         fun awaitIdle() {
             tickUntil("入力を待たない") { idle() || rt.process.state.isTerminal }
@@ -199,6 +215,55 @@ class AsyncRewindCostTest {
     }
 
     @Test
+    fun `ランを挟んで深く入れ子にした構造の底の待ち点は、段の数だけ数え、深い再帰は上限で終わる`() = timeout(limit) {
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            val flat = Guest(h, h.big(), "g", guest(200))
+            flat.awaitIdle()
+            flat.echo()
+            val waits = AtomicInteger()
+            var deepPid = -1
+            val m = h.big()
+            h.scheduler.hooks.beforeWaitRegister = { mm, pid -> if (mm === m && pid == deepPid) waits.incrementAndGet() }
+            deepPid = m.lock.withLockValue { m.kernel.processes.all().maxOfOrNull { it.pid } ?: 0 } + 1
+            // 待ち点は 2 つほどでも、1 フレームを巻き直すと 1,000 段の構造を通る
+            val g = Guest(h, m, "g", guest(200, nest = 1_000))
+            assertEquals(deepPid, g.pid)
+            assertEquals(ProcessState.CRASHED, g.awaitEnd())
+            assertEquals(cannotSuspend, g.rt.crashReason)
+            assertEquals(0, waits.get(), "待ち点に着いた（巻き直しうる）")
+        }
+    }
+
+    @Test
+    fun `待つ条件がそろっていても、費用を引いた燃料が残らなければ、燃料が戻ってから巻き直す`() = timeout(limit) {
+        for (drained in listOf(false, true)) {
+            Harness(execRuntime = EndiveRuntime()).use { h ->
+                // 待ち 1 回の費用（約 50 万燃料）が、1 tick の燃料より大きい
+                val m = h.machine(fuelPerTick = 100_000)
+                val g = Guest(h, m, "g", guest(1000, live = 60))
+                g.awaitIdle()
+                // 次に待ちを登録する直前に入力を足して、条件が最初からそろった形にする
+                val once = AtomicBoolean()
+                h.scheduler.hooks.beforeWaitRegister = { mm, pid -> if (mm === m && pid == g.pid && once.compareAndSet(false, true)) g.send("b") }
+                assertEquals(0L, h.scheduler.rewindDebtParks.get())
+                g.send("a")
+                g.tickUntilTrue("燃料待ちに並ばない") { h.scheduler.rewindDebtParks.get() == 1L }
+                assertTrue(g.runnable(), "${g.rt.process.state}: ${g.rt.lastError}")
+                assertEquals(1, g.written(), "巻き直して読んだ")
+                if (drained) {
+                    // 起きるまでにそろいが消えたら、巻き直して読めず、待ち直す
+                    g.drain()
+                    g.tickUntilTrue("待ち直さない") { g.waiting() }
+                    assertEquals(1, g.written())
+                    g.send("c")
+                }
+                g.tickUntilTrue("燃料が戻っても続かない") { g.written() == 2 && g.waiting() }
+                assertEquals(1L, h.scheduler.rewindDebtParks.get())
+            }
+        }
+    }
+
+    @Test
     fun `小さな関数の深い再帰は、入力待ちでも燃料切れでも続く`() = timeout(limit) {
         Harness(deepStack, execRuntime = EndiveRuntime()).use { h ->
             val g = Guest(h, h.big(), "g", guest(20_000))
@@ -238,18 +303,41 @@ class AsyncRewindCostTest {
         }
     }
 
-    /** Lua は C の呼び出しの入れ子を 200 までで止めるので、その底で待っても上限に届かない */
+    /**
+     * Lua は C の呼び出しの入れ子を 200 までで止めるので、その底で待っても上限に届かない。大きな関数（luaV_execute など）の 1 段の費用は、
+     * どの命令の呼び出しで止まったかで変わるので、入れ子になる形を並べる（設計書 3.2 節に書いた形）
+     */
     @Test
     fun `Luaの入れ子の限界で待っても続く`() = timeout(limit) {
         val lua = P2Testing.resource("/kibicomputers/wasm/lua.wasm")
+        /** 値に `n` を持つ、メタメソッド [name] の本体が [body] の表を作る `mk(n)` */
+        fun meta(name: String, body: String) = "local mt = {} local function mk(n) return setmetatable({n = n}, mt) end mt.$name = function(a, b) $body end "
+        /** `n` が 0 の底で待つ関数 `f(n)` */
+        fun f(body: String) = "local function f(n) if n == 0 then wait() return end $body end f(%d)"
         val scripts = mapOf(
-            "メタメソッド" to "local t = setmetatable({}, {__index = function(t, k) if k == 0 then wait() return 0 end return t[k - 1] end}) return t[%d]",
+            "__index" to "local t = setmetatable({}, {__index = function(t, k) if k == 0 then wait() return 0 end return t[k - 1] end}) return t[%d]",
+            "__newindex" to "local t = setmetatable({}, {__newindex = function(t, k, v) if k == 0 then wait() return end t[k - 1] = v end}) t[%d] = 1",
+            "__lt" to meta("__lt", "if a.n == 0 then wait() return true end return mk(a.n - 1) < b") + "local v = mk(%d) < mk(0)",
+            "__le" to meta("__le", "if a.n == 0 then wait() return true end return mk(a.n - 1) <= b") + "local v = mk(%d) <= mk(0)",
+            "__eq" to meta("__eq", "if a.n == 0 then wait() return true end return mk(a.n - 1) == b") + "local v = mk(%d) == mk(0)",
+            "__add" to meta("__add", "if a.n == 0 then wait() return 1 end return mk(a.n - 1) + b") + "local v = mk(%d) + 1",
+            "__unm" to meta("__unm", "if a.n == 0 then wait() return 1 end return -mk(a.n - 1)") + "local v = -mk(%d)",
+            "__len" to meta("__len", "if a.n == 0 then wait() return 1 end return #mk(a.n - 1)") + "local v = #mk(%d)",
+            "__concat" to meta("__concat", "if a.n == 0 then wait() return '' end return mk(a.n - 1) .. b") + "local v = mk(%d) .. 'x'",
+            "__tostring" to meta("__tostring", "if a.n == 0 then wait() return '' end return tostring(mk(a.n - 1))") + "local v = tostring(mk(%d))",
+            "__close" to "local function f(n) local x <close> = setmetatable({}, {__close = function() if n == 0 then wait() else f(n - 1) end end}) end f(%d)",
+            "汎用 for の反復子" to f("for k in function() f(n - 1) return nil end do end"),
+            "pcall" to f("local ok, e = pcall(f, n - 1) if not ok then error(e, 0) end"),
+            "xpcall" to f("local ok, e = xpcall(f, function(m) return m end, n - 1) if not ok then error(e, 0) end"),
             "gsub" to "local function f(n) if n == 0 then wait() end return (('a'):gsub('a', function() return f(n - 1) end)) end f(%d)",
-            "コルーチン" to "local function c(n) return coroutine.wrap(function() if n == 0 then wait() end return c(n - 1) end)() end c(%d)",
+            "table.sort" to f("local done = false table.sort({2, 1}, function(a, b) if not done then done = true f(n - 1) end return a < b end)"),
+            "load" to f("local called = false load(function() if not called then called = true f(n - 1) return 'return' end return nil end)"),
+            "coroutine.wrap" to "local function c(n) return coroutine.wrap(function() if n == 0 then wait() end return c(n - 1) end)() end c(%d)",
+            "coroutine.resume" to "local function c(n) return coroutine.resume(coroutine.create(function() if n == 0 then wait() end return c(n - 1) end)) end c(%d)",
         )
         Harness(execRuntime = EndiveRuntime()).use { h ->
             for ((name, script) in scripts) {
-                val source = "local function wait() while true do io.write(io.read(1)) io.flush() end end\n" + script.replace("%d", "190")
+                val source = "local function wait() while true do io.write(io.read(1)) io.flush() end end\n" + script.replace("%d", "195")
                 val g = Guest(h, h.big(), "lua", lua, listOf("-e", source))
                 val cost = h.scheduler.waitUnwindCost.get()
                 g.awaitIdle()

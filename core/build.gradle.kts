@@ -102,6 +102,8 @@ val serialTestClasses: Set<String> = (
         "pro.ikili.kibicomputers.core.kernel.LuaParallelScaleTest",
         // シェルの深い入れ子が、ワーカーのスタック（5 MiB）の残りに頼る（#1266）。JIT のコンパイルが遅れるとフレームが大きいまま深く潜る
         "pro.ikili.kibicomputers.core.kernel.ShellTest",
+        // 読み込んだばかりの深い再帰が、ワーカーのスタックに収まることに頼る（#1279）。同じく JIT が遅れると落ちる
+        "pro.ikili.kibicomputers.core.kernel.AsyncRewindCostTest",
         // 入れ子の JUnit の @Timeout(300 ms) の中で、持ち主のロックを待つスレッドが park してからダンプを撮るのを確かめる（#927）
         "pro.ikili.kibicomputers.core.testing.ThreadDumpOnTimeoutTest",
     )
