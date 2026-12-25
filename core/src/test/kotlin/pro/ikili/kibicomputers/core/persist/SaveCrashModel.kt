@@ -24,6 +24,9 @@ internal class Blob(val bytes: ByteArray) {
     /** 差分の基準の世代。差分でないか、読めなければ `null` */
     val baseGeneration: Long? by lazy { read()?.deltaBase?.generation }
 
+    /** 指すモジュール（16進のハッシュ） */
+    val modules: Set<String> by lazy { read()?.let(::modulesOf).orEmpty().mapTo(HashSet(), ModuleStore::hex) }
+
     private fun read(): MachineSnapshot? = try {
         DataInputStream(bytes.inputStream()).use { MachineSnapshot.readFrom(it) }
     } catch (_: IOException) {
@@ -65,6 +68,12 @@ internal data class DiskImage(val entries: Map<String, Blob?>) {
     /** ディスクにある世代の印の全部 */
     val marks: Set<Int> by lazy { entries.filterKeys(GENERATION::matches).values.mapNotNullTo(HashSet()) { it?.mark } }
 
+    /** 置いてあるモジュール（16進のハッシュ） */
+    val modules: Set<String> by lazy { entries.keys.mapNotNullTo(HashSet()) { MODULE.matchEntire(it)?.groupValues?.get(1) } }
+
+    /** どれかの世代が指すモジュール */
+    val referencedModules: Set<String> by lazy { entries.filterKeys(GENERATION::matches).values.flatMapTo(HashSet()) { it!!.modules } }
+
     /** 一時ファイル（[target] に置き換えるもの）を書いている途中（前半だけ書けた）の写し */
     fun torn(target: String): DiskImage? {
         val prefix = target.removeSuffix(".wasm") + "."
@@ -91,6 +100,7 @@ internal data class DiskImage(val entries: Map<String, Blob?>) {
 
     companion object {
         private val GENERATION = Regex("machines/([0-9a-f-]{36})/([0-9]+)\\.bin")
+        private val MODULE = Regex("modules/([0-9a-f]{64})\\.wasm")
         private val MODULE_TEMP = Regex("(modules/[0-9a-f]{64})\\.\\d{4,}\\.tmp")
 
         /** [path] の、写しの中での名前。モジュールの一時ファイルの乱数の部分は、前に落ちたときに残ったものと重ならない番号にする */
@@ -189,9 +199,11 @@ internal data class CrashPoint(
 private const val ABI_HEAD = 8
 
 /** 印 [mark] を持つ、小さな写し。モジュール [module] を参照する */
-internal fun modelSource(mark: Int, module: ByteArray, base: DeltaBase?, coldBoot: ColdBootReason): MachineSnapshotSource =
+internal fun modelSource(mark: Int, module: SavedModule, base: DeltaBase?, coldBoot: ColdBootReason): MachineSnapshotSource =
     object : MachineSnapshotSource {
         override val deltaBase: DeltaBase? get() = base
+
+        override val modules: List<SavedModule> get() = listOf(module)
 
         override fun build(id: UUID, generation: Long, modVersion: String): MachineSnapshot {
             val kernel = ByteBuffer.allocate(Int.SIZE_BYTES).putInt(mark).array()
@@ -200,7 +212,7 @@ internal fun modelSource(mark: Int, module: ByteArray, base: DeltaBase?, coldBoo
                 out.writeInt(1)
                 out.writeShort(SnapshotSection.ABI_LAYER_P1)
                 out.writeShort(SnapshotSection.P1_LAYER_VERSION)
-                out.write(module)
+                out.write(module.sha256)
             }
             return MachineSnapshot(
                 id, generation, modVersion,
@@ -302,6 +314,9 @@ internal enum class Invariant(val title: String) {
 
     /** 復元が選ぶ世代の、基準とモジュールがある。掃除は、NBT が指す台の世代を消さない */
     REFERENCES_EXIST("基準とモジュールがある"),
+
+    /** どの世代も指さない、このサーバーで書いたモジュールが、落ちていない流れの終わりに残らない（#1285） */
+    NO_ORPHAN_MODULE("指されないモジュールを残さない"),
 }
 
 /** 復元（か読み込み）1 回の結果。[violations] は、破った不変条件 → 表のマスと、何が起きたか */
@@ -358,6 +373,23 @@ internal fun modelCapture(policy: CapturePolicy, rebooting: Boolean): ColdBootRe
     else -> ColdBootReason.REBOOT_PENDING
 }
 
+// ---- わざと壊した置き場 ----
+
+/** モジュールを、世代を書く仕事が終わってから書く（順が逆の置き場。[SaveCrashServer] が仕事の終わりに [flush] を呼ぶ） */
+internal class LateModuleStore(private val inner: ModuleStore) : ModuleStore by inner {
+    private val late = ArrayList<SavedModule>()
+
+    override fun put(sha256: ByteArray, bytes: ByteArray): ModulePut {
+        late += SavedModule(sha256, bytes)
+        return ModulePut.ADDED
+    }
+
+    fun flush() {
+        for (module in late) inner.put(module.sha256, module.bytes)
+        late.clear()
+    }
+}
+
 // ---- サーバー ----
 
 /**
@@ -370,6 +402,7 @@ internal fun modelCapture(policy: CapturePolicy, rebooting: Boolean): ColdBootRe
  * @param onPoint 落ちる位置ごとに呼ぶ（変更の直前・仕事と事象の終わり）。`null` なら写しを取らない
  * @param onCheck 読み込み・復元ごとの不変条件の結果
  * @param sabotage 開いた置き場（マシンとモジュール）をわざと壊す（検査器の確かめ用）
+ * @param wrapModules マシンの置き場に渡すモジュールの置き場を、わざと壊したもので包む（検査器の確かめ用）
  */
 internal class SaveCrashServer(
     private val root: Path,
@@ -377,9 +410,10 @@ internal class SaveCrashServer(
     private val onPoint: ((CrashPoint) -> Unit)?,
     private val onCheck: (RestoreCheck) -> Unit,
     private val sabotage: (MachineSaveStore, FileModuleStore) -> Unit = { _, _ -> },
+    private val wrapModules: (FileModuleStore) -> ModuleStore = { it },
 ) {
     /** 動いているマシン。[last] は最後に写した（戻した）印、[module] は実行中のモジュール */
-    private class ModelMachine(var last: Int?, val module: ByteArray) {
+    private class ModelMachine(var last: Int?, val module: SavedModule) {
         var rebooting = false
     }
 
@@ -408,6 +442,10 @@ internal class SaveCrashServer(
     private lateinit var index: MachineIdIndex
     private lateinit var store: MachineSaveStore
     private lateinit var modules: FileModuleStore
+    private lateinit var wrapped: ModuleStore
+
+    /** サーバーを開いたときにあったモジュール（消すのは掃除だけ） */
+    private var oldModules = emptySet<String>()
 
     /** 起きた事象の名前・口が呼ばれた変更の種類・claim の判定（列挙が空振りしていないかを確かめる） */
     val events = LinkedHashSet<String>()
@@ -418,6 +456,10 @@ internal class SaveCrashServer(
     var removedDirectories = 0
         private set
     var removedModules = 0
+        private set
+
+    /** 指す世代がなくなって、掃除を待たずに消えたモジュールの数（#1285） */
+    var releasedModules = 0
         private set
 
     /** ブロックがなくなって、まだチャンクを保存していない位置（停止のチャンクの保存に含める） */
@@ -436,9 +478,11 @@ internal class SaveCrashServer(
     private fun open() {
         jobs = ManualSaveExecutor()
         index = MachineIdIndex()
-        store = MachineSaveStore(root.resolve("machines"), index, "test", jobs)
-        store.uuidSource = { UUID(1, ledger.nextId).also { ledger = ledger.copy(nextId = ledger.nextId + 1) } }
         modules = FileModuleStore(root.resolve("modules"))
+        oldModules = DiskImage.of(root).modules
+        wrapped = wrapModules(modules)
+        store = MachineSaveStore(root.resolve("machines"), index, "test", jobs, modules = wrapped)
+        store.uuidSource = { UUID(1, ledger.nextId).also { ledger = ledger.copy(nextId = ledger.nextId + 1) } }
         val hook = StoreChangeHook(::beforeChange)
         store.changeHook = hook
         modules.changeHook = hook
@@ -447,6 +491,7 @@ internal class SaveCrashServer(
 
     private fun beforeChange(change: StoreChange, path: Path) {
         changes += change
+        if (change == StoreChange.DELETE && event != "掃除" && path.parent == root.resolve("modules") && path.toString().endsWith(".wasm")) releasedModules++
         snap(change, path)
         if (failure?.invoke(change, path) == true) throw IOException("No space left on device")
     }
@@ -466,6 +511,24 @@ internal class SaveCrashServer(
         events += name
         body()
         snap()
+    }
+
+    /** 書き込みの列の仕事を 1 つ進める。列が空なら `false` */
+    private fun runJob(): Boolean {
+        if (!jobs.runNext()) return false
+        (wrapped as? LateModuleStore)?.flush()
+        return true
+    }
+
+    /**
+     * 流れの終わりに、どの世代も指さない、このサーバーで書いたモジュールが残っていないかを確かめる。
+     * わざと壊した世代（[damage]）は、指すモジュールが読めないので、その流れでは見ない
+     */
+    fun checkNoOrphanModules() {
+        if (ledger.damaged.isNotEmpty()) return
+        val image = DiskImage.of(root)
+        if ((image.modules - oldModules - image.referencedModules).isEmpty()) return
+        onCheck(RestoreCheck(0, null, false, false, mapOf(Invariant.NO_ORPHAN_MODULE to ("モジュール" to "指す世代のないモジュールが残った"))))
     }
 
     private fun caseAt(owner: MachineOwner): Case = checkNotNull(cases[owner]) { "$owner に読み込んだケースがない" }
@@ -510,9 +573,7 @@ internal class SaveCrashServer(
         }
         // 走りごとに別のモジュールを使う（前の走りのモジュールは、その世代が消えたら掃除の対象になる）
         val bytes = "module-${ledger.machines.size}-${case.owner.x}".toByteArray()
-        val hash = ModuleStore.sha256(bytes)
-        check(modules.put(hash, bytes)) { "モジュールを置けない" }
-        case.machine = ModelMachine(null, hash)
+        case.machine = ModelMachine(null, SavedModule(ModuleStore.sha256(bytes), bytes))
     }
 
     /** 自動保存の取り出しと予約（再起動を待つ台は写さない）。[full] なら、基準があっても全体の写しにする */
@@ -533,14 +594,14 @@ internal class SaveCrashServer(
     /** 書き込みの列の仕事を全部進める。[fail] に当たる変更は失敗する */
     fun runJobs(name: String = "書き込みの仕事", fail: ((StoreChange, Path) -> Boolean)? = null): Unit = event(name) {
         failure = fail
-        while (jobs.runNext()) snap()
+        while (runJob()) snap()
         failure = null
         windows = emptySet()
     }
 
     /** 世代のファイルの書き込み（置き換え）を失敗させて、列を進める */
     fun failGenerationWrites(): Unit = runJobs("書き込みの失敗") { change, path ->
-        change == StoreChange.RENAME && path.fileName.toString() != OwnerRecord.FILE_NAME
+        change == StoreChange.RENAME && path.fileName.toString().let { it.endsWith(".bin") && it != OwnerRecord.FILE_NAME }
     }
 
     fun failOwnerWrites(): Unit = runJobs("書き込みの失敗") { change, path ->
@@ -683,7 +744,7 @@ internal class SaveCrashServer(
         while (!cleanup.finished) {
             check(++ticks < 1_000) { "掃除が終わらない" }
             cleanup.tick()
-            while (jobs.runNext()) snap()
+            while (runJob()) snap()
         }
         store.pollCompleted()
 
@@ -704,7 +765,7 @@ internal class SaveCrashServer(
         // 停止は、再起動を待つ台も写す。読み込まれていないチャンクの NBT は変わらない
         for (owner in cases.keys.toList()) event("停止の取り出し") { submit(caseAt(owner), CapturePolicy.KILL_TRANSIENT) }
         event("停止") {
-            while (jobs.runNext()) snap()
+            while (runJob()) snap()
         }
         receive()
         for (owner in (cases.keys + removedBlocks).toList()) chunkSave(owner)
@@ -722,7 +783,7 @@ internal class SaveCrashServer(
         val id = case.currentIdentity
         // その ID の書き込みの仕事が終わるまで、順番は来ない（#1273）
         while (id != null && !store.awaitRestorable(id.id, 0)) {
-            check(jobs.runNext())
+            check(runJob())
             snap()
         }
         if (ColdBootCause.forColdStart(true, id != null, case.lastClaim?.isNewId == true && id?.generation == 0L) != null) {
@@ -810,7 +871,8 @@ internal class SaveCrashServer(
         if (restored) {
             if (before.discarded[mark] in NEW_RUN_CELLS) ledger = before.undoNewRun(id.id).discard(larger, largerCell)
             ledger = ledger.revive(mark!!)
-            case.machine = ModelMachine(mark, modulesOf(store.readGeneration(id.id, selected!!).snapshot).single())
+            val hash = modulesOf(store.readGeneration(id.id, selected!!).snapshot).single()
+            case.machine = ModelMachine(mark, SavedModule(hash, modules.get(hash)!!))
             return
         }
         // 冷えた起動。再起動の途中の写し（X10）と、中身が全部戻せないと確かめた世代（V10）は、捨てた時間線になる
@@ -825,7 +887,7 @@ internal class SaveCrashServer(
     /** 復元が待つ仕事 [work] が終わるまで、書き込みの列を進める。成功したら `true` */
     private fun finish(work: CompletableFuture<Unit>): Boolean {
         while (!work.isDone) {
-            check(jobs.runNext())
+            check(runJob())
             snap()
         }
         return !work.isCompletedExceptionally

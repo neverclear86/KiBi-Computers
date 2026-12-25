@@ -1,6 +1,7 @@
 package pro.ikili.kibicomputers.core.kernel.vfs
 
 import pro.ikili.kibicomputers.core.kernel.process.StackHeadroom
+import pro.ikili.kibicomputers.core.persist.DiskSpaceGuard
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.channels.ClosedChannelException
@@ -43,6 +44,8 @@ import java.util.concurrent.TimeUnit
  *   外で消されたら `STALE`
  * - 容量: 普通のファイルの大きさの合計＋項目（根を除く）1つあたり [ENTRY_COST] バイト（[DiskQuota]）。マウントのときに木をたどって数え、
  *   その後はメモリ上の数で管理する（外での変更は、次のマウントまで数に入らないことがある。CC と同じ）
+ *   ホストの空きが下限を割っている間（[DiskSpaceGuard]。#1285）は、容量が残っていても、伸ばす操作（ファイルを作る・伸ばす書き込み・`setSize` の
+ *   拡大）だけを `NOSPC` で断る。上書き・縮小・削除・名前の変更は通す
  * - 時刻はホストの属性（ctime は mtime と同じ。Java の基本属性に ctime がないため）
  * - ホストのファイルは、fd で開いている間だけ開いたままにする（[retain]・[release]。CC と同じ）。数は [HostFileBudget] で数える。
  *   開いていない node の読み書き（復元した開いたファイルなど）は、その都度開いて閉じる
@@ -56,6 +59,7 @@ internal class DiskFileSystem private constructor(
     private val quota: DiskQuota,
     override val readOnly: Boolean,
     private val budget: HostFileBudget,
+    private val space: DiskSpaceGuard,
     private val lease: HostDiskLeases.Lease,
     private val generation: Long,
 ) : FileSystem {
@@ -756,7 +760,7 @@ internal class DiskFileSystem private constructor(
         val parent = resolveDirectory(parentPath)
         if (findChild(parent, path.name) != null) fsError(Errno.EXIST)
         DiskNames.check(path.name)
-        if (usedEntries >= quota.maxEntries || usedBytes + ENTRY_COST > quota.maxBytes) fsError(Errno.NOSPC, "ディスクがいっぱい")
+        if (usedEntries >= quota.maxEntries || ENTRY_COST > roomFor(ENTRY_COST)) fsError(Errno.NOSPC, "ディスクがいっぱい")
         val segs = parent.segments + path.name
         val target = hostPath(segs)
         host {
@@ -855,15 +859,20 @@ internal class DiskFileSystem private constructor(
         fsError(Errno.ACCES, "書けないファイル")
     }
 
+    /** [grow] バイト伸ばすときに使える、容量の残り。ホストの空きが足りなければ 0（#1285） */
+    private fun roomFor(grow: Long): Long = if (space.allowsGrowth(grow)) quota.maxBytes - usedBytes else 0
+
     private fun writeAt(node: Long, ch: FileChannel, position: Long, src: ByteArray, off: Int, len: Int): Int {
         if (position > Long.MAX_VALUE - len) fsError(Errno.FBIG)
         val before = ch.size()
         val grow = maxOf(0L, position + len - before)
-        val room = quota.maxBytes - usedBytes
         var count = len
-        if (grow > room) {
-            count = (len - (grow - maxOf(0L, room))).coerceAtMost(len.toLong()).toInt()
-            if (count <= 0) fsError(Errno.NOSPC, "ディスクがいっぱい")
+        if (grow > 0) {
+            val room = roomFor(grow)
+            if (grow > room) {
+                count = (len - (grow - maxOf(0L, room))).coerceAtMost(len.toLong()).toInt()
+                if (count <= 0) fsError(Errno.NOSPC, "ディスクがいっぱい")
+            }
         }
         val buf = ByteBuffer.wrap(src, off, count)
         var pos = position
@@ -877,7 +886,7 @@ internal class DiskFileSystem private constructor(
     private fun resize(node: Long, ch: FileChannel, size: Long) {
         val before = ch.size()
         if (size > before) {
-            if (size - before > quota.maxBytes - usedBytes) fsError(Errno.NOSPC, "ディスクがいっぱい")
+            if (size - before > roomFor(size - before)) fsError(Errno.NOSPC, "ディスクがいっぱい")
             ch.write(ByteBuffer.wrap(ByteArray(1)), size - 1)
         } else if (size < before) {
             ch.truncate(size)
@@ -945,13 +954,14 @@ internal class DiskFileSystem private constructor(
             quota: DiskQuota = DiskQuota(),
             readOnly: Boolean = false,
             budget: HostFileBudget = HostFileBudget(),
+            space: DiskSpaceGuard = DiskSpaceGuard.UNLIMITED,
             cancelled: () -> Boolean = { false },
         ): DiskFileSystem {
             if (!readOnly) Files.createDirectories(root)
             val real = root.toRealPath()
             if (!Files.isDirectory(real, LinkOption.NOFOLLOW_LINKS)) throw NotDirectoryException(real.toString())
             val (lease, generation) = HostDiskLeases.acquire(real, cancelled)
-            val fs = DiskFileSystem(real, quota, readOnly, budget, lease, generation)
+            val fs = DiskFileSystem(real, quota, readOnly, budget, space, lease, generation)
             try {
                 fs.recount()
             } catch (e: Throwable) {

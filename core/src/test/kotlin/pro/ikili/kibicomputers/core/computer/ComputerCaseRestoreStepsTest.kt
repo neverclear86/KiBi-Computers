@@ -75,6 +75,9 @@ class ComputerCaseRestoreStepsTest {
     @TempDir
     lateinit var dir: Path
 
+    /** スケジューラと保存の置き場で共有する、モジュールの置き場（#1285） */
+    private val modules = MemoryModuleStore()
+
     private val limit = Duration.ofSeconds(120)
     private val config = MachineConfig.DEFAULT
     private val owner = MachineOwner("o", 0, 0, 0)
@@ -151,7 +154,7 @@ class ComputerCaseRestoreStepsTest {
     ): Machine {
         holdInitDisk(manager, "disk-a")
         val bootable = BootConfig.builder().addBootDisk("disk-a").build()
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         val identity = store.assignNewId(owner)!!
         case.loadPoweredOn(true)
         assertTrue(case.beginRestore())
@@ -209,7 +212,7 @@ class ComputerCaseRestoreStepsTest {
         for ((code, discards) in cases) {
             val manager = newManager()
             try {
-                val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+                val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
                 var identity = store.assignNewId(owner)!!
                 if (code != null) {
                     identity = store.write(identity, owner) { id, generation, version ->
@@ -357,7 +360,7 @@ class ComputerCaseRestoreStepsTest {
             val case = ComputerCase<String>(CaseTier.BASIC)
             case.loadPoweredOn(true)
             assertTrue(case.beginRestore())
-            val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+            val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
             val identity = store.assignNewId(owner)!!
             val boot = BootConfig.builder().addBootDisk("none").build()
             // 先の起動は init を止めたままにするディスクで受け付けさせる。開けないディスクだと、起動が先に失敗して終わり
@@ -449,9 +452,9 @@ class ComputerCaseRestoreStepsTest {
 
     @Test
     fun `戻せたときにonReadyが投げても、積んだ呼び出しを配り直してdetachedで終え、finishedを呼ぶ`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         Captured().use { logs ->
-            Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+            Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
                 val (identity, callId) = saveWithQueuedCall(h, store)
 
                 // ケースで戻す。onReady はデバイスをつながずに投げる
@@ -485,9 +488,9 @@ class ComputerCaseRestoreStepsTest {
 
     @Test
     fun `戻せたときにonReadyの中で電源を切ったら、外したマシンの呼び出しは配り直さず、finishedは呼ぶ`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         Captured().use { logs ->
-            Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+            Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
                 val (identity, _) = saveWithQueuedCall(h, store)
 
                 val manager = MachineManager<String>(h.scheduler, MachineErrorListener { _, _ -> })

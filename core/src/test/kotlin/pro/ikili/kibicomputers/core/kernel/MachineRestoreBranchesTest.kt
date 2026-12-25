@@ -85,11 +85,15 @@ class MachineRestoreBranchesTest {
     @TempDir
     lateinit var dir: Path
 
+    /** スケジューラと保存の置き場で共有する、モジュールの置き場（#1285） */
+    private val modules = MemoryModuleStore()
+
     private val limit = Duration.ofSeconds(120)
     private val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
 
     /** 置き場の根（ディスクのディレクトリとは分ける。置き場の根に UUID でないディレクトリを置かない） */
-    private fun newStore(): MachineSaveStore = MachineSaveStore(Files.createDirectories(dir.resolve("saves")), MachineIdIndex(), "test")
+    private fun newStore(modules: ModuleStore = this.modules): MachineSaveStore =
+        MachineSaveStore(Files.createDirectories(dir.resolve("saves")), MachineIdIndex(), "test", modules = modules)
 
     private fun resource(name: String): ByteArray =
         requireNotNull(javaClass.getResourceAsStream("/kibicomputers/wasm/$name")) { "$name がリソースにない" }.use { it.readBytes() }
@@ -268,7 +272,7 @@ class MachineRestoreBranchesTest {
     @Test
     fun `差分の世代から戻すと、基準と合わせた差分の時点から続き、基準が消えていればUNREADABLE`() = timeout(limit) {
         val store = newStore()
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             openFreshRoot(h)
             val m = h.machine(fuelPerTick = 10_000_000)
             val s = startPrompt(h, m, TestMemoryFileSystem())
@@ -345,7 +349,7 @@ class MachineRestoreBranchesTest {
     @Test
     fun `不変のv128のグローバルだけを持つプロセスは、保存の世代に残り、戻した後もグローバルの初期値を読める`() = timeout(limit) {
         val store = newStore()
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             openFreshRoot(h)
             val m = h.machine(fuelPerTick = 10_000_000)
             val s = start(m, TestMemoryFileSystem(), "", "/bin/v128", listOf("v128"), module = v128Command)
@@ -378,7 +382,7 @@ class MachineRestoreBranchesTest {
     @Test
     fun `燃料待ちのRUNNABLEのプロセスを戻すと、退避した値から続けて最後まで動く`() = timeout(limit) {
         val store = newStore()
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             openFreshRoot(h)
             val m = h.machine(fuelPerTick = 20_000)
             val s = start(m, TestMemoryFileSystem(), "fuel-spin-wasi.wasm", "/bin/spin", listOf("spin", "main", "3", "100000"), withInput = false)
@@ -435,7 +439,7 @@ class MachineRestoreBranchesTest {
     @Test
     fun `スライスを使い切って譲ったRUNNABLEのプロセスは、マシンの燃料が残ったまま保存して戻しても、退避した値から続けて最後まで動く`() = timeout(limit) {
         val store = newStore()
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             openFreshRoot(h)
             // 1 tick の燃料は最後まで足りる大きさ。スライスだけが切れて、2 本が交代する（#47）
             val m = h.machine(fuelPerTick = 100_000_000, fuelSlice = 20_000)
@@ -485,7 +489,7 @@ class MachineRestoreBranchesTest {
     @Test
     fun `イベントで起きたが燃料がないRUNNABLEは、起こしを立てずに待ちを登録し直し、そろった入力で続く`() = timeout(limit) {
         val store = newStore()
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             openFreshRoot(h)
             val m = h.machine(fuelPerTick = 10_000_000)
             val s = startPrompt(h, m, TestMemoryFileSystem())
@@ -529,7 +533,7 @@ class MachineRestoreBranchesTest {
     @Test
     fun `起こしを使う前に保存し直すとwakeOnRestoreが立ち、戻したRUNNABLEも起こしてから入力を待ち直す`() = timeout(limit) {
         val store = newStore()
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             openFreshRoot(h)
             val m = h.machine(fuelPerTick = 10_000_000)
             val s = startPrompt(h, m, TestMemoryFileSystem())
@@ -628,7 +632,7 @@ class MachineRestoreBranchesTest {
     @Test
     fun `待ちが空でwakeOnRestoreが立ったWAITING_EVENTを戻すと、登録せずに起こし、入力がないので待ち直す`() = timeout(limit) {
         val store = newStore()
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             openFreshRoot(h)
             val m = h.machine(fuelPerTick = 10_000_000)
             val s = startPrompt(h, m, TestMemoryFileSystem())
@@ -660,7 +664,7 @@ class MachineRestoreBranchesTest {
     @Test
     fun `待ちが空でwakeOnRestoreが立ったRUNNABLEを戻すと、登録せずに燃料をもらってから起こし、入っていた入力に答える`() = timeout(limit) {
         val store = newStore()
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             openFreshRoot(h)
             val m = h.machine(fuelPerTick = 10_000_000)
             val s = startPrompt(h, m, TestMemoryFileSystem())
@@ -743,7 +747,7 @@ class MachineRestoreBranchesTest {
     fun `tmpと開いたファイルを持つ状態を戻すと、tmpの中身とRAMの勘定が戻り、ファイルの続きに書く`() = timeout(limit) {
         val store = newStore()
         val disk = dir.resolve("disk")
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val saved = saveWithFiles(h, store, disk)
             val finished = Finished()
             val m = restore(h, store, saved.identity, finished)
@@ -772,7 +776,7 @@ class MachineRestoreBranchesTest {
     fun `開いたファイルのパスが消えていても戻せ、その操作はSTALEになる`() = timeout(limit) {
         val store = newStore()
         val disk = dir.resolve("disk")
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val saved = saveWithFiles(h, store, disk)
             // ホストのファイルを閉じるのは起動用スレッドの後始末（非同期）なので、閉じ終わるのを待ってから消す
             eventually(10_000, "保存したマシンのディスクがファイルを閉じない") { saved.root.openHandles == 0 }
@@ -794,7 +798,7 @@ class MachineRestoreBranchesTest {
         // #590: 1 つ目のループ（runtimes に入れてインスタンスを渡す）を通った後で落とす。stopLocked が閉じた後に discard が重ねて閉じる
         val store = newStore()
         val disk = dir.resolve("disk")
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             // 戻すマシンの根も、本物の DiskFileSystem（saveWithFiles が bootVolumes を差し替える。包むと adoptNode が効かない）
             val saved = saveWithFiles(h, store, disk)
             val pid = saved.started.pid
@@ -873,7 +877,7 @@ class MachineRestoreBranchesTest {
         }
         restoreLog.addHandler(logHandler)
         try {
-            Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+            Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
                 val saved = saveWithFiles(h, store, disk)
                 val real = BootVolumeOpener.forDisks({ id -> if (id == "root") ResolvedDisk(disk, 1L shl 30, 4096) else null }, HostFileBudget())
                 val aEntered = CountDownLatch(1)
@@ -1014,8 +1018,8 @@ class MachineRestoreBranchesTest {
 
     @Test
     fun `読み込み直したモジュールのハッシュが合わなければMODULE_MISMATCH`() = timeout(limit) {
-        val store = newStore()
         val modules = SwappingModuleStore()
+        val store = newStore(modules)
         Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             openFreshRoot(h)
             val identity = savePrompt(h, store)
@@ -1029,8 +1033,8 @@ class MachineRestoreBranchesTest {
 
     @Test
     fun `置き場のモジュールがコンポーネントに変わっていたら冷えた起動`() = timeout(limit) {
-        val store = newStore()
         val modules = SwappingModuleStore()
+        val store = newStore(modules)
         Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             openFreshRoot(h)
             val identity = savePrompt(h, store)
@@ -1046,7 +1050,6 @@ class MachineRestoreBranchesTest {
     @Test
     fun `置き場のモジュールを読み込めなければMODULE_MISMATCH`() = timeout(limit) {
         val store = newStore()
-        val modules = MemoryModuleStore()
         val identity = Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h -> savePrompt(h, store) }
         // 戻す側のサーバーは、読み込みの上限が厳しい（置き場のバイト列は同じ）
         Harness(execRuntime = EndiveRuntime(), moduleStore = modules, moduleLimits = ModuleLimits(maxBytes = 1)).use { h ->
@@ -1071,7 +1074,7 @@ class MachineRestoreBranchesTest {
     @Test
     fun `根のディスクを開けなければMOUNTで冷えた起動にし、予約を残さない`() = timeout(limit) {
         val store = newStore()
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val identity = savePrompt(h, store)
             h.scheduler.hooks.bootVolumes = BootVolumeOpener { _ -> null }
             val finished = Finished()
@@ -1085,7 +1088,7 @@ class MachineRestoreBranchesTest {
     @Test
     fun `homeのディスクを開けなければMOUNTで冷えた起動にし、予約を残さない`() = timeout(limit) {
         val store = newStore()
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val identity = savePrompt(h, store) { m ->
                 m.vfs.mount(MachineLimits.HOME_PATH, TestMemoryFileSystem(), readOnly = false, source = "disk:home")
             }
@@ -1102,7 +1105,7 @@ class MachineRestoreBranchesTest {
     @Test
     fun `根でないディスクを開けなければ、そのマウントだけ落として戻し、disk-removedを出す`() = timeout(limit) {
         val store = newStore()
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val identity = savePrompt(h, store) { m ->
                 m.vfs.createDirectory(VfsPath.parse("/data"))
                 m.vfs.mount(VfsPath.parse("/data"), TestMemoryFileSystem(), readOnly = false, source = "disk:data")
@@ -1166,7 +1169,7 @@ class MachineRestoreBranchesTest {
     @Test
     fun `復元の後に、保存した表にない挿さっているディスクを自動でマウントしてdisk-insertedを出す`() = timeout(limit) {
         val store = newStore()
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val identity = savePrompt(h, store)
             h.scheduler.hooks.bootVolumes = BootVolumeOpener { id -> if (id == "root" || id == "extra") BootVolume(TestMemoryFileSystem(), readOnly = false) else null }
             val probe = QueueProbe().also { it.install(h) }
@@ -1196,7 +1199,7 @@ class MachineRestoreBranchesTest {
     @Test
     fun `unmountしたまま保存したディスクは、復元の後にまたmntにマウントしてdisk-insertedを出す（handledは保存しない）`() = timeout(limit) {
         val store = newStore()
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             // 保存する台: data を挿してマウントし、ゲストが unmount したまま保存する
             val identity = savePrompt(h, store, insertedDisks("root", "data")) { m ->
                 m.vfs.mount(VfsPath.parse("/mnt/data"), TestMemoryFileSystem(), readOnly = false, source = "disk:data")
@@ -1227,7 +1230,7 @@ class MachineRestoreBranchesTest {
     @Test
     fun `前段がopenMountsの後に失敗して冷えた起動になったときは、落としたマウントのdisk-removedを出さない`() = timeout(limit) {
         val store = newStore()
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val identity = savePrompt(h, store) { m ->
                 m.vfs.createDirectory(VfsPath.parse("/data"))
                 m.vfs.mount(VfsPath.parse("/data"), TestMemoryFileSystem(), readOnly = false, source = "disk:data")
@@ -1251,7 +1254,7 @@ class MachineRestoreBranchesTest {
     @Test
     fun `RESTOREDを配る受け手の中でrebootしても、戻す前のdisk-removedは次のinitへ漏れず、起動し直せる`() = timeout(limit) {
         val store = newStore()
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val identity = savePrompt(h, store) { m ->
                 m.vfs.createDirectory(VfsPath.parse("/data"))
                 m.vfs.mount(VfsPath.parse("/data"), TestMemoryFileSystem(), readOnly = false, source = "disk:data")
@@ -1332,7 +1335,7 @@ class MachineRestoreBranchesTest {
     @Test
     fun `復元の途中で予約の後に頼るディスクを抜くと止めるべきと答え、止めると取り消しになって予約が残らない`() = timeout(limit) {
         val store = newStore()
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val identity = saveWithData(h, store)
             val opener = GatedOpener(setOf("data"))
             h.scheduler.hooks.bootVolumes = opener
@@ -1364,7 +1367,7 @@ class MachineRestoreBranchesTest {
     @Test
     fun `復元の途中で予約の前に頼るディスクを抜いても止めるべきと答え、そのディスクは開かない`() = timeout(limit) {
         val store = newStore()
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val identity = saveWithData(h, store)
             // 根を開いている途中（data はまだ予約していない）で data を抜く
             val opener = GatedOpener(setOf("root"))
@@ -1397,7 +1400,7 @@ class MachineRestoreBranchesTest {
         val store = newStore()
         val executor = FailingExecutor(java.util.concurrent.Executors.newCachedThreadPool { r -> KernelThreadsProbe.thread(r) })
         val oneMachine = SchedulerConfig.builder().maxConcurrentMachines(1).maxBlockingProcesses(64).build()
-        Harness(schedulerConfig = oneMachine, execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore(), executor = executor).use { h ->
+        Harness(schedulerConfig = oneMachine, execRuntime = EndiveRuntime(), moduleStore = modules, executor = executor).use { h ->
             openFreshRoot(h)
             val permits = h.scheduler.permits
             val total = permits.availablePermits()

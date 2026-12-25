@@ -1,6 +1,7 @@
 package pro.ikili.kibicomputers.core.persist
 
 import org.jetbrains.annotations.ApiStatus
+import pro.ikili.kibicomputers.core.kernel.sched.FairShareGroup
 import java.io.IOException
 import java.util.UUID
 
@@ -170,6 +171,12 @@ public fun interface MachineSnapshotSource {
      * [build] は書き込みのスレッドで呼ばれ、[committed] はメインスレッド（[MachineSaveStore.pollCompleted] の中）で呼ばれる
      */
     public val estimatedBytes: Long get() = 0
+
+    /** [build] が作る保存データが指すモジュール（重複を除く。#1285）。置き場は、世代のファイルより先にこれを書く */
+    public val modules: List<SavedModule> get() = emptyList()
+
+    /** 写した台の公平の組（持ち主。#1285）。保存データの総量をこの組に数える */
+    public val fairShareGroup: FairShareGroup get() = FairShareGroup.NONE
 }
 
 /**
@@ -248,7 +255,7 @@ public class PendingSave(
 
 /**
  * 終わった書き込み（#84。[MachineSaveStore.pollCompleted] が返す）。[result] か [error] のどちらか。
- * 走らせなかった仕事（閉じた後に入れた・使えない ID の後続）も [error] で返る。予約1つにつき、完了は必ず1つ返る
+ * 走らせなかった仕事（閉じた後に入れた・使えない ID の後続）と、断った世代（[refusal]）も [error] で返る。予約1つにつき、完了は必ず1つ返る
  *
  * @property pending 予約
  * @property result 書けたときの結果
@@ -266,6 +273,9 @@ public class SaveCompletion(
 
     /** 書けた */
     public val succeeded: Boolean get() = result != null
+
+    /** 総量か空きの上限のために断ったなら、その理由（#1285）。書けた・ほかの理由で書けなかったなら `null` */
+    public val refusal: SaveRefusal? get() = (error as? SaveRefusedException)?.refusal
 
     override fun toString(): String = if (result != null) "SaveCompletion($result)" else "SaveCompletion(${pending.identity} failed: $error)"
 }
@@ -368,6 +378,8 @@ public data class FullSaveRule @JvmOverloads constructor(
  *   メモリの上限の待ち（チャンク・停止全体で共有）、claim がその ID の仕事を待つ上限。仮の値 30 秒
  * @property restoresPerTick チャンクの読み込みで、tick ごとに復元（#85）を始める台数の上限。読み・復号・インスタンスの作り直しは
  *   起動用のスレッドなので、メインスレッドのコストは始める手間だけ。仮の値 16（確定は #251）
+ * @property maxSavedBytesPerOwner 1 人の持ち主（公平の組）の台の、保存データ（世代のファイルとモジュール）の合計の上限（バイト。#1285）。
+ *   0 は上限なし。仮の値 2 GiB（確定は #251）
  */
 @ApiStatus.Internal
 public data class MachineSaveConfig @JvmOverloads constructor(
@@ -381,8 +393,10 @@ public data class MachineSaveConfig @JvmOverloads constructor(
     public val writerFlushMillis: Long = DEFAULT_WRITER_FLUSH_MILLIS,
     public val restoresPerTick: Int = 16,
     public val fullSaveMinChangedChunks: Long = DEFAULT_FULL_SAVE_MIN_CHANGED_CHUNKS,
+    public val maxSavedBytesPerOwner: Long = DEFAULT_MAX_SAVED_BYTES_PER_OWNER,
 ) {
     init {
+        require(maxSavedBytesPerOwner >= 0) { "持ち主ごとの保存データの上限は 0 以上" }
         require(autosavePeriodTicks > 0) { "自動保存の周期は 1 以上" }
         require(autosaveQuiesceTicks > 0) { "待つ tick は 1 以上" }
         require(autosaveWritesPerTick > 0) { "書き込みの予算は 1 以上" }
@@ -410,6 +424,12 @@ public data class MachineSaveConfig @JvmOverloads constructor(
 
         /** [writerMaxPendingBytes] の仮の既定値（256 MiB。#84） */
         public const val DEFAULT_WRITER_MAX_PENDING_BYTES: Long = 256L * 1024 * 1024
+
+        /**
+         * [maxSavedBytesPerOwner] の仮の既定値（2 GiB。#1285。確定は #251）。標準 OS の 1,000 台の 1 世代は約 93 MiB
+         * （`docs/load-test.md`）なので、1 人が 1,000 台を持っても、残る世代（数個）の分では当たらない
+         */
+        public const val DEFAULT_MAX_SAVED_BYTES_PER_OWNER: Long = 2048L * 1024 * 1024
 
         /** [writerFlushMillis] の仮の既定値（30 秒。#84） */
         public const val DEFAULT_WRITER_FLUSH_MILLIS: Long = 30_000

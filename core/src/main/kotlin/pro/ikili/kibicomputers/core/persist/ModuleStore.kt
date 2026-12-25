@@ -14,42 +14,43 @@ import java.util.concurrent.ConcurrentHashMap
  * 待機点保存が指すモジュールの、元のバイト列の置き場（#82、ADR 0082）。中身のハッシュ（SHA-256）で引く（content-addressed）。
  *
  * 保存データはプロセスのモジュールを元のハッシュで指し、戻すとき（#85）にここから元のバイト列を取り出して、同じ読み込み方でやり直す。
- * ストアにないモジュールのプロセスは保存できない（写しの中で殺す）。
+ * 書くのは、世代のファイルを書く直前だけ（#1285。今の決まりは `docs/design/persistence.md` の「モジュールを書く時機・消す時機」）。
  *
- * 「あるか」（[contains]）はメモリの集合だけを引く。集合に入るのは (a) [put] で書けたもの、(b) [put] で既にあるファイルのハッシュを
- * 確かめられたもの、(c) [get] でハッシュを確かめて返せたもの。[FileModuleStore] はさらに、作るときに置き場の
- * 16進 64 文字のファイル名を集合の種にする（中身は [put] か [get] のときに確かめる。[put] は種だけのハッシュなら中身を確かめ、
- * 合わなければ書き直す。[get] は壊れていれば `null` を返し、戻す側は冷えた起動にする）。
- * ストアを通らずにモジュールを作る経路を足すときは [put] を呼ぶこと。
- *
- * スレッド: どのスレッドから呼んでもよい。[put]・[get] はファイルの I/O をするので、メインスレッドとカーネルロックの中では呼ばない。
- * [put] は `Machine.finishExec` を呼ぶスレッドから呼ぶ。kill で割り込まれるプロセスのスレッドのこともあるので、[put] は割り込まれても
- * 書き切る（割り込みの印は残す。#1267）。[contains] はカーネルロックの中から呼んでよい（ファイルを触らない）。
+ * スレッド: どのスレッドから呼んでもよいが、[put]・[remove] を呼ぶのは書き込みのスレッド、[get] は起動用のスレッド（復元）。
+ * どれもファイルの I/O をするので、メインスレッドとカーネルロックの中では呼ばない。
  */
 @ApiStatus.Internal
 public interface ModuleStore {
     /**
-     * 元のバイト列 [bytes]（SHA-256 が [sha256]）を置く。書けた、または既にあって中身を確かめられたら `true`（集合に入る）。
-     * 書けなければ `false`（ログに出す）。[bytes] のハッシュが [sha256] と違えば [IllegalArgumentException]
+     * 元のバイト列 [bytes]（SHA-256 が [sha256]）を置く。既にあれば中身を確かめ、合わなければ書き直す。
+     * [bytes] のハッシュが [sha256] と違えば [IllegalArgumentException]
      */
-    public fun put(sha256: ByteArray, bytes: ByteArray): Boolean
+    public fun put(sha256: ByteArray, bytes: ByteArray): ModulePut
 
-    /** [sha256] のモジュールがあるか（メモリの集合だけを引く。ファイルを触らない） */
-    public fun contains(sha256: ByteArray): Boolean
-
-    /** [sha256] のモジュールの元のバイト列。ハッシュを確かめて返す（確かめられたら集合に入る）。ない・合わなければ `null` */
+    /** [sha256] のモジュールの元のバイト列。ハッシュを確かめて返す。ない・合わなければ `null` */
     @Throws(IOException::class)
     public fun get(sha256: ByteArray): ByteArray?
+
+    /** ハッシュ [hex]（16進）のモジュールのファイルの大きさ（バイト）。ない・分からなければ 0 */
+    public fun sizeOf(hex: String): Long
+
+    /**
+     * ハッシュ [hex]（16進）のモジュールを消す。呼び手は、[ModulePut.ADDED] を受け取ったもので、どの世代も指していないと確かめたものだけを渡す。
+     * 消した（もうない）なら `true`、消せなければ残して `false`（ログに出す）
+     */
+    public fun remove(hex: String): Boolean
 
     public companion object {
         /** 置き場がない（何も書かず、すべて「ない」。プロセスは保存できない） */
         @JvmField
         public val NONE: ModuleStore = object : ModuleStore {
-            override fun put(sha256: ByteArray, bytes: ByteArray): Boolean = false
-
-            override fun contains(sha256: ByteArray): Boolean = false
+            override fun put(sha256: ByteArray, bytes: ByteArray): ModulePut = ModulePut.FAILED
 
             override fun get(sha256: ByteArray): ByteArray? = null
+
+            override fun sizeOf(hex: String): Long = 0
+
+            override fun remove(hex: String): Boolean = false
 
             override fun toString(): String = "ModuleStore.NONE"
         }
@@ -67,20 +68,30 @@ public interface ModuleStore {
     }
 }
 
+/** [ModuleStore.put] の結果（#1285） */
+@ApiStatus.Internal
+public enum class ModulePut {
+    /** 新しく置いた。置き場を開いたときにあったもの（どの世代が指しているか、まだ分からない）を書き直しただけなら [PRESENT] */
+    ADDED,
+
+    /** 前からあって、中身を確かめた（合わなければ書き直した） */
+    PRESENT,
+
+    /** 書けなかった（ログに出してある） */
+    FAILED,
+}
+
 /**
  * ワールドごとのモジュールの置き場（#82）。`<root>/<SHA-256 の16進小文字>.wasm` に元のバイト列をそのまま置く。
- * 書くときは一時ファイル → fsync → `ATOMIC_MOVE`。同じハッシュはメモリの集合で1回だけ書く。
+ * 書くときは一時ファイル → fsync → `ATOMIC_MOVE`。中身を確かめたハッシュは、2 回目から I/O をしない。
  *
- * 掃除（#564、ADR 0564）: 消してよいのは、作ったときに置き場にあったファイル（[sweepCandidates]）のうち、このセッションで [put]・[get] に
- * 来ておらず（[touched]）、どの世代のファイルからも参照されていないものだけ（[deleteIfUnused]）。動いていて、まだ保存していない
- * プロセスのモジュールはファイルに載っていないが、必ず [put]（起動・exec）か [get]（復元）を通るので [touched] で守る。
- * 置き場はサーバーの起動ごとに作るので、[touched] はそのサーバーのすべての使用を覆う。
+ * 消す道は 2 つ。このサーバーで新しく置いたものは、指す世代がなくなったときに [SaveLedger] が [remove] で消す（#1285）。
+ * 作ったときに置き場にあったファイル（[sweepCandidates]）は、掃除（#564、ADR 0564）が、このセッションで [put]・[get] に来ておらず（[touched]）、
+ * どの世代のファイルからも参照されていないものだけを消す（[deleteIfUnused]）。掃除が参照を読んだ後に書いた世代のモジュールは、
+ * 世代の前に必ず [put] を通るので [touched] で守る。
  */
 @ApiStatus.Internal
 public class FileModuleStore(private val root: Path) : ModuleStore {
-    /** 「ある」とするハッシュ（16進。書けた・確かめたものと、作るときの種） */
-    private val known: MutableSet<String> = ConcurrentHashMap.newKeySet()
-
     /** 中身を確かめたハッシュ（16進。[put] はこれにあるときだけ書かずに戻る。種は入らない） */
     private val verified: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
@@ -91,7 +102,7 @@ public class FileModuleStore(private val root: Path) : ModuleStore {
     private val deleting: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     /** 作ったときに置き場にあったファイルのハッシュ（16進。掃除の候補。#564。作った後は変えない） */
-    private val seeds = ArrayList<String>()
+    private val seeds = LinkedHashSet<String>()
 
     /** 種のうち、掃除で消した・もうないと分かったハッシュ（16進。[sweepCandidates] から外す。#564） */
     private val swept: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -104,7 +115,7 @@ public class FileModuleStore(private val root: Path) : ModuleStore {
     internal var changeHook: StoreChangeHook? = null
 
     init {
-        // 置き場にあるファイルの名前を集合の種にする（中身は get で確かめる）
+        // 置き場にあるファイルの名前を種にする（中身は put・get で確かめる）
         try {
             if (Files.isDirectory(root)) {
                 Files.newDirectoryStream(root).use { dir ->
@@ -112,10 +123,7 @@ public class FileModuleStore(private val root: Path) : ModuleStore {
                         val name = p.fileName.toString()
                         if (name.endsWith(SUFFIX)) {
                             val hex = name.removeSuffix(SUFFIX)
-                            if (isHexName(hex) && Files.isRegularFile(p)) {
-                                known += hex
-                                seeds += hex
-                            }
+                            if (isHexName(hex) && Files.isRegularFile(p)) seeds += hex
                         }
                     }
                 }
@@ -125,14 +133,13 @@ public class FileModuleStore(private val root: Path) : ModuleStore {
         }
     }
 
-    override fun put(sha256: ByteArray, bytes: ByteArray): Boolean {
+    override fun put(sha256: ByteArray, bytes: ByteArray): ModulePut {
         val hex = ModuleStore.hex(sha256)
         // 使ったことを先に記す（掃除は「消す印 → touched を見る」の順。こちらは「touched → 消す印 → verified」の順に見る。#564）
         touched += hex
-        if (hex !in deleting && hex in verified) return true
+        if (hex !in deleting && hex in verified) return ModulePut.PRESENT
         require(ModuleStore.sha256(bytes).contentEquals(sha256)) { "バイト列のハッシュが $hex でない" }
-        // 呼ぶスレッドは、kill で割り込まれるプロセスのスレッドのことがある（#1267）。FileChannel は割り込まれると閉じて失敗するので、
-        // 割り込みの印を外して書き直し、最後に印を戻す
+        // FileChannel は、呼ぶスレッドが割り込まれると閉じて失敗する（#1267）ので、割り込みの印を外して書き直し、最後に印を戻す
         var interrupted = false
         try {
             while (true) {
@@ -144,8 +151,8 @@ public class FileModuleStore(private val root: Path) : ModuleStore {
                 }
             }
         } catch (e: IOException) {
-            LOG.log(System.Logger.Level.WARNING, "モジュール $hex を置き場 $root に書けない（このモジュールのプロセスは保存できない）: $e")
-            return false
+            LOG.log(System.Logger.Level.WARNING, "モジュール $hex を置き場 $root に書けない（これを指す世代も書かない）: $e")
+            return ModulePut.FAILED
         } finally {
             if (interrupted) Thread.currentThread().interrupt()
         }
@@ -153,19 +160,19 @@ public class FileModuleStore(private val root: Path) : ModuleStore {
 
     /** [put] の書き込み 1 回分。割り込まれたら [ClosedByInterruptException]（一時ファイルは消してある） */
     @Throws(IOException::class)
-    private fun write(hex: String, sha256: ByteArray, bytes: ByteArray): Boolean = synchronized(lockFor(hex)) { writeLocked(hex, sha256, bytes) }
+    private fun write(hex: String, sha256: ByteArray, bytes: ByteArray): ModulePut = synchronized(lockFor(hex)) { writeLocked(hex, sha256, bytes) }
 
     /** [write] の本体（ハッシュの錠の中） */
     @Throws(IOException::class)
-    private fun writeLocked(hex: String, sha256: ByteArray, bytes: ByteArray): Boolean {
+    private fun writeLocked(hex: String, sha256: ByteArray, bytes: ByteArray): ModulePut {
         val file = root.resolve(hex + SUFFIX)
-        // 掃除はこの錠の中でファイルを消すので、ここでは消えた後の状態を見る
-        if (hex in verified && Files.isRegularFile(file)) return true
+        // 消すのもこの錠の中なので、ここでは消えた後の状態を見る
+        val exists = Files.isRegularFile(file)
+        if (exists && hex in verified) return ModulePut.PRESENT
         // 既にあって中身が合えば書かない（合わなければ書き直す）
-        if (Files.isRegularFile(file) && ModuleStore.sha256(Files.readAllBytes(file)).contentEquals(sha256)) {
+        if (exists && ModuleStore.sha256(Files.readAllBytes(file)).contentEquals(sha256)) {
             verified += hex
-            known += hex
-            return true
+            return ModulePut.PRESENT
         }
         val hook = changeHook
         StoreFiles.createDirectories(root, hook)
@@ -181,11 +188,15 @@ public class FileModuleStore(private val root: Path) : ModuleStore {
             StoreFiles.deleteIfExists(tmp, hook)
         }
         verified += hex
-        known += hex
-        return true
+        // 開いたときにあったものは、まだ読んでいない世代が指しているかもしれないので、「新しく置いた」にしない（掃除だけが消す）
+        return if (exists || (hex in seeds && hex !in swept)) ModulePut.PRESENT else ModulePut.ADDED
     }
 
-    override fun contains(sha256: ByteArray): Boolean = sha256.size == 32 && ModuleStore.hex(sha256) in known
+    override fun sizeOf(hex: String): Long = try {
+        Files.size(root.resolve(hex + SUFFIX))
+    } catch (_: IOException) {
+        0
+    }
 
     @Throws(IOException::class)
     override fun get(sha256: ByteArray): ByteArray? {
@@ -193,19 +204,32 @@ public class FileModuleStore(private val root: Path) : ModuleStore {
         touched += hex
         val file = root.resolve(hex + SUFFIX)
         if (!Files.isRegularFile(file)) {
-            known -= hex
             verified -= hex
             return null
         }
         val bytes = Files.readAllBytes(file)
         if (!ModuleStore.sha256(bytes).contentEquals(sha256)) {
-            known -= hex
             verified -= hex
             return null
         }
         verified += hex
-        known += hex
         return bytes
+    }
+
+    override fun remove(hex: String): Boolean {
+        deleting += hex
+        try {
+            synchronized(lockFor(hex)) {
+                verified -= hex
+                StoreFiles.deleteIfExists(root.resolve(hex + SUFFIX), changeHook)
+                return true
+            }
+        } catch (e: IOException) {
+            LOG.log(System.Logger.Level.WARNING, "モジュール $hex を置き場 $root から消せない（次の起動の掃除に任せる）: $e")
+            return false
+        } finally {
+            deleting -= hex
+        }
     }
 
     /**
@@ -222,8 +246,7 @@ public class FileModuleStore(private val root: Path) : ModuleStore {
      * このセッションで使った（[touched]）・作った後に更新された・ないなら消さない。消したらそのバイト数、消さなければ -1。
      *
      * 順: 消す印を立てる → [touched] を見る → ハッシュの錠の中で [touched] を見直し、集合から外してファイルを消す → 印を外す。
-     * [put] は「[touched] に入れる → 印を見る → [verified] を見る」の順なので、どちらかが必ず相手を見る（[put] は錠の中の遅い道で書き直す）。
-     * 集合（[known]）から外すのは [touched] を見た後なので、使っているプロセスの [contains] は偽にならない
+     * [put] は「[touched] に入れる → 印を見る → [verified] を見る」の順なので、どちらかが必ず相手を見る（[put] は錠の中の遅い道で書き直す）
      */
     public fun deleteIfUnused(hex: String): Long {
         if (!isHexName(hex)) return -1
@@ -241,7 +264,6 @@ public class FileModuleStore(private val root: Path) : ModuleStore {
                     }
                     if (Files.getLastModifiedTime(file).toMillis() > createdMillis) return -1
                     val size = Files.size(file)
-                    known -= hex
                     verified -= hex
                     if (!StoreFiles.deleteIfExists(file, changeHook)) throw NoSuchFileException("$file")
                     swept += hex

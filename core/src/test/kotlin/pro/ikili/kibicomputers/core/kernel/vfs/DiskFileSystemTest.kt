@@ -10,6 +10,8 @@ import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
+import pro.ikili.kibicomputers.core.persist.DiskSpace
+import pro.ikili.kibicomputers.core.persist.DiskSpaceGuard
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
@@ -371,6 +373,35 @@ class DiskFileSystemTest {
         assertEquals(3, fs.usedEntries)
         fs.removeFile(p("/d/x"))
         assertEquals(2, fs.usedEntries)
+    }
+
+    @Test
+    fun `ホストの空きが足りない間は、伸ばす操作だけをNOSPCで断る`() {
+        val floor = DiskSpaceGuard.MIN_FREE_BYTES
+        var now = 0L
+        var free = 2 * floor
+        val space = DiskSpaceGuard({ DiskSpace(free, 10 * floor) }, { now })
+        val fs = DiskFileSystem.open(dir.resolve("disk"), space = space).also { opened += it }
+        val node = fs.createFile(p("/f"))
+        val bytes = ByteArray(100) { 1 }
+        assertEquals(100, fs.write(node, 0, bytes, 0, 100))
+        free = 0
+        now += Long.MAX_VALUE / 4
+        errno(Errno.NOSPC) { fs.append(node, bytes, 0, 1) }
+        errno(Errno.NOSPC) { fs.setSize(node, 101) }
+        errno(Errno.NOSPC) { fs.allocate(node, 101) }
+        errno(Errno.NOSPC) { fs.createFile(p("/g")) }
+        errno(Errno.NOSPC) { fs.createDirectory(p("/d")) }
+        // 上書き・縮小・名前の変更・削除は通す（空きを作る操作を塞がない）。はみ出す書き込みは、伸ばさない分だけ書く
+        assertEquals(100, fs.write(node, 0, bytes, 0, 100))
+        assertEquals(10, fs.write(node, 90, bytes, 0, 100))
+        fs.rename(p("/f"), p("/h"), requireDirectory = false)
+        fs.setSize(node, 50)
+        fs.removeFile(p("/h"))
+        assertEquals(0, fs.usedEntries)
+        free = 2 * floor
+        now += Long.MAX_VALUE / 4
+        fs.createFile(p("/g"))
     }
 
     @Test

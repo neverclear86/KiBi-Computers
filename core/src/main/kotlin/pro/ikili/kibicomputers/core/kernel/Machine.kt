@@ -103,6 +103,8 @@ import pro.ikili.kibicomputers.core.runtime.InterpreterReason
 import pro.ikili.kibicomputers.core.runtime.StateCaptureMode
 import pro.ikili.kibicomputers.core.persist.ColdBootReason
 import pro.ikili.kibicomputers.core.persist.KernelStateCopy
+import pro.ikili.kibicomputers.core.persist.ModuleStore
+import pro.ikili.kibicomputers.core.persist.SaveRefusal
 import pro.ikili.kibicomputers.core.kernel.process.SnapshotCapableDriver
 import pro.ikili.kibicomputers.core.persist.MachineSnapshotSource
 import pro.ikili.kibicomputers.core.persist.map
@@ -1121,14 +1123,15 @@ public class Machine private constructor(
 
     /**
      * 待っても直らない「保存できないもの」でないか（#82）: ドライバーが保存に対応している（[SnapshotCapableDriver]）、
-     * モジュールがストアにある（[pro.ikili.kibicomputers.core.persist.ModuleStore.contains]。メモリの集合を引くだけ）、
-     * インスタンスが1つ以下（`CREATED` は 0）、コンポーネントでない（#263。保存の形は #269）。型の判定と集合の引きだけなので軽い
+     * モジュールの元のバイト列を持ち、置き場がある（書くのは世代を書くとき。#1285）、
+     * インスタンスが1つ以下（`CREATED` は 0）、コンポーネントでない（#263。保存の形は #269）。型と参照の判定だけなので軽い
      */
     private fun isStaticallySaveableLocked(rt: ProcessRuntime): Boolean =
         rt.driver is SnapshotCapableDriver &&
             rt.program.component == null &&
             rt.instances.size <= 1 &&
-            scheduler.moduleStore.contains(rt.program.moduleSource.originalHash)
+            rt.program.savedModule != null &&
+            scheduler.moduleStore !== ModuleStore.NONE
 
     /**
      * カーネルの状態の写しを取る（#81）。カーネルロックの中で写し（[pro.ikili.kibicomputers.core.persist.KernelStateCopy]）を作り、
@@ -1204,6 +1207,7 @@ public class Machine private constructor(
         val hostWaits = HashMap<Int, IntArray>()
         for ((pid, rt) in runtimes) if (rt.hostWaits.isNotEmpty()) hostWaits[pid] = rt.hostWaits.keys.toIntArray()
         val copy = KernelStateCopy.of(kernel, kernel.clocks.snapshot(environment.clock, scheduler.now), hostWaits)
+        copy.fairShareGroup = fairShareGroup
         // 戻した直後の起こしをまだ使っていないプロセスは、次の保存でも起こす（#85）
         for ((pid, rt) in runtimes) if (rt.restoreWake) copy.markWakeOnRestore(pid)
         if (wholeTransient) {
@@ -1360,10 +1364,10 @@ public class Machine private constructor(
                 copy.killInCopy(pid)
                 if (copy.coldBootReason != ColdBootReason.NONE) return
             } else {
-                copy.putAbi(pid, driver.abiLayer, driver.abiLayerVersion, payload, mode == StateCaptureMode.FULL_AND_TRACK)
+                copy.putAbi(pid, driver.abiLayer, driver.abiLayerVersion, payload, mode == StateCaptureMode.FULL_AND_TRACK, rt!!.program.savedModule)
                 // 全体の写しでは、追い始めたものは置き場が書けるのを待つ。ほかは基準なし（差分の写しでは変えない）
                 if (copy.fullSave) {
-                    rt!!.memoryBase = if (mode == StateCaptureMode.FULL_AND_TRACK && instance != null) {
+                    rt.memoryBase = if (mode == StateCaptureMode.FULL_AND_TRACK && instance != null) {
                         MemoryBase.Pending(copy.token, instance)
                     } else {
                         MemoryBase.None
@@ -1933,6 +1937,8 @@ public class Machine private constructor(
             require(metered || options.allowUnmetered) { "燃料を計測しないモジュールはプロセスにできない" }
             val parent = parentLocked(parentPid)
             if (kernel.processes.limitedCount() >= config.maxProcesses) throw ResourceLimitException("プロセスの数が上限（${config.maxProcesses}）")
+            // init は断らない（原則 4）。復元はここを通らない
+            if (!asInit) checkModuleRoomLocked(program)
             val env = options.env ?: parent?.env ?: emptyMap()
             ProcessArgs.check(options.args, env)
             // 前もって決めた作業ディレクトリ・preopen は、親の作業ディレクトリが同じときだけ使う（親の cwd を変えるのは親自身のスレッドだけ）
@@ -2214,20 +2220,24 @@ public class Machine private constructor(
     }
 
     /**
-     * [program] の元のバイト列（[Program.sourceBytes]）をモジュールの置き場に書く（#82）。プロセスを作る前に、カーネルロックの外で呼ぶ
-     * （書く時機は #1285 で見直す）。コンポーネントは保存できないので書かない（#1267）。
-     * [ModuleStore.contains] で飛ばさず、いつも [ModuleStore.put] を呼ぶ（#551）。`contains` は作るときの種（ファイル名だけ）でも
-     * 真になるので、飛ばすと壊れた種のファイルを確かめる機会がなくなる。`put` は中身を確かめたものなら I/O をせずに戻る。
-     * 書けなくても続ける（そのプロセスは保存できない）
+     * [program] のプロセスを足すと、生きているプロセスのモジュールの合計（中身の重複を除く。同梱は 0）が 1 台の上限
+     * （[MachineLimits.MAX_LIVE_MODULE_BYTES]）を超えるなら `AGAIN` で断る（#1285。カーネルロックの中）。動き出したものは必ず保存するので、
+     * 1 回の保存で書くモジュールの量を、ここで抑える。もう動いているものと同じ中身なら増えないので断らない
      */
-    private fun storeModule(program: Program) {
-        val original = program.sourceBytes ?: return
-        val store = scheduler.moduleStore
-        val hash = program.moduleSource.originalHash
-        try {
-            store.put(hash, original)
-        } catch (e: RuntimeException) {
-            LOG.log(System.Logger.Level.WARNING, "モジュールを置き場に書けない: $e")
+    @Throws(FsException::class)
+    private fun checkModuleRoomLocked(program: Program) {
+        val module = program.savedModule ?: return
+        if (module.countedBytes == 0L) return
+        val seen = HashSet<String>()
+        var total = module.countedBytes
+        for (rt in runtimes.values) {
+            if (rt.process.state.isTerminal) continue
+            val other = rt.program.savedModule ?: continue
+            if (other.hex == module.hex) return
+            if (other.countedBytes > 0 && seen.add(other.hex)) total += other.countedBytes
+        }
+        if (total > MachineLimits.MAX_LIVE_MODULE_BYTES) {
+            fsError(Errno.AGAIN, "動いているプログラムの元のバイト列の合計が上限（${MachineLimits.MAX_LIVE_MODULE_BYTES} バイト）")
         }
     }
 
@@ -2239,7 +2249,6 @@ public class Machine private constructor(
     @Throws(FsException::class)
     internal fun finishExec(pending: PendingExec, asInit: Boolean = false): Int {
         val program = loadedProgram(pending)
-        storeModule(program)
         val driver = pending.drivers.create(program)
         return spawn(program, driver, pending.options.copy(args = pending.args), pending.parentPid, asInit)
     }
@@ -2248,7 +2257,6 @@ public class Machine private constructor(
     @Throws(FsException::class)
     internal fun finishExecWithHandle(pending: PendingExec, place: HandlePlacement? = null): ProcessHandle {
         val program = loadedProgram(pending)
-        storeModule(program)
         val driver = pending.drivers.create(program)
         return spawnWithHandle(program, driver, pending.options.copy(args = pending.args), pending.parentPid, place)
     }
@@ -3345,7 +3353,7 @@ public class Machine private constructor(
      * [BootVolumeOpener.forDisks]（開くたびに今の表を読む）
      */
     internal fun openerForCurrentDisks(): BootVolumeOpener =
-        scheduler.hooks.bootVolumes ?: BootVolumeOpener.forDisks(DiskResolver { inserted[it]?.disk }, hostFiles)
+        scheduler.hooks.bootVolumes ?: BootVolumeOpener.forDisks(DiskResolver { inserted[it]?.disk }, hostFiles, scheduler.config.diskSpace)
 
     /**
      * [diskId] を予約する（カーネルロックの中）。[insertion] があれば、それがまだ今の表にあって抜かれていないことを確かめる。
@@ -4083,6 +4091,19 @@ public class Machine private constructor(
         for (entry in kernel.mounts.entries.sortedByDescending { it.point.depth }) vfs.unmount(entry.id)
     }
 
+    /** コンソールに出した、保存を断られた理由（[noteSaveRefused]。メインスレッドだけが触る） */
+    private var notedRefusal: SaveRefusal? = null
+
+    /**
+     * この台の保存が、総量か空きの上限で断られた（#1285。メインスレッド）。離れるときに前の世代へ戻りうるので、断られ始めたときに 1 回だけ、
+     * 理由をコンソールに書く（周期ごとには書かない）。保存できたら `null` で呼ぶ（次に断られたとき、また書く）
+     */
+    public fun noteSaveRefused(refusal: SaveRefusal?) {
+        if (refusal == notedRefusal) return
+        notedRefusal = refusal
+        if (refusal != null) writeConsoleLine(refusal.consoleNotice)
+    }
+
     /** カーネルのメッセージを1行、コンソールに書く（改行を足す） */
     internal fun writeConsoleLine(line: String) {
         writeConsole((line + "\n").toByteArray(Charsets.UTF_8))
@@ -4693,6 +4714,12 @@ internal object MachineLimits {
 
     /** 実行ファイルの大きさの上限（バイト。仮の値。確定は #251） */
     internal const val MAX_EXECUTABLE_BYTES: Int = ModuleLimits.DEFAULT_MAX_BYTES
+
+    /**
+     * 1 台の、生きているプロセスのモジュール（元のバイト列。中身の重複を除く。同梱は 0）の合計の上限（バイト。#1285。仮の値。確定は #251）。
+     * 1 回の保存で書くモジュールの量になる
+     */
+    internal const val MAX_LIVE_MODULE_BYTES: Long = 32L * 1024 * 1024
 
     /** コンソールの TTY の入力の上限（読める入力＋編集中の行。仮の値。確定は #251） */
     internal const val CONSOLE_INPUT_BYTES: Int = 4 * 1024

@@ -40,8 +40,8 @@ object ConfigGameTests {
         // 写しから core の設定を組み立てられる（範囲は spec が直している）
         val values = KiBiConfigs.server
         helper.assertTrue(values.rejected.isEmpty(), "no value should be rejected: ${values.rejected}")
-        KiBiConfig.machineSaveConfig(values)
         // 組ごとの上限の有無を取り違えないよう、core の関数を直接呼ばず接続層の組み立てを使う（#897）
+        KiBiConfigs.machineSaveConfig()
         KiBiConfigs.screenSyncTraffic<Any>()
         KiBiConfigs.schedulerConfig(ModuleStore.NONE)
         helper.succeed()
@@ -69,6 +69,7 @@ object ConfigGameTests {
         helper.assertTrue(scheduler.maxPendingLoadsPerGroup == 0, "no per-group load limit")
         val traffic = KiBiConfigs.screenSyncTraffic<Any>()
         helper.assertTrue(traffic.groupBytesPerSecond == 0, "no per-group screen traffic limit")
+        helper.assertTrue(KiBiConfigs.machineSaveConfig().maxSavedBytesPerOwner == 0L, "no per-owner limit on saved data")
         helper.succeed()
     }
 

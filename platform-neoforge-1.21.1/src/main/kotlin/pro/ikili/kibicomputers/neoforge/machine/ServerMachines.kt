@@ -5,10 +5,12 @@ import net.minecraft.core.BlockPos
 import net.minecraft.gametest.framework.GameTestServer
 import net.minecraft.nbt.CompoundTag
 import net.minecraft.nbt.Tag
+import net.minecraft.network.chat.Component
 import net.minecraft.resources.ResourceKey
 import net.minecraft.server.level.ChunkHolder
 import net.minecraft.server.level.FullChunkStatus
 import net.minecraft.server.level.ServerLevel
+import net.minecraft.server.level.ServerPlayer
 import net.minecraft.world.level.ChunkPos
 import net.minecraft.world.level.Level
 import net.minecraft.world.level.block.entity.BlockEntityType
@@ -39,6 +41,7 @@ import pro.ikili.kibicomputers.core.persist.CaptureSubmitResult
 import pro.ikili.kibicomputers.core.persist.ColdBootCause
 import pro.ikili.kibicomputers.core.persist.ColdBootLog
 import pro.ikili.kibicomputers.core.persist.ChunkMarkResult
+import pro.ikili.kibicomputers.core.persist.DiskSpaceGuard
 import pro.ikili.kibicomputers.core.persist.FileModuleStore
 import pro.ikili.kibicomputers.core.persist.MachineIdentity
 import pro.ikili.kibicomputers.core.persist.MachineIdentityLimits
@@ -53,6 +56,7 @@ import pro.ikili.kibicomputers.core.persist.map
 import pro.ikili.kibicomputers.core.persist.RestoreQueue
 import pro.ikili.kibicomputers.core.persist.WriteResult
 import pro.ikili.kibicomputers.core.util.CanonicalUuid
+import pro.ikili.kibicomputers.neoforge.computer.CaseAccess
 import pro.ikili.kibicomputers.neoforge.computer.CaseBlockEntity
 import pro.ikili.kibicomputers.neoforge.config.KiBiConfigs
 import pro.ikili.kibicomputers.neoforge.registry.KiBiBlocks
@@ -150,7 +154,7 @@ object ServerMachines {
 
     /** スケジューラの設定を、今のコンフィグ（[KiBiConfigs.server]）から作る。サーバーを開くとき（[onServerAboutToStart]）に使う */
     internal fun schedulerConfigFromConfig(modules: ModuleStore): SchedulerConfig =
-        KiBiConfig.schedulerConfig(KiBiConfigs.server, modules)
+        KiBiConfig.schedulerConfig(KiBiConfigs.server, modules, diskSpace = diskSpace)
 
     /** [saveConfig] が [previous] から変わったら、自動保存の列と書き込みの上限に当てる */
     private fun applySaveConfig(previous: MachineSaveConfig) {
@@ -160,6 +164,7 @@ object ServerMachines {
         rotation.reconfigure(value)
         WorldMachineSaves.current?.let {
             it.maxPendingBytes = value.writerMaxPendingBytes
+            it.maxSavedBytesPerOwner = value.maxSavedBytesPerOwner
             it.claimWaitMillis = value.writerFlushMillis
         }
     }
@@ -202,6 +207,14 @@ object ServerMachines {
     @Volatile
     internal var moduleStore: FileModuleStore? = null
         private set
+
+    /** 動いているサーバーのワールドのディスクの空きの番人（#1285）。サーバーの起動ごとに作り直す */
+    @Volatile
+    internal var diskSpace: DiskSpaceGuard = DiskSpaceGuard.UNLIMITED
+        private set
+
+    /** 空きが足りないことを OP に知らせてある（[announceDiskSpace]） */
+    private var lowDiskAnnounced = false
 
     /** サーバーで読み込まれているケース（読み込んだ順）。メインスレッドだけで使う */
     private val tracked = LinkedHashSet<CaseBlockEntity>()
@@ -487,6 +500,9 @@ object ServerMachines {
         val world = event.server.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize()
         val modules = FileModuleStore(world.resolve(KiBiComputers.MOD_ID).resolve("modules"))
         moduleStore = modules
+        // GameTest の結果を、動かす機械の空きに頼らせない
+        diskSpace = if (event.server is GameTestServer) DiskSpaceGuard.UNLIMITED else DiskSpaceGuard.forDirectory(world.resolve(KiBiComputers.MOD_ID))
+        lowDiskAnnounced = false
         // コンフィグ（#202）。SERVER のコンフィグは、このイベントの前（ServerLifecycleHooks.handleServerAboutToStart）に読まれる。
         // スレッドの数などは、ここで作るときに決まる（読み直しでは変えない。ADR 0202）
         configLoadedAtStart = KiBiConfigs.isLoaded(ConfigSide.SERVER)
@@ -638,6 +654,10 @@ object ServerMachines {
         // ゲーム内時間をマシンの時計に写す（#439）。復元・マシンの tick より前に（この tick で戻すマシンが今の値を見る）
         WorldClocks.publishAll()
         applyConfigIfChanged()
+        if (diskSpace.isLow != lowDiskAnnounced) {
+            lowDiskAnnounced = !lowDiskAnnounced
+            announceDiskSpace(event.server.playerList.players, lowDiskAnnounced)
+        }
         val t0 = System.nanoTime()
         processCompletions()
         // 読みを待っていた claim を確定する（#869）。完了の後（規則 7b で外した ID を先に反映する）、復元の順番待ちと印の前
@@ -660,6 +680,15 @@ object ServerMachines {
         if (manager != null && autosaveEnabled) autosaveTick()
         Stats.autosaveTickNanos += System.nanoTime() - t3
     }
+
+    /** ワールドのディスクの空きが足りなくなった（[low]）・戻ったことを、[players] のうちの OP に知らせる（#1285。変わったときに 1 回だけ呼ぶ） */
+    internal fun announceDiskSpace(players: Collection<ServerPlayer>, low: Boolean) {
+        val message = Component.translatable(if (low) LOW_DISK_KEY else DISK_RECOVERED_KEY)
+        for (player in players) if (CaseAccess.isOp(player)) player.sendSystemMessage(message)
+    }
+
+    internal const val LOW_DISK_KEY: String = "message.kibicomputers.saves.low_disk"
+    internal const val DISK_RECOVERED_KEY: String = "message.kibicomputers.saves.disk_recovered"
 
     private fun autosaveTick() {
         autosaveTicks++

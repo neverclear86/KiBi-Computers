@@ -31,7 +31,7 @@
 - **置き場**（ADR 0081〜0083）:
   - ケースの NBT は、ID・世代・持ち主の epoch・電源だけ。
   - 中身は `<world>/kibicomputers/machines/<uuid>/<世代>.bin`。外枠は `KIBS`、節は KERNEL・PROCESS\_ABI・KILLED・TMPFS・DELTA\_BASE。知らない節は読み飛ばす。
-  - モジュールは、内容のハッシュで `modules/` に置く。
+  - モジュールは、内容のハッシュで `modules/` に置く。世代が指したときにだけ書き、指す世代がなくなったら消す（下の「モジュールを書く時機・消す時機」）。
   - メモリは書き換えた区画だけを Deflate する。差分は、最後の全体保存からの累積。
 - **時機**は、チャンクのアンロード・停止・自動保存（仮 6,000 tick）。メインスレッドはロックの中で写すだけで、圧縮と fsync はサーバーに 1 本の書き出しスレッドが受け持つ（ADR 0084）。
 - **保存できるか**はプロセスごとに `READY`・`TRANSIENT`・`UNSAVEABLE` の 3 つ。
@@ -240,6 +240,7 @@
 | S09×E08（TRANSIENT） | `autosaveQuiesceTicks` を過ぎても TRANSIENT のままなら飛ばす（前の世代を残す。次の周期の先頭へ） | — | 写さない | `AutosaveRotation.tick` |
 | S09×E08（UNSAVEABLE。init 以外） | 待たずに `SKIP_IF_TRANSIENT` で写す。保存できないプロセスは写しの中でだけ落とし、`KILLED` 節に書く（元の台では動き続ける。ADR 0086）。落とすプロセスは差分の勘定に入れない。判定が READY でも中身を取れないと分かるプロセス（GC の参照を持つ p1 など。`SnapshotCapableDriver.captureBlocker`）も同じ扱いで、init なら下の行（#1274） | — | `Captured` | `ServerMachines.writeIfReady`、`Machine.captureCopyAttempt` |
 | S09×E08（UNSAVEABLE。init） | 写さず、前の世代を残す（0 として外す。#1274） | — | `Declined` | `Machine.captureCopyAttempt` |
+| S09×E08（総量か空きの上限に当たっている） | 写さず、前の世代を残す（0 として外す。ほかの台は同じ周期で書く。[総量と空きの上限](#総量と空きの上限)） | — | `Declined` | `CaseBlockEntity.captureAndSubmitAttempt`、`MachineSaveStore.refusalFor` |
 | S10×E08 | TRANSIENT のまま飛ばす | — | 写さない | 同上 |
 | S11×E08, S12×E08 | 知らせがケースに届いて外すまでは、周期に入りうる（`machine != null && !isRestoring`。知らせの配りは予算の半分で打ち切って持ち越すので、S11・S12 は複数 tick 続きうる）。S11 は TRANSIENT でなく、init が UNSAVEABLE でもなければ写しうる、S12 は `Declined`。知らせが届いたら、ケースが外して電源を切る（周期に入っていた台は、外した後は `quiesce` がマシンなしで `null` を返し、取り出せない） | 知らせが届いた tick に偽 | S11: 写しうる、S12: `Declined` | `ServerMachines.autosaveTick`、`ComputerCase.onMachineStateChanged` |
 
@@ -249,7 +250,7 @@
 
 | マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
 | --- | --- | --- | --- | --- |
-| 全状態 × E09（W あり） | 完了の ID が今の ID でなければ採らない。ID が違う（振り直し）なら世代を比べずに採る。同じ ID なら大きい世代だけ採る（ADR 0084 の「完了の扱い」）。採ったら `setChanged`、FULL でないチャンクなら `isUnsaved`。失敗なら NBT は前の世代のまま（warn）。最後の予約なら W を下ろす | — | — | `ServerMachines.processCompletions`、`CaseBlockEntity.onSaveCompleted` |
+| 全状態 × E09（W あり） | 完了の ID が今の ID でなければ採らない。ID が違う（振り直し）なら世代を比べずに採る。同じ ID なら大きい世代だけ採る（ADR 0084 の「完了の扱い」）。採ったら `setChanged`、FULL でないチャンクなら `isUnsaved`。失敗なら NBT は前の世代のまま（warn。総量か空きの上限で断ったなら、台のコンソールに理由を出す）。最後の予約なら W を下ろす | — | — | `ServerMachines.processCompletions`、`CaseBlockEntity.onSaveCompleted` |
 | 壊したケース × E09 | 数えるだけ | — | — | `ServerMachines.processCompletions` |
 
 ### E10 電源ボタン
@@ -557,6 +558,33 @@ V03〜V08 は、列挙の結果だけで決まる「選び方」。V09〜V12 は
 **全部消す仕事が失敗したとき**（X01・X02・X10・V10）: 削除か列挙が IO で失敗した、または書き込みの列が閉じていて走らなかったときは、WARNING を出すだけで、新しい走りはそのまま動き出す。前の走りの世代が残るので、新しい走りの世代を指す NBT がディスクに届く前に落ちると、前の走りに戻る。消す仕事が終わった後でも起きるので、「新しい起動の直後の窓」には当たらず、許さない。#1312 で、消し終えるまでやり直す（列挙のテストの既知の差）。
 
 掃除（印が進んだときの間引き。ADR 0084 の規則 10）が残す世代も、V03〜V08 と同じ選び方（`SaveRules.generationToRestore`）で選ぶ。
+
+### モジュールを書く時機・消す時機
+
+実行しただけのファイルはディスクに書かない（#1285）。どれも W の仕事で、参照の数え方は `SaveLedger`。
+
+- **書く**: 世代のファイルを書く直前に、写しに残ったプロセスのモジュール（`KernelStateCopy` が、元のバイト列ごと渡す）を置く。写しの中で殺したものと、冷えた起動の写しの分は書かない。順は**モジュール → 世代**。1 つでも置けなければ、その世代は書かない。
+- **消す**: このサーバーで新しく置いたものだけを、指す世代が 1 つもなくなったときに消す。順は**世代 → モジュール**で、世代のファイルが消えたと確かめた分だけ数を引く。世代を書けなかったときは、そのために新しく置いたものをその場で片付ける。消せなければ残す。
+- **ここで消さないもの**: 置き場を開いたときにあったもの（書き直しても同じ）。まだ読んでいない台の世代が指しているかもしれないので、掃除（ADR 0564）だけが消す。落ちて残ったものも、次の起動の掃除が消す。
+- 参照の数はメモリだけに持ち、保存しない。前のサーバーが残した世代は、その台で初めて書くときに読む（起動のときに全部は読まない）。
+- **1 台の量の上限**は、保存のときでなく、`exec`・`spawn` のときに断る（[resources.md](resources.md) の「実行ファイルのバイト列と、読み込んだプログラムの枠」）。動き出したものは必ず保存する。
+
+### 総量と空きの上限
+
+サーバーのディスクを守る上限が 2 つある（#1285）。当たった世代は書かず、**前の世代をそのまま残す**。ID の振り直しも冷えた起動もしない（原則 17）。値はどれも仮（確定は #251）。
+
+| 上限 | 断るもの | 値 | 戻る条件 |
+| --- | --- | --- | --- |
+| 持ち主ごとの総量（`SaveRefusal.OWNER_LIMIT`） | その持ち主の台の、新しい世代 | `save.maxSavedMiBPerOwner` = 2,048 MiB（0 は上限なし） | 持ち主の量が減る。電源の入れ直し（前の世代を全部消す）か、台を壊す |
+| ディスクの空き（`SaveRefusal.LOW_DISK`） | 全台の新しい世代と、ゲストのディスクの伸び（`NOSPC`） | 2 GiB か、ディスク全体の 5% の大きい方 | 空きが、下限より 1/8 多く戻る |
+
+- **数え方**: 持ち主は公平の組（プレイヤー。`owner.bin` の位置とは別）で、持ち主なしの台はまとめて 1 組。世代のファイルの大きさと、指すモジュールの大きさを足す。モジュールは持ち主の中で 1 回だけ、全量を数え、ほかの持ち主と共有していても按分しない。同梱の WASM は 0。
+- **判定は、書く前の量だけで決める**（符号化の前に決めるため）。はみ出すのは 1 世代の分まで。
+- **数えない分がある**: このサーバーでまだ書いていない台の量は入らない（誰の台かは保存データにないため）。サーバー全体を守るのは、空きの下限の側。
+- **空きを測る**のは、前に測ってから 5 秒か 64 MiB を過ぎたときに、書こうとした 1 本のスレッドだけ（`DiskSpaceGuard`）。M では測らない。測れなければ断らない。
+- **ゲストのディスク**で断るのは伸びだけ。上書き・縮小・名前の変更・削除は通す（空きを作る操作を塞がない）。
+- **判定の場所**: 自動保存は、写す前に分かれば写さない（`Declined`）。アンロードと停止は最後の機会なので必ず写し、W が、`owner.bin` を書いた後・符号化の前に決める。
+- **知らせ**: 台のコンソールに、断られ始めたときに 1 回（離れると前の世代へ戻りうる）。サーバーのログは、持ち主・ディスクごとに、始まりと終わりだけ。空きが足りない・戻ったことは、いる OP にチャットでも知らせる。
 
 ### 冷えた起動の理由の表
 
@@ -988,3 +1016,5 @@ GameTest のサーバーでは自動保存を切っているので、GameTest �
 | X01・X02・X08〜X10（消すか） | `ComputerCaseTest`「新しい走りの始まりを、電源を入れてマシンを作った後と、今のマシンの再起動でだけ知らせる」、`ComputerCaseRestoreStepsTest`「前の世代を全部捨てる冷えた起動でだけ、起動の前に新しい走りの始まりを知らせる」、`MachineRunBoundaryTest`（消す仕事）、`MachineRestoreGameTests.powerCycledCaseDoesNotReturnToTheDiscardedRun` |
 | X27 | `SaveCrashScenesRestoreTest`「大きい世代を消せなければ、今の世代は残して冷えた起動にする」、`MachineRunBoundaryTest`「列挙か削除に失敗した、または列が閉じていれば、例外で終わる」 |
 | V11・V12、そのほかの X | 冷えた起動になることは E22 の行。やり直しは、まだ規則どおりでない（#1312） |
+| モジュールを書く時機・消す時機 | `SaveCrashEnumerationTest`（X14 と、「指されないモジュールを残さない」）、`SaveModulesAndLimitsTest`、`ExecModuleSaveTest`「保存しなければ、中身の違うファイルを200回execしても置き場は0個」 |
+| 総量と空きの上限 | `SaveModulesAndLimitsTest`、`DiskSpaceGuardTest`、`DiskFileSystemTest`「ホストの空きが足りない間は、伸ばす操作だけをNOSPCで断る」、`DiskSpaceGameTests.lowDiskIsAnnouncedToOperatorsOnly` |

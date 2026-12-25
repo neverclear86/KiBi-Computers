@@ -79,6 +79,7 @@ class SaveCrashEnumerationTest {
 
     private class Enumeration(
         private val newRoot: () -> Path,
+        private val wrapModules: (FileModuleStore) -> ModuleStore = { it },
         private val sabotage: (MachineSaveStore, FileModuleStore) -> Unit = { _, _ -> },
     ) {
         val findings = ArrayList<Finding>()
@@ -88,6 +89,7 @@ class SaveCrashEnumerationTest {
         val images = HashSet<DiskImage>()
         var removedDirectories = 0
         var removedModules = 0
+        var releasedModules = 0
 
         /** 開き直した結果。同じディスク・NBT・捨てた時間線からは同じ結果になるので、1 回だけ開く */
         private val reopened = HashMap<Any, List<RestoreCheck>>()
@@ -112,13 +114,15 @@ class SaveCrashEnumerationTest {
         /** [start] から [body] を流し、落ちる位置を全部返す */
         private fun crashPoints(name: String, start: CrashPoint, body: SaveCrashServer.() -> Unit): List<CrashPoint> {
             val points = ArrayList<CrashPoint>()
-            val server = SaveCrashServer(newRoot(), start, points::add, { findings += Finding(name, null, it) }, sabotage)
+            val server = SaveCrashServer(newRoot(), start, points::add, { findings += Finding(name, null, it) }, sabotage, wrapModules)
             server.body()
+            server.checkNoOrphanModules()
             events += server.events
             changes += server.changes
             claims += server.claims
             removedDirectories += server.removedDirectories
             removedModules += server.removedModules
+            releasedModules += server.releasedModules
             for ((before, after) in points.filterNot { it.torn }.zipWithNext()) {
                 val unannounced = before.image.unannounced(after.image, before.announced)
                 check(unannounced.isEmpty()) { "$name: 「${after.event}」で、口（${before.announced}）を通らずに変わった: $unannounced" }
@@ -137,7 +141,7 @@ class SaveCrashEnumerationTest {
                     val owners = choice.chunks.filterValues { it.first() != null }.keys.toList()
                     listOf(owners, owners.reversed()).distinct().flatMap { order ->
                         val checks = ArrayList<RestoreCheck>()
-                        val server = SaveCrashServer(newRoot(), choice, null, checks::add, sabotage)
+                        val server = SaveCrashServer(newRoot(), choice, null, checks::add, sabotage, wrapModules)
                         order.forEach { server.load(it) }
                         claims += server.claims
                         checks
@@ -187,6 +191,7 @@ class SaveCrashEnumerationTest {
         assertTrue(run.findings.count { it.check.restored } > 5_000, "戻せた回数が少なすぎる")
         assertTrue(run.removedDirectories > 0, "掃除が台のディレクトリを1つも消していない")
         assertTrue(run.removedModules > 0, "掃除がモジュールを1つも消していない")
+        assertTrue(run.releasedModules > 0, "指す世代がなくなったモジュールを1つも消していない")
         // 掃除の後に、読み込んでいなかった台を戻せている（残すべきディレクトリとモジュールが残っている）
         assertTrue(run.any("掃除の後に読み込む", crashed = false) { it.restored }, "掃除の後に戻せた台がない")
         // 再起動を待つ台は、アンロード・FULL でなくなる・停止が写し、自動保存は写さない
@@ -270,6 +275,26 @@ class SaveCrashEnumerationTest {
     }
 
     @Test
+    fun `わざと壊す - 世代をモジュールより先に書くと落ちる`() {
+        val sequence = "起動してすぐアンロード"
+        val run = Enumeration(memory(), wrapModules = ::LateModuleStore).run(pick(FIRST, sequence), emptyList())
+        assertTrue(run.any(sequence, crashed = true) { it.cell(Invariant.REFERENCES_EXIST) == "X14" }) { "${run.failures}" }
+    }
+
+    @Test
+    fun `わざと壊す - 指す世代がなくなったモジュールを消し忘れると落ちる`() {
+        val forgetful = { store: FileModuleStore ->
+            object : ModuleStore by store {
+                override fun remove(hex: String): Boolean = true
+            }
+        }
+        for (sequence in listOf("入れ直し", "削除", "最初の書き込みの失敗")) {
+            val run = Enumeration(memory(), wrapModules = forgetful).run(pick(FIRST, sequence), emptyList())
+            assertTrue(run.any(sequence, crashed = false) { Invariant.NO_ORPHAN_MODULE in it.violations }) { "$sequence: ${run.failures}" }
+        }
+    }
+
+    @Test
     fun `わざと壊す - 掃除がケースのある台を消すと落ちる`() {
         val broken = CrashSequence("ケースを見ない掃除") {
             start(A)
@@ -297,7 +322,7 @@ class SaveCrashEnumerationTest {
         fun without(hook: StoreChangeHook, missing: StoreChange) =
             StoreChangeHook { change, path -> if (change != missing) hook.beforeChange(change, path) }
         fun assertFails(label: String, sequence: String, sabotage: (MachineSaveStore, FileModuleStore) -> Unit) {
-            val enumeration = Enumeration(memory(), sabotage)
+            val enumeration = Enumeration(memory(), sabotage = sabotage)
             val error = assertThrows<IllegalStateException>(label) { enumeration.run(pick(FIRST, sequence), emptyList()) }
             assertTrue("口" in error.message!!, error.message)
         }
@@ -566,6 +591,22 @@ class SaveCrashEnumerationTest {
                 receive()
                 load(A)
                 saveToChunk(A)
+            },
+            // 新しいモジュールの最初の世代を、NBT が予約だけ指している間に書く（モジュール → 世代の順が見える）
+            CrashSequence("起動してすぐアンロード") {
+                place(A)
+                powerOn(A)
+                unloadAndWrite(A)
+                load(A)
+            },
+            // 新しく置いたモジュールを、どの世代も指さないまま終わる
+            CrashSequence("最初の書き込みの失敗") {
+                place(A)
+                powerOn(A)
+                unload(A)
+                failGenerationWrites()
+                receive()
+                load(A)
             },
             CrashSequence("混雑で冷えた起動") {
                 start(A)

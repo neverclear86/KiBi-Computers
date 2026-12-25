@@ -59,12 +59,15 @@ class P1SnapshotTest {
                 h.scheduler.tick()
                 m.stateOf(pid) == ProcessState.WAITING_EVENT
             }
-            // 読み込みのスレッドで置き場に書いてある
+            // 動かしただけでは置き場に書かず、写しが元のバイト列を渡す（#1285）
             val original = ModuleStore.sha256(bytes)
-            assertTrue(store.contains(original))
-            assertArrayEquals(bytes, store.get(original))
+            assertEquals(0, store.puts.get())
 
             val copy = m.captureCopy(CapturePolicy.SKIP_IF_TRANSIENT)!!
+            val module = copy.toSource().modules.single()
+            assertArrayEquals(original, module.sha256)
+            assertArrayEquals(bytes, module.bytes)
+            store.put(module.sha256, module.bytes)
             assertEquals(ColdBootReason.NONE, copy.coldBootReason)
             assertTrue(copy.killedPids.isEmpty())
             val snapshot = copy.toSource().build(UUID.randomUUID(), 1, "test")
