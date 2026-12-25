@@ -3,6 +3,7 @@
 - 状態: 採用
 - Issue: #31（PoC）。実装は #140
 - 番号は Issue 番号にそろえている
+- 追記（#1301）: 今の決まりは設計書（`docs/design/devices-screen.md`）の「画面の同期」と、「次の機能が守る約束」の約束 4（大型モニターの宛先）
 
 ## 背景
 
@@ -126,7 +127,7 @@ AGENTS.md の優先順位で比べた結果:
 
 ## #1298 での変更（スクロールの命令）
 
-- 今の決まりは [docs/design/stage1-basic-os.md](../design/stage1-basic-os.md) の 3.4 の「画面の同期」（文字画面のスクロールは、範囲のコピーでなく専用の命令にした）
+- 今の決まりは [docs/design/devices-screen.md](../design/devices-screen.md) の「画面の同期」（文字画面のスクロールは、範囲のコピーでなく専用の命令にした）
 
 ## 測っていないこと
 
