@@ -34,7 +34,7 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
-/** ホスト関数の仕事の燃料の支払い口（#1268。`ProcessRunner.payHostWork`）: 出口で 1 回だけ、例外で抜けるときも払う */
+/** ホスト関数の仕事の燃料の支払い口（#1268。`ProcessRunner.payingHostWork`）: 出口で 1 回だけ、例外で抜けるときも払う */
 @Timeout(10, unit = TimeUnit.MINUTES) // 止まったときの保険（合否の基準ではない。#916）
 class HostWorkTest {
     private val limit = Duration.ofSeconds(60)

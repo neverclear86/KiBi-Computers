@@ -709,7 +709,7 @@ internal class ProcessRunner(private val machine: Machine) {
             val stack = checkNotNull(rt.process.asyncStack) { "退避先がない" }
             check(!stack.isEmpty) { "燃料切れで巻き戻したのに退避した値がない" }
             val holder = rt.currentHolder ?: throw IllegalStateException("手持ちを持つインスタンスがない")
-            // コンポーネントは、巻き戻して `run` から戻るときに、外からの呼び出しの lift の燃料（LinkedComponent.call の chargeFuel）を
+            // コンポーネントは、巻き戻して `run` から戻るときに、外からの呼び出しの lift の燃料（LinkedComponent.call の payWork）を
             // 手持ちから引いている（#803）。その分も書き戻すよう、巻き戻すと決めたときの残りでなく、今の手持ちを読む。
             // p1 は巻き戻しの間に燃料を引かないので、手持ちは決めたときの残りのまま（読み方を変えない）
             val left = if (rt.program.component != null) holder.fuel else rt.fuelUnwindRemaining
@@ -1407,12 +1407,10 @@ internal class ProcessRunner(private val machine: Machine) {
                 // 包み（hostFunction）を通らずに本体へ入る道。出口でロックを取るので、包みと同じ余裕を先に確かめる
                 StackHeadroom.ensure(StackHeadroom.HOST_CALL_FRAMES)
                 rt.hostWork.add(cost.of(args))
-                try {
-                    return block()
-                } finally {
-                    payHostWork(rt)
-                }
+                return payingHostWork(rt, block)
             }
+
+            override fun <T> payWork(block: () -> T): T = payingHostWork(rt, block)
 
             override fun <T> callGuest(block: () -> T): T = ctx.callGuest(block)
 
@@ -1422,8 +1420,6 @@ internal class ProcessRunner(private val machine: Machine) {
                     rt.instances += instance
                 }
             }
-
-            override fun chargeFuel(amount: Long) = ctx.chargeFuel(amount)
 
             override fun tryHold(bytes: Long): Boolean {
                 if (!rt.memory.tryReserveBytes(bytes)) return false
@@ -1641,7 +1637,7 @@ internal class ProcessRunner(private val machine: Machine) {
 
     /**
      * 例外で抜けるプロセスの、まだ返していないホスト関数の支払いの借り（[ProcessRuntime.hostDebt]）をマシンの燃料に返す（#1268）。
-     * ホストの仕事の燃料（[payHostWork]）は手持ちから引くので、返さないと、重いホスト関数を呼んでから落ちるプロセスは、頼んだ量の一部しか
+     * ホストの仕事の燃料（[payingHostWork]）は手持ちから引くので、返さないと、重いホスト関数を呼んでから落ちるプロセスは、頼んだ量の一部しか
      * 払わずに済む。
      *
      * グローバルは読まない（トラップは書き戻しを通らずに抜けるので、古い値のことがある）。支払いの後にゲストが使った分は、今までどおり
@@ -1788,8 +1784,24 @@ internal class ProcessRunner(private val machine: Machine) {
     }
 
     /**
-     * ホスト関数の仕事の燃料（[ProcessRuntime.hostWork]）を取り出して、今の手持ちから引く（#1268）。払うのはここだけで、ホスト関数の出口の
-     * `finally` から呼ぶ。例外を投げない（元の例外を隠さない）: 燃料を計測しない・もう止められた・手持ちを持つインスタンスがないときは、捨てる。
+     * [block] を呼び、出口でホスト関数の仕事の燃料（[ProcessRuntime.hostWork]。コンポーネントの lift・lower の分 #1371 も入る）を払う（#1268）。
+     * ホスト関数・コンポーネントの外からの呼び出しは、どれもこれで包む
+     */
+    private inline fun <T> payingHostWork(rt: ProcessRuntime, block: () -> T): T {
+        var threw = true
+        try {
+            val r = block()
+            threw = false
+            return r
+        } finally {
+            payHostWork(rt, threw)
+        }
+    }
+
+    /**
+     * ホスト関数の仕事の燃料（[ProcessRuntime.hostWork]）を取り出して、今の手持ちから引く。[payingHostWork] の出口だけが呼ぶ。
+     * [threw] は、例外で抜けたか（[deductLocked]）。例外を投げない（元の例外を隠さない）:
+     * 燃料を計測しない・もう止められた・手持ちを持つインスタンスがないときは、捨てる。
      *
      * ホスト関数は入れ子になる（`cabi_realloc` の中のゲストが別の import を呼ぶ）。内側の出口が外側の足した分も払うが、取り出して 0 に
      * するので合計は合う
@@ -1797,17 +1809,24 @@ internal class ProcessRunner(private val machine: Machine) {
      * 手持ちは負になってよい（借り）。借りが効くのは、ゲストが次に燃料を確かめるところ（関数の入口・loop の先頭）か、次のホスト関数の
      * 入口（[awaitHostDebt]）
      */
-    private fun payHostWork(rt: ProcessRuntime) {
+    private fun payHostWork(rt: ProcessRuntime, threw: Boolean) {
         val fuel = rt.hostWork.take()
         if (fuel == 0L || rt.process.unmetered) return
-        lock.withLockValue {
-            if (!rt.killed) {
-                rt.currentHolder?.let {
-                    it.fuel -= fuel
-                    rt.hostDebt = minOf(it.fuel, 0)
-                }
-            }
-        }
+        lock.withLockValue { if (!rt.killed) deductLocked(rt, fuel, threw) }
+    }
+
+    /**
+     * ホスト側の仕事の燃料 [fuel] を今の手持ちから引き、借り（[ProcessRuntime.hostDebt]）を合わせる。手持ちを持つインスタンスがなければ捨てる。
+     *
+     * [threw]（例外で抜けている）なら、グローバルは古いことがある（ADR 0043）: 中で動いたゲストが燃料切れの処理で借りを返しても、新しい手持ちは
+     * ゲストのローカルに入るだけで、トラップすると返す前の負の値がグローバルに残る。そこから借りを出すと、返した分をもう一度引くので、
+     * まだ返していない借りより下には見ない（#1371）。カーネルロックの中で呼ぶ
+     */
+    private fun deductLocked(rt: ProcessRuntime, fuel: Long, threw: Boolean = false) {
+        val holder = rt.currentHolder ?: return
+        val before = if (threw) maxOf(holder.fuel, rt.hostDebt) else holder.fuel
+        holder.fuel -= fuel
+        rt.hostDebt = minOf(before - fuel, 0)
     }
 
     /**
@@ -2166,11 +2185,7 @@ internal class ProcessRunner(private val machine: Machine) {
                 }
                 awaitHostDebt(rt, instance)
                 rt.hostWork.add(cost.of(args))
-                try {
-                    return f.call(this@Context, instance, args)
-                } finally {
-                    payHostWork(rt)
-                }
+                return payingHostWork(rt) { f.call(this@Context, instance, args) }
             }
         }
 
@@ -2649,7 +2664,7 @@ internal class ProcessRunner(private val machine: Machine) {
         /** デバイスの呼び出しの燃料を、手持ちがあれば払う（手持ちがない呼び出し元では払わない。flushConsole と同じ） */
         private fun payDeviceFuel(amount: Long) {
             if (amount <= 0 || rt.process.unmetered) return
-            lock.withLockValue { rt.currentHolder?.let { it.fuel -= amount } }
+            lock.withLockValue { deductLocked(rt, amount) }
         }
 
         override fun requestShutdown(): Nothing {
@@ -2712,8 +2727,8 @@ internal class ProcessRunner(private val machine: Machine) {
         override fun chargeFuel(amount: Long) {
             if (rt.process.unmetered) return
             lock.withLockValue {
-                val holder = rt.currentHolder ?: throw IllegalStateException("手持ちを持つインスタンスがない")
-                holder.fuel -= amount
+                checkNotNull(rt.currentHolder) { "手持ちを持つインスタンスがない" }
+                deductLocked(rt, amount)
             }
         }
 
@@ -2724,7 +2739,7 @@ internal class ProcessRunner(private val machine: Machine) {
             val cells = machine.pumpConsole(reservedBy = rt)
             if (cells <= 0 || rt.process.unmetered) return
             // 書いた分は、手持ちがあれば払う（手持ちがない呼び出し元では払わない）
-            lock.withLockValue { rt.currentHolder?.let { it.fuel -= cells * MachineLimits.CONSOLE_FUEL_PER_CELL } }
+            lock.withLockValue { deductLocked(rt, cells * MachineLimits.CONSOLE_FUEL_PER_CELL) }
         }
     }
 }
