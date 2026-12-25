@@ -24,7 +24,7 @@ import pro.ikili.kibicomputers.core.kernel.tty.TtySizeInfo
 import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicReference
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
@@ -128,7 +128,7 @@ class KibiTtyTest {
 
     @Test
     fun `Ctrl+Cはset-foregroundで決めたpidに届く`() {
-        val received = Collections.synchronizedList(ArrayList<Pair<TtySignal, Int>>())
+        val received = CopyOnWriteArrayList<Pair<TtySignal, Int>>()
         inProcess(setup = { m -> m.ttySignalHandler = TtySignalHandler { _, s, fg -> received += s to fg } }) { ctx, m ->
             KibiTty.setForeground(ctx, 0, 42)
             m.offerConsoleInput(byteArrayOf(0x03))

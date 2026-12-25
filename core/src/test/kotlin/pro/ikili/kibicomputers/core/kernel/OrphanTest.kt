@@ -8,7 +8,7 @@ import pro.ikili.kibicomputers.core.kernel.process.ChildSelector
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.kernel.process.ReapResult
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
@@ -84,7 +84,7 @@ class OrphanTest {
         Harness().use { h ->
             val m = h.machine(fuelPerTick = 1_000_000, maxProcesses = 4)
             val program = h.program(emptyModule())
-            val results = Collections.synchronizedList(ArrayList<Any>())
+            val results = CopyOnWriteArrayList<Any>()
             val parent = m.spawnTest(program, doing { ctx ->
                 val kids = (1..3).map { ctx.spawn(program, exiting(0)) }
                 for (k in kids) ctx.block(ctx.childExitKeys(ChildSelector.Pid(k)))

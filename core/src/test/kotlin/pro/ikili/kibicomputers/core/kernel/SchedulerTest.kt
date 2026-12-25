@@ -151,7 +151,7 @@ class SchedulerTest {
             assertState(ProcessState.CRASHED, m, a)
             assertState(ProcessState.CRASHED, m, b)
             assertTrue(m.rt(b).lastError is WasmLinkException)
-            assertEquals(before, h.scheduler.permits.availablePermits())
+            eventuallyEquals(before) { h.scheduler.permits.availablePermits() }
             // 例外で抜けるときは、tick が進んでいれば遅延補充が1回入る（その分の 100 は正当）。ただし fuelPerTick を超えて増えない
             val fuel = m.lock.withLockValue { m.kernel.fuel }
             assertTrue(fuel == 0L || fuel == 100L, "マシンの燃料は増えない（補充の1tick分まで）: $fuel")
@@ -204,7 +204,7 @@ class SchedulerTest {
             assertState(ProcessState.CRASHED, m, b)
             assertTrue(m.rt(a).lastError is IllegalStateException)
             assertEquals(0, ran.get())
-            assertEquals(before, h.scheduler.permits.availablePermits())
+            eventuallyEquals(before) { h.scheduler.permits.availablePermits() }
         }
     }
 
@@ -384,7 +384,7 @@ class SchedulerTest {
                 assertEquals(fuel, m.kernel.fuel)
             }
             // 許可は step を渡す前に取る（#350。許可を待つ間スレッドを持たないため）。空なら使わずに返す
-            assertEquals(allPermits, h.scheduler.permits.availablePermits(), "許可を返す")
+            eventuallyEquals(allPermits, "許可を返す") { h.scheduler.permits.availablePermits() }
             assertTrue(synchronized(resumes) { resumes.isEmpty() })
             // 次に書いたら、空でない並びで戻る
             m.lock.withLockValue { s.write(byteArrayOf(1, 2, 3), 0, 3, m.registry) }

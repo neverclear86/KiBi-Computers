@@ -17,7 +17,7 @@ import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import java.io.ByteArrayOutputStream
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /** パイプでつないだプロセスどうしの読み書き（#59）: いっぱいで書き手が待ち、書き手が終わると読み手が EOF、読み手が終わると書き手が PIPE */
@@ -54,7 +54,7 @@ class PipeProcessTest {
             val parent = h.waitingParent(m)
             val p = m.pipe(parent, capacity = 8)
             val data = "0123456789abcdefghij".toByteArray()
-            val writes = Collections.synchronizedList(ArrayList<IoResult>())
+            val writes = CopyOnWriteArrayList<IoResult>()
             val writer = m.spawn(
                 h.program(emptyModule()),
                 TestDriver(ProcessKind.BLOCKING) { ctx ->
@@ -77,7 +77,7 @@ class PipeProcessTest {
             assertEquals(IoResult.WouldBlock::class, writes[1]::class)
 
             val got = ByteArrayOutputStream()
-            val last = Collections.synchronizedList(ArrayList<IoResult>())
+            val last = CopyOnWriteArrayList<IoResult>()
             val reader = m.spawn(
                 h.program(emptyModule()),
                 TestDriver(ProcessKind.BLOCKING) { ctx ->
@@ -109,7 +109,7 @@ class PipeProcessTest {
             val m = h.machine()
             val parent = h.waitingParent(m)
             val p = m.pipe(parent, capacity = 4)
-            val results = Collections.synchronizedList(ArrayList<IoResult>())
+            val results = CopyOnWriteArrayList<IoResult>()
             val writer = m.spawn(
                 h.program(emptyModule()),
                 TestDriver(ProcessKind.BLOCKING) { ctx ->

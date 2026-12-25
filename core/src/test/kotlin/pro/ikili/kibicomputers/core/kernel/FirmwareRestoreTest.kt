@@ -21,7 +21,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
@@ -68,7 +68,7 @@ class FirmwareRestoreTest {
 
     private fun restore(h: Harness, saved: MachineIdentity, store: MachineSaveStore, config: BootConfig, host: MachineHost): Pair<Machine, Pair<RestoreOutcome, ColdBootCause?>> {
         val m = h.machine(fuelPerTick = 10_000_000, host = host)
-        val outcomes = Collections.synchronizedList(ArrayList<Pair<RestoreOutcome, ColdBootCause?>>())
+        val outcomes = CopyOnWriteArrayList<Pair<RestoreOutcome, ColdBootCause?>>()
         val listener = RestoreListener { _, outcome, cause -> outcomes += outcome to cause }
         assertTrue(m.restore(RestoreRequest(RestoreSource(store, saved.id, saved.generation), config, listener)))
         eventually(60_000, "復元が終わらない") {

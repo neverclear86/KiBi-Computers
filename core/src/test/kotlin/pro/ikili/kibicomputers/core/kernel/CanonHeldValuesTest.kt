@@ -169,23 +169,25 @@ class CanonHeldValuesTest {
             val m = h.machine(fuelPerTick = 1_000_000, memoryBytes = 64L shl 20)
             val pid = exec(m, wasm)
             val rt = m.rt(pid)
-            eventuallyDescribe(60_000, { "ゲストの中の燃料待ちにならない: ${rt.process.state} ${rt.lastError}" }) {
-                val inGuest = m.lock.withLockValue {
-                    assertFalse(rt.process.state.isTerminal, "燃料待ちの前に終わった: ${rt.process.state} ${rt.lastError}")
-                    // 前の tick の補充で起こされて、RUNNING に戻る途中の燃料待ちかもしれない（#1365）。
-                    // 戻すのも同じロックの中なので、見たのと同じ区間で確かめて kill する
-                    if (rt.guestCallDepth > 0 && rt.process.state == ProcessState.WAITING_FUEL) {
-                        assertTrue(rt.canonHoldBytes >= minHeld, "予約が足りない: ${rt.canonHoldBytes}")
-                        assertTrue(m.memoryAccount.usedBytes >= rt.canonHoldBytes)
-                        assertEquals(KillResult.DELIVERED, m.killLocked(pid, KillSignal.KILL))
-                        return@eventuallyDescribe true
-                    }
-                    rt.guestCallDepth > 0
+            var inGuest = false
+            // tick は、realloc・post-return に入るまで（読み込みなどの燃料待ち）だけ進める。
+            // 中でも進めると、使い切る前に補充され続けて、燃料待ちにならないことがある
+            eventuallyLocked(
+                m,
+                { "ゲストの中の燃料待ちにならない: ${rt.process.state} ${rt.lastError}" },
+                step = { if (!inGuest) h.scheduler.tick() },
+            ) {
+                assertFalse(rt.process.state.isTerminal, "燃料待ちの前に終わった: ${rt.process.state} ${rt.lastError}")
+                inGuest = rt.guestCallDepth > 0
+                // 前の tick の補充で起こされて、RUNNING に戻る途中の燃料待ちかもしれない（#1365）。
+                // 戻すのも同じロックの中なので、見たのと同じ区間で確かめて kill する
+                val waiting = inGuest && rt.process.state == ProcessState.WAITING_FUEL
+                if (waiting) {
+                    assertTrue(rt.canonHoldBytes >= minHeld, "予約が足りない: ${rt.canonHoldBytes}")
+                    assertTrue(m.memoryAccount.usedBytes >= rt.canonHoldBytes)
+                    assertEquals(KillResult.DELIVERED, m.killLocked(pid, KillSignal.KILL))
                 }
-                // tick は、realloc・post-return に入るまで（読み込みなどの燃料待ち）だけ進める。
-                // 中でも進めると、使い切る前に補充され続けて、燃料待ちにならないことがある
-                if (!inGuest) h.scheduler.tick()
-                false
+                waiting
             }
             eventuallyDescribe(60_000, { "kill で終わらない: ${rt.process.state}" }) {
                 h.scheduler.tick()

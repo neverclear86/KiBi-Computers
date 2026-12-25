@@ -10,8 +10,9 @@ import pro.ikili.kibicomputers.core.kernel.awaitOrFail
 import pro.ikili.kibicomputers.core.kernel.closeOrFail
 import pro.ikili.kibicomputers.core.kernel.flushOrFail
 import java.time.Duration
-import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
@@ -25,8 +26,8 @@ class SaveWriterTest {
     @Test
     fun `入れた順に別のスレッドで走り、flushが終わりを待つ`() = timeout(limit) {
         SaveWriter("test writer").use { writer ->
-            val order = Collections.synchronizedList(ArrayList<Int>())
-            val threads = Collections.synchronizedSet(HashSet<String>())
+            val order = CopyOnWriteArrayList<Int>()
+            val threads = ConcurrentHashMap.newKeySet<String>()
             repeat(100) { i ->
                 assertTrue(writer.execute(id) {
                     order += i
@@ -68,7 +69,7 @@ class SaveWriterTest {
     fun `closeは入っている仕事を終えてから止まる`() = timeout(limit) {
         val writer = SaveWriter()
         val gate = CountDownLatch(1)
-        val ran = Collections.synchronizedList(ArrayList<Int>())
+        val ran = CopyOnWriteArrayList<Int>()
         writer.execute(id) { gate.await() }
         repeat(3) { i -> writer.execute(id) { ran += i } }
         gate.countDown()

@@ -28,7 +28,7 @@ import pro.ikili.kibicomputers.neoforge.computer.WorldDisks
 import pro.ikili.kibicomputers.neoforge.registry.KiBiBlocks
 import pro.ikili.kibicomputers.neoforge.registry.KiBiDataComponents
 import java.nio.file.Files
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * `/kibicomputers runtime interpreter`（#931、ADR 0088 の「追記（#931）」）: OP とコンソールだけが打て、インタプリタに回した数え口の要約と、
@@ -77,7 +77,7 @@ object InterpreterCommandGameTests {
 
     /** [command] を [permission] の権限で打つ。権限が足りなければ [CommandSyntaxException] を投げる */
     private fun execute(server: MinecraftServer, command: String, permission: Int): Run {
-        val messages: MutableList<Component> = Collections.synchronizedList(ArrayList())
+        val messages: MutableList<Component> = CopyOnWriteArrayList()
         val capture = object : CommandSource {
             override fun sendSystemMessage(component: Component) {
                 messages += component

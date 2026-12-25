@@ -16,7 +16,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmMemory
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.runtime.validation.ModuleLimits
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
@@ -53,9 +53,9 @@ class TableLimitWiringTest {
 
     /** プロセスの中で見た値 */
     private class Seen {
-        val results: MutableList<Int> = Collections.synchronizedList(mutableListOf())
-        val machineBytes: MutableList<Long> = Collections.synchronizedList(mutableListOf())
-        val processBytes: MutableList<Long> = Collections.synchronizedList(mutableListOf())
+        val results: MutableList<Int> = CopyOnWriteArrayList()
+        val machineBytes: MutableList<Long> = CopyOnWriteArrayList()
+        val processBytes: MutableList<Long> = CopyOnWriteArrayList()
     }
 
     /** [body] を動かして終わるプロセスを作り、終わるまで回す */

@@ -11,9 +11,9 @@ import pro.ikili.kibicomputers.core.kernel.sched.FairShareGroup
 import pro.ikili.kibicomputers.core.kernel.sched.PermitPool
 import pro.ikili.kibicomputers.core.kernel.sched.WorkerPool
 import java.time.Duration
-import java.util.Collections
 import java.util.ResourceBundle
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
@@ -43,7 +43,7 @@ class FairPermitPoolTest {
         val executor = FailingExecutor(Executors.newCachedThreadPool { r -> KernelThreadsProbe.thread(r) })
         val workers = WorkerPool(1L shl 20, 1_000, executor)
         val pool = PermitPool(permits, workers, log = QuietLogger, perGroupLimit = perGroupLimit)
-        val order: MutableList<String> = Collections.synchronizedList(ArrayList())
+        val order: MutableList<String> = CopyOnWriteArrayList()
         val ran = Semaphore(0)
 
         /** 動いたら名前を残すだけの仕事（許可はテストが返す） */

@@ -12,8 +12,8 @@ import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.nio.file.Files
 import java.nio.file.Path
-import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -281,7 +281,7 @@ class MachineClaimTest {
         OwnerRecord.write(dir.resolve(other.toString()).resolve(OwnerRecord.FILE_NAME), OwnerRecord(0, at(0)))
         val manual = ManualSaveExecutor()
         val fresh = MachineSaveStore(dir, MachineIdIndex(), "test", manual)
-        val opened = Collections.synchronizedList(ArrayList<UUID>())
+        val opened = CopyOnWriteArrayList<UUID>()
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         // 最初に開いた ID の読みの途中で止める

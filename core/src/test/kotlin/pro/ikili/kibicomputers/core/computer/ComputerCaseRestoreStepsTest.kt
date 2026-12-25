@@ -54,7 +54,7 @@ import pro.ikili.kibicomputers.core.persist.RestoreSource
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.logging.Handler
@@ -91,7 +91,7 @@ class ComputerCaseRestoreStepsTest {
         // JUL のロガーは弱参照で持たれるので、ここで持ったままにする
         private val logger: Logger = Logger.getLogger("kibicomputers.machine")
         private val oldLevel: Level? = logger.level
-        val records: MutableList<LogRecord> = Collections.synchronizedList(ArrayList())
+        val records: MutableList<LogRecord> = CopyOnWriteArrayList()
         private val handler = object : Handler() {
             override fun publish(record: LogRecord) {
                 records += record

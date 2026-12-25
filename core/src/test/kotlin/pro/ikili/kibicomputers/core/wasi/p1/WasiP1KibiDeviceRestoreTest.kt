@@ -50,7 +50,7 @@ import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import java.nio.ByteBuffer
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
@@ -187,8 +187,8 @@ class WasiP1KibiDeviceRestoreTest {
             assertEquals(if (stage == Stage.QUEUED) 0 else 1, before, "保存する前に走った回数")
 
             val m = h.machine(fuelPerTick = 10_000_000)
-            val outcomes = Collections.synchronizedList(ArrayList<RestoreOutcome>())
-            val errors = Collections.synchronizedList(ArrayList<Throwable>())
+            val outcomes = CopyOnWriteArrayList<RestoreOutcome>()
+            val errors = CopyOnWriteArrayList<Throwable>()
             val listener = RestoreListener { machine, outcome, _ ->
                 try {
                     if (outcome == RestoreOutcome.RESTORED) {
@@ -282,9 +282,9 @@ class WasiP1KibiDeviceRestoreTest {
             assertEquals(0, calls.get(), "閉じた台の呼び出しは走らない")
 
             val restoredOn = h.machine(fuelPerTick = 10_000_000)
-            val outcomes = Collections.synchronizedList(ArrayList<RestoreOutcome>())
-            val errors = Collections.synchronizedList(ArrayList<Throwable>())
-            val redispatched = Collections.synchronizedList(ArrayList<Int>())
+            val outcomes = CopyOnWriteArrayList<RestoreOutcome>()
+            val errors = CopyOnWriteArrayList<Throwable>()
+            val redispatched = CopyOnWriteArrayList<Int>()
             val listener = RestoreListener { machine, outcome, _ ->
                 try {
                     if (outcome == RestoreOutcome.RESTORED) {

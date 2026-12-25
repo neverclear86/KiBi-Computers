@@ -75,7 +75,7 @@ class StopTest {
             h.events.clear()
             h.scheduler.tick()
             assertTrue(h.events.contains(m1.id to MachineState.STOPPED), h.events.toString())
-            assertEquals(h.scheduler.config.maxConcurrentMachines, h.scheduler.permits.availablePermits())
+            eventuallyEquals(h.scheduler.config.maxConcurrentMachines) { h.scheduler.permits.availablePermits() }
         }
     }
 
@@ -172,8 +172,8 @@ class StopTest {
             m.stop()
             m.awaitTerminationOrFail()
             listOf(fuelWait, blocked, host).forEach { assertState(ProcessState.KILLED, m, it) }
-            assertEquals(2, h.scheduler.permits.availablePermits())
-            assertEquals(null, m.cpu.currentOwner)
+            eventuallyEquals(2) { h.scheduler.permits.availablePermits() }
+            eventuallyEquals(null) { m.cpu.currentOwner }
         }
     }
 

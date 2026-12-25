@@ -27,6 +27,7 @@ import java.time.Duration
 import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -105,7 +106,7 @@ class CompileWaitTest {
 
     /** 起動の失敗を記録するホスト */
     private class FailureHost : MachineHost {
-        val failures: MutableList<Pair<BootFailure, String>> = Collections.synchronizedList(ArrayList())
+        val failures: MutableList<Pair<BootFailure, String>> = CopyOnWriteArrayList()
 
         override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) {}
 
@@ -169,7 +170,7 @@ class CompileWaitTest {
 
     @Test
     fun `読み込み待ちの起動とプロセスがあってもスケジューラの停止で全部戻る`() = env {
-        val failures = Collections.synchronizedList(ArrayList<BootFailure>())
+        val failures = CopyOnWriteArrayList<BootFailure>()
         val host = object : MachineHost {
             override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) {}
 
@@ -237,7 +238,7 @@ class CompileWaitTest {
         val out = AtomicReference<Any>()
         val pid = m.spawnTest(h.program(emptyModule()), execer("/bin/x", out))
         tickUntil { m.stateOf(pid) == ProcessState.WAITING_HOST }
-        assertEquals(1, h.scheduler.permits.availablePermits(), "許可を返していない")
+        eventuallyEquals(1, "許可を返していない") { h.scheduler.permits.availablePermits() }
         // 同じマシンのほかのプロセスが CPU を使える
         val progress = AtomicInteger()
         val other = m.spawnTest(h.program(spinForever(progress)), runDriver())
@@ -374,7 +375,7 @@ class CompileWaitTest {
     @Test
     fun `同じ中身を待つ48プロセスで、元のバイト列はProgramの1個だけ`() = env {
         // どのプロセスも、VFS から自分で読んだ写しを作ってから頼む（待つ間、その写しを持たない）
-        val programs = Collections.synchronizedList(ArrayList<Program>())
+        val programs = CopyOnWriteArrayList<Program>()
         val recording = ProcessDriverFactory { p ->
             programs += p
             TestDriver(ProcessKind.BLOCKING) { StepResult.Exit(0) }

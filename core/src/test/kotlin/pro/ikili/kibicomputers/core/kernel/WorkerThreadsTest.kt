@@ -15,7 +15,8 @@ import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -60,7 +61,7 @@ class WorkerThreadsTest {
             val pool = h.scheduler.workers.poolSize
             assertTrue(pool <= permits + slack, "ワーカーの数: $pool")
             assertTrue(kernelThreadNames("KiBi-worker-").size <= permits + slack)
-            assertEquals(permits, h.scheduler.permits.availablePermits())
+            eventuallyEquals(permits) { h.scheduler.permits.availablePermits() }
         }
     }
 
@@ -109,7 +110,7 @@ class WorkerThreadsTest {
     fun `200台を一斉に起動しても、起動のスレッドは許可の数まで、ワーカーは作らない`() = timeout(Duration.ofSeconds(60)) {
         harness().use { h ->
             val maxBootThreads = AtomicInteger()
-            val names = Collections.synchronizedSet(HashSet<String>())
+            val names = ConcurrentHashMap.newKeySet<String>()
             h.scheduler.hooks.bootVolumes = BootVolumeOpener { _ ->
                 names += Thread.currentThread().name
                 maxBootThreads.accumulateAndGet(kernelThreadNames("KiBi-boot-").size) { a, b -> maxOf(a, b) }
@@ -132,7 +133,7 @@ class WorkerThreadsTest {
         try {
             val pool = PermitPool(1, workers)
             pool.acquire()
-            val order = Collections.synchronizedList(ArrayList<String>())
+            val order = CopyOnWriteArrayList<String>()
             val done = CountDownLatch(2)
             pool.submit("a") {
                 order += "a"

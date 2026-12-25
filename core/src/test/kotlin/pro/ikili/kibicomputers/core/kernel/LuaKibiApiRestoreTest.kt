@@ -32,7 +32,7 @@ import pro.ikili.kibicomputers.core.persist.RestoreSource
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
@@ -126,7 +126,7 @@ class LuaKibiApiRestoreTest {
             onSaved(queuedAtSave)
 
             val r = h.machine(fuelPerTick = 10_000_000, environment = environment)
-            val outcomes = Collections.synchronizedList(ArrayList<RestoreOutcome>())
+            val outcomes = CopyOnWriteArrayList<RestoreOutcome>()
             val listener = RestoreListener { machine, outcome, _ ->
                 if (outcome == RestoreOutcome.RESTORED) {
                     machine.devices.attach(address, Dev(calls))

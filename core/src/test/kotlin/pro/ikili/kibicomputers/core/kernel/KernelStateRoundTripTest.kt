@@ -71,7 +71,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmValueType
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
@@ -143,7 +143,7 @@ class KernelStateRoundTripTest {
                 clock.monotonic.addAndGet(7_000_000_000)
                 val r = h.machine(fuelPerTick = FUEL, environment = environment)
                 states.restoring(h, identity) {
-                    val outcomes = Collections.synchronizedList(ArrayList<RestoreOutcome>())
+                    val outcomes = CopyOnWriteArrayList<RestoreOutcome>()
                     val listener = RestoreListener { _, outcome, _ -> outcomes += outcome }
                     val bootConfig = BootConfig.builder().addBootDisk("none").build()
                     assertTrue(r.restore(RestoreRequest(RestoreSource(store, identity.id, identity.generation), bootConfig, listener)))

@@ -16,7 +16,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmModule
 import pro.ikili.kibicomputers.core.runtime.WasmRuntime
 import pro.ikili.kibicomputers.core.runtime.component.link.LinkTesting
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.logging.Handler
 import java.util.logging.Level
 import java.util.logging.LogRecord
@@ -53,7 +53,7 @@ class InterpreterCountsTest {
     private class Captured : AutoCloseable {
         private val logger: Logger = Logger.getLogger("kibicomputers.machine")
         private val oldLevel: Level? = logger.level
-        val records: MutableList<LogRecord> = Collections.synchronizedList(ArrayList())
+        val records: MutableList<LogRecord> = CopyOnWriteArrayList()
         private val handler = object : Handler() {
             override fun publish(record: LogRecord) {
                 records += record

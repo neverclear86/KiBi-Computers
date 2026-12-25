@@ -189,11 +189,12 @@ internal enum class LoadPhase(val label: String) {
  * @property paced 実際のサーバーと同じく 1 tick を 50 ms にそろえるか。GameTest のサーバーは待たずに tick を進めるので、
  *   そろえないと計算している台に配る燃料（tick ごと）が実際より多くなる。重い tick で遅れたら、実際のサーバーと同じく待たずに追いつく（#540）
  * @property warmupTicks 段階が変わってから（[LoadPhase.OUTPUT] では、出力が出てから）、測りはじめるまでの tick 数
- * @property measureTicks 測る tick 数
+ * @property measureTicks 測る tick 数。[paced] でない [LoadPhase.COMPUTE_MULTI] は、計算するシェルが全部スライスを受け取るまで延ばす（#1376）
  * @property bootTimeoutTicks 全台がプロンプトを出すまで待つ上限
  * @property outputTimeoutTicks [LoadPhase.OUTPUT] で、出力させる台が全部、画面に出すまで待つ上限。出なければ失敗。
  *   [LoadPhase.COMPUTE] で、計算させる台が全部、打ち込んだ命令を画面に出すまで待つ上限にも使う
  *   [LoadPhase.IDLE] で、`/tmp` に書かせる台が全部、書き終わるまで待つ上限にも使う
+ *   [LoadPhase.COMPUTE_MULTI] の測る区間を延ばす上限にも使う（#1376）
  * @property massUnload 最後に [LoadPhase.UNLOAD] を測るか
  * @property massRestore [massUnload] の後に [LoadPhase.RESTORE] を測るか（#582。測定用だけ。CI の試験では動かさない）
  * @property drainUnloadsAfterWindow [LoadPhase.UNLOAD] の測る区間の終わりに、ケースのあるチャンクがまだ残っていたら、
@@ -2464,7 +2465,8 @@ internal class LoadRun(
                 peakFuelThreadWaits = maxOf(peakFuelThreadWaits, computingSet.sumOf { fuelThreadWaits(it) })
             }
         }
-        if (t == settings.warmupTicks + settings.measureTicks) next(p)
+        val over = t - settings.warmupTicks - settings.measureTicks
+        if (over >= 0 && !awaitsFirstGrants(p, over)) next(p)
     }
 
     /**
@@ -2639,13 +2641,30 @@ internal class LoadRun(
         endMinProcessGrants = -1
         endMaxProcessGrants = -1
         if (p != LoadPhase.COMPUTE_MULTI || fuelAtMeasure == null) return
-        val counts = multiSet.flatMap { c ->
-            val now = c.case.computer.machine?.fuelGrantsByProcess() ?: emptyMap()
-            c.grantsAtMeasure.map { (pid, at) -> (now[pid] ?: at) - at }
-        }
+        val counts = grantsSinceMeasure().flatten()
         if (counts.isEmpty()) return
         endMinProcessGrants = counts.min()
         endMaxProcessGrants = counts.max()
+    }
+
+    /** 台ごとの、測りはじめにあった計算するシェルが、測りはじめてからスライスを受け取った回数（終わったシェルは 0 回） */
+    private fun grantsSinceMeasure(): List<List<Long>> = multiSet.map { c ->
+        val now = c.case.computer.machine?.fuelGrantsByProcess() ?: emptyMap()
+        c.grantsAtMeasure.map { (pid, at) -> (now[pid] ?: at) - at }
+    }
+
+    /**
+     * tick をそろえない回（CI）の [LoadPhase.COMPUTE_MULTI] で、測る tick 数を [over] tick 過ぎても、まだスライスを受け取っていないシェルを待つか（#1376）。
+     * 測る tick 数は実時間では 1 秒に満たないことがあり、重いマシンでは、譲り合いが正しくても全部のシェルには回りきらない。
+     * 飢えは実時間でなく数えた値で見分ける: 同じ台のほかのシェルが [STARVED_SIBLING_GRANTS] 回受け取っても 0 回のままなら、待つのをやめる
+     * （最小 0 のまま報告され、試験が落ちる）。どのシェルも進まないときは [LoadSettings.outputTimeoutTicks] でやめる
+     */
+    private fun awaitsFirstGrants(p: LoadPhase, over: Int): Boolean {
+        if (p != LoadPhase.COMPUTE_MULTI || settings.paced || over >= settings.outputTimeoutTicks) return false
+        // 数えるのにカーネルロックを取るので、10 tick ごとに見る
+        if (over % 10 != 0) return true
+        val waiting = grantsSinceMeasure().filter { 0L in it }
+        return waiting.isNotEmpty() && waiting.all { it.max() < STARVED_SIBLING_GRANTS }
     }
 
     /** 台の、終わっていないプロセスの名前と状態 */
@@ -3314,6 +3333,12 @@ internal class LoadRun(
 
         /** tick をそろえない回の 1 tick の短さの下限（#1029。予定の表の走査をやめる前の、CI の 1 tick の長さの桁） */
         private const val MIN_UNPACED_TICK_NANOS = 1_000_000L
+
+        /**
+         * 同じ台のほかのシェルがこの回数のスライスを受け取っても 0 回のシェルは、飢えていると見る（#1376）。
+         * 順に譲り合っていれば差は数回に収まるので、OS のスレッドの遅れを飢えと取り違えないよう、桁を離してある
+         */
+        private const val STARVED_SIBLING_GRANTS = 500L
 
         /** 画面にプロンプト（[prompt] の文字だけの行）がある */
         fun hasPrompt(text: TextBuffer, prompt: Char): Boolean {
