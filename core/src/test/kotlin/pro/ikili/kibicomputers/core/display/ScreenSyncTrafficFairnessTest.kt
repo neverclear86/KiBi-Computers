@@ -251,13 +251,20 @@ class ScreenSyncTrafficFairnessTest {
         // 遠い持ち主の画面は ScreenWatchers を通す（送れなかったら止められ、試し直しの間隔の後で、予算が収まるときだけキーフレームを積む）。
         // 近い持ち主 nearA・nearC は、交互の tick に、1 tick の補充分のメッセージを1つずつ積む
         val far = Owner(b, 20.0, player)
+        // 遠い画面のキーフレームが上限の見積もりより小さいと、予算が余って止められにくい。どのセルも上限の長さにする
+        // （連長で縮まず、コードポイント 3 バイトと RGB の色が2つ）
+        for (y in 0 until far.text.height) {
+            for (x in 0 until far.text.width) {
+                far.text.set(x, y, 0x10000 + x, CellColor.rgb(y * far.text.width + x), CellColor.rgb(x))
+            }
+        }
         val keyframeBytes = far.sender.keyframeBytes
         val perTick = keyframeBytes + 40
         val tr = starvedTraffic(perTick)
         val nearA = Host(a, 1.0)
         val nearC = Host(FairShareGroup.of(UUID(0, 3)), 1.0)
         for (t in 1L..60L) {
-            far.text.write(0, 0, "line %04d".format(t), 0xFFFFFF, 0)
+            far.text.write(0, 0, "line %04d".format(t), CellColor.rgb(0xFFFFFF), CellColor.DEFAULT)
             far.step(t, tr)
             tr.queue(if (t % 2 == 0L) nearA else nearC, perTick)
             tr.endTick()

@@ -1,5 +1,6 @@
 package pro.ikili.kibicomputers.core.display.terminal
 
+import pro.ikili.kibicomputers.core.display.CellColor
 import pro.ikili.kibicomputers.core.display.CharWidth
 import pro.ikili.kibicomputers.core.display.TextBuffer
 
@@ -25,7 +26,7 @@ internal interface TerminalListener {
  * （TTY が LF を CR LF にしている）。バイト列は途中で切れていてよい（UTF-8 の文字やエスケープシーケンスの途中でも、
  * 次の [write] で続きを読む）。
  *
- * 色は [maxColors]（画面と GPU の色数の低い方）に合わせて丸める（[TerminalColors]）。
+ * 色は [maxColors]（画面と GPU の色数の低い方）に合わせて丸めて、色の語（[CellColor]）で書く（[TerminalColors]）。
  * 代替画面（エディタ用）に入っている間は、元の画面の中身を写しとして持ち、出るときに [buffer] に書き戻す。
  *
  * 続けて来たスクロール（LF・`ESC [ S` など、同じ領域を上へ送るもの）は、[buffer] に書く前にまとめて1回の
@@ -89,13 +90,16 @@ internal class AnsiTerminal(
     // 文字の属性
     private var fgSpec = TerminalColors.DEFAULT
     private var bgSpec = TerminalColors.DEFAULT
-    private var attrs = 0
 
-    // 属性から求めた色（書く色と、消すときの色）
-    private var drawFg = TextBuffer.DEFAULT_FOREGROUND
-    private var drawBg = TextBuffer.DEFAULT_BACKGROUND
-    private var eraseFg = TextBuffer.DEFAULT_FOREGROUND
-    private var eraseBg = TextBuffer.DEFAULT_BACKGROUND
+    // セルの前景の語に足す属性（太字・下線など）と、背景の語に足す属性（反転・隠し）。どちらも CellColor のビット
+    private var fgAttrs = 0
+    private var bgAttrs = 0
+
+    // 属性から求めた色の語（書く色と、消すときの色）
+    private var drawFg = CellColor.DEFAULT
+    private var drawBg = CellColor.DEFAULT
+    private var eraseFg = CellColor.DEFAULT
+    private var eraseBg = CellColor.DEFAULT
 
     // 文字集合（G0・G1 が DEC の線画文字か、G1 を使っているか）
     private var g0Graphics = false
@@ -520,34 +524,54 @@ internal class AnsiTerminal(
         while (i < paramCount) {
             when (val p = params[i]) {
                 0 -> resetAttributes()
-                1 -> attrs = attrs or BOLD
-                7 -> attrs = attrs or INVERSE
-                8 -> attrs = attrs or CONCEAL
-                22 -> attrs = attrs and BOLD.inv()
-                27 -> attrs = attrs and INVERSE.inv()
-                28 -> attrs = attrs and CONCEAL.inv()
+                1 -> fgAttrs = fgAttrs or CellColor.BOLD
+                2 -> fgAttrs = fgAttrs or CellColor.FAINT
+                3 -> fgAttrs = fgAttrs or CellColor.ITALIC
+                4 -> i += underline(i)
+                7 -> bgAttrs = bgAttrs or CellColor.INVERSE
+                8 -> bgAttrs = bgAttrs or CellColor.CONCEAL
+                9 -> fgAttrs = fgAttrs or CellColor.STRIKETHROUGH
+                22 -> fgAttrs = fgAttrs and (CellColor.BOLD or CellColor.FAINT).inv()
+                23 -> fgAttrs = fgAttrs and CellColor.ITALIC.inv()
+                24 -> fgAttrs = fgAttrs and CellColor.UNDERLINE.inv()
+                27 -> bgAttrs = bgAttrs and CellColor.INVERSE.inv()
+                28 -> bgAttrs = bgAttrs and CellColor.CONCEAL.inv()
+                29 -> fgAttrs = fgAttrs and CellColor.STRIKETHROUGH.inv()
                 in 30..37 -> fgSpec = p - 30
                 39 -> fgSpec = TerminalColors.DEFAULT
                 in 40..47 -> bgSpec = p - 40
                 49 -> bgSpec = TerminalColors.DEFAULT
                 in 90..97 -> fgSpec = p - 90 + 8
                 in 100..107 -> bgSpec = p - 100 + 8
-                38, 48 -> {
+                38, 48, 58 -> {
                     val (spec, used) = extendedColor(i)
+                    // 58（下線の色）は持たないので、続くパラメーターを読み飛ばすだけ
                     if (spec != NO_COLOR) {
-                        if (p == 38) fgSpec = spec else bgSpec = spec
+                        if (p == 38) fgSpec = spec else if (p == 48) bgSpec = spec
                     }
                     i += used
                 }
-                else -> Unit // 薄い・斜体・下線・点滅・取り消し線などは、画面が出せないので無視する
+                else -> Unit // 点滅などは、画面が出せないので無視する
             }
             i++
         }
         resolveColors()
     }
 
+    // `params[i]` の 4（下線）を読み、続けて使ったパラメーターの数を返す。`4:0` は下線なし、`4:n`（下線の形）は下線
+    private fun underline(i: Int): Int {
+        var n = 0
+        while (isColon(i + 1 + n)) n++
+        fgAttrs = if (n == 0 || params[i + 1] != 0) {
+            fgAttrs or CellColor.UNDERLINE
+        } else {
+            fgAttrs and CellColor.UNDERLINE.inv()
+        }
+        return n
+    }
+
     /**
-     * `params[i]` が 38・48 のときの色の指定を読む。`;` で区切った `5;n`・`2;r;g;b` と、
+     * `params[i]` が 38・48・58 のときの色の指定を読む。`;` で区切った `5;n`・`2;r;g;b` と、
      * `:` で区切った `5:n`・`2:r:g:b`・`2:色空間:r:g:b` を受け付ける。
      *
      * @return 色の指定（読めなければ [NO_COLOR]）と、続けて使ったパラメーターの数
@@ -583,15 +607,18 @@ internal class AnsiTerminal(
     private fun resetAttributes() {
         fgSpec = TerminalColors.DEFAULT
         bgSpec = TerminalColors.DEFAULT
-        attrs = 0
+        fgAttrs = 0
+        bgAttrs = 0
     }
 
     private fun resolveColors() {
-        val bold = attrs and BOLD != 0
-        val draw = TerminalColors.resolve(fgSpec, bgSpec, bold, attrs and INVERSE != 0, attrs and CONCEAL != 0, colorMode)
-        drawFg = (draw ushr 32).toInt()
+        val bold = fgAttrs and CellColor.BOLD != 0
+        val inverse = bgAttrs and CellColor.INVERSE != 0
+        val conceal = bgAttrs and CellColor.CONCEAL != 0
+        val draw = TerminalColors.resolve(fgSpec, bgSpec, bold, inverse, conceal, colorMode)
+        drawFg = (draw ushr 32).toInt() or fgAttrs
         drawBg = draw.toInt()
-        // 消すときは、反転・隠しを除いた背景色で消す（xterm と同じ）
+        // 消すときは、反転・隠しを除いた背景色で消す（xterm と同じ）。消したセルに文字の属性は付けない
         val erase = TerminalColors.resolve(fgSpec, bgSpec, bold, false, false, colorMode)
         eraseFg = (erase ushr 32).toInt()
         eraseBg = erase.toInt()
@@ -735,7 +762,7 @@ internal class AnsiTerminal(
     }
 
     private fun snapshotCursor() = SavedCursor(
-        cursorX, cursorY, wrapPending, fgSpec, bgSpec, attrs, originMode, g0Graphics, g1Graphics, shiftOut,
+        cursorX, cursorY, wrapPending, fgSpec, bgSpec, fgAttrs, bgAttrs, originMode, g0Graphics, g1Graphics, shiftOut,
     )
 
     private fun applyCursor(s: SavedCursor) {
@@ -744,7 +771,8 @@ internal class AnsiTerminal(
         wrapPending = s.wrapPending && autoWrap
         fgSpec = s.fg
         bgSpec = s.bg
-        attrs = s.attrs
+        fgAttrs = s.fgAttrs
+        bgAttrs = s.bgAttrs
         originMode = s.originMode
         g0Graphics = s.g0Graphics
         g1Graphics = s.g1Graphics
@@ -871,7 +899,7 @@ internal class AnsiTerminal(
         top = 0
         bottom = rows - 1
         flushScroll()
-        cost += buffer.fill(0, 0, columns, rows, 'E'.code, TextBuffer.DEFAULT_FOREGROUND, TextBuffer.DEFAULT_BACKGROUND)
+        cost += buffer.fill(0, 0, columns, rows, 'E'.code, CellColor.DEFAULT, CellColor.DEFAULT)
         cursorX = 0
         cursorY = 0
         wrapPending = false
@@ -998,7 +1026,8 @@ internal class AnsiTerminal(
         val wrapPending: Boolean,
         val fg: Int,
         val bg: Int,
-        val attrs: Int,
+        val fgAttrs: Int,
+        val bgAttrs: Int,
         val originMode: Boolean,
         val g0Graphics: Boolean,
         val g1Graphics: Boolean,
@@ -1018,10 +1047,6 @@ internal class AnsiTerminal(
         const val MAX_PARAM_VALUE = 65535
         const val TAB_WIDTH = 8
         const val NO_COLOR = -2
-
-        const val BOLD = 1
-        const val INVERSE = 2
-        const val CONCEAL = 4
 
         const val BEL = 0x07
         const val BS = 0x08

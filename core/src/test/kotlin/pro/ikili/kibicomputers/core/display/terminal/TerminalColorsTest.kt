@@ -2,6 +2,7 @@ package pro.ikili.kibicomputers.core.display.terminal
 
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
+import pro.ikili.kibicomputers.core.display.CellColor
 
 class TerminalColorsTest {
     @Test
@@ -39,7 +40,7 @@ class TerminalColorsTest {
     @Test
     fun `resolve with defaults`() {
         val v = TerminalColors.resolve(TerminalColors.DEFAULT, TerminalColors.DEFAULT, false, false, false, ColorMode.ANSI16)
-        assertEquals(0xFFFFFF, (v ushr 32).toInt())
-        assertEquals(0x000000, v.toInt())
+        assertEquals(CellColor.DEFAULT, (v ushr 32).toInt())
+        assertEquals(CellColor.DEFAULT, v.toInt())
     }
 }

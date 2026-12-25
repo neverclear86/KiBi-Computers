@@ -18,11 +18,11 @@ class ScreenRenderingJavaTest {
         assertTrue(CharWidth.isWide('漢'));
 
         TextBuffer b = new TextBuffer(3, 1);
-        b.write(0, 0, "ab", 0xFFFFFF, 0xFF0000);
+        b.write(0, 0, "ab", CellColor.DEFAULT, CellColor.indexed(1));
         long revision = b.getRevision();
         List<Integer> seen = new ArrayList<>();
-        ScreenCells.forEachBackgroundRun(b, TextBuffer.DEFAULT_BACKGROUND, (x, y, length, rgb) -> seen.add(length));
-        ScreenCells.forEachGlyph(b, (x, y, codePoint, foreground, cells) -> seen.add(codePoint));
+        ScreenCells.forEachBackgroundRun(b, Palette.DEFAULT, (x, y, length, rgb) -> seen.add(length));
+        ScreenCells.forEachGlyph(b, Palette.DEFAULT, (x, y, codePoint, foreground, cells) -> seen.add(codePoint));
         assertEquals(List.of(2, (int) 'a', (int) 'b'), seen);
         assertTrue(ScreenCells.isVisible('a'));
         assertEquals(revision, b.getRevision());

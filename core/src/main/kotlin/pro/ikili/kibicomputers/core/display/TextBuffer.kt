@@ -6,9 +6,9 @@ import kotlin.math.abs
 /**
  * 文字画面のバッファ。幅 [width]・高さ [height] の文字セルを持つ。
  *
- * 1つのセルは、文字（Unicode のコードポイント）・前景色・背景色からなる。
- * 色は `0xRRGGBB` の 24 ビット RGB で持ち、上位 8 ビットは捨てる。画面のティアに応じた色の丸め
- * （単色・色数の制限）はこのバッファではせず、書き込む側（ANSI の解釈など）が行う。
+ * 1つのセルは、文字（Unicode のコードポイント）と、前景・背景の色の語（[CellColor]。色の番号・RGB・既定色と属性。#1299）からなる。
+ * 書き込む関数の `foreground`・`background` は色の語で、読む関数も色の語を返す。画面のティアに応じた色の丸め
+ * （単色・色数の制限）はこのバッファではせず、書き込む側（ANSI の解釈など）が行う。描く色は [CellColor] の関数で求める。
  *
  * 1セルに1コードポイントを置く。全角文字を2セルで扱うかどうかは、書き込む側とフォント（#139）で決める。
  *
@@ -75,11 +75,11 @@ public class TextBuffer private constructor(
     @Throws(IndexOutOfBoundsException::class)
     public fun getCodePoint(x: Int, y: Int): Int = rowAt(x, y).codePoint(x)
 
-    /** `(x, y)` のセルの前景色（`0xRRGGBB`）。 */
+    /** `(x, y)` のセルの前景の色の語。 */
     @Throws(IndexOutOfBoundsException::class)
     public fun getForeground(x: Int, y: Int): Int = rowAt(x, y).foreground(x)
 
-    /** `(x, y)` のセルの背景色（`0xRRGGBB`）。 */
+    /** `(x, y)` のセルの背景の色の語。 */
     @Throws(IndexOutOfBoundsException::class)
     public fun getBackground(x: Int, y: Int): Int = rowAt(x, y).background(x)
 
@@ -93,15 +93,17 @@ public class TextBuffer private constructor(
         checkCodePoint(codePoint)
         revision++
         if (x !in 0 until width || y !in 0 until height) return
+        val fg = CellColor.normalize(foreground)
+        val bg = CellColor.normalize(background)
         log?.record {
             byte(SyncOps.TEXT_SET)
             uint(x)
             uint(y)
             uint(codePoint)
-            rgb(foreground)
-            rgb(background)
+            color(fg)
+            color(bg)
         }
-        writable(y).set(x, codePoint, foreground and RGB_MASK, background and RGB_MASK)
+        writable(y).set(x, codePoint, fg, bg)
     }
 
     /**
@@ -112,8 +114,8 @@ public class TextBuffer private constructor(
      */
     public fun write(x: Int, y: Int, text: String, foreground: Int, background: Int): Int {
         revision++
-        val fg = foreground and RGB_MASK
-        val bg = background and RGB_MASK
+        val fg = CellColor.normalize(foreground)
+        val bg = CellColor.normalize(background)
         val inRow = y in 0 until height
         // 画面の内側に書いた文字だけを、書いた順に記録する（再生では同じ位置から書けば同じになる）
         val log = log?.takeIf { inRow && !it.overflow }
@@ -141,8 +143,8 @@ public class TextBuffer private constructor(
                 byte(SyncOps.TEXT_WRITE)
                 uint(first)
                 uint(y)
-                rgb(fg)
-                rgb(bg)
+                color(fg)
+                color(bg)
                 uint(count)
                 for (k in first until first + count) uint(written.codePoint(k))
             }
@@ -160,8 +162,8 @@ public class TextBuffer private constructor(
     public fun fill(x: Int, y: Int, w: Int, h: Int, codePoint: Int, foreground: Int, background: Int): Int {
         checkCodePoint(codePoint)
         revision++
-        val fg = foreground and RGB_MASK
-        val bg = background and RGB_MASK
+        val fg = CellColor.normalize(foreground)
+        val bg = CellColor.normalize(background)
         val x0 = Rects.start(x, width)
         val x1 = Rects.end(x, w, width)
         if (x0 >= x1) return 0
@@ -175,8 +177,8 @@ public class TextBuffer private constructor(
             uint(x1 - x0)
             uint(y1 - y0)
             uint(codePoint)
-            rgb(fg)
-            rgb(bg)
+            color(fg)
+            color(bg)
         }
         for (row in y0 until y1) fillRow(row, x0, x1, codePoint, fg, bg)
         return (x1 - x0) * (y1 - y0)
@@ -209,7 +211,7 @@ public class TextBuffer private constructor(
 
     /**
      * 行 [top]〜[bottom]（どちらも含む）を幅いっぱいのまま [n] 行上へ（負なら下へ）ずらし、空いた行を
-     * 色 [foreground]・[background] の空白にする。[n] が領域の高さ以上なら全部を消す。画面の外の行は無視する。
+     * 色の語 [foreground]・[background] の空白にする。[n] が領域の高さ以上なら全部を消す。画面の外の行は無視する。
      *
      * @return 触ったセルの数（消した行のセル。ずらす行は順を回すだけなので数えない）
      */
@@ -219,15 +221,15 @@ public class TextBuffer private constructor(
         val to = minOf(bottom, height - 1) + 1
         if (from >= to || n == 0) return 0
         val count = minOf(abs(n.toLong()), (to - from).toLong()).toInt()
-        val fg = foreground and RGB_MASK
-        val bg = background and RGB_MASK
+        val fg = CellColor.normalize(foreground)
+        val bg = CellColor.normalize(background)
         log?.record {
             byte(SyncOps.TEXT_SCROLL)
             uint(from)
             uint(to - 1)
             sint(if (n > 0) count else -count)
-            rgb(fg)
-            rgb(bg)
+            color(fg)
+            color(bg)
         }
         // 出ていく count 行の番号を取り出して残りを寄せ、反対側の端に戻して消す（行の中身は写さない）
         val gone: IntArray
@@ -270,7 +272,7 @@ public class TextBuffer private constructor(
 
     /** 画面全体を空白にする。触ったセルの数を返す。 */
     @JvmOverloads
-    public fun clear(foreground: Int = DEFAULT_FOREGROUND, background: Int = DEFAULT_BACKGROUND): Int =
+    public fun clear(foreground: Int = CellColor.DEFAULT, background: Int = CellColor.DEFAULT): Int =
         fill(0, 0, width, height, BLANK, foreground, background)
 
     /**
@@ -317,17 +319,21 @@ public class TextBuffer private constructor(
         it.cursorVisible = cursorVisible
     }
 
-    /** 画面全体（キーフレーム）を書く。大きさに続けて、各セルの文字・前景色・背景色を左上から並べ、最後にカーソルを書く。 */
+    /**
+     * 画面全体（キーフレーム）を書く。大きさと形の番号に続けて行を上から並べ、最後にカーソルを書く。
+     * 形は行ごとの連長（[TextRow.writeRuns]）で、生の形（[TextRow.writeCells]）より大きくなるときは生の形にする（#1299）。
+     */
     internal fun writeSnapshot(out: SyncWriter) {
         out.uint(width)
         out.uint(height)
-        for (y in 0 until height) {
-            val row = rowOf(y)
-            for (x in 0 until width) {
-                out.uint(row.codePoint(x))
-                out.rgb(row.foreground(x))
-                out.rgb(row.background(x))
-            }
+        val formAt = out.size
+        out.byte(SNAPSHOT_RUNS)
+        var rawSize = 0
+        for (y in 0 until height) rawSize += rowOf(y).writeRuns(out)
+        if (out.size - formAt - 1 > rawSize) {
+            out.truncate(formAt)
+            out.byte(SNAPSHOT_CELLS)
+            for (y in 0 until height) rowOf(y).writeCells(out)
         }
         out.uint(cursorX)
         out.uint(cursorY)
@@ -339,16 +345,18 @@ public class TextBuffer private constructor(
         val w = input.uint()
         val h = input.uint()
         val n = Rects.area(w, h)
-        // 1セルは少なくとも 7 バイトなので、足りなければ大きさを変える前に壊れたデータとして扱う
-        require(input.remaining.toLong() >= n.toLong() * 7) { "text snapshot is truncated" }
+        // 連長の形は小さいデータで大きな画面を表せるので、確保する前に大きさに上限を置く
+        require(n <= MAX_SNAPSHOT_CELLS) { "text snapshot is too large: ${w}x$h" }
+        val form = input.byte()
+        // 生の形は1セル 3 バイト以上、連長の形は1行 4 バイト以上。足りなければ確保する前に壊れたデータとして扱う
+        val minimum = when (form) {
+            SNAPSHOT_CELLS -> n.toLong() * 3
+            SNAPSHOT_RUNS -> h.toLong() * 4
+            else -> throw IllegalArgumentException("unknown text snapshot form: $form")
+        }
+        require(input.remaining >= minimum) { "text snapshot is truncated" }
         val read = Array(h) {
-            val row = blankRow(w)
-            for (x in 0 until w) {
-                val cp = input.uint()
-                checkCodePoint(cp)
-                row.set(x, cp, input.rgb(), input.rgb())
-            }
-            row
+            if (form == SNAPSHOT_RUNS) TextRow.readRuns(input, w) else TextRow.readCells(input, w)
         }
         val cx = input.uint()
         val cy = input.uint()
@@ -362,9 +370,19 @@ public class TextBuffer private constructor(
         cursorVisible = visible
     }
 
-    /** [writeSnapshot] が書く大きさの目安（バイト）。 */
+    /**
+     * 描画命令をキーフレームに切り替える境目（半分）を決める、[writeSnapshot] が書く大きさの目安（バイト）。
+     * 上限ではない（色がすべて RGB の画面は超える）。上限は [maxSnapshotSize]。
+     */
     internal val snapshotSize: Int
         get() = width * height * 8 + 21
+
+    /**
+     * [writeSnapshot] が書く大きさの上限（バイト）。止められた人に送り直すときの予算の確かめに使う。
+     * 実際の大きさは中身で変わる（ほぼ空白の画面はずっと小さい）。
+     */
+    internal val maxSnapshotSize: Int
+        get() = width * height * MAX_CELL_BYTES + MAX_SNAPSHOT_FRAME_BYTES
 
     private fun rowAt(x: Int, y: Int): TextRow {
         Rects.checkIndex(x, y, width, height)
@@ -399,16 +417,22 @@ public class TextBuffer private constructor(
         /** 空白のセルの文字（U+0020）。 */
         public const val BLANK: Int = ' '.code
 
-        /** 既定の前景色（白）。 */
-        public const val DEFAULT_FOREGROUND: Int = 0xFFFFFF
-
-        /** 既定の背景色（黒）。 */
-        public const val DEFAULT_BACKGROUND: Int = 0x000000
-
-        private const val RGB_MASK = 0xFFFFFF
         private const val REPLACEMENT = 0xFFFD
 
-        private fun blankRow(width: Int): TextRow = TextRow(width, BLANK, DEFAULT_FOREGROUND, DEFAULT_BACKGROUND)
+        // キーフレームの形の番号
+        internal const val SNAPSHOT_CELLS = 0
+        internal const val SNAPSHOT_RUNS = 1
+
+        // 生の形の1セルの上限: コードポイント 3 バイトと、RGB の色の語 4 バイトが2つ
+        private const val MAX_CELL_BYTES = 3 + 4 + 4
+
+        // セル以外の上限: 幅・高さ・カーソルの列と行（可変長で各 5 バイト）と、形の番号・カーソルを表示するか
+        private const val MAX_SNAPSHOT_FRAME_BYTES = 4 * 5 + 2
+
+        // キーフレームで受け付けるセルの数の上限（今いちばん大きい画面は 160x50。#138 で足りなければ上げる）
+        private const val MAX_SNAPSHOT_CELLS = 1 shl 20
+
+        private fun blankRow(width: Int): TextRow = TextRow(width, BLANK, CellColor.DEFAULT, CellColor.DEFAULT)
 
         private fun blankRows(width: Int, height: Int): Array<TextRow> {
             Rects.area(width, height)

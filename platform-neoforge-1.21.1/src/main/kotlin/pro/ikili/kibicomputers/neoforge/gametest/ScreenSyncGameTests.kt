@@ -28,6 +28,7 @@ import net.neoforged.neoforge.event.level.ChunkWatchEvent
 import net.neoforged.neoforge.gametest.GameTestHolder
 import net.neoforged.neoforge.gametest.PrefixGameTestTemplate
 import pro.ikili.kibicomputers.core.KiBiComputers
+import pro.ikili.kibicomputers.core.display.CellColor
 import pro.ikili.kibicomputers.core.display.PixelBuffer
 import pro.ikili.kibicomputers.core.display.ScreenSyncReceiver
 import pro.ikili.kibicomputers.core.display.ScreenSyncSender
@@ -210,7 +211,7 @@ object ScreenSyncGameTests {
     fun nearbyPlayerReceivesKeyframeThenCommands(helper: GameTestHelper) {
         helper.setBlock(POS, KiBiBlocks.SCREENS.getValue(ScreenTier.PIXEL).get())
         val be = helper.getBlockEntity<ScreenBlockEntity>(POS)
-        be.text.write(0, 0, "before watching", 0x00FF00, 0)
+        be.text.write(0, 0, "before watching", CellColor.rgb(0x00FF00), CellColor.DEFAULT)
         val (player, client) = watcherAt(helper, ScreenTier.PIXEL, 2.0)
         var sent = 0
         helper.startSequence()
@@ -222,9 +223,9 @@ object ScreenSyncGameTests {
                 helper.assertTrue(client.lastDimension == helper.level.dimension(), "payload should carry the dimension")
                 helper.assertTrue(client.matches(be), "client should match the server after the keyframe")
                 sent = client.fragments
-                be.text.write(0, 1, "こんにちは", 0xFFFFFF, 0x000080)
+                be.text.write(0, 1, "こんにちは", CellColor.rgb(0xFFFFFF), CellColor.rgb(0x000080))
                 be.text.copy(0, 1, be.text.width, be.text.height - 1, 0, -1)
-                be.text.fill(0, be.text.height - 1, be.text.width, 1, TextBuffer.BLANK, 0xFFFFFF, 0)
+                be.text.fill(0, be.text.height - 1, be.text.width, 1, TextBuffer.BLANK, CellColor.rgb(0xFFFFFF), CellColor.DEFAULT)
                 be.pixels!!.fill(10, 10, 30, 20, 0xFF8800)
                 be.pixels!!.set(0, 0, 0x00FFFF)
             }
@@ -238,7 +239,7 @@ object ScreenSyncGameTests {
             .thenExecute {
                 helper.assertTrue(!be.isWatchedBy(player), "the player should have stopped watching")
                 sent = client.fragments
-                be.text.write(0, 3, "unseen", 0xFFFFFF, 0)
+                be.text.write(0, 3, "unseen", CellColor.rgb(0xFFFFFF), CellColor.DEFAULT)
             }
             .thenIdle(3)
             .thenExecute {
@@ -259,7 +260,7 @@ object ScreenSyncGameTests {
     fun farScreenIsNotSentAndWatchingHasHysteresis(helper: GameTestHelper) {
         helper.setBlock(POS, KiBiBlocks.SCREENS.getValue(ScreenTier.COLOR).get())
         val be = helper.getBlockEntity<ScreenBlockEntity>(POS)
-        be.text.write(0, 0, "far away", 0xFFFFFF, 0)
+        be.text.write(0, 0, "far away", CellColor.rgb(0xFFFFFF), CellColor.DEFAULT)
         // GameTest のサーバーと偽物のプレイヤーは追跡するチャンクの範囲が狭い（2 チャンク）ので、見はじめる距離まで広げる
         val viewDistance = helper.level.server.playerList.viewDistance
         helper.level.chunkSource.setViewDistance(8)
@@ -396,7 +397,7 @@ object ScreenSyncGameTests {
     fun resyncSpamDoesNotMultiplyKeyframes(helper: GameTestHelper) {
         helper.setBlock(POS, KiBiBlocks.SCREENS.getValue(ScreenTier.PIXEL).get())
         val be = helper.getBlockEntity<ScreenBlockEntity>(POS)
-        be.text.write(0, 0, "spam", 0xFFFFFF, 0)
+        be.text.write(0, 0, "spam", CellColor.rgb(0xFFFFFF), CellColor.DEFAULT)
         val (player, client) = watcherAt(helper, ScreenTier.PIXEL, 2.0)
         val abs = helper.absolutePos(POS)
         val interval = ScreenWatchers.DEFAULT_RESYNC_INTERVAL_TICKS
@@ -739,7 +740,7 @@ object ScreenSyncGameTests {
                 level.setBlock(farPos, KiBiBlocks.SCREENS.getValue(ScreenTier.COLOR).get().defaultBlockState(), 3)
                 screen = level.getBlockEntity(farPos) as? ScreenBlockEntity
                 helper.assertTrue(screen != null, "the far screen should have a block entity")
-                screen!!.text.write(0, 0, "delayed send", 0xFFFFFF, 0)
+                screen!!.text.write(0, 0, "delayed send", CellColor.rgb(0xFFFFFF), CellColor.DEFAULT)
             }
             .thenWaitUntil {
                 helper.assertTrue(screen!!.isWatchedBy(player), "the player should watch the screen")
@@ -756,7 +757,7 @@ object ScreenSyncGameTests {
                 )
                 helper.assertTrue(ScreenSync.isChunkSent(level, player, far), "a sent chunk should stay sent")
                 sent = client.fragments
-                screen!!.text.write(0, 1, "still watched", 0x00FF00, 0)
+                screen!!.text.write(0, 1, "still watched", CellColor.rgb(0x00FF00), CellColor.DEFAULT)
             }
             .thenExecuteFor(5) {
                 helper.assertTrue(screen!!.isWatchedBy(player), "the player should keep watching while sending is delayed")
@@ -843,7 +844,7 @@ object ScreenSyncGameTests {
     fun resentChunkResendsKeyframe(helper: GameTestHelper) {
         helper.setBlock(POS, KiBiBlocks.SCREENS.getValue(ScreenTier.COLOR).get())
         val be = helper.getBlockEntity<ScreenBlockEntity>(POS)
-        be.text.write(0, 0, "resent chunk", 0xFFFFFF, 0)
+        be.text.write(0, 0, "resent chunk", CellColor.rgb(0xFFFFFF), CellColor.DEFAULT)
         val (player, client) = watcherAt(helper, ScreenTier.COLOR, 2.0)
         val level = helper.level
         val here = ChunkPos(helper.absolutePos(POS))
