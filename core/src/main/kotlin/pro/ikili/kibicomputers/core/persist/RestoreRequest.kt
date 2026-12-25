@@ -6,8 +6,8 @@ import pro.ikili.kibicomputers.core.kernel.Machine
 import java.util.UUID
 
 /**
- * 戻す保存データの在りか（#85）: 置き場 [store] の [id] の、NBT が指す世代 [generation]
- * （`claim` の後の世代。書き込み中なら予約の世代。ADR 0084 の規則 4）。
+ * 戻す保存データの在りか（#85）: 置き場 [store] の [id] の、世代 [generation]。これは復元の順番が来たときのケースの今の世代で、
+ * NBT の世代と違うことがある（`claim` の後の世代。書き込み中なら予約の世代。ADR 0084 の規則 4・5）。
  * 実際に読む世代は [MachineSaveStore.restorableGeneration] が決める（規則 9・10）
  */
 @ApiStatus.Internal

@@ -1704,7 +1704,8 @@ public class MachineSaveStore @JvmOverloads constructor(
 
     /**
      * 戻す世代（#84 の規則 9、回答 2）: [generation] のファイルがあればそれ。なければ、ディスクにある、それより小さい最大の世代。
-     * それもなければ空（冷えた起動）。#85 が NBT の世代で呼ぶ（読む前に [awaitRestorable] で待つ）
+     * それもなければ空（冷えた起動）。復元（#85）は [RestoreSource.generation]（ケースの今の世代。NBT の世代と違うことがある）で呼ぶ
+     * （読む前に [awaitRestorable] で待つ）
      */
     public fun restorableGeneration(id: UUID, generation: Long): OptionalLong =
         SaveRules.generationToRestore(generationsOnDisk(id), generation).toOptional()
