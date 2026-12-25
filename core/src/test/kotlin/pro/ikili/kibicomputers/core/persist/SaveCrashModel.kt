@@ -77,8 +77,9 @@ internal data class DiskImage(val entries: Map<String, Blob?>) {
         return changed.filterNot { name ->
             when (announced?.change) {
                 null -> false
-                // 名前は作るまで決まらないので、知らせるのはディレクトリ
-                StoreChange.CREATE_TEMP -> name.startsWith("${announced.name}/") && name.endsWith(".tmp") && name !in entries
+                // 名前は作るまで決まらないので、知らせるのはディレクトリ。作るのは空のファイル（中身があれば、書き込みが口を通っていない）
+                StoreChange.CREATE_TEMP ->
+                    name.startsWith("${announced.name}/") && name.endsWith(".tmp") && name !in entries && next.entries[name]?.bytes?.size == 0
                 // 置き換え元は、置き換え先と同じ中身の一時ファイル
                 StoreChange.RENAME ->
                     name == announced.name || (name.endsWith(".tmp") && name !in next.entries && entries[name] == next.entries[announced.name])
@@ -275,7 +276,7 @@ internal enum class Invariant(val title: String) {
     /** 同じ ID を 2 台が持たない */
     UNIQUE_ID("同じIDを2台が持たない"),
 
-    /** 復元が選ぶ世代の、基準とモジュールがある */
+    /** 復元が選ぶ世代の、基準とモジュールがある。掃除は、NBT が指す台の世代を消さない */
     REFERENCES_EXIST("基準とモジュールがある"),
 }
 
@@ -288,6 +289,8 @@ internal class RestoreCheck(
     val restored: Boolean,
     val selectedIsDelta: Boolean,
     val violations: Map<Invariant, Pair<String, String>>,
+    /** 選んだ世代の、冷えた起動の印（`KILLED` 節。なければ `null`） */
+    val coldBoot: ColdBootReason? = null,
 )
 
 /** 「新しい起動の直後の窓」のマスの代わりの名前。#1284 の後も残る、許す唯一の後戻り */
@@ -304,6 +307,19 @@ internal enum class Transient {
     BUSY,
 }
 
+// ---- 取り出し ----
+
+/**
+ * [policy] の取り出しが、再起動を求めて待っている（[rebooting]）かもしれない台を写すときの、冷えた起動の印。`null` なら写さない。
+ * 接続層は、自動保存が [CapturePolicy.SKIP_IF_TRANSIENT]、アンロード・FULL でなくなる・停止が [CapturePolicy.KILL_TRANSIENT]。
+ * 条件は `Machine.captureCopyAttempt` の写しで、ずれていないことは `SaveCrashScenesRestoreTest` が本物の `Machine` で確かめる
+ */
+internal fun modelCapture(policy: CapturePolicy, rebooting: Boolean): ColdBootReason? = when {
+    !rebooting -> ColdBootReason.NONE
+    policy == CapturePolicy.SKIP_IF_TRANSIENT -> null
+    else -> ColdBootReason.REBOOT_PENDING
+}
+
 // ---- サーバー ----
 
 /**
@@ -315,14 +331,14 @@ internal enum class Transient {
  * @param start 開くディスク（NBT の候補は 1 つずつに決めてあること）
  * @param onPoint 落ちる位置ごとに呼ぶ（変更の直前・仕事と事象の終わり）。`null` なら写しを取らない
  * @param onCheck 読み込み・復元ごとの不変条件の結果
- * @param sabotage 開いた置き場をわざと壊す（検査器の確かめ用）
+ * @param sabotage 開いた置き場（マシンとモジュール）をわざと壊す（検査器の確かめ用）
  */
 internal class SaveCrashServer(
     private val root: Path,
     start: CrashPoint,
     private val onPoint: ((CrashPoint) -> Unit)?,
     private val onCheck: (RestoreCheck) -> Unit,
-    private val sabotage: (MachineSaveStore) -> Unit = {},
+    private val sabotage: (MachineSaveStore, FileModuleStore) -> Unit = { _, _ -> },
 ) {
     /** 動いているマシン。[last] は最後に写した（戻した）印、[module] は実行中のモジュール */
     private class ModelMachine(var last: Int?, val module: ByteArray) {
@@ -360,6 +376,15 @@ internal class SaveCrashServer(
     val changes = HashSet<StoreChange>()
     val claims = HashSet<ClaimResult>()
 
+    /** 掃除が消した台のディレクトリとモジュールの数（前後のディスクの差。掃除が空振りしていないかを確かめる） */
+    var removedDirectories = 0
+        private set
+    var removedModules = 0
+        private set
+
+    /** ブロックがなくなって、まだチャンクを保存していない位置（停止のチャンクの保存に含める） */
+    private val removedBlocks = HashSet<MachineOwner>()
+
     private var failure: ((Path) -> Boolean)? = null
 
     /** NBT にケースがある位置 */
@@ -379,7 +404,7 @@ internal class SaveCrashServer(
         val hook = StoreChangeHook(::beforeChange)
         store.changeHook = hook
         modules.changeHook = hook
-        sabotage(store)
+        sabotage(store, modules)
     }
 
     private fun beforeChange(change: StoreChange, path: Path) {
@@ -446,15 +471,16 @@ internal class SaveCrashServer(
         case.machine = ModelMachine(null, hash)
     }
 
-    /** 自動保存の取り出しと予約。[full] なら、基準があっても全体の写しにする */
-    fun autosave(owner: MachineOwner, full: Boolean = false): Unit = event("自動保存") { submit(caseAt(owner), full) }
+    /** 自動保存の取り出しと予約（再起動を待つ台は写さない）。[full] なら、基準があっても全体の写しにする */
+    fun autosave(owner: MachineOwner, full: Boolean = false): Unit =
+        event("自動保存") { submit(caseAt(owner), CapturePolicy.SKIP_IF_TRANSIENT, full) }
 
-    private fun submit(case: Case, full: Boolean = false) {
+    private fun submit(case: Case, policy: CapturePolicy, full: Boolean = false) {
         val machine = case.machine ?: return
+        val coldBoot = modelCapture(policy, machine.rebooting) ?: return
         // 前の世代を消す仕事が終わってから書くのと、窓の中で書くのを混ぜない（窓の終わりは列が空になったときにしか分からない）
         check(case.currentIdentity?.id !in windows) { "新しい走りを始めたら、保存の前に書き込みの仕事を進める" }
         val mark = ledger.parents.size + 1
-        val coldBoot = if (machine.rebooting) ColdBootReason.REBOOT_PENDING else ColdBootReason.NONE
         val capturer = SnapshotCapturer { base, _ -> CaptureAttempt.Captured(modelSource(mark, machine.module, base.takeUnless { full }, coldBoot)) }
         val pending = store.captureAndSubmit(case.currentIdentity, case.owner, capturer, case)!!.pending
         case.pendingSave = pending
@@ -488,6 +514,7 @@ internal class SaveCrashServer(
     fun chunkSave(owner: MachineOwner): Unit = event("チャンクの保存") { saveChunk(owner) }
 
     private fun saveChunk(owner: MachineOwner) {
+        removedBlocks -= owner
         val nbt = cases[owner]?.toNbt()
         if (nbt?.id != null) store.markChunkGeneration(nbt.id, nbt.generation, owner)
         chunks[owner] = listOf(nbt) + chunks[owner].orEmpty().ifEmpty { listOf(null) }.take(1)
@@ -497,7 +524,7 @@ internal class SaveCrashServer(
     fun unload(owner: MachineOwner) {
         event("アンロードの予約") {
             val case = caseAt(owner)
-            submit(case)
+            submit(case, CapturePolicy.KILL_TRANSIENT)
             case.pendingSave?.let { case.identity = it.identity }
         }
         event("アンロードのチャンクの保存") { saveChunk(owner) }
@@ -535,7 +562,7 @@ internal class SaveCrashServer(
     /** FULL でなくなった: 取り出して予約し、マシンを外す。NBT には載せない（規則 5） */
     fun demote(owner: MachineOwner): Unit = event("FULLでなくなる") {
         val case = caseAt(owner)
-        submit(case)
+        submit(case, CapturePolicy.KILL_TRANSIENT)
         case.machine = null
     }
 
@@ -547,12 +574,14 @@ internal class SaveCrashServer(
         val case = caseAt(owner)
         case.currentIdentity?.let { store.delete(it.id) }
         leave(case)
+        removedBlocks += owner
     }
 
     /** ブロックが NBT ごと [to] へ動く（E17。取り出さずに外し、動いた先が引き取る） */
     fun carry(from: MachineOwner, to: MachineOwner): Unit = event("引き取り") {
         val case = caseAt(from)
         leave(case)
+        removedBlocks += from
         enter(to, case.toNbt())
     }
 
@@ -560,15 +589,20 @@ internal class SaveCrashServer(
     fun paste(from: MachineOwner, to: MachineOwner): Unit = event("写し") { enter(to, checkNotNull(cases[from]?.toNbt() ?: chunks.getValue(from).first())) }
 
     /** ほかの MOD などがブロックを消した（保存データは残り、掃除が拾う） */
-    fun vanish(owner: MachineOwner): Unit = event("ブロックだけ消える") { leave(caseAt(owner)) }
+    fun vanish(owner: MachineOwner): Unit = event("ブロックだけ消える") {
+        leave(caseAt(owner))
+        removedBlocks += owner
+    }
 
     /** わざと壊す: 読み込んだ台を索引が忘れる */
     fun forgetIndex(owner: MachineOwner): Unit = index.removeIfOwner(caseAt(owner).currentIdentity!!.id, owner)
 
-    /** 掃除（ADR 0564）を最後まで進める */
-    fun cleanUp(): Unit = event("掃除") {
+    /** 掃除（ADR 0564）を最後まで進める。[blindProbe] はわざと壊す確かめ用（ケースのある位置も「ない」と答える） */
+    fun cleanUp(blindProbe: Boolean = false): Unit = event("掃除") {
+        val before = DiskImage.of(root)
         val probe = MachineReferenceProbe { _, owner, answer ->
-            answer.accept(if (chunks[owner]?.first() != null) MachineReference.PRESENT else MachineReference.ABSENT)
+            val present = !blindProbe && chunks[owner]?.first() != null
+            answer.accept(if (present) MachineReference.PRESENT else MachineReference.ABSENT)
         }
         val cleanup = SaveCleanup(store, modules, probe) { CLEANUP_NOW }
         var ticks = 0
@@ -578,16 +612,28 @@ internal class SaveCrashServer(
             while (jobs.runNext()) snap()
         }
         store.pollCompleted()
+
+        val after = DiskImage.of(root)
+        val removed = before.entries.keys - after.entries.keys
+        removedDirectories += removed.count(MACHINE_DIRECTORY::matches)
+        removedModules += removed.count(MODULE_FILE::matches)
+        for (id in chunks.values.mapNotNull { it.first()?.id }) {
+            val lost = before.generations(id).keys - after.generations(id).keys
+            if (lost.isEmpty()) continue
+            val detail = "NBT が指す $id の世代 $lost を掃除が消した"
+            onCheck(RestoreCheck(0, null, false, false, mapOf(Invariant.REFERENCES_EXIST to ("E26" to detail))))
+        }
     }
 
     /** サーバーを正しく止めて開き直す。読み込みはしない */
     fun restart() {
-        for (owner in cases.keys.toList()) autosave(owner)
+        // 停止は、再起動を待つ台も写す。読み込まれていないチャンクの NBT は変わらない
+        for (owner in cases.keys.toList()) event("停止の取り出し") { submit(caseAt(owner), CapturePolicy.KILL_TRANSIENT) }
         event("停止") {
             while (jobs.runNext()) snap()
         }
         receive()
-        for (owner in (cases.keys + chunks.keys).toList()) chunkSave(owner)
+        for (owner in (cases.keys + removedBlocks).toList()) chunkSave(owner)
         runJobs()
         cases.clear()
         chunks.replaceAll { _, history -> history.take(1) }
@@ -651,7 +697,8 @@ internal class SaveCrashServer(
         if (verdict.broken || verdict.cause == ColdBootCause.MODULE_MISSING) {
             violations[Invariant.REFERENCES_EXIST] = (if (verdict.broken) "V09" else "X14") to verdict.detail
         }
-        onCheck(RestoreCheck(g, selected, restored, selected != null && onDisk.getValue(selected).isDelta, violations))
+        val isDelta = selected != null && onDisk.getValue(selected).isDelta
+        onCheck(RestoreCheck(g, selected, restored, isDelta, violations, verdict.coldBoot))
 
         if (restored) {
             if (before.discarded[mark] in NEW_RUN_CELLS) ledger = before.undoNewRun(id.id).discard(larger, largerCell)
@@ -690,5 +737,7 @@ internal class SaveCrashServer(
 
     private companion object {
         const val CLEANUP_NOW = 100L * 24 * 60 * 60 * 1000
+        val MACHINE_DIRECTORY = Regex("machines/[0-9a-f-]{36}")
+        val MODULE_FILE = Regex("modules/[0-9a-f]{64}\\.wasm")
     }
 }

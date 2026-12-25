@@ -2,6 +2,7 @@ package pro.ikili.kibicomputers.core.kernel
 
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -17,6 +18,7 @@ import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
+import pro.ikili.kibicomputers.core.persist.CaptureAttempt
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import pro.ikili.kibicomputers.core.persist.ColdBootCause
 import pro.ikili.kibicomputers.core.persist.DeltaBase
@@ -31,9 +33,11 @@ import pro.ikili.kibicomputers.core.persist.RestoreListener
 import pro.ikili.kibicomputers.core.persist.RestoreOutcome
 import pro.ikili.kibicomputers.core.persist.RestoreRequest
 import pro.ikili.kibicomputers.core.persist.RestoreSource
+import pro.ikili.kibicomputers.core.persist.SaveReadiness
 import pro.ikili.kibicomputers.core.persist.StoreChange
 import pro.ikili.kibicomputers.core.persist.StoreChangeHook
 import pro.ikili.kibicomputers.core.persist.judgeRestore
+import pro.ikili.kibicomputers.core.persist.modelCapture
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import java.io.IOException
 import java.nio.file.Path
@@ -160,6 +164,31 @@ class SaveCrashScenesRestoreTest {
         assertEquals(2, pending.identity.generation, "ディスクに 2 があっても 2 を振る")
         b.m.close()
         return pending.identity
+    }
+
+    @Test
+    fun `列挙の取り出しの規則は、再起動を求めた本物の台の取り出しと同じ`() = world {
+        val nbt = timelineA()
+        val m = load(openStore(), nbt).m
+        eventually(60_000, "保存できる状態にならない") {
+            h.scheduler.tick()
+            m.saveReadiness() == SaveReadiness.READY
+        }
+        for (rebooting in listOf(false, true)) {
+            // tick を回さないので、再起動の通知は配られず、待っているまま
+            if (rebooting) assertTrue(m.reboot())
+            for (policy in CapturePolicy.entries) {
+                val expected = modelCapture(policy, rebooting)
+                val attempt = m.captureSnapshotAttempt(policy)
+                if (expected == null) {
+                    assertSame(CaptureAttempt.Transient, attempt, "$policy（再起動待ち $rebooting）")
+                } else {
+                    val source = requireNotNull(attempt.valueOrNull) { "$policy（再起動待ち $rebooting）で写せない: $attempt" }
+                    assertEquals(expected, source.build(nbt.id, 9, "test").coldBootReason, "$policy（再起動待ち $rebooting）")
+                }
+            }
+        }
+        m.close()
     }
 
     @Test

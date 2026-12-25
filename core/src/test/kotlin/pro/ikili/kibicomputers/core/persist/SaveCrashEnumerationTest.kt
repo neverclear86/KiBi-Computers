@@ -71,12 +71,17 @@ class SaveCrashEnumerationTest {
      */
     private class Finding(val sequence: String, val crashedAt: String?, val check: RestoreCheck)
 
-    private class Enumeration(private val newRoot: () -> Path, private val sabotage: (MachineSaveStore) -> Unit = {}) {
+    private class Enumeration(
+        private val newRoot: () -> Path,
+        private val sabotage: (MachineSaveStore, FileModuleStore) -> Unit = { _, _ -> },
+    ) {
         val findings = ArrayList<Finding>()
         val events = HashSet<String>()
         val changes = HashSet<StoreChange>()
         val claims = HashSet<ClaimResult>()
         val images = HashSet<DiskImage>()
+        var removedDirectories = 0
+        var removedModules = 0
 
         /** 開き直した結果。同じディスク・NBT・捨てた時間線からは同じ結果になるので、1 回だけ開く */
         private val reopened = HashMap<Any, List<RestoreCheck>>()
@@ -106,6 +111,8 @@ class SaveCrashEnumerationTest {
             events += server.events
             changes += server.changes
             claims += server.claims
+            removedDirectories += server.removedDirectories
+            removedModules += server.removedModules
             for ((before, after) in points.filterNot { it.torn }.zipWithNext()) {
                 val unannounced = before.image.unannounced(after.image, before.announced)
                 check(unannounced.isEmpty()) { "$name: 「${after.event}」で、口（${before.announced}）を通らずに変わった: $unannounced" }
@@ -172,6 +179,16 @@ class SaveCrashEnumerationTest {
         assertEquals(emptySet<ClaimResult>(), claims - run.claims, "一度も出なかった claim の判定")
         assertTrue(run.images.size > 500, "違う写しが少なすぎる: ${run.images.size}")
         assertTrue(run.findings.count { it.check.restored } > 5_000, "戻せた回数が少なすぎる")
+        assertTrue(run.removedDirectories > 0, "掃除が台のディレクトリを1つも消していない")
+        assertTrue(run.removedModules > 0, "掃除がモジュールを1つも消していない")
+        // 掃除の後に、読み込んでいなかった台を戻せている（残すべきディレクトリとモジュールが残っている）
+        assertTrue(run.any("掃除の後に読み込む", crashed = false) { it.restored }, "掃除の後に戻せた台がない")
+        // 再起動を待つ台は、アンロード・FULL でなくなる・停止が写し、自動保存は写さない
+        val rebootPending = run.findings.filter { it.check.coldBoot == ColdBootReason.REBOOT_PENDING && it.crashedAt == null }
+            .map { it.sequence }.toSet()
+        val expected = setOf("再起動を求めてアンロード", "再起動を求めてFULLでなくなる", "再起動を求めて停止")
+        assertEquals(emptySet<String>(), expected - rebootPending, "再起動待ちの写しを読まなかった列")
+        assertEquals(false, run.any("再起動", crashed = true) { it.coldBoot == ColdBootReason.REBOOT_PENDING }, "自動保存が再起動待ちの台を写した")
     }
 
     /**
@@ -212,9 +229,29 @@ class SaveCrashEnumerationTest {
 
     @Test
     fun `わざと壊す - 掃除が差分の基準を見落とすと落ちる`() {
-        val run = Enumeration(memory()) { it.deltaBaseReader = { null } }.run(pick(FIRST, "自動保存"), pick(SECOND, "自動保存をNBTに載せる"))
+        val run = Enumeration(memory()) { store, _ -> store.deltaBaseReader = { null } }
+            .run(pick(FIRST, "自動保存"), pick(SECOND, "自動保存をNBTに載せる"))
         assertTrue(run.any("→ 自動保存をNBTに載せる", crashed = true) { it.cell(Invariant.REFERENCES_EXIST) == "V09" }) { "${run.failures}" }
         assertThrows<AssertionError> { KNOWN.assertMatches(run.failures) }
+    }
+
+    @Test
+    fun `わざと壊す - 掃除がモジュールの参照を見落とすと落ちる`() {
+        val sequence = "掃除の後に読み込む"
+        val run = Enumeration(memory()) { store, _ -> store.moduleReferenceReader = { emptySet() } }.run(pick(FIRST, sequence), emptyList())
+        assertTrue(run.any(sequence, crashed = false) { it.cell(Invariant.REFERENCES_EXIST) == "X14" }) { "${run.failures}" }
+    }
+
+    @Test
+    fun `わざと壊す - 掃除がケースのある台を消すと落ちる`() {
+        val broken = CrashSequence("ケースを見ない掃除") {
+            start(A)
+            unloadAndWrite(A)
+            restart()
+            cleanUp(blindProbe = true)
+        }
+        val run = Enumeration(memory()).run(listOf(broken), emptyList())
+        assertTrue(run.any(broken.name, crashed = false) { it.cell(Invariant.REFERENCES_EXIST) == "E26" }) { "${run.failures}" }
     }
 
     @Test
@@ -230,13 +267,25 @@ class SaveCrashEnumerationTest {
 
     @Test
     fun `わざと壊す - 口を通らない変更があると落ちる`() {
-        for (missing in setOf(StoreChange.CREATE_DIRECTORY, StoreChange.WRITE_TEMP, StoreChange.RENAME, StoreChange.DELETE)) {
-            val enumeration = Enumeration(memory()) { store ->
-                val hook = store.changeHook!!
-                store.changeHook = StoreChangeHook { change, path -> if (change != missing) hook.beforeChange(change, path) }
-            }
-            val error = assertThrows<IllegalStateException>("$missing") { enumeration.run(pick(FIRST, "削除"), emptyList()) }
+        fun without(hook: StoreChangeHook, missing: StoreChange) =
+            StoreChangeHook { change, path -> if (change != missing) hook.beforeChange(change, path) }
+        fun assertFails(label: String, sequence: String, sabotage: (MachineSaveStore, FileModuleStore) -> Unit) {
+            val enumeration = Enumeration(memory(), sabotage)
+            val error = assertThrows<IllegalStateException>(label) { enumeration.run(pick(FIRST, sequence), emptyList()) }
             assertTrue("口" in error.message!!, error.message)
+        }
+        for (missing in listOf(StoreChange.CREATE_DIRECTORY, StoreChange.WRITE_TEMP, StoreChange.RENAME, StoreChange.DELETE)) {
+            assertFails("マシンの置き場の $missing", "削除") { store, _ -> store.changeHook = without(store.changeHook!!, missing) }
+        }
+        // モジュールの置き場のディレクトリは初めからあるので、CREATE_DIRECTORY は呼ばれない。消すのは掃除だけ
+        val modules = mapOf(
+            StoreChange.CREATE_TEMP to "削除",
+            StoreChange.WRITE_TEMP to "削除",
+            StoreChange.RENAME to "削除",
+            StoreChange.DELETE to "掃除",
+        )
+        for ((missing, sequence) in modules) {
+            assertFails("モジュールの置き場の $missing", sequence) { _, store -> store.changeHook = without(store.changeHook!!, missing) }
         }
     }
 
@@ -306,7 +355,10 @@ class SaveCrashEnumerationTest {
                 "新しい走りを始めても、前の走りの世代を消さない", 1284,
                 rows(Invariant.NO_DISCARDED, back, crashed = true, listOf("X01"), "入れ直し", "掃除", "→ 入れ直してアンロードの予約") +
                     rows(Invariant.NO_DISCARDED, back, crashed = true, listOf("X02"), "再起動") +
-                    rows(Invariant.NO_DISCARDED, back, crashed = true, listOf("X10"), "→ 書き込みの失敗と読み直し"),
+                    rows(
+                        Invariant.NO_DISCARDED, back, crashed = true, listOf("X10"),
+                        "再起動を求めてアンロード", "再起動を求めてFULLでなくなる", "→ 書き込みの失敗と読み直し",
+                    ),
             )
             differAt(
                 "許す（persistence.md の「名前を付ける道」）。前の世代を消す仕事の前に落ちた。#1284 の後もこれだけが残る", null,
@@ -392,6 +444,34 @@ class SaveCrashEnumerationTest {
                 start(A)
                 saveToChunk(A)
                 requestReboot(A)
+            },
+            CrashSequence("再起動を求めてアンロード") {
+                start(A)
+                saveToChunk(A)
+                requestReboot(A)
+                unloadAndWrite(A)
+                load(A)
+                runJobs()
+                saveToChunk(A)
+            },
+            CrashSequence("再起動を求めてFULLでなくなる") {
+                start(A)
+                requestReboot(A)
+                demote(A)
+                runJobs()
+                receive()
+                chunkSave(A)
+                promote(A)
+                runJobs()
+                saveToChunk(A)
+            },
+            CrashSequence("再起動を求めて停止") {
+                start(A)
+                requestReboot(A)
+                restart()
+                load(A)
+                runJobs()
+                saveToChunk(A)
             },
             CrashSequence("引き取り") {
                 start(A)
@@ -517,6 +597,15 @@ class SaveCrashEnumerationTest {
                 restart()
                 load(A)
                 cleanUp()
+                saveToChunk(A)
+            },
+            // 読み込んでいない台の掃除。世代が指すモジュールは、このサーバーで使っていないので、参照だけが守る
+            CrashSequence("掃除の後に読み込む") {
+                start(A)
+                unloadAndWrite(A)
+                restart()
+                cleanUp()
+                load(A)
                 saveToChunk(A)
             },
         )

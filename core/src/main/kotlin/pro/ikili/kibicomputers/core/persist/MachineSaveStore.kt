@@ -651,6 +651,9 @@ public class MachineSaveStore @JvmOverloads constructor(
     /** ディレクトリの中の名前を列挙する口（テストが、列挙の失敗を差し込むために差し替える。#1283。[generationsOnDisk] だけが使う） */
     internal var generationLister: (Path) -> Stream<Path> = { Files.list(it) }
 
+    /** 掃除のために、ディレクトリの世代が参照するモジュールを読む口（テストが、見落としを差し込むために差し替える。#1283） */
+    internal var moduleReferenceReader: (Path) -> Set<String>? = { readReferencesIn(it) }
+
     private class Marks(var current: Long? = null) {
         /** 印が最後に変わる直前の値（[previous2] はその1つ前）。`claim` 直後・ID の振り直し直後は空 */
         var previous: Long? = null
@@ -1918,7 +1921,7 @@ public class MachineSaveStore @JvmOverloads constructor(
         }
         enqueue(id, 0, {
             val hashes = try {
-                if (cancelled()) null else readReferencesIn(root.resolve(name))
+                if (cancelled()) null else moduleReferenceReader(root.resolve(name))
             } catch (e: RuntimeException) {
                 LOG.log(System.Logger.Level.WARNING, "Cannot read the module references in $name; keeping all modules this time: $e")
                 null
