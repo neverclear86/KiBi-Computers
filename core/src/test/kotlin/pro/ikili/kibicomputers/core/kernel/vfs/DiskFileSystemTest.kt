@@ -505,6 +505,29 @@ class DiskFileSystemTest {
     }
 
     @Test
+    fun `フォルダを作ったときだけ知らせ、作った後に取り消されても知らせる（#1319）`() {
+        val created = AtomicInteger()
+        val root = dir.resolve("disks/new")
+        assertThrows<DiskOpenCancelledException> { DiskFileSystem.open(root, cancelled = { true }, onCreated = { created.incrementAndGet() }) }
+        assertEquals(1, created.get())
+        opened += DiskFileSystem.open(root, onCreated = { created.incrementAndGet() })
+        assertEquals(1, created.get(), "前からあるフォルダ")
+    }
+
+    @Test
+    fun `置き場が普通のファイルで塞がれていれば、開けず、作らず、ファイルも変えない（#1319）`() {
+        // ディスクの置き方を変える版が、古い版に触らせないための形（docs/design/persistence.md の「方式と置き場」）
+        val blocked = dir.resolve("disks")
+        Files.write(blocked, "moved".toByteArray())
+        val created = AtomicInteger()
+        for (root in listOf(blocked.resolve("id"), blocked)) {
+            assertThrows<java.io.IOException> { DiskFileSystem.open(root, onCreated = { created.incrementAndGet() }) }
+        }
+        assertEquals(0, created.get())
+        assertEquals("moved", String(Files.readAllBytes(blocked)))
+    }
+
+    @Test
     fun `取り消された開き手は世代を進めず、今の持ち主を締め出さず、取った分を返す`() {
         // #588: 取り消しはリースのロックの中で見る
         val leases = HostDiskLeases.size

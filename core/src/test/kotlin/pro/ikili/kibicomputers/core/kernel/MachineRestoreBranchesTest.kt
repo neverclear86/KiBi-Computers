@@ -773,6 +773,26 @@ class MachineRestoreBranchesTest {
     }
 
     @Test
+    fun `保存の後に伸びたファイルにも、保存した位置から上書きし、その後ろと長さは変えない（#1319）`() = timeout(limit) {
+        // 異常終了の後の形: ディスクは保存の後も進み、プロセスは保存したときの位置に戻る。伸びたファイルの fd を無効にはしない（決定 13）
+        val store = newStore()
+        val disk = dir.resolve("disk")
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
+            val saved = saveWithFiles(h, store, disk)
+            eventually(10_000, "保存したマシンのディスクがファイルを閉じない") { saved.root.openHandles == 0 }
+            val host = disk.resolve("out.txt")
+            Files.write(host, "> 0123456789".toByteArray())
+            val finished = Finished()
+            val m = restore(h, store, saved.identity, finished)
+            assertEquals(listOf(RestoreOutcome.RESTORED to null), finished.outcomes.toList())
+            val file = m.lock.withLockValue { m.kernel.objects[saved.outId] as OpenFile }
+            assertEquals(3, m.vfs.write(file, "abc".toByteArray(), 0, 3))
+            assertEquals("> abc3456789", String(Files.readAllBytes(host)))
+            m.close()
+        }
+    }
+
+    @Test
     fun `開いたファイルのパスが消えていても戻せ、その操作はSTALEになる`() = timeout(limit) {
         val store = newStore()
         val disk = dir.resolve("disk")

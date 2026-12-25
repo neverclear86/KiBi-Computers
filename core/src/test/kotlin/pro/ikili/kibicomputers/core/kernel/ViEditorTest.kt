@@ -486,6 +486,40 @@ class ViEditorTest {
     }
 
     @Test
+    fun `保存はsyncしてから名前を変え、直接書くときは長さを合わせてからsyncする。syncの失敗は保存の失敗として見せる（#1319）`() {
+        val old = "hello world\n"
+        val new = "ello world\n"
+        // 空き、sync の失敗、起きる操作、残る中身
+        val cases = listOf(
+            SaveCase(1000, false, listOf("sync $new", "rename /.a.txt.vi0 /a.txt"), new),
+            SaveCase(0, false, listOf("sync $new"), new),
+            SaveCase(1000, true, listOf("sync $new"), old),
+            SaveCase(0, true, listOf("sync $new"), new),
+        )
+        for (case in cases) {
+            val fs = TightFileSystem()
+            vi(
+                listOf("/d/a.txt"),
+                setup = { m ->
+                    tightDisk(fs, old)(m)
+                    fs.free = case.free
+                    fs.failSync = case.failSync
+                },
+            ) {
+                keys("x:w\r")
+                assertTrue(status.contains(if (case.failSync) "Error writing /d/a.txt: I/O error" else "written"), screen)
+                assertEquals(case.saves, fs.saves, "$case")
+                assertEquals(case.content, file("/d/a.txt")!!.decodeToString(), "$case")
+                assertEquals(null, file("/d/.a.txt.vi0"))
+                keys(":q\r")
+                if (case.failSync) assertTrue(status.contains("No write since last change"), screen) else assertEquals(0, finish())
+            }
+        }
+    }
+
+    private data class SaveCase(val free: Long, val failSync: Boolean, val saves: List<String>, val content: String)
+
+    @Test
     fun `一時ファイルの空きがなく直接書くとき、縮めて空いた分をほかに取られても、元を空にせず保存できる`() {
         val fs = TightFileSystem().apply { stealFreed = true }
         vi(listOf("/d/a.txt"), setup = tightDisk(fs, "hello world\n")) {
