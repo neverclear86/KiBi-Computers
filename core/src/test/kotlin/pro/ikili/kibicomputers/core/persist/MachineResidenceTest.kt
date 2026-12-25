@@ -133,11 +133,12 @@ class MachineResidenceTest : ResidenceTestBase() {
         val pending = a.save()
         a.case.chunkUnloaded()
         assertEquals(1L, a.residence.saved.generation)
+        // 書き終わったが、完了はまだ受け取っていない（書く前に始めると、起動用のスレッドの読みと競い合う。本番は RestoreQueue が待つ）
+        jobs.runAll()
         assertTrue(a.case.beginRestore())
         a.residence.startRestore()
         assertEquals(2L, pending.identity.generation)
         assertEquals(2L, a.residence.lastRestoreSource!!.generation)
-        jobs.runAll()
         receive()
         assertEquals(pending.identity, a.residence.identity)
         assertEquals(2, a.host.marks)
