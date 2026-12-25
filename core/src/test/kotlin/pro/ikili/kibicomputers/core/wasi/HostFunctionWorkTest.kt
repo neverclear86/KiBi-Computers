@@ -685,8 +685,8 @@ class HostFunctionWorkTest {
                 "path_create_directory", "path_filestat_get", "path_filestat_set_times", "path_open", "path_readlink", "path_remove_directory",
                 "path_rename", "path_unlink_file", "${fs}descriptor.create-directory-at", "${fs}descriptor.remove-directory-at",
                 "${fs}descriptor.unlink-file-at", "${fs}descriptor.readlink-at", "${fs}descriptor.stat-at", "${fs}descriptor.metadata-hash-at",
-                "${fs}descriptor.set-times-at", "${fs}descriptor.link-at", "${fs}descriptor.open-at", "${fs}descriptor.rename-at",
-                "${fs}descriptor.symlink-at", "${WasiP1Kibi.FS_MOUNTS}.unmount", "kibi:fs/mounts#unmount",
+                "${fs}descriptor.set-times-at", "${fs}descriptor.open-at", "${fs}descriptor.rename-at",
+                "${WasiP1Kibi.FS_MOUNTS}.unmount", "kibi:fs/mounts#unmount",
                 "${WasiP1Kibi.PROCESS}.set-cwd", "kibi:process/process#set-cwd",
             ).associateWith { "確保" },
         )
