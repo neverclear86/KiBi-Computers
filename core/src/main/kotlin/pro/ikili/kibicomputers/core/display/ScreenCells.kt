@@ -9,25 +9,24 @@ import org.jetbrains.annotations.ApiStatus
  */
 @ApiStatus.Internal
 public object ScreenCells {
-    private const val RGB_MASK = 0xFFFFFF
     private const val IDEOGRAPHIC_SPACE = 0x3000
+    private const val NOT_DRAWN = -1
 
     /**
      * [buffer] の背景を、行ごとに同じ色が横に続くセルをまとめた矩形として [consumer] に渡す。
-     * 色が [transparent] のセルは描かなくてよい（画面の地の色と同じ）ので渡さない。
+     * 反転していない既定の背景のセルは描かなくてよい（画面の地やピクセル画面が見える。[CellColor.drawsBackground]）ので渡さない。
      *
      * 上の行から、各行の中では左から順に渡す。
      */
     @JvmStatic
-    public fun forEachBackgroundRun(buffer: TextBuffer, transparent: Int, consumer: BackgroundRunConsumer) {
-        val skip = transparent and RGB_MASK
+    public fun forEachBackgroundRun(buffer: TextBuffer, palette: Palette, consumer: BackgroundRunConsumer) {
         for (y in 0 until buffer.height) {
             var x = 0
             while (x < buffer.width) {
-                val rgb = buffer.getBackground(x, y)
+                val rgb = background(buffer, x, y, palette)
                 var end = x + 1
-                while (end < buffer.width && buffer.getBackground(end, y) == rgb) end++
-                if (rgb != skip) consumer.accept(x, y, end - x, rgb)
+                while (end < buffer.width && background(buffer, end, y, palette) == rgb) end++
+                if (rgb != NOT_DRAWN) consumer.accept(x, y, end - x, rgb)
                 x = end
             }
         }
@@ -40,14 +39,14 @@ public object ScreenCells {
      * 描く場所が足りないので渡さない。上の行から、各行の中では左から順に渡す。
      */
     @JvmStatic
-    public fun forEachGlyph(buffer: TextBuffer, consumer: GlyphConsumer) {
+    public fun forEachGlyph(buffer: TextBuffer, palette: Palette, consumer: GlyphConsumer) {
         for (y in 0 until buffer.height) {
             var x = 0
             while (x < buffer.width) {
                 val cp = buffer.getCodePoint(x, y)
                 val cells = CharWidth.of(cp)
                 if (isVisible(cp) && x + cells <= buffer.width) {
-                    consumer.accept(x, y, cp, buffer.getForeground(x, y), cells)
+                    consumer.accept(x, y, cp, foreground(buffer, x, y, palette), cells)
                 }
                 // 全角の文字の右隣のセルの文字は描かない（右端で描けなかったときも同じ）
                 x += cells
@@ -55,10 +54,22 @@ public object ScreenCells {
         }
     }
 
+    /** `(x, y)` のセルの文字を描く色（`0xRRGGBB`）。カーソルを描くのにも使う。 */
+    @JvmStatic
+    public fun foreground(buffer: TextBuffer, x: Int, y: Int, palette: Palette): Int =
+        CellColor.drawnForeground(buffer.getForeground(x, y), buffer.getBackground(x, y), palette)
+
     /** [codePoint] が描くべき文字か（空白・和文の空白・制御文字でないか）。 */
     @JvmStatic
     public fun isVisible(codePoint: Int): Boolean =
         codePoint != TextBuffer.BLANK && codePoint != IDEOGRAPHIC_SPACE && !Character.isISOControl(codePoint)
+
+    // 描く背景の色。描かないセルは NOT_DRAWN
+    private fun background(buffer: TextBuffer, x: Int, y: Int, palette: Palette): Int {
+        val background = buffer.getBackground(x, y)
+        if (!CellColor.drawsBackground(background)) return NOT_DRAWN
+        return CellColor.drawnBackground(buffer.getForeground(x, y), background, palette)
+    }
 }
 
 /** [ScreenCells.forEachBackgroundRun] が渡す、同じ背景色が横に続くセルの並び。 */

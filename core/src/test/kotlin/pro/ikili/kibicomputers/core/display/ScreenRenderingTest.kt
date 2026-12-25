@@ -19,15 +19,26 @@ class ScreenRenderingTest {
     }
 
     @Test
-    fun `背景は同じ色が続くところをまとめ、透明の色は渡さない`() {
-        val b = TextBuffer(6, 2)
-        b.fill(1, 0, 3, 1, ' '.code, 0xFFFFFF, 0xFF0000)
-        b.set(4, 0, ' '.code, 0xFFFFFF, 0x00FF00)
-        b.fill(0, 1, 6, 1, ' '.code, 0xFFFFFF, 0x0000FF)
+    fun `背景は同じ色が続くところをまとめ、既定の背景は渡さない`() {
+        val b = TextBuffer(6, 3)
+        val red = CellColor.rgb(0xFF0000)
+        b.fill(1, 0, 3, 1, ' '.code, CellColor.DEFAULT, red)
+        b.set(4, 0, ' '.code, CellColor.DEFAULT, CellColor.indexed(10))
+        b.fill(0, 1, 6, 1, ' '.code, CellColor.DEFAULT, CellColor.rgb(0x0000FF))
+        // 番号で指定した黒は、地と同じ色でも描く。同じ色（番号と RGB の黒）はまとめる。反転した既定の色は前景の白になる
+        b.set(0, 2, ' '.code, CellColor.DEFAULT, CellColor.indexed(0))
+        b.set(1, 2, ' '.code, CellColor.DEFAULT, CellColor.rgb(0))
+        b.set(3, 2, ' '.code, CellColor.DEFAULT, CellColor.DEFAULT or CellColor.INVERSE)
         val runs = mutableListOf<List<Int>>()
-        ScreenCells.forEachBackgroundRun(b, TextBuffer.DEFAULT_BACKGROUND) { x, y, len, rgb -> runs += listOf(x, y, len, rgb) }
+        ScreenCells.forEachBackgroundRun(b, Palette.DEFAULT) { x, y, len, rgb -> runs += listOf(x, y, len, rgb) }
         assertEquals(
-            listOf(listOf(1, 0, 3, 0xFF0000), listOf(4, 0, 1, 0x00FF00), listOf(0, 1, 6, 0x0000FF)),
+            listOf(
+                listOf(1, 0, 3, 0xFF0000),
+                listOf(4, 0, 1, 0x00FF00),
+                listOf(0, 1, 6, 0x0000FF),
+                listOf(0, 2, 2, 0x000000),
+                listOf(3, 2, 1, 0xFFFFFF),
+            ),
             runs,
         )
     }
@@ -35,10 +46,10 @@ class ScreenRenderingTest {
     @Test
     fun `文字は空白と制御文字を飛ばし、全角は2セルで右隣を飛ばす`() {
         val b = TextBuffer(6, 1)
-        b.write(0, 0, "a\u0001あxb", 0x112233, 0)
-        b.set(5, 0, '漢'.code, 0x445566, 0) // 右端の全角は描かない
+        b.write(0, 0, "a\u0001あxb", CellColor.rgb(0x112233), CellColor.DEFAULT)
+        b.set(5, 0, '漢'.code, CellColor.rgb(0x445566), CellColor.DEFAULT) // 右端の全角は描かない
         val glyphs = mutableListOf<List<Int>>()
-        ScreenCells.forEachGlyph(b) { x, y, cp, fg, cells -> glyphs += listOf(x, y, cp, fg, cells) }
+        ScreenCells.forEachGlyph(b, Palette.DEFAULT) { x, y, cp, fg, cells -> glyphs += listOf(x, y, cp, fg, cells) }
         // "x" は「あ」の右隣のセルにあるので描かない
         assertEquals(
             listOf(listOf(0, 0, 'a'.code, 0x112233, 1), listOf(2, 0, 'あ'.code, 0x112233, 2), listOf(4, 0, 'b'.code, 0x112233, 1)),

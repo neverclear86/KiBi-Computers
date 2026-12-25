@@ -119,10 +119,11 @@ public constructor(
 
     private fun keyframeSize(): Int = text.snapshotSize + (pixels?.snapshotSize ?: 0)
 
-    /** いまキーフレームを送ると、フラグメントの合計で何バイトになるか（目安）。 */
+    /** いまキーフレームを送ると、フラグメントの合計で何バイトになるかの上限。 */
     internal val keyframeBytes: Int
         get() {
-            val message = keyframeSize() + 2
+            // ピクセル画面の snapshotSize は、そのまま上限
+            val message = text.maxSnapshotSize + (pixels?.snapshotSize ?: 0) + 2
             return message + (message + maxFragmentSize - 2) / (maxFragmentSize - 1)
         }
 
@@ -283,12 +284,12 @@ public class ScreenSyncReceiver {
     private fun command(input: SyncReader, target: ScreenSyncTarget) {
         val text = target.text
         when (val op = input.byte()) {
-            SyncOps.TEXT_SET -> text.set(input.uint(), input.uint(), input.uint(), input.rgb(), input.rgb())
+            SyncOps.TEXT_SET -> text.set(input.uint(), input.uint(), input.uint(), input.color(), input.color())
             SyncOps.TEXT_WRITE -> {
                 val x = input.uint()
                 val y = input.uint()
-                val fg = input.rgb()
-                val bg = input.rgb()
+                val fg = input.color()
+                val bg = input.color()
                 val n = input.count(input.remaining)
                 val sb = StringBuilder(n)
                 repeat(n) {
@@ -299,12 +300,12 @@ public class ScreenSyncReceiver {
                 text.write(x, y, sb.toString(), fg, bg)
             }
             SyncOps.TEXT_FILL -> text.fill(
-                input.uint(), input.uint(), input.uint(), input.uint(), input.uint(), input.rgb(), input.rgb(),
+                input.uint(), input.uint(), input.uint(), input.uint(), input.uint(), input.color(), input.color(),
             )
             SyncOps.TEXT_COPY -> text.copy(input.sint(), input.sint(), input.sint(), input.sint(), input.sint(), input.sint())
             SyncOps.TEXT_RESIZE -> text.resize(input.uint(), input.uint())
             SyncOps.TEXT_CURSOR -> text.setCursor(input.uint(), input.uint(), input.byte() == 1)
-            SyncOps.TEXT_SCROLL -> text.scroll(input.uint(), input.uint(), input.sint(), input.rgb(), input.rgb())
+            SyncOps.TEXT_SCROLL -> text.scroll(input.uint(), input.uint(), input.sint(), input.color(), input.color())
             else -> pixelCommand(op, input, target)
         }
     }

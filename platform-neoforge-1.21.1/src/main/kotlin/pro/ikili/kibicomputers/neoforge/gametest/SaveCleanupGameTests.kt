@@ -442,24 +442,24 @@ object SaveCleanupGameTests {
             helper.assertTrue(present!!.get() != null, "the probe of the pending chunk should answer")
         }.thenExecute {
             helper.assertTrue(present!!.get() == MachineReference.PRESENT, "the pending chunk with the case should be present: ${present.get()}")
-            // 同じ位置でも、ID が違えば「ない」（ID の振り直しの残骸の形）。別の種類のブロックエンティティは、ID のタグが同じでも「ない」
+            // 同じ位置でも、ID が違えば「ない」（ID の振り直しの残骸の形）。別の種類のブロックエンティティでも、同じ ID のタグがあれば「ある」（#1287）
             otherId = ask(probe, UUID.randomUUID(), dimension, pos)
             otherType = ask(probe, id, dimension, BlockPos(pos.x + 1, pos.y, pos.z))
         }.thenWaitUntil {
             helper.assertTrue(otherId!!.get() != null && otherType!!.get() != null, "the probes of the pending chunk should answer")
         }.thenExecute {
             helper.assertTrue(otherId!!.get() == MachineReference.ABSENT, "another id at the case position should be absent: ${otherId.get()}")
-            helper.assertTrue(otherType!!.get() == MachineReference.ABSENT, "another block entity type with the same id tag should be absent: ${otherType.get()}")
+            helper.assertTrue(otherType!!.get() == MachineReference.PRESENT, "another block entity type with the same id tag should be present: ${otherType.get()}")
         }.thenSucceed()
     }
 
     /**
-     * ディスクのチャンクの NBT（[ChunkReferenceProbe.referenceIn]）は、位置・ブロックエンティティの種類・ID がそろったときだけ「ある」。
-     * ID が違う（振り直し）・位置が違う・種類が違う（ID のタグが同じでも）は「ない」
+     * ディスクのチャンクの NBT（[ChunkReferenceProbe.referenceIn]）は、位置と ID がそろったときだけ「ある」（種類は見ない。#1287）。
+     * ID が違う（振り直し）・位置が違うは「ない」
      */
     @JvmStatic
     @GameTest(template = SmokeGameTests.EMPTY)
-    fun diskReferenceRequiresPositionTypeAndId(helper: GameTestHelper) {
+    fun diskReferenceRequiresPositionAndId(helper: GameTestHelper) {
         val pos = BlockPos(10, 70, 20)
         val id = UUID.randomUUID()
         fun tag(type: String, at: BlockPos, machineId: UUID) = CompoundTag().apply {
@@ -487,14 +487,14 @@ object SaveCleanupGameTests {
         }
         check(MachineReference.PRESENT, pos, id, "the case with the same id")
         check(MachineReference.ABSENT, pos, UUID.randomUUID(), "the case with another id")
-        check(MachineReference.ABSENT, pos.east(), id, "another block entity type with the same id tag")
+        check(MachineReference.PRESENT, pos.east(), id, "another block entity type with the same id tag")
         check(MachineReference.ABSENT, pos.north(), id, "the case at that position with another id")
         check(MachineReference.ABSENT, pos.above(), id, "a position without a block entity")
         helper.succeed()
     }
 
     /**
-     * 読み込まれたチャンク（メモリ）の問いも、ID が違うケース・別の種類のブロックエンティティは「ない」。
+     * 読み込まれたチャンク（メモリ）の問いも、ID が違うケース・マシンの ID を持たないブロックエンティティは「ない」。
      * 同じ ID は「ある」。ID の振り直しの残骸が、読み込まれているチャンクで消える側になる
      */
     @JvmStatic
@@ -518,7 +518,7 @@ object SaveCleanupGameTests {
         }
         check(MachineReference.PRESENT, casePos, id, "the loaded case with the same id")
         check(MachineReference.ABSENT, casePos, UUID.randomUUID(), "the loaded case with another id")
-        check(MachineReference.ABSENT, chestPos, id, "another block entity type at the position")
+        check(MachineReference.ABSENT, chestPos, id, "a block entity without a machine id")
         check(MachineReference.ABSENT, helper.absolutePos(BlockPos(2, 1, 2)), id, "a position without a block entity")
         helper.succeed()
     }

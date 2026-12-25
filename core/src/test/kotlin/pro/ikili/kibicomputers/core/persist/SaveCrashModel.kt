@@ -394,7 +394,7 @@ internal class LateModuleStore(private val inner: ModuleStore) : ModuleStore by 
 // ---- サーバー ----
 
 /**
- * 接続層（1.21.1 の `CaseBlockEntity`・`ServerMachines`）の保存の手順をまねたサーバー 1 回分。置き場・索引・判定
+ * [MachineResidence] と接続層（1.21.1 の `ServerMachines`）の保存の手順をまねたサーバー 1 回分。置き場・索引・判定
  * （`claim`・`adoptsCompletion`・`ColdBootCause.forColdStart`・`SaveRules`・走りの区切り・掃除）は本物を呼び、ここが持つのは
  * ケースの印（`identity`・`pendingSave`・`poweredOn`・`lastClaim`）と NBT の履歴、時間線の台帳だけ。
  * 書き込みの列は溜めて [runJobs] で進める。ディスクの空き（[lowDisk]）と持ち主ごとの総量の上限（[limitOwner]）で、保存を断らせられる。
@@ -603,7 +603,7 @@ internal class SaveCrashServer(
     private fun submit(case: Case, policy: CapturePolicy, full: Boolean = false) {
         val machine = case.machine ?: return
         val coldBoot = modelCapture(policy, machine.rebooting) ?: return
-        // 自動保存は、断られると分かっている台を写さない（`CaseBlockEntity.captureAndSubmitAttempt`）。モデルの台は持ち主なし
+        // 自動保存は、断られると分かっている台を写さない（[MachineResidence.captureAndSubmitAttempt]）。モデルの台は持ち主なし
         if (policy == CapturePolicy.SKIP_IF_TRANSIENT && store.refusalFor(FairShareGroup.NONE) != null) return
         val mark = ledger.parents.size + 1
         val capturer = SnapshotCapturer { base, _ -> CaptureAttempt.Captured(modelSource(mark, machine.module, base.takeUnless { full }, coldBoot)) }
@@ -801,7 +801,7 @@ internal class SaveCrashServer(
 
     // ---- 復元 ----
 
-    /** 復元の順番が来た（`CaseBlockEntity.startRestore`）。G は [Case.currentIdentity] の世代 */
+    /** 復元の順番が来た（[MachineResidence.startRestore]）。G は [Case.currentIdentity] の世代 */
     private fun restore(case: Case, transient: Transient) {
         val id = case.currentIdentity
         // その ID の書き込みの仕事が終わるまで、順番は来ない（#1273）

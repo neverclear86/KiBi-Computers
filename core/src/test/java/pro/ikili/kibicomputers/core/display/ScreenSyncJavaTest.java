@@ -18,7 +18,7 @@ class ScreenSyncJavaTest {
         new ScreenSyncSender(serverText, ScreenSyncSender.DEFAULT_BYTES_PER_SECOND);
         new ScreenSyncSender(serverText, 4096, ScreenSyncSender.DEFAULT_MAX_FRAGMENT_SIZE);
         sender.setPixels(null);
-        serverText.write(0, 0, "java", 0xFFFFFF, 0);
+        serverText.write(0, 0, "java", CellColor.rgb(0xFFFFFF), CellColor.DEFAULT);
 
         ScreenSyncFlush flush = sender.flush(false, true);
         assertFalse(flush.isEmpty());

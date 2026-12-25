@@ -8,6 +8,9 @@ import pro.ikili.kibicomputers.core.display.ScreenSyncReceiver
 import pro.ikili.kibicomputers.core.display.ScreenSyncSender
 import pro.ikili.kibicomputers.core.display.ScreenSyncTarget
 import pro.ikili.kibicomputers.core.display.PixelBuffer
+import pro.ikili.kibicomputers.core.display.Palette
+import pro.ikili.kibicomputers.core.display.drawnBackground
+import pro.ikili.kibicomputers.core.display.drawnForeground
 import pro.ikili.kibicomputers.core.display.TextBuffer
 
 class AnsiTerminalTest {
@@ -157,7 +160,7 @@ class AnsiTerminalTest {
     fun `erase uses current background`() {
         val t = term(w = 3, h = 1, colors = 16)
         t.write("\u001b[41m\u001b[2J")
-        assertEquals(0xCD0000, t.buffer.getBackground(2, 0))
+        assertEquals(0xCD0000, t.buffer.drawnBackground(2, 0))
     }
 
     @Test
@@ -227,39 +230,39 @@ class AnsiTerminalTest {
     fun `sgr colors in 256 color mode`() {
         val t = term(colors = 256)
         t.write("\u001b[31;42ma\u001b[38;5;196mb\u001b[38;2;10;20;30mc\u001b[0md")
-        assertEquals(0xCD0000, t.buffer.getForeground(0, 0))
-        assertEquals(0x00CD00, t.buffer.getBackground(0, 0))
-        assertEquals(0xFF0000, t.buffer.getForeground(1, 0))
-        assertEquals(TerminalColors.palette(TerminalColors.nearest256(0x0A141E)), t.buffer.getForeground(2, 0))
-        assertEquals(TextBuffer.DEFAULT_FOREGROUND, t.buffer.getForeground(3, 0))
-        assertEquals(TextBuffer.DEFAULT_BACKGROUND, t.buffer.getBackground(3, 0))
+        assertEquals(0xCD0000, t.buffer.drawnForeground(0, 0))
+        assertEquals(0x00CD00, t.buffer.drawnBackground(0, 0))
+        assertEquals(0xFF0000, t.buffer.drawnForeground(1, 0))
+        assertEquals(TerminalColors.palette(TerminalColors.nearest256(0x0A141E)), t.buffer.drawnForeground(2, 0))
+        assertEquals(Palette.DEFAULT.foreground, t.buffer.drawnForeground(3, 0))
+        assertEquals(Palette.DEFAULT.background, t.buffer.drawnBackground(3, 0))
     }
 
     @Test
     fun `colon separated extended colors`() {
         val t = term(colors = 1 shl 24)
         t.write("\u001b[38:2::1:2:3ma\u001b[48:2:4:5:6mb\u001b[38:5:21mc")
-        assertEquals(0x010203, t.buffer.getForeground(0, 0))
-        assertEquals(0x040506, t.buffer.getBackground(1, 0))
-        assertEquals(TerminalColors.palette(21), t.buffer.getForeground(2, 0))
+        assertEquals(0x010203, t.buffer.drawnForeground(0, 0))
+        assertEquals(0x040506, t.buffer.drawnBackground(1, 0))
+        assertEquals(TerminalColors.palette(21), t.buffer.drawnForeground(2, 0))
     }
 
     @Test
     fun `16 color mode rounds palette and rgb`() {
         val t = term(colors = 16)
         t.write("\u001b[38;5;196ma\u001b[38;2;250;250;250mb\u001b[94mc")
-        assertEquals(0xFF0000, t.buffer.getForeground(0, 0))
-        assertEquals(0xFFFFFF, t.buffer.getForeground(1, 0))
-        assertEquals(0x5C5CFF, t.buffer.getForeground(2, 0))
+        assertEquals(0xFF0000, t.buffer.drawnForeground(0, 0))
+        assertEquals(0xFFFFFF, t.buffer.drawnForeground(1, 0))
+        assertEquals(0x5C5CFF, t.buffer.drawnForeground(2, 0))
     }
 
     @Test
     fun `bold brightens basic colors and inverse swaps`() {
         val t = term(colors = 16)
         t.write("\u001b[1;31ma\u001b[22;7mb")
-        assertEquals(0xFF0000, t.buffer.getForeground(0, 0))
-        assertEquals(TextBuffer.DEFAULT_BACKGROUND, t.buffer.getForeground(1, 0))
-        assertEquals(0xCD0000, t.buffer.getBackground(1, 0))
+        assertEquals(0xFF0000, t.buffer.drawnForeground(0, 0))
+        assertEquals(Palette.DEFAULT.background, t.buffer.drawnForeground(1, 0))
+        assertEquals(0xCD0000, t.buffer.drawnBackground(1, 0))
     }
 
     @Test
@@ -267,15 +270,15 @@ class AnsiTerminalTest {
         val t = term(colors = 2)
         t.write("\u001b[30ma\u001b[47mb\u001b[0;7mc\u001b[0;34;44;8md")
         // 黒の文字は黒の背景では読めないので白にする
-        assertEquals(0xFFFFFF, t.buffer.getForeground(0, 0))
+        assertEquals(0xFFFFFF, t.buffer.drawnForeground(0, 0))
         // 明るい背景には黒の文字
-        assertEquals(0xFFFFFF, t.buffer.getBackground(1, 0))
-        assertEquals(0x000000, t.buffer.getForeground(1, 0))
+        assertEquals(0xFFFFFF, t.buffer.drawnBackground(1, 0))
+        assertEquals(0x000000, t.buffer.drawnForeground(1, 0))
         // 反転
-        assertEquals(0xFFFFFF, t.buffer.getBackground(2, 0))
-        assertEquals(0x000000, t.buffer.getForeground(2, 0))
+        assertEquals(0xFFFFFF, t.buffer.drawnBackground(2, 0))
+        assertEquals(0x000000, t.buffer.drawnForeground(2, 0))
         // 隠し文字は背景と同じ
-        assertEquals(t.buffer.getBackground(3, 0), t.buffer.getForeground(3, 0))
+        assertEquals(t.buffer.drawnBackground(3, 0), t.buffer.drawnForeground(3, 0))
     }
 
     @Test
@@ -284,8 +287,8 @@ class AnsiTerminalTest {
         t.write("\u001b[38;5;196ma")
         t.maxColors = 2
         t.write("b")
-        assertEquals(0xFF0000, t.buffer.getForeground(0, 0))
-        assertEquals(0xFFFFFF, t.buffer.getForeground(1, 0))
+        assertEquals(0xFF0000, t.buffer.drawnForeground(0, 0))
+        assertEquals(0xFFFFFF, t.buffer.drawnForeground(1, 0))
     }
 
     @Test
@@ -304,7 +307,7 @@ class AnsiTerminalTest {
         assertEquals(2 to 1, t.cursor())
         // 色の属性も入る前に戻る
         t.write("e")
-        assertEquals(TextBuffer.DEFAULT_BACKGROUND, t.buffer.getBackground(2, 1))
+        assertEquals(Palette.DEFAULT.background, t.buffer.drawnBackground(2, 1))
     }
 
     @Test
@@ -322,7 +325,7 @@ class AnsiTerminalTest {
     fun `save and restore cursor`() {
         val t = term()
         t.write("\u001b[2;3H\u001b[31m\u001b7\u001b[H\u001b[0m\u001b8x")
-        assertEquals(0xCD0000, t.buffer.getForeground(2, 1))
+        assertEquals(0xCD0000, t.buffer.drawnForeground(2, 1))
         t.write("\u001b[4;4H\u001b[s\u001b[H\u001b[u")
         assertEquals(3 to 3, t.cursor())
     }
@@ -432,7 +435,7 @@ class AnsiTerminalTest {
         assertEquals("", t.row(0))
         assertEquals(0 to 0, t.cursor())
         t.write("x")
-        assertEquals(TextBuffer.DEFAULT_FOREGROUND, t.buffer.getForeground(0, 0))
+        assertEquals(Palette.DEFAULT.foreground, t.buffer.drawnForeground(0, 0))
     }
 
     @Test

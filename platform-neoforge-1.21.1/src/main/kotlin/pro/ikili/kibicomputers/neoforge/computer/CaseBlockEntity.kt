@@ -29,7 +29,6 @@ import pro.ikili.kibicomputers.core.config.KiBiConfig
 import pro.ikili.kibicomputers.neoforge.config.KiBiConfigs
 import pro.ikili.kibicomputers.core.computer.PartKind
 import pro.ikili.kibicomputers.core.computer.PartTier
-import pro.ikili.kibicomputers.core.computer.RestoreReady
 import pro.ikili.kibicomputers.core.kernel.BootFailure
 import pro.ikili.kibicomputers.core.kernel.BootLanguage
 import pro.ikili.kibicomputers.core.kernel.DiskSnapshot
@@ -45,17 +44,17 @@ import pro.ikili.kibicomputers.core.persist.ClaimResult
 import pro.ikili.kibicomputers.core.persist.ColdBootCause
 import pro.ikili.kibicomputers.core.persist.MachineIdentity
 import pro.ikili.kibicomputers.core.persist.MachineOwner
-import pro.ikili.kibicomputers.core.persist.MachineSaveStore
+import pro.ikili.kibicomputers.core.persist.MachineResidence
 import pro.ikili.kibicomputers.core.persist.PendingSave
-import pro.ikili.kibicomputers.core.persist.RestoreListener
+import pro.ikili.kibicomputers.core.persist.ResidenceHost
 import pro.ikili.kibicomputers.core.persist.RestoreOutcome
 import pro.ikili.kibicomputers.core.persist.RestoreSource
-import pro.ikili.kibicomputers.core.persist.SaveCompletion
-import pro.ikili.kibicomputers.core.persist.adoptsCompletion
-import pro.ikili.kibicomputers.core.persist.map
+import pro.ikili.kibicomputers.core.persist.RestoreStarter
+import pro.ikili.kibicomputers.core.persist.SavedReference
 import pro.ikili.kibicomputers.neoforge.display.ScreenBlockEntity
+import pro.ikili.kibicomputers.neoforge.machine.CaseResidenceServices
 import pro.ikili.kibicomputers.neoforge.machine.MachineKey
-import pro.ikili.kibicomputers.neoforge.machine.WorldMachineSaves
+import pro.ikili.kibicomputers.neoforge.machine.MachineReferrer
 import pro.ikili.kibicomputers.neoforge.machine.ServerMachines
 import pro.ikili.kibicomputers.neoforge.machine.WorldClocks
 import pro.ikili.kibicomputers.neoforge.registry.KiBiBlocks
@@ -78,24 +77,17 @@ import java.util.UUID
  * 戻ったときに復元の順番待ち（[ServerMachines.offerRestore]）に入り、順番が来たら（[startRestore]）保存した世代から戻す
  * （戻せなければ冷えた起動）。`PoweredOn` のない古いセーブデータは、電源が切れているとして読む。
  *
- * マシンの ID（#81）:
- * - NBT から読んだ生の値（[rawId] など）と、確定した ID（[identity]）を分けて持つ。[saveAdditional] は確定した ID があればそれを、
- *   なければ生の値をそのまま書き戻す（参照を書くだけで、何も記録しない）
- * - サーバーで読み込まれたら（[onLoad]）、生の値で持ち主を確かめ（`MachineSaveStore.claim`）、ID の索引に入れる。
- *   アンロード・`setRemoved` で索引から外す
- * - 確定した ID があるときの [loadAdditional]（`/data merge` など）は、ID を変えない。読み込み済みで ID がまだなければ、その場で確かめる
- * - ID はマシンを初めて取り出すときに振る（電源を入れていないケースには振らない）
+ * マシンの ID・claim・書き込み中の予約・戻す世代の判断は `core` の [MachineResidence]（[residence]。#1287）が持つ。ここは NBT の読み書き
+ * （[saveAdditional] は [MachineResidence.saved] を書くだけで、何も記録しない）と、ブロックエンティティの出入りを伝えるだけ:
+ * サーバーで読み込まれたら（[onLoad]）`enter`、アンロード・`setRemoved` で `leave`。ID はマシンを初めて取り出すときに振る
+ * （電源を入れていないケースには振らない）
  *
  * 持ち主と権限（#131、ADR 0131）: [playerAccess] を持ち、NBT の `PlayerAccess` に書く（持ち主がいなければ書かない。タグのない古い
  * データは持ち主なし）。読めなかった記録は locked（OP だけが使える）にして、読んだ生のタグをそのまま書き戻す。ADR 0081 の
  * 「owner」（[owner]、マシン ID を持つブロックの位置）とは別物。クライアントには送らない（[getUpdateTag] は上書きしない）
- *
- * 書き込みのスレッド（#84、ADR 0084）: 取り出した写しは書き込みに回し（[captureAndSubmit]。予約は [pendingSave]）、NBT に書く [identity] は、
- * 書き込みの完了（[onSaveCompleted]）か、アンロードで予約の世代を採るとき（[adoptPendingSave]）にだけ進める。
- * 書き込み中の「今の ID」は [currentIdentity]（予約の ID。なければ [identity]）で、次の予約・削除・索引の外しはこれを使う
  */
 class CaseBlockEntity(pos: BlockPos, state: BlockState) :
-    BlockEntity(KiBiBlocks.CASE_BLOCK_ENTITY.get(), pos, state), MenuProvider {
+    BlockEntity(KiBiBlocks.CASE_BLOCK_ENTITY.get(), pos, state), MenuProvider, MachineReferrer {
 
     /** このケースのティア。ブロックから決まる。 */
     val tier: CaseTier = (state.block as CaseBlock).tier
@@ -262,77 +254,55 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
         return playerAccess.mayUse(ref, CaseAccess.isOp(player, rules))
     }
 
-    // ---- マシンの ID（#81） ----
-
-    /** NBT から読んだ生の `MachineId`（なければ `null`） */
-    private var rawId: String? = null
-
-    /** NBT から読んだ生の `SaveGeneration`（なければ `null`） */
-    private var rawGeneration: Long? = null
-
-    /** NBT から読んだ生の `OwnerEpoch`（なければ `null`） */
-    private var rawEpoch: Long? = null
-
-    /** 確定したマシンの ID（`claim` に通った・振った）。まだなければ `null` */
-    var identity: MachineIdentity? = null
-        private set
+    // ---- 保存の状態（#81・#1287） ----
 
     /**
-     * 書き込み中の最後の予約（#84）。完了を受け取って、それが最後の予約なら外す。書き込み中に次の予約をしたら置き換える
+     * マシンの ID・claim・書き込み中の予約・戻す世代の判断（core。#1287）。書き込みの完了・claim の確定・復元の知らせはこれに届く。
+     * 下の [identity] などは、これを見せるだけ
      */
-    var pendingSave: PendingSave? = null
-        private set
+    internal val residence: MachineResidence = MachineResidence(Host(), computer, CaseResidenceServices)
 
-    /** 今の ID（書き込み中なら最後の予約の ID、なければ [identity]。#84 の規則 7c） */
-    val currentIdentity: MachineIdentity?
-        get() = pendingSave?.identity ?: identity
+    /** 確定したマシンの ID（[MachineResidence.identity]） */
+    val identity: MachineIdentity? get() = residence.identity
+
+    /** 書き込み中の最後の予約（[MachineResidence.pendingSave]） */
+    val pendingSave: PendingSave? get() = residence.pendingSave
+
+    /** 今の ID（[MachineResidence.currentIdentity]） */
+    val currentIdentity: MachineIdentity? get() = residence.currentIdentity
 
     /** FULL でなくなったときのチャンク（#545・#84。書き込みの完了で `setUnsaved(true)` を付ける。FULL に戻っても同じもの） */
     internal var demotedChunk: LevelChunk? = null
         private set
 
-    /** 最後の `claim` の判定（テスト・#85 用。まだなら `null`） */
-    var lastClaim: ClaimResult? = null
-        private set
+    /** 最後の `claim` の判定（[MachineResidence.lastClaim]） */
+    val lastClaim: ClaimResult? get() = residence.lastClaim
 
-    /**
-     * `claim` が `owner.bin` の読みを待っている（#869。`MachineSaveStore.claimOrDefer` が待ちにした）。待つ間は [identity] も [lastClaim] も
-     * `null` のままで、索引にも入らない。取り出し（[captureAndSubmit]）・電源ボタン・復元の順番待ちへの offer はしない。
-     * 確定は [ServerMachines] の tick の始めの [onDeferredClaim]。アンロード・`setRemoved` で取り消す
-     */
-    internal var isClaimDeferred: Boolean = false
-        private set
-
-    /** サーバーで読み込まれた（[onLoad] の後。アンロード・`setRemoved` で下ろす） */
-    private var loadedOnServer = false
+    /** `claim` が `owner.bin` の読みを待っている（[MachineResidence.isClaimDeferred]。#869） */
+    internal val isClaimDeferred: Boolean get() = residence.isClaimDeferred
 
     /**
      * サーバーで [onLoad] を済ませた（ID の `claim` を通した）か。チャンクが FULL になってから `onLoad` が呼ばれるまで
      * （次の tick のブロックエンティティの処理まで）は偽（#653）
      */
-    internal val isLoadedOnServer: Boolean get() = loadedOnServer
+    internal val isLoadedOnServer: Boolean get() = residence.isEntered
 
     /** このブロックエンティティの位置（持ち主の照合に使う。`owner.bin` と同じ書き方） */
     val owner: MachineOwner?
         get() = level?.let { MachineOwner(it.dimension().location().toString(), blockPos.x, blockPos.y, blockPos.z) }
 
-    /** このケースが [id] のマシンを指しているか（確定した ID か、NBT から読んだ生の ID。掃除の問い用。#564） */
-    internal fun referencesMachine(id: UUID): Boolean = identity?.id == id || rawId == id.toString()
+    override fun referencesMachine(id: UUID): Boolean = residence.references(id)
 
     override fun onLoad() {
         super.onLoad()
-        val level = level as? ServerLevel ?: return
-        loadedOnServer = true
+        if (level !is ServerLevel) return
         ServerMachines.track(this)
-        claimIdentity()
-        // 電源が入っていたら、復元の順番待ちに入る（#85。始めるのは ServerMachines の tick）。claim が待っていれば、順番待ちの印
-        // （RUNNING の表示）だけを立て、offer は確定してから（ID のないまま offer すると冷えた起動になる。#653・#869）
-        if (computer.beginRestore() && !isClaimDeferred) ServerMachines.offerRestore(this)
+        residence.enter()
     }
 
     /**
-     * [startRestore] の用意（設定・ディスク・保存元）の最初に呼ぶ（テスト用。#808）。ゲーム内で用意を投げさせる口がないので、
-     * GameTest がここで例外を投げて、`finally` の後始末（順番待ちを抜ける・つなぎを外す）を通す。普段は `null`
+     * 復元の用意（設定・ディスク・保存元）の最初に呼ぶ（テスト用。#808）。ゲーム内で用意を投げさせる口がないので、
+     * GameTest がここで例外を投げて、[MachineResidence.startRestore] の後始末（順番待ちを抜ける・つなぎを外す）を通す。普段は `null`
      */
     internal var restorePreparationHook: Runnable? = null
 
@@ -342,91 +312,76 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
         return configOverride?.apply(config) ?: config
     }
 
-    /** 最後に [startRestore] で決めた戻す世代（テスト・#575 用。冷えた起動なら `null`。まだなら `null`） */
-    internal var lastRestoreSource: RestoreSource? = null
-        private set
+    /** 最後に決めた戻す世代（[MachineResidence.lastRestoreSource]。テスト用） */
+    internal val lastRestoreSource: RestoreSource? get() = residence.lastRestoreSource
 
     /**
-     * [startRestore] で復元を始めた回数（テスト・#708 用。メモリにだけ持ち、保存しない）。共有の [ServerMachines.Stats] は並行する
-     * ほかのテストのケースでも動くので、テストはこのケースの記録を見る
+     * 復元を始めた回数（[MachineResidence.restoreStarts]。テスト用。#708）。共有の [ServerMachines.Stats] は並行するほかのテストの
+     * ケースでも動くので、テストはこのケースの記録を見る
      */
-    internal var restoreStarts: Int = 0
-        private set
+    internal val restoreStarts: Int get() = residence.restoreStarts
 
-    /**
-     * 最後に始めた復元の知らせ（テスト・#708 用）。始めた時点で `null` に戻す。保存元がない冷えた起動・`restore()` が受け付け
-     * なかったときは、[startRestore] の中から同期で [RestoreOutcome.COLD_BOOT] が入る（#1221）。マシンを作れなかったときは
-     * `null` のまま。前の復元の遅れた知らせでは上書きしない
-     */
-    internal var lastRestoreOutcome: RestoreOutcome? = null
-        private set
+    /** 最後に始めた復元の知らせ（[MachineResidence.lastRestoreOutcome]。テスト用） */
+    internal val lastRestoreOutcome: RestoreOutcome? get() = residence.lastRestoreOutcome
 
-    /** 最後に始めた復元の知らせの、冷えた起動の理由（テスト・#1221 用。[lastRestoreOutcome] と同じ規則で記録する） */
-    internal var lastColdBootCause: ColdBootCause? = null
-        private set
+    /** 最後に始めた復元の、冷えた起動の理由（[MachineResidence.lastColdBootCause]。テスト用） */
+    internal val lastColdBootCause: ColdBootCause? get() = residence.lastColdBootCause
 
-    /**
-     * 復元の順番が来た（#85。[ServerMachines] の tick から）。順番待ちでなければ何もしない。今の ID（[currentIdentity]。
-     * 書き込み中なら予約の世代。#575）が `claim` に通っていれば、その世代から戻す（書けなかった世代なら、置き場が直下の世代に落とす。
-     * ADR 0084 の規則 9）。ID がない・新しい ID を振ってからまだ1つも書いていないなら冷えた起動にする。その ID の書き込みが残っている間は、
-     * 順番が来ない（#1273）
-     */
+    /** 復元の順番が来た（[MachineResidence.startRestore]。[ServerMachines] の tick から） */
     internal fun startRestore() {
-        val level = level as? ServerLevel ?: return
-        if (!computer.isRestorePending || isRemoved) return
-        // 用意（ディスク・設定・保存元）や ComputerCase.startRestore が投げても、表示を RUNNING・順番待ちのまま残さない（#808）。
-        // 順番待ちのままなら startRestore の前で投げたので、エラーにして順番待ちを抜ける（PoweredOn は残す）。例外はそのまま
-        // RestoreQueue に返し、場所ごとに間引いてログに出させる（#785）
-        try {
+        if (level is ServerLevel) residence.startRestore()
+    }
+
+    /** 保存の状態（[residence]）から見たケース（#1287） */
+    internal inner class Host : ResidenceHost {
+        val case: CaseBlockEntity get() = this@CaseBlockEntity
+
+        override val position: MachineOwner? get() = owner
+
+        override val isGone: Boolean get() = isRemoved
+
+        /** チャンクが FULL */
+        override val mayRun: Boolean get() = (level as? ServerLevel)?.hasChunkAt(blockPos) == true
+
+        override fun markUnsaved() {
+            ServerMachines.markChunkUnsaved(this@CaseBlockEntity)
+            // FULL でなくなったときのチャンク（#545。規則 5）。markChunkUnsaved が FULL でないチャンクにも付けるが、ここは前からの印として残す
+            demotedChunk?.let(ServerMachines::markDemotedChunkUnsaved)
+        }
+
+        override fun prepareRestore(): RestoreStarter {
             restorePreparationHook?.run()
+            val level = level as ServerLevel
             val config = machineConfig()
             val disks = prepareDisks()
             val environment = machineEnvironment(level, disks.snapshot)
             // プレイヤーはいないので、前回の言語を使う。戻したマシンの再起動・冷えた起動もこの値を引き継ぐ（#661）
             val boot = ProvisionalBoot.bootConfig(disks.bootOrder, fallbackBootDisk, bootLanguage)
-            val store = WorldMachineSaves.current
-            // 予約の世代を使う: FULL でなくなったときの取り出しは identity を進めず（規則 5）、完了を受け取る前に順番が来ることがある（#575）
-            val id = currentIdentity
-            // 新しい ID は振った直後（世代 0）だけ冷えた起動にする。その後に書いた世代があれば戻す（FULL に戻ったときなど。#575）
-            val coldStartCause = ColdBootCause.forColdStart(
-                hasStore = store != null,
-                hasIdentity = id != null,
-                newIdUnwritten = lastClaim?.isNewId == true && id?.generation == 0L,
-            )
-            val source = if (coldStartCause == null && store != null && id != null) RestoreSource(store, id.id, id.generation) else null
-            lastRestoreSource = source
-            // 知らせは保存元がなければ computer.startRestore の中から同期で届くので、記録を戻すのはその前にする（#1221）
-            lastRestoreOutcome = null
-            lastColdBootCause = null
-            val serial = ++restoreStarts
-            // 理由は知らせ（ServerMachines.recordRestoreFinished）が INFO で出すので、ここは細部だけを DEBUG に出す（#1221。1 台 1 行に保つ）
-            if (source == null) LOGGER.debug("Cold-booting the computer at {} ({}; id={}, claim={})", blockPos, coldStartCause, id, lastClaim)
-            ServerMachines.recordRestoreStart(source != null)
-            computer.startRestore(
-                ServerMachines.current,
-                MachineKey.of(level, blockPos),
-                installedForBoot,
-                true,
-                config,
-                environment,
-                boot,
-                source,
-                coldStartCause,
-                RestoreReady { machine ->
-                    wiring.attach(level, blockPos, machine, speakerAddress)
-                    logRestoreWiring(machine, source != null)
-                },
-                RestoreListener { _, outcome, cause ->
-                    noteRestoreOutcome(serial, outcome, cause)
-                    ServerMachines.recordRestoreFinished(blockPos, outcome, cause)
-                },
-            )
-        } finally {
-            if (computer.isRestorePending) computer.abandonRestore()
-            if (computer.machine == null) {
-                wiring.disconnect()
-                noticeMissingPartsOnScreens()
+            return RestoreStarter { source, coldStartCause, onReady, finished ->
+                computer.startRestore(
+                    ServerMachines.current,
+                    MachineKey.of(level, blockPos),
+                    installedForBoot,
+                    true,
+                    config,
+                    environment,
+                    boot,
+                    source,
+                    coldStartCause,
+                    onReady,
+                    finished,
+                )
             }
+        }
+
+        override fun connect(machine: Machine, fromSave: Boolean) {
+            wiring.attach(level as ServerLevel, blockPos, machine, speakerAddress)
+            logRestoreWiring(machine, fromSave)
+        }
+
+        override fun disconnect() {
+            wiring.disconnect()
+            noticeMissingPartsOnScreens()
         }
     }
 
@@ -499,211 +454,35 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
         )
     }
 
-    /**
-     * [serial] 番目に始めた復元の知らせを [lastRestoreOutcome]・[lastColdBootCause] に記録する（#708・#1221）。知らせは close の後も
-     * 届くので、最後に始めた復元（[restoreStarts]）の知らせだけを記録し、取り消した前の復元の遅れた知らせでは上書きしない。
-     * GameTest が直接呼んで確かめる
-     */
-    internal fun noteRestoreOutcome(serial: Int, outcome: RestoreOutcome, cause: ColdBootCause? = null) {
-        if (serial != restoreStarts) return
-        lastRestoreOutcome = outcome
-        lastColdBootCause = cause
-    }
+    /** [MachineResidence.noteRestoreOutcome]（GameTest が直接呼んで確かめる） */
+    internal fun noteRestoreOutcome(serial: Int, outcome: RestoreOutcome, cause: ColdBootCause? = null): Unit =
+        residence.noteRestoreOutcome(serial, outcome, cause)
+
+    /** 待っていた claim が確定した（[MachineResidence.onDeferredClaim]。GameTest が直接呼んで確かめる） */
+    internal fun onDeferredClaim(claim: Claim): Unit = residence.onDeferredClaim(claim)
 
     /**
-     * 生の値で持ち主を確かめる（ID がなければ何もしない）。NBT と違う値になったら、次の tick の始め（か停止の始め）にチャンクに印を付ける（#762）。
-     * `owner.bin` の読みが要るときは、メインスレッドで読まずに待ちにする（[isClaimDeferred]。#869）。待っていれば取り消してから出し直す
-     * （`/data merge` で生の値が変わったとき）
-     */
-    private fun claimIdentity() {
-        // 先に取り出して ID が決まっていれば（書き込み中を含む）、それを使う（置いた直後の tick に取り出したときなど）
-        if (currentIdentity != null) return
-        val store = WorldMachineSaves.current ?: return
-        val wasDeferred = isClaimDeferred
-        cancelDeferredClaim()
-        resolveClaim(store)
-        // onLoad で待ちになって順番待ちへの offer を見送った台が、待つ間の loadAdditional で出し直されてその場で決まったとき
-        // （[onDeferredClaim] は来ない）。生の値がなくなって待たなくなったときも同じ
-        if (wasDeferred && !isClaimDeferred) offerRestoreAfterClaim()
-    }
-
-    private fun resolveClaim(store: MachineSaveStore) {
-        val self = owner ?: return
-        val raw = rawId ?: return
-        // 動いている台（ID がまだない。置いた後に起動した台など）が `/data merge` で ID を得たときは、待たずに同期で確定する（これまでと同じ）。
-        // 待つと、待つ間の取り出し（アンロード・停止）が飛ばされて状態を失い、電源ボタンも効かなくなる。
-        // 復元の途中の台も同じ（マシンがある）。ADR 0084 の規則 7a の例外で、読みの要る ID ならメインスレッドで owner.bin を読み、
-        // その前に列の仕事を最大 claimWaitMillis 待つ（ID を持たずに動いている台にコマンドで ID を足したときだけ。数え口は mainOwnerReads）
-        if (computer.machine != null) {
-            applyClaim(store.claim(raw, rawGeneration ?: 0, rawEpoch ?: 0, self), raw)
-            return
-        }
-        val claim = store.claimOrDefer(raw, rawGeneration ?: 0, rawEpoch ?: 0, self, this)
-        if (claim == null) {
-            isClaimDeferred = true
-            // ID のないまま復元の順番待ちに入っていた台は、順番を外す（ID のないまま順番が来ると、冷えた起動になる）。
-            // 順番待ちの印（RUNNING の表示）は残し、確定したら [onDeferredClaim] が入れ直す
-            ServerMachines.cancelRestore(this)
-            return
-        }
-        applyClaim(claim, raw)
-    }
-
-    /** 待っていた claim が決まった後に、電源が入っていてチャンクが FULL なら、復元の順番待ちに入れる（FULL でなければ、FULL に戻ったときに入る） */
-    private fun offerRestoreAfterClaim() {
-        val level = level as? ServerLevel ?: return
-        if (isRemoved || !loadedOnServer) return
-        if (level.hasChunkAt(blockPos) && computer.beginRestore()) ServerMachines.offerRestore(this)
-    }
-
-    private fun applyClaim(claim: Claim, raw: String?) {
-        lastClaim = claim.result
-        identity = claim.identity
-        val id = claim.identity
-        if (id == null || id.id.toString() != raw || id.generation != rawGeneration || id.epoch != rawEpoch) ServerMachines.markChangedLater(this)
-    }
-
-    /**
-     * 待っていた claim が確定した（#869。[ServerMachines] の tick の始めに、`MachineSaveStore.pollDeferredClaims` から）。置き場はもう索引に
-     * 入れているので、待ちでなくなった・消えた・読み込まれていない台なら、索引から外して捨てる。受け取ったら、電源が入っていて
-     * チャンクが FULL なら、復元の順番待ちに入れる（[onLoad] で待たせた分。FULL でなければ、FULL に戻ったときに入る）
-     */
-    internal fun onDeferredClaim(claim: Claim) {
-        val self = owner
-        if (!isClaimDeferred || isRemoved || !loadedOnServer || currentIdentity != null) {
-            val id = claim.identity
-            if (id != null && self != null) WorldMachineSaves.current?.index?.removeIfOwner(id.id, self)
-            LOGGER.debug("Dropping a deferred claim of a case at {} that is no longer waiting ({})", blockPos, claim)
-            return
-        }
-        isClaimDeferred = false
-        applyClaim(claim, rawId)
-        offerRestoreAfterClaim()
-    }
-
-    /** 待っている claim を取り消す（#869。アンロード・`setRemoved`・出し直し） */
-    private fun cancelDeferredClaim() {
-        if (!isClaimDeferred) return
-        isClaimDeferred = false
-        WorldMachineSaves.current?.cancelDeferredClaim(this)
-    }
-
-    /** 索引から外す（自分を指しているときだけ。書き込み中なら予約の ID） */
-    private fun leaveIndex() {
-        if (!loadedOnServer) return
-        loadedOnServer = false
-        val id = currentIdentity ?: return
-        val self = owner ?: return
-        WorldMachineSaves.current?.index?.removeIfOwner(id.id, self)
-    }
-
-    /**
-     * 動いているマシンの写しを取り、世代のファイルの書き込みを予約して書き込みのスレッドに回す（#81・#84）。マシンがない・取り出し済み・
-     * [policy] が [CapturePolicy.SKIP_IF_TRANSIENT] で TRANSIENT か init が保存できない（#1274）・復元の途中（終わりの知らせが返るまで）・冷えた起動待ち・CRASHED の台（#698）なら何もせず `null`（#589）。CRASHED の台の電源を切るのは呼び手（[ServerMachines] のアンロード・停止の経路）。ID がなければ置き場が振る（`owner.bin` も書き込みのスレッドで書く）。
-     * 今の ID（[currentIdentity]）があれば、置き場の今の基準からの差分の世代にする（#83。基準が使えなければ全体を取り直す）。
-     * [identity] は変えない（完了か [adoptPendingSave] で進む）。取り出しの時間は [ServerMachines.Stats] に数える（負荷試験用。#553）
+     * 動いているマシンの写しを取って書き込みに回す（[MachineResidence.captureAndSubmitAttempt]）。取り出さなければ `null`（#589）。
+     * CRASHED の台の電源を切るのは呼び手（[ServerMachines] のアンロード・停止の経路。#698）
      *
      * @return 予約した書き込み（[PendingSave.writes] が書き込みの回数の見積もり）
      */
     internal fun captureAndSubmit(policy: CapturePolicy): PendingSave? = captureAndSubmitAttempt(policy).valueOrNull
 
-    /**
-     * [captureAndSubmit] と同じで、取り出さなかった理由を分けて返す（#1098。自動保存が使う）。[CaptureAttempt.Transient] は
-     * [CapturePolicy.SKIP_IF_TRANSIENT] でカーネルの判定が TRANSIENT だったときだけ。claim の待ち（#869）・置き場がない・
-     * 持ち主がない・init が保存できない（#1274）は、待っても（この周期の中では）写せないので [CaptureAttempt.Declined]。
-     * 自動保存では、総量か空きの上限で断られると分かっている台も、写さずに [CaptureAttempt.Declined]（#1285。アンロードと停止は、
-     * 写して書き込みのスレッドの判定に任せる）
-     */
-    internal fun captureAndSubmitAttempt(policy: CapturePolicy): CaptureAttempt<PendingSave> {
-        // claim が待っている台は取り出さない（取り出すと置き場が新しい ID を振り、元の ID の状態を失う。#869）
-        if (isClaimDeferred) return CaptureAttempt.Declined
-        val store = WorldMachineSaves.current ?: return CaptureAttempt.Declined
-        val self = owner ?: return CaptureAttempt.Declined
-        if (policy == CapturePolicy.SKIP_IF_TRANSIENT) {
-            val machine = computer.machine ?: return CaptureAttempt.Declined
-            store.refusalFor(machine.fairShareGroup)?.let {
-                machine.noteSaveRefused(it)
-                return CaptureAttempt.Declined
-            }
-        }
-        val capturer = computer.capturer(policy, ServerMachines.saveConfig.fullSaveRule)
-        return store.captureAndSubmitAttempt(currentIdentity, self, capturer, this).map { submitted ->
-            pendingSave = submitted.pending
-            ServerMachines.recordSubmit(submitted)
-            submitted.pending
-        }
-    }
+    /** [captureAndSubmit] と同じで、取り出さなかった理由を分けて返す（#1098。自動保存が使う） */
+    internal fun captureAndSubmitAttempt(policy: CapturePolicy): CaptureAttempt<PendingSave> = residence.captureAndSubmitAttempt(policy)
 
-    /**
-     * 書き込みの完了を受け取る（#84。[ServerMachines] がメインスレッドで呼ぶ）。書けた世代を採るかは [adoptsCompletion] で決める。
-     * 書けなければ NBT は変えない（前の世代のまま）。最後の予約の完了なら [pendingSave] を外す。
-     * 総量か空きの上限で断られたなら（#1285）、理由を台のコンソールに出す（サーバーのログは、置き場が持ち主・ディスクごとにまとめて出す）
-     *
-     * @return [identity] を進めた（呼び出し側が `setChanged` する）
-     */
-    internal fun onSaveCompleted(completion: SaveCompletion): Boolean {
-        var adopted = false
-        val result = completion.result
-        if (result != null) {
-            if (adoptsCompletion(identity, currentIdentity, result.identity)) {
-                identity = result.identity
-                adopted = true
-            }
-        } else if (completion.refusal == null) {
-            LOGGER.warn(
-                "Failed to save the computer at {} as {} (keeping the previous generation)", blockPos, completion.pending.identity, completion.error,
-            )
-        }
-        if (result != null || completion.refusal != null) computer.machine?.noteSaveRefused(completion.refusal)
-        if (pendingSave === completion.pending) pendingSave = null
-        return adopted
-    }
+    /** アンロード: 書き込み中の予約の世代を NBT に載せる（[MachineResidence.adoptPendingSave]。#84 の規則 4）。採ったら `true` */
+    internal fun adoptPendingSave(): Boolean = residence.adoptPendingSave()
 
-    /**
-     * アンロード（#84 の規則 4）: 書き込み中の予約の世代を、終わる前に NBT に載せる（続く `ChunkMap.save` が書く）。
-     * 予約がなければ何もしない
-     *
-     * @return 採った
-     */
-    internal fun adoptPendingSave(): Boolean {
-        val pending = pendingSave ?: return false
-        if (identity == pending.identity) return false
-        identity = pending.identity
-        return true
-    }
+    /** 自動保存の書き込みの回数の見積もり（[MachineResidence.plannedWrites]。#585） */
+    internal val plannedWrites: Int get() = residence.plannedWrites
 
-    /**
-     * 自動保存の書き込みの回数の見積もり（今の ID があって `owner.bin` も書いてあれば 1。ID を振る台と、claim が受け入れた・振った ID で
-     * `owner.bin` をまだ書いていない台は、最初の [submit][pro.ikili.kibicomputers.core.persist.MachineSaveStore.submit] が `owner.bin` も書くので 2。#585）
-     */
-    internal val plannedWrites: Int
-        get() {
-            val id = currentIdentity ?: return 2
-            return if (WorldMachineSaves.current?.hasUnwrittenOwner(id.id) == true) 2 else 1
-        }
+    /** プレイヤーの破壊・爆発: このマシンの保存データのディレクトリを消す（[MachineResidence.deleteSaves]） */
+    internal fun deleteSaves(): Unit = residence.deleteSaves()
 
-    /**
-     * プレイヤーの破壊・爆発: このマシンの保存データのディレクトリを消す（ほかの経路で消えたブロックのディレクトリは残る）。
-     * 書き込み中なら予約の ID を消す（消すのは書き込みの列の仕事で、書き込みの後に走る。#84 の規則 7）。
-     * claim が `owner.bin` の読みを待っている間（#869）は、待ちを「確定したら、自分の ID なら消す」待ちに変える（#1223）。生の ID だけでは
-     * 運んだ先や写しのものかもしれないので、その場では消さない。待ちの印を下ろすので、後の `setRemoved` は待ちを取り消さない
-     */
-    internal fun deleteSaves() {
-        val store = WorldMachineSaves.current ?: return
-        val id = currentIdentity
-        if (id != null) {
-            store.delete(id.id)
-        } else if (isClaimDeferred) {
-            isClaimDeferred = false
-            store.deleteWhenClaimed(this)
-        }
-    }
-
-    /** 新しい走りを始める直前（#1284）: 前の走りの世代を消す仕事を入れる（ID・置き場がなければ何もない） */
-    private fun discardPreviousRun() {
-        val store = WorldMachineSaves.current ?: return
-        store.beginNewRun(currentIdentity ?: return, owner ?: return)
-    }
+    /** 新しい走りを始める直前（#1284。[computer] から）。[residence] は [computer] の後に作るので、参照を直に渡さない */
+    private fun discardPreviousRun(): Unit = residence.discardPreviousRun()
 
     /**
      * 電源ボタン。サーバーでだけ働く。電力の有無（#128）は、今は常にあるとして扱う。
@@ -816,8 +595,7 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
 
     override fun onChunkUnloaded() {
         super.onChunkUnloaded()
-        cancelDeferredClaim()
-        leaveIndex()
+        residence.leave()
         ServerMachines.untrack(this)
         ServerMachines.cancelRestore(this)
         computer.chunkUnloaded()
@@ -838,8 +616,7 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
 
     override fun setRemoved() {
         super.setRemoved()
-        cancelDeferredClaim()
-        leaveIndex()
+        residence.leave()
         ServerMachines.untrack(this)
         ServerMachines.cancelRestore(this)
         computer.removed()
@@ -854,16 +631,10 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
         bootLanguage?.let { tag.putString(BOOT_LANGUAGE_TAG, it) }
         savePlayerAccess(tag)
         // 参照を書くだけ（チャンクの保存のほかに /data get block・/clone・ピックブロックからも呼ばれる。印は ChunkDataEvent.Save で付ける）
-        val id = identity
-        if (id != null) {
-            tag.putString(MACHINE_ID_TAG, id.id.toString())
-            tag.putLong(SAVE_GENERATION_TAG, id.generation)
-            tag.putLong(OWNER_EPOCH_TAG, id.epoch)
-        } else {
-            rawId?.let { tag.putString(MACHINE_ID_TAG, it) }
-            rawGeneration?.let { tag.putLong(SAVE_GENERATION_TAG, it) }
-            rawEpoch?.let { tag.putLong(OWNER_EPOCH_TAG, it) }
-        }
+        val reference = residence.saved
+        reference.id?.let { tag.putString(MACHINE_ID_TAG, it) }
+        reference.generation?.let { tag.putLong(SAVE_GENERATION_TAG, it) }
+        reference.epoch?.let { tag.putLong(OWNER_EPOCH_TAG, it) }
     }
 
     override fun loadAdditional(tag: CompoundTag, registries: HolderLookup.Provider) {
@@ -882,19 +653,8 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
         val id = if (tag.contains(MACHINE_ID_TAG, Tag.TAG_STRING.toInt())) tag.getString(MACHINE_ID_TAG) else null
         val generation = if (tag.contains(SAVE_GENERATION_TAG, Tag.TAG_LONG.toInt())) tag.getLong(SAVE_GENERATION_TAG) else null
         val epoch = if (tag.contains(OWNER_EPOCH_TAG, Tag.TAG_LONG.toInt())) tag.getLong(OWNER_EPOCH_TAG) else null
-        val confirmed = identity
-        if (confirmed != null) {
-            // 確定した ID は変えない（/data merge で claim を飛ばせるため）。次の saveAdditional が確定した値で上書きする
-            if (id != null && (id != confirmed.id.toString() || generation != confirmed.generation || epoch != confirmed.epoch)) {
-                LOGGER.debug("Ignoring machine id change at {} ({} -> {}, {}, {})", blockPos, confirmed, id, generation, epoch)
-            }
-            return
-        }
-        rawId = id
-        rawGeneration = generation
-        rawEpoch = epoch
-        // 読み込み済みで ID がまだなかった（/data merge で ID を足したときなど）: その場で確かめる
-        if (loadedOnServer) claimIdentity()
+        // 読み込み済みで ID がまだなければ（/data merge で ID を足したときなど）、その場で確かめる
+        residence.load(SavedReference(id, generation, epoch))
     }
 
     // 持ち主がいなければ書かない。期限切れの保留は書く前に捨てる（値が減るだけなので setChanged は要らない）
