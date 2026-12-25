@@ -67,19 +67,20 @@ public class DiskSpaceGuard @JvmOverloads constructor(private val probe: DiskSpa
 
     /** 空きを測って [isLow] を直す。変わったらログに出す */
     public fun measure() {
+        var failure: Exception? = null
         val space = try {
             probe.measure()?.takeIf { it.totalBytes > 0 && it.usableBytes >= 0 }
-        } catch (e: IOException) {
-            unknown(e)
-            null
-        } catch (e: RuntimeException) {
-            unknown(e)
+        } catch (e: Exception) {
+            // IOException のほか、SecurityException など
+            failure = e
             null
         }
         val was = isLow
         if (space == null) {
-            unknown(null)
             isLow = false
+            if (failureLogged.compareAndSet(false, true)) {
+                LOG.log(System.Logger.Level.WARNING, "Cannot measure the free space of the world's disk; computer saves are not limited by it", failure)
+            }
             return
         }
         val floor = floorOf(space.totalBytes)
@@ -91,12 +92,6 @@ public class DiskSpaceGuard @JvmOverloads constructor(private val probe: DiskSpa
             LOG.log(System.Logger.Level.WARNING, "The disk of the world is almost full ($free); refusing new computer saves and disk growth")
         } else {
             LOG.log(System.Logger.Level.INFO, "The disk of the world has room again ($free); computers are saved again")
-        }
-    }
-
-    private fun unknown(cause: Exception?) {
-        if (failureLogged.compareAndSet(false, true)) {
-            LOG.log(System.Logger.Level.WARNING, "Cannot measure the free space of the world's disk; computer saves are not limited by it", cause)
         }
     }
 

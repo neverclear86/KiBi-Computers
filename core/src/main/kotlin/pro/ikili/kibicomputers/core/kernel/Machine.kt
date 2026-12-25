@@ -2228,15 +2228,9 @@ public class Machine private constructor(
     private fun checkModuleRoomLocked(program: Program) {
         val module = program.savedModule ?: return
         if (module.countedBytes == 0L) return
-        val seen = HashSet<String>()
-        var total = module.countedBytes
-        for (rt in runtimes.values) {
-            if (rt.process.state.isTerminal) continue
-            val other = rt.program.savedModule ?: continue
-            if (other.hex == module.hex) return
-            if (other.countedBytes > 0 && seen.add(other.hex)) total += other.countedBytes
-        }
-        if (total > MachineLimits.MAX_LIVE_MODULE_BYTES) {
+        val live = runtimes.values.filter { !it.process.state.isTerminal }.mapNotNull { it.program.savedModule }.distinctBy { it.hex }
+        if (live.any { it.hex == module.hex }) return
+        if (live.sumOf { it.countedBytes } + module.countedBytes > MachineLimits.MAX_LIVE_MODULE_BYTES) {
             fsError(Errno.AGAIN, "動いているプログラムの元のバイト列の合計が上限（${MachineLimits.MAX_LIVE_MODULE_BYTES} バイト）")
         }
     }

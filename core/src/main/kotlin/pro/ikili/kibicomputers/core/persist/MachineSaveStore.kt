@@ -49,8 +49,8 @@ internal var openRootEntries: (Path) -> DirectoryStream<Path> = { Files.newDirec
  * 差分の世代（#83、ADR 0083）: 全体の世代を書けたら（完了を受け取ったら）、それを今の基準として覚える（メモリだけ。再起動の後の最初の保存は全体）。
  * 差分の世代は今の基準を指す（[deltaBaseFor] → 取り出し → [submit]。まとめたものが [captureAndSubmit]）。
  *
- * モジュールと総量（#1285。今の決まりは `docs/design/persistence.md`）: 世代が指すモジュールは、世代のファイルより先に [modules] に書き、指す世代が
- * なくなったら消す。持ち主ごとの総量（[maxSavedBytesPerOwner]）かディスクの空き（[space]）の上限に当たる世代は書かない（[SaveRefusal]。
+ * モジュールと総量（#1285。今の決まりは `docs/design/persistence.md`）: 世代が指すモジュールは、世代のファイルより先に `modules` に書き、指す世代が
+ * なくなったら消す。1 人の持ち主の総量（[maxSavedBytesPerOwner]）かディスクの空き（[space]）の上限に当たる世代は書かない（[SaveRefusal]。
  * 前の世代は残る）。数えるのは [SaveLedger]。
  *
  * 書き込みのスレッド（#84、ADR 0084）: 世代の符号化（圧縮を含む）と書き込み、`owner.bin`、古い世代の掃除、
@@ -89,7 +89,7 @@ public class MachineSaveStore @JvmOverloads constructor(
     claimWaitMillis: Long = MachineSaveConfig.DEFAULT_WRITER_FLUSH_MILLIS,
     prefetchOwners: Boolean = false,
     private val sideOwnerReads: Boolean = false,
-    private val modules: ModuleStore = ModuleStore.NONE,
+    modules: ModuleStore = ModuleStore.NONE,
     private val space: DiskSpaceGuard = DiskSpaceGuard.UNLIMITED,
 ) {
     /** 書き込み待ちの写しの見積もりの合計の上限（バイト。GameTest が差し替える） */
@@ -1536,8 +1536,8 @@ public class MachineSaveStore @JvmOverloads constructor(
         return null
     }
 
-    /** [group] の台の保存データの合計（バイト。このサーバーで書いた台の分。どのスレッドから読んでもよい。数え口） */
-    public fun savedBytesOf(group: FairShareGroup): Long = ledger.bytesOf(group)
+    /** [group] の台の保存データの合計（バイト。このサーバーで書いた台の分。テスト用） */
+    internal fun savedBytesOf(group: FairShareGroup): Long = ledger.bytesOf(group)
 
     /**
      * 書き込みのスレッドで、このサーバーで初めて書く台の、前のサーバーが残した世代を台帳に載せる（#1285。起動のときに全部の台は読まない）。
