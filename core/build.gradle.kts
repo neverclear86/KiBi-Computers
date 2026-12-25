@@ -254,9 +254,6 @@ fun Test.coreTestDefaults(classFilter: (FileTreeElement) -> Boolean = { true }) 
     inputs.dir(layout.projectDirectory.dir("src/main/wit")).withPathSensitivity(PathSensitivity.RELATIVE).withPropertyName("witSources")
     // 基本 OS の設計書（#1181）の数と名前をコードと突き合わせる DesignDocTest が読むファイル。同じ理由で入力に宣言する
     inputs.dir(rootProject.layout.projectDirectory.dir("docs/design")).withPathSensitivity(PathSensitivity.RELATIVE).withPropertyName("designDocs")
-    // テストの書き方の検査（#1376。TestOrderRulesTest）が読む接続層の GameTest のソース。同じ理由で入力に宣言する
-    inputs.files(fileTree(rootProject.layout.projectDirectory) { include("platform-*/src/**/*.kt", "platform-*/src/**/*.java") })
-        .withPathSensitivity(PathSensitivity.RELATIVE).withPropertyName("platformSources")
     // wasi-testsuite（上の wasiTestsuite。#1202）。タスクの出力を入力にするので、取得と展開もこのタスクの前に走る
     inputs.dir(wasiTestsuite.flatMap { it.outputDir }).withPathSensitivity(PathSensitivity.RELATIVE).withPropertyName("wasiTestsuite")
     systemProperty("kibi.test.wasiTestsuiteDir", wasiTestsuiteDir)
@@ -311,9 +308,22 @@ val testSerial = tasks.register<Test>("testSerial") {
     }
 }
 
+// テストの書き方の検査（#1376）のクラス。直列の組ではないので :core:test だけが回す。名前を変えたら下の check で落ちる
+val testOrderRulesClass = "pro.ikili.kibicomputers.core.testing.TestOrderRulesTest"
+check(file("src/test/kotlin/${testOrderRulesClass.replace('.', '/')}.kt").isFile) { "検査のクラスがない: $testOrderRulesClass" }
+
 tasks.test {
     val testTask = this
     coreTestDefaults { testTask.cliTestPatterns().isNotEmpty() || !isSerialClass(it) }
+    // TestOrderRulesTest が読む接続層の GameTest のソース（検査の側の選び方と同じ形にする）。入力に宣言しないと、GameTest だけの
+    // 変更では検査が走らない。製品のコードの変更や、検査を回さない組では core のテストを回し直さないように、ここに絞る
+    if (testShard?.let { (k, n) -> shardOfClass(testOrderRulesClass, n) == k - 1 } != false) {
+        inputs.files(
+            fileTree(rootProject.layout.projectDirectory) {
+                for (ext in listOf("kt", "java")) include("platform-*/src/**/gametest/**/*.$ext", "platform-*/src/**/*GameTest*.$ext")
+            },
+        ).withPathSensitivity(PathSensitivity.RELATIVE).withPropertyName("gameTestSources")
+    }
     maxParallelForks = testForks
     finalizedBy(testSerial)
 }

@@ -7,7 +7,7 @@ import java.io.File
 
 /**
  * 順と時間に頼るテストの書き方（#1376。`docs/design/verification.md`）のうち、ソースから見分けられる形が増えたら落とす。
- * 読むのは core のテストと、接続層の GameTest のソース。
+ * 読むのは core のテストと、接続層の GameTest のソース（`gametest/` の下か、名前に `GameTest` を含むファイル）。
  *
  * - `Collections.synchronized*`（形 C）: 反復は呼ぶ側が同期しないと守られない。どうしても要るときは、直前の行に
  *   `// 順の検査の例外: <理由>` を書く
@@ -148,10 +148,11 @@ class TestOrderRulesTest {
 
     private val coreTests: List<File> by lazy { kotlinAndJava(File("src/test")).sortedBy { it.path }.toList() }
 
+    // 選び方は、core/build.gradle.kts の入力（gameTestSources）と同じ形にする（入力にないファイルを読むと、変えても検査が走らない）
     private val gameTests: List<File> by lazy {
         File("..").listFiles { f -> f.isDirectory && f.name.startsWith("platform-") }.orEmpty()
             .flatMap { kotlinAndJava(File(it, "src")).toList() }
-            .filter { it.parentFile.name == "gametest" || "GameTestHelper" in it.readText() }
+            .filter { "/gametest/" in it.invariantSeparatorsPath || "GameTest" in it.name }
             .sortedBy { it.path }
     }
 
