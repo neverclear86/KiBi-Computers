@@ -27,6 +27,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.ImageFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
+import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import pro.ikili.kibicomputers.core.persist.FullSaveRule
 import pro.ikili.kibicomputers.core.persist.MachineIdIndex
@@ -465,6 +466,40 @@ class StandardOsRestoreTest {
                 h.scheduler.tick()
                 Thread.sleep(1)
                 host.text() == "left over\r\n"
+            }
+        }
+    }
+
+    @Test
+    fun `保存したときにTTYが満杯で書き込みを待つプロセスは、戻ると起きて書き終える`() = timeout(limit) {
+        // #1286: 配る印を付け直さないと、戻した台の TTY は空かず、WRITABLE を待つ書き手は起きない
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            val (m, before, pid) = start(h, "cat")
+            val filler = "z".repeat(MachineLimits.CONSOLE_OUTPUT_BYTES)
+            m.lock.withLockValue {
+                val bytes = filler.toByteArray()
+                m.consoleTtyLocked().write(bytes, 0, bytes.size, m.wakeSink)
+                assertEquals(bytes.size, m.consoleTtyLocked().outputAvailable)
+            }
+            // tick を回さないので、TTY は空かない。cat は読んだ行を書こうとして待つ
+            m.offerConsoleInput("x\n".toByteArray())
+            eventuallyDescribe(60_000, { "書き込みを待たない: ${m.describeProcesses()}" }) {
+                Thread.sleep(1)
+                m.lock.withLockValue { m.kernel.processes[pid]!!.wait?.any { it.condition == WaitCondition.WRITABLE } == true && m.isAtWaitPoint }
+            }
+            val captured = requireNotNull(states.capture(m)) { "待っている間は保存できる" }
+            val saved = store.write(store.assignNewId(owner)!!, owner, captured.source).identity
+            states.written(saved, captured)
+            assertEquals("", before.text())
+            m.close()
+            val (_, host) = restore(h, store, saved)
+            // 満杯にした分、入力のエコー、cat が書いた行
+            val expected = filler + "x\r\nx\r\n"
+            eventuallyDescribe(60_000, { "書き終えない: ${host.text().length} 文字（期待 ${expected.length}）" }) {
+                h.scheduler.tick()
+                Thread.sleep(1)
+                host.text() == expected
             }
         }
     }

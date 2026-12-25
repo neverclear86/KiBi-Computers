@@ -102,7 +102,8 @@ internal class SwapReport(
  * 1 回の入れ替え: quiesce → 待つものがなくなるまで待つ → 写し → 古い台を画面から切る → 置き場へ書く → 閉じる → 新しい台へ戻す →
  * 保存した台と戻した台の状態の突き合わせ（[SavedStateComparison]）。書く世代は、
  * 「全体を書いて続ける → 差分を書いて入れ替える → 全体を書いて入れ替える」を繰り返す（戻した直後のプロセスには差分の基準がないので、
- * 差分は、同じ台で全体を書いた後にだけ試せる）。
+ * 差分は、同じ台で全体を書いた後にだけ試せる）。必ず入れ替える止め（kill・入力の直後）が「全体を書いて続ける」の番に来たら、
+ * 止めたまま続けて差分を書いて入れ替える。このため、入れ替えはどの止め方でも差分・全体が交互になる。
  *
  * 使う側は、[start] の後にプロセスを動かし、`tick()` を回すのと同じスレッドで、その前に [poll] を呼び、返った台を使う。
  * 写してから切るまでの間に `tick()` が挟まらないので、写しに入った出力を古い台が画面に出すことはない。
@@ -129,8 +130,14 @@ internal class MachineSwapper(
         }
     }
 
-    /** 止めた台と、その理由。[mustSwap] なら、続けずに必ず入れ替える。[killed] は、プロセスが kill で終わった直後 */
-    private class Stop(val handle: QuiesceHandle, val reason: String, val mustSwap: Boolean, val killed: Boolean = false)
+    /**
+     * 止めた台と、その理由。[mustSwap] なら、続けずに必ず入れ替える。[killed] は、プロセスが kill で終わった直後。
+     * [input] は、入力（Ctrl+C を含む）を渡した直後
+     */
+    private class Stop(val handle: QuiesceHandle, val reason: String, val mustSwap: Boolean, val killed: Boolean = false, val input: Boolean = false)
+
+    /** 書いた世代と、その元の台の表 */
+    private class Saved(val identity: MachineIdentity, val states: SavedStateComparison)
 
     private val store = MachineSaveStore(dir, MachineIdIndex(), "test")
     private val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
@@ -161,6 +168,10 @@ internal class MachineSwapper(
 
     /** kill で終わった直後に入れ替えた回数 */
     var killSwaps = 0
+        private set
+
+    /** 入力（Ctrl+C を含む）を渡した直後に入れ替えた回数。見送った分は、直後でなくなるので数えない */
+    var inputSwaps = 0
         private set
 
     /** 復元の知らせ（`restored`）を受けるキューがあった入れ替えの回数（会話的なシェルが行を描き直す） */
@@ -203,13 +214,17 @@ internal class MachineSwapper(
     }
 
     @Synchronized
-    private fun stopAt(m: Machine, reason: String, killed: Boolean = false) {
-        if (!counting || m !== machine || m.isQuiesced) return
-        stop = Stop(m.quiesce(), reason, mustSwap = true, killed)
+    private fun stopAt(m: Machine, reason: String, killed: Boolean = false, input: Boolean = false) {
+        if (!counting || m !== machine) return
+        val pending = stop
+        // step の番号で止めた直後（stepped はカーネルロックを取らないので、呼ぶ側の確かめの後でも止まりうる）なら、
+        // その止めを、必ず入れ替える止めに変える。止めがないのに止まっているのは復元の間
+        if (pending == null && m.isQuiesced) return
+        stop = Stop(pending?.handle ?: m.quiesce(), reason, mustSwap = true, killed || pending?.killed == true, input || pending?.input == true)
     }
 
     /** 今の台を止めて、次の [poll] で必ず入れ替える。この後に渡した入力で起きたプロセスは、入れ替えるまで 1 歩も進まない */
-    fun stopNow(reason: String) = stopAt(machine, reason)
+    fun stopNow(reason: String) = stopAt(machine, reason, input = true)
 
     private fun resume(stop: Stop, stepsToNext: Int) {
         synchronized(this) {
@@ -224,7 +239,40 @@ internal class MachineSwapper(
     fun poll(): Machine {
         val stop = synchronized(this) { stop } ?: return machine
         val m = machine
-        val save = if (stop.mustSwap && nextSave == Save.FULL_AND_CONTINUE) Save.FULL_AND_SWAP else nextSave
+        var save = nextSave
+        var saved = write(m, stop, save) ?: return m
+        if (save == Save.FULL_AND_CONTINUE) {
+            if (!stop.mustSwap) {
+                resume(stop, nextInterval())
+                return m
+            }
+            // 今書いた全体を基準に、止めたまま差分を書いて入れ替える（この止めで差分の世代から戻す）
+            save = Save.DELTA_AND_SWAP
+            saved = write(m, stop, save) ?: return m
+        }
+        m.close()
+        eventually(60_000, "閉じた台のスレッドが終わらない") { m.awaitTermination(1_000) }
+        relay = Relay()
+        val restored = newMachine(relay)
+        synchronized(this) {
+            // 戻し終わるまでは、復元の quiesce で step が進まない
+            machine = restored
+            this.stop = null
+            target = steps + nextInterval()
+            if (save == Save.DELTA_AND_SWAP) deltaSwaps++ else fullSwaps++
+        }
+        if (plan.throughHostWaits) restore(restored, saved.identity) else saved.states.restoring(h, saved.identity) { restore(restored, saved.identity) }
+        if (stop.killed) killSwaps++
+        if (stop.input) inputSwaps++
+        if (restored.restoredEventQueues > 0) redraws++
+        return restored
+    }
+
+    /**
+     * 止めている [m] の写しを [save] の形で置き場へ書き、書いたものを返す。入れ替える形なら、古い台を画面から切る。
+     * この位置では写せないときは、続けて次の step で取り直すことにして `null`
+     */
+    private fun write(m: Machine, stop: Stop, save: Save): Saved? {
         val swapping = save != Save.FULL_AND_CONTINUE
         val base = if (save == Save.DELTA_AND_SWAP) checkNotNull(store.deltaBaseFor(identity!!, owner)) { "全体を書いた後なのに基準がない" } else null
         // 比べる表は、1 回ごとに捨てる（全プロセスのメモリの写しを持つので）
@@ -245,7 +293,7 @@ internal class MachineSwapper(
         postpone?.let {
             postponed.merge(it, 1, Int::plus)
             resume(stop, stepsToNext = 1)
-            return m
+            return null
         }
         val copy = captured!!
         if (swapping && plan.sabotage != SwapPlan.Sabotage.KEEP_OLD_SCREEN) relay.connected = false
@@ -259,25 +307,7 @@ internal class MachineSwapper(
             Save.DELTA_AND_SWAP -> Save.FULL_AND_SWAP
             Save.FULL_AND_SWAP -> Save.FULL_AND_CONTINUE
         }
-        if (!swapping) {
-            resume(stop, nextInterval())
-            return m
-        }
-        m.close()
-        eventually(60_000, "閉じた台のスレッドが終わらない") { m.awaitTermination(1_000) }
-        relay = Relay()
-        val restored = newMachine(relay)
-        synchronized(this) {
-            // 戻し終わるまでは、復元の quiesce で step が進まない
-            machine = restored
-            this.stop = null
-            target = steps + nextInterval()
-            if (save == Save.DELTA_AND_SWAP) deltaSwaps++ else fullSwaps++
-        }
-        if (plan.throughHostWaits) restore(restored, written.identity) else states.restoring(h, written.identity) { restore(restored, written.identity) }
-        if (stop.killed) killSwaps++
-        if (restored.restoredEventQueues > 0) redraws++
-        return restored
+        return Saved(written.identity, states)
     }
 
     /**

@@ -29,7 +29,7 @@ class ShellSwapTest {
 
     /**
      * [script] を `sh -c` で、入れ替えずに 1 回と、入れ替えながら流して、画面の全文と終了コードを比べる。
-     * [minSwaps] は、入れ替えの回数の下限（空振りを落とす）
+     * [minSwaps] は、入れ替えの回数の下限（空振りを落とす。全体と差分の両方の世代から戻したことも確かめる）。[verify] は台本ごとの追加の確かめ
      */
     private fun check(
         name: String,
@@ -41,7 +41,7 @@ class ShellSwapTest {
         commands: List<String> = emptyList(),
         tmpfs: Boolean = false,
         freshPrograms: Int = 0,
-        verify: (MachineSwapper) -> Unit = { assertTrue(it.deltaSwaps >= 1 && it.fullSwaps >= 1, "全体と差分の両方から戻していない: ${it.deltaSwaps}・${it.fullSwaps}") },
+        verify: (MachineSwapper) -> Unit = {},
     ) = rounds(name) { report, store, seed ->
         fun run(plan: SwapPlan?) =
             ShellFixture.run(listOf("-c", script.trimIndent()), swapping = ShellFixture.Swapping(plan, store, report, fuelPerTick, commands, tmpfs, freshPrograms))
@@ -50,11 +50,16 @@ class ShellSwapTest {
         assertEquals(expected.raw, actual.raw, "画面")
         assertEquals(expected.exitCode, actual.exitCode, "終了コード")
         assertEnough(actual, minSwaps)
+        assertBothGenerations(actual)
         verify(actual.swapper!!)
     }
 
     private fun assertEnough(result: ShellFixture.Result, minSwaps: Int) =
         assertTrue(result.swapper!!.swaps >= minSwaps, "入れ替えが ${result.swapper.swaps} 回しかない（下限 $minSwaps）")
+
+    private fun assertBothGenerations(result: ShellFixture.Result) = result.swapper!!.let {
+        assertTrue(it.deltaSwaps >= 1 && it.fullSwaps >= 1, "全体と差分の両方から戻していない: 差分 ${it.deltaSwaps}・全体 ${it.fullSwaps}")
+    }
 
     private fun rounds(name: String, body: (SwapReport, Path, Long) -> Unit) = repeat(rounds) { round ->
         val seed = firstSeed + round
@@ -179,10 +184,9 @@ class ShellSwapTest {
         minSwaps = 2,
         plan = { SwapPlan(it, 3..3, maxSwaps = 4, throughHostWaits = true) },
         freshPrograms = 8,
-        verify = {},
     )
 
-    /** [typing] を会話的なシェルに打つ。画面は、復元の後の描き直しの分だけを除いて比べる */
+    /** [typing] を会話的なシェルに打つ。画面は、復元の後の描き直しの分だけを除いて比べる。[Typed.swap] の入力の直後は、すべて入れ替える */
     private fun converse(name: String, typing: List<Typed>, minSwaps: Int, plan: (Long) -> SwapPlan) = rounds(name) { report, store, seed ->
         fun run(plan: SwapPlan?) = ShellFixture.run(emptyList(), swapping = ShellFixture.Swapping(plan, store, report, typing = typing))
         val expected = run(null)
@@ -195,6 +199,8 @@ class ShellSwapTest {
         assertTrue(rows.size - joined.size <= actual.swapper!!.redraws, "描き直しが、戻した回数（${actual.swapper.redraws}）より多い:\n${rows.joinToString("\n")}")
         assertEquals(expected.exitCode, actual.exitCode, "終了コード")
         assertEnough(actual, minSwaps)
+        assertBothGenerations(actual)
+        assertEquals(typing.count { it.swap }, actual.swapper.inputSwaps, "入力（Ctrl+C）の直後の入れ替えの回数")
     }
 
     /**
