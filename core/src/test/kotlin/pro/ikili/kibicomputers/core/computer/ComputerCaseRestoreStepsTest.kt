@@ -44,10 +44,12 @@ import pro.ikili.kibicomputers.core.machine.MachineErrorListener
 import pro.ikili.kibicomputers.core.machine.MachineManager
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import pro.ikili.kibicomputers.core.persist.ColdBootCause
+import pro.ikili.kibicomputers.core.persist.ColdBootReason
 import pro.ikili.kibicomputers.core.persist.MachineIdIndex
 import pro.ikili.kibicomputers.core.persist.MachineIdentity
 import pro.ikili.kibicomputers.core.persist.MachineOwner
 import pro.ikili.kibicomputers.core.persist.MachineSaveStore
+import pro.ikili.kibicomputers.core.persist.MachineSnapshot
 import pro.ikili.kibicomputers.core.persist.RestoreListener
 import pro.ikili.kibicomputers.core.persist.RestoreOutcome
 import pro.ikili.kibicomputers.core.persist.RestoreSource
@@ -191,6 +193,45 @@ class ComputerCaseRestoreStepsTest {
             }
         } finally {
             manager.shutdownInCleanup()
+        }
+    }
+
+    @Test
+    fun `前の世代を全部捨てる冷えた起動でだけ、起動の前に新しい走りの始まりを知らせる`() = timeout(limit) {
+        // 再起動の途中の写し・壊れた世代は捨てる。起動の途中・init を殺した写しと、世代がないときは捨てない
+        val cases = listOf(
+            ColdBootReason.REBOOT_PENDING.code to true,
+            0xFF to true,
+            ColdBootReason.BOOTING.code to false,
+            ColdBootReason.INIT_KILLED.code to false,
+            null to false,
+        )
+        for ((code, discards) in cases) {
+            val manager = newManager()
+            try {
+                val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+                var identity = store.assignNewId(owner)!!
+                if (code != null) {
+                    identity = store.write(identity, owner) { id, generation, version ->
+                        MachineSnapshot(id, generation, version, coldBootCode = code)
+                    }.identity
+                }
+                val log = ArrayList<String>()
+                val case = ComputerCase<String>(CaseTier.BASIC, null, { log += "new run" })
+                case.loadPoweredOn(true)
+                assertTrue(case.beginRestore())
+                case.startRestore(
+                    manager, "a", required(case.tier), true, config, MachineEnvironment.DEFAULT,
+                    BootConfig.builder().addBootDisk("none").build(), RestoreSource(store, identity.id, identity.generation), null,
+                    RestoreReady { log += "ready" },
+                    RestoreListener { m, _, _ -> log += "finished ${m.isBooting || !m.isColdBootPending}" },
+                )
+                tickUntil(manager, "知らせが来ない") { log.any { it.startsWith("finished") } }
+                assertEquals(listOfNotNull("ready", "new run".takeIf { discards }, "finished true"), log, "理由の値 $code")
+                case.turnOff()
+            } finally {
+                manager.shutdownInCleanup()
+            }
         }
     }
 

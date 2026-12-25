@@ -36,6 +36,14 @@ internal sealed class ClaimDecision {
 }
 
 /**
+ * 世代から戻すときの、試す順と消すもの（[SaveRules.planRestore]）
+ *
+ * @property candidates 戻す世代の候補（大きい順）。先頭から試し、中身が壊れているときだけ次へ進む（V09）。空なら戻せる世代がない（V07・V08）
+ * @property hasNewer 今の世代より大きい世代がある。捨てた時間線のものなので、動き出す前に全部消す（V04・V06・V07）
+ */
+internal class RestorePlan(val candidates: List<Long>, val hasNewer: Boolean)
+
+/**
  * 保存の規則の判定だけを集めた純粋な関数（#1282）。I/O をせず、状態を持たない。
  * 規則の表は `docs/design/persistence.md` の「保存の規則」で、コメントの C・V はそのマスの ID（`SaveRulesTest` がマスごとに確かめる）
  */
@@ -97,4 +105,8 @@ internal object SaveRules {
      * 掃除（規則 10）も、残す世代をこれで選ぶ
      */
     fun generationToRestore(onDisk: List<Long>, generation: Long): Long? = onDisk.lastOrNull { it <= generation }
+
+    /** 復元（V03〜V09。#1284）: ディスクの世代 [onDisk]（小さい順）と、ケースの今の世代 [generation]（表の G）から、試す順と消すものを決める */
+    fun planRestore(onDisk: List<Long>, generation: Long): RestorePlan =
+        RestorePlan(onDisk.filter { it <= generation }.asReversed(), hasNewer = onDisk.any { it > generation })
 }

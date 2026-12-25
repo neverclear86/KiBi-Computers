@@ -7,6 +7,7 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
+import java.io.UncheckedIOException
 import java.nio.file.DirectoryStream
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
@@ -14,6 +15,7 @@ import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.OptionalLong
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
@@ -648,7 +650,7 @@ public class MachineSaveStore @JvmOverloads constructor(
         DataInputStream(BufferedInputStream(Files.newInputStream(path), 64)).use { MachineSnapshot.readDeltaBase(it) }
     }
 
-    /** ディレクトリの中の名前を列挙する口（テストが、列挙の失敗を差し込むために差し替える。#1283。[generationsOnDisk] だけが使う） */
+    /** ディレクトリの中の名前を列挙する口（テストが、列挙の失敗を差し込むために差し替える。#1283。[listGenerations] だけが使う） */
     internal var generationLister: (Path) -> Stream<Path> = { Files.list(it) }
 
     /** 掃除のために、ディレクトリの世代が参照するモジュールを読む口（テストが、見落としを差し込むために差し替える。#1283） */
@@ -1647,6 +1649,103 @@ public class MachineSaveStore @JvmOverloads constructor(
         return SaveCompletion(pending, done.result, done.error)
     }
 
+    // ---- 走りの区切り（#1284） ----
+
+    /**
+     * 新しい走りを始める（電源ボタン・ゲストの再起動・前の世代を全部捨てると決めた冷えた起動。`docs/design/persistence.md` の
+     * X01・X02・X10・V10）: [current] の ID の世代を全部消す仕事を書き込みの列に入れ、登録を新しくする。待たない（メインスレッド）。
+     * `owner.bin` とディレクトリ、予約した最大の世代（番号を使い回さないため）は残す。
+     *
+     * 前の走りの書き込みは、列の前にあるので消す仕事より先に終わり、その完了は、登録が替わっているので最新の世代・基準を進めない。
+     * [submit] と同じく、覚えている持ち主・epoch が [self]・[current] と合わなければ、何もせずに `false`。
+     *
+     * 消せなかった（IO の失敗・列が閉じている）ときは、WARNING を出すだけで新しい走りは止めない。残った前の走りの世代へは戻りうる
+     * （`persistence.md` の「全部消す仕事が失敗したとき」。やり直すのは #1312）
+     */
+    public fun beginNewRun(current: MachineIdentity, self: MachineOwner): Boolean {
+        drainCompleted()
+        val id = current.id
+        val record = owners[id]
+        if (record == null || record.owner != self || record.epoch != current.epoch) return false
+        // 前の登録で owner.bin を書く仕事か失敗が残っていれば、新しい登録で書き直す（消す仕事より前に入れる）。書き直さないと、その失敗を
+        // 受け取っても ID が外れず、owner.bin のないディレクトリに世代を書く（受け入れた claim と同じ。#585）
+        if (!renewRegistrationIfOwnerPending(id)) {
+            registrations[id] = Registration()
+        } else if (id !in unwrittenOwners) {
+            enqueueOwnerWrite(id, record, self)
+        }
+        latest.remove(id)
+        bases.remove(id)
+        enqueue(id, 0, {
+            try {
+                deleteGenerations(id) { true }
+            } catch (e: IOException) {
+                LOG.log(System.Logger.Level.WARNING, "Failed to delete the generations of the previous run of $id", e)
+            }
+            null
+        }, {
+            LOG.log(System.Logger.Level.WARNING, "The save writer is closed; the generations of the previous run of $id are not deleted")
+            null
+        })
+        return true
+    }
+
+    /**
+     * [id] を世代から戻す直前に呼ぶ（メインスレッド。[awaitRestorable] が真になった後）: 今の基準を忘れる。復元が消す世代や、壊れていて選ばない
+     * 世代かもしれないため。戻した台はどのみち基準を持たないので、最初の保存は全体の写しになる
+     */
+    public fun prepareRestore(id: UUID) {
+        // 走り終えた書き込みの完了を先に受け取る（後で受け取ると、忘れた基準がまた入る）
+        drainCompleted()
+        bases.remove(id)
+    }
+
+    /**
+     * [id] の、[generation] より大きい世代（捨てた時間線）を消す仕事を書き込みの列に入れる（復元の前段から。どのスレッドから呼んでもよい）。
+     * 消し終えたら返した future が終わり、列挙か削除に失敗した・列が閉じているなら例外で終わる。
+     *
+     * 仕事が走り始めるときに [cancelled] を見て、復元が取り消されていれば何も消さない: 消すと、その後に始まった新しい走りが
+     * 書いた世代まで消しうる（見た後に始まった走りの書き込みは、列の後ろに並ぶ）。
+     * ID が「使えない」（規則 7b）ときも何も消さない（その ID は後で外れ、次の保存が新しい ID を振る）
+     */
+    internal fun discardNewer(id: UUID, generation: Long, cancelled: () -> Boolean): CompletableFuture<Unit> {
+        val done = CompletableFuture<Unit>()
+        enqueue(id, 0, {
+            try {
+                if (!cancelled()) deleteGenerations(id) { it > generation }
+                done.complete(Unit)
+            } catch (e: IOException) {
+                done.completeExceptionally(e)
+            }
+            null
+        }, {
+            done.completeExceptionally(IOException("the save writer is closed; generations of $id newer than $generation are not deleted"))
+            null
+        }, crashed = { e ->
+            done.completeExceptionally(e)
+            null
+        })
+        return done
+    }
+
+    /**
+     * 書き込みのスレッドで、[id] の [which] に当たる世代を小さい順に消す。1 つでも失敗したら、そこで止めて投げる。
+     *
+     * 小さい順なのは、途中で落ちても、残るのが「いちばん新しい世代」か「基準のない差分」になるように: 大きい順だと、もっと古い、
+     * とうに捨てた世代へ戻る。ID が「使えない」（規則 7b）なら何も消さない
+     */
+    @Throws(IOException::class)
+    private fun deleteGenerations(id: UUID, which: (Long) -> Boolean) {
+        if (id in unusable) return
+        val gone = listGenerations(id).filter(which)
+        val known = baseOf[id]
+        for (generation in gone) {
+            StoreFiles.deleteIfExists(generationFile(id, generation), changeHook)
+            known?.remove(generation)
+        }
+        if (gone.isNotEmpty()) LOG.log(System.Logger.Level.DEBUG, "Deleted discarded generations $gone of $id")
+    }
+
     /** 書き込みに回してよいか（書き込み待ちの見積もりの合計が上限未満。列が空なら必ず真。#84） */
     public val hasCapacity: Boolean get() = pendingBytesCounter.get() < maxPendingBytes
 
@@ -1710,14 +1809,6 @@ public class MachineSaveStore @JvmOverloads constructor(
     public fun reservedGeneration(id: UUID): OptionalLong = reserved[id].toOptional()
 
     /**
-     * 戻す世代（#84 の規則 9、回答 2）: [generation] のファイルがあればそれ。なければ、ディスクにある、それより小さい最大の世代。
-     * それもなければ空（冷えた起動）。復元（#85）は [RestoreSource.generation]（ケースの今の世代。NBT の世代と違うことがある）で呼ぶ
-     * （読む前に [awaitRestorable] で待つ）
-     */
-    public fun restorableGeneration(id: UUID, generation: Long): OptionalLong =
-        SaveRules.generationToRestore(generationsOnDisk(id), generation).toOptional()
-
-    /**
      * [id] の世代 [generation] のファイルを読む（#83。差分の世代を戻すときは、これで基準を読んで確かめる）。
      * ファイルの長さと CRC32C も返す
      *
@@ -1778,7 +1869,9 @@ public class MachineSaveStore @JvmOverloads constructor(
             // owner.bin は最後（ディレクトリの前）に消す。途中で落ちた・1つが消せなかったときに「owner.bin なし・世代あり」の残骸
             // （掃除が外からの書き換えとして残す形）を作らず、次の掃除が owner.bin から回収できる
             val ownerFile = dir.resolve(OwnerRecord.FILE_NAME)
-            val paths = Files.walk(dir).use { walk -> walk.sorted(Comparator.reverseOrder()).toList() }
+            // 世代は大きい順に消す（名前の順だと 9 が 10 より先に消え、途中で落ちると、基準のない差分が残る。#1284）
+            val order = compareByDescending<Path> { parseGeneration(it.fileName.toString()) ?: -1L }.then(Comparator.reverseOrder())
+            val paths = Files.walk(dir).use { walk -> walk.sorted(order).toList() }
             for (path in paths) if (path != dir && path != ownerFile) StoreFiles.deleteIfExists(path, changeHook)
             StoreFiles.deleteIfExists(ownerFile, changeHook)
             StoreFiles.deleteIfExists(dir, changeHook)
@@ -2134,19 +2227,30 @@ public class MachineSaveStore @JvmOverloads constructor(
     /** 今の基準（次の差分が指す全体の世代。なければ `null`。#83） */
     public fun currentBase(id: UUID): DeltaBase? = bases[id]
 
-    /** ディスクにある [id] の世代ファイルの世代（小さい順。tmp は含めない） */
-    public fun generationsOnDisk(id: UUID): List<Long> {
+    /** ディスクにある [id] の世代ファイルの世代（小さい順。tmp は含めない）。列挙できなければ warn して空 */
+    public fun generationsOnDisk(id: UUID): List<Long> = try {
+        listGenerations(id)
+    } catch (e: IOException) {
+        LOG.log(System.Logger.Level.WARNING, "Failed to list generations of $id", e)
+        emptyList()
+    }
+
+    /**
+     * [generationsOnDisk] と同じで、「ない」と「分からない」を分ける（#1284）: ディレクトリが確かになければ空、列挙できなければ [IOException]
+     */
+    @Throws(IOException::class)
+    internal fun listGenerations(id: UUID): List<Long> {
         val dir = directoryOf(id)
-        if (!Files.isDirectory(dir)) return emptyList()
+        if (Files.notExists(dir)) return emptyList()
         return try {
             generationLister(dir).use { paths ->
                 val result = ArrayList<Long>()
                 paths.forEach { path -> parseGeneration(path.fileName.toString())?.let(result::add) }
                 result.sorted()
             }
-        } catch (e: IOException) {
-            LOG.log(System.Logger.Level.WARNING, "Failed to list generations of $id", e)
-            emptyList()
+        } catch (e: UncheckedIOException) {
+            // 列挙の途中の失敗
+            throw e.cause!!
         }
     }
 

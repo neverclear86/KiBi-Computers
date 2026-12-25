@@ -844,6 +844,43 @@ class ComputerCaseTest {
     }
 
     @Test
+    fun `新しい走りの始まりを、電源を入れてマシンを作った後と、今のマシンの再起動でだけ知らせる`() {
+        var runs = 0
+        var reboots = 0
+        lateinit var case: ComputerCase<String>
+        val events = object : MachineHost {
+            override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) = Unit
+
+            override fun onRebootRequested(machine: Machine) {
+                // 起動し直す（接続層の受け手）より前に知らせる
+                reboots++
+                assertEquals(1 + reboots, runs)
+            }
+        }
+        case = ComputerCase(CaseTier.BASIC, events, {
+            runs++
+            assertTrue(case.machine != null && !case.machine!!.isBooting, "マシンを作った後、起動の前")
+        })
+        // 部品が足りない・マシンを作れないときは始まらない
+        assertEquals(ComputerStatus.ERROR, case.turnOn(manager, "a", Parts(), true, config))
+        assertEquals(ComputerStatus.ERROR, case.turnOn(null, "a", required(case.tier), true, config))
+        assertEquals(0, runs)
+        case.turnOn(manager, "a", required(case.tier), true, config)
+        assertEquals(1, runs)
+        case.turnOn(manager, "a", required(case.tier), true, config)
+        assertEquals(1, runs, "もう動いている")
+        val old = case.machine!!
+        case.host.onRebootRequested(old)
+        assertEquals(2, runs)
+        case.turnOff()
+        assertEquals(2, runs, "電源を切っただけでは始まらない")
+        case.turnOn(manager, "a", required(case.tier), true, config)
+        assertEquals(3, runs)
+        ComputerCase<String>(CaseTier.BASIC, null, { runs++ }).host.onRebootRequested(old)
+        assertEquals(3, runs, "外したマシンの遅れた知らせ")
+    }
+
+    @Test
     fun `再起動の後に起動に失敗してもエラーにして外す`() {
         powerInitDisk("disk-a", "reboot-once")
         // 1回目の起動の後はディスクを開けなくする（再起動の起動は NO_BOOT_DISK で失敗する）

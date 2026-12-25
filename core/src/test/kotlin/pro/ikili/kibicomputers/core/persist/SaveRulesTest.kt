@@ -44,7 +44,13 @@ class SaveRulesTest {
 
     private fun found(epoch: Long, owner: MachineOwner) = OwnerLookup.Found(OwnerRecord(epoch, owner))
 
-    private fun select(generation: Long, vararg onDisk: Long): Long? = SaveRules.generationToRestore(onDisk.toList(), generation)
+    /** 復元と掃除が選ぶ世代（2 つの選び方が同じことも確かめる）。[discards] は、大きい世代を消すか */
+    private fun select(generation: Long, vararg onDisk: Long, discards: Boolean = false): Long? {
+        val plan = SaveRules.planRestore(onDisk.toList(), generation)
+        assertEquals(onDisk.filter { it <= generation }.sortedDescending(), plan.candidates, "壊れていたら 1 つずつ前へ進む順")
+        assertEquals(discards, plan.hasNewer, "大きい世代を消すか")
+        return SaveRules.generationToRestore(onDisk.toList(), generation).also { assertEquals(it, plan.candidates.firstOrNull()) }
+    }
 
     /** 表のマスの ID → 確かめること */
     private val cells: Map<String, () -> Unit> = linkedMapOf(
@@ -90,13 +96,12 @@ class SaveRulesTest {
             assertEquals(5L, select(5, 5))
             assertEquals(5L, select(5, 2, 4, 5))
         },
-        // 大きい世代を消すのは #1284（V04・V06・V07）
-        "V04" to { assertEquals(5L, select(5, 4, 5, 6, 8)) },
+        "V04" to { assertEquals(5L, select(5, 4, 5, 6, 8, discards = true)) },
         "V05" to { assertEquals(3L, select(5, 1, 3)) },
-        "V06" to { assertEquals(3L, select(5, 1, 3, 6, 8)) },
+        "V06" to { assertEquals(3L, select(5, 1, 3, 6, 8, discards = true)) },
         "V07" to {
-            assertNull(select(5, 8))
-            assertNull(select(0, 1), "G が 0 の KEPT・TAKEN_OVER")
+            assertNull(select(5, 8, discards = true))
+            assertNull(select(0, 1, discards = true), "G が 0 の KEPT・TAKEN_OVER")
         },
         "V08" to {
             assertNull(select(5))
@@ -111,8 +116,8 @@ class SaveRulesTest {
         "C14" to "列の待ち切れは MachineSaveStore.lookupOwner、待ちの上限は timedOut が決める",
         "V01" to "接続層と ComputerCase が、電源の切れた台を順番待ちに入れない",
         "V02" to "ColdBootCause.forColdStart が決める",
-        "V09" to "読んだ後に MachineRestore が決める（#1284）",
-        "V10" to "読んだ後に MachineRestore が決める（#1284）",
+        "V09" to "読んだ後に MachineRestore が決める（進む順は SaveRules.planRestore）",
+        "V10" to "読んだ後に MachineRestore が決める",
         "V11" to "列挙・読みの失敗は MachineSaveStore と MachineRestore が決める（#1312）",
         "V12" to "読んだ後に MachineRestore が決める",
     )

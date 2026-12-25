@@ -865,6 +865,14 @@ public class Machine private constructor(
     private var coldBootPending = false
 
     /**
+     * 前段が、ディスクの世代を全部捨てると決めた（再起動の途中の写しだった・どの世代も中身が壊れていた。#1284 の X10・V10）。
+     * [RestoreOutcome.COLD_BOOT] の知らせを受けたケースが、冷えた起動の前に見て、世代を消す
+     */
+    @Volatile
+    internal var coldBootDiscardsSaves: Boolean = false
+        private set
+
+    /**
      * 冷えた起動の前にコンソールに書く知らせ（#86、ADR 0086・#1197。冷えた起動の理由。init を写しの中で殺した写しは ADR 0086 の文言）。
      * [coldBootPending] と一緒に立て、一緒に下ろす（[coldBootAfterRestore] が書くか、取り消しで捨てる）。カーネルロックの中で触る
      */
@@ -1618,12 +1626,18 @@ public class Machine private constructor(
 
     /**
      * 前段から（#85）: 戻せなかったので冷えた起動待ちにして知らせる（取り消されていたら何もしない）。
-     * [reason] が [ColdBootReason.INIT_KILLED]（写しの中で init を殺した）なら、冷えた起動の前にそうコンソールに書く（#86、ADR 0086）
+     * [reason] が [ColdBootReason.INIT_KILLED]（写しの中で init を殺した）なら、冷えた起動の前にそうコンソールに書く（#86、ADR 0086）。
+     * [discardSaves] は [coldBootDiscardsSaves]
      */
-    internal fun restoreFellBack(cause: ColdBootCause, reason: ColdBootReason? = null): Unit = lock.withLockValue {
+    internal fun restoreFellBack(
+        cause: ColdBootCause,
+        reason: ColdBootReason? = null,
+        discardSaves: Boolean = false,
+    ): Unit = lock.withLockValue {
         if (!restoringValue || restoreCancelled) return@withLockValue
         restoringValue = false
         coldBootPending = true
+        coldBootDiscardsSaves = discardSaves
         // 理由は画面にも書く（#1197）。init を殺した写しは、より具体的な文言にする（ADR 0086）
         coldBootNotice = if (reason == ColdBootReason.INIT_KILLED) INIT_KILLED_NOTICE else cause.consoleNotice
         // 前段が終わった: 取り消しの登録を外す（#587）

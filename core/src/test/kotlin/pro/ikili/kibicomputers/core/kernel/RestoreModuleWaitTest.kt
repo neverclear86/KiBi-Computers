@@ -45,6 +45,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmRuntime
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.runtime.validation.LoadDeadline
 import pro.ikili.kibicomputers.core.runtime.validation.ModuleLimits
+import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
 import java.util.UUID
@@ -496,7 +497,10 @@ class RestoreModuleWaitTest {
     @Test
     fun `KERNEL節が壊れていれば、置き場にないモジュールよりUNREADABLEが先に出る`() = timeout(limit) {
         val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        val broken = rewrite(store, save(store, MemoryModuleStore()).single(), ::breakKernel)
+        val saved = save(store, MemoryModuleStore()).single()
+        val broken = rewrite(store, saved, ::breakKernel)
+        // 前の世代が残っていると、壊れた世代を飛ばしてそちらを試す（#1284）
+        Files.delete(store.generationFile(saved.id, saved.generation))
         assertFalse(store.readGeneration(broken.id, broken.generation).snapshot.requiresColdBoot, "KILLED 節ではなく復号で断る写し")
         restoringHarness(MemoryModuleStore()).use { h ->
             volumes(h)
@@ -520,6 +524,7 @@ class RestoreModuleWaitTest {
             assertNoCancelRegistration(m)
         }
         val broken = rewrite(store, saved, ::breakKernel)
+        Files.delete(store.generationFile(saved.id, saved.generation))
         assertFalse(store.readGeneration(broken.id, broken.generation).snapshot.requiresColdBoot)
         restoringHarness(modules, ModuleLimits(maxBytes = 1)).use { h ->
             volumes(h)
