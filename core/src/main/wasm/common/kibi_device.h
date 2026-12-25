@@ -156,7 +156,7 @@ __attribute__((import_module(KIBI_DEVICE_MODULE), import_name("[method]device.in
 void kibi_device_invoke(uint32_t self, const char *m_ptr, size_t m_len, const kibi_device_value_t *a_ptr, size_t a_len,
                         kibi_device_result_values_t *ret);
 
-// [method]device.start(method: string, args: list<value>) -> result<pending-call, call-error>（待たずに積む。1プロセス 16 個まで）
+// [method]device.start(method: string, args: list<value>) -> result<pending-call, call-error>（待たずに積む。1プロセス 16 個、1 台の合計で 64 個まで。どちらも超えたら kernel(again)）
 __attribute__((import_module(KIBI_DEVICE_MODULE), import_name("[method]device.start")))
 void kibi_device_start(uint32_t self, const char *m_ptr, size_t m_len, const kibi_device_value_t *a_ptr, size_t a_len,
                        kibi_device_result_handle_t *ret);

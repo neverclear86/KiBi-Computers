@@ -4,6 +4,7 @@
 - Issue: #64（task）。前提: ADR 0043（カーネル全体の設計）、0044（MC 側との境界。`MachineClock`）、0063（イベントキュー）
 - 後続: #72（p1 の `poll_oneoff` の時計の購読）、#73（`kibi:*` の WIT と p1 の import。ADR 0073）、#426（タイマーと時計）、#81・#82（保存）、#87（復元時の「時間が飛んだ」イベント）、#267・#685（p2 の pollable）・#266（p3 の waitable-set）、#251（仮の値の確定）
 - 番号は Issue 番号にそろえている
+- 追記（#1327）: `pauseAll` は消した。止める口の今の決まりは `docs/design/resources.md` の「CPU と RAM の勘定」
 
 ## 決めたこと（要約）
 

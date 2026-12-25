@@ -72,7 +72,7 @@ A failed call raises a Lua error:
 - Tables cannot be passed to or returned from a device
 - A call to a method on the main thread that has not run yet is cancelled when the program ends, and does not run. This holds when the program ends with `terminate`, and also when it ends normally right after `parallel.waitForAny` (parallel(3)) left a coroutine waiting for such a call. CC: Tweaked runs the queued calls even after the program ends
 - Inside a coroutine, a call to a method on the main thread may return without yielding (see DESCRIPTION). CC: Tweaked always yields
-- Where the coroutine cannot yield (for example in a callback of `string.gsub`), a call waits in place instead of raising an error. A coroutine also waits in place when 16 calls of the program are already waiting
+- Where the coroutine cannot yield (for example in a callback of `string.gsub`), a call waits in place instead of raising an error. A coroutine also waits in place when 16 calls of the program are already waiting, or when the whole computer has reached its limit on waiting calls
 
 ## SEE ALSO
 

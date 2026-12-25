@@ -12,6 +12,7 @@ import pro.ikili.kibicomputers.api.device.DeviceCompletion
 import pro.ikili.kibicomputers.api.device.DeviceException
 import pro.ikili.kibicomputers.api.device.DeviceMethods
 import pro.ikili.kibicomputers.api.device.DeviceValue
+import pro.ikili.kibicomputers.core.device.DeviceLimits
 import pro.ikili.kibicomputers.core.device.PendingDeviceCall
 import pro.ikili.kibicomputers.core.kernel.SharedPrograms
 import pro.ikili.kibicomputers.core.kernel.Harness
@@ -23,6 +24,7 @@ import pro.ikili.kibicomputers.core.kernel.fd.StdioSpec
 import pro.ikili.kibicomputers.core.kernel.io.ByteStream
 import pro.ikili.kibicomputers.core.kernel.io.ReadResult
 import pro.ikili.kibicomputers.core.kernel.obj.HandleRights
+import pro.ikili.kibicomputers.core.kernel.obj.ObjectQuota
 import pro.ikili.kibicomputers.core.kernel.process.KillSignal
 import pro.ikili.kibicomputers.core.kernel.process.ProcessContext
 import pro.ikili.kibicomputers.core.kernel.process.ProcessDriver
@@ -447,6 +449,28 @@ class WasiP1KibiDeviceTest {
         assertLine("main2 ok 1 i:3", out)
         val probe = Regex("probe (\\d+)\n").find(out)!!.groupValues[1]
         assertLine("probe2 $probe", out)
+    }
+
+    /** ほかのプロセスが積んだ分の代わりに、1 台の上限までの呼び出しをオブジェクト表に入れておく（#1396） */
+    private fun Run.fillPendingCalls() = m.lock.withLockValue {
+        repeat(DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE) { m.kernel.objects.add(PendingDeviceCall(PendingDeviceCall.State.Running)) }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Mode::class, names = ["UNWIND", "BLOCK"])
+    fun `1台の上限まで積まれていたら、1つも積んでいないプロセスのstartもagainで、メソッドは動かない`(mode: Mode) =
+        run(mode, "start", ADDRESS, beforeSpawn = { fillPendingCalls() }) {
+            waitUntil("終わらない") { state().isTerminal }
+            assertLine("start ${kernel(Errno.AGAIN)}", drain())
+            assertEquals(0, dev.calls("main-echo"))
+        }
+
+    @ParameterizedTest
+    @EnumSource(Mode::class, names = ["UNWIND", "BLOCK"])
+    fun `1台の上限まで積まれていても、invokeは通る`(mode: Mode) = run(mode, "once", ADDRESS, "main-echo", beforeSpawn = { fillPendingCalls() }) {
+        finish()
+        assertEquals(1, dev.calls("main-echo"))
+        assertEquals(DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE, m.lock.withLockValue { m.kernel.objects.count(ObjectQuota.DEVICE_CALLS) })
     }
 
     @ParameterizedTest

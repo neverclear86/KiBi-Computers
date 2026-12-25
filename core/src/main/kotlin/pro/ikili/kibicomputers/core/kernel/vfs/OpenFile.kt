@@ -3,6 +3,7 @@ package pro.ikili.kibicomputers.core.kernel.vfs
 import pro.ikili.kibicomputers.core.kernel.obj.HostFootprint
 import pro.ikili.kibicomputers.core.kernel.obj.KernelObject
 import pro.ikili.kibicomputers.core.kernel.obj.ObjectQuota
+import pro.ikili.kibicomputers.core.kernel.obj.ObjectTable
 import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
 
@@ -62,8 +63,9 @@ internal class OpenFile(
     /** 書くときは常に終わりに足す（開いたときの値） */
     append: Boolean,
 ) : KernelObject() {
-    // パスは名前ごとの文字列で持つ。いちばん重いのは 1 文字の名前が並ぶとき（深さ MAX_PATH_BYTES / 2）
-    override val footprint: HostFootprint get() = HostFootprint.counted(ObjectQuota.HANDLES, VfsPath.MAX_PATH_BYTES / 2 * PATH_SEGMENT_BYTES)
+    override val footprint: HostFootprint get() = HostFootprint.counted(ObjectQuota.HANDLES, VfsPath.MAX_HEAP_BYTES)
+
+    override val pathBytes: Long get() = pathCost(path)
 
     /** 書くときは常に終わりに足す。開いた後に変えられる（WASI p1 の `fd_fdstat_set_flags`、POSIX の `fcntl(F_SETFL)`） */
     var append: Boolean = append
@@ -113,8 +115,14 @@ internal class OpenFile(
         if (retained) sink.fileClosed(this)
     }
 
-    private companion object {
-        /** パスの名前 1 つ（短い `String` とその配列、並びの中の場所）の見積もり（バイト） */
-        const val PATH_SEGMENT_BYTES = 56L
+    companion object {
+        /** [path] を開いたファイル 1 つの重さの見積もり（バイト。1 台の合計に数える分。最大は [footprint] と同じ。#1396） */
+        fun pathCost(path: VfsPath): Long = HostFootprint.OBJECT_BYTES + path.heapBytes
+
+        /** ゲストが [path] を開く前の検査。1 台で開いているパスの合計が上限を超えるなら `MFILE`（#1396）。カーネルロックの中で呼ぶ */
+        @Throws(FsException::class)
+        fun checkPathRoomLocked(objects: ObjectTable, path: VfsPath) {
+            if (!objects.hasPathRoom(pathCost(path))) fsError(Errno.MFILE, "1 台で開いているパスの合計が上限")
+        }
     }
 }

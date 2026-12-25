@@ -132,7 +132,7 @@ KiBi Computers は WASI p1（モジュール名 `wasi_snapshot_preview1`）を�
 - 基点の fd が開いていなければ `BADF`、ディレクトリでなければ `NOTDIR`
 - リンクはありません。`lookupflags` の `SYMLINK_FOLLOW` は受け取って無視し、知らないビットは `INVAL` です
 - 末尾の `/` は「ディレクトリでなければ `NOTDIR`」の意味です
-- `path_open`: `oflags` の `CREAT`・`DIRECTORY`・`EXCL`・`TRUNC` を使います。`rights_base` は `FD_READ`（読む）と `FD_WRITE`（書く）だけを見ます。`TRUNC` は `FD_WRITE` がなくても中身を空にします（開いた fd では書けません。読み取り専用のマウントは `ROFS`）。`APPEND` に `FD_WRITE` がなければ `INVAL` です。`fdflags` の `APPEND`・`NONBLOCK` を使い、`DSYNC`・`RSYNC`・`SYNC` は `NOTSUP`、知らないビットは `INVAL`。fd の表が満杯なら、開く前に `MFILE`（`TRUNC` で中身を消してから失敗することはありません）
+- `path_open`: `oflags` の `CREAT`・`DIRECTORY`・`EXCL`・`TRUNC` を使います。`rights_base` は `FD_READ`（読む）と `FD_WRITE`（書く）だけを見ます。`TRUNC` は `FD_WRITE` がなくても中身を空にします（開いた fd では書けません。読み取り専用のマウントは `ROFS`）。`APPEND` に `FD_WRITE` がなければ `INVAL` です。`fdflags` の `APPEND`・`NONBLOCK` を使い、`DSYNC`・`RSYNC`・`SYNC` は `NOTSUP`、知らないビットは `INVAL`。fd の表が満杯か、1 台で開いているパスの合計が上限（仮の値。ホストでの重さで 8 MiB。短いパスなら fd の表が先に満杯になり、4,096 バイトまで深いパスだけなら 73 本ほど）なら、開く前に `MFILE`（`TRUNC` で中身を消してから失敗することはありません）
 
 ## poll_oneoff
 

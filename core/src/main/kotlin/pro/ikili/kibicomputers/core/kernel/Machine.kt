@@ -34,6 +34,7 @@ import pro.ikili.kibicomputers.core.kernel.fd.StdioSource
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSpec
 import pro.ikili.kibicomputers.core.kernel.obj.HandleEntry
 import pro.ikili.kibicomputers.core.kernel.obj.HandleRights
+import pro.ikili.kibicomputers.core.kernel.obj.ObjectQuota
 import pro.ikili.kibicomputers.core.kernel.process.DEFAULT_HANDLE_LIMIT
 import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
 import pro.ikili.kibicomputers.core.kernel.process.KillResult
@@ -1048,7 +1049,7 @@ public class Machine private constructor(
     /**
      * このマシンだけを止める（#81）。スケジューラの `tryActivate` が、このマシンのプロセスに新しい step（と燃料）を割り当てなくなる。
      * 走っている step は待機点（または燃料切れ）まで走る。返した [QuiesceHandle] の `close()` で続ける。重ねて呼んでもよい
-     * （すべて `close()` するまで止まる）。全体の一時停止（[MachineScheduler.pauseAll]）とは別に働く。どのスレッドから呼んでもよい。待たない
+     * （すべて `close()` するまで止まる）。どのスレッドから呼んでもよい。待たない
      */
     public fun quiesce(): QuiesceHandle {
         quiesceCount.incrementAndGet()
@@ -2703,7 +2704,7 @@ public class Machine private constructor(
 
     /**
      * イベントを、種類の合うイベントキューに配る（#63、ADR 0063。出す側はタイマー #64、デバイス #65・#67、入力 #143、ネットワーク #164）。
-     * どのスレッドから呼んでもよい。待たない（カーネルロックを短く取る）。一時停止中・止まったマシンでも受け付ける（キューがなければ捨てる）。
+     * どのスレッドから呼んでもよい。待たない（カーネルロックを短く取る）。quiesce で止めている間・止まったマシンでも受け付ける（キューがなければ捨てる）。
      * 配ったキューの数を返す（あふれて捨てた分は数えない）
      */
     internal fun postEvent(event: KernelEvent): Int = lock.withLockValue { kernel.events.post(event, kernel.objects, wakeSink) }
@@ -2713,9 +2714,11 @@ public class Machine private constructor(
     /**
      * プロセス [pid] に、待たずに積むデバイスの呼び出し（[PendingDeviceCall]、[state]）を作って fd 表に入れ、fd とオブジェクトを返す
      * （読む権利だけ）。カーネルロックの中で呼ぶ。実行に回すのは、ロックを放してから [dispatchPendingDeviceCall] で行う。
-     * [countTowardLimit] なら、そのプロセスの `pending-call` が [DeviceLimits.MAX_PENDING_CALLS] 個あるときに `AGAIN`
-     * （`false` は p1 の待機点型の `invoke` が結果を待つ間に持つもの。1プロセスに同時に1つしかないので数えない。#77、ADR 0077）。
-     * 上限は fd 表と p2 のハンドル（[Process.hostResources]）の分を合わせて数える（#685）。
+     * [countTowardLimit] なら、そのプロセスの `pending-call` が [DeviceLimits.MAX_PENDING_CALLS] 個あるときと、1 台の合計が
+     * [DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE] 個あるとき（#1396）に `AGAIN`
+     * （`false` は p1 の待機点型の `invoke` が結果を待つ間に持つもの。1プロセスに同時に1つしかないので断らず、1 プロセスの数にも数えない。
+     * #77、ADR 0077。1 台の合計は、表にあるものをすべて数えるので、この分も入る）。
+     * 1 プロセスの数は fd 表と p2 のハンドル（[Process.hostResources]）の分を合わせて数える（#685）。
      * 置き場 [place]（`null` なら fd 表）が満杯なら `MFILE`
      */
     @Throws(FsException::class)
@@ -2733,6 +2736,9 @@ public class Machine private constructor(
             process.hostResources.forEach { _, e -> if (e.objectId != 0 && kernel.objects[e.objectId] is PendingDeviceCall) open++ }
             if (open >= DeviceLimits.MAX_PENDING_CALLS) {
                 fsError(Errno.AGAIN, "待たずに積んだデバイスの呼び出しは ${DeviceLimits.MAX_PENDING_CALLS} 個まで")
+            }
+            if (kernel.objects.count(ObjectQuota.DEVICE_CALLS) >= DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE) {
+                fsError(Errno.AGAIN, "待たずに積んだデバイスの呼び出しは、1 台で ${DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE} 個まで")
             }
         }
         val obj = PendingDeviceCall(state)
@@ -3076,8 +3082,10 @@ public class Machine private constructor(
         return true
     }
 
-    /** 燃料待ち（・一時停止の解除待ち）のプロセス（カーネルロック） */
+    /** 燃料待ち（・quiesce の解除待ち）のプロセス（カーネルロック） */
     private val fuelWaiters = ArrayList<ProcessRuntime>()
+
+    /** ディスパッチャーの列に入っている（カーネルロック。列に入れ終えてから立て、列から外すと決めたときに下ろす。#1327） */
     private var inDispatcher = false
 
     /** 燃料待ちの数（テスト用） */
@@ -3109,13 +3117,14 @@ public class Machine private constructor(
             }
         }
         if (!inDispatcher) {
-            inDispatcher = true
+            // 先に印を立てると、列を伸ばせずに投げたとき、列にいないのに二度と入れない台になる（#1327）
             scheduler.dispatcher.add(this)
+            inDispatcher = true
         }
     }
 
     /**
-     * 燃料待ちを起こす（燃料があるか、燃料を計測しないプロセスで、一時停止でなければ）。カーネルロックの中で呼ぶ。
+     * 燃料待ちを起こす（燃料があるか、燃料を計測しないプロセスで、マシンが止められていなければ）。カーネルロックの中で呼ぶ。
      * 起こすだけで燃料は渡さない（渡すのは、起こされたプロセスが CPU を取るとき）。起こした数を返す。
      *
      * 起こす順は、燃料待ちの列の順（入った順。ただし、スライスを使い切った直後に並んだ待ち手は、CPU の待ち行列にいたプロセスの後ろ。
@@ -3128,15 +3137,30 @@ public class Machine private constructor(
      * 列に残し、スレッドが外れたら（[fuelWaiterThreadDetachedLocked]）続きを起こす（その tick の燃料が残っていれば。尽きていれば列の前に残り、次の tick に先に起こされる）。止めずに起こすと、その待ち手が CPU の待ち行列に
      * 入るのはスレッドが外れてから（[ProcessRuntime.pendingSchedule]）になり、列で後ろにいる待ち手（スライスを使い切った側）に先を越されて、
      * tick の境目の順がスレッドの外れ方でぶれ、同じ側が続けて得をした
+     *
+     * 燃料待ちの列から外すのは、CPU の待ち行列へ入れ終えてから（#1327）。途中で投げても（ヒープ不足など）待ち手は列に残り、
+     * 次に起こすときにやり直す。入れ終えた印は [ProcessRuntime.fuelReady] で、印の立った待ち手は起こし直さずに外す（二重に動かさない）
+     *
+     * 投げない（#1327）。呼び手はディスパッチャーのほかに、燃料を返したプロセス、step のスレッドの後始末（[fuelWaiterThreadDetachedLocked]）、
+     * quiesce の解除で、例外が届くと、返した側のプロセスが落ちる・スレッドの登録が残る・ディスパッチャーへの知らせが飛ぶ。受け止めて記録し
+     * （`Dispatcher.noteFailure`）、残った待ち手はディスパッチャーが次の tick にやり直す。投げた回は 0 を返す
      */
-    internal fun wakeFuelWaitersLocked(): Int {
-        if (fuelWaiters.isEmpty() || scheduler.isPausedFor(this)) return 0
+    internal fun wakeFuelWaitersLocked(): Int = try {
+        wakeEachFuelWaiterLocked()
+    } catch (t: Throwable) {
+        scheduler.dispatcher.noteFailure(t)
+        0
+    }
+
+    /** [wakeFuelWaitersLocked] の中身。途中で投げうる */
+    private fun wakeEachFuelWaiterLocked(): Int {
+        if (fuelWaiters.isEmpty() || isQuiesced) return 0
         val hasFuel = fuelAccount.estimate(scheduler.now) > 0
         var woken = 0
         fuelWakeBlockedBy = null
         for (rt in fuelWaiters.toList()) {
-            if (rt.process.state.isTerminal) {
-                fuelWaiters.remove(rt)
+            if (rt.process.state.isTerminal || rt.fuelReady) {
+                leaveFuelWaitLocked(rt)
                 continue
             }
             if (!hasFuel && !rt.process.unmetered) {
@@ -3161,12 +3185,8 @@ public class Machine private constructor(
                 fuelWakeBlocks++
                 break
             }
-            fuelWaiters.remove(rt)
-            rt.fuelWaitBehindCpu = false
-            rt.fuelQueuedYield = false
-            woken++
+            scheduler.hooks.duringFuelWake?.invoke(this, rt.pid, false)
             if (rt.fuelWaitThreadless) {
-                rt.fuelWaitThreadless = false
                 scheduleThreadlessLocked(rt)
             } else {
                 // 起き上がりを待たずに、列の順で CPU の待ち行列の位置を取る（#742、#737）。スレッドは acquireCpu で受け取る。
@@ -3174,11 +3194,22 @@ public class Machine private constructor(
                 // 取り消す者がいなくなって CPU が終わったプロセスのものになったままになる。止める印の書き込みもここもカーネルロックの中なので、
                 // 印を見て予約しなければ、止められた後の予約は起こらない（印の前の予約は、割り込まれた側の cancelReservation が外す）
                 if (!rt.killed) cpu.reserve(rt)
-                rt.fuelReady = true
                 rt.fuelCondition.signalAll()
             }
+            rt.fuelReady = true
+            scheduler.hooks.duringFuelWake?.invoke(this, rt.pid, true)
+            leaveFuelWaitLocked(rt)
+            woken++
         }
         return woken
+    }
+
+    /** 燃料待ちの列から外し、列にいる間の印を下ろす。カーネルロックの中で呼ぶ */
+    private fun leaveFuelWaitLocked(rt: ProcessRuntime) {
+        rt.fuelWaitThreadless = false
+        rt.fuelWaitBehindCpu = false
+        rt.fuelQueuedYield = false
+        fuelWaiters.remove(rt)
     }
 
     /**
@@ -3228,17 +3259,15 @@ public class Machine private constructor(
         wakeFuelWaitersLocked()
     }
 
-    /** ディスパッチャーから: 燃料待ちを起こし、（起こした数, まだ残っているか）を返す */
-    internal fun dispatchFuelWaiters(): Pair<Int, Boolean> {
-        lock.lock()
-        try {
-            val woken = wakeFuelWaitersLocked()
-            val remaining = fuelWaiters.isNotEmpty()
-            if (!remaining) inDispatcher = false
-            return woken to remaining
-        } finally {
-            lock.unlock()
-        }
+    /**
+     * ディスパッチャーから: 燃料待ちを起こし、まだ残っているか（ディスパッチャーの列に残すか）を返す。
+     * 投げたら [inDispatcher] は立ったままで、ディスパッチャーも列に残す。印を下ろした後には、投げうること（確保など）をしない（#1327）
+     */
+    internal fun dispatchFuelWaiters(): Boolean = lock.withLockValue {
+        scheduler.dispatcher.woken.addAndGet(wakeFuelWaitersLocked().toLong())
+        val remaining = fuelWaiters.isNotEmpty()
+        if (!remaining) inDispatcher = false
+        remaining
     }
 
     /** この台が今取っている、スレッドを持つ待ちの枠の数（#1266）。カーネルロックの中で読み書きする */
@@ -4744,6 +4773,9 @@ internal object MachineLimits {
      * 1 回の保存で書くモジュールの量になる
      */
     internal const val MAX_LIVE_MODULE_BYTES: Long = 32L * 1024 * 1024
+
+    /** 1 台で開いているファイルのパスの重さ（[OpenFile.pathCost]）の合計の上限（バイト。#1396。仮の値。確定は #251） */
+    internal const val OPEN_PATH_BYTES: Long = 8L * 1024 * 1024
 
     /** コンソールの TTY の入力の上限（読める入力＋編集中の行。仮の値。確定は #251） */
     internal const val CONSOLE_INPUT_BYTES: Int = 4 * 1024

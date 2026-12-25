@@ -32,7 +32,10 @@ The original WIT files (with descriptive comments, in Japanese) are in [`core/sr
 - A resource handle is **a kernel fd number**. It shares the number space with p1 fds, so you can close it with `fd_close`, wait on it with `FD_READ` in `poll_oneoff`, and pass it to a child with `spawn` in `kibi:process`
 - `[resource-drop]<resource>` closes the handle like `fd_close`. If the handle is not open or is of another kind, it traps, as in the Component Model
 - Passing an invalid handle to a function whose result has no `error-code` (for example `[method]process.pid`) traps. Functions that return an `error-code` return `bad-descriptor`
-- If the fd table is full, `mfile`; if a machine-wide limit is hit (the number of queues, running timers, processes, and so on), `nfile`. The one exception is the limit on pipes per machine (provisionally 512), which is `mfile`
+- If the fd table is full, `mfile`. If a machine-wide limit is hit, the error is as follows. The table and notes on each page are authoritative for each function
+  - Usually `nfile` (the number of queues, running timers, processes, and so on)
+  - `again` for limits treated as mere congestion, where a retry after a short wait may succeed. Examples: device calls queued without waiting per machine (provisionally 64), the number and size of programs that `spawn` is loading or has waiting to load, the total size of the files of running programs, and pending approval requests of `kibi:computer/access`
+  - `mfile` for the limit on pipes per machine (provisionally 512)
 
 ## Errors
 
