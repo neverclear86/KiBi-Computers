@@ -30,6 +30,7 @@ import kotlin.random.Random
 /** 差分の取り出し・版 2 の形・圧縮・合成（#83、ADR 0083） */
 class DeltaStateTest {
     private class Budget : WasmTableBudget {
+        override val instanceOverheadBytes = java.util.concurrent.atomic.AtomicLong()
         override fun tryReserveBytes(bytes: Long): Boolean = true
 
         override fun tryReserveBytes(bytes: Long, keepBytes: Long): Boolean = true

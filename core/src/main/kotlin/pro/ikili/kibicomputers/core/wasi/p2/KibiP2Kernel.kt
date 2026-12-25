@@ -200,19 +200,19 @@ internal object KibiP2Kernel {
      * パイプを作り、読む端を input-stream、書く端を output-stream で返す（大きさは既定）。表に 2 つ分の空きがなければ、何も作らずに `mfile`
      * （p1 の `FdTable.pipe` と同じ）。
      *
-     * パイプの中身は RAM の勘定（`MemoryAccount`）に入れないので、数は p1 と同じ fd の上限（[DEFAULT_HANDLE_LIMIT]）で抑える
-     * （ADR 0059・0685）: この表にあるパイプの端の stream が足して [DEFAULT_HANDLE_LIMIT] を超えるなら `mfile`。
-     * `HostResourceTable.LIMIT` だけで抑えると、書いてから書く端を drop したパイプを読む端 1 つで保てるので、
-     * プロセスあたり p1（約 1 MiB）の 16 倍のバッファが勘定の外に載る。マシン全体の上限はないので `nfile` は返さない
+     * パイプの中身は RAM の勘定（`MemoryAccount`）に入れず、数で抑える（`docs/design/resources.md`）: 1 プロセスは p1 と同じ fd の上限
+     * （この表にあるパイプの端の stream が足して [DEFAULT_HANDLE_LIMIT] まで）、1 台は [Pipes.create] の上限。どちらも `mfile`（`nfile` は返さない）。
+     * 端を数えるのに表を全部見るので、項目の数を燃料で払う（#1290）
      */
     @Throws(FsException::class)
     private fun pipe(ctx: ProcessContext): CanonValue = ctx.withKernelLock {
         val table = P2.tableLocked(ctx)
         if (HostResourceTable.LIMIT - table.size < 2) fsError(Errno.MFILE, "ホストの resource の数が上限（${HostResourceTable.LIMIT}）")
         val objects = ctx.kernel.objects
+        ctx.hostWork.add(table.size * HostResourceTable.VISIT_FUEL)
         val ends = table.count { it is StreamEntry && it.handle != null && objects[it.objectId] is PipeEnd }
         if (ends + 2 > DEFAULT_HANDLE_LIMIT) fsError(Errno.MFILE, "パイプの端が上限（$DEFAULT_HANDLE_LIMIT）")
-        val ids = Pipes.create(ctx.kernel.objects, Pipes.DEFAULT_CAPACITY)
+        val ids = Pipes.create(objects, Pipes.DEFAULT_CAPACITY)
         val read = table.add(StreamEntry(HandleEntry(ids.read, rights = HandleRights.READ), input = true))
         val write = table.add(StreamEntry(HandleEntry(ids.write, rights = HandleRights.WRITE), input = false))
         CanonValue.Fields(listOf(CanonValue.Handle(read), CanonValue.Handle(write)))

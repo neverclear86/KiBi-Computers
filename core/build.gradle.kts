@@ -302,6 +302,13 @@ fun Test.coreTestDefaults(classFilter: (FileTreeElement) -> Boolean = { true }) 
         systemProperty("kibi.luaReplMachines", it)
         maxHeapSize = "4g"
     }
+    // RAM を埋める台を、既定の枠（最大ヒープの 1/2）で何台動かすか（#1290。GuestRamFillTest。`-Pkibi.ramFillMachines=100`。ヒープは 4 GiB）
+    providers.gradleProperty("kibi.ramFillMachines").orNull?.let {
+        systemProperty("kibi.ramFillMachines", it)
+        maxHeapSize = "4g"
+    }
+    // インスタンス 1 つの固定費をヒープの差で測る（#1290。InstanceOverheadTest。`-Pkibi.instanceOverheadMeasure=true`。ふつうは動かさない）
+    if (providers.gradleProperty("kibi.instanceOverheadMeasure").orNull == "true") systemProperty("kibi.instanceOverheadMeasure", "true")
 }
 
 val testSerial = tasks.register<Test>("testSerial") {
@@ -384,7 +391,7 @@ if (providers.gradleProperty("kibi.stackHeadroom").orNull == "true") {
 }
 
 // ワーカーのスタックの必要量と、深い再帰の底で待つスレッドのメモリ・GC の停止を測る（#1266。-Pkibi.workerStack=true のときだけ作る。
-// build・CI には入れない。測るだけで合否は付けない）。結果は標準出力の「#1266」の行で、設計書（docs/design/stage1-basic-os.md）の 3.2 節に書く
+// build・CI には入れない。測るだけで合否は付けない）。結果は標準出力の「#1266」の行で、設計書（docs/design/resources.md）の「ワーカーのスタック」に書く
 if (providers.gradleProperty("kibi.workerStack").orNull == "true") {
     for (java in listOf(17, 21)) {
         for ((mode, args) in mapOf("Default" to emptyList(), "Xint" to listOf("-Xint"), "C1" to listOf("-XX:TieredStopAtLevel=1"))) {

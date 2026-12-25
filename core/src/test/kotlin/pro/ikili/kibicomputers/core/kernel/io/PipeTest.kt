@@ -14,6 +14,8 @@ import pro.ikili.kibicomputers.core.kernel.fd.IoResult
 import pro.ikili.kibicomputers.core.kernel.fd.PipeFds
 import pro.ikili.kibicomputers.core.kernel.obj.HandleEntry
 import pro.ikili.kibicomputers.core.kernel.obj.HandleRights
+import pro.ikili.kibicomputers.core.kernel.obj.ObjectQuota
+import pro.ikili.kibicomputers.core.kernel.obj.ObjectTable
 import pro.ikili.kibicomputers.core.kernel.process.DEFAULT_HANDLE_LIMIT
 import pro.ikili.kibicomputers.core.kernel.process.ModuleHash
 import pro.ikili.kibicomputers.core.kernel.process.Process
@@ -65,6 +67,54 @@ class PipeTest {
         assertEquals(IoResult.Bytes(3) to "hel", read(p.read, 3))
         assertEquals(IoResult.Bytes(2) to "lo", read(p.read))
         assertEquals(IoResult.WouldBlock(WaitKey(r.streamId, READABLE)), read(p.read).first)
+    }
+
+    @Test
+    fun `1台のパイプは512本までで、513本目は何も作らずにMFILE、中身が消えたら作れる`() {
+        // 1 プロセスは fd 256 本 = 128 本まで。4 つのプロセスで 512 本にし、5 つ目のプロセスで確かめる
+        val tables = (2..6).map { pid ->
+            val p = Process(pid, 0, ProcessKind.BLOCKING, ModuleHash.of(byteArrayOf(1)), false).also { kernel.processes.add(it) }
+            FdTable(p, kernel.objects, sink)
+        }
+        val pipes = tables.take(4).flatMap { t -> List(DEFAULT_HANDLE_LIMIT / 2) { t to t.pipe() } }
+        assertEquals(512, pipes.size)
+        val last = tables.last()
+        fun refused() {
+            val size = kernel.objects.size
+            assertEquals(Errno.MFILE, assertThrows<FsException> { last.pipe() }.errno)
+            assertEquals(size, kernel.objects.size)
+            assertEquals(0, last.size)
+        }
+        refused()
+        val (table, p) = pipes.first()
+        // 片端だけ閉じても、中身は残る
+        table.close(p.write)
+        refused()
+        // 複製した端が残る間も、中身は残る
+        val copy = table.dup(p.read)
+        table.close(p.read)
+        refused()
+        table.close(copy)
+        last.pipe()
+        assertEquals(Errno.MFILE, assertThrows<FsException> { last.pipe() }.errno)
+    }
+
+    @Test
+    fun `復元は1台のパイプの上限を超えていても断らず、減るまで新しいものだけを断る`() {
+        val limit = checkNotNull(ObjectQuota.PIPES.perMachine)
+        val restored = ObjectTable()
+        restored.restoreFrom(limit + 2, (1..limit + 1).associateWith { ByteStream(8) to 1 })
+        val objects = ObjectTable()
+        objects.restoreFrom(restored)
+        for (table in listOf(objects, objects.copyForSnapshot())) {
+            assertEquals(limit + 1, table.count(ObjectQuota.PIPES))
+            assertThrows<FsException> { Pipes.create(table) }
+            table.release(1, sink)
+            assertThrows<FsException> { Pipes.create(table) }
+            table.release(2, sink)
+            Pipes.create(table)
+        }
+        assertEquals(0, restored.count(ObjectQuota.PIPES))
     }
 
     @Test

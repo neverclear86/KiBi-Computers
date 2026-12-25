@@ -27,6 +27,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmValueType
 class WasmInstanceStateTest {
     /** 上限 [limitBytes] のバイト数の勘定 */
     private class Budget(val limitBytes: Long = Long.MAX_VALUE) : WasmTableBudget {
+        override val instanceOverheadBytes = java.util.concurrent.atomic.AtomicLong()
         var used = 0L
 
         override fun tryReserveBytes(bytes: Long): Boolean = tryReserveBytes(bytes, 0)

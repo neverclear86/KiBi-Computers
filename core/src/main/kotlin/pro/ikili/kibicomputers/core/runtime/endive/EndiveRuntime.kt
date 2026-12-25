@@ -1624,6 +1624,9 @@ private class EndiveWasmModule(
      */
     override val retainedCodeBytes: Long by lazy { RetainedCode.bytesOf(module) }
 
+    /** インスタンス 1 つの固定費の見積もり（#1290） */
+    private val overheadBytes: Long = InstanceOverhead.estimate(module)
+
     /** import の関数の型（関数の番号の順） */
     private val importFunctionTypes: List<FunctionType>
 
@@ -1836,7 +1839,17 @@ private class EndiveWasmModule(
 
     @Throws(WasmLinkException::class, WasmLoadException::class, WasmTrapException::class)
     override fun instantiate(config: WasmInstanceConfig): WasmInstance {
-        val wrapper = EndiveWasmInstance(this, config)
+        // 作る前に数える（#1290）。返すのは、作れなかったときと閉じたとき
+        val overhead = InstanceOverhead.reserve(config.tableBudget, overheadBytes)
+        return try {
+            instantiate(config, EndiveWasmInstance(this, config, overhead))
+        } catch (t: Throwable) {
+            overhead.release()
+            throw t
+        }
+    }
+
+    private fun instantiate(config: WasmInstanceConfig, wrapper: EndiveWasmInstance): WasmInstance {
         val values = ImportValues.builder()
         for (imp in rawImports) {
             if (sharesFuel && imp.module == WasmFuel.IMPORT_MODULE && imp.name == WasmFuel.IMPORT_GLOBAL) {
@@ -2159,7 +2172,11 @@ private const val RECOUNT_WORK_SLACK: Long = 1L shl 16
 /** 区切りの間に持つヒープの見積もりに足す余裕（#1095。[GcRecountRun.heapEstimate]） */
 private const val HEAP_ESTIMATE_SLACK: Long = 4L * 1024
 
-private class EndiveWasmInstance(override val module: EndiveWasmModule, private val config: WasmInstanceConfig) : WasmInstance {
+private class EndiveWasmInstance(
+    override val module: EndiveWasmModule,
+    private val config: WasmInstanceConfig,
+    private val overhead: InstanceOverhead,
+) : WasmInstance {
     private var raw: Instance? = null
     private var memoryWrapper: WasmMemory? = null
 
@@ -2540,6 +2557,7 @@ private class EndiveWasmInstance(override val module: EndiveWasmModule, private 
             budgetedMemories.forEach { it.releaseAll() }
             budgetedTables.forEach { it.releaseAll() }
             gcAllocations?.releaseAll()
+            overhead.release()
         }
     }
 }

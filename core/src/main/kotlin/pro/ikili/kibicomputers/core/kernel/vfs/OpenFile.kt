@@ -1,6 +1,8 @@
 package pro.ikili.kibicomputers.core.kernel.vfs
 
+import pro.ikili.kibicomputers.core.kernel.obj.HostFootprint
 import pro.ikili.kibicomputers.core.kernel.obj.KernelObject
+import pro.ikili.kibicomputers.core.kernel.obj.ObjectQuota
 import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
 
@@ -60,6 +62,9 @@ internal class OpenFile(
     /** 書くときは常に終わりに足す（開いたときの値） */
     append: Boolean,
 ) : KernelObject() {
+    // パスは名前ごとの文字列で持つ。いちばん重いのは 1 文字の名前が並ぶとき（深さ MAX_PATH_BYTES / 2）
+    override val footprint: HostFootprint get() = HostFootprint.counted(ObjectQuota.HANDLES, VfsPath.MAX_PATH_BYTES / 2 * PATH_SEGMENT_BYTES)
+
     /** 書くときは常に終わりに足す。開いた後に変えられる（WASI p1 の `fd_fdstat_set_flags`、POSIX の `fcntl(F_SETFL)`） */
     var append: Boolean = append
         internal set
@@ -106,5 +111,10 @@ internal class OpenFile(
     // ファイルシステムに閉じたことを知らせる（カーネルロックの中なので、Vfs が後でロックの外で知らせる。#52）
     override fun onLastClose(sink: WakeSink) {
         if (retained) sink.fileClosed(this)
+    }
+
+    private companion object {
+        /** パスの名前 1 つ（短い `String` とその配列、並びの中の場所）の見積もり（バイト） */
+        const val PATH_SEGMENT_BYTES = 56L
     }
 }

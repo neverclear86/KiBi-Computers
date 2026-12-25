@@ -143,6 +143,7 @@ internal class ProcessLifecycle(private val machine: Machine) {
         if (holder.pid == 0 || child.parentPid != holder.pid) return
         if (holder.handles.entries().values.any { it.objectId == obj.id }) return
         // p2 の `process` のハンドル（ホストの resource の表。#685）も、まだ持っているハンドルとして数える
+        machine.payHostResourceVisitLocked(holder)
         if (holder.hostResources.any { it.objectId == obj.id }) return
         if (child.state.isTerminal) machine.reapLocked(child.pid) else child.parentPid = 0
     }

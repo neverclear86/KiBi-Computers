@@ -173,6 +173,9 @@ public class MachineScheduler private constructor(
 
     internal val hooks = KernelTestHooks()
 
+    /** ヒープの枠（#1290）。テストの差し替え（[hooks]）は、使うときに先に見る */
+    internal val heapBudgets = HeapBudgets(Runtime.getRuntime().maxMemory(), config)
+
     /** 実行ファイルの読み込み（変換・挿入・パース・コンパイル）を行うスレッド（#37。[SchedulerConfig.compilerThreads] 本まで） */
     private val compilerExecutor = ProgramCache.compilerExecutor(config.compilerThreads, config.threadStackBytes)
 
@@ -194,7 +197,7 @@ public class MachineScheduler private constructor(
      * 読み込みを待つ実行ファイルのバイト数の、サーバー全体の上限（#1267。仮: 最大ヒープの 1/8。確定は #251）。1 人の持ち主はその 1/2 まで。
      * テストは [KernelTestHooks.pendingLoadBytesLimit]・[KernelTestHooks.pendingLoadBytesMachineLimit] で差し替える
      */
-    private fun pendingLoadBytesLimit(): Long = hooks.pendingLoadBytesLimit ?: (Runtime.getRuntime().maxMemory() / 8)
+    private fun pendingLoadBytesLimit(): Long = hooks.pendingLoadBytesLimit ?: heapBudgets.pendingLoadBytes
 
     /**
      * サーバー全体の RAM の勘定（#362。上限は [SchedulerConfig.totalMemoryBytes]）。各マシンの勘定（[Machine.memoryAccount]）の親。
@@ -355,7 +358,7 @@ public class MachineScheduler private constructor(
      * 数え直しの途中の状態が持つヒープの、サーバー全体の上限（#1095）。既定は最大ヒープの 1/8（サーバー全体の RAM の勘定の 1/4。仮の値で、確定は #251）。
      * テストは [KernelTestHooks.gcRecountHeapLimit] で差し替える
      */
-    internal val gcRecountHeap = GcRecountHeapBudget(limit = { hooks.gcRecountHeapLimit ?: (Runtime.getRuntime().maxMemory() / 8) })
+    internal val gcRecountHeap = GcRecountHeapBudget(limit = { hooks.gcRecountHeapLimit ?: heapBudgets.gcRecountBytes })
 
     /**
      * 使われている間のプログラムが持ち続けるヒープ（`Program.heapWeight`。インタプリタで動く関数の命令の列と、元のバイト列）の、サーバー全体の上限
@@ -365,9 +368,11 @@ public class MachineScheduler private constructor(
      * 重いプログラムを動かせなくなることを防ぐ。テストは [KernelTestHooks.retainedCodeLimit]・[KernelTestHooks.retainedCodeOwnerLimit] で差し替える
      */
     internal val retainedCode = RetainedCodeBudget(
-        limit = { hooks.retainedCodeLimit ?: (Runtime.getRuntime().maxMemory() / 8) },
-        ownerLimit = { hooks.retainedCodeOwnerLimit ?: ((hooks.retainedCodeLimit ?: (Runtime.getRuntime().maxMemory() / 8)) / 4) },
+        limit = ::retainedCodeLimit,
+        ownerLimit = { hooks.retainedCodeOwnerLimit ?: (retainedCodeLimit() / 4) },
     )
+
+    private fun retainedCodeLimit(): Long = hooks.retainedCodeLimit ?: heapBudgets.retainedCodeBytes
 
     /** [retainedCode] に今数えているバイト数（接続層の負荷試験が読む。#1164） */
     public val retainedCodeBytesNow: Long get() = retainedCode.bytesNow
@@ -962,7 +967,7 @@ public class SchedulerConfig private constructor(builder: Builder) {
     /**
      * 待機点型のプロセスの step を動かすワーカーのスタックの大きさ（#1266。仮の値で、確定は #1309）。設定しなければ、[threadStackBytes] と
      * [DEFAULT_WORKER_STACK_BYTES] の小さい方。深い再帰の底で待つスレッドは使ったスタックを持ち続け、GC もそれを辿るので、必要量に合わせて小さくする。
-     * 必要量の測定は設計書（`docs/design/stage1-basic-os.md`）の 3.2 節
+     * 必要量の測定は `docs/design/resources.md` の「ワーカーのスタック」
      */
     public val workerStackBytes: Long = builder.workerStackBytes ?: minOf(threadStackBytes, DEFAULT_WORKER_STACK_BYTES)
 
@@ -1189,7 +1194,7 @@ public class SchedulerConfig private constructor(builder: Builder) {
         public const val DEFAULT_MAIN_THREAD_BUDGET_NANOS: Long = 5_000_000
 
         /** [totalMemoryBytes] の既定: JVM のヒープの最大値の半分（仮。#251） */
-        private fun defaultTotalMemoryBytes(): Long = Runtime.getRuntime().maxMemory() / 2
+        private fun defaultTotalMemoryBytes(): Long = HeapBudgets.defaultGuestRamBytes(Runtime.getRuntime().maxMemory())
 
         /** 既定の設定 */
         @JvmField
