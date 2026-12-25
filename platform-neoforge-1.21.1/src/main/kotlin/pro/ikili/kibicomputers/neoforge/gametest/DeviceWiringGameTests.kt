@@ -270,7 +270,7 @@ object DeviceWiringGameTests {
     }
 
     /**
-     * つなぐ順は置いた順でなく、ケースから見た面の順（下・上・北・南・西・東。上限に届いたときに同じものが残るように。#1295）
+     * 電源を入れる前に置いたデバイスをつなぐ順は、置いた順でなく、ケースから見た面の順（下・上・北・南・西・東。#1295）
      */
     @JvmStatic
     @GameTest(template = SmokeGameTests.EMPTY)

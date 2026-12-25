@@ -10,7 +10,8 @@ import pro.ikili.kibicomputers.core.kernel.Machine
  * - 候補は、ケースの隣（[Host.neighborKeys]。決まった順）と、そこでつないだデバイスの中継（[DeviceHolder.relayKeys]。
  *   画面の前のキーボードなど）。候補を順に [DeviceRegistry] から引き、空いているもの（[DeviceRegistry.Entry.owner] がいないか、
  *   [DeviceHolder.shareable]）をつなぐ（[rewire]）。つないだ順に `DeviceBus` に入るので、最初につないだ画面がコンソールの出力先になる
- * - 満杯（`DeviceBus.size >= limit`）なら、デバイスを作らずに断る（[Host.onRefused]。#66）。断ったものは、自分のデバイスが外れたときに見直す
+ * - 満杯（`DeviceBus.size >= limit`）なら、デバイスを作らずに断る（[Host.onRefused]。#66）。断ったものは、自分のデバイスが外れたときに見直す。
+ *   つないでいるものは、前の順の候補が後から載っても、上限のためには外さない
  * - 同じマシンに同じ address のデバイスがもうつながっていたら、後から来たほう（今つなごうとしているもの）の address を振り直す
  *   （[DeviceHolder.reassignDeviceAddress]。ブロックの複製など。ADR 0065・0066 の残り）。共有のデバイスを先につないでいたマシンは、
  *   一度外して、次のつなぎ直しで新しい address でつなぐ（マシンごとに address が食い違わないように。#1295）

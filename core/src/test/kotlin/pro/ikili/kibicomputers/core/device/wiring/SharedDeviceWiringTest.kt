@@ -369,6 +369,31 @@ class SharedDeviceWiringTest {
         }
     }
 
+    @Test
+    fun `満杯の台に前の順の位置が後から載っても外さず、入れ直すと位置の順で選ぶ`() = timeout(limit) {
+        Harness().use { h ->
+            val registry = DeviceRegistry<String>()
+            registry.register("up", Holder("up"))
+            val u = h.computer(registry, "down", "up", maxDevices = 1)
+            u.attach()
+            assertEquals(listOf("test:up"), u.kinds())
+            // 前の順の位置に、後から載る（置いた・チャンクを後で読み込んだ）
+            val down = Holder("down")
+            registry.register("down", down)
+            assertEquals(1, u.host.scheduled)
+            settle(listOf(u))
+            assertEquals(listOf("test:up"), u.kinds())
+            assertEquals(0 to 1, u.counts())
+            assertEquals(0, down.live)
+            // 電源の入れ直しでは、全部が載っているので位置の順になる
+            u.wiring.disconnect()
+            u.attach()
+            assertEquals(listOf("test:down"), u.kinds())
+            assertEquals(0 to 1, u.counts())
+            u.wiring.disconnect()
+        }
+    }
+
     /**
      * 登録・取り外し・電源の入り切りを乱数で組み合わせ、知らせが止まるたびに、持ち主の表とマシンの表と数が食い違わないかを確かめる。
      * 中継と例外は、ここでは混ぜない
