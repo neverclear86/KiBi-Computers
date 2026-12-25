@@ -44,7 +44,7 @@ internal class Dispatcher<M : Any>(
     private var workSize = 0
     private var rotation = 0
 
-    /** 前の記録からの失敗の数と、前に記録した tick（ディスパッチャーのスレッドだけが触る） */
+    /** 前の記録からの失敗の数と、前に記録した tick（[noteFailure] のモニターの中） */
     private var unreported = 0L
     private var lastReportTick = 0L
 
@@ -54,12 +54,15 @@ internal class Dispatcher<M : Any>(
     /** 例外を受け止めた回数（数え口。#1327） */
     val failures: AtomicLong = AtomicLong()
 
-    /** 確保の失敗を作るための口（テスト用。#1327）。ディスパッチャーのスレッドが、[Stage] の所で呼ぶ */
+    /** 確保の失敗を作るための口（テスト用。#1327）。[Stage] の所で呼ぶ */
     @Volatile
     var atStage: ((Stage) -> Unit)? = null
 
     /** [atStage] を呼ぶ所 */
     enum class Stage {
+        /** 新しいマシンを [pending] に入れる前（列のロックの中。[add] を呼んだスレッド） */
+        ADD,
+
         /** 新しく入ったマシンを [work] へ移す前（列のロックの中） */
         MERGE,
 
@@ -73,7 +76,10 @@ internal class Dispatcher<M : Any>(
 
     /** 燃料待ちのいるマシンの列に入れる。カーネルロックの中から呼んでよい（列のロックは末端） */
     fun add(machine: M) {
-        lock.withLockValue { pending.add(machine) }
+        lock.withLockValue {
+            atStage?.invoke(Stage.ADD)
+            pending.add(machine)
+        }
     }
 
     /** 列の長さ（テスト用） */
@@ -153,9 +159,11 @@ internal class Dispatcher<M : Any>(
 
     /**
      * 失敗を数え、間引いて WARNING に出す（最初の 1 回と、続いている間は [REPORT_INTERVAL_TICKS] tick に 1 回まで）。
-     * 投げない（ヒープ不足の間は、ログも出せないことがある）
+     * 投げない（ヒープ不足の間は、ログも出せないことがある）。ディスパッチャーのほかに、燃料待ちを起こすほかのスレッドも呼ぶ
+     * （[pro.ikili.kibicomputers.core.kernel.Machine.wakeFuelWaitersLocked]）
      */
-    private fun noteFailure(failure: Throwable) {
+    @Synchronized
+    fun noteFailure(failure: Throwable) {
         try {
             val total = failures.incrementAndGet()
             unreported++
@@ -166,7 +174,7 @@ internal class Dispatcher<M : Any>(
             unreported = 0
             log.log(
                 System.Logger.Level.WARNING,
-                "燃料待ちを起こす途中で例外が起きた（前の記録からの失敗 $since 回、累計 $total 回）。マシンは列に残し、次の tick にやり直す。" +
+                "燃料待ちを起こす途中で例外が起きた（前の記録からの失敗 $since 回、累計 $total 回）。起こせなかった待ち手は列に残し、次の tick にやり直す。" +
                     "続いている間は、$REPORT_INTERVAL_TICKS tick に 1 回だけ記録する",
                 failure,
             )

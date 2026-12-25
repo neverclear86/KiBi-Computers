@@ -323,7 +323,7 @@ internal class ProcessRunner(private val machine: Machine) {
                     Outcome.REARM
                 }
                 tryGrantLocked(rt, observed, threadless = true)?.also { grant = it } == null -> {
-                    // 一時停止中か燃料がない: スレッドを持たずに燃料待ちの列へ（待ちの登録は残す）。
+                    // quiesce 中か燃料がない: スレッドを持たずに燃料待ちの列へ（待ちの登録は残す）。
                     // まだインスタンスのないプロセスは CREATED のまま
                     if (resumed) rt.process.state = ProcessState.RUNNABLE
                     Outcome.NO_FUEL
@@ -556,7 +556,7 @@ internal class ProcessRunner(private val machine: Machine) {
             machine.fuelAccount.refill(observed)
             val grant = tryGrantLocked(rt, observed, threadless = true)
             if (grant == null) {
-                // 一時停止中か燃料がない: スレッドを持たずに燃料待ちの列へ（RUNNABLE のまま）
+                // quiesce 中か燃料がない: スレッドを持たずに燃料待ちの列へ（RUNNABLE のまま）
                 false
             } else {
                 hand = grant
@@ -725,7 +725,7 @@ internal class ProcessRunner(private val machine: Machine) {
             if (recountCost > 0) scheduler.gcRecountFuel.addAndGet(recountCost)
             rt.fuelUnwindRemaining = 0
             scheduler.deactivate(rt)
-            // 巻き戻すと決めたときにマシンの燃料が残っていて（譲るための巻き戻し。#47）、巻き戻しの費用を引いた後も正で、一時停止でなければ、
+            // 巻き戻すと決めたときにマシンの燃料が残っていて（譲るための巻き戻し。#47）、巻き戻しの費用を引いた後も正で、quiesce 中でなければ、
             // 譲ったものとして数える（自分も燃料待ちから起こされ、CPU の列の後ろに並び直す）。費用を引いて 0 以下になったら、
             // 次の tick まで燃料を待つので、巻き戻して燃料を待ったものとして数える
             if (rt.fuelUnwindYield && machine.kernel.fuel > 0 && !machine.isQuiesced) {
@@ -777,17 +777,17 @@ internal class ProcessRunner(private val machine: Machine) {
     }
 
     /**
-     * 一時停止でなく燃料があれば、燃料を渡して grant を返す（燃料を計測しないプロセスは 0）。
+     * マシンが止められて（`Machine.quiesce`）おらず燃料があれば、燃料を渡して grant を返す（燃料を計測しないプロセスは 0）。
      * なければ燃料待ちの列に入れて `null`。カーネルロックの中で、[observedTick] まで補充した後に呼ぶ。
      * [behindCpu] は、列の後ろに置くか（[Machine.addFuelWaiterLocked]。スライスを使った直後に取れなかったスレッドを持つ待ち手。#742）。
-     * 一時停止で取れなかったときも同じ位置に入れる（再開のときは列の全員を起こすので、位置は配分に効かない）。
+     * quiesce 中で取れなかったときも同じ位置に入れる（解いたときは列の全員を起こすので、位置は配分に効かない）。
      *
-     * 確かめた後に tick が進んだ（か一時停止が解けた）なら、ディスパッチャーが列を見終えた後かもしれないので、もう一度見直させる
+     * 確かめた後に tick が進んだ（か quiesce が解けた）なら、ディスパッチャーが列を見終えた後かもしれないので、もう一度見直させる
      * （起こし忘れを防ぐ）。
      */
     private fun tryGrantLocked(rt: ProcessRuntime, observedTick: Long, threadless: Boolean, behindCpu: Boolean = false): Long? {
-        val paused = !scheduler.tryActivate(rt)
-        if (!paused) {
+        val quiesced = !scheduler.tryActivate(rt)
+        if (!quiesced) {
             if (rt.process.unmetered) return 0L
             val grant = machine.fuelAccount.take(observedTick, machine.config.fuelSlice)
             if (grant > 0) {
@@ -797,7 +797,7 @@ internal class ProcessRunner(private val machine: Machine) {
             scheduler.deactivate(rt)
         }
         enqueueFuelWaitLocked(rt, threadless, behindCpu)
-        if (now != observedTick || (paused && !machine.isQuiesced)) scheduler.dispatcher.signal()
+        if (now != observedTick || (quiesced && !machine.isQuiesced)) scheduler.dispatcher.signal()
         return null
     }
 
@@ -882,10 +882,10 @@ internal class ProcessRunner(private val machine: Machine) {
     // ---- CPU・許可・燃料 ----
 
     /**
-     * CPU → 許可を取り、カーネルロックの中で遅延補充してから、停止の印・[precheck]・一時停止・燃料を確かめて grant を返す。
-     * 一時停止か燃料がなければ、許可と CPU を返して燃料待ちの列で待ち、やり直す。
+     * CPU → 許可を取り、カーネルロックの中で遅延補充してから、停止の印・[precheck]・quiesce・燃料を確かめて grant を返す。
+     * quiesce 中か燃料がなければ、許可と CPU を返して燃料待ちの列で待ち、やり直す。
      * [precheck] が `false` を返したら、許可と CPU を返して `null` を返す（待ち直し）。
-     * [onNoFuelLocked] は、一時停止か燃料がなくて燃料待ちの列に入れたとき、待つ前にカーネルロックの中で呼ぶ（状態と数え口を合わせるのに使う）。
+     * [onNoFuelLocked] は、quiesce 中か燃料がなくて燃料待ちの列に入れたとき、待つ前にカーネルロックの中で呼ぶ（状態と数え口を合わせるのに使う）。
      *
      * [afterSlice] は、その tick の最後のスライスを使い切った直後に取り直すところ（燃料切れの処理）。最初の1回で取れなければ、燃料待ちの列の後ろに置く
      * （[Machine.addFuelWaiterLocked]。#742、ADR 0047）。燃料待ちから起こされた後に取れなかったときは、スライスを使っていないので前側に入れる
@@ -1055,7 +1055,7 @@ internal class ProcessRunner(private val machine: Machine) {
         return grant
     }
 
-    /** その場で足せなかったとき、譲るのか（マシンの燃料が残っていて、一時停止でない）。数え口と状態を分けるのに使う。カーネルロックの中で呼ぶ */
+    /** その場で足せなかったとき、譲るのか（マシンの燃料が残っていて、quiesce 中でない）。数え口と状態を分けるのに使う。カーネルロックの中で呼ぶ */
     private fun yieldingLocked(remaining: Long): Boolean =
         !machine.isQuiesced && machine.fuelAccount.afterGiveBack(now, remaining) > 0
 
@@ -1118,9 +1118,9 @@ internal class ProcessRunner(private val machine: Machine) {
      *
      * 譲る相手がいなければ、その場で次のスライスを足して続ける（[renewSliceLocked]）。
      * マシンの燃料が残っていれば（スライスを使い切っただけ。#47）、CPU を返して FIFO の後ろに並び直す。状態は変えない（燃料を待つのではない）。
-     * ただし、CPU を取り直したときにその tick の燃料がもう残っていない（か一時停止）なら、そこから先は燃料を待つので、
+     * ただし、CPU を取り直したときにその tick の燃料がもう残っていない（か quiesce 中）なら、そこから先は燃料を待つので、
      * `WAITING_FUEL` にして `fuelBlockingWaits` に数えてから待つ（譲った回数の `fuelYields` にも数えたまま）。
-     * 残っていない（か一時停止）なら、`WAITING_FUEL` にして次の tick の補充（か再開）を待つ。
+     * 残っていない（か quiesce 中）なら、`WAITING_FUEL` にして次の tick の補充（か quiesce の解除）を待つ。
      *
      * 譲るときに燃料待ちを起こすのが待ち手で止まっていたら（[Machine.isFuelWakeBlockedLocked]。#956）、CPU を返す前に燃料待ちの列の後ろに並ぶ
      * （待機点型が巻き戻して譲るときと同じ。[waitFuelUnwound]）。止まった待ち手とその後ろはスレッドが外れるまで CPU の待ち行列にいないので、

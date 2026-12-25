@@ -2,6 +2,7 @@ package pro.ikili.kibicomputers.core.kernel
 
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.params.ParameterizedTest
@@ -12,10 +13,12 @@ import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
 import pro.ikili.kibicomputers.core.kernel.process.ProcessRuntime
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.kernel.process.StepResult
+import pro.ikili.kibicomputers.core.kernel.sched.Dispatcher.Stage
 import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import pro.ikili.kibicomputers.core.runtime.FakeModule
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /** 燃料待ちを起こす途中で投げても、待ち手を失わず、二重にも動かさない（#1327）。数えるのは受け取った手持ちの回数（1 tick に 1 回） */
@@ -66,12 +69,18 @@ internal class FuelWakeFailureTest {
         }
     }
 
-    /** ディスパッチャーが [target] の待ち手を起こす途中で、1 回だけ投げる */
-    private fun failOnce(h: Harness, target: Machine, queued: Boolean) {
+    /** [thread]（既定はディスパッチャー）が [target] の待ち手を起こす途中で、1 回だけ投げる */
+    private fun failOnce(
+        h: Harness,
+        target: Machine,
+        queued: Boolean,
+        thread: Thread = h.scheduler.dispatcher.thread,
+        failure: Throwable = OutOfMemoryError("test"),
+    ) {
         val left = AtomicInteger(1)
         h.scheduler.hooks.duringFuelWake = { m, _, q ->
-            if (m === target && q == queued && Thread.currentThread() === h.scheduler.dispatcher.thread && left.getAndDecrement() > 0) {
-                throw OutOfMemoryError("test")
+            if (m === target && q == queued && Thread.currentThread() === thread && left.getAndDecrement() > 0) {
+                throw failure
             }
         }
     }
@@ -148,6 +157,79 @@ internal class FuelWakeFailureTest {
             h.scheduler.tick()
             eventuallyEquals(0) { m.fuelWaiterCount }
             assertFalse(m.cpu.hasReservation(rt), "CPU に着かないスレッドの予約を取った")
+            m.stop()
+        }
+    }
+
+    @Test
+    fun `quiesce を解くスレッドが起こす途中で投げても、close は投げず、ディスパッチャーがやり直す`() {
+        Harness().use { h ->
+            val m = h.machine(fuelPerTick = FUEL, fuelSlice = FUEL)
+            val p = Spin(h, m, ProcessKind.BLOCKING)
+            h.scheduler.tick()
+            val grants = p.startWaiting(h)
+            val quiesce = m.quiesce()
+            h.scheduler.tick()
+            // テストのスレッドで投げる分は、受け止め損ねても JUnit が落ちた結果を出せる例外にする（OutOfMemoryError はテストの JVM ごと落ちる）
+            failOnce(h, m, queued = false, thread = Thread.currentThread(), failure = IllegalStateException("test"))
+            // カーネルロックを持ったまま解く: ディスパッチャーに先に起こされず、このスレッドが起こす
+            m.lock.withLockValue { quiesce.close() }
+            assertEquals(1L, h.scheduler.dispatcher.failures.get())
+            p.awaitWaiting(grants + 1)
+            m.stop()
+        }
+    }
+
+    @Test
+    fun `燃料を返すプロセスが起こす途中で投げても、返した側は落ちない`() {
+        Harness().use { h ->
+            val m = h.machine(fuelPerTick = FUEL, fuelSlice = FUEL)
+            val p = Spin(h, m, ProcessKind.BLOCKING)
+            h.scheduler.tick()
+            val grants = p.startWaiting(h)
+            val armed = AtomicBoolean(true)
+            val threwOutsideDispatcher = AtomicBoolean(false)
+            // 外すまで、p はどのスレッドからも起こせない（ディスパッチャーに先に起こされると、返すときに待ち手がいない）
+            h.scheduler.hooks.duringFuelWake = { _, pid, queued ->
+                if (armed.get() && pid == p.rt.pid && !queued) {
+                    if (Thread.currentThread() !== h.scheduler.dispatcher.thread) threwOutsideDispatcher.set(true)
+                    throw OutOfMemoryError("test")
+                }
+            }
+            h.scheduler.tick()
+            eventuallyEquals(1L) { h.scheduler.dispatcher.failures.get() }
+            // 燃料を少しだけ使って終わるプロセス。残りを返すときに p を起こしに行く
+            val module = FakeModule.builder().fuelMetered().export("run", VOID) { ctx, _ -> ctx.step(1); LongArray(0) }.build()
+            val other = m.spawnRt(h.program(module), runDriver())
+            eventuallyLocked(m, { "終わらない: ${other.process.state}" }) { other.process.state.isTerminal }
+            assertEquals(ProcessState.EXITED, m.lock.withLockValue { other.process.state }, "${other.lastError}")
+            assertTrue(threwOutsideDispatcher.get(), "返すプロセスが起こしていない")
+            armed.set(false)
+            h.scheduler.tick()
+            p.awaitWaiting(grants + 1)
+            m.stop()
+        }
+    }
+
+    @Test
+    fun `ディスパッチャーの列に入れるのに失敗しても、次に燃料待ちに入るときに入れ直す`() {
+        Harness().use { h ->
+            val m = h.machine(fuelPerTick = FUEL, fuelSlice = FUEL)
+            val failOnce = AtomicInteger(1)
+            h.scheduler.dispatcher.atStage = { stage -> if (stage == Stage.ADD && failOnce.getAndDecrement() > 0) throw OutOfMemoryError("test") }
+            // 1 本目は、燃料待ちに入るところで投げて落ちる（待ち手は燃料待ちの列に残る）
+            val first = m.spawnRt(h.program(spinForever()), runDriver())
+            h.scheduler.tick()
+            eventuallyLocked(m, { "落ちない: ${first.process.state}" }) { first.process.state.isTerminal }
+            val second = m.spawnRt(h.program(spinForever()), runDriver())
+            var grants = 0L
+            eventuallyLocked(m, { "2 本目が燃料待ちに入らない: ${second.process.state}、燃料待ち ${m.fuelWaiterCount}" }) {
+                grants = second.fuelGrants
+                m.fuelWaiterCount == 2 && m.kernel.fuel <= 0
+            }
+            assertEquals(1, h.scheduler.dispatcher.size, "燃料待ちがいるのに、ディスパッチャーの列にいない")
+            h.scheduler.tick()
+            eventuallyLocked(m, { "手持ちを受け取らない: ${second.process.state}、${second.fuelGrants} 回" }) { second.fuelGrants == grants + 1 }
             m.stop()
         }
     }

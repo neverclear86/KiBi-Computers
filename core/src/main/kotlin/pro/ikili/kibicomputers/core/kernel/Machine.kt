@@ -2683,7 +2683,7 @@ public class Machine private constructor(
 
     /**
      * イベントを、種類の合うイベントキューに配る（#63、ADR 0063。出す側はタイマー #64、デバイス #65・#67、入力 #143、ネットワーク #164）。
-     * どのスレッドから呼んでもよい。待たない（カーネルロックを短く取る）。一時停止中・止まったマシンでも受け付ける（キューがなければ捨てる）。
+     * どのスレッドから呼んでもよい。待たない（カーネルロックを短く取る）。quiesce で止めている間・止まったマシンでも受け付ける（キューがなければ捨てる）。
      * 配ったキューの数を返す（あふれて捨てた分は数えない）
      */
     internal fun postEvent(event: KernelEvent): Int = lock.withLockValue { kernel.events.post(event, kernel.objects, wakeSink) }
@@ -3114,8 +3114,20 @@ public class Machine private constructor(
      *
      * 燃料待ちの列から外すのは、CPU の待ち行列へ入れ終えてから（#1327）。途中で投げても（ヒープ不足など）待ち手は列に残り、
      * 次に起こすときにやり直す。入れ終えた印は [ProcessRuntime.fuelReady] で、印の立った待ち手は起こし直さずに外す（二重に動かさない）
+     *
+     * 投げない（#1327）。呼び手はディスパッチャーのほかに、燃料を返したプロセス、step のスレッドの後始末（[fuelWaiterThreadDetachedLocked]）、
+     * quiesce の解除で、例外が届くと、返した側のプロセスが落ちる・スレッドの登録が残る・ディスパッチャーへの知らせが飛ぶ。受け止めて記録し
+     * （`Dispatcher.noteFailure`）、残った待ち手はディスパッチャーが次の tick にやり直す。投げた回は 0 を返す
      */
-    internal fun wakeFuelWaitersLocked(): Int {
+    internal fun wakeFuelWaitersLocked(): Int = try {
+        wakeEachFuelWaiterLocked()
+    } catch (t: Throwable) {
+        scheduler.dispatcher.noteFailure(t)
+        0
+    }
+
+    /** [wakeFuelWaitersLocked] の中身。途中で投げうる */
+    private fun wakeEachFuelWaiterLocked(): Int {
         if (fuelWaiters.isEmpty() || isQuiesced) return 0
         val hasFuel = fuelAccount.estimate(scheduler.now) > 0
         var woken = 0

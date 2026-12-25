@@ -96,9 +96,9 @@ internal class KernelTestHooks {
     var afterGcRecountSlice: ((Machine, Int, Boolean) -> Unit)? = null
 
     /**
-     * 燃料待ちの待ち手 1 つを起こす途中（カーネルロックの中。ディスパッチャーか、燃料を返したプロセスのスレッド。#1327）。
-     * 3 つ目の引数は、CPU の待ち行列へ入れ終えたか（`false` なら入れる前、`true` なら入れた後・燃料待ちの列から外す前）。
-     * 例外を投げると、起こす途中のヒープ不足などを作れる
+     * 燃料待ちの待ち手 1 つを起こす途中（カーネルロックの中。起こす側のスレッド: ディスパッチャー、燃料を返したプロセス、外れた step、
+     * quiesce の解除。#1327）。3 つ目の引数は、CPU の待ち行列へ入れ終えたか（`false` なら入れる前、`true` なら入れた後・燃料待ちの列から外す前）。
+     * 例外を投げると、起こす途中のヒープ不足などを作れる（[Machine.wakeFuelWaitersLocked] が受け止める）
      */
     @Volatile
     var duringFuelWake: ((Machine, Int, Boolean) -> Unit)? = null

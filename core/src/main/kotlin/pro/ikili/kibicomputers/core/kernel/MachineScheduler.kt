@@ -249,7 +249,7 @@ public class MachineScheduler private constructor(
 
     /**
      * 燃料切れで、スレッドを持ったまま燃料を待った回数（数え口。#339）。
-     * スレッドを持ったまま譲った（[fuelYields]）後、CPU を取り直したらその tick の燃料が残っていなかった（か一時停止）ときと、
+     * スレッドを持ったまま譲った（[fuelYields]）後、CPU を取り直したらその tick の燃料が残っていなかった（か quiesce 中）ときと、
      * 燃料待ちの列に並んで起こせなかったとき（#1085）も、ここに数える（#47）
      */
     internal val fuelBlockingWaits = AtomicLong()
@@ -264,10 +264,10 @@ public class MachineScheduler private constructor(
     internal val fuelSliceRenewals = AtomicLong()
 
     /**
-     * スライスを使い切り、マシンの燃料がまだ残っている（一時停止でない）のに CPU と許可を返した回数（数え口。#47）。
+     * スライスを使い切り、マシンの燃料がまだ残っている（quiesce 中でない）のに CPU と許可を返した回数（数え口。#47）。
      * ほかのプロセスに譲ったときと、手持ちを渡した tick が進んだので許可を回したときの両方。
      * 巻き戻して返したものも、スレッドを持ったまま返したものも数える。巻き戻すものは、巻き戻しの費用を引いた後の燃料が正のときだけ数える。
-     * 燃料が残っていない・一時停止のときは [fuelUnwinds]・[fuelBlockingWaits] に数え、ここには数えない。
+     * 燃料が残っていない・quiesce 中のときは [fuelUnwinds]・[fuelBlockingWaits] に数え、ここには数えない。
      * 譲った後、CPU を取り直したら燃料が残っていなかったものは、ここと [fuelBlockingWaits] の両方に数える。
      * 譲って燃料待ちの列に並んだものが、起こす側に燃料がなくて起こせなかったときも、ここと [fuelBlockingWaits] の両方に数える（#1085）
      */
