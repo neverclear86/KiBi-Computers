@@ -281,7 +281,7 @@ internal class ProcessRuntime(
      */
     var guestCallDepth: Int = 0
 
-    /** ホスト関数の途中で足した、まだ払っていない燃料（#1268。払うのは `ProcessRunner.payHostWork`）。プロセスのスレッドだけが読み書きする */
+    /** ホスト関数の途中で足した、まだ払っていない燃料（#1268。払うのは `ProcessRunner.payingHostWork`）。プロセスのスレッドだけが読み書きする */
     val hostWork: HostWork = HostWork()
 
     /** 燃料待ちの条件変数（カーネルロックの） */
