@@ -135,7 +135,7 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
     }
 
     /** 電源と状態。サーバーでだけ動く（クライアントでは常に [ComputerStatus.OFF]） */
-    val computer: ComputerCase<MachineKey> = ComputerCase(tier, machineEvents) { if (!quietChange) setChanged() }
+    val computer: ComputerCase<MachineKey> = ComputerCase(tier, machineEvents, ::discardPreviousRun) { if (!quietChange) setChanged() }
 
     /**
      * 電源の状態が変わっても [setChanged] を呼ばない間（[settleStopped] の `quiet`）。アンロード中・FULL でなくなったチャンクの上で
@@ -686,6 +686,12 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
             isClaimDeferred = false
             store.deleteWhenClaimed(this)
         }
+    }
+
+    /** 新しい走りを始める直前（#1284）: 前の走りの世代を消す仕事を入れる（ID・置き場がなければ何もない） */
+    private fun discardPreviousRun() {
+        val store = WorldMachineSaves.current ?: return
+        store.beginNewRun(currentIdentity ?: return, owner ?: return)
     }
 
     /**

@@ -24,7 +24,8 @@ import pro.ikili.kibicomputers.neoforge.registry.KiBiMenus
  *
  * - 部品スロットは、種類（[PartKind]）ごとに縦の列に並べる。列の数は種類の数で、行の数はティアで変わる
  * - 電源ボタンは、メニューのボタン（[POWER_BUTTON]。バニラの `ServerboundContainerButtonClickPacket`）で送る
- * - 状態は [status]・[error]・[missingParts]・[bootFailure]・[coldBootCause] で読む（クライアントでは、サーバーから同期した値）
+ * - 状態は [status]・[error]・[missingParts]・[bootFailure]・[coldBootCause]・[inUseDevices]・[overLimitDevices] で読む
+ *   （クライアントでは、サーバーから同期した値）
  */
 class CaseMenu private constructor(
     containerId: Int,
@@ -80,6 +81,12 @@ class CaseMenu private constructor(
     val coldBootCause: ColdBootCause?
         get() = ColdBootCause.entries.getOrNull(data.get(DATA_COLD_BOOT) - 1)
 
+    /** ほかのコンピューターが使っていてつなげないデバイスの数（#1295） */
+    val inUseDevices: Int get() = data.get(DATA_IN_USE)
+
+    /** 上限に達していてつなげないデバイスの数（#1295） */
+    val overLimitDevices: Int get() = data.get(DATA_OVER_LIMIT)
+
     override fun clickMenuButton(player: Player, id: Int): Boolean {
         if (id != POWER_BUTTON) return false
         // 権限はサーバーで確かめる（#131。メンバーから外れた人の押下を受けない）
@@ -119,25 +126,27 @@ class CaseMenu private constructor(
         private const val DATA_MISSING = 2
         private const val DATA_BOOT_FAILURE = 3
         private const val DATA_COLD_BOOT = 4
-        private const val DATA_COUNT = 5
+        private const val DATA_IN_USE = 5
+        private const val DATA_OVER_LIMIT = 6
+        private const val DATA_COUNT = 7
 
         /** GUI の大きさ */
         const val IMAGE_WIDTH: Int = 176
-        const val IMAGE_HEIGHT: Int = 193
+        const val IMAGE_HEIGHT: Int = 202
 
         /** 部品スロットの左上と間隔（アイテムの描画位置。枠はその1つ外） */
         const val PART_X: Int = 12
         const val PART_Y: Int = 20
         const val PART_COLUMN_STEP: Int = 22
 
-        /** 状態の行（2行まで）の y */
+        /** 状態の欄（状態の行と、その下の理由・数の行。3行まで）の y */
         const val STATUS_Y: Int = 78
 
         /** 持ち物の位置 */
         const val INVENTORY_X: Int = 8
-        const val INVENTORY_LABEL_Y: Int = 100
-        const val INVENTORY_Y: Int = 111
-        const val HOTBAR_Y: Int = 169
+        const val INVENTORY_LABEL_Y: Int = 109
+        const val INVENTORY_Y: Int = 120
+        const val HOTBAR_Y: Int = 178
 
         /** [kind] の列の x */
         fun partSlotX(kind: PartKind): Int = PART_X + kind.ordinal * PART_COLUMN_STEP
@@ -169,6 +178,8 @@ class CaseMenu private constructor(
                     DATA_MISSING -> computer.missingParts.fold(0) { mask, kind -> mask or (1 shl kind.ordinal) }
                     DATA_BOOT_FAILURE -> computer.bootFailure?.let { it.ordinal + 1 } ?: 0
                     DATA_COLD_BOOT -> computer.coldBootCause?.let { it.ordinal + 1 } ?: 0
+                    DATA_IN_USE -> be.wiring.inUseDevices
+                    DATA_OVER_LIMIT -> be.wiring.overLimitDevices
                     else -> 0
                 }
             }

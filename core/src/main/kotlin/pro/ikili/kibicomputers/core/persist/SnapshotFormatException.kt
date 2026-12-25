@@ -16,3 +16,13 @@ public open class SnapshotFormatException @JvmOverloads constructor(message: Str
  * [ColdBootCause.OVER_LIMIT] にする（壊れているのではないことを、管理者に分かるようにする）
  */
 internal class SnapshotLimitException(message: String) : SnapshotFormatException(message)
+
+/**
+ * 保存データの外枠・節・層の版を知らない（#1284）。壊れているのではなく、別の版の MOD が書いたものかもしれないので、
+ * 読む側は冷えた起動にはするが、前の世代へ進まず、世代も消さない（`docs/design/persistence.md` の X13）
+ */
+internal class SnapshotVersionException(message: String) : SnapshotFormatException(message)
+
+/** 中身が壊れていて、何度読んでも戻せない（#1284）。版の違い・上限超え・I/O の失敗は、壊れているとは言えないので偽 */
+internal val IOException.isBrokenSnapshot: Boolean
+    get() = this is SnapshotFormatException && this !is SnapshotVersionException && this !is SnapshotLimitException
