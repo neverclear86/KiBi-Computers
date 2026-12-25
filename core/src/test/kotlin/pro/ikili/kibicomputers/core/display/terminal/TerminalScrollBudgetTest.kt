@@ -109,6 +109,31 @@ class TerminalScrollBudgetTest {
     }
 
     @Test
+    fun `大きさの変更で作り直したセルも重さに数える`() {
+        val t = AnsiTerminal(TextBuffer(4, 2), 256)
+        t.resize(6, 3)
+        assertEquals(6L * 3, t.cost)
+        // 幅が同じなら、増えた行だけを作る
+        t.resize(6, 5)
+        assertEquals(6L * 2, t.cost)
+        // 代替画面の間は、控えの画面の分も数える
+        t.write("\u001b[?1049h")
+        t.resize(8, 5)
+        assertEquals(8L * 5 * 2, t.cost)
+    }
+
+    @Test
+    fun `外から大きさを変えた後の書き込みは、控えの作り直しを数え、上限を超えても1バイトは読む`() {
+        val t = AnsiTerminal(TextBuffer(4, 2), 256)
+        t.write("\u001b[?1049h")
+        t.buffer.resize(6, 3)
+        val bytes = "ab".encodeToByteArray()
+        assertEquals(1, t.write(bytes, 0, bytes.size, 1))
+        // 控えの 6x3 セルと、読んだ1バイトと、書いた1セル
+        assertEquals(6L * 3 + 2, t.cost)
+    }
+
+    @Test
     fun `1行送りの連打も上限で止まる`() {
         val t = AnsiTerminal(TextBuffer(160, 50), 256)
         // カーソルを最後の行に置き、LF のたびにスクロールさせる

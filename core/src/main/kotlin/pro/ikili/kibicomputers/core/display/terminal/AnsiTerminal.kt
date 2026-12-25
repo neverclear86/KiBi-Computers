@@ -141,7 +141,7 @@ internal class AnsiTerminal(
     private var scrollFg = 0
     private var scrollBg = 0
 
-    /** 最後の [write] で触ったセルの数（読んだバイトの数を含む）。上限を渡して書くときの目安。 */
+    /** 最後の [write] か [resize] で触ったセルの数（読んだバイトの数を含む）。上限を渡して書くときの目安。 */
     var cost: Long = 0
         private set
 
@@ -157,6 +157,7 @@ internal class AnsiTerminal(
     /**
      * [write] と同じだが、触ったセルの数（[cost]）が [budget] に届いたら、そこで読むのを止める。
      * 1つの操作の途中では止めないので、[cost] は [budget] を1回の操作（画面の大きさ程度）の分まで超えうる。
+     * [buffer] の大きさが外から変わっていて代替画面の控えを作り直すときは、その分も超えうる。
      * [budget] が正なら、少なくとも1バイトは読む。
      *
      * @return 読んだバイト数。残りは次に（同じ続きから）渡す
@@ -168,7 +169,8 @@ internal class AnsiTerminal(
         var i = offset
         val end = offset + length
         // 溜めている文字とスクロールは後で必ず書くので、書く前から上限に数える（数えないと、上限を2回の操作の分だけ超える。#1270）
-        while (i < end && cost + runCells + pendingScrollCost() < budget) {
+        // 最初の1バイトは、大きさを合わせる重さ（syncSize）が上限を超えていても読む
+        while (i < end && (cost + runCells + pendingScrollCost() < budget || i == offset && budget > 0)) {
             cost++
             decode(bytes[i++].toInt() and 0xFF)
         }
@@ -186,9 +188,10 @@ internal class AnsiTerminal(
 
     /** 画面の大きさを変える（[buffer] の大きさを変え、スクロール領域を画面全体に戻す）。 */
     fun resize(columns: Int, rows: Int) {
+        cost = 0
         flushRun()
         flushScroll()
-        buffer.resize(columns, rows)
+        cost += buffer.resize(columns, rows)
         syncSize()
         publishCursor()
     }
@@ -986,7 +989,7 @@ internal class AnsiTerminal(
         cursorY = cursorY.coerceIn(0, rows - 1)
         wrapPending = false
         tabStops = tabStops?.let { old -> BooleanArray(columns) { if (it < old.size) old[it] else it % TAB_WIDTH == 0 } }
-        savedMain?.resize(columns, rows)
+        savedMain?.let { cost += it.resize(columns, rows) }
     }
 
     private class SavedCursor(
