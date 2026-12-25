@@ -29,8 +29,8 @@ import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 /**
  * コンポーネントの lift・lower の燃料（#1371）: どの抜け方でも、写した分をちょうど 1 回払う。
  *
- * 例外で抜けると、手持ちの残りは返さず、借りだけを返す。渡すバイト数を 1 tick の燃料より十分に重くして借りにするので、使った燃料の合計
- * （`fuelConsumedTotal`）は「それまでに使った分 + lift・lower の分」にちょうど等しい。バイト数だけを変えた 2 回の差で比べる
+ * 例外で抜けると、手持ちの残りは返さず、払う分はそのまま借りにして返す。使った燃料の合計（`fuelConsumedTotal`）は「受け取った手持ち +
+ * lift・lower の分」になるので、バイト数だけを変えた 2 回の差で比べる
  */
 @Timeout(10, unit = TimeUnit.MINUTES) // 止まったときの保険（合否の基準ではない。#916）
 class ComponentLiftFuelTest {
@@ -151,7 +151,8 @@ class ComponentLiftFuelTest {
             it.chargeFuel(100_000)
             throw IllegalStateException("本体の失敗")
         }
-        assertEquals(100_000, charged - trap)
+        // その場で引いた分は、手持ちで足りる分だけ、捨てる手持ちに含まれる
+        assertTrue(charged - trap in 100_000 - PER_TICK..100_000, "差: ${charged - trap}")
     }
 
     @Test
@@ -192,6 +193,22 @@ class ComponentLiftFuelTest {
         // 返した後の手持ちの残り（1 tick の燃料まで）は、例外で抜けると返さない
         val expected = HEAVY + 2 * (SIZE / 8L)
         assertTrue(used in expected..expected + 2 * PER_TICK, "使った燃料: $used（見込み $expected）")
+    }
+
+    @Test
+    fun `callee が手持ちを使い切った後にトラップしても、使った分を lift・lower の分に充てない`() {
+        // 正の手持ちを入口で読み、loop で使い切って次のスライスを受け取る。呼び出しを挟まないので、グローバルは入口の正の値のまま落ちる
+        val loop = { n: Int, end: String ->
+            "(local.set ${d}n (i32.const $n)) " +
+                "(loop ${d}l (br_if ${d}l (local.tee ${d}n (i32.sub (local.get ${d}n) (i32.const 1))))) $end"
+        }
+        // 落ちるのが最後のスライスのどこになるかは回数で変わるので、ずらして 3 通り
+        for (n in listOf(10_000, 10_600, 11_200)) {
+            val returned = consumed(component(call("f", SIZE), loop(n, "")), ProcessState.EXITED)
+            val trapped = consumed(component(call("f", SIZE), loop(n, "unreachable")))
+            // 落ちる方は戻った後の数命令を動かさない（[FEW]）。多くなるのは、捨てる手持ちの分まで
+            assertTrue(trapped in returned - FEW..returned + PER_TICK, "n=$n: 落ちた $trapped、戻った $returned")
+        }
     }
 
     @Test
@@ -248,6 +265,9 @@ class ComponentLiftFuelTest {
 
     private companion object {
         const val PER_TICK = 10_000L
+
+        /** 呼び出しから戻った後に動く、数命令の燃料の上限 */
+        const val FEW = 100L
 
         /** 渡す list のバイト数の大きい方（小さい方は半分）。どちらの燃料も [PER_TICK] より十分に大きい */
         const val SIZE = 1 shl 20

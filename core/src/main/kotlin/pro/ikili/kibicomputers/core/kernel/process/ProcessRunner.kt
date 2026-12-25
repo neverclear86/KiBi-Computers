@@ -1818,13 +1818,15 @@ internal class ProcessRunner(private val machine: Machine) {
     /**
      * ホスト側の仕事の燃料 [fuel] を今の手持ちから引き、借り（[ProcessRuntime.hostDebt]）を合わせる。手持ちを持つインスタンスがなければ捨てる。
      *
-     * [threw]（例外で抜けている）なら、グローバルは古いことがある（ADR 0043）: 中で動いたゲストが燃料切れの処理で借りを返しても、新しい手持ちは
-     * ゲストのローカルに入るだけで、トラップすると返す前の負の値がグローバルに残る。そこから借りを出すと、返した分をもう一度引くので、
-     * まだ返していない借りより下には見ない（#1371）。カーネルロックの中で呼ぶ
+     * [threw]（例外で抜けている）なら、借りは手持ち（グローバル）を読まずに出し、まだ返していない借りに [fuel] をそのまま足す（#1371）。
+     * 中で動いたゲストがトラップすると、グローバルは使う前・燃料切れの処理の前の値のまま残る（ADR 0043）: 正の値を読むと使い終えた分を
+     * 支払いに充て、負の値を読むと返した借りをもう一度引く。例外で抜けたら手持ちの残りは返さないので、手持ちで足りる分も借りにする
+     * （多く引くのは、捨てる手持ちの分まで）。ドライバーが例外を受けて正常に終わるときは、手持ちを返して借りは使わない。
+     * カーネルロックの中で呼ぶ
      */
     private fun deductLocked(rt: ProcessRuntime, fuel: Long, threw: Boolean = false) {
         val holder = rt.currentHolder ?: return
-        val before = if (threw) maxOf(holder.fuel, rt.hostDebt) else holder.fuel
+        val before = if (threw) rt.hostDebt else holder.fuel
         holder.fuel -= fuel
         rt.hostDebt = minOf(before - fuel, 0)
     }
