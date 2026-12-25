@@ -179,6 +179,9 @@ KiBi のコンピューターは、Minecraft の中のブロック（ケース�
   - **段2** に落ちた関数や葉の関数の中で燃料が切れたら、**スレッドを持ったまま**燃料を待つ。
   - 入力・イベントの待ちは、どちらの段でもスレッドを持たない。
 - **変換できない作りは、p1 も p2 も `exec` が `NOEXEC` で断る**（#367・#844）。`BLOCKING`（専用スレッド 16 MiB）で動くのは、テストで変換をかけずに直接読み込んだものだけ。
+- **動かせない WASM の理由は、画面に 1 行出す**（#1333）。ゲストの `spawn` が `NOEXEC` で、ファイルが `\0asm` で始まるとき、カーネルがコンソールに英語の `kibi: cannot run <パス>: <理由>` を書く（`Machine` のプロセスを作る所の 1 か所）。`spawn` の ABI は変えず、親が文を受け取る口は作らない。
+  - 理由は内部の診断の文（例外の message。日本語）とは別に、断る所で持たせる（`UserReasons`）。作り手が直せるものにだけ付ける: 版違い・ない import・型違い・`cabi_realloc` がない・`_start` や `run` がない・p3・GC・待てない作り。
+  - import の名前とパスは信用せず、端末の制御の文字を消して長さを切る。
 - **本番でスレッドを持つ待ち**は、巻き戻せないところでの燃料待ち（段2・前借りの上限・start 関数やホスト関数から呼んだゲストの中）と、作っている途中の待ちだけ（ADR 1182）。本数には枠があり、取れないプロセスだけが終わる（[resources.md](resources.md) の「スレッドを持つ待ちの枠」。#1266）。
 - 許可と公平・燃料・メモリ・枠の決まりは [resources.md](resources.md) に移した（#1290）: 「許可と公平」「メモリ」「中断と再開の費用」「スレッドを持つ待ちの枠」「実行ファイルのバイト列と、読み込んだプログラムの枠」「ワーカーのスタック」。
 
@@ -366,6 +369,11 @@ KiBi のコンピューターは、Minecraft の中のブロック（ケース�
   - fork がないので、サブシェルは子の sh。
   - 行編集は Emacs 風で、補完がある。履歴は `~/.sh_history`。対話型で起動すると `$HOME/.profile` を読む（#1186）。
   - 対話型では、前面の子が Ctrl+C・Ctrl+\\ で止まったら、打った行の残り（ループの次の周・`;` の後ろ・関数の残り）を捨てる。`$?` は 130・131（0101、#1275）。
+- **WASM でないファイルの起こし方**（#19・#1333）:
+  - `spawn` が `NOEXEC` のファイルは、`#!` の行のプログラム → 名前が `.lua` で終わるなら `/bin/lua` → `sh` の順で渡す。この決まりは `os/lib/kibi/cli.zig` の 1 か所（`interpreterFor`）に置き、sh と `cli.run`（`env`・`xargs`）が使う。
+  - `sh` は、スクリプトを開いた所と `.` で先頭 256 バイトを見て、NUL があれば 1 行も動かさず、126 で終わる（バイナリを文として読むと、中の `>` でファイルができる）。動かせない WASM もここで止まる。
+  - 名前は `PATH` から探し、今のディレクトリは暗黙に探さない。対話型の sh は、打った名前が今のディレクトリのファイルなら `./名前` を試すと教える。
+  - nano と vi は、ない `.lua` を開くと 1 行目に `#!/bin/lua` を入れる。変えた印は付けないので、何も打たずに終わればファイルはできない。
 - **コマンド 52 本**: <!-- check: os-bin-commands=52 -->
   - ファイル: `cat cp ls mkdir mv rm rmdir touch du head tail wc grep sort uniq tee basename dirname which find stat cut tr diff` <!-- check: os-bin-command-names=cat,cp,ls,mkdir,mv,rm,rmdir,touch,du,head,tail,wc,grep,sort,uniq,tee,basename,dirname,which,find,stat,cut,tr,diff -->
   - シェルまわり: `echo true false env printenv xargs sleep seq yes date clear pwd kill` <!-- check: os-bin-command-names=echo,true,false,env,printenv,xargs,sleep,seq,yes,date,clear,pwd,kill -->

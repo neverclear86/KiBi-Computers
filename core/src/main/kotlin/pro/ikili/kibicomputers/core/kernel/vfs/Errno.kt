@@ -99,11 +99,16 @@ internal enum class Errno(val code: Int) {
  *
  * カーネルの不整合ではない（プログラムの誤りや、ディスクの状態による失敗）。
  */
-internal class FsException(val errno: Errno, message: String? = null) : Exception(message ?: errno.name) {
+internal class FsException(
+    val errno: Errno,
+    message: String? = null,
+    /** 画面に出す短い英語の理由（実行ファイルを動かせない `NOEXEC` で、作り手が直せるものだけ。#1333）。[message] は内部の診断の文 */
+    val userReason: String? = null,
+) : Exception(message ?: errno.name) {
     init {
         require(errno != Errno.SUCCESS) { "SUCCESS は失敗ではない" }
     }
 }
 
 /** [errno] で失敗する */
-internal fun fsError(errno: Errno, message: String? = null): Nothing = throw FsException(errno, message)
+internal fun fsError(errno: Errno, message: String? = null, userReason: String? = null): Nothing = throw FsException(errno, message, userReason)

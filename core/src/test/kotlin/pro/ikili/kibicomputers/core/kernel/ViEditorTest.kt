@@ -893,6 +893,27 @@ class ViEditorTest {
     }
 
     @Test
+    fun `新しいluaは1行目にシバンが入り、何も打たずにqで終われる`() {
+        vi(listOf("new.lua")) {
+            assertEquals("#!/bin/lua", row(0))
+            assertEquals(0 to 1, host.cursor())
+            keys(":q\r")
+            assertEquals(0, finish())
+            assertEquals(null, file("/home/new.lua"))
+        }
+        vi(listOf("hello.lua")) {
+            keys("iprint(1)$esc")
+            // 読み直しても、ないファイルなら起動と同じ始め方になる
+            keys(":e!\r")
+            assertEquals("#!/bin/lua", row(0))
+            assertEquals("", row(1))
+            keys("iprint(2)$esc:wq\r")
+            assertEquals(0, finish())
+            assertEquals("#!/bin/lua\nprint(2)\n", file("/home/hello.lua")!!.decodeToString())
+        }
+    }
+
+    @Test
     fun `4KiBを超える貼り付けも、挿入で欠けずに入る`() {
         val lua = (1..400).joinToString("") { "  if x == $it then\n    print(\"値$it\")\n  end\n" }
         val bytes = lua.toByteArray()
@@ -903,7 +924,8 @@ class ViEditorTest {
             paste(text)
             keys("$esc:wq\r")
             assertEquals(0, finish())
-            assertEquals(text, file("/home/big.lua")!!.decodeToString())
+            // 新しい `.lua` なので、1 行目のシバンと、その下の空の行の後ろの改行が残る
+            assertEquals("#!/bin/lua\n$text\n", file("/home/big.lua")!!.decodeToString())
         }
     }
 

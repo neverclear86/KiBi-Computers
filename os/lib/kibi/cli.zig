@@ -442,13 +442,62 @@ pub fn spawnFailureCode(err: Error) u8 {
     return if (err == error.NOENT) 127 else 126;
 }
 
-/// 引数の数の上限（[run]。スクリプトとして動かすとき `sh` を前に足すので、[process.MAX_SPAWN_ARGS] より 1 つ少ない）
+/// 引数の数の上限（[run]。スクリプトとして動かすときインタプリタを前に足すので、[process.MAX_SPAWN_ARGS] より 1 つ少ない）
 pub const MAX_RUN_ARGS = process.MAX_SPAWN_ARGS - 1;
 
-/// [run] がスクリプトを `/bin/sh` に渡す引数の並び（スタックに置くと 32 KiB になるので静的に置く）
+/// [run] がスクリプトをインタプリタに渡す引数の並び（スタックに置くと 32 KiB になるので静的に置く）
 var run_list: [process.MAX_SPAWN_ARGS][]const u8 = undefined;
 
-/// [path]（絶対パス）を引数 [argv] で動かし、終わるまで待つ。WASM でないファイル（`NOEXEC`）は `/bin/sh` のスクリプトとして動かす。
+// ---- WASM でないファイル（スクリプト） ----
+
+/// スクリプトの先頭を見るバイト数（シバンの行と、バイナリの見分け。カーネルのシバンの行の上限と同じ）
+pub const SCRIPT_HEAD = 256;
+
+/// [path] が Lua のスクリプトの名前（`.lua` で終わる）か
+pub fn isLuaName(path: []const u8) bool {
+    const suffix = ".lua";
+    return path.len >= suffix.len and eql(path[path.len - suffix.len ..], suffix);
+}
+
+/// [path] の先頭（最大 [SCRIPT_HEAD] バイト）を [buf] に読む（読めなければ空）
+pub fn readHead(path: []const u8, buf: *[SCRIPT_HEAD]u8) []const u8 {
+    const fd = fs.open(path, .{}) catch return buf[0..0];
+    defer io.close(fd) catch {};
+    const n = io.readAll(fd, buf) catch 0;
+    return buf[0..n];
+}
+
+/// スクリプトを動かすプログラムと、シバンの引数
+pub const Interpreter = struct { path: []const u8, arg: ?[]const u8 = null };
+
+/// `NOEXEC` のファイル [path]（先頭は [head]）を何に渡すか（#19。sh と [run] が使う）:
+/// シバン（`#!`。引数は 1 つまで）→ 名前が `.lua` で終わるなら `/bin/lua` → [sh]。
+/// 返すものは [head] の中を指すことがある
+pub fn interpreterFor(path: []const u8, head: []const u8, sh: []const u8) Interpreter {
+    if (startsWith(head, "#!")) {
+        var end: usize = 2;
+        while (end < head.len and head[end] != '\n') end += 1;
+        const line = trimBlanks(head[2..end]);
+        var i: usize = 0;
+        while (i < line.len and line[i] != ' ' and line[i] != '\t') i += 1;
+        if (i > 0) {
+            const rest = trimBlanks(line[i..]);
+            return .{ .path = line[0..i], .arg = if (rest.len > 0) rest else null };
+        }
+    }
+    return .{ .path = if (isLuaName(path)) "/bin/lua" else sh };
+}
+
+/// 前後の空白・タブ・CR を落とす
+fn trimBlanks(s: []const u8) []const u8 {
+    var a: usize = 0;
+    var b = s.len;
+    while (a < b and (s[a] == ' ' or s[a] == '\t' or s[a] == '\r')) a += 1;
+    while (b > a and (s[b - 1] == ' ' or s[b - 1] == '\t' or s[b - 1] == '\r')) b -= 1;
+    return s[a..b];
+}
+
+/// [path]（絶対パス）を引数 [argv] で動かし、終わるまで待つ。WASM でないファイル（`NOEXEC`）は [interpreterFor] のプログラムに渡す。
 /// 自分が TTY の前景なら、待つ間は子を前景にする（Ctrl+C が子に届く）。終わったら自分に戻す。
 /// TTY は標準入力・標準エラー・標準出力の順に、最初に TTY だったものを見る（`seq 3 | xargs sleep 9` のように
 /// 標準入力がパイプでも、シェルが前景にした自分の子に Ctrl+C を届けるため。#482）。
@@ -459,12 +508,18 @@ pub fn run(path: []const u8, argv: []const []const u8, options: process.SpawnOpt
     defer restoreTtyMode(saved);
     const child = process.spawn(path, argv, options) catch |e| blk: {
         if (e != error.NOEXEC) return e;
-        if (argv.len > MAX_RUN_ARGS) return error.TOOBIG;
+        var head: [SCRIPT_HEAD]u8 = undefined;
+        const interp = interpreterFor(path, readHead(path, &head), "/bin/sh");
+        const rest = argv[@min(1, argv.len)..];
+        // インタプリタ・（シバンの引数）・パスの後ろに、残りの引数を並べる
+        const lead: usize = if (interp.arg == null) 2 else 3;
+        if (lead + rest.len > process.MAX_SPAWN_ARGS) return error.TOOBIG;
         const list = &run_list;
-        list[0] = "sh";
-        list[1] = path;
-        for (argv[@min(1, argv.len)..], 0..) |a, i| list[2 + i] = a;
-        break :blk try process.spawn("/bin/sh", list[0 .. 1 + @max(argv.len, 1)], options);
+        list[0] = basename(interp.path);
+        if (interp.arg) |a| list[1] = a;
+        list[lead - 1] = path;
+        for (rest, 0..) |a, i| list[lead + i] = a;
+        break :blk try process.spawn(interp.path, list[0 .. lead + rest.len], options);
     };
     defer child.release();
     const me = process.selfPid();

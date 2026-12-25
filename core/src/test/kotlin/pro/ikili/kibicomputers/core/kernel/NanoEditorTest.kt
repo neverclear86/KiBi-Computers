@@ -305,6 +305,24 @@ class NanoEditorTest {
     }
 
     @Test
+    fun `新しいluaは1行目にシバンが入り、何も打たずに終われば保存を聞かない`() {
+        nano(listOf("new.lua")) {
+            assertEquals("#!/bin/lua", row(1))
+            assertEquals(0 to 2, host.cursor())
+            assertFalse(row(0).contains("Modified"), row(0))
+            keys(ctrlX)
+            assertEquals(0, finish())
+            assertEquals(null, file("/home/new.lua"))
+        }
+        nano(listOf("hello.lua")) {
+            keys("print(1)")
+            keys(ctrlS + ctrlX)
+            assertEquals(0, finish())
+            assertEquals("#!/bin/lua\nprint(1)\n", file("/home/hello.lua")!!.decodeToString())
+        }
+    }
+
+    @Test
     fun `読み取り専用の場所に保存できなくても、編集を続けて別の名前で書き出せる`() = nano(
         listOf("/ro/a.txt"),
         setup = { m ->
@@ -722,7 +740,8 @@ class NanoEditorTest {
             assertTrue(host.bytes() - before < 4_000, "${host.bytes() - before} バイト書いた")
             keys(ctrlS + ctrlX)
             assertEquals(0, finish())
-            assertEquals(lua, file("/home/p.lua")!!.decodeToString())
+            // 新しい `.lua` なので、1 行目のシバンと、その下の空の行の後ろの改行が残る
+            assertEquals("#!/bin/lua\n$lua\n", file("/home/p.lua")!!.decodeToString())
         }
     }
 
@@ -738,7 +757,7 @@ class NanoEditorTest {
             paste(text)
             keys(ctrlS + ctrlX)
             assertEquals(0, finish())
-            assertEquals(text, file("/home/big.lua")!!.decodeToString())
+            assertEquals("#!/bin/lua\n$text\n", file("/home/big.lua")!!.decodeToString())
         }
     }
 

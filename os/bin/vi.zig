@@ -1461,12 +1461,12 @@ fn reload() void {
             return;
         };
     } else |e| {
-        // ないときだけ空の新しいファイルにする（起動と保存と同じ）。読めないときはバッファに触らない
+        // ないときだけ新しいファイルのバッファにする（起動と同じ）。読めないときはバッファに触らない
         if (e != error.NOENT) {
             ed.setError(kibi.errno.describe(e));
             return;
         }
-        buffer.clear();
+        edfile.newBuffer(path);
     }
     undo.reset();
     resetPosition();
