@@ -43,7 +43,8 @@ import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 /**
  * 開いた descriptor そのものへの操作を、同じ中身の 2 台のマシンで p1 の `fd_*` と p2 の `descriptor.*` から行い、結果を突き合わせる
  * （ADR 1183: 意味は 1 つ。#1220）。「開く対象 × 読み書きの権利 × 操作」のすべての組を機械で作る。
- * p1 の errno は [WasiP2Errors] で `error-code` の名前に写して比べる。
+ * p1 の errno は [WasiP2Errors] で `error-code` の名前に写して比べる。`*-via-stream` は、stream を作る結果を p1 の `fd_read`・`fd_write` の
+ * 結果と比べる。
  */
 class DescriptorOperationParityTest {
     private val limit = Duration.ofSeconds(60)
@@ -66,19 +67,54 @@ class DescriptorOperationParityTest {
         SYNC, SYNC_DATA, ADVISE, SET_SIZE,
         SET_TIMES, SET_TIMES_NOW, SET_TIMES_NO_CHANGE, SET_TIMES_INVALID,
         READ, READ_EMPTY, READ_END, WRITE, WRITE_EMPTY, READ_DIRECTORY,
+        READ_STREAM, WRITE_STREAM, APPEND_STREAM,
     }
 
     private data class Case(val path: String, val read: Boolean, val write: Boolean, val op: Op?)
 
+    /** 開いた結果。開けない組では操作が 1 つも動かないので、どの組が開けるかをここに固定する */
+    private fun openResult(path: String, read: Boolean, write: Boolean): String = when {
+        path == "dir" && write -> "is-directory"
+        path == "ro/f.txt" && write -> "read-only"
+        else -> OK
+    }
+
+    /**
+     * 突き合わせの誤り（空なら合格）。すべての組が [openResult] のとおりに開き、開けた組は全部の操作が動き（下限。両方の層で同じように
+     * 開けなくなっても落ちる）、両方の層の結果が同じことを確かめる
+     */
+    private fun problems(p1: Map<Case, String>, p2: Map<Case, String>): List<String> {
+        val out = mutableListOf<String>()
+        for (path in targets) {
+            for ((read, write) in rights) {
+                val opened = openResult(path, read, write)
+                val ops: List<Op?> = if (opened == OK) Op.entries else emptyList()
+                for (op in listOf<Op?>(null) + ops) {
+                    val c = Case(path, read, write, op)
+                    val a = p1[c]
+                    val b = p2[c]
+                    if (a == null || b == null) {
+                        out += "動いていない: $c p1=$a p2=$b"
+                    } else if (a != b) {
+                        out += "層で違う: $c p1=$a p2=$b"
+                    } else if (op == null && a != opened) {
+                        out += "開いた結果が違う: $c $a"
+                    }
+                }
+            }
+        }
+        return out
+    }
+
     /** 1 つの層で、すべての組を行った結果（[Case.op] が `null` なら開いた結果） */
-    private fun collect(open: (String, Boolean, Boolean) -> Pair<String, Long>, run: (Long, Op) -> String): Map<Case, String> {
+    private fun collect(open: (String, Boolean, Boolean) -> Pair<String, Long>, run: (Long, String, Op) -> String): Map<Case, String> {
         val out = LinkedHashMap<Case, String>()
         for (path in targets) {
             for ((read, write) in rights) {
                 val (opened, handle) = open(path, read, write)
                 out[Case(path, read, write, null)] = opened
                 if (opened != OK) continue
-                for (op in Op.entries) out[Case(path, read, write, op)] = run(handle, op)
+                for (op in Op.entries) out[Case(path, read, write, op)] = run(handle, path, op)
             }
         }
         return out
@@ -126,7 +162,7 @@ class DescriptorOperationParityTest {
     private fun p1(): Map<Case, String> {
         val names = listOf(
             "path_open", "fd_sync", "fd_datasync", "fd_advise", "fd_filestat_set_size", "fd_filestat_set_times",
-            "fd_pread", "fd_pwrite", "fd_readdir",
+            "fd_pread", "fd_pwrite", "fd_readdir", "fd_read", "fd_write",
         )
         val b = FakeModule.builder().fuelMetered().memory(1)
         for (name in names) {
@@ -149,6 +185,16 @@ class DescriptorOperationParityTest {
                 val r = call(name, fd, IOV.toLong(), 1, offset, OUT.toLong())
                 return if (r == OK) "$OK ${mem.readI32(OUT)}" else r
             }
+
+            /**
+             * stream を作るのに当たる `fd_read`・`fd_write` の結果。`/dev/tty` は読むと待ち、デバイスは読み書きが `NOSYS` なので、
+             * その 2 つは長さ 0（権利の検査だけ）で呼ぶ
+             */
+            fun stream(name: String, fd: Long, path: String): String {
+                mem.writeI32(IOV, DATA)
+                mem.writeI32(IOV + 4, if (path == tty || path == device) 0 else 4)
+                return call(name, fd, IOV.toLong(), 1, OUT.toLong())
+            }
             collect(
                 open = { path, read, write ->
                     val bytes = path.toByteArray()
@@ -156,7 +202,7 @@ class DescriptorOperationParityTest {
                     val bits = (if (read) P1.RIGHT_FD_READ else 0L) or (if (write) P1.RIGHT_FD_WRITE else 0L)
                     call("path_open", 3, 0, DATA.toLong(), bytes.size.toLong(), 0, bits, 0, 0, OUT.toLong()) to mem.readI32(OUT).toLong()
                 },
-                run = { fd, op ->
+                run = { fd, path, op ->
                     fun times(flags: Int) = call("fd_filestat_set_times", fd, 5_000_000_000, 6_000_000_000, flags.toLong())
                     when (op) {
                         Op.SYNC -> call("fd_sync", fd)
@@ -173,6 +219,8 @@ class DescriptorOperationParityTest {
                         Op.WRITE -> io("fd_pwrite", fd, 4, 1)
                         Op.WRITE_EMPTY -> io("fd_pwrite", fd, 0, 1)
                         Op.READ_DIRECTORY -> call("fd_readdir", fd, DATA.toLong(), 256, 0, OUT.toLong())
+                        Op.READ_STREAM -> stream("fd_read", fd, path)
+                        Op.WRITE_STREAM, Op.APPEND_STREAM -> stream("fd_write", fd, path)
                     }
                 },
             )
@@ -220,7 +268,7 @@ class DescriptorOperationParityTest {
                     )
                     r to ((v as CanonValue.Handle?)?.value ?: 0).toLong()
                 },
-                run = { rep, op ->
+                run = { rep, _, op ->
                     val self = CanonValue.Handle(rep.toInt())
                     val noChange = newTimestamp.case("no-change")
                     val now = newTimestamp.case("now")
@@ -239,6 +287,9 @@ class DescriptorOperationParityTest {
                         Op.WRITE -> write(self, 4, 1)
                         Op.WRITE_EMPTY -> write(self, 0, 1)
                         Op.READ_DIRECTORY -> call("read-directory", self).first
+                        Op.READ_STREAM -> call("read-via-stream", self, CanonValue.I64(0)).first
+                        Op.WRITE_STREAM -> call("write-via-stream", self, CanonValue.I64(0)).first
+                        Op.APPEND_STREAM -> call("append-via-stream", self).first
                     }
                 },
             )
@@ -253,26 +304,37 @@ class DescriptorOperationParityTest {
         Op.ADVISE, Op.READ_DIRECTORY -> "invalid-seek"
         Op.READ, Op.READ_EMPTY, Op.READ_END -> if (c.read) "invalid-seek" else "bad-descriptor"
         Op.WRITE, Op.WRITE_EMPTY -> if (c.write) "invalid-seek" else "bad-descriptor"
+        // stream は位置を持たないものにも作れる
+        Op.READ_STREAM -> if (c.read) OK else "bad-descriptor"
+        Op.WRITE_STREAM, Op.APPEND_STREAM -> if (c.write) OK else "bad-descriptor"
     }
 
     @Test
     fun `開いたdescriptorへの操作の結果は、対象と権利のどの組でもp1とp2で同じ（#1220）`() = timeout(limit) {
         val p1 = p1()
         val p2 = p2()
-        assertEquals(p1.entries.joinToString("\n"), p2.entries.joinToString("\n"))
+        assertEquals("", problems(p1, p2).joinToString("\n"))
+
+        // 検査器の壊れの確かめ（原則 13）: 片方の層だけがずれた形（#1220 の前の p2 は、権利のないファイルの長さ 0 の read が成功した）と、
+        // 両方の層で同じように組が開けなくなった形を、どちらも落とす
+        val noRights = Case("rw/f.txt", read = false, write = false, op = null)
+        assertEquals(1, problems(p1, p2 + (noRights.copy(op = Op.READ_EMPTY) to "$OK 0")).size)
+        fun unopened(m: Map<Case, String>) = m.filterKeys { it.copy(op = null) != noRights } + (noRights to "no-entry")
+        assertEquals(Op.entries.size + 1, problems(unopened(p1), unopened(p2)).size)
 
         for (path in listOf(tty, device)) {
-            val cases = p2.filterKeys { it.path == path }
-            assertEquals(rights.size * (Op.entries.size + 1), cases.size, "$path の組がすべて動いていない")
-            for ((c, actual) in cases) assertEquals(nonFile(c), actual, "$c")
+            for ((c, actual) in p2.filterKeys { it.path == path }) assertEquals(nonFile(c), actual, "$c")
         }
 
-        // ファイルの側も代表を固定する（組が動いたことの確かめを兼ねる）
+        // ファイルの側も代表を固定する（両方の層が一緒にずれても落ちるように）
         fun result(path: String, op: Op, read: Boolean = true, write: Boolean = false) = p2[Case(path, read, write, op)]
         assertEquals("$OK 4", result("rw/f.txt", Op.READ))
         assertEquals("$OK 0", result("rw/f.txt", Op.READ_END))
         assertEquals("$OK 4", result("rw/f.txt", Op.WRITE, write = true))
         assertEquals("bad-descriptor", result("rw/f.txt", Op.WRITE_EMPTY))
+        assertEquals("bad-descriptor", result("rw/f.txt", Op.READ_EMPTY, read = false))
+        assertEquals(OK, result("rw/f.txt", Op.READ_STREAM))
+        assertEquals("bad-descriptor", result("rw/f.txt", Op.WRITE_STREAM))
         assertEquals("not-directory", result("rw/f.txt", Op.READ_DIRECTORY))
         assertEquals("$OK 4", result("dev/null", Op.WRITE, write = true))
         assertEquals(OK, result("dev/null", Op.SYNC))
@@ -282,6 +344,10 @@ class DescriptorOperationParityTest {
         assertEquals("is-directory", result("dir", Op.READ))
         assertEquals("bad-descriptor", result("dir", Op.READ, read = false))
         assertEquals("bad-descriptor", result("dir", Op.SET_SIZE))
+        assertEquals("is-directory", result("dir", Op.READ_STREAM))
+        assertEquals("bad-descriptor", result("dir", Op.READ_STREAM, read = false))
+        assertEquals("bad-descriptor", result("dir", Op.WRITE_STREAM))
+        assertEquals("bad-descriptor", result("dir", Op.APPEND_STREAM))
     }
 
     private companion object {

@@ -339,13 +339,16 @@ internal object WasiP2Fs {
         return target
     }
 
-    /** `read-via-stream`・`write-via-stream`・`append-via-stream`。stream はファイルの参照を自分で持つ */
+    /**
+     * `read-via-stream`・`write-via-stream`・`append-via-stream`。stream はファイルの参照を自分で持つ。
+     * 作るときの検査は、権利がディレクトリより先（p1 の `fd_read`・`fd_write` と同じ順。#1220）
+     */
     private fun stream(ctx: ProcessContext, self: CanonValue, input: Boolean, offset: Long, append: Boolean): CanonValue = ctx.withKernelLock {
         val e = P2.entryLocked<DescriptorEntry>(ctx, self)
         val obj = ctx.kernel.objects[e.objectId] ?: fsError(Errno.BADF)
-        if (obj is OpenFile && obj.isDirectory) fsError(Errno.ISDIR)
         val right = if (input) HandleRights.READ else HandleRights.WRITE
         if (e.handle.rights and right == 0) fsError(Errno.BADF)
+        if (obj is OpenFile && obj.isDirectory) fsError(Errno.ISDIR)
         ctx.kernel.objects.retain(e.objectId)
         try {
             P2.ownLocked(ctx, StreamEntry(HandleEntry(e.objectId, rights = right), input, offset, append))
