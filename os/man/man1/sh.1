@@ -18,6 +18,12 @@ When Ctrl+C or Ctrl+\ stops a command in the foreground, an interactive shell do
 
 Built-in commands: `:` `.` `eval` `exec` `exit` `export` `readonly` `return` `set` `shift` `unset` `break` `continue` `local` `history` `true` `false` `echo` `printf` `cd` `pwd` `read` `test` `[` `wait` `jobs` `command` `type` `source`.
 
+## SCRIPTS
+
+A file that is not a WASM program is run by the program named in its `#!` line; without one, a name ending in `.lua` is run by `/bin/lua`, and any other file by `sh`. So `./hello.lua` works. `sh` does not run a file that has a NUL byte in its first 256 bytes (a program it cannot run, an image and so on): it prints a message and exits with 126.
+
+Commands are looked up in `PATH`, not in the current directory. Run a file here as `./name`; an interactive shell says so when you type the name alone.
+
 ## OPTIONS
 
 - `-c`: run the command string

@@ -18,6 +18,12 @@ POSIX 風のシェルです。パイプライン、リスト、`if`・`while`・
 
 組み込みのコマンド: `:` `.` `eval` `exec` `exit` `export` `readonly` `return` `set` `shift` `unset` `break` `continue` `local` `history` `true` `false` `echo` `printf` `cd` `pwd` `read` `test` `[` `wait` `jobs` `command` `type` `source`。
 
+## スクリプト
+
+WASM でないファイルは、`#!` の行に書いたプログラムで動かします。その行がなければ、名前が `.lua` で終わるものは `/bin/lua`、ほかは `sh` で動かします。そのため `./hello.lua` で動きます。先頭の 256 バイトに NUL があるファイル（動かせないプログラムや画像など）は、`sh` は動かさず、知らせて 126 で終わります。
+
+コマンドは `PATH` から探し、今のディレクトリは探しません。ここにあるファイルは `./名前` で動かします。名前だけを打つと、会話的なシェルはそう教えます。
+
 ## オプション
 
 - `-c`: コマンドの文字列を動かす

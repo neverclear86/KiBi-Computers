@@ -12,6 +12,7 @@ import pro.ikili.kibicomputers.core.runtime.component.InstanceTypeDef
 import pro.ikili.kibicomputers.core.runtime.component.ParsedComponent
 import pro.ikili.kibicomputers.core.runtime.component.ResourceType
 import pro.ikili.kibicomputers.core.runtime.component.Sort
+import pro.ikili.kibicomputers.core.runtime.validation.UserReasons
 
 /**
  * 1 つのコンポーネントの型の添字空間を、Canonical ABI の型（[CanonType]）に解決したもの（#264。ADR 0264）。
@@ -173,8 +174,10 @@ internal class CanonOptions(
                     is CanonOption.Memory -> memory = o.coreMemory
                     is CanonOption.Realloc -> realloc = o.coreFunc
                     is CanonOption.PostReturn -> postReturn = o.coreFunc
-                    CanonOption.Async, is CanonOption.Callback -> throw WasmLoadException("非同期の canon はまだ扱えない（#266）")
-                    CanonOption.Gc, is CanonOption.CoreType -> throw WasmLoadException("GC の canon option は扱わない")
+                    CanonOption.Async, is CanonOption.Callback ->
+                        throw WasmLoadException("非同期の canon はまだ扱えない（#266）", userReason = UserReasons.WASI_P3)
+                    CanonOption.Gc, is CanonOption.CoreType ->
+                        throw WasmLoadException("GC の canon option は扱わない", userReason = UserReasons.GC)
                 }
             }
             return CanonOptions(encoding, memory, realloc, postReturn)
