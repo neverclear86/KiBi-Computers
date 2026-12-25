@@ -12,6 +12,8 @@ lua - the Lua interpreter
 
 Runs Lua programs. Without a script, reads an interactive prompt (REPL) when standard input is a terminal, or runs standard input as a script otherwise.
 
+A file whose name ends in `.lua` can be run by its name (`./hello.lua`), with or without a `#!/bin/lua` line.
+
 There is no shell inside Lua: `os.execute`, `io.popen` and `os.tmpname` are not available.
 
 The `peripheral` library uses the devices of the computer (peripheral(3)), the `os` library has events, timers, time and power functions (os(3)), and the `parallel` library runs functions together as coroutines (parallel(3)). The `term` library draws on the terminal with positions and colours (term(3), colors(3)), `keys` has the codes of the key events (keys(3)), and `fs` works with files and directories (fs(3)). They follow the Lua APIs of CC: Tweaked.

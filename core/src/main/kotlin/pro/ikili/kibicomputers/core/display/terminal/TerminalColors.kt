@@ -1,21 +1,26 @@
 package pro.ikili.kibicomputers.core.display.terminal
 
-import pro.ikili.kibicomputers.core.display.TextBuffer
+import pro.ikili.kibicomputers.core.display.CellColor
+import pro.ikili.kibicomputers.core.display.Palette
 
 /**
- * 端末の色の扱い（#61）。SGR で指定された色（既定・パレットの番号・24 ビット RGB）を、画面の色数に合わせて
- * `0xRRGGBB` に丸める。計算は整数だけで行い、同じ入力ならどこでも同じ結果になる。
+ * 端末の色の扱い（#61）。SGR で指定された色（既定・パレットの番号・24 ビット RGB）を、画面の色数に合わせて丸めて、
+ * セルに書く色の語（[CellColor]。#1299）にする。丸めの比べには初期値のパレット（[Palette.DEFAULT]）を使う。
+ * 計算は整数だけで行い、同じ入力ならどこでも同じ結果になる。
  *
  * 色の指定（spec）は1つの `Int` で持つ: [DEFAULT]（-1）、パレットの番号（0〜255）、[rgb] で作った RGB。
  */
 internal object TerminalColors {
-    /** 既定の色（前景なら [TextBuffer.DEFAULT_FOREGROUND]、背景なら [TextBuffer.DEFAULT_BACKGROUND]）。 */
+    /** 既定の色（前景なら [Palette.foreground]、背景なら [Palette.background]）。 */
     const val DEFAULT: Int = -1
 
     private const val RGB_FLAG = 0x1000000
     private const val RGB_MASK = 0xFFFFFF
-    private const val WHITE = TextBuffer.DEFAULT_FOREGROUND
-    private const val BLACK = TextBuffer.DEFAULT_BACKGROUND
+    private const val BASIC_COLORS = 16
+
+    // 単色で書く白と黒の番号
+    private const val WHITE_INDEX = 15
+    private const val BLACK_INDEX = 0
 
     /** 24 ビット RGB の指定を作る。 */
     fun rgb(rgb: Int): Int = RGB_FLAG or (rgb and RGB_MASK)
@@ -23,37 +28,15 @@ internal object TerminalColors {
     /** [spec] が RGB の指定か。 */
     fun isRgb(spec: Int): Boolean = spec >= RGB_FLAG
 
-    /**
-     * 基本の 16 色（xterm の既定に近い値。仮の値）。0〜7 が普通の色、8〜15 が明るい色。
-     * 既定の前景色（白）・背景色（黒）は 15 番・0 番と同じ値。
-     */
-    private val ANSI16 = intArrayOf(
-        0x000000, 0xCD0000, 0x00CD00, 0xCDCD00, 0x0000EE, 0xCD00CD, 0x00CDCD, 0xE5E5E5,
-        0x7F7F7F, 0xFF0000, 0x00FF00, 0xFFFF00, 0x5C5CFF, 0xFF00FF, 0x00FFFF, 0xFFFFFF,
-    )
-
-    // 6x6x6 の色の立方体の、各軸の段の値（xterm と同じ）
-    private val CUBE_LEVELS = intArrayOf(0, 95, 135, 175, 215, 255)
-
-    /** パレットの [index]（0〜255）番の色。16〜231 は 6x6x6 の立方体、232〜255 は 24 段の灰色（xterm と同じ）。 */
-    fun palette(index: Int): Int = when {
-        index < 16 -> ANSI16[index]
-        index < 232 -> {
-            val i = index - 16
-            (CUBE_LEVELS[i / 36] shl 16) or (CUBE_LEVELS[i / 6 % 6] shl 8) or CUBE_LEVELS[i % 6]
-        }
-        else -> {
-            val v = 8 + (index - 232) * 10
-            (v shl 16) or (v shl 8) or v
-        }
-    }
+    /** パレットの [index]（0〜255）番の色。 */
+    fun palette(index: Int): Int = Palette.DEFAULT.color(index)
 
     /** [rgb] にいちばん近い基本の 16 色の番号。同じ近さなら番号の小さい方。 */
     fun nearest16(rgb: Int): Int {
         var best = 0
         var bestDistance = Long.MAX_VALUE
-        for (i in ANSI16.indices) {
-            val d = distance(rgb, ANSI16[i])
+        for (i in 0 until BASIC_COLORS) {
+            val d = distance(rgb, palette(i))
             if (d < bestDistance) {
                 best = i
                 bestDistance = d
@@ -77,8 +60,9 @@ internal object TerminalColors {
 
     private fun nearestLevel(v: Int): Int {
         var best = 0
-        for (i in 1 until CUBE_LEVELS.size) {
-            if (Math.abs(CUBE_LEVELS[i] - v) < Math.abs(CUBE_LEVELS[best] - v)) best = i
+        val levels = Palette.CUBE_LEVELS
+        for (i in 1 until levels.size) {
+            if (Math.abs(levels[i] - v) < Math.abs(levels[best] - v)) best = i
         }
         return best
     }
@@ -95,47 +79,64 @@ internal object TerminalColors {
     fun luminance(rgb: Int): Int = ((rgb shr 16 and 0xFF) * 299 + (rgb shr 8 and 0xFF) * 587 + (rgb and 0xFF) * 114) / 1000
 
     /**
-     * 色の指定 [spec] を、色の出し方 [mode] で `0xRRGGBB` にする。[fallback] は [DEFAULT] のときの色。
-     * [ColorMode.MONOCHROME] では丸めずに返す（白黒への丸めは前景と背景の組で [resolve] が行う）。
+     * 色の指定 [spec] を、色の出し方 [mode] で丸めた色の語にする。[ColorMode.MONOCHROME] では丸めない
+     * （白黒への丸めは前景と背景の組で [resolve] が行う）。
      */
-    fun toRgb(spec: Int, mode: ColorMode, fallback: Int): Int = when {
-        spec == DEFAULT -> fallback
+    fun toWord(spec: Int, mode: ColorMode): Int = when {
+        spec == DEFAULT -> CellColor.DEFAULT
         isRgb(spec) -> {
             val v = spec and RGB_MASK
             when (mode) {
-                ColorMode.TRUECOLOR, ColorMode.MONOCHROME -> v
-                ColorMode.ANSI256 -> palette(nearest256(v))
-                ColorMode.ANSI16 -> ANSI16[nearest16(v)]
+                ColorMode.TRUECOLOR, ColorMode.MONOCHROME -> CellColor.rgb(v)
+                ColorMode.ANSI256 -> CellColor.indexed(nearest256(v))
+                ColorMode.ANSI16 -> CellColor.indexed(nearest16(v))
             }
         }
-        mode == ColorMode.ANSI16 && spec >= 16 -> ANSI16[nearest16(palette(spec))]
-        else -> palette(spec)
+        mode == ColorMode.ANSI16 && spec >= BASIC_COLORS -> CellColor.indexed(nearest16(palette(spec)))
+        else -> CellColor.indexed(spec)
     }
 
     /**
-     * 前景色・背景色の指定と属性から、セルに書く色を求める。結果は `前景 shl 32 or 背景`。
+     * 前景色・背景色の指定と属性から、セルに書く色の語を求める。結果は `前景の語 shl 32 or 背景の語`。
      *
-     * - [bold] で前景が 0〜7 番なら、明るい色（8〜15 番）にする
-     * - [inverse] で前景と背景を入れ替える（既定の色どうしも入れ替える）
-     * - 単色では、背景を明るさで白か黒にし、前景をその反対にする（文字がいつも読めるように）
-     * - [conceal] で前景を背景と同じにする
+     * - [bold] で前景が 0〜7 番なら、明るい色（8〜15 番）の番号にする
+     * - [inverse]・[conceal] は背景の語の属性に残し、色の入れ替えは描くときに行う（[CellColor.drawnForeground]）
+     * - 単色では、ここで反転と隠しを済ませる。背景を明るさで白か黒にし、前景をその反対にする（文字がいつも読めるように）。
+     *   反転していない既定の背景は、既定のままにする
+     *
+     * 前景の文字の属性（太字・下線など）は、呼ぶ側が前景の語に足す。
      */
     fun resolve(fg: Int, bg: Int, bold: Boolean, inverse: Boolean, conceal: Boolean, mode: ColorMode): Long {
         val fgSpec = if (bold && fg in 0..7) fg + 8 else fg
-        var f = toRgb(fgSpec, mode, WHITE)
-        var b = toRgb(bg, mode, BLACK)
-        if (inverse) {
-            val t = f
-            f = b
-            b = t
-        }
-        if (mode == ColorMode.MONOCHROME) {
-            b = if (luminance(b) >= 128) WHITE else BLACK
-            f = if (b == WHITE) BLACK else WHITE
-        }
-        if (conceal) f = b
-        return (f.toLong() shl 32) or (b.toLong() and 0xFFFFFFFFL)
+        if (mode == ColorMode.MONOCHROME) return resolveMonochrome(fgSpec, bg, inverse, conceal)
+        var background = toWord(bg, mode)
+        if (inverse) background = background or CellColor.INVERSE
+        if (conceal) background = background or CellColor.CONCEAL
+        return pack(toWord(fgSpec, mode), background)
     }
+
+    private fun resolveMonochrome(fg: Int, bg: Int, inverse: Boolean, conceal: Boolean): Long {
+        // 丸めていない語を作り、描くときと同じ関数で背景の色を求めて、明るさで白か黒にする
+        var source = toWord(bg, ColorMode.MONOCHROME)
+        if (inverse) source = source or CellColor.INVERSE
+        val drawn = CellColor.drawnBackground(toWord(fg, ColorMode.MONOCHROME), source, Palette.DEFAULT)
+        val whiteBackground = luminance(drawn) >= 128
+        val background = if (CellColor.drawsBackground(source)) {
+            CellColor.indexed(if (whiteBackground) WHITE_INDEX else BLACK_INDEX)
+        } else {
+            CellColor.DEFAULT
+        }
+        val whiteForeground = whiteBackground == conceal
+        val foreground = if (fg == DEFAULT && whiteForeground) {
+            CellColor.DEFAULT
+        } else {
+            CellColor.indexed(if (whiteForeground) WHITE_INDEX else BLACK_INDEX)
+        }
+        return pack(foreground, background)
+    }
+
+    private fun pack(foreground: Int, background: Int): Long =
+        (foreground.toLong() shl 32) or (background.toLong() and 0xFFFFFFFFL)
 }
 
 /** 画面の色の出し方。画面（と GPU）の色数から決まる。 */

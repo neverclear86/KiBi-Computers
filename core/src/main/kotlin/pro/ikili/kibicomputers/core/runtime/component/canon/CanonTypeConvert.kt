@@ -4,6 +4,7 @@ import pro.ikili.kibicomputers.core.runtime.component.DefValType
 import pro.ikili.kibicomputers.core.runtime.component.FuncType
 import pro.ikili.kibicomputers.core.runtime.component.PrimValType
 import pro.ikili.kibicomputers.core.runtime.component.ValType
+import pro.ikili.kibicomputers.core.runtime.validation.UserReasons
 
 /**
  * パースした型の定義（`defvaltype`・`functype`）を、Canonical ABI の型（[CanonType]・[CanonFunction]）にする（#264・#263）。
@@ -23,8 +24,8 @@ internal object CanonTypeConvert {
         fun resource(index: Int): Int
     }
 
-    /** 型を Canonical ABI の型にできない理由 */
-    class Unresolved(reason: String) : Exception(reason, null, false, false)
+    /** 型を Canonical ABI の型にできない理由。[userReason] は画面に出す理由（p3 の型のように、作り手が直せるものだけ。#1333） */
+    class Unresolved(reason: String, val userReason: String? = null) : Exception(reason, null, false, false)
 
     @Throws(Unresolved::class)
     fun valType(v: ValType, refs: Refs): CanonType = when (v) {
@@ -69,8 +70,8 @@ internal object CanonTypeConvert {
             is DefValType.Result -> CanonType.Result(t.ok?.let { valType(it, refs) }, t.err?.let { valType(it, refs) })
             is DefValType.Own -> CanonType.Own(refs.resource(t.typeIndex))
             is DefValType.Borrow -> CanonType.Borrow(refs.resource(t.typeIndex))
-            is DefValType.Stream -> throw Unresolved("stream はまだ扱えない（#266）")
-            is DefValType.Future -> throw Unresolved("future はまだ扱えない（#266）")
+            is DefValType.Stream -> throw Unresolved("stream はまだ扱えない（#266）", UserReasons.WASI_P3)
+            is DefValType.Future -> throw Unresolved("future はまだ扱えない（#266）", UserReasons.WASI_P3)
         }
         if (type.depth > CanonLimits.MAX_TYPE_DEPTH) throw Unresolved("型が深すぎる（${type.depth}。上限 ${CanonLimits.MAX_TYPE_DEPTH}）")
         type
@@ -79,7 +80,7 @@ internal object CanonTypeConvert {
     /** 関数の型 */
     @Throws(Unresolved::class)
     fun funcType(t: FuncType, refs: Refs): CanonFunction = guarded {
-        if (t.async) throw Unresolved("async の関数はまだ扱えない（#266）")
+        if (t.async) throw Unresolved("async の関数はまだ扱えない（#266）", UserReasons.WASI_P3)
         CanonFunction(t.params.map { valType(it.type, refs) }, t.result?.let { valType(it, refs) })
     }
 

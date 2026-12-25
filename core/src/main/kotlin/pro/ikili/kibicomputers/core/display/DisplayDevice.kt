@@ -10,7 +10,7 @@ import java.util.concurrent.locks.ReentrantLock
 /**
  * 表示デバイス（#355、ADR 0355）。1つの画面の中身と端末の状態を、まとめて1か所に持つ。
  *
- * - 持つもの: 文字画面（[text]）、ピクセル画面（[pixels]。使うまで作らない）、端末（ANSI の解釈。#61）の状態
+ * - 持つもの: 文字画面（[text]）、ピクセル画面（[pixels]。使うまで作らない）、パレット（[palette]）、端末（ANSI の解釈。#61）の状態
  *   （カーソル、属性、代替画面、スクロール領域など）
  * - 持ち主はマシンの側（今はテスト用の結線。正式にはデバイスモデル #65）。画面ブロックは、これを「映す」だけ
  *   （tick の終わりに同期の差分を取り出して送る）。1台に複数の画面・大型モニター（#138）でも、持ち主は変わらない
@@ -26,7 +26,7 @@ import java.util.concurrent.locks.ReentrantLock
  * DisplayDevice display = DisplayDevice.forTier(ScreenTier.COLOR);
  * display.getLock().lock();
  * try {
- *     display.getText().write(0, 0, "hello", 0xFFFFFF, 0);
+ *     display.getText().write(0, 0, "hello", CellColor.rgb(0xFFFFFF), CellColor.DEFAULT);
  * } finally {
  *     display.getLock().unlock();
  * }
@@ -50,6 +50,9 @@ public constructor(
     init {
         require(pixelWidth >= 0 && pixelHeight >= 0) { "pixel size must not be negative: ${pixelWidth}x$pixelHeight" }
     }
+
+    /** パレット。文字のセルの番号の色と既定色を決める（画素もこれを使う）。書き換える口は #137・#141 で決めるまで、初期値のまま（#1299） */
+    public val palette: Palette = Palette.DEFAULT
 
     /** 中身（[text]・[pixels]・端末の状態）を守るロック */
     public val lock: ReentrantLock = ReentrantLock()

@@ -64,6 +64,8 @@ internal class ExecWait internal constructor(
 internal class PendingExec internal constructor(
     /** 読み込む WASM のパス（シバンをたどった後ならインタプリタ） */
     val path: String,
+    /** 読み込むファイルが WASM の印（`\0asm`）で始まるか（動かせないときに、理由をコンソールに書くか。#1333） */
+    val wasmMagic: Boolean,
     /** プロセスに渡す argv */
     val args: List<String>,
     val drivers: ProcessDriverFactory,
