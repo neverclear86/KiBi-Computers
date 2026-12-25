@@ -73,17 +73,25 @@ public fun interface EntropySource {
  * @property directory 中身を置くホストのディレクトリ（なければカーネルが作る。#52）
  * @property capacityBytes 使える量（バイト。中身の大きさ＋項目ごとの管理の分）
  * @property maxEntries ファイル・ディレクトリの数の上限（根を除く）
+ * @param takeNew [takeNewlyAssigned] の中身。実体の値ではないので、[equals] では比べない
  */
 @ApiStatus.Internal
-public class ResolvedDisk(
+public class ResolvedDisk @JvmOverloads constructor(
     @JvmField public val directory: Path,
     @JvmField public val capacityBytes: Long,
     @JvmField public val maxEntries: Int,
+    private val takeNew: () -> Boolean = { false },
 ) {
     init {
         require(capacityBytes > 0) { "capacityBytes must be positive: $capacityBytes" }
         require(maxEntries > 0) { "maxEntries must be positive: $maxEntries" }
     }
+
+    /**
+     * 識別子を付けてから、まだ一度も開いていないディスクか（#1319。[directory] がなくて当たり前）。聞くと印は消え、次からは `false`。
+     * 印は置き場（[pro.ikili.kibicomputers.core.computer.DiskStore]）が持つので、同じ識別子のほかの実体とも共有する
+     */
+    internal fun takeNewlyAssigned(): Boolean = takeNew()
 
     override fun equals(other: Any?): Boolean =
         other is ResolvedDisk && directory == other.directory &&

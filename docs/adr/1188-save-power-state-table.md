@@ -7,6 +7,7 @@
 - 番号は Issue 番号にそろえている
 - 追記（#1281）: 原則（ディスクとプロセス）・状態・事象・表・空けておく行・1.20.1・テストの対応は、[docs/design/persistence.md](../design/persistence.md) に移した。今の決まりはそこ。この ADR の「この表」「下の「テストの対応」」は移した先を指す
 - 追記（#1282）: 残っているものからどう戻すかの今の決まりは、[docs/design/persistence.md](../design/persistence.md) の「保存の規則」。決定 5 の「#249 の後に人に聞く」は、公開の前に #1320 で 1 回だけ保存の形を上げる形に置き換わった（2026-12-24 承認）
+- 追記（#1319）: サーバーの OS ごと落ちたときの逆向きの食い違いと、残る穴（rename の永続化）は、[docs/design/persistence.md](../design/persistence.md) の「原則（ディスクとプロセス）」
 
 ## 背景
 

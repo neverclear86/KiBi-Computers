@@ -3,6 +3,9 @@
 //! 保存の手順: `lstat` で調べ、シンボリックリンクなら先にそのまま書き、それ以外は同じディレクトリの `.<名前><接尾辞><0-9>` に
 //! 排他で書いて `rename` で置き換える。一時ファイルが作れない（`NOSPC`・`DQUOT`・`NAMETOOLONG`）ときは、元より大きくならない
 //! 場合に限って直接書く。知らせの文言は、呼ぶエディタが決める。
+//!
+//! どちらの道でも、書き終えたら閉じる前に `io.sync` を呼ぶ（#1319）。置き換えるときは rename の前なので、停電で名前だけが新しく、
+//! 中身がまだないファイルにならない。sync の失敗は、書き込みの失敗と同じに扱う。
 const cli = @import("cli.zig");
 const errno = @import("errno.zig");
 const fs = @import("fs.zig");
@@ -97,7 +100,15 @@ fn overwrite(fd: io.Fd, allow_grow: bool) errno.Error!bool {
         return e;
     };
     if (len < old) try fs.setSize(fd, len);
+    // 失敗しても長さは戻さない（中身はもう新しい）
+    try io.sync(fd);
     return true;
+}
+
+/// バッファを [fd] に全部書き、ホストのディスクまで書き出す
+fn writeSynced(fd: io.Fd) errno.Error!void {
+    try buffer.writeTo(fd);
+    try io.sync(fd);
 }
 
 /// 同じディレクトリの一時ファイル `.<名前><suffix><n>` に書いてから、名前を変えて置き換える
@@ -121,7 +132,7 @@ fn writeReplace(path: []const u8, suffix: []const u8) errno.Error!void {
             if (e == error.EXIST and attempt < 9) continue;
             return e;
         };
-        buffer.writeTo(fd) catch |e| {
+        writeSynced(fd) catch |e| {
             io.close(fd) catch {};
             fs.unlink(tmp) catch {};
             return e;

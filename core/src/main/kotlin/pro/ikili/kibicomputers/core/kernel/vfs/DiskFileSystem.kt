@@ -954,7 +954,9 @@ internal class DiskFileSystem private constructor(
          * 同じディレクトリの前の持ち主（ほかの [DiskFileSystem]）は、この時点で古い世代になり、その後の操作は `IO`。
          *
          * [cancelled] は開き手（起動・復元の手順）が取り消されたかを返す。世代を進める直前にリースのロックの中で見て、真なら
-         * 世代を進めずに [DiskOpenCancelledException] を投げる（[HostDiskLeases.acquire]。#588）。volatile を読むだけにする
+         * 世代を進めずに [DiskOpenCancelledException] を投げる（[HostDiskLeases.acquire]。#588）。volatile を読むだけにする。
+         *
+         * [onCreated] は、[root] がなくて新しく作ったときに、作った直後（この後に取り消されても・失敗しても）1回呼ぶ（#1319）
          */
         @Throws(IOException::class)
         fun open(
@@ -964,8 +966,9 @@ internal class DiskFileSystem private constructor(
             budget: HostFileBudget = HostFileBudget(),
             space: DiskSpaceGuard = DiskSpaceGuard.UNLIMITED,
             cancelled: () -> Boolean = { false },
+            onCreated: () -> Unit = {},
         ): DiskFileSystem {
-            if (!readOnly) Files.createDirectories(root)
+            if (!readOnly && createRoot(root)) onCreated()
             val real = root.toRealPath()
             if (!Files.isDirectory(real, LinkOption.NOFOLLOW_LINKS)) throw NotDirectoryException(real.toString())
             val (lease, generation) = HostDiskLeases.acquire(real, cancelled)
@@ -977,6 +980,21 @@ internal class DiskFileSystem private constructor(
                 throw e
             }
             return fs
+        }
+
+        /**
+         * [root] のディレクトリがなければ（親ごと）作る。この呼び出しが作ったなら `true`（同時に開いたほかの台が作ったら `false`）。
+         * ディレクトリ以外があるときも `false` で、呼び手が後で確かめる
+         */
+        private fun createRoot(root: Path): Boolean {
+            if (Files.isDirectory(root)) return false
+            root.parent?.let { Files.createDirectories(it) }
+            return try {
+                Files.createDirectory(root)
+                true
+            } catch (e: FileAlreadyExistsException) {
+                false
+            }
         }
 
         private fun nanosOf(t: FileTime): Long = t.to(TimeUnit.NANOSECONDS)

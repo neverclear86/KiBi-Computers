@@ -118,6 +118,7 @@ import pro.ikili.kibicomputers.core.runtime.component.WasmBinaryHeader
 import pro.ikili.kibicomputers.core.runtime.validation.ModuleLimits
 import pro.ikili.kibicomputers.core.runtime.validation.UserReasons
 import java.io.ByteArrayOutputStream
+import java.nio.file.Path
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
@@ -3366,7 +3367,17 @@ public class Machine private constructor(
      * [BootVolumeOpener.forDisks]（開くたびに今の表を読む）
      */
     internal fun openerForCurrentDisks(): BootVolumeOpener =
-        scheduler.hooks.bootVolumes ?: BootVolumeOpener.forDisks(DiskResolver { inserted[it]?.disk }, hostFiles, scheduler.config.diskSpace)
+        scheduler.hooks.bootVolumes
+            ?: BootVolumeOpener.forDisks(DiskResolver { inserted[it]?.disk }, hostFiles, scheduler.config.diskSpace, ::noteDiskFolderMissing)
+
+    /**
+     * あるはずのディスクのフォルダがなく、空で作ったことを知らせる（#1319。カーネルロックの外）。起動の途中ならコンソールにも出す。
+     * コンソールはプレイヤーが見るので、ホストの絶対パスは WARN だけに書く
+     */
+    private fun noteDiskFolderMissing(diskId: String, directory: Path) {
+        LOG.log(System.Logger.Level.WARNING, "マシン $id のディスク $diskId のフォルダがないので、空で作った: ${directory.toAbsolutePath()}")
+        if (isBooting) writeConsoleLine("kibi: disk folder was missing, created empty: disks/$diskId")
+    }
 
     /**
      * [diskId] を予約する（カーネルロックの中）。[insertion] があれば、それがまだ今の表にあって抜かれていないことを確かめる。
