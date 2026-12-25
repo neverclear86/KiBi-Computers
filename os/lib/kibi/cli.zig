@@ -468,7 +468,13 @@ pub fn readHead(path: []const u8, buf: *[SCRIPT_HEAD]u8) []const u8 {
 }
 
 /// スクリプトを動かすプログラムと、シバンの引数
-pub const Interpreter = struct { path: []const u8, arg: ?[]const u8 = null };
+pub const Interpreter = struct {
+    path: []const u8,
+    arg: ?[]const u8 = null,
+    /// カーネルが自分でたどる形のシバンの行（256 バイト以内で終わり、NUL がない）から取った。このとき spawn の `NOEXEC` は、
+    /// このインタプリタの先で断られたものなので、起こし直さない（起こし直すと、カーネルの理由の行が 2 回出る。#1333）
+    followed: bool = false,
+};
 
 /// `NOEXEC` のファイル [path]（先頭は [head]）を何に渡すか（#19。sh と [run] が使う）:
 /// シバン（`#!`。引数は 1 つまで）→ 名前が `.lua` で終わるなら `/bin/lua` → [sh]。
@@ -482,7 +488,11 @@ pub fn interpreterFor(path: []const u8, head: []const u8, sh: []const u8) Interp
         while (i < line.len and line[i] != ' ' and line[i] != '\t') i += 1;
         if (i > 0) {
             const rest = trimBlanks(line[i..]);
-            return .{ .path = line[0..i], .arg = if (rest.len > 0) rest else null };
+            var followed = end < head.len or head.len < SCRIPT_HEAD;
+            for (head[2..end]) |c| {
+                if (c == 0) followed = false;
+            }
+            return .{ .path = line[0..i], .arg = if (rest.len > 0) rest else null, .followed = followed };
         }
     }
     return .{ .path = if (isLuaName(path)) "/bin/lua" else sh };
@@ -510,6 +520,7 @@ pub fn run(path: []const u8, argv: []const []const u8, options: process.SpawnOpt
         if (e != error.NOEXEC) return e;
         var head: [SCRIPT_HEAD]u8 = undefined;
         const interp = interpreterFor(path, readHead(path, &head), "/bin/sh");
+        if (interp.followed) return e;
         const rest = argv[@min(1, argv.len)..];
         // インタプリタ・（シバンの引数）・パスの後ろに、残りの引数を並べる
         const lead: usize = if (interp.arg == null) 2 else 3;

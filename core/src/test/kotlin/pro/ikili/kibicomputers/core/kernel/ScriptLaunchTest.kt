@@ -8,6 +8,8 @@ import pro.ikili.kibicomputers.core.kernel.ShellFixture.put
 import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
+import pro.ikili.kibicomputers.core.kernel.vfs.DevFileSystem
+import pro.ikili.kibicomputers.core.kernel.vfs.DeviceDirectory
 import pro.ikili.kibicomputers.core.kernel.vfs.ImageFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
@@ -33,6 +35,7 @@ class ScriptLaunchTest {
             m.vfs.mount(VfsPath.ROOT, image, readOnly = true, source = "disk:image:os")
             m.vfs.mount(VfsPath.parse("/home"), TestMemoryFileSystem(), readOnly = false, source = "test:home")
             m.vfs.mount(VfsPath.parse("/tmp"), TestMemoryFileSystem(), readOnly = false, source = "test:tmp")
+            m.vfs.mount(VfsPath.parse("/dev"), DevFileSystem(m.environment.entropy, DeviceDirectory.of(m.devices)), readOnly = false, source = "dev")
             for ((name, bytes) in files) m.put("/home/$name", bytes)
             val env = mapOf("PATH" to "/bin", "HOME" to "/home")
             val options = SpawnOptions(args = listOf("sh") + args, env = env, cwd = "/home", fds = SpawnOptions.ROOT_PREOPEN)
@@ -90,6 +93,35 @@ class ScriptLaunchTest {
     }
 
     @Test
+    fun `TTYをスクリプトとして渡すと、打った行をすぐに動かす`() {
+        // 打った行のこだまが「$ 」で終わらないように、プロンプトの代わりの文字は変数で書く
+        val out = sh(emptyMap(), "-c", "printf '$ '; sh /dev/tty; echo end", input = listOf("p='$'; echo got \$((1+2)); printf \"\$p \"", "exit"))
+        assertTrue("got 3\n" in out, out)
+        assertTrue(out.endsWith("end\n"), out)
+    }
+
+    @Test
+    fun `シバンの先が動かせないWASMなら、理由の行は1回だけ出る`() {
+        val oldVersion = wat(
+            """
+            (module
+              (import "kibi:process/process@0.2.0" "spawn" (func))
+              (memory (export "memory") 1)
+              (func (export "_start")))
+            """,
+        )
+        val files = mapOf("ver.wasm" to oldVersion, "viaver" to script("#!/home/ver.wasm"))
+        val out = sh(files, "-c", "./viaver; echo st \$?; env ./viaver; echo st \$?")
+        val reason = "kibi: cannot run /home/ver.wasm: unsupported version kibi:process/process@0.2.0 " +
+            "(this computer has kibi:process/process@0.1.0)\n"
+        assertEquals(
+            reason + "sh: ./viaver: /home/ver.wasm: Exec format error\nst 126\n" +
+                reason + "env: ./viaver: Exec format error\nst 126\n",
+            out,
+        )
+    }
+
+    @Test
     fun `版の違うWASM・壊れたWASM・PNGは126で終わり、中の行を動かさない`() {
         val oldVersion = wat(
             """
@@ -132,6 +164,7 @@ class ScriptLaunchTest {
             wat("(module ${imports.joinToString(" ")} (memory (export \"memory\") 1) (func (export \"_start\") $body))")
         val cases = listOf(
             "missing" to (command("""(import "env" "foo" (func))""") to "import env.foo is not available on this computer"),
+            "global" to (command("""(import "env" "x" (global i32))""") to "import env.x is not available on this computer"),
             // 端末の制御の文字（ESC・BEL）は消す
             "control" to (command("""(import "env" "a\1b[31m\07b" (func))""") to "import env.a[31mb is not available on this computer"),
             "newer" to (
@@ -165,6 +198,34 @@ class ScriptLaunchTest {
                       (func %run (result (result)) (canon lift (core func %i "run")))
                       (instance %inst (export "run" (func %run)))
                       (export "wasi:cli/run@0.3.0" (instance %inst)))
+                    """,
+                ) to "WASI 0.3 (p3) is not supported yet"
+                ),
+            // 実際の p3 の形（`async func` の型を、callback の ABI で lift する）。`wasi:*@0.3` の import はない
+            "p3async" to (
+                wat(
+                    """
+                    (component
+                      (core module %m
+                        (memory (export "memory") 1)
+                        (func (export "run") (result i32) i32.const 0)
+                        (func (export "cb") (param i32 i32 i32) (result i32) i32.const 0))
+                      (core instance %i (instantiate %m))
+                      (func %run async (result (result))
+                        (canon lift (core func %i "run") async (callback (core func %i "cb"))))
+                      (instance %inst (export "run" (func %run)))
+                      (export "wasi:cli/run@0.3.0" (instance %inst)))
+                    """,
+                ) to "WASI 0.3 (p3) is not supported yet"
+                ),
+            "p3stream" to (
+                wat(
+                    """
+                    (component
+                      (core module %m (func (export "take") (param i32)))
+                      (core instance %i (instantiate %m))
+                      (type %s (stream u8))
+                      (func %take (param "x" %s) (canon lift (core func %i "take"))))
                     """,
                 ) to "WASI 0.3 (p3) is not supported yet"
                 ),

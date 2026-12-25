@@ -862,6 +862,12 @@ fn spawnProgram(argv: []const []const u8, env: []const process.EnvEntry, map: *F
 fn spawnScript(path: []const u8, argv: []const []const u8, env: []const process.EnvEntry, fds: []const process.FdAssign) ?process.Child {
     var head: [kibi.cli.SCRIPT_HEAD]u8 = undefined;
     const interp = kibi.cli.interpreterFor(path, kibi.cli.readHead(path, &head), self_path);
+    // カーネルがもうたどったシバンの先で断られたもの。起こし直さずに知らせる
+    if (interp.followed) {
+        util.complain(&.{ argv[0], ": ", interp.path, ": ", kibi.errno.describe(error.NOEXEC) });
+        state.status = 126;
+        return null;
+    }
     var list = mem.List([]const u8).init(&mem.ast);
     list.append(interp.path) catch return null;
     if (interp.arg) |a| list.append(a) catch return null;
@@ -2200,8 +2206,11 @@ pub const Reader = struct {
         return true;
     }
 
-    /// スクリプトのファイルの先頭を読み、バイナリなら断る理由（[binaryRefusal]）を返す。読んだ分は残して [runAll] が使う
+    /// スクリプトのファイルの先頭を読み、バイナリなら断る理由（[binaryRefusal]）を返す。読んだ分は残して [runAll] が使う。
+    /// 見るのは普通のファイルだけ（TTY やパイプは少しずつ届くので、先頭がたまるまで待つと、打った行がすぐに動かない）
     pub fn refuseBinary(self: *Reader) Error!?[]const u8 {
+        const st = fs.fstat(self.fd) catch return null;
+        if (st.kind != .file) return null;
         while (!self.eof and self.len < kibi.cli.SCRIPT_HEAD) {
             if (!(try self.fill())) break;
         }

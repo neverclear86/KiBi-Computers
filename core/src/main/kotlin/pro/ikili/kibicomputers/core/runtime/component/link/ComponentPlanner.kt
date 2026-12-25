@@ -120,7 +120,7 @@ internal class ComponentPlanner private constructor(
         /** インスタンス型。中身は import・alias のたびに解決する（resource をそのたびに作るため） */
         class InstanceDecl(val decls: List<TypeDecl>, val scope: TypeScope) : TypeEntry
         data object ComponentDecl : TypeEntry
-        class Unresolved(val reason: String) : TypeEntry
+        class Unresolved(val reason: String, val userReason: String? = null) : TypeEntry
     }
 
     /** インスタンス型を解決した形の export 1 つ */
@@ -153,13 +153,13 @@ internal class ComponentPlanner private constructor(
 
         override fun value(index: Int): CanonType = when (val e = ref(index)) {
             is TypeEntry.Value -> e.type
-            is TypeEntry.Unresolved -> throw CanonTypeConvert.Unresolved(e.reason)
+            is TypeEntry.Unresolved -> throw CanonTypeConvert.Unresolved(e.reason, e.userReason)
             else -> throw CanonTypeConvert.Unresolved("型 $index は値の型ではない")
         }
 
         override fun resource(index: Int): Int = when (val e = ref(index)) {
             is TypeEntry.Resource -> e.id
-            is TypeEntry.Unresolved -> throw CanonTypeConvert.Unresolved(e.reason)
+            is TypeEntry.Unresolved -> throw CanonTypeConvert.Unresolved(e.reason, e.userReason)
             else -> throw CanonTypeConvert.Unresolved("型 $index は resource ではない")
         }
 
@@ -176,7 +176,7 @@ internal class ComponentPlanner private constructor(
         private inline fun resolving(block: () -> TypeEntry): TypeEntry = try {
             block()
         } catch (e: CanonTypeConvert.Unresolved) {
-            TypeEntry.Unresolved(e.message!!)
+            TypeEntry.Unresolved(e.message!!, e.userReason)
         }
     }
 
@@ -424,7 +424,7 @@ internal class ComponentPlanner private constructor(
 
     private fun funcEntry(e: TypeEntry, what: String): CanonFunction = when (e) {
         is TypeEntry.Func -> e.function
-        is TypeEntry.Unresolved -> fail("$what を Canonical ABI の型にできない: ${e.reason}")
+        is TypeEntry.Unresolved -> fail("$what を Canonical ABI の型にできない: ${e.reason}", e.userReason)
         else -> fail("$what は関数の型ではない")
     }
 
