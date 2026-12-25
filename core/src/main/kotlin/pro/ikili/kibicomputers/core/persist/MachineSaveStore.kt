@@ -205,20 +205,11 @@ public class MachineSaveStore @JvmOverloads constructor(
 
     // ---- owner.bin の先読み（#585） ----
 
-    /** 先読みした `owner.bin`（[startOwnerPrefetch]） */
-    private sealed class Prefetched {
-        class Found(val record: OwnerRecord) : Prefetched()
-
-        object Missing : Prefetched()
-
-        class Unreadable(val reason: String) : Prefetched()
-    }
-
     /**
      * 先読みの結果（#585・#869）。先読みのスレッドが 1 件読むたびに入れ（読み終えた ID は、その時点で claim が使える）、
      * メインスレッドが claim で使うときに抜く。ない ID は、まだ読んでいない（または先読みしない・読まない）
      */
-    private val prefetched = ConcurrentHashMap<UUID, Prefetched>()
+    private val prefetched = ConcurrentHashMap<UUID, OwnerLookup>()
 
     /** 先読みのスレッドが終わった（[ownerPrefetchDone]） */
     @Volatile
@@ -300,7 +291,7 @@ public class MachineSaveStore @JvmOverloads constructor(
                         if (skip) continue
                         try {
                             // 読みを止める（prefetchReading を外す）前に入れる。メインスレッドは、結果がなければ待つ側に回す
-                            prefetched[id] = readOwnerOffMain(prefetchOwnerReader, id)
+                            prefetched[id] = readOwnerWith(prefetchOwnerReader, id)
                         } finally {
                             prefetchLock.withLock {
                                 prefetchReading = null
@@ -320,13 +311,13 @@ public class MachineSaveStore @JvmOverloads constructor(
         )
     }
 
-    /** メインスレッドの外で [id] の `owner.bin` を [reader] で読む（先読み・書き込みのスレッド。例外は [Prefetched.Unreadable] にする） */
-    private fun readOwnerOffMain(reader: (Path) -> OwnerRecord?, id: UUID): Prefetched = try {
-        reader(directoryOf(id).resolve(OwnerRecord.FILE_NAME))?.let { Prefetched.Found(it) } ?: Prefetched.Missing
+    /** [id] の `owner.bin` を [reader] で読む（先読み・書き込みのスレッドと、[readOwner]。例外は [OwnerLookup.Unreadable] にする） */
+    private fun readOwnerWith(reader: (Path) -> OwnerRecord?, id: UUID): OwnerLookup = try {
+        reader(directoryOf(id).resolve(OwnerRecord.FILE_NAME))?.let { OwnerLookup.Found(it) } ?: OwnerLookup.Missing
     } catch (e: IOException) {
-        Prefetched.Unreadable("${e.message}")
+        OwnerLookup.Unreadable("${e.message}")
     } catch (e: RuntimeException) {
-        Prefetched.Unreadable("$e")
+        OwnerLookup.Unreadable("$e")
     }
 
     /** [id] を触った（claim・`delete`・振った）。先読みの値を使わず、先読みのスレッドもその ID を開かない（#585） */
@@ -563,10 +554,10 @@ public class MachineSaveStore @JvmOverloads constructor(
                 continue
             }
             val value = try {
-                readOwnerOffMain(sideOwnerReader, id)
+                readOwnerWith(sideOwnerReader, id)
             } catch (e: Throwable) {
                 LOG.log(System.Logger.Level.WARNING, "Failed to read owner.bin of $id", e)
-                Prefetched.Unreadable("$e")
+                OwnerLookup.Unreadable("$e")
             } finally {
                 prefetchLock.withLock {
                     sideReading = null
@@ -580,7 +571,7 @@ public class MachineSaveStore @JvmOverloads constructor(
         if (!sideReaderClosed) return
         // 止めた後に割り込みで抜けたときに残った頼みは、読めなかったとして返す（書き込みの口が閉じたときと同じ）
         val left = sideQueueLock.withLock { sideQueue.entries.map { it.key to it.value }.also { sideQueue.clear() } }
-        for ((id, seq) in left) ownerReadResults.add(OwnerRead(id, seq, Prefetched.Unreadable("the owner reader is closed")))
+        for ((id, seq) in left) ownerReadResults.add(OwnerRead(id, seq, OwnerLookup.Unreadable("the owner reader is closed")))
     }
 
     /**
@@ -608,7 +599,7 @@ public class MachineSaveStore @JvmOverloads constructor(
         val unread = left + listOfNotNull(taken)
         if (unread.isNotEmpty()) {
             LOG.log(System.Logger.Level.WARNING, "The owner reader of $root had stopped before close; ${unread.size} reads are returned as unreadable")
-            for ((id, seq) in unread) ownerReadResults.add(OwnerRead(id, seq, Prefetched.Unreadable("the owner reader is closed")))
+            for ((id, seq) in unread) ownerReadResults.add(OwnerRead(id, seq, OwnerLookup.Unreadable("the owner reader is closed")))
         }
         return true
     }
@@ -753,13 +744,13 @@ public class MachineSaveStore @JvmOverloads constructor(
     private val urgentRequested = HashSet<UUID>()
 
     /** 書き込みのスレッド・列の外の読み手が読んで、まだ claim に使っていない `owner.bin`（メインスレッドだけが触る。その ID の待ちがなくなったら捨てる） */
-    private val ownerReads = HashMap<UUID, Prefetched>()
+    private val ownerReads = HashMap<UUID, OwnerLookup>()
 
     /**
      * 書き込みのスレッド・列の外の読み手が読んだ `owner.bin`（メインスレッドが [pollDeferredClaims] で受け取る）。[value] が `null` なのは、
      * 読み手が開く前にその ID の仕事が列に入ったのを見て、読まなかったとき（やり直し。#877）
      */
-    private class OwnerRead(val id: UUID, val seq: Long, val value: Prefetched?)
+    private class OwnerRead(val id: UUID, val seq: Long, val value: OwnerLookup?)
 
     private val ownerReadResults = ConcurrentLinkedQueue<OwnerRead>()
     private var readSeq = 0L
@@ -1024,15 +1015,15 @@ public class MachineSaveStore @JvmOverloads constructor(
         enqueue(id, 0, {
             // 読みが IOException・RuntimeException 以外で落ちても結果を返す（返さないと、頼み済みのままその ID の待ちが上限まで残る）
             val value = try {
-                readOwnerOffMain(writerOwnerReader, id)
+                readOwnerWith(writerOwnerReader, id)
             } catch (e: Throwable) {
-                ownerReadResults.add(OwnerRead(id, seq, Prefetched.Unreadable("$e")))
+                ownerReadResults.add(OwnerRead(id, seq, OwnerLookup.Unreadable("$e")))
                 throw e
             }
             ownerReadResults.add(OwnerRead(id, seq, value))
             null
         }, {
-            ownerReadResults.add(OwnerRead(id, seq, Prefetched.Unreadable("the save writer is closed")))
+            ownerReadResults.add(OwnerRead(id, seq, OwnerLookup.Unreadable("the save writer is closed")))
             null
         }, blocksRestore = false)
     }
@@ -1059,10 +1050,11 @@ public class MachineSaveStore @JvmOverloads constructor(
     public var mainOwnerReadNanos: Long = 0
         private set
 
-    private fun readOwner(id: UUID): OwnerRecord? {
+    /** メインスレッドで [id] の `owner.bin` を読む（同期の [claim]。回数と時間を数える） */
+    private fun readOwner(id: UUID): OwnerLookup {
         val start = System.nanoTime()
         try {
-            return OwnerRecord.read(directoryOf(id).resolve(OwnerRecord.FILE_NAME))
+            return readOwnerWith(OwnerRecord::read, id)
         } finally {
             mainOwnerReads++
             mainOwnerReadNanos += System.nanoTime() - start
@@ -1070,100 +1062,90 @@ public class MachineSaveStore @JvmOverloads constructor(
     }
 
     /**
-     * claim の判定。[defer] なら、読みが要るときにメインスレッドで読まず、書き込みのスレッドが読んだ結果（[ownerReads]）があれば使い、
-     * なければ何も変えずに `null` を返す（#869）。[defer] が偽なら、呼んだスレッドで読み、`null` を返さない
+     * claim の手順: 記録を見ずに決まる分（[SaveRules.precheckClaim]）→ 記録を集める（[lookupOwner]）→ 判定（[SaveRules.decideClaim]）→ 適用。
+     * 記録の取り出しには副作用（先読みの値を使う・読む・待つ）があるので、重複などで決まる台では取り出さない（#1282）。
+     * [defer] なら、読みが要るときにメインスレッドで読まず、読んだ結果がまだなければ何も変えずに `null` を返す（#869）。
+     * [defer] が偽なら、呼んだスレッドで読み、`null` を返さない
      */
     private fun claimInner(rawId: String?, rawGeneration: Long, rawEpoch: Long, self: MachineOwner, defer: Boolean): Claim? {
         val id = CanonicalUuid.parse(rawId)
-        if (id == null || !MachineIdentityLimits.isValidCounter(rawGeneration) || !MachineIdentityLimits.isValidCounter(rawEpoch)) {
-            return fresh(self, ClaimResult.NEW_ID_INVALID, "invalid values (id=$rawId, generation=$rawGeneration, epoch=$rawEpoch)")
+        val indexed = id?.let { index.ownerOf(it) }
+        val early = SaveRules.precheckClaim(rawId, id, rawGeneration, rawEpoch, indexed, self)
+        if (early != null) return fresh(self, early.result, early.reason)
+        val lookup = lookupOwner(id!!, defer)
+            ?: return if (defer) null else fresh(self, ClaimResult.NEW_ID_UNREADABLE, busy(id))
+        return when (val decision = SaveRules.decideClaim(id, rawEpoch, lookup, self)) {
+            is ClaimDecision.Reassign -> {
+                decision.remember?.let { owners[id] = it }
+                fresh(self, decision.result, decision.reason)
+            }
+            is ClaimDecision.Accept -> {
+                acceptClaim(id, decision, self)
+                // 印は、読み込んだ NBT（チャンクのファイルから来たもの）の世代から始める。前の印は空
+                marks[id] = Marks(rawGeneration)
+                Claim(MachineIdentity(id, rawGeneration, decision.record.epoch), decision.result)
+            }
         }
-        val indexed = index.ownerOf(id)
-        if (indexed != null && indexed != self) return fresh(self, ClaimResult.NEW_ID_DUPLICATE_LOADED, "$id is already loaded at $indexed")
+    }
+
+    /**
+     * claim の判定に使う [id] の `owner.bin` の記録を集める。覚えている記録 → 消した ID → 根になかった ID → 先読みの値 →
+     * 読んだ結果（[defer] なら [ownerReads]、そうでなければここで読む）の順。
+     * 集められたら [id] を触った（[touch]）ことにする。集められなければ、何も変えずに `null` を返す: [defer] なら読みの結果を待つ、
+     * そうでなければ、その ID の仕事が [claimWaitMillis] の間に終わらなかった
+     */
+    private fun lookupOwner(id: UUID, defer: Boolean): OwnerLookup? {
         val known = owners[id]
-        val record: OwnerRecord? = when {
-            known != null -> known
+        val lookup = when {
+            known != null -> OwnerLookup.Found(known)
             // このサーバーで消した: 削除の仕事の後に書くので「ない」（FIFO）
-            id in deletedIds -> null
+            id in deletedIds -> OwnerLookup.Missing
             // 開いたときに根になく、このサーバーも作っていない（動いている間に外から置かれたディレクトリは見ない。ADR 0084）
-            scanComplete && id !in knownDirectories -> null
-            else -> when (val p = if (id in touched) null else prefetched.remove(id)) {
-                is Prefetched.Found -> p.record.also { prefetchHits++ }
-                Prefetched.Missing -> null.also { prefetchHits++ }
-                is Prefetched.Unreadable -> {
-                    touch(id)
-                    return fresh(self, ClaimResult.NEW_ID_UNREADABLE, "owner.bin of $id is unreadable: ${p.reason}")
-                }
-                null -> if (defer) {
-                    // 書き込みのスレッドが読んだ結果（その ID の前の仕事の後のディスク）。なければ待ち（何も変えない）
-                    when (val r = ownerReads.remove(id) ?: return null) {
-                        is Prefetched.Found -> r.record
-                        Prefetched.Missing -> null
-                        is Prefetched.Unreadable -> {
-                            touch(id)
-                            return fresh(self, ClaimResult.NEW_ID_UNREADABLE, "owner.bin of $id is unreadable: ${r.reason}")
-                        }
-                    }
-                } else {
-                    if (!awaitIdle(id)) return fresh(self, ClaimResult.NEW_ID_UNREADABLE, busy(id))
-                    touch(id)
-                    try {
+            scanComplete && id !in knownDirectories -> OwnerLookup.Missing
+            else -> {
+                val value = if (id in touched) null else prefetched.remove(id)
+                when {
+                    value != null -> value.also { if (it !is OwnerLookup.Unreadable) prefetchHits++ }
+                    // 書き込みのスレッド・列の外の読み手が読んだ結果（その ID の前の仕事の後のディスク）。なければ待ち
+                    defer -> ownerReads.remove(id) ?: return null
+                    !awaitIdle(id) -> return null
+                    else -> {
+                        // 読む前に触ったことにする（先読みのスレッドに開かせない）
+                        touch(id)
                         readOwner(id)
-                    } catch (e: IOException) {
-                        return fresh(self, ClaimResult.NEW_ID_UNREADABLE, "owner.bin of $id is unreadable: ${e.message}")
-                    } catch (e: RuntimeException) {
-                        return fresh(self, ClaimResult.NEW_ID_UNREADABLE, "owner.bin of $id is unreadable: $e")
                     }
                 }
             }
         }
         touch(id)
-        val epoch: Long
-        val result: ClaimResult
-        when {
-            record == null -> {
-                // owner.bin は最初の世代の前に書く（#585）
-                val next = OwnerRecord(rawEpoch, self)
-                renewRegistrationIfOwnerPending(id)
-                owners[id] = next
-                unwrittenOwners[id] = next
+        return lookup
+    }
+
+    /** 受け入れた claim を、記録の表・登録・索引・書き込みの列に当てる */
+    private fun acceptClaim(id: UUID, decision: ClaimDecision.Accept, self: MachineOwner) {
+        val record = decision.record
+        // 前の持ち主の仕事が残っているなら、その owner.bin の書き込みが失敗しても自分の状態を外さないよう、登録を新しくする。
+        // enqueueOwnerWrite より前に見る（列に入れると、その仕事が「残っている」に数えられる）
+        val renewed = renewRegistrationIfOwnerPending(id)
+        // どの書き方でも覚える（ここに載らないと、次の submit が持ち主を確かめられず、新しい UUID に振り直す）
+        owners[id] = record
+        when (decision.write) {
+            // owner.bin は最初の世代の前に書く（#585）
+            OwnerWrite.BEFORE_NEXT_GENERATION -> {
+                unwrittenOwners[id] = record
                 knownDirectories += id
                 deletedIds -= id
                 cleanupDeletesPending -= id
-                epoch = rawEpoch
-                result = ClaimResult.KEPT
             }
-            record.owner == self -> {
-                // NBT の epoch が古いのは、引き取って owner.bin を書いた後、チャンクの保存の前に落ちたとき。記録の値に直す
-                owners[id] = record
-                // 前の持ち主の仕事が残っているなら、その owner.bin の書き込みが失敗しても自分の状態を外さないよう、登録を新しくして書き直す
-                if (renewRegistrationIfOwnerPending(id) && id !in unwrittenOwners) enqueueOwnerWrite(id, record, self)
-                epoch = record.epoch
-                result = ClaimResult.KEPT
-            }
-            rawEpoch >= record.epoch -> {
-                if (record.epoch >= MachineIdentityLimits.MAX_COUNTER) {
-                    return fresh(self, ClaimResult.NEW_ID_INVALID, "epoch of $id cannot be advanced")
-                }
-                val next = OwnerRecord(record.epoch + 1, self)
-                renewRegistrationIfOwnerPending(id)
-                owners[id] = next
+            OwnerWrite.IF_PENDING -> if (renewed && id !in unwrittenOwners) enqueueOwnerWrite(id, record, self)
+            OwnerWrite.NOW -> {
                 unwrittenOwners.remove(id)
                 knownDirectories += id
-                epoch = next.epoch
-                result = ClaimResult.TAKEN_OVER
-                enqueueOwnerWrite(id, next, self)
-            }
-            else -> {
-                owners[id] = record
-                return fresh(self, ClaimResult.NEW_ID_STALE, "$id is a stale copy (epoch $rawEpoch < ${record.epoch}, owner ${record.owner})")
+                enqueueOwnerWrite(id, record, self)
             }
         }
         index.put(id, self)
         registrations.getOrPut(id) { Registration() }
-        // 印は、読み込んだ NBT（チャンクのファイルから来たもの）の世代から始める。前の印は空
-        marks[id] = Marks(rawGeneration)
-        return Claim(MachineIdentity(id, rawGeneration, epoch), result)
     }
 
     /**
@@ -1724,11 +1706,8 @@ public class MachineSaveStore @JvmOverloads constructor(
      * 戻す世代（#84 の規則 9、回答 2）: [generation] のファイルがあればそれ。なければ、ディスクにある、それより小さい最大の世代。
      * それもなければ空（冷えた起動）。#85 が NBT の世代で呼ぶ（読む前に [awaitRestorable] で待つ）
      */
-    public fun restorableGeneration(id: UUID, generation: Long): OptionalLong {
-        val onDisk = generationsOnDisk(id)
-        if (generation in onDisk) return OptionalLong.of(generation)
-        return onDisk.lastOrNull { it < generation }.toOptional()
-    }
+    public fun restorableGeneration(id: UUID, generation: Long): OptionalLong =
+        SaveRules.generationToRestore(generationsOnDisk(id), generation).toOptional()
 
     /**
      * [id] の世代 [generation] のファイルを読む（#83。差分の世代を戻すときは、これで基準を読んで確かめる）。
@@ -2087,7 +2066,7 @@ public class MachineSaveStore @JvmOverloads constructor(
      * 残さない世代を消す（書き込みのスレッド。ADR 0081。#83 で差分の基準を、#84 で直下の世代と書き込み待ちを残すように広げた。ADR 0083・0084）:
      *
      * 1. 候補: K（今の印・前の印2つ・覚えている最新）に入る世代と、今の印より大きい世代。K の世代がディスクにないときは、
-     *    それより小さいうちディスクにある最大の世代も候補にする（規則 10。読み込みで戻す世代）
+     *    それより小さいうちディスクにある最大の世代も候補にする（規則 10。読み込みで戻す世代と同じ [SaveRules.generationToRestore] で選ぶ）
      * 2. 候補の基準: [baseOf] に覚えていればそれ、なければファイルの頭（[deltaBaseReader]）から読んで覚える
      * 3. keep = 候補 ∪ 候補の差分が指す基準 ∪ [extra]（書き込み待ちの世代とその基準・今の基準。規則 11）
      * 4. keep に入らず、今の印より小さい世代を消す
@@ -2099,11 +2078,8 @@ public class MachineSaveStore @JvmOverloads constructor(
         val onDisk = generationsOnDisk(id)
         val present = onDisk.toHashSet()
         val candidates = LinkedHashSet<Long>()
-        for (generation in onDisk) if (generation in k || generation > current) candidates += generation
-        for (generation in k) {
-            if (generation in present) continue
-            onDisk.lastOrNull { it < generation }?.let { candidates += it }
-        }
+        for (generation in onDisk) if (generation > current) candidates += generation
+        for (generation in k) SaveRules.generationToRestore(onDisk, generation)?.let { candidates += it }
         val known = baseOf.getOrPut(id) { HashMap() }
         val keep = HashSet<Long>(extra)
         for (generation in candidates) {

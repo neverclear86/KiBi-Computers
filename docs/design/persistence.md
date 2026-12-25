@@ -1,10 +1,12 @@
 # 保存の今の決まり
 
-領域の索引は [README.md](README.md)。この文書は今、保存・復元・電源の**状態表**だけを持つ。保存の残り（方式・置き場・時機・復元の流れ・保存の規則の表）は、保存の最初の PR（#1282）が [stage1-basic-os.md](stage1-basic-os.md) の 3.9 節と決定 10 から移す。それまでは、そちらが今の決まり。
+領域の索引は [README.md](README.md)。この文書が、保存・復元・電源の今の決まり。書き込みのスレッドの整合の規則（ADR 0084 の規則 1〜12）のように、まだ ADR にだけある細かい決まりは、本文から番号で引く。
 
-状態表は ADR 1188 から移した（#1281）。決めた理由と経緯は [ADR 1188](../adr/1188-save-power-state-table.md)。表を変えるときは、この文書を直す。
+- **状態表**（「状態」「事象」「表」）: 状態 × 事象 → 次の状態と動作。ADR 1188 から移した（#1281）。決めた理由と経緯は [ADR 1188](../adr/1188-save-power-state-table.md)
+- **保存の規則**（「保存の規則」）: ディスクに何が残っていれば、どの ID で、どの世代から戻し、何を消すか（#1282）
+- **方式と置き場**: 何を、どこに、いつ保存し、どう戻すか。[stage1-basic-os.md](stage1-basic-os.md) の 3.9 節と決定 10 から移した（#1282）
 
-## 表の書き方
+## 状態表の書き方
 
 - 状態は、印の直積ではなく、実際に起きる組に名前を付けた **13 の合成状態**（S01〜S12 と S14。S13 は電力不足のために取っておく行で、マスは書かない）。取り出しの quiesce と書き込み中は、どの状態にも重なる**直交の印**（Q・W）として別に書く。
 - 事象は **E01〜E27**。マスの ID は `S<状態>×E<事象>`（例: `S09×E01`）。テストはこの ID で参照するので、**ID は振り直さない**。足すときは末尾に番号を足し、消すときは欠番にする。
@@ -22,6 +24,26 @@
 - そのため、サーバーが異常終了した後や、自動保存の前の世代に戻ったときは、「ディスクは新しく、プロセスは古い」ことがある（例: エディタが書き終えたファイルを、戻ったプロセスはまだ書く前だと思っている）
 - 食い違いを防ぐ仕組みは、ステージ1では作らない。エディタの「保存の失敗で元を失わない」（#837）は、この前提の上にある。man では `intro(7)` の「保存とディスク」（#1195）
 
+## 方式と置き場
+
+- **方式は待機点保存**（ADR 0030）。待機点にいるプロセスの、線形メモリ・可変グローバル・テーブルと、カーネルの状態を保存する。同じモジュールにしか戻せない。
+- **置き場**（ADR 0081〜0083）:
+  - ケースの NBT は、ID・世代・持ち主の epoch・電源だけ。
+  - 中身は `<world>/kibicomputers/machines/<uuid>/<世代>.bin`。外枠は `KIBS`、節は KERNEL・PROCESS\_ABI・KILLED・TMPFS・DELTA\_BASE。知らない節は読み飛ばす。
+  - モジュールは、内容のハッシュで `modules/` に置く。
+  - メモリは書き換えた区画だけを Deflate する。差分は、最後の全体保存からの累積。
+- **時機**は、チャンクのアンロード・停止・自動保存（仮 6,000 tick）。メインスレッドはロックの中で写すだけで、圧縮と fsync はサーバーに 1 本の書き出しスレッドが受け持つ（ADR 0084）。
+- **保存できるか**はプロセスごとに `READY`・`TRANSIENT`・`UNSAVEABLE` の 3 つ。
+  - 自動保存は、TRANSIENT があれば前の世代を残す。待っても保存できない UNSAVEABLE（p2 など）と、取る前に中身を取れないと分かるもの（可変の v128 のグローバルを持つ p1、start 関数を持つモジュールなど）は、写しの中でだけ落として残りを書く。ただし init がこのどちらかなら書かない（前の世代を残す）。マスは E08。
+  - アンロードと停止は、写しの中で殺す。殺した pid は KILLED 節に書き、戻ったときにコンソールへ出す（ADR 0086）。
+- **復元**（ADR 0085）:
+  - その台の書き込みが残っていれば、終わるまで始めない（期限はない。#1273）。2 秒を超えて待つ台は、隣の、どのマシンにもつながっていない画面に `kibi: waiting for a save to finish; keep power on` を、待ち 1 回につき 1 回だけ書く（#1351。復元が終わって画面をつなぐと消える）。書ける画面がなければ（画面がない・ほかのマシンにつながっている・隣のチャンクが FULL でない。読み込ませない）、待つ間は 2 秒を超える間を置いて探し直す。
+  - 前段は、起動用のスレッドでロックの外で動く。版の比較 → モジュールの読み直し → 復号 → マウント → インスタンスの順。
+  - 後段はロックの中で、表に入れて RUNNING にし、`restored` を出す。
+  - 前段の失敗は**冷えた起動**（理由は E22）、後段の失敗は CRASHED。
+- **MOD の版**が文字列で違えば、全台が冷えた起動になる（ADR 0088）。更新をまたいで続きから動かすために、公開の前に #1320 で 1 回だけ保存の形を上げる。
+- **今も残る制限**: p2 のコンポーネントは保存できない（#269、依存 #266）。標準 OS は p1 なので、ステージ1には響かない。1.20.1 には保存の一式がない（下の「1.20.1」。#224）。
+
 ## スレッドとロック
 
 表の「スレッド」の列は次の略号で書く。
@@ -37,7 +59,7 @@
 
 ## 状態
 
-マシンの `MachineState`（STOPPED・RUNNING・STOPPING・CRASHED の 4 つ）と、下の印の組で状態を決める。 <!-- check: machine-states=4 -->
+マシンの `MachineState`（STOPPED・RUNNING・STOPPING・CRASHED の 4 つ）と、下の印の組で状態を決める。 <!-- check: machine-states=4 --> <!-- check: machine-state-names=STOPPED,RUNNING,STOPPING,CRASHED -->
 
 | ID | 名前 | 定義となる印の組 | 書くスレッド |
 | --- | --- | --- | --- |
@@ -70,7 +92,7 @@
 - CRASHED の台は、どの方針でも写さない（`Machine.captureCopyAttempt`。#698）。`Machine.isSettlingForSave` は CRASHED と `rebootNotified` のときに偽（待っても解けない。ADR 0635）
 - `CaptureAttempt.Transient` は、カーネルロックの中の `SKIP_IF_TRANSIENT` の判定でだけ付ける。ほかの断りはすべて `Declined`（#1098）
 - アンロードは書き込みの終わりを待たず、予約した世代を NBT に載せる（ADR 0084 の規則 4）。自動保存・停止・FULL でなくなったは、完了を受け取ってから `identity` を進める（規則 2・3・5）
-- 戻す世代: NBT の世代 G のファイルがあれば G。なければ G より小さい世代のうちディスクにある最大のもの。それもなければ `NO_GENERATION`（規則 9）
+- 戻す世代: NBT の世代 G のファイルがあれば G。なければ G より小さい世代のうちディスクにある最大のもの。それもなければ `NO_GENERATION`（規則 9。[世代の表](#世代の表)の V03〜V08）
 - 前段の失敗は冷えた起動（`ColdBootCause`）、後段の失敗は CRASHED で知らせは出さない、取り消しは `CANCELLED` で `StateChanged` は出さない
 - `setRemoved` ではディレクトリを消さない。消すのは `CaseBlock.playerWillDestroy`・`onBlockExploded` だけ
 
@@ -333,11 +355,11 @@
 
 ### E19 持ち主の変更（`owner.bin` の epoch）
 
-ここでの「持ち主」は `owner.bin` の持ち主（位置）と epoch（ADR 0081 の「マシンの ID と持ち主」）。スレッド: 判定は M、`owner.bin` の読み書きは W（規則 7a）。
+ここでの「持ち主」は `owner.bin` の持ち主（位置）と epoch（ADR 0081 の「マシンの ID と持ち主」）。どの結果になるかは [ID の表](#id-の表)（C01〜C14）。スレッド: 判定は M、`owner.bin` の読み書きは W（規則 7a）。
 
 | マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
 | --- | --- | --- | --- | --- |
-| 読み込み（E04・E05）× `KEPT`・`TAKEN_OVER` | その ID の世代から戻す（`TAKEN_OVER` は epoch + 1 の `owner.bin` を W に積む。待たない） | — | — | `MachineSaveStore.claim`・`claimOrDefer` |
+| 読み込み（E04・E05）× `KEPT`・`TAKEN_OVER` | その ID の世代から戻す（`TAKEN_OVER` は epoch + 1 の `owner.bin` を W に積む。待たない） | — | — | `MachineSaveStore.claim`・`claimOrDefer`（判定は `SaveRules.precheckClaim`・`decideClaim`） |
 | 読み込み × `NEW_ID_*` | 新しい UUID。振った直後（世代 0）に順番が来たら冷えた起動（E21）。その後に書いた世代があれば戻す | — | — | `CaseBlockEntity.startRestore`（`lastClaim.isNewId`） |
 | S05×E19〜S12×E19（ID のない台に `/data merge` で ID を足した。マシンがある台） | その場で同期の claim（規則 7a の例外。復元の途中の台も同じ）。マシンは止めない | — | — | `CaseBlockEntity.resolveClaim`（`computer.machine != null`） |
 | S01×E19, S02×E19, S04×E19, S14×E19（ID のない台に `/data merge` で ID を足した。マシンがない台） | `claimOrDefer`。その場で決まれば `identity` を当てて、状態は変えない（S04 はすでに列にいる）。`owner.bin` の読みを待つなら `isClaimDeferred` を立て、列にいれば `ServerMachines.cancelRestore` で外す → S03 | — | — | `CaseBlockEntity.loadAdditional`・`claimIdentity`・`resolveClaim`（`claimOrDefer`） |
@@ -377,24 +399,24 @@
 | S05×E22（取り消し: `stop`・`close`） | 作ったものを返す。CANCELLED を積む（`StateChanged` は出さない）。台は外された後 | — | — | `Machine.stopLocked` |
 | S06×E22（配る前の取り消し） | 配るときに CANCELLED に替える（#576） | — | — | `Machine.postRestoreFinishedLocked` |
 
-前段の失敗の理由（`ColdBootCause`。コードの順。E21 の場面の 2 つを含めて 14 種）: <!-- check: cold-boot-causes=14 -->
+前段の失敗の理由（`ColdBootCause`。コードの順。E21 の場面の 2 つを含めて 14 種。規則の列は[冷えた起動の理由の表](#冷えた起動の理由の表)のマスで、前の世代を消すかはそちら）: <!-- check: cold-boot-causes=14 -->
 
-| 理由 | 場面 | 出す場所 |
-| --- | --- | --- |
-| `NO_IDENTITY` | 電源は入っていたが ID がない（ID を確かめる置き場がないときも） | E21（`ColdBootCause.forColdStart`。#1221） |
-| `NEW_ID` | claim が新しい ID を振った直後 | E21（同上） |
-| `NO_GENERATION` | 戻せる世代がない（規則 9） | `MachineRestore` |
-| `MOD_VERSION` | MOD の版が違う（ADR 0088。要約のログ） | `MachineRestore` |
-| `KILLED_SECTION` | `KILLED` 節の理由が 0 以外（`BOOTING`・`REBOOT_PENDING`・`INIT_KILLED`） | `MachineRestore` |
-| `UNREADABLE` | 読めない・壊れている・差分の基準がない | `MachineRestore` |
-| `MODULE_MISSING` | モジュールが置き場にない | `MachineRestore` |
-| `MODULE_MISMATCH` | モジュールのハッシュ・変換器の版が合わない・読み込めない（時間切れは 2 回やり直し、使い切ったとき。#1214） | `MachineRestore` |
-| `UNSUPPORTED_PROCESS` | 戻せないプロセス（p1 でない層・入口と状態の組・BLOCKING のドライバー。p2 は #269） | `MachineRestore` |
-| `NO_LIVE_INIT` | init が終わっている・表にない | `MachineRestore` |
-| `MOUNT` | 根・`/home`・イメージが開けない、`/tmp` の節がない | `MachineRestore` |
-| `NO_MEMORY` | RAM の勘定が断った | `MachineRestore` |
-| `RESTORE_FAILED` | そのほか（インスタンスを作り直せない・内部の例外・読み込みが混み続けた）。E21 で `restore` が断ったとき（スケジューラが閉じたなど）も | `MachineRestore`、E21（`ComputerCase.startRestore`。#1221） |
-| `OVER_LIMIT` | 設定・部品で上限（プロセスの数・RAM）を下げた後で、保存データが収まらない（#719。要約のログ） | `MachineRestore` |
+| 理由 | 場面 | 出す場所 | 規則 |
+| --- | --- | --- | --- |
+| `NO_IDENTITY` | 電源は入っていたが ID がない（ID を確かめる置き場がないときも） | E21（`ColdBootCause.forColdStart`。#1221） | X03 |
+| `NEW_ID` | claim が新しい ID を振った直後 | E21（同上） | X04 |
+| `NO_GENERATION` | 戻せる世代がない（規則 9） | `MachineRestore` | X05・X06 |
+| `MOD_VERSION` | MOD の版が違う（ADR 0088。要約のログ） | `MachineRestore` | X07 |
+| `KILLED_SECTION` | `KILLED` 節の理由が 0 以外（`BOOTING`・`REBOOT_PENDING`・`INIT_KILLED`） | `MachineRestore` | X08〜X10 |
+| `UNREADABLE` | 読めない・壊れている・差分の基準がない | `MachineRestore` | X11〜X13 |
+| `MODULE_MISSING` | モジュールが置き場にない | `MachineRestore` | X14・X15 |
+| `MODULE_MISMATCH` | モジュールのハッシュ・変換器の版が合わない・読み込めない（時間切れは 2 回やり直し、使い切ったとき。#1214） | `MachineRestore` | X16・X17 |
+| `UNSUPPORTED_PROCESS` | 戻せないプロセス（p1 でない層・入口と状態の組・BLOCKING のドライバー。p2 は #269） | `MachineRestore` | X18 |
+| `NO_LIVE_INIT` | init が終わっている・表にない | `MachineRestore` | X19 |
+| `MOUNT` | 根・`/home`・イメージが開けない、`/tmp` の節がない | `MachineRestore` | X20・X21 |
+| `NO_MEMORY` | RAM の勘定が断った | `MachineRestore` | X22・X23 |
+| `RESTORE_FAILED` | そのほか（インスタンスを作り直せない・内部の例外・読み込みが混み続けた）。E21 で `restore` が断ったとき（スケジューラが閉じたなど）も | `MachineRestore`、E21（`ComputerCase.startRestore`。#1221） | X24・X25（今は X15 の IO 失敗も） |
+| `OVER_LIMIT` | 設定・部品で上限（プロセスの数・RAM）を下げた後で、保存データが収まらない（#719。要約のログ） | `MachineRestore` | X26 |
 
 ### E23 復元の後段の成否
 
@@ -419,15 +441,15 @@
 
 ### E25 異常終了の後の起動（書きかけの世代）
 
-スレッド: 読み込みは E04・E21 と同じ。置き場の判定は B（前段）と W。
+スレッド: 読み込みは E04・E21 と同じ。置き場の判定は B（前段）と W。何が残っていればどう戻すかは [ID の表](#id-の表)と[世代の表](#世代の表)。
 
 | マス | 次・動作 | PoweredOn | 写す | 実装の場所 |
 | --- | --- | --- | --- | --- |
-| S04×E25（NBT の世代のファイルがある） | ふつうの復元（E21） | — | — | `MachineSaveStore.restorableGeneration` |
-| S04×E25（NBT の世代のファイルがない。アンロードで予約を載せた後に落ちたなど） | それより小さい世代のうちディスクにある最大のものから戻す（warn）。なければ `NO_GENERATION` で冷えた起動 | — | — | `MachineSaveStore.restorableGeneration`（規則 9） |
-| S04×E25（`owner.bin` を書く前に落ちた） | 次の読み込みで同じ claim の判定に戻る | — | — | `MachineSaveStore.claim` |
+| S04×E25（NBT の世代のファイルがある） | ふつうの復元（E21）。V03・V04 | — | — | `MachineSaveStore.restorableGeneration`（選ぶのは `SaveRules.generationToRestore`） |
+| S04×E25（NBT の世代のファイルがない。アンロードで予約を載せた後に落ちたなど） | それより小さい世代のうちディスクにある最大のものから戻す（warn）。なければ `NO_GENERATION` で冷えた起動。V05〜V08 | — | — | 同上（規則 9） |
+| S04×E25（`owner.bin` を書く前に落ちた） | 次の読み込みで同じ claim の判定に戻る | — | — | `MachineSaveStore.claim`（判定は `SaveRules.decideClaim`） |
 | 全状態 × E25（残った `*.tmp`） | このサーバーで初めて書くディレクトリで、書く前に消す（W で） | — | — | `MachineSaveStore.prepareDirectory`（→ `deleteStaleTemps`。`OwnerRecord.kt`）（規則 8） |
-| S01×E25・S04×E25・S14×E25（`PoweredOn` が古い） | 電源を切った後のチャンクの NBT がディスクに行く前に落ちると、前の値（真）と前の世代に戻る（ADR 0085 の「失う場面」） | 前の値 | — | `CaseBlockEntity.loadAdditional` |
+| S01×E25・S04×E25・S14×E25（`PoweredOn` が古い） | 電源を切った後のチャンクの NBT がディスクに行く前に落ちると、前の値（真）と前の世代に戻る（許す。範囲は[電源を切った記録が届く前の後戻り](#電源を切った記録が届く前の後戻り)） | 前の値 | — | `CaseBlockEntity.loadAdditional` |
 | 全状態 × E25（ディスクの中身） | ディスクはその場で書いたもの、プロセスは世代に戻る（上の「原則」） | — | — | — |
 
 ### E26 掃除（ADR 0564）
@@ -450,6 +472,201 @@
 | S11×E27, S12×E27 | 見送る（止まっている。外したら結線も外す） | — | — | `CaseWiring.wantsRewire` |
 | S01×E27〜S04×E27, S14×E27 | 見送る（マシンがない） | — | — | `CaseWiring.rewire` |
 
+## 保存の規則
+
+ディスクに何が残っていれば、どう戻すか（#1282）。上の状態表は「状態 × 事象」、ここは「残っているもの → ID・世代・消すもの」で、同じことを二重に書かない（E19・E22・E25 からここを引く）。
+
+- 表は 3 つに分ける。claim は世代ファイルを見ず、世代の選択は `owner.bin` を見ないので、ID と世代は独立に決まる。冷えた起動の理由は、前の世代を消すかどうかだけを決める。
+- マスの ID は `C`（ID）・`V`（世代）・`X`（冷えた起動の理由）で、**振り直さない**。足すときは末尾に足し、消すときは欠番にする。
+- 各マスに**規則**と、**今のコードとの差**（直す Issue）を並べて書く。差が「なし」でないマスは、まだ規則どおりに動かない。落ちる位置を全部試すテスト（#1283）は、規則を期待値に、差を既知の差に使う。
+- `C`・`V` を足したら `SaveRulesTest` に足す（足し忘れるとこのテストが落ちる）。
+
+根拠は [foundation-review.md](foundation-review.md) の原則 17: 状態を捨てるのは、中身が戻せないと確かめたときと、人が電源を切ったときだけ。戻すのは、NBT の世代以下で読める最大のもの。
+
+**最新のファイルを勝たせる案は採らない**（G070）。プロセスがワールドより新しくなる向きのずれが増え、写したケースが本物の状態を取る害も増える。挙げられた害は #1284・#1316 で直る。残るのは、異常終了のとき最大 1 周期ぶん新しく戻れたはずの分だけ。
+
+### ID の表
+
+NBT の ID・世代・epoch と、索引（読み込み済みの台）、`owner.bin` から、ID と epoch を決める。上から順に当てはめる。**どのマスも、元の ID のディレクトリは消さない。** 「新しい ID の分」は、新しい ID の `owner.bin` を次の世代の前に書くこと。
+
+| ID | 条件 | 結果と ID・epoch | `owner.bin` | 今のコードとの差 | 実装の場所 |
+| --- | --- | --- | --- | --- | --- |
+| C01 | NBT に ID がない | claim しない。ID なし | 書かない | なし | `CaseBlockEntity.claimIdentity` |
+| C02 | ID・世代・epoch のどれかが不正 | `NEW_ID_INVALID` | 新しい ID の分 | なし | `SaveRules.precheckClaim` |
+| C03 | 同じ ID の別の台が読み込み済み | `NEW_ID_DUPLICATE_LOADED` | 新しい ID の分 | ID の扱いは同じ。写した台の電源を切るのは #1315 | `SaveRules.precheckClaim` |
+| C04 | 記録がない | `KEPT`、epoch は NBT の値 | 次の世代の前に書く | なし | `SaveRules.decideClaim` |
+| C05 | 記録があるか確かめられない | 読み直し、だめなら C04 と同じ | 次の世代の前に書く | 今は読み直さずに「ない」になる（`Files.exists` が偽。判定に届くときは C04 と見分けがつかない）。#1312 | `OwnerRecord.read` |
+| C06 | 自分、NBT の epoch = 記録 | `KEPT`、記録の epoch | 前の書き込みの仕事か失敗が残っていれば書き直す | 今は NBT の世代をそのまま返す。規則は下の「予約の世代」。#1315 | `SaveRules.decideClaim` |
+| C07 | 自分、NBT の epoch < 記録 | C06 と同じ（記録の epoch に直す） | C06 と同じ | なし | `SaveRules.decideClaim` |
+| C08 | 自分、NBT の epoch > 記録 | C06 と同じ（記録の epoch に直す） | C06 と同じ | なし | `SaveRules.decideClaim` |
+| C09 | 他人、NBT の epoch が記録以上 | `TAKEN_OVER`、記録の epoch + 1 | すぐ列に積む | 今は NBT の世代をそのまま返す。規則は下の「予約の世代」。#1315 | `SaveRules.decideClaim` |
+| C10 | C09 で、記録の epoch が上限 | `NEW_ID_INVALID` | 新しい ID の分 | なし | `SaveRules.decideClaim` |
+| C11 | 他人、NBT の epoch < 記録 | `NEW_ID_STALE` | 新しい ID の分 | C03 と同じ（#1315） | `SaveRules.decideClaim` |
+| C12 | 記録が壊れている・知らない版 | NBT の ID を保つ | 次の世代の前に書き直す | 今は `NEW_ID_UNREADABLE`。#1312 | `SaveRules.decideClaim` |
+| C13 | 記録の読みが IO で失敗 | 読み直し、だめなら C12 と同じ | C12 と同じ | 今は `NEW_ID_UNREADABLE`。#1312 | `SaveRules.decideClaim` |
+| C14 | 時間内に読めない（列の待ち切れ・待ちの上限） | C13 と同じ | C12 と同じ | 今は `NEW_ID_UNREADABLE`。#1312 | `MachineSaveStore.lookupOwner`・`timedOut` |
+
+**予約の世代**（C06・C09。#1315）: 同じサーバーの中で、NBT の epoch が記録と同じで、予約した最大の世代が NBT の世代より大きければ、claim はその世代を返す（外して同じ位置に戻した台が C06、別の位置に戻した台が C09）。
+
+- C07・C08 と、NBT の epoch が記録より大きい C09 は、epoch が記録と違うので当たらない。
+- 掃除の印（`marks`）は NBT の世代のまま変えない。ディスクのチャンクが指す世代を、掃除で消さないため。
+
+### 世代の表
+
+電源と世代ファイルから、戻す世代と消すものを決める。書き込みの仕事が残っていれば、先に終わりを待つ（E21）。
+
+**G は、復元の順番が来たとき（E21）の、ケースの今の世代**（`CaseBlockEntity.currentIdentity` の世代。`RestoreSource.generation` に渡る値）。claim が返した世代（ID を持たずに動き出した台は、最初の取り出しで置き場が振った世代）から始まり、書き込みの完了（E09）・アンロードの予約の採用・新しい予約で進む。
+
+- 読み込んだ直後（E04・E05。異常終了の後の読み込みも同じ）: claim が返した世代に等しい。ふつうは NBT の世代で、#1315 の後は C06・C09 で予約の世代に進むことがある。
+- FULL でなくなって戻った台（E02 → S14 → E03 → E21）: claim は呼び直さない。最後の予約の世代が G になる（完了を受け取る前でも同じ。ADR 0084 の規則 5、#575）。書けずに失敗の完了を受け取った後は、前に書けた世代に戻る。
+
+V03〜V08 は、列挙の結果だけで決まる「選び方」。V09〜V12 は、その後の列挙・読みの失敗と中身で決まる。
+
+| ID | 条件 | 戻す世代 | 消すもの | 今のコードとの差 | 実装の場所 |
+| --- | --- | --- | --- | --- | --- |
+| V01 | 電源が切れている | 戻さない | なし。次に電源ボタンで始めるときは X01。切った記録が NBT に載る前に落ちたときは、V03 以降を通る（[電源を切った記録が届く前の後戻り](#電源を切った記録が届く前の後戻り)） | X01 と同じ | `ComputerCase.beginRestore` |
+| V02 | 電源が入っていて、ID がない（X03）。または、今のサーバーで claim が新しい ID を振り、G が 0（X04） | 冷えた起動（X03・X04） | なし | なし。新しい ID でも、保存や予約の後に FULL に戻った台は G が 1 以上なので V03 以降を通る。サーバーの再起動の後に世代 0 のまま読み込んだ台は `KEPT` なので V07・V08 | `ColdBootCause.forColdStart` |
+| V03 | G があり、より大きい世代はない | G | なし | なし | `SaveRules.generationToRestore` |
+| V04 | G と、より大きい世代がある | G | 大きい世代を、動き出す前に全部 | 今は残し、後で番号を使い回して上書きする。#1284 | `SaveRules.generationToRestore` |
+| V05 | G がなく、小さい世代がある。同じサーバーの中でも、FULL でなくなったときの予約が書けず、失敗の完了を受け取る前に順番が来たときは、ここを通る | G より小さい最大の世代 | なし | なし | `SaveRules.generationToRestore` |
+| V06 | V05 で、大きい世代もある | V05 と同じ | 大きい世代を、動き出す前に全部 | V04 と同じ。#1284 | `SaveRules.generationToRestore` |
+| V07 | G も、それより小さい世代もなく、大きい世代だけがある（G が 0 の `KEPT`・`TAKEN_OVER` も含む） | 冷えた起動（X05） | 大きい世代を、動き出す前に全部 | 今は残し、番号を使い回す。#1284 | `SaveRules.generationToRestore` |
+| V08 | 世代が 1 つもない（G が 0 の `KEPT`・`TAKEN_OVER` も含む） | 冷えた起動（X05） | なし | なし | `SaveRules.generationToRestore` |
+| V09 | 選んだ世代が壊れているか、差分の基準がない・合わない。前に読める世代がある | 1 つずつ前へ進み、読めて基準もそろう最大の世代 | 選んだ世代より大きいもの（壊れたものを含む） | 今は進まずに冷えた起動。#1284 | `MachineRestore.begin`・`prepare` |
+| V10 | V09 で、読める世代がない | 冷えた起動（X11） | 全部。候補がどれも**中身の理由で**戻せないと確かめたときだけ | 今は消さない。#1284 | `MachineRestore.begin`・`prepare` |
+| V11 | 列挙・読み・大きい世代を消す仕事のどれかが IO で失敗 | 決めずに、間隔を空けてやり直す | G 以下の世代は消さない | 今は列挙なら X06、読みなら X12。#1312。消す仕事は #1284 で作り、その失敗のやり直しは #1312 | `MachineSaveStore.generationsOnDisk`、`MachineRestore.read` |
+| V12 | 選んだ世代は読めるが、ほかの理由で戻せない | 下の理由の表のとおり。前の世代へは進まない | 理由の表のとおり | 理由の表のとおり | `MachineRestore` |
+
+**G より大きい世代を先に消す**（V04・V06・V07）:
+
+- G より大きい世代は、[捨てた時間線](#捨てた時間線)のもの。列挙が成功したら、世代を読む前・動き出す前に、書き込みの列の仕事で消し終える。この後にどの理由で冷えた起動になっても同じ。
+- 引き取り（C09）の `owner.bin` を書く仕事が先に並んでいるので、消すのはその後になる。その ID が「使えない」（ADR 0084 の規則 7b）なら消さない。
+- 今の走りの予約の世代は消す対象に入らない。#1315 の予約の世代は、C06・C09 で claim が先に G を進める。FULL に戻った台の予約の世代は、それ自体が G。
+- 進めた G のファイルがあれば V03、書けていなければ V05（小さい世代もなければ V08）になる。#1284 は #1315 より先に入り、その間の C06・C09 は NBT の世代を返す。今のコードも同じ世代から戻すので、戻る先は今より悪くならない。
+
+**V07 で消す理由。** 新しい台の NBT が世代 0 のまま、自動保存が 1.bin を書き、チャンクの保存の前に落ちたとする。次の起動は `KEPT`・世代 0 で、V07 の冷えた起動になる。ここで 1.bin を残して次の番号を 2 にしても、アンロードが予約の世代 2 を NBT に載せ、書く前に落ちるか書けなければ、V05 で 1.bin（前の走り）に戻る。番号を上から振るだけではこの道は閉じず、消せば閉じる。1.bin は NBT が一度も指していないので、残しても戻す先にならない。
+
+**壊れているときの順**（V09・V10）: 先に前の世代へ進み、候補のどれも中身の理由で戻せないと確かめたときだけ全部消す。1 つでも IO で読めなければ、消さずにやり直す（V11）。前へ進むのは壊れているときだけで、版違いや上限超えでは進まない（V12）。
+
+掃除（印が進んだときの間引き。ADR 0084 の規則 10）が残す世代も、V03〜V08 と同じ `SaveRules.generationToRestore` で選ぶ。
+
+### 冷えた起動の理由の表
+
+E22 の理由を、答えが分かれる所で枝に割る。「前の世代」は G 以下の世代のこと。G より大きい世代は、理由に関係なく V04・V06・V07 で先に消える（列挙できなかった X06 を除く）。
+
+今のコードは、どの理由でも冷えた起動そのものでは世代を消さず、印が進んだときの間引き（ADR 0084 の規則 10・11）だけが消す。「消さない」の世代も、NBT が新しい走りを指した後は、同じ間引きが消す。
+
+| ID | 理由と枝 | 前の世代を消すか（規則） | 直す Issue | 実装の場所 |
+| --- | --- | --- | --- | --- |
+| X01 | 電源ボタンで新しい走りを始める（`ColdBootCause` ではない） | 消す（電源を切った時点でなく、新しい走りの始まりで） | #1284 | `ComputerCase.turnOn` |
+| X02 | ゲストの再起動（`ColdBootCause` ではない） | 消す（再起動を求めた時点でなく、新しい走りの始まりで） | #1284 | `MachineHost.onRebootRequested` |
+| X03 | `NO_IDENTITY` | 消すものがない | — | `ColdBootCause.forColdStart` |
+| X04 | `NEW_ID` | 元の ID の分は消さない | — | `ColdBootCause.forColdStart` |
+| X05 | `NO_GENERATION`: 列挙は成功し、G 以下にない | 大きい世代があれば消す（V07）。なければ消すものがない（V08） | #1284 | `MachineRestore.begin` |
+| X06 | `NO_GENERATION`: 列挙の IO 失敗 | 消さない（何が残っているか分からない）。やり直す | #1312 | `MachineSaveStore.generationsOnDisk` |
+| X07 | `MOD_VERSION` | 消さない | #1320 | `MachineRestore.checkModVersion` |
+| X08 | `KILLED_SECTION`: `BOOTING` | 消さない | — | `MachineRestore.begin` |
+| X09 | `KILLED_SECTION`: `INIT_KILLED` | 消さない | — | `MachineRestore.begin` |
+| X10 | `KILLED_SECTION`: `REBOOT_PENDING` | 消す（ゲストの再起動の途中） | #1284 | `MachineRestore.begin` |
+| X11 | `UNREADABLE`: 中身が壊れている（途中で切れた・節や pid 表が不正・基準がない・`KILLED` 節が読めない） | 前へ進み、V10 と確かめたら消す | #1284 | `MachineRestore.begin`・`prepare`・`validate` |
+| X12 | `UNREADABLE`: IO 失敗 | 消さない。やり直す | #1312 | `MachineRestore.peekModVersion`・`read` |
+| X13 | `UNREADABLE`: 外枠・節の版が違う | 消さない | #1284 が X11 と見分ける。#1320 | `MachineRestore.peekModVersion`・`read`・`prepare` |
+| X14 | `MODULE_MISSING`: ファイルがない・中身のハッシュが違う | 消さない | — | `MachineRestore.startLoad` |
+| X15 | `MODULE_MISSING`: 確かめられない（読みの IO 失敗は、今は `RESTORE_FAILED`） | 消さない。やり直す | #1312 | `MachineRestore.startLoad` |
+| X16 | `MODULE_MISMATCH`: ハッシュ・変換器の版が違う、読み込めない | 消さない | — | `MachineRestore.startLoad`・`loaded`・`prepare` |
+| X17 | `MODULE_MISMATCH`: 時間切れを使い切った | 消さない。回数に上限を付けてやり直す | #1312 | `MachineRestore.loaded` |
+| X18 | `UNSUPPORTED_PROCESS` | 消さない | — | `MachineRestore.validate`・`prepare` |
+| X19 | `NO_LIVE_INIT` | 消さない | — | `MachineRestore.validate` |
+| X20 | `MOUNT`: ディスクが開けない | 消さない。やり直す | #1312 | `MachineRestore.openMounts` |
+| X21 | `MOUNT`: 知らないマウント・起動部品がない・`/tmp` の節がない | 消さない | — | `MachineRestore.openMounts` |
+| X22 | `NO_MEMORY`: サーバー全体の RAM 不足 | 消さない。やり直す | #1312 | `MachineRestore.openMounts`・`restoreInstanceFailureCause` |
+| X23 | `NO_MEMORY`: 総枠か自分の上限を超える | 消さない | — | `MachineRestore.openMounts`・`restoreInstanceFailureCause` |
+| X24 | `RESTORE_FAILED`: 読み込みの混雑 | 消さない。やり直す（60 秒の上限をなくす） | #1312 | `MachineRestore.loaded` |
+| X25 | `RESTORE_FAILED`: インスタンスを作り直せない・内部の例外・復元を受け付けない | 消さない | — | `MachineRestore.prepare`・`step`、`ComputerCase.startRestore` |
+| X26 | `OVER_LIMIT` | 消さない | — | `MachineRestore.begin`・`prepare` |
+
+`ColdBootCause` の値は枝ごとには割らない。枝を見分けるコードは、使う側の #1284・#1312 で足す。
+
+### 状態を捨てる・前の状態に戻る、残っている道
+
+#### 捨てた時間線
+
+次の 3 つを「捨てた時間線」と呼ぶ。ここへ戻ってはいけない（許す例外は「新しい起動の直後の窓」だけ）。
+
+1. 人が捨てた走り。捨てたと数えるのは、電源ボタン（X01）・ゲストの再起動（X02・X10）で**新しい走りを始めた時点から**。電源を切っただけ・再起動を求めただけでは、まだ数えない。
+2. 中身が全部戻せないと確かめた世代（V10・X11）。
+3. G より大きい世代（V04・V06・V07）。今の走りが予約・書き込みした世代は G 以下なので、当たらない（書けずに失敗の完了を受け取った予約は G より大きくなるが、世代ファイルが残らない）。
+
+#### 名前を付ける道
+
+- **保存できないプロセス**: 待っても保存できないものを、写しの中で落とす。古さの上限は #1311。
+- **アンロード・停止の時間切れ**: 予算の中で待機点に着かなかったプロセスを、写しの中で落とす。#1314 で消す。停止で書き込みが時間切れになった台も、続くアンロード（E07）で予約の世代が NBT に載る。書けなければ V05 になる（固定するテストは #1316）。
+- **新しい起動の直後の窓**: 電源ボタン（X01）かゲストの再起動（X02）で新しい走りを始めた直後、前の世代を消す仕事の前に落ちると、前の走りに戻る。捨てた時間線に戻るのを許すのはこれだけで、#1284 の後もこの 1 場面だけが残る（#1283 が名前を付けて許す）。
+  - X10 は、消す前に落ちても同じ写しを読んでまた X10 になるので当たらない。
+  - 切る → 入れる → 消す仕事が済んだ後に落ちて NBT が古いままなら、G 以下に世代がないので V07・V08 の冷えた起動になる。
+- **電源を切った記録が届く前の後戻り**と、**消さない冷えた起動の後戻り**: 許す。下に範囲を書く。
+- ほかの道は Issue を見る: 混雑・RAM・IO（#1312）、運搬（#1315）、停止の 30 秒（#1316）、MOD の版（#1320）。
+
+#### 電源を切った記録が届く前の後戻り
+
+電源を切った・再起動を求めた後、新しい走りを始める前に落ちると、切る前の走りに戻る。
+
+| 項目 | 内容 |
+| --- | --- |
+| 起き方 1 | `poweredOn` が偽になった後、チャンクの NBT がディスクに行く前に落ちる。NBT は「電源が真・世代 G」のまま。偽にする道は、上の表の PoweredOn の列が「偽」のマス全部（電源ボタンの `turnOff`、ゲストの `poweroff`・init の終了、部品やディスクが抜けた、CRASHED、起動の失敗、電力切れ） |
+| 起き方 2 | ゲストが再起動を求めてから、新しい走りの `boot` を始める前に落ちる（起動ループの待ちを含む）。`REBOOT_PENDING` の写しを NBT が指していれば X10 なので当たらない |
+| 通るマス | 電源の入った台として V03〜V12 をふつうに通る。戻せれば（V03〜V06・V09）、切る前の走りの、NBT が指す時点から続く。戻せなければ、その理由の冷えた起動になる |
+| 扱い | 許す。表の期待値どおりの動きで、既知の差には載せない。直す Issue はない |
+| 理由 | まだ新しい走りを始めていないので、前の走りがその台の唯一の時間線のまま（ADR 0085 の「失う場面」）。もう一度切れば抜けられる |
+| 退けた案 | 電源を切った時点で世代を消す。切った直後に落ちると NBT は電源が真のままなので、切った台が冷えた起動で動き出すだけになる |
+
+#### 消さない冷えた起動の後戻り
+
+前の世代を消さずに冷えた起動をした台が、冷えた起動の前の世代に戻る。「電源を切った記録が届く前の後戻り」とは別の道（あちらは冷えた起動をしていない）。
+
+| 組 | X の ID | 後戻りした先で起きること | 扱い |
+| --- | --- | --- | --- |
+| (ア) 待てば直る理由 | X06・X12・X15・X17・X20・X22・X24 | 原因が消えていれば、冷えた起動の前の状態から続く | 許す（[foundation-review.md](foundation-review.md) で承認済み）。#1312 で冷えた起動そのものがほぼなくなる（残るのは回数の上限を使い切った X17） |
+| (イ) 待っても直らない理由 | X07・X08・X09・X13・X14・X16・X18・X19・X21・X23・X25・X26 | ふつうは同じ理由でまた冷えた起動になる。人が原因を直していれば（MOD の版・上限・モジュールを戻したなど）、冷えた起動の前の状態から続く | 許す。直す Issue はない |
+
+起き方は次の 4 つで、どれも (ア)・(イ) の両方で許す。冷えた起動の前の世代を P と書く（落ちた後の読み込みでは、G は claim が返す世代なので、b・c では N になる）。
+
+| 起き方 | 通るマス |
+| --- | --- |
+| a. 新しい走りの世代を NBT が一度も指さないうちに落ちる | V03・V05（新しい走りの世代がもう書けていれば、それを消す V04・V06）。残した目的そのもの（混雑で冷えた起動になった直後に落ちても戻れる） |
+| b. 新しい走りの最初の世代 N を NBT が指し、N が壊れている | V09。N から前へ進んで P に着く |
+| c. アンロード・停止で予約の世代 N を NBT に載せ、書く前に落ちるか、書けない | V05。N がないので P に着く。#1315 の後は、claim が返した予約の世代が書けていない場合も同じ |
+| d. 落ちない場合: 冷えた起動の後、P より新しい世代が 1 つも書けないうちに FULL でなくなり、そのときの保存が書けない | 失敗の完了を受け取った後なら V03（G = P。冷えた起動のときの G のファイルがなく、V05 で P を選んでいた台は、受け取った後も V05）、受け取る前なら V05 |
+
+- 許す理由は (ア)・(イ) とも同じで、P は捨てた時間線の 3 つのどれでもない（d も同じ）。失うのは、冷えた起動の後の新しい走りの分だけ。
+- 続く期間は、新しい走りの読める世代ができるまで。できた後は V03・V05・V09 がそちらを先に選ぶ。P のファイルは、印が進むと今の間引き（今の印・前の印 2 つ・それらの基準を残す）が消す。
+- 起きない理由: X01・X02・X10・X11 は全部消す。X03・X04 は前の世代を持たない。X05 は G 以下に世代がなく、大きい世代は V07 で消える。
+
+#### 落ちる位置のテストでの数え方
+
+#1283 の不変条件「捨てた時間線に戻らない」は、上の 3 つの定義（始まりの時点つき）で数える。
+
+- 2 つの後戻り（許すもの）はどちらも 3 つに当たらず、表の期待値どおりの動きなので、既知の差には載せない。
+- 既知の差のうち #1284 の後も残してよいのは「新しい起動の直後の窓」の 1 つ。
+- 例外は、列挙（X06）か消す仕事が IO で失敗した後の冷えた起動。大きい世代が残ったまま動き出すので、捨てた時間線に戻りうる。これは許さず、#1312 の既知の差にする（V11 のやり直しで直る）。
+
+### Issue ごとの、変える規則と増える欄
+
+保存の Issue が変えるマスと、NBT・`owner.bin`・世代ファイルに足す欄。ここにない欄を足す・原則 17 に反する規則にする必要が出たら、人に聞く。
+
+| Issue | 変える規則 | 増える欄 |
+| --- | --- | --- |
+| #1283 | なし（この表を期待値に引き、差の列を既知の差に載せる） | なし |
+| #1284 | V04・V06・V07・V09・V10、X01・X02・X05・X10・X11・X13 | なし |
+| #1285 | モジュールを書く時機、総量と空きの上限で新しい世代を断る | なし |
+| #1287・#1288・#1313 | なし（置き場所と写し方だけ） | なし |
+| #1311・#1314 | 自動保存の古さの上限、時間切れの引き渡し | なし |
+| #1312 | C05・C12〜C14、V11、X06・X12・X15・X17・X20・X22・X24 | なし |
+| #1315 | C03・C11 の電源、C06・C09 の予約の世代 | なし |
+| #1316・#1317・#1318 | 停止の打ち切り、復元を始めない設定、掃除の「判定できない」 | なし |
+| #1320 | X07・X13、台が動くときの epoch | 承認済みの 5 つ: 外枠の番号 2 つ、節の「知らなければ戻さない」の印、同梱ファイルの長さと CRC、`owner.bin` 版 2 の種類、末尾の CRC32C |
+| #1336 | 画面の節がない・壊れているときは空の画面で続ける | 画面の節 1 つ（承認済み） |
+
 ## 空けておく行
 
 ステージ1の外で状態や事象を足すもの。今は行の ID だけを取っておき、マスは書かない。
@@ -470,7 +687,7 @@
 表の行ごとに、振る舞いを確かめるテストを挙げる。決めたこと:
 
 - **行（とその枝）ごとに対応付ける。** マスの数だけテストを作らない。範囲の行（`S05×E02〜S10×E02` など）は、代表の状態を確かめるテストを挙げ、代表にした状態を書く。
-- **置き場は「実装の場所」で分ける**（[stage1-basic-os.md](stage1-basic-os.md) の決定 10）。`ComputerCase`・`Machine`・`AutosaveRotation`・`RestoreQueue`・`MachineSaveStore`・`SaveCleanup` が答えを出すものは core の単体テスト、`CaseBlockEntity`・`ServerMachines`・`CaseBlock`・`CaseWiring` が答えを出すものは GameTest（1.21.1 NeoForge の `platform-neoforge-1.21.1/src/main/kotlin/.../gametest/`）。
+- **置き場は「実装の場所」で分ける**（全部のマスを、core の分（カーネル・保存）と GameTest の分（ケース・チャンク）に分けて回す）。`ComputerCase`・`Machine`・`AutosaveRotation`・`RestoreQueue`・`MachineSaveStore`・`SaveCleanup` が答えを出すものは core の単体テスト、`CaseBlockEntity`・`ServerMachines`・`CaseBlock`・`CaseWiring` が答えを出すものは GameTest（1.21.1 NeoForge の `platform-neoforge-1.21.1/src/main/kotlin/.../gametest/`）。
 - 書き方: core のテストは `クラス`「メソッド名」、GameTest は `クラス.メソッド`。**（#1189）** は、この対応を作った #1189 で足したテスト（足したテストの KDoc にもマスの ID を書いた）。
 - **「起きない」の行**: コードに守りがあるものは守りのテストを挙げる。構造上起きない（マシンがない台への `reboot` など）ものは「テストなし」と理由を書く。
 - **網羅の機械的な確かめ**（上の表の ID とこの節の ID の突き合わせ）はまだない（#1248）。
@@ -739,3 +956,18 @@ GameTest のサーバーでは自動保存を切っているので、GameTest �
 | S05×E27, S06×E27, S07×E27 | `MachineRestoreGameTests.turningOffWhileRestoringDoesNotWireTheOldMachine`（結線は `onReady` までマシンにつながない）、`ComputerCaseTest`「電源が入っていたら復元の順番待ちになり、…」（`onReady` でつなぐ） |
 | S11×E27, S12×E27 | `TestComputerGameTests.replacingScreenDoesNotReconnectStoppedMachine`、`screenPlacedAfterCancelledRebootIsNotReconnected`、`BootTest`「再起動の通知を積んで配る前も止まっていない扱いで、…」（ゲストが止めた台は偽）、「再起動の途中でもCRASHEDなら止まった扱い」 |
 | S01×E27〜S04×E27, S14×E27 | `DeviceWiringGameTests.rewireSkipsWhenCaseHasNoMachine` |
+
+### 保存の規則
+
+`SaveRulesTest` は、上の C・V の ID が「テストした ID」と「純粋な関数の外で決まる ID」にちょうど分かれることも確かめる。期待値は**今のコードの動き**で、規則との差は上の表の「今のコードとの差」。
+
+| マス | テスト |
+| --- | --- |
+| C02〜C04・C06〜C13 | `SaveRulesTest`（マスごとに 1 件以上）。適用の側（読んだ記録で `KEPT` になった台を、次の `submit` が振り直さない）は `MachineClaimTest`「再起動の後にKEPTになった台は、3つの読み方のどれでも、次の書き込みで振り直さず、印も進む」 |
+| C03（記録を取り出さない） | `MachineClaimTest`「重複で決まるclaimは、先読みの値を使わず、読みも起こさない」 |
+| C05 | テストなし（`OwnerRecord.read` が「ない」にするので C04 と同じ。#1312） |
+| C14 | `MachineDeferredClaimTest`（待ちの上限）、`MachineSaveStoreAsyncTest`（列の待ち切れ） |
+| V01・V02 | E04 の S01 の行、`ColdBootCauseTest` |
+| V03〜V08（選び方） | `SaveRulesTest`。置き場を通すものは `MachineSaveStoreAsyncTest`「NBTの世代がないときは直下の世代に戻し、再起動の後の掃除でも残す」 |
+| V03（FULL に戻った台の G） | `MachineRestoreGameTests.restoresTheDemotionSaveWhenTheChunkIsFullAgain`（完了を受け取った後。新しい ID の台が V02 でなく V03 を通ることも見る）、`restoresTheReservedGenerationBeforeTheCompletionArrives`（受け取る前）、`waitsForTheWriteAndRestoresTheReservedGeneration`（書き込みを待った後） |
+| V09〜V12、X01〜X26 | 冷えた起動になることは E22 の行。消すもの・やり直しは、まだ規則どおりでない（#1284・#1312） |
