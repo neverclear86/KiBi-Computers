@@ -3,6 +3,7 @@ package pro.ikili.kibicomputers.core.persist
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
@@ -462,5 +463,63 @@ class MachineClaimTest {
         assertEquals(true, direct.hasUnwrittenOwner(identity.id))
         direct.submit(identity, at(4), snapshot(), null)
         assertEquals(false, direct.hasUnwrittenOwner(identity.id), "submit が owner.bin を書く仕事に回した")
+    }
+
+    // ---- 判定と適用の分け方（#1282） ----
+
+    /** 再起動の後の claim（`owner.bin` を読む 3 つの道） */
+    private val ways: Map<String, (MachineSaveStore, UUID, Long) -> Claim> = mapOf(
+        "同期の読み" to { s, id, epoch -> s.claim(id.toString(), 7, epoch, at(1)) },
+        "先読みの後" to { s, id, epoch ->
+            s.startOwnerPrefetch { it.run() }
+            s.claim(id.toString(), 7, epoch, at(1)).also { assertEquals(1, s.prefetchHits) }
+        },
+        "待ちにした後" to { s, id, epoch ->
+            assertNull(s.claimOrDefer(id.toString(), 7, epoch, at(1), "key"))
+            s.pollDeferredClaims().single().claim
+        },
+    )
+
+    /** `docs/design/persistence.md` の C06〜C08 の適用の側: 読んだ記録を覚えないと、次の書き込みが振り直し、印も `UNKNOWN_ID` になる */
+    @Test
+    fun `再起動の後にKEPTになった台は、3つの読み方のどれでも、次の書き込みで振り直さず、印も進む`() {
+        for ((way, claim) in ways) {
+            for ((cell, epoch) in listOf("C06" to 3L, "C07" to 2L, "C08" to 4L)) {
+                val name = "$cell・$way"
+                val root = dir.resolve(name)
+                val id = UUID.randomUUID()
+                OwnerRecord.write(root.resolve(id.toString()).resolve(OwnerRecord.FILE_NAME), OwnerRecord(3, at(1)))
+                val restarted = MachineSaveStore(root, MachineIdIndex())
+                val claimed = claim(restarted, id, epoch)
+                assertEquals(ClaimResult.KEPT, claimed.result, name)
+                assertEquals(MachineIdentity(id, 7, 3), claimed.identity, name)
+                val pending = restarted.submit(claimed.identity, at(1), snapshot(), null)
+                assertFalse(pending.reassigned, name)
+                assertEquals(MachineIdentity(id, 8, 3), pending.identity, name)
+                assertEquals(ChunkMarkResult.ADVANCED, restarted.markChunkGeneration(id, 8, at(1)), name)
+            }
+        }
+    }
+
+    @Test
+    fun `重複で決まるclaimは、先読みの値を使わず、読みも起こさない`() {
+        val id = UUID.randomUUID()
+        OwnerRecord.write(dir.resolve(id.toString()).resolve(OwnerRecord.FILE_NAME), OwnerRecord(3, at(1)))
+        for (prefetch in listOf(true, false)) {
+            val fresh = MachineSaveStore(dir, MachineIdIndex())
+            if (prefetch) fresh.startOwnerPrefetch { it.run() }
+            // 記録を読まずに索引だけにいる台（読み込み済みの別の台の代わり）
+            fresh.index.put(id, at(1))
+            assertEquals(ClaimResult.NEW_ID_DUPLICATE_LOADED, fresh.claim(id.toString(), 0, 3, at(2)).result)
+            assertEquals(ClaimResult.NEW_ID_DUPLICATE_LOADED, fresh.claimOrDefer(id.toString(), 0, 3, at(3), "key")?.result, "待ちにもしない")
+            assertEquals(0, fresh.prefetchHits)
+            assertEquals(0, fresh.mainOwnerReads)
+            assertEquals(0, fresh.writerOwnerReadRequests)
+            // 先読みの値は、後から来た持ち主の claim のために残っている
+            fresh.index.removeIfOwner(id, at(1))
+            assertEquals(ClaimResult.KEPT, fresh.claim(id.toString(), 0, 3, at(1)).result)
+            assertEquals(if (prefetch) 1L else 0L, fresh.prefetchHits)
+            assertEquals(if (prefetch) 0L else 1L, fresh.mainOwnerReads)
+        }
     }
 }

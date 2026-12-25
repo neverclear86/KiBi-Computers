@@ -250,8 +250,8 @@ internal class MachineRestore(private val machine: Machine, private val request:
         if (!generation.isPresent) fallback(ColdBootCause.NO_GENERATION, "世代 ${source.generation} 以下のファイルがない")
         val gen = generation.asLong
         if (gen != source.generation) {
-            // NBT が欠番（失敗した予約）を指すのは正常（ADR 0084 の規則 9）
-            LOG.log(System.Logger.Level.WARNING, "マシン $id は NBT の世代 ${source.generation} がないので、世代 $gen に戻す")
+            // ケースの今の世代が欠番（失敗した予約）を指すのは正常（ADR 0084 の規則 9）。NBT にまだ載っていない予約の世代のこともある
+            LOG.log(System.Logger.Level.WARNING, "マシン $id はケースの今の世代 ${source.generation} のファイルがないので、世代 $gen に戻す")
         }
         // MOD のバージョンは、ファイルを読む前に、外枠の頭だけを読んで比べる（#88、ADR 0088）。
         // 版の違うファイルは、全体の読み込み・CRC・節の解釈（KILLED 節・基準）をしない
