@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
+import java.util.stream.Stream
 import java.util.zip.CRC32C
 import kotlin.concurrent.withLock
 
@@ -87,11 +88,11 @@ public class MachineSaveStore @JvmOverloads constructor(
     public var claimWaitMillis: Long = claimWaitMillis
 
     /**
-     * 保存の手順の途中でプロセスを落とす位置を決める口（#1264）。世代のファイルの tmp を書いて fsync した後、置き換え（rename）の直前に、
-     * 書き込みのスレッドが置き換え先を渡して呼ぶ。既定は `null`（何もしない）。試験だけが使う（ほかの変更の位置へは #1283 で広げる）
+     * 置き場のファイルを変える直前（ディレクトリの作成・tmp の書き込み・rename・削除の全部。[StoreFiles]）に、書き込みのスレッドが呼ぶ口
+     * （#1264・#1283）。保存の手順の途中でプロセスを落とす位置を決めるもので、試験だけが使う。既定は `null`（何もしない）
      */
     @Volatile
-    public var beforeRename: ((Path) -> Unit)? = null
+    public var changeHook: StoreChangeHook? = null
 
     // ---- メインスレッドだけが触る ----
 
@@ -647,6 +648,9 @@ public class MachineSaveStore @JvmOverloads constructor(
         DataInputStream(BufferedInputStream(Files.newInputStream(path), 64)).use { MachineSnapshot.readDeltaBase(it) }
     }
 
+    /** ディレクトリの中の名前を列挙する口（テストが、列挙の失敗を差し込むために差し替える。#1283。[generationsOnDisk] だけが使う） */
+    internal var generationLister: (Path) -> Stream<Path> = { Files.list(it) }
+
     private class Marks(var current: Long? = null) {
         /** 印が最後に変わる直前の値（[previous2] はその1つ前）。`claim` 直後・ID の振り直し直後は空 */
         var previous: Long? = null
@@ -1171,7 +1175,7 @@ public class MachineSaveStore @JvmOverloads constructor(
             prepareDirectory(id)
             awaitPrefetchRead(id)
             try {
-                OwnerRecord.write(directoryOf(id).resolve(OwnerRecord.FILE_NAME), record)
+                OwnerRecord.write(directoryOf(id).resolve(OwnerRecord.FILE_NAME), record, changeHook)
                 // 書けたので、前の登録の失敗の印が残っていても外す（後に入れた世代は書ける）
                 forgetUnusable(id)
                 null
@@ -1420,7 +1424,7 @@ public class MachineSaveStore @JvmOverloads constructor(
                 val start = System.nanoTime()
                 awaitPrefetchRead(id)
                 try {
-                    OwnerRecord.write(directoryOf(id).resolve(OwnerRecord.FILE_NAME), ownerRecord)
+                    OwnerRecord.write(directoryOf(id).resolve(OwnerRecord.FILE_NAME), ownerRecord, changeHook)
                 } catch (e: IOException) {
                     unusable += id
                     return failed(IOException("owner.bin of $id at $self cannot be written", e))
@@ -1437,7 +1441,7 @@ public class MachineSaveStore @JvmOverloads constructor(
             val encodeNanos = System.nanoTime() - encodeStart
             val tmpfsBytes = built.sections.sumOf { if (it.kind == SnapshotSection.TMPFS) it.size else 0 }
             val writeStart = System.nanoTime()
-            writeAtomically(generationFile(id, generation), data, beforeRename)
+            StoreFiles.writeAtomically(generationFile(id, generation), data, changeHook)
             fileWriteNanos += System.nanoTime() - writeStart
             baseOf.getOrPut(id) { HashMap() }[generation] = built.deltaBase?.generation
             // 全体の世代（冷えた起動の写しでないもの）を、次の差分の基準にする（覚えるのは完了を受け取ったとき。規則 12）
@@ -1461,7 +1465,7 @@ public class MachineSaveStore @JvmOverloads constructor(
     private fun prepareDirectory(id: UUID) {
         if (!initialized.add(id)) return
         try {
-            deleteStaleTemps(directoryOf(id))
+            StoreFiles.deleteStaleTemps(directoryOf(id), changeHook)
         } catch (e: IOException) {
             LOG.log(System.Logger.Level.WARNING, "Failed to delete leftover temporary files of $id", e)
         }
@@ -1772,9 +1776,9 @@ public class MachineSaveStore @JvmOverloads constructor(
             // （掃除が外からの書き換えとして残す形）を作らず、次の掃除が owner.bin から回収できる
             val ownerFile = dir.resolve(OwnerRecord.FILE_NAME)
             val paths = Files.walk(dir).use { walk -> walk.sorted(Comparator.reverseOrder()).toList() }
-            for (path in paths) if (path != dir && path != ownerFile) Files.deleteIfExists(path)
-            Files.deleteIfExists(ownerFile)
-            Files.deleteIfExists(dir)
+            for (path in paths) if (path != dir && path != ownerFile) StoreFiles.deleteIfExists(path, changeHook)
+            StoreFiles.deleteIfExists(ownerFile, changeHook)
+            StoreFiles.deleteIfExists(dir, changeHook)
         } catch (e: Exception) {
             LOG.log(System.Logger.Level.WARNING, "Failed to delete the directory of $id", e)
         }
@@ -2106,7 +2110,7 @@ public class MachineSaveStore @JvmOverloads constructor(
         for (generation in onDisk) {
             if (generation >= current || generation in keep) continue
             try {
-                Files.deleteIfExists(generationFile(id, generation))
+                StoreFiles.deleteIfExists(generationFile(id, generation), changeHook)
                 gone += generation
             } catch (e: IOException) {
                 LOG.log(System.Logger.Level.WARNING, "Failed to delete generation $generation of $id", e)
@@ -2132,7 +2136,7 @@ public class MachineSaveStore @JvmOverloads constructor(
         val dir = directoryOf(id)
         if (!Files.isDirectory(dir)) return emptyList()
         return try {
-            Files.list(dir).use { paths ->
+            generationLister(dir).use { paths ->
                 val result = ArrayList<Long>()
                 paths.forEach { path -> parseGeneration(path.fileName.toString())?.let(result::add) }
                 result.sorted()

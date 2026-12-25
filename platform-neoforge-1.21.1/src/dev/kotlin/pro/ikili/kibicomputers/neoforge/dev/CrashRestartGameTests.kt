@@ -11,6 +11,8 @@ import pro.ikili.kibicomputers.core.KiBiComputers
 import pro.ikili.kibicomputers.core.computer.ComputerStatus
 import pro.ikili.kibicomputers.core.persist.ColdBootCause
 import pro.ikili.kibicomputers.core.persist.RestoreOutcome
+import pro.ikili.kibicomputers.core.persist.StoreChange
+import pro.ikili.kibicomputers.core.persist.StoreChangeHook
 import pro.ikili.kibicomputers.neoforge.computer.CaseBlockEntity
 import pro.ikili.kibicomputers.neoforge.gametest.LoadGameTests
 import pro.ikili.kibicomputers.neoforge.gametest.LoadOs
@@ -112,8 +114,8 @@ object CrashRestartGameTests {
         val saved = case.identity
         helper.assertTrue(saved != null, "the case should have saved an identity")
         val next = store.generationFile(saved!!.id, saved.generation + 1)
-        store.beforeRename = { file ->
-            if (file == next) {
+        store.changeHook = StoreChangeHook { change, file ->
+            if (change == StoreChange.RENAME && file == next) {
                 Files.writeString(marker, "${saved.id} ${saved.generation} ${pos.asLong()}")
                 // 停止の手順もシャットダウンフックも走らせない（強制終了と同じ）
                 Runtime.getRuntime().halt(exitCode)

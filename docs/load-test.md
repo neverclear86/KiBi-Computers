@@ -743,7 +743,7 @@ KiBi のメインスレッドの処理（取り出し・予約・完了の受け
 - 長い tick の時間は、ほぼ全部が区間「tick の間」（`ServerTickEvent.Post` の後から次の tick の `Pre` まで。`GameTestServer.tickServer` の後処理がここに入る）だった。
   KiBi の `Pre`（完了の受け取り・自動保存の取り出し）は 1 ms 未満、ディメンションの tick も 1 ms 未満
 - 見張りが取った `Server thread` のスタックは、3 回とも `RandomAccessFile.writeBytes0` ← log4j の `RollingRandomAccessFileManager` ← `GameTestServer.tickServer`（178 行。進み具合のログ）。
-  そのときの書き込みのスレッドは `FileDispatcherImpl.force0`（`OwnerRecordKt.writeAtomically`）か `WindowsNativeDispatcher.MoveFileEx0`
+  そのときの書き込みのスレッドは `FileDispatcherImpl.force0`（今の `StoreFiles.writeAtomically`）か `WindowsNativeDispatcher.MoveFileEx0`
 - JFR を付けた回でも同じものが出た（JFR では長い tick が出ないのではなく、出る確率が同じ程度に低いだけとみている）。
   JFR の `jdk.FileWrite`（10 ms 以上のもの）の `Server thread` の分は、どの回もログのファイル（`latest.log`・`debug.log`）への書き込みと、終わりの保存だけだった
 - JVM のログ（`-Xlog:gc*,safepoint`）では、止まった時間に GC も safepoint の止まりもなかった（その前後は 1 秒ごとの `Cleanup` だけ）
