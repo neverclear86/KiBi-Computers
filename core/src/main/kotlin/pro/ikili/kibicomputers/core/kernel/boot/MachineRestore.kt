@@ -21,6 +21,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.ImageFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenFile
 import pro.ikili.kibicomputers.core.kernel.vfs.TmpFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
+import pro.ikili.kibicomputers.core.log.GuestLogLimiter
 import pro.ikili.kibicomputers.core.persist.ColdBootCause
 import pro.ikili.kibicomputers.core.persist.ColdBootReason
 import pro.ikili.kibicomputers.core.persist.RestoreRequest
@@ -211,12 +212,13 @@ internal class MachineRestore(private val machine: Machine, private val request:
             // MOD のバージョン違いは更新直後に全台が当たるので、1台ごとは DEBUG（要約は接続層が1回出す。ADR 0088）
             // 上限を下げた後（#719）も同じく、要約は接続層が出す
             val level = if (e.cause0 == ColdBootCause.MOD_VERSION || e.cause0 == ColdBootCause.OVER_LIMIT) System.Logger.Level.DEBUG else System.Logger.Level.WARNING
-            LOG.log(level, "マシン ${request.source.id} を戻せないので冷えた起動にする（${e.cause0}）: ${e.message}")
+            // 理由にはゲストが決めたマウント位置などが入るので、復元のログは 1 行にして長さを抑える（#1198）
+            LOG.log(level, GuestLogLimiter.oneLine("マシン ${request.source.id} を戻せないので冷えた起動にする（${e.cause0}）: ${e.message}"))
             // 候補が残っていれば advancing が次へ進むので、ここまで来た broken は「どの候補も壊れていた」（V10）
             machine.restoreFellBack(e.cause0, e.reason, discardSaves = e.broken || e.reason == ColdBootReason.REBOOT_PENDING)
             return
         } catch (t: Throwable) {
-            LOG.log(System.Logger.Level.WARNING, "マシン ${request.source.id} を戻す途中で例外。冷えた起動にする: $t")
+            LOG.log(System.Logger.Level.WARNING, GuestLogLimiter.oneLine("マシン ${request.source.id} を戻す途中で例外。冷えた起動にする: $t"))
             machine.restoreFellBack(ColdBootCause.RESTORE_FAILED)
             if (t is VirtualMachineError && t !is StackOverflowError) throw t
             return
@@ -245,7 +247,8 @@ internal class MachineRestore(private val machine: Machine, private val request:
                 return current()
             } catch (e: RestoreFallbackException) {
                 if (!e.broken || candidate + 1 >= candidates.size) throw e
-                LOG.log(System.Logger.Level.WARNING, "マシン ${request.source.id} の世代 ${candidates[candidate]} は壊れているので、前の世代を試す: ${e.message}")
+                val line = "マシン ${request.source.id} の世代 ${candidates[candidate]} は壊れているので、前の世代を試す: ${e.message}"
+                LOG.log(System.Logger.Level.WARNING, GuestLogLimiter.oneLine(line))
             }
             candidate++
             stored = null
@@ -473,7 +476,10 @@ internal class MachineRestore(private val machine: Machine, private val request:
                 else -> throw cause
             }
         }
-        if (program != null) programs[key] = program
+        if (program != null) {
+            programs[key] = program
+            machine.reportFuelYieldRejection(program)
+        }
         advance()
         return true
     }
@@ -672,7 +678,9 @@ internal class MachineRestore(private val machine: Machine, private val request:
                         if (entry.point == VfsPath.ROOT || decoded.kernel.mounts.isAt(entry, MachineLimits.HOME_PATH)) {
                             fallback(ColdBootCause.MOUNT, "ディスク $diskId（${entry.point}）を開けない")
                         }
-                        LOG.log(System.Logger.Level.WARNING, "マシン ${request.source.id} のディスク $diskId（${entry.point}）を開けないので、マウントを落とす")
+                        // 位置はゲストが mount で決める。長いと切れるので、後ろに置く（#1198）
+                        val line = "マシン ${request.source.id} のディスク $diskId を開けないので、マウントを落とす: ${entry.point}"
+                        LOG.log(System.Logger.Level.WARNING, GuestLogLimiter.oneLine(line))
                         mounts.dropped += diskId to entry.point.toString()
                         mounts.droppedIds += entry.id
                         continue

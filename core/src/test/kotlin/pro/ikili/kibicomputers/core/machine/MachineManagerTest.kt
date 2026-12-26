@@ -22,6 +22,7 @@ import pro.ikili.kibicomputers.core.kernel.shutdownOrFail
 import pro.ikili.kibicomputers.core.kernel.spawnTest
 import pro.ikili.kibicomputers.core.kernel.spinForever
 import pro.ikili.kibicomputers.core.kernel.stateOf
+import pro.ikili.kibicomputers.core.log.LogRecorder
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
@@ -144,8 +145,12 @@ class MachineManagerTest {
             assertTrue(m.boot(noFirmware))
             h.tickUntil(manager) { log.contains("failed:NO_FIRMWARE") }
             assertTrue(m.reboot())
-            h.tickUntil(manager) { log.contains("reboot") }
-            assertEquals("reboot boom", errors.errors.single().message)
+            // 再起動の通知の例外は、カーネルがログに出して捨てる（errors には渡さない。#1198）
+            LogRecorder.capture("kibicomputers.machine").use { kernelLog ->
+                h.tickUntil(manager) { log.contains("reboot") }
+                assertTrue(kernelLog.messages().any { "reboot boom" in it }, "${kernelLog.messages()}")
+            }
+            assertTrue(errors.errors.isEmpty(), "${errors.messages}")
 
             // 外した後は、起動の失敗も再起動の求めも届けない（起動し直さない）
             val gone = manager.attach("gone", host, config)
@@ -161,7 +166,7 @@ class MachineManagerTest {
     }
 
     @Test
-    fun `接続層の例外は知らせ、ほかのマシンには伝えない`() = timeout(limit) {
+    fun `接続層の例外はログに出して捨て、ほかのマシンには伝えない`() = timeout(limit) {
         Harness().use { h ->
             val errors = Errors()
             val manager = h.manager(errors)
@@ -178,16 +183,20 @@ class MachineManagerTest {
             val good = manager.attach("ok", ok, config)
             bad.writeConsole("x".toByteArray())
             good.writeConsole("y".toByteArray())
-            manager.tick()
+            LogRecorder.capture("kibicomputers.machine").use { kernelLog ->
+                manager.tick()
+                assertTrue(
+                    kernelLog.messages().any { it.startsWith("マシン ${bad.id} の") && "boom" in it },
+                    "${kernelLog.messages()}",
+                )
+            }
             assertEquals(listOf("console:y"), ok.log)
-            assertEquals(1, errors.errors.size)
-            assertEquals("boom", errors.errors[0].message)
-            assertTrue(errors.messages[0].contains("bad"), errors.messages[0])
+            assertTrue(errors.errors.isEmpty(), "${errors.messages}")
         }
     }
 
     @Test
-    fun `CRASHEDは知らせ、受け口の例外は捨てる`() {
+    fun `CRASHEDは知らせ、知らせ先の例外は捨てて、接続層の例外はそのまま投げる`() {
         val errors = Errors()
         val log = ArrayList<MachineState>()
         val host = ManagedHost("k", { _, s, _ -> log += s }, errors)
@@ -214,8 +223,13 @@ class MachineManagerTest {
             settled.released = true
             settled.onStateChanged(m, MachineState.CRASHED, cause)
             assertEquals(3, errors.errors.size)
-            val throwing = ManagedHost("k", { _, _, _ -> throw IllegalStateException() }, { _, _ -> throw IllegalStateException() })
-            throwing.onStateChanged(m, MachineState.RUNNING, null)
+            // errors の例外は捨てて、接続層への通知は続ける
+            val deaf = ManagedHost("deaf", { _, s, _ -> log += s }) { _, _ -> throw IllegalStateException() }
+            deaf.onStateChanged(m, MachineState.CRASHED, cause)
+            assertEquals(listOf(MachineState.CRASHED, MachineState.CRASHED), log)
+            // 接続層の例外は、呼んだカーネルに投げる（カーネルが間引いてログに出す。#1198）
+            val throwing = ManagedHost("k", { _, _, _ -> throw IllegalStateException() }, errors)
+            assertThrows<IllegalStateException> { throwing.onStateChanged(m, MachineState.RUNNING, null) }
         }
     }
 
