@@ -12,13 +12,22 @@ import java.io.File
  * p1 向けの import の表（[WasiP1Kibi]）が、`core/src/main/wit/` の WIT からずれていないこと（#73・#75・#426・#427）。
  * 完全なパーサーではなく、`package`・`interface`・`resource`・関数の名前だけを読む。
  * WIT として正しいか（解析・解決できるか）は `KibiWitParseTest` が wasm-tools で確かめる。ここの予約語の検査は、速く分かりやすく失敗させるための補助。
+ *
+ * 書き方の検査は、凍結の前の改訂の案（`src/main/wit-draft/v0.1/`。#1276。ADR 1276）にも掛ける。案はまだ実装していないので、p1 の表とは比べない。
+ * 案は #1335 が消すので、ディレクトリがなければ案の検査は何もしない。
  */
 class KibiWitTableTest {
-    /** WIT から ADR 0073 の規則で導いた、(モジュール名, 関数名) の集合 */
-    private fun derived(): Set<Pair<String, String>> {
+    private val mainRoot = File("src/main/wit")
+
+    private val draftRoot = File("src/main/wit-draft/v0.1")
+
+    /** 書き方の検査を掛ける WIT の置き場（今の WIT と、あれば改訂の案） */
+    private fun roots(): List<File> = listOfNotNull(mainRoot, draftRoot.takeIf { it.isDirectory })
+
+    /** [root] の WIT から ADR 0073 の規則で導いた、(モジュール名, 関数名) の集合 */
+    private fun derived(root: File = mainRoot): Set<Pair<String, String>> {
         val out = HashSet<Pair<String, String>>()
-        val files = File("src/main/wit").walkTopDown().filter { it.isFile && it.extension == "wit" }.toList()
-        assertTrue(files.isNotEmpty(), "WIT がない")
+        val files = witFiles(root)
         val pkgRe = Regex("""^\s*package\s+([a-z0-9-]+):([a-z0-9-]+)@([0-9.]+)\s*;""")
         val ifaceRe = Regex("""^\s*interface\s+([a-z0-9-]+)\s*\{""")
         val resourceRe = Regex("""^\s*resource\s+([a-z0-9-]+)\s*\{""")
@@ -72,9 +81,22 @@ class KibiWitTableTest {
         assertTrue(wit.isNotEmpty())
         for (fn in wit) assertTrue(fn in WasiP1Kibi.functions, "$fn を p1 に出していない")
     }
-    private fun witFiles(): List<File> = File("src/main/wit").walkTopDown().filter { it.isFile && it.extension == "wit" }.toList()
 
-    private fun witText(path: String): String = File("src/main/wit/$path").readText()
+    @Test
+    fun `今のWITの関数は、p3の仮置きを除いてすべて改訂の案にもある`() {
+        // 今の WIT に関数を足す・改名する PR が、案に写し忘れると落ちる（ADR 1276 の「案の寿命」5）。案にだけある関数は、まだ実装していない分
+        if (!draftRoot.isDirectory) return
+        val missing = derived().filterNot { it.first.substringBefore('@').endsWith("-async") } - derived(draftRoot)
+        assertEquals(emptyList<Pair<String, String>>(), missing, "src/main/wit を変えたら、同じ変更を src/main/wit-draft/v0.1 にも入れる")
+    }
+
+    private fun witFiles(root: File): List<File> =
+        root.walkTopDown().filter { it.isFile && it.extension == "wit" }.toList().also { assertTrue(it.isNotEmpty(), "WIT がない: $root") }
+
+    /** 書き方の検査を掛ける、すべての置き場（[roots]）の WIT */
+    private fun allWitFiles(): List<File> = roots().flatMap { witFiles(it) }
+
+    private fun witText(path: String): String = File(mainRoot, path).readText()
 
     @Test
     fun `kibi_ioのfdとpipeの関数はすべてp1に出している`() {
@@ -241,12 +263,13 @@ class KibiWitTableTest {
         assertTrue("use kibi:kernel/types@0.1.0.{error-code};" in useLines(witText("kibi-process/process.wit")))
     }
 
-    /** WIT のパッケージ（`ns:pkg@ver`）→ interface 名 → その中で定義した型の名前 */
+    /** WIT のパッケージ（`ns:pkg@ver`）→ interface 名 → その中で定義した型と、`use` で取り込んだ型の名前（取り込んだ型も、ほかの interface から `use` できる） */
     private fun definedTypes(texts: List<String>): Map<String, Map<String, Set<String>>> {
         val out = HashMap<String, HashMap<String, HashSet<String>>>()
         val pkgRe = Regex("""^\s*package\s+([a-z0-9-]+:[a-z0-9-]+@[0-9.]+)\s*;""")
         val ifaceRe = Regex("""^\s*interface\s+([a-z0-9-]+)\s*\{""")
         val typeRe = Regex("""^\s*(?:enum|variant|record|flags|resource|type)\s+%?([a-z0-9-]+)""")
+        val usedRe = Regex("""^\s*use\s+[^{]*\{([^}]*)}""")
         for (text in texts) {
             var pkg: String? = null
             var iface: String? = null
@@ -257,7 +280,11 @@ class KibiWitTableTest {
                 if (depth == 0) ifaceRe.find(line)?.let { iface = it.groupValues[1] }
                 val p = pkg
                 val i = iface
-                if (depth == 1 && p != null && i != null) typeRe.find(line)?.let { out.getOrPut(p) { HashMap() }.getOrPut(i) { HashSet() } += it.groupValues[1] }
+                if (depth == 1 && p != null && i != null) {
+                    val types = out.getOrPut(p) { HashMap() }.getOrPut(i) { HashSet() }
+                    typeRe.find(line)?.let { types += it.groupValues[1] }
+                    usedRe.find(line)?.let { u -> types += u.groupValues[1].split(",").map { it.trim().substringAfter(" as ") }.filter { it.isNotEmpty() } }
+                }
                 depth += line.count { it == '{' } - line.count { it == '}' }
                 if (depth == 0) iface = null
             }
@@ -290,11 +317,12 @@ class KibiWitTableTest {
     }
 
     @Test
-    fun `WITのuseの参照先のパッケージ・interface・型がsrc_main_witにある`() {
-        val texts = witFiles().map { it.readText() }
-        val types = definedTypes(texts)
-        for (f in witFiles()) {
-            assertEquals(emptyList<String>(), unresolvedUses(f.readText(), types), f.path)
+    fun `WITのuseの参照先のパッケージ・interface・型が同じ置き場のWITにある`() {
+        for (root in roots()) {
+            val rootTypes = definedTypes(witFiles(root).map { it.readText() })
+            for (f in witFiles(root)) {
+                assertEquals(emptyList<String>(), unresolvedUses(f.readText(), rootTypes), f.path)
+            }
         }
         // 誤りを見つけられること: ない型・ない interface・版の違い
         val bad = """
@@ -306,13 +334,13 @@ class KibiWitTableTest {
                 use process.{exit-status, nope};
             }
         """.trimIndent()
+        val types = definedTypes(witFiles(mainRoot).map { it.readText() })
         assertEquals(4, unresolvedUses(bad, types).size, unresolvedUses(bad, types).toString())
     }
 
     @Test
-    fun `src_main_witにはdepsもシンボリックリンクも置かない`() {
-        val root = File("src/main/wit")
-        val all = root.walkTopDown().toList()
+    fun `WITの置き場にはdepsもシンボリックリンクも置かない`() {
+        val all = roots().flatMap { it.walkTopDown().toList() }
         assertFalse(all.any { it.isDirectory && it.name == "deps" }, "deps/ を置いている（解決はテストの時に組み立てる）")
         assertFalse(all.any { java.nio.file.Files.isSymbolicLink(it.toPath()) }, "シンボリックリンクを置いている")
     }
@@ -322,7 +350,7 @@ class KibiWitTableTest {
 
     @Test
     fun `WITの識別子は予約語に当たらない`() {
-        for (f in witFiles()) {
+        for (f in allWitFiles()) {
             val bad = reservedIdentifiers(f.readText())
             assertTrue(bad.isEmpty(), "${f.path}: 予約語の識別子（% で逃がすか改名する）: $bad")
         }
@@ -376,25 +404,25 @@ class KibiWitTableTest {
     }
 
     @Test
-    fun `src_main_witのWITはどれもpackage行を持ち、置き場とパッケージ名が合い、パッケージごとにworld importsがある`() {
+    fun `WITはどれもpackage行を持ち、置き場とパッケージ名が合い、パッケージごとにworld importsがある`() {
         val pkgRe = Regex("""(?m)^\s*package\s+kibi:([a-z0-9-]+)@0\.1\.0\s*;""")
-        for (f in witFiles()) {
+        for (f in allWitFiles()) {
             val m = pkgRe.find(f.readText())
             assertTrue(m != null, "${f.path} に package kibi:<pkg>@0.1.0; の行がない（KibiWitTableTest の derived・unresolvedUses の前提）")
             assertEquals("kibi-${m!!.groupValues[1]}", f.parentFile.name, "${f.path}: 置き場 kibi-<pkg>/ とパッケージ名が合わない")
         }
-        val dirs = File("src/main/wit").listFiles { d -> d.isDirectory }.orEmpty()
+        val dirs = roots().flatMap { it.listFiles { d -> d.isDirectory }.orEmpty().toList() }
         assertTrue(dirs.isNotEmpty())
         for (d in dirs) {
             val text = d.listFiles { f -> f.extension == "wit" }.orEmpty().joinToString("\n") { it.readText() }
-            assertTrue(Regex("""(?m)^\s*world\s+imports\s*\{""").containsMatchIn(text), "${d.name} に world imports がない（ADR 0073）")
+            assertTrue(Regex("""(?m)^\s*world\s+imports\s*\{""").containsMatchIn(text), "$d に world imports がない（ADR 0073）")
         }
     }
 
     @Test
-    fun `src_main_witには%で逃がした識別子がない`() {
+    fun `WITには%で逃がした識別子がない`() {
         val escaped = Regex("""%([a-z][a-z0-9-]*)""")
-        val found = witFiles().flatMap { f ->
+        val found = allWitFiles().flatMap { f ->
             f.readLines().map { it.substringBefore("//") }.flatMap { line -> escaped.findAll(line).map { f.name to it.groupValues[1] }.toList() }
         }.toSet()
         assertEquals(ESCAPED_ALLOWED, found, "WIT のキーワードに当たらない名前を選ぶ（ADR 0073）。逃がすときは ADR に理由を書いて ESCAPED_ALLOWED に足す")
