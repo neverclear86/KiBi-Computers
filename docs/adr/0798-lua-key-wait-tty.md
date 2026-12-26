@@ -1,6 +1,7 @@
 # 0798: Lua のキー待ちの間の端末のモード
 
 - 状態: 採用
+- 注記（#1276）: ADR 1276 で改めた。今の決まりは [`docs/design/kibi-abi.md`](../design/kibi-abi.md)
 - Issue: #798（task）、#838（読み捨てが待つ道を直した）。前提: ADR 0060（TTY）、0427（kibi:io/tty）、0724（Lua の term・keys）、0102（sh の行編集）、0094（Lua 向けの KiBi API）
 - 方針: ABI・カーネル・保存形式・公開 API は変えない。変えたのは `lua.wasm`（C）と man だけ（#838 も `lua.wasm` だけ）
 

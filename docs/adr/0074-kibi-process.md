@@ -1,6 +1,7 @@
 # 0074: 独自拡張 kibi:process（プロセスの生成・待機・強制終了と cwd）
 
 - 状態: 採用
+- 注記（#1276）: ADR 1276 で改めた。今の決まりは [`docs/design/kibi-abi.md`](../design/kibi-abi.md)
 - Issue: #74（task）。前提: ADR 0045（プロセスの生成・引数・fd の渡し方）、0046（終了待ち・kill・親なしのゾンビ）、0073（`kibi:*` の WIT と p1 の import の導き方）、0329（待機点への変換）、0332（p1 の cwd）。#358（読み込みをスレッドなしで待つ `beginExec`/`finishExec`）
 - 後続: #101（シェル）、#116（SDK の `posix_spawn`・`waitpid`・`kill`・`chdir` 風の束縛）、#262〜#268（p2・p3 の層）、#251（仮の値の確定）
 - ABI の選択（Q1〜Q9）は、#74 のプランへのオーナーの回答（すべて A。p2/p3 の WIT は仮置き）で決めた

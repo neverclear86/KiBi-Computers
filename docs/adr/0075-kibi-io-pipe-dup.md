@@ -1,6 +1,7 @@
 # 0075: 独自拡張 kibi:io のパイプと fd の複製
 
 - 状態: 採用
+- 注記（#1276）: ADR 1276 で改めた。今の決まりは [`docs/design/kibi-abi.md`](../design/kibi-abi.md)
 - Issue: #75（task）。前提: ADR 0058（fd 表）、0059（パイプ）、0070（p1 の fd_*）、0072（p1 の `poll_oneoff`）、0073（`kibi:*` の WIT と p1 の import の導き方）
 - 後続: #427（`kibi:io/tty`）、#74（`spawn-options.fds` で子に渡す）、#101（シェルの `|`）、#264（Canonical ABI。ADR 0264）・#685・#266（p2・p3 の層）、#116（SDK の `dup`・`dup2`・`pipe`）、#251（仮の値の確定）
 - ABI の選択（p1 だけの `fd`・`pipe`、p2/p3 は仮置き、複製は p1 だけ など）は、#75 のプランへのオーナーの回答（Q1〜Q8）で決めた
