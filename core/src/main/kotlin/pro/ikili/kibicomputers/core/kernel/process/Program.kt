@@ -3,6 +3,7 @@ package pro.ikili.kibicomputers.core.kernel.process
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSource
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSpec
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
+import pro.ikili.kibicomputers.core.persist.SavedModule
 import pro.ikili.kibicomputers.core.runtime.Instrumentation
 import pro.ikili.kibicomputers.core.runtime.InterpreterUse
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
@@ -126,10 +127,13 @@ internal class Program private constructor(
     val retainedCodeBytes: Long = 0,
     /**
      * 検証を通った元のバイト列（挿入・変換の前。#1267）。サーバーの中で、読み込んだ後の元のバイト列を持つのはここだけで、モジュールの置き場
-     * （`ModuleStore`）にもここから書く。書き換えない。コンポーネントは、保存できず置き場に要らないので `null`
+     * （`ModuleStore`）にも、保存のときにここから書く（[savedModule]）。書き換えない。コンポーネントは、保存できず置き場に要らないので `null`
      */
     val sourceBytes: ByteArray? = null,
 ) {
+    /** 保存データが指すモジュール（[sourceBytes] と、そのハッシュ。#1285）。保存できないコンポーネントは `null` */
+    val savedModule: SavedModule? = sourceBytes?.let { SavedModule(moduleSource.originalHash, it) }
+
     /**
      * 使っている間に、サーバー全体の勘定（`MachineScheduler.retainedCode`）に数えるヒープの重さ（バイト。#1164・#1267）:
      * [retainedCodeBytes] ＋ [sourceBytes] の大きさ。同梱の WASM（[BundledModules]）は 0 で、勘定に触らない

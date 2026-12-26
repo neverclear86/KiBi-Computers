@@ -24,10 +24,12 @@ import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.persist.ColdBootCause
 import pro.ikili.kibicomputers.core.persist.ColdBootReason
 import pro.ikili.kibicomputers.core.persist.RestoreRequest
+import pro.ikili.kibicomputers.core.persist.SaveRules
 import pro.ikili.kibicomputers.core.persist.SnapshotFormatException
 import pro.ikili.kibicomputers.core.persist.SnapshotLimitException
 import pro.ikili.kibicomputers.core.persist.SnapshotSection
 import pro.ikili.kibicomputers.core.persist.StoredSnapshot
+import pro.ikili.kibicomputers.core.persist.isBrokenSnapshot
 import pro.ikili.kibicomputers.core.persist.snapshot.DecodedSnapshot
 import pro.ikili.kibicomputers.core.persist.snapshot.P1SectionCodec
 import pro.ikili.kibicomputers.core.persist.snapshot.SnapshotDecoder
@@ -46,13 +48,15 @@ import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 復元を冷えた起動に切り替える（前段の失敗。カーネルの表は空のまま）。
- * [reason] は、写しが冷えた起動を求めていたときの理由（`KILLED` 節の u8。#86 で init を殺した写しを知らせるのに使う）。それ以外は `null`
+ * [reason] は、写しが冷えた起動を求めていたときの理由（`KILLED` 節の u8。#86 で init を殺した写しを知らせるのに使う）。それ以外は `null`。
+ * [broken] は、試した世代の中身が壊れている（差分の基準がない・合わないのを含む。#1284）。このときだけ、前の世代へ進む
  */
 internal class RestoreFallbackException(
     val cause0: ColdBootCause,
     message: String,
     cause: Throwable? = null,
     val reason: ColdBootReason? = null,
+    val broken: Boolean = false,
 ) : Exception(message, cause)
 
 /** 復元が取り消された（前段の途中） */
@@ -118,8 +122,8 @@ internal class PreparedRestore(
  * モジュールの読み込みを待つ間は、起動用のスレッドを持たない（#577）。読み込みが終わったら、続きを起動用のスレッドに積み直す。
  *
  * 前段（カーネルを変えない）:
- * 1. 戻す世代を決め（[pro.ikili.kibicomputers.core.persist.MachineSaveStore.restorableGeneration]）、外枠の頭だけを読んで
- *    MOD のバージョンを今のものと比べ（違えば中身を解釈せずに `MOD_VERSION`。#88、ADR 0088）、全体を読み（差分なら基準も、
+ * 1. ディスクの世代を列挙し、ケースの今の世代より大きいもの（捨てた時間線。#1284）があれば書き込みのスレッドで消し終え、
+ *    戻す世代の候補（[SaveRules.planRestore]）の先頭を選ぶ。外枠の頭だけを読んで MOD のバージョンを今のものと比べ（違えば中身を解釈せずに `MOD_VERSION`。#88、ADR 0088）、全体を読み（差分なら基準も、
  *    同じように版を比べてから）、[SnapshotDecoder.moduleSources] で p1 の層が参照するモジュールだけを読む（区画は展開しない）。
  * 2. 別々のモジュールを順に1つずつ、置き場の元のバイト列から同じ読み込み方で読み込む（ProgramCache でサーバー全体と共有）。
  *    読み込みが終わっていなければ、終わったときに続きを積み直して、スレッドを返す。混んでいたら（[ProgramLoadBusyException]）、
@@ -128,6 +132,10 @@ internal class PreparedRestore(
  * 3. [SnapshotDecoder] で復号・検査し（`SnapshotInspection` と同じ読み手）、プロセスごとに入口と状態の組み合わせを確かめ、
  *    ハッシュを照らし、マウントを開き直し（`/tmp` は `TMPFS` 節から）、開いたファイルの node をディスクに登録し（I/O なし）、
  *    インスタンスを作り直す。
+ *
+ * 選んだ世代の中身が壊れていたら（[RestoreFallbackException.broken]）、次の候補で 1. からやり直す。戻せると確かめたら（3. の途中、
+ * マウントを開く前）、選んだ世代より大きいもの（壊れたものを含む）を消し終えてから続ける。候補が全部壊れていたら、冷えた起動の前に全部消させる
+ * （`Machine.coldBootDiscardsSaves`）。版の違い・上限超え・I/O の失敗など、ほかの理由では、前へ進まず、今の世代以下は消さない。
  *
  * どこかで失敗したら、作ったものをすべて返して冷えた起動（`Machine.restoreFellBack`）にする。モジュールを読み込めなかったこと
  * （置き場にない・読み込めない）は、3. でそのモジュールを使う終わっていないプロセスに当たったときに理由にする（読み込みを
@@ -142,6 +150,12 @@ internal class MachineRestore(private val machine: Machine, private val request:
     /** 今挿さっているディスクを開く口（開くたびに今の表を引く。#56） */
     private val opener: BootVolumeOpener
         get() = machine.openerForCurrentDisks()
+
+    /** 戻す世代の候補（大きい順） */
+    private var candidates: List<Long> = emptyList()
+
+    /** [candidates] のうち、今試しているもの（より前のものは、壊れていた） */
+    private var candidate = 0
 
     /** 読んだ写し（1. で読み、3. で復号する） */
     private var stored: StoredSnapshot? = null
@@ -168,7 +182,7 @@ internal class MachineRestore(private val machine: Machine, private val request:
     private var timeouts = 0
 
     /**
-     * 終わるのを待っている読み込みか、やり直しまでの待ち（[retryAfter]）。取り消しの登録が見る。登録はこの入れ物だけを持ち、[MachineRestore] を捕まえない（#587）:
+     * 終わるのを待っている読み込みか、大きい世代を消す仕事か、やり直しまでの待ち（[retryAfter]）。取り消しの登録が見る。登録はこの入れ物だけを持ち、[MachineRestore] を捕まえない（#587）:
      * 信号を終え損ねても、[programs]・[stored]・[base] は回収される。入れ物は読み込みの完了（`loaded`）で空にするが、
      * 完了の後の積み直しが断られたとき（スケジューラが閉じた後）は、終わった読み込み（その [Program]）を持ったまま残る。
      * そのときは `close()` が呼ぶ `stop()`（`stopLocked`）が信号を終えるので、登録ごと外れる
@@ -190,7 +204,7 @@ internal class MachineRestore(private val machine: Machine, private val request:
      */
     private fun step(body: () -> PreparedRestore?) {
         val prepared = try {
-            body() ?: return
+            advancing(body) ?: return
         } catch (e: RestoreCancelledException) {
             return
         } catch (e: RestoreFallbackException) {
@@ -198,7 +212,8 @@ internal class MachineRestore(private val machine: Machine, private val request:
             // 上限を下げた後（#719）も同じく、要約は接続層が出す
             val level = if (e.cause0 == ColdBootCause.MOD_VERSION || e.cause0 == ColdBootCause.OVER_LIMIT) System.Logger.Level.DEBUG else System.Logger.Level.WARNING
             LOG.log(level, "マシン ${request.source.id} を戻せないので冷えた起動にする（${e.cause0}）: ${e.message}")
-            machine.restoreFellBack(e.cause0, e.reason)
+            // 候補が残っていれば advancing が次へ進むので、ここまで来た broken は「どの候補も壊れていた」（V10）
+            machine.restoreFellBack(e.cause0, e.reason, discardSaves = e.broken || e.reason == ColdBootReason.REBOOT_PENDING)
             return
         } catch (t: Throwable) {
             LOG.log(System.Logger.Level.WARNING, "マシン ${request.source.id} を戻す途中で例外。冷えた起動にする: $t")
@@ -222,6 +237,38 @@ internal class MachineRestore(private val machine: Machine, private val request:
         }
     }
 
+    /** 段 [body] を動かし、試している世代が壊れていたら、次の候補からやり直す（V09。#1284）。候補が尽きたら、最後の失敗を投げる */
+    private fun advancing(body: () -> PreparedRestore?): PreparedRestore? {
+        var current = body
+        while (true) {
+            try {
+                return current()
+            } catch (e: RestoreFallbackException) {
+                if (!e.broken || candidate + 1 >= candidates.size) throw e
+                LOG.log(System.Logger.Level.WARNING, "マシン ${request.source.id} の世代 ${candidates[candidate]} は壊れているので、前の世代を試す: ${e.message}")
+            }
+            candidate++
+            stored = null
+            base = null
+            sources = emptyList()
+            next = 0
+            failures.clear()
+            busySince = null
+            timeouts = 0
+            current = ::tryCandidate
+        }
+    }
+
+    /** [future] が終わったら [then] に進む。まだなら、続きを積む手配をして `null` を返す（スレッドを返す） */
+    private fun whenDone(future: CompletableFuture<*>, then: () -> PreparedRestore?): PreparedRestore? {
+        if (future.isDone) return then()
+        waiting.set(future)
+        // 登録より先に取り消されていたら、登録の側は waiting を見ていない: ここで取り消す（stopLocked は印を立ててから知らせる）
+        if (machine.isRestoreCancelled) future.cancel(false)
+        future.whenComplete { _, _ -> resume(then) }
+        return null
+    }
+
     /**
      * 続きの段 [body] を起動用のスレッドに積む。読み込み用・タイマーのスレッドから呼ぶので、積む以外のことはしない（#577）。
      * 受け付けられなければ（スケジューラが閉じた後。閉じるときは先に全台を止めるので、この復元は取り消し済み）何もしない
@@ -240,29 +287,68 @@ internal class MachineRestore(private val machine: Machine, private val request:
 
     private fun fallback(cause: ColdBootCause, message: String, t: Throwable? = null): Nothing = throw RestoreFallbackException(cause, message, t)
 
-    /** 1.: 世代を決め、MOD のバージョンを比べてから読み、読み込むモジュールを知る */
+    /** 試している世代の中身が壊れている（次の候補へ進む） */
+    private fun broken(message: String, t: Throwable? = null): Nothing =
+        throw RestoreFallbackException(ColdBootCause.UNREADABLE, message, t, broken = true)
+
+    /** 試している世代を読めない。壊れているのか、版の違い・I/O の失敗なのかは [e] で決まる */
+    private fun unreadable(message: String, e: IOException): Nothing =
+        throw RestoreFallbackException(ColdBootCause.UNREADABLE, message, e, broken = e.isBrokenSnapshot)
+
+    /** 1.: 世代を列挙し、今の世代より大きいものを消し終えてから、候補の先頭を試す */
     private fun begin(): PreparedRestore? {
         checkCancelled()
         val source = request.source
-        val store = source.store
+        val onDisk = try {
+            source.store.listGenerations(source.id)
+        } catch (e: IOException) {
+            // 何が残っているか分からないので、消さない（X06）
+            fallback(ColdBootCause.NO_GENERATION, "世代を列挙できない: $e", e)
+        }
+        val plan = SaveRules.planRestore(onDisk, source.generation)
+        candidates = plan.candidates
+        return if (plan.hasNewer) discardNewer(source.generation, ::tryCandidate) else tryCandidate()
+    }
+
+    /** [generation] より大きい世代を書き込みのスレッドで消し終えてから、[then] に進む。消せなければ、ほかの世代は残して冷えた起動 */
+    private fun discardNewer(generation: Long, then: () -> PreparedRestore?): PreparedRestore? {
+        val future = request.source.store.discardNewer(request.source.id, generation) { machine.isRestoreCancelled }
+        return whenDone(future) {
+            waiting.set(null)
+            checkCancelled()
+            try {
+                future.get()
+            } catch (e: ExecutionException) {
+                fallback(ColdBootCause.RESTORE_FAILED, "世代 $generation より大きい世代を消せない: ${e.cause}", e.cause)
+            }
+            then()
+        }
+    }
+
+    /** 1. の続き: 今の候補の MOD のバージョンを比べてから読み、読み込むモジュールを知る */
+    private fun tryCandidate(): PreparedRestore? {
+        checkCancelled()
+        val source = request.source
         val id = source.id
-        val generation = store.restorableGeneration(id, source.generation)
-        if (!generation.isPresent) fallback(ColdBootCause.NO_GENERATION, "世代 ${source.generation} 以下のファイルがない")
-        val gen = generation.asLong
-        if (gen != source.generation) {
-            // NBT が欠番（失敗した予約）を指すのは正常（ADR 0084 の規則 9）
-            LOG.log(System.Logger.Level.WARNING, "マシン $id は NBT の世代 ${source.generation} がないので、世代 $gen に戻す")
+        val gen = candidates.getOrNull(candidate) ?: fallback(ColdBootCause.NO_GENERATION, "世代 ${source.generation} 以下のファイルがない")
+        if (candidate == 0 && gen != source.generation) {
+            // ケースの今の世代が欠番（失敗した予約）を指すのは正常（ADR 0084 の規則 9）。NBT にまだ載っていない予約の世代のこともある
+            LOG.log(System.Logger.Level.WARNING, "マシン $id はケースの今の世代 ${source.generation} のファイルがないので、世代 $gen に戻す")
         }
         // MOD のバージョンは、ファイルを読む前に、外枠の頭だけを読んで比べる（#88、ADR 0088）。
         // 版の違うファイルは、全体の読み込み・CRC・節の解釈（KILLED 節・基準）をしない
         checkModVersion(peekModVersion(id, gen), "世代 $gen")
         val stored = read(id, gen)
         val snapshot = stored.snapshot
+        if (snapshot.isKilledSectionBroken) broken("世代 $gen の KILLED 節がないか、読めない")
         if (snapshot.requiresColdBoot) {
+            // 理由の値・節の版を知らなければ、壊れているとは言えない（X13）
             val cause = if (snapshot.coldBootReason == null) ColdBootCause.UNREADABLE else ColdBootCause.KILLED_SECTION
             throw RestoreFallbackException(cause, "冷えた起動の写し（理由 ${snapshot.coldBootCode}）", reason = snapshot.coldBootReason)
         }
         base = snapshot.deltaBase?.let { ref ->
+            // 「ない」は列挙の結果で決める（列挙にあったのに読めないなら、I/O の失敗）
+            if (ref.generation !in candidates) broken("世代 $gen の差分の基準 ${ref.generation} がない")
             checkModVersion(peekModVersion(ref.id, ref.generation), "差分の基準 ${ref.generation}")
             read(ref.id, ref.generation)
         }
@@ -272,7 +358,7 @@ internal class MachineRestore(private val machine: Machine, private val request:
         } catch (e: SnapshotLimitException) {
             fallback(ColdBootCause.OVER_LIMIT, "世代 $gen が今の上限に収まらない: ${e.message}", e)
         } catch (e: SnapshotFormatException) {
-            fallback(ColdBootCause.UNREADABLE, "世代 $gen を読めない: ${e.message}", e)
+            unreadable("世代 $gen を読めない: ${e.message}", e)
         }
         val seen = HashSet<String>()
         sources = referenced.filter { seen.add(moduleKey(it)) }
@@ -288,13 +374,7 @@ internal class MachineRestore(private val machine: Machine, private val request:
             checkCancelled()
             val source = sources[next]
             val future = startLoad(source) ?: continue
-            if (!future.isDone) {
-                waiting.set(future)
-                // 登録より先に取り消されていたら、登録の側は waiting を見ていない: ここで取り消す（stopLocked は印を立ててから知らせる）
-                if (machine.isRestoreCancelled) future.cancel(false)
-                future.whenComplete { _, _ -> resume { if (loaded(source, future)) loadModules() else null } }
-                return null
-            }
+            if (!future.isDone) return whenDone(future) { if (loaded(source, future)) loadModules() else null }
             if (!loaded(source, future)) return null
         }
         return prepare()
@@ -427,8 +507,8 @@ internal class MachineRestore(private val machine: Machine, private val request:
         if (machine.isRestoreCancelled) wait.cancel(false)
     }
 
-    /** 3.: 復号して確かめ、マウントとインスタンスを作り直す。失敗したら作ったものを返してから投げる */
-    private fun prepare(): PreparedRestore {
+    /** 3.: 復号して確かめ、マウントとインスタンスを作り直す。前の候補が壊れていたなら、作り直す前に、それを消し終える */
+    private fun prepare(): PreparedRestore? {
         checkCancelled()
         val stored = checkNotNull(stored)
         val gen = stored.snapshot.generation
@@ -438,7 +518,7 @@ internal class MachineRestore(private val machine: Machine, private val request:
         } catch (e: SnapshotLimitException) {
             fallback(ColdBootCause.OVER_LIMIT, "世代 $gen が今の上限に収まらない: ${e.message}", e)
         } catch (e: SnapshotFormatException) {
-            fallback(ColdBootCause.UNREADABLE, "世代 $gen を読めない: ${e.message}", e)
+            unreadable("世代 $gen を読めない: ${e.message}", e)
         }
         // 復号した後は、読んだ写しを持たない
         this.stored = null
@@ -453,14 +533,19 @@ internal class MachineRestore(private val machine: Machine, private val request:
             val key = moduleKey(layer.moduleSource)
             failures[key]?.let { throw it }
             // 先読みは同じ節から読んだので、ないのは写しが不正なときだけ
-            val program = programs[key] ?: fallback(ColdBootCause.UNREADABLE, "pid ${p.pid} のモジュールの参照が先読みと合わない")
+            val program = programs[key] ?: broken("pid ${p.pid} のモジュールの参照が先読みと合わない")
             if (program.hash != layer.loadedHash || program.hash != p.moduleHash) {
                 fallback(ColdBootCause.MODULE_MISMATCH, "pid ${p.pid} のモジュールを読み込み直したハッシュが合わない")
             }
             byPid[p.pid] = program
         }
         checkCancelled()
+        val killedPids = stored.snapshot.killedPids
+        return if (candidate > 0) discardNewer(gen) { rebuild(decoded, byPid, killedPids) } else rebuild(decoded, byPid, killedPids)
+    }
 
+    /** 3. の続き: マウントとインスタンスを作り直す。失敗したら作ったものを返してから投げる */
+    private fun rebuild(decoded: DecodedSnapshot, byPid: Map<Int, Program>, killedPids: List<Int>): PreparedRestore {
         val fileSystems = LinkedHashMap<Int, FileSystem>()
         val runtimes = ArrayList<Pair<ProcessRuntime, WasmInstance?>>()
         val mounts = OpenedMounts()
@@ -505,7 +590,7 @@ internal class MachineRestore(private val machine: Machine, private val request:
             machine.releaseDiskClaims(mounts.claims)
             throw t
         }
-        return PreparedRestore(decoded, runtimes, fileSystems, mounts.dropped, mounts.droppedIds, mounts.claims, stored.snapshot.killedPids)
+        return PreparedRestore(decoded, runtimes, fileSystems, mounts.dropped, mounts.droppedIds, mounts.claims, killedPids)
     }
 
     /** [openMounts] が集めるもの（#56） */
@@ -519,13 +604,13 @@ internal class MachineRestore(private val machine: Machine, private val request:
     private fun peekModVersion(id: java.util.UUID, generation: Long): String = try {
         request.source.store.readGenerationModVersion(id, generation)
     } catch (e: IOException) {
-        fallback(ColdBootCause.UNREADABLE, "世代 $id/$generation の外枠を読めない: $e", e)
+        unreadable("世代 $id/$generation の外枠を読めない: $e", e)
     }
 
     private fun read(id: java.util.UUID, generation: Long): StoredSnapshot = try {
         request.source.store.readGeneration(id, generation)
     } catch (e: IOException) {
-        fallback(ColdBootCause.UNREADABLE, "世代 $id/$generation を読めない: $e", e)
+        unreadable("世代 $id/$generation を読めない: $e", e)
     }
 
     /**
@@ -537,7 +622,7 @@ internal class MachineRestore(private val machine: Machine, private val request:
         try {
             ProcessTable.validateRestore(table.all(), table.orphanZombies, table.nextPid)
         } catch (e: IllegalArgumentException) {
-            fallback(ColdBootCause.UNREADABLE, "pid 表が不正: ${e.message}", e)
+            broken("pid 表が不正: ${e.message}", e)
         }
         val init = table[kernel.initPid]
         if (kernel.initPid == 0 || init == null || init.state.isTerminal) fallback(ColdBootCause.NO_LIVE_INIT, "init（pid ${kernel.initPid}）が生きていない")

@@ -14,28 +14,31 @@ import java.nio.file.Path
 import java.time.Duration
 import java.util.OptionalLong
 import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 import pro.ikili.kibicomputers.core.kernel.closeOrFail
 import pro.ikili.kibicomputers.core.kernel.flushOrFail
 
-/** 仕事を溜め、テストが手で1つずつ進める [SaveExecutor]（入れた順に走る） */
+/** 仕事を溜め、テストが手で1つずつ進める [SaveExecutor]（入れた順に走る）。復元の前段（起動用のスレッド）からも入る（#1284） */
 internal class ManualSaveExecutor : SaveExecutor {
-    private val queue = ArrayDeque<Runnable>()
+    private val queue = ConcurrentLinkedQueue<Runnable>()
+
+    @Volatile
     var closed = false
 
     val size: Int get() = queue.size
 
     override fun execute(id: UUID, task: Runnable): Boolean {
         if (closed) return false
-        queue.addLast(task)
+        queue.add(task)
         return true
     }
 
     /** 1つ進める。なければ false */
     fun runNext(): Boolean {
-        val task = queue.removeFirstOrNull() ?: return false
+        val task = queue.poll() ?: return false
         task.run()
         return true
     }
@@ -857,10 +860,10 @@ class MachineSaveStoreAsyncTest {
         var identity = s1.assignNewId(p)!!
         repeat(4) { identity = s1.write(identity, p, src()).identity }
         assertEquals(listOf(1L, 2L, 3L, 4L), s1.generationsOnDisk(identity.id))
-        assertEquals(OptionalLong.of(4), s1.restorableGeneration(identity.id, 4))
+        assertEquals(4, SaveRules.generationToRestore(s1.generationsOnDisk(identity.id), 4))
         // NBT は書けなかった予約の世代 6 を指している（規則 4。5 も欠番）
-        assertEquals(OptionalLong.of(4), s1.restorableGeneration(identity.id, 6))
-        assertEquals(OptionalLong.empty(), s1.restorableGeneration(UUID.randomUUID(), 3), "何もなければ冷えた起動")
+        assertEquals(4, SaveRules.generationToRestore(s1.generationsOnDisk(identity.id), 6))
+        assertEquals(emptyList<Long>(), s1.listGenerations(UUID.randomUUID()), "何もなければ冷えた起動")
 
         // 再起動の後: 新しい置き場で NBT（世代 6）から claim し、印が進む
         val index2 = MachineIdIndex()
@@ -869,7 +872,7 @@ class MachineSaveStoreAsyncTest {
         assertEquals(ClaimResult.KEPT, claim.result)
         assertEquals(ChunkMarkResult.ADVANCED, s2.markChunkGeneration(identity.id, 7, p))
         assertEquals(listOf(4L), s2.generationsOnDisk(identity.id), "戻す世代 4 は残し、ほかは消す")
-        assertEquals(OptionalLong.of(4), s2.restorableGeneration(identity.id, 6))
+        assertEquals(4, SaveRules.generationToRestore(s2.generationsOnDisk(identity.id), 6))
     }
 
     @Test

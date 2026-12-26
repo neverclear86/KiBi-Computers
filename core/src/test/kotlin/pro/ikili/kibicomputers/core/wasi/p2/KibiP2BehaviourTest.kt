@@ -19,6 +19,7 @@ import org.junit.jupiter.api.assertThrows
 import pro.ikili.kibicomputers.api.device.DeviceValue
 import pro.ikili.kibicomputers.api.device.Device
 import pro.ikili.kibicomputers.core.device.DeviceLimits
+import pro.ikili.kibicomputers.core.device.PendingDeviceCall
 import pro.ikili.kibicomputers.api.device.DeviceMethods
 import pro.ikili.kibicomputers.core.kernel.Harness
 import pro.ikili.kibicomputers.core.kernel.Machine
@@ -28,8 +29,10 @@ import pro.ikili.kibicomputers.core.kernel.event.EventLimits
 import pro.ikili.kibicomputers.core.kernel.fd.FdTable
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSource
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSpec
+import pro.ikili.kibicomputers.core.kernel.io.ByteStream
 import pro.ikili.kibicomputers.core.kernel.obj.HandleEntry
 import pro.ikili.kibicomputers.core.kernel.obj.HandleRights
+import pro.ikili.kibicomputers.core.kernel.obj.ObjectQuota
 import pro.ikili.kibicomputers.core.kernel.process.KernelLinkEnv
 import pro.ikili.kibicomputers.core.kernel.process.DEFAULT_HANDLE_LIMIT
 import pro.ikili.kibicomputers.core.kernel.process.HostResourceTable
@@ -44,6 +47,7 @@ import pro.ikili.kibicomputers.core.kernel.rt
 import pro.ikili.kibicomputers.core.kernel.stateOf
 import pro.ikili.kibicomputers.core.kernel.tty.Tty
 import pro.ikili.kibicomputers.core.kernel.vfs.Errno
+import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
@@ -54,6 +58,7 @@ import pro.ikili.kibicomputers.core.runtime.component.canon.CanonValue
 import pro.ikili.kibicomputers.core.runtime.component.link.ComponentCall
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.wasi.kibi.KibiErrors
+import pro.ikili.kibicomputers.core.wasi.kibi.KibiIo
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import java.time.Duration
 import java.util.concurrent.CountDownLatch
@@ -629,6 +634,30 @@ class KibiP2BehaviourTest {
     }
 
     @Test
+    fun `1台のパイプが上限なら、p2もp1もmfileで、何も作らない`() = timeout(limit) {
+        Harness().use { h ->
+            val m = machine(h)
+            scenario(h, m) { ctx ->
+                // 使っている分を足して、ちょうど上限まで埋める
+                val limit = checkNotNull(ObjectQuota.PIPES.perMachine)
+                val streams = ctx.withKernelLock {
+                    List(limit - ctx.kernel.objects.count(ObjectQuota.PIPES)) { ctx.kernel.objects.add(ByteStream(1)) }
+                }
+                val before = ctx.withKernelLock { ctx.kernel.objects.size }
+                val base = hostSize(ctx)
+                assertEquals(name(Errno.MFILE), errName(ctx.call("kibi:io/pipe-streams", "create")))
+                assertEquals(Errno.MFILE, assertThrows<FsException> { KibiIo.pipe(ctx) }.errno)
+                assertEquals(before, ctx.withKernelLock { ctx.kernel.objects.size })
+                assertEquals(base, hostSize(ctx))
+                ctx.withKernelLock { ctx.kernel.objects.release(streams.first(), ctx.wakeSink) }
+                ok(ctx.call("kibi:io/pipe-streams", "create"))
+                assertEquals(name(Errno.MFILE), errName(ctx.call("kibi:io/pipe-streams", "create")))
+                ctx.withKernelLock { streams.drop(1).forEach { ctx.kernel.objects.release(it, ctx.wakeSink) } }
+            }
+        }
+    }
+
+    @Test
     fun `pipe-streamsで持てるパイプの端はfdの上限と同じ数までで、超えたらmfile`() = timeout(limit) {
         Harness().use { h ->
             val m = machine(h)
@@ -858,6 +887,17 @@ class KibiP2BehaviourTest {
                     for (c in fdCalls) table.close(c)
                     table.close(fd)
                 }
+
+                // 1 台の合計が上限なら（ほかのプロセスが積んだ分の代わり）、自分が 1 つも積んでいなくても kernel(again)。invoke は通る（#1396）
+                val others = ctx.withKernelLock {
+                    List(DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE) { ctx.kernel.objects.add(PendingDeviceCall(PendingDeviceCall.State.Running)) }
+                }
+                val start = { ctx.call("kibi:device/bus", "[method]device.start", d, CanonValue.str("w"), CanonValue.Items(emptyList())) as CanonValue.Case }
+                assertEquals(CanonValue.Case(0, CanonValue.Case(KibiErrors.code(Errno.AGAIN), null)), start().payload)
+                ok(ctx.call("kibi:device/bus", "[method]device.invoke", d, CanonValue.str("w"), CanonValue.Items(emptyList())))
+                ctx.withKernelLock { ctx.kernel.objects.release(others[0], ctx.wakeSink) }
+                ctx.drop(ok(start()))
+                ctx.withKernelLock { others.drop(1).forEach { ctx.kernel.objects.release(it, ctx.wakeSink) } }
                 ctx.drop(d)
                 assertEquals(base, hostSize(ctx))
             }

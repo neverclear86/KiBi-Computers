@@ -92,7 +92,7 @@
 ... -PloadTestVanillaSaveOffset=200
 ```
 
-- 自動保存の段階で、周期を止めず（試験の前のコンフィグの `autosavePeriodTicks`。既定 6000）、数え口を合わせて本物の経路（`ServerMachines.autosaveTick` の `% autosavePeriodTicks`）で一巡を始める。
+- 自動保存の段階で、周期を止めず（試験の前のコンフィグの `autosavePeriodTicks`。既定 6000）、数え口を合わせて本物の経路（`MachineResidences.tick` の `% autosavePeriodTicks`）で一巡を始める。
   バニラの `MinecraftServer.ticksUntilAutosave`（反射で書く。試験のコードの中だけで、AT は足さない）を合わせ、同じ tick（`-PloadTestVanillaSaveOffset` を足した tick）の `tickServer` の終わりに `saveEverything` を走らせる。
   本番（起動から 6000 tick 目の `ServerTickEvent.Pre` で KiBi の一巡が始まり、同じ tick の終わりにバニラの自動保存が走る）と同じ重なり方
 - 狙った重なり方になったかは、実行時に確かめる。数え口が一巡を始めた回数（`ServerMachines.Stats.autosaveCycleStarts`）の増え方から、一巡が始まった tick の番号を取り、
@@ -743,7 +743,7 @@ KiBi のメインスレッドの処理（取り出し・予約・完了の受け
 - 長い tick の時間は、ほぼ全部が区間「tick の間」（`ServerTickEvent.Post` の後から次の tick の `Pre` まで。`GameTestServer.tickServer` の後処理がここに入る）だった。
   KiBi の `Pre`（完了の受け取り・自動保存の取り出し）は 1 ms 未満、ディメンションの tick も 1 ms 未満
 - 見張りが取った `Server thread` のスタックは、3 回とも `RandomAccessFile.writeBytes0` ← log4j の `RollingRandomAccessFileManager` ← `GameTestServer.tickServer`（178 行。進み具合のログ）。
-  そのときの書き込みのスレッドは `FileDispatcherImpl.force0`（`OwnerRecordKt.writeAtomically`）か `WindowsNativeDispatcher.MoveFileEx0`
+  そのときの書き込みのスレッドは `FileDispatcherImpl.force0`（今の `StoreFiles.writeAtomically`）か `WindowsNativeDispatcher.MoveFileEx0`
 - JFR を付けた回でも同じものが出た（JFR では長い tick が出ないのではなく、出る確率が同じ程度に低いだけとみている）。
   JFR の `jdk.FileWrite`（10 ms 以上のもの）の `Server thread` の分は、どの回もログのファイル（`latest.log`・`debug.log`）への書き込みと、終わりの保存だけだった
 - JVM のログ（`-Xlog:gc*,safepoint`）では、止まった時間に GC も safepoint の止まりもなかった（その前後は 1 秒ごとの `Cleanup` だけ）
@@ -1004,7 +1004,7 @@ claim（ケースの読み込み）は、#585 の前はメインスレッドで 
 - 復元を始めるのは tick ごとに 16 台（`restoresPerTick` の仮の値。ADR 0085）なので、900 台は 57 tick かかり、測った 58 tick はほぼその下限。
   全台が復元を始めた次の tick に全台が戻り終わった（59 tick）ので、終わりの時点では前段・本体が復元を始める速さに追いついている
 - 強制読み込みを戻す呼び出し（250〜720 ms。ここまでの回は 249 / 261 / 304 / 722 / 330 / 266 / 315 ms で、ディスクのキャッシュ次第でばらつく）は、ディスクからのチャンクの読み込みまで。`setChunkForced` はその場でチャンクを読み込むが、
-  ブロックエンティティの `onLoad`（claim と復元の順番待ちに入る）は次の tick のブロックエンティティの処理で呼ばれる（`ServerMachines.restorePromotedCase` の KDoc、#653）。
+  ブロックエンティティの `onLoad`（claim と復元の順番待ちに入る）は次の tick のブロックエンティティの処理で呼ばれる（`MachineResidences.promote` の KDoc、#653）。
   2,700 個のブロックエンティティの `onLoad` と 900 台の claim は、測る区間の最初の tick に入る。その tick は 17〜26 ms（MSPT の最大ではない）。
   全台が復元を始めるまでが 16 台/tick の下限（57 tick）より 1 tick 遅いのは、この最初の tick で順番待ちに入ることと合う（測定では、始めた台の数を tick ごとには取っていない）
 - 本物のサーバーでプレイヤーが近づいて読み込むときは、チャンクの読み込みは別のスレッドで進み、この 1 tick の形にはならない（`/forceload` で一度に戻すときは、この形になる。そのときは tick の予定も遅れる）

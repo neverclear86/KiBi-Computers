@@ -94,11 +94,15 @@ public enum class ComputerError {
  * @property tier ケースのティア
  * @param events マシンからの通知（状態、コンソールの出力、起動の失敗、再起動）をそのまま受け取る相手。
  *   ケース自身の処理（CRASHED・起動の失敗でエラーにする、ゲストが止めたら外す）の後に呼ぶ。`null` なら渡さない（再起動の求めは、既定どおり前回の設定で起動し直す）
+ * @param newRunStarting 前の走りを捨てて、新しい走りを始める直前に呼ぶ（#1284。[pro.ikili.kibicomputers.core.persist.MachineResidence.discardPreviousRun] が、保存した世代を消す仕事を入れる）。呼ぶのは、
+ *   電源を入れてマシンを作った後（[turnOn]）、ゲストの再起動で起動し直す前、前の世代を全部捨てると決めた冷えた起動の前だけ。
+ *   混雑・RAM・I/O・版の違いなど、ほかの理由の冷えた起動では呼ばない（前の世代に戻れるように残す）
  */
 @ApiStatus.Internal
 public class ComputerCase<K : Any> @JvmOverloads constructor(
     public val tier: CaseTier,
     private val events: MachineHost? = null,
+    private val newRunStarting: Runnable? = null,
     private val poweredOnChanged: Runnable? = null,
 ) {
     private val slot = MachineSlot<K>()
@@ -163,6 +167,7 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
         }
 
         override fun onRebootRequested(machine: Machine) {
+            if (machine === slot.machine) newRunStarting?.run()
             val e = events
             if (e != null) e.onRebootRequested(machine) else super.onRebootRequested(machine)
         }
@@ -215,7 +220,10 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
     ): ComputerStatus {
         if (status == ComputerStatus.RUNNING) return status
         isRestorePending = false
-        if (load(manager, key, parts, hasPower, config, environment) != null) setPoweredOn(true)
+        if (load(manager, key, parts, hasPower, config, environment) != null) {
+            setPoweredOn(true)
+            newRunStarting?.run()
+        }
         return status
     }
 
@@ -357,7 +365,10 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
                 if (m === slot.machine) {
                     when (outcome) {
                         RestoreOutcome.RESTORED -> steps.attempt { m.redispatchRestoredDeviceCalls() }
-                        RestoreOutcome.COLD_BOOT -> steps.attempt { m.coldBootAfterRestore() }
+                        RestoreOutcome.COLD_BOOT -> {
+                            if (m.coldBootDiscardsSaves) steps.attempt { newRunStarting?.run() }
+                            steps.attempt { m.coldBootAfterRestore() }
+                        }
                         RestoreOutcome.CANCELLED -> {}
                     }
                 }
@@ -370,6 +381,7 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
             source == null -> coldStartCause
             else -> {
                 beforeRestoreRequest?.invoke(machine)
+                source.store.prepareRestore(source.id)
                 // 受け付けられなかった（スケジューラが閉じたときなど）なら RESTORE_FAILED
                 if (machine.restore(RestoreRequest(source, bootConfig, listener))) null else ColdBootCause.RESTORE_FAILED
             }
@@ -473,7 +485,7 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
 
     /**
      * マシンの写しを取る（[MachineSlot.capture]）。マシンがない・CRASHED の台（#698）なら `null`。
-     * 写す前と後に [settleStoppedMachine] を呼ぶのは呼び手（接続層のアンロード・停止の経路）
+     * 写す前と後に [settleStoppedMachine] を呼ぶのは呼び手（`MachineResidences` のアンロード・降格・停止の経路）
      */
     @JvmOverloads
     public fun capture(

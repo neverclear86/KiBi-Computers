@@ -1,25 +1,17 @@
 package pro.ikili.kibicomputers.core.kernel
 
 import org.junit.jupiter.api.Assertions.assertEquals
-import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
-import pro.ikili.kibicomputers.core.kernel.process.ProcessDriverFactory
 import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
-import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
 import pro.ikili.kibicomputers.core.kernel.process.StepResult
-import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
-import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
-import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.log.GuestLogLimiter
 import pro.ikili.kibicomputers.core.log.LogRecorder
 import pro.ikili.kibicomputers.core.machine.MachineErrorListener
 import pro.ikili.kibicomputers.core.machine.MachineManager
 import pro.ikili.kibicomputers.core.machine.MachineReleaseReason
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
-import pro.ikili.kibicomputers.core.persist.ModuleStore
-import java.io.IOException
 import java.time.Duration
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.logging.Level
@@ -144,35 +136,16 @@ class GuestLogTest {
     }
 
     @Test
-    fun `置き場に書けない実行ファイルを何度execしても1行で、execは失敗せず、スケジューラを閉じると残りの件数が出る`() = timeout(limit) {
-        val full = object : ModuleStore {
-            override fun put(sha256: ByteArray, bytes: ByteArray): Boolean = throw IOException("ディスクに空きがない")
-
-            override fun contains(sha256: ByteArray): Boolean = false
-
-            override fun get(sha256: ByteArray): ByteArray? = null
-        }
+    fun `スケジューラを閉じると、間を待たずに残りの件数が出る`() = timeout(limit) {
         LogRecorder.capture("kibicomputers.guest").use { log ->
-            Harness(moduleStore = full).use { h ->
+            Harness().use { h ->
                 val m = h.machine()
-                val bytes = "guest-log-module".toByteArray()
-                h.runtime.define(bytes, emptyModule())
-                m.vfs.mount(VfsPath.ROOT, TestMemoryFileSystem(), readOnly = false, source = "test:root")
-                val f = m.vfs.open(VfsPath.parse("/a"), OpenOptions(read = true, write = true, create = true, truncate = true))
-                m.vfs.write(f, bytes, 0, bytes.size)
-                val drivers = ProcessDriverFactory { TestDriver(ProcessKind.BLOCKING) { StepResult.Exit(0) } }
-                repeat(10) {
-                    val pid = m.exec("/a", drivers, SpawnOptions(allowUnmetered = true))
-                    assertTrue(pid > 0)
-                }
-                val line = log.messages().single()
-                assertTrue(line.contains("置き場に書けない"), line)
-                assertTrue(line.contains("ディスクに空きがない"), line)
-                assertFalse(line.contains('\n'), line)
+                repeat(10) { m.reportGuestLog(GuestLogLimiter.Kind.AUTO_MOUNT) { "マウントできない $it" } }
+                assertTrue(log.messages().single().startsWith("マウントできない 0"), "${log.messages()}")
             }
             val lines = log.messages()
             assertEquals(2, lines.size, "$lines")
-            assertTrue(lines[1].contains("${GuestLogLimiter.Kind.MODULE_STORE.label} 9 回"), lines[1])
+            assertTrue(lines[1].contains("${GuestLogLimiter.Kind.AUTO_MOUNT.label} 9 回"), lines[1])
         }
     }
 }

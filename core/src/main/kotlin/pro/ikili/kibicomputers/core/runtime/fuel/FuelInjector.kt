@@ -3,10 +3,12 @@ package pro.ikili.kibicomputers.core.runtime.fuel
 import pro.ikili.kibicomputers.core.runtime.WasmFuel
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.validation.LoadFailureMessages
+import pro.ikili.kibicomputers.core.runtime.validation.UserReasons
 import run.endive.wasm.Parser
 import run.endive.wasm.types.AnnotatedInstruction
 import run.endive.wasm.types.ExternalType
 import run.endive.wasm.types.FunctionImport
+import run.endive.wasm.types.Import
 import run.endive.wasm.types.OpCode
 import java.io.ByteArrayOutputStream
 
@@ -289,16 +291,19 @@ internal object FuelInjector {
         val module = Parser.parse(wasm)
         checkpoint()
         val importSection = module.importSection()
+        // 断る import は、画面の理由では「このコンピューターにない import」にする（#1333）
+        fun refuseImport(imp: Import, message: String): Nothing =
+            throw WasmLoadException(message, userReason = UserReasons.notAvailable("${imp.module()}.${imp.name()}"))
         for (i in 0 until importSection.importCount()) {
             val imp = importSection.getImport(i)
             if (imp is FunctionImport && imp.module() == WasmFuel.IMPORT_MODULE && imp.name() == WasmFuel.IMPORT_NAME) {
-                throw WasmLoadException("${WasmFuel.IMPORT_MODULE}.${WasmFuel.IMPORT_NAME} は予約された import")
+                refuseImport(imp, "${WasmFuel.IMPORT_MODULE}.${WasmFuel.IMPORT_NAME} は予約された import")
             }
             if (imp.module() == WasmFuel.IMPORT_MODULE && imp.name() == WasmFuel.IMPORT_GLOBAL) {
-                throw WasmLoadException("${WasmFuel.IMPORT_MODULE}.${WasmFuel.IMPORT_GLOBAL} は予約された import")
+                refuseImport(imp, "${WasmFuel.IMPORT_MODULE}.${WasmFuel.IMPORT_GLOBAL} は予約された import")
             }
             if (imp.module() == WasmFuel.IMPORT_MODULE && imp.name() == WasmFuel.GC_ALLOC_NAME) {
-                throw WasmLoadException("${WasmFuel.IMPORT_MODULE}.${WasmFuel.GC_ALLOC_NAME} は予約された import")
+                refuseImport(imp, "${WasmFuel.IMPORT_MODULE}.${WasmFuel.GC_ALLOC_NAME} は予約された import")
             }
         }
         val exportSection = module.exportSection()
@@ -306,7 +311,10 @@ internal object FuelInjector {
             if (exportSection.getExport(i).name() == WasmFuel.EXPORT_GLOBAL) throw WasmLoadException("${WasmFuel.EXPORT_GLOBAL} は予約された export")
         }
         val importedGlobals = importSection.count(ExternalType.GLOBAL)
-        if (importedGlobals > 0 && !shared) throw WasmLoadException("グローバルの import には対応していない")
+        if (importedGlobals > 0 && !shared) {
+            val first = (0 until importSection.importCount()).map(importSection::getImport).first { it.importType() == ExternalType.GLOBAL }
+            refuseImport(first, "グローバルの import には対応していない")
+        }
 
         val sections = scanSections(wasm)
         val importedFuncs = importSection.count(ExternalType.FUNCTION)

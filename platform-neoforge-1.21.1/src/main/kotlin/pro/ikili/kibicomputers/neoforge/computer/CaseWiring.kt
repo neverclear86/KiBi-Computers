@@ -27,7 +27,8 @@ import java.util.concurrent.atomic.AtomicLong
  * - 電源が入ったら（[connect]）・保存から戻したら（[attach]）、ケースのスピーカー（[SpeakerDevice]）をケースの address でつなぎ
  *   （隣接の仕組みの外。電源が入っている間ずっと）、隣の画面・キーボード（下・上・北・南・西・東の順）と、つないだ画面の
  *   前のキーボード（[ScreenBlockEntity.relayKeys]）を、登録表（[DeviceWiring.registry]）から引いてつなぐ
- * - デバイスは1台のマシンにだけつながる（排他）。ほかのケースが持っているものはつながず、手放されたら tick の終わりにつなぎ直す
+ * - 画面・キーボード・他 MOD のデバイスは1台のマシンにだけつながる（排他）。ほかのケースが持っているものはつながず、手放されたら
+ *   tick の終わりにつなぎ直す。共有できる持ち主（[DeviceHolder.shareable]）のデバイスは、複数のケースが同時につなぐ（#1295）
  * - 隣にデバイスが載った（置いた・チャンクを読み込んだ）・手放された・自分のデバイスが外れたら、tick の終わりにつなぎ直す
  *   （[DeviceWiring.schedule] → [rewire]）。つなぎ直すのは、ケースの今のマシンがこの結線のマシンで、止まっていない
  *   （[Machine.isRunningBootingOrRebooting]。再起動の途中も含む。#626）ときだけ
@@ -65,6 +66,12 @@ internal class CaseWiring(
 
     /** つなぐときに投げたので、同じ登録の間は試さない候補の数（テスト用） */
     val failedCandidates: Int get() = core.failedCount
+
+    /** ほかのコンピューターが使っていてつなげなかったデバイスの数（直近のつなぎ直し。#1295。GUI に出す） */
+    val inUseDevices: Int get() = core.inUseCount
+
+    /** 上限に達していてつなげなかったデバイスの数（直近のつなぎ直し。#1295。GUI に出す） */
+    val overLimitDevices: Int get() = core.overLimitCount
     private var speakerAddress: String? = null
 
     /**

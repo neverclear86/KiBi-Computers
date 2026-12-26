@@ -2,6 +2,7 @@ package pro.ikili.kibicomputers.core.wasi.p1
 
 import pro.ikili.kibicomputers.core.kernel.fd.FdIo
 import pro.ikili.kibicomputers.core.kernel.fd.FdTable
+import pro.ikili.kibicomputers.core.kernel.fd.FdTarget
 import pro.ikili.kibicomputers.core.kernel.fd.IoResult
 import pro.ikili.kibicomputers.core.kernel.fd.descriptorFileType
 import pro.ikili.kibicomputers.core.kernel.obj.HandleEntry
@@ -101,8 +102,7 @@ internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wai
         if (offset < 0) return Errno.INVAL.code
         val buf = ByteArray(vec.total)
         val n = unlocked(fd) { entry, obj ->
-            if (entry.rights and HandleRights.READ == 0) fsError(Errno.BADF)
-            ctx.vfs.pread(file(obj), offset, buf, 0, buf.size)
+            ctx.vfs.pread(FdTarget.positioned(entry, obj, HandleRights.READ), offset, buf, 0, buf.size)
         }
         vec.scatter(memory, buf, n)
         memory.writeI32(nreadPtr, n)
@@ -116,8 +116,7 @@ internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wai
         if (offset < 0) return Errno.INVAL.code
         val buf = vec.gather(memory)
         val n = unlocked(fd) { entry, obj ->
-            if (entry.rights and HandleRights.WRITE == 0) fsError(Errno.BADF)
-            ctx.vfs.pwrite(file(obj), offset, buf, 0, buf.size)
+            ctx.vfs.pwrite(FdTarget.positioned(entry, obj, HandleRights.WRITE), offset, buf, 0, buf.size)
         }
         memory.writeI32(nwrittenPtr, n)
         return 0
@@ -134,7 +133,7 @@ internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wai
             P1.WHENCE_END -> Whence.END
             else -> return Errno.INVAL.code
         }
-        val f = unlocked(fd) { _, obj -> file(obj) }
+        val f = unlocked(fd) { _, obj -> FdTarget.seekable(obj) }
         if (f.isDirectory) return Errno.ISDIR.code
         // 終わりの位置は、ロックの外で大きさを読む。位置を変えるのはロックの中。
         // 同じ開いたファイルの読み書き（FdIo）と重ならないように、その間は withPositionLock の中で行う（#431）
@@ -157,7 +156,7 @@ internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wai
     fun tell(memory: WasmMemory, fd: Int, offsetPtr: Int): Int {
         if (!P1.inBounds(memory, offsetPtr, 8)) return Errno.FAULT.code
         val pos = locked(fd) { _, obj ->
-            val f = file(obj)
+            val f = FdTarget.seekable(obj)
             if (f.isDirectory) fsError(Errno.ISDIR)
             f.position
         }
@@ -232,23 +231,14 @@ internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wai
     /** `fd_filestat_set_size(fd, size)` */
     fun filestatSetSize(fd: Int, size: Long): Int {
         if (size < 0) return Errno.INVAL.code
-        unlocked(fd) { entry, obj ->
-            if (obj !is OpenFile) fsError(Errno.INVAL)
-            if (entry.rights and HandleRights.WRITE == 0) fsError(Errno.BADF)
-            ctx.vfs.setSize(obj, size)
-        }
+        unlocked(fd) { entry, obj -> ctx.vfs.setSize(FdTarget.resizable(entry, obj), size) }
         return 0
     }
 
     /** `fd_filestat_set_times(fd, atim, mtim, fst_flags)` */
     fun filestatSetTimes(fd: Int, atim: Long, mtim: Long, fstFlags: Int): Int {
         val times = P1.times(fstFlags, atim, mtim) { ctx.environment.clock.realtimeNanos() }
-        val a = times.accessedNanos
-        val m = times.modifiedNanos
-        unlocked(fd) { _, obj ->
-            if (obj !is OpenFile) fsError(Errno.NOTSUP)
-            if (a != null || m != null) ctx.vfs.setTimes(obj, a, m)
-        }
+        unlocked(fd) { _, obj -> ctx.vfs.setTimes(FdTarget.timestamped(obj), times.accessedNanos, times.modifiedNanos) }
         return 0
     }
 
@@ -257,7 +247,7 @@ internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wai
     /** `fd_advise(fd, offset, len, advice)`。中身には効かない（確かめるだけ） */
     fun advise(fd: Int, offset: Long, len: Long, advice: Int): Int {
         if (advice !in 0..P1.ADVICE_MAX || offset < 0 || len < 0) return Errno.INVAL.code
-        locked(fd) { _, obj -> if (obj !is OpenFile) fsError(Errno.SPIPE) }
+        locked(fd) { _, obj -> FdTarget.seekable(obj) }
         return 0
     }
 
@@ -266,7 +256,7 @@ internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wai
         if (offset < 0 || len <= 0) return Errno.INVAL.code
         if (offset > Long.MAX_VALUE - len) return Errno.FBIG.code
         unlocked(fd) { entry, obj ->
-            val f = file(obj)
+            val f = FdTarget.seekable(obj)
             if (entry.rights and HandleRights.WRITE == 0) fsError(Errno.BADF)
             if (f.isDirectory) fsError(Errno.ISDIR)
             // 伸ばすだけ（大きさを読んでから伸ばすまでを、ファイルシステムの中で不可分に行う。#52）
@@ -277,10 +267,7 @@ internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wai
 
     /** `fd_sync(fd)`・`fd_datasync(fd)` */
     fun sync(fd: Int): Int {
-        unlocked(fd) { _, obj ->
-            if (obj !is OpenFile) fsError(Errno.INVAL)
-            sync(ctx, obj)
-        }
+        unlocked(fd) { _, obj -> sync(ctx, FdTarget.syncable(obj)) }
         return 0
     }
 
@@ -294,8 +281,7 @@ internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wai
         val cap = P1.u32(bufLen.toLong())
         if (!P1.inBounds(memory, bufPtr, cap) || !P1.inBounds(memory, bufusedPtr, 4)) return Errno.FAULT.code
         val entries = unlocked(fd) { _, obj ->
-            val f = file(obj)
-            if (!f.isDirectory) fsError(Errno.NOTDIR)
+            val f = FdTarget.directory(obj)
             val parent = f.path.parent
             val parentNode = if (parent == null) {
                 f.node
@@ -441,9 +427,6 @@ internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wai
         }
         return block(entry, obj)
     }
-
-    /** 位置を持つファイルでなければ `SPIPE`（ストリーム） */
-    private fun file(obj: KernelObject): OpenFile = obj as? OpenFile ?: fsError(Errno.SPIPE)
 
     private inline fun errno(block: () -> Unit): Int = try {
         block()

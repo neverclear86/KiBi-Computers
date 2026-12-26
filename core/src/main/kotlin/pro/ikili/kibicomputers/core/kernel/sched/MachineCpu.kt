@@ -111,12 +111,18 @@ internal class MachineCpu(
         try {
             if (reserved.containsKey(rt)) return
             val node = Node(rt, lock.newCondition())
-            reserved[rt] = node
-            if (owner == null && queue.isEmpty()) {
-                owner = rt
-                node.granted = true
-            } else {
-                queue.addLast(node)
+            try {
+                reserved[rt] = node
+                if (owner == null && queue.isEmpty()) {
+                    owner = rt
+                    node.granted = true
+                } else {
+                    queue.addLast(node)
+                }
+            } catch (t: Throwable) {
+                // 表か列を伸ばせなかった: 列にいない予約を残すと、やり直しが「予約済み」で素通りし、スレッドが永久に待つ（#1327）
+                reserved.remove(rt)
+                throw t
             }
         } finally {
             lock.unlock()

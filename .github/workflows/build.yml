@@ -224,6 +224,7 @@ jobs:
             test-reports-core-${{ matrix.shard }}.txt
             **/build/test-results/**/*.xml
             core/build/thread-dumps/**
+            core/build/machine-swap/**
           if-no-files-found: warn
           retention-days: 30
 

@@ -236,7 +236,7 @@ object ClaimIoGameTests {
                     )
                     // チャンクのアンロード
                     be.onChunkUnloaded()
-                    helper.assertTrue(!be.isClaimDeferred && !store.isClaimDeferred(be), "unloading should cancel the waiting claim")
+                    helper.assertTrue(!be.isClaimDeferred && !store.isClaimDeferred(be.residence), "unloading should cancel the waiting claim")
                     // 対照の台: 取り消した読みより後に、同じ読み手に読みを頼む（onLoad は取り消しより後に来る）
                     store.forgetOwnerForTest(controlId)
                     control = place(helper, COPIES[0], controlId)
@@ -268,7 +268,7 @@ object ClaimIoGameTests {
                     // 取り消した待ちは、読みが終わっても確定しない
                     helper.assertTrue(be.identity == null && be.lastClaim == null, "a cancelled claim should not be decided: ${be.identity}, ${be.lastClaim}")
                     helper.assertTrue(store.index.ownerOf(id) == null, "a cancelled claim should not be indexed")
-                    helper.assertTrue(!store.isClaimDeferred(be), "a cancelled claim should not wait again")
+                    helper.assertTrue(!store.isClaimDeferred(be.residence), "a cancelled claim should not wait again")
                     helper.assertTrue(!ServerMachines.isRestoreQueued(be), "a cancelled claim should not join the restore queue")
                     helper.setBlock(ORIGINAL, Blocks.AIR)
                     helper.setBlock(COPIES[0], Blocks.AIR)
@@ -311,7 +311,7 @@ object ClaimIoGameTests {
             )
             helper.assertTrue(!removed.isClaimDeferred, "a case without an id should not wait")
             for (be in listOf(invalid, removed)) {
-                helper.assertTrue(!store.isClaimDeferred(be), "the old wait should be cancelled")
+                helper.assertTrue(!store.isClaimDeferred(be.residence), "the old wait should be cancelled")
                 helper.assertTrue(ServerMachines.isRestoreQueued(be), "the skipped restore should be offered when the claim is decided: ${be.computer}")
             }
             helper.setBlock(COPIES[0], Blocks.AIR)
@@ -517,7 +517,7 @@ object ClaimIoGameTests {
                     val state = helper.level.getBlockState(abs)
                     state.block.playerWillDestroy(helper.level, abs, state, helper.makeMockPlayer(GameType.SURVIVAL))
                     helper.setBlock(ORIGINAL, Blocks.AIR)
-                    helper.assertTrue(!broken.isClaimDeferred && !store.isClaimDeferred(broken), "the broken case should not wait as itself")
+                    helper.assertTrue(!broken.isClaimDeferred && !store.isClaimDeferred(broken.residence), "the broken case should not wait as itself")
                     helper.assertTrue(Files.exists(dir), "the directory should stay until the claim is decided")
                     helper.assertTrue(store.seenThisSession(id), "the id should stay seen while the claim waits")
                     // 同じ ID の写しは、壊した台の待ちの後ろに並ぶ

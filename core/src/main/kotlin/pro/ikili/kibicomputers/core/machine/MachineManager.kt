@@ -78,7 +78,7 @@ public fun interface MachineErrorListener {
  */
 @ApiStatus.Internal
 public class MachineManager<K : Any> internal constructor(
-    /** マシンを動かすスケジューラ（保存の前の [MachineScheduler.pauseAll] などに使う） */
+    /** マシンを動かすスケジューラ */
     public val scheduler: MachineScheduler,
     private val errors: MachineErrorListener,
     private val tickAction: () -> Unit,
@@ -191,11 +191,6 @@ public class MachineManager<K : Any> internal constructor(
         val entry = entries[key] ?: return false
         if (entry.quiesce == null) entry.quiesce = entry.machine.quiesce()
         return true
-    }
-
-    /** 一覧にある全マシンを止める（サーバーの停止。[shutdown] まで止めたまま） */
-    public fun quiesceAll() {
-        for (key in ArrayList(entries.keys)) beginQuiesce(key)
     }
 
     /** [key] のマシンを止めるのをやめて続ける（取り出し済みの印も消す） */

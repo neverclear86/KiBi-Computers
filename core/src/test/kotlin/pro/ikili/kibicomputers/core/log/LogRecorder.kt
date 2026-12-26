@@ -1,6 +1,6 @@
 package pro.ikili.kibicomputers.core.log
 
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.logging.Handler
 import java.util.logging.Level
@@ -16,7 +16,7 @@ internal class LogRecorder private constructor(name: String, private val onPubli
     private val jul: Logger = Logger.getLogger(name)
     private val oldLevel: Level? = jul.level
     private val oldUseParent = jul.useParentHandlers
-    private val records: MutableList<LogRecord> = Collections.synchronizedList(ArrayList())
+    private val records: MutableList<LogRecord> = CopyOnWriteArrayList()
     val logger: System.Logger = System.getLogger(name)
 
     private val handler = object : Handler() {
@@ -36,7 +36,7 @@ internal class LogRecorder private constructor(name: String, private val onPubli
         jul.addHandler(handler)
     }
 
-    fun records(): List<LogRecord> = synchronized(records) { records.toList() }
+    fun records(): List<LogRecord> = records.toList()
 
     fun messages(): List<String> = records().map { it.message }
 

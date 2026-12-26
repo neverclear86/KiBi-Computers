@@ -121,6 +121,9 @@ class AsyncRewindCostTest {
             assertEquals(ProcessState.WAITING_EVENT, rt.process.state, "${rt.lastError}")
         }
 
+        /** 誰も動いていない間に tick を進めて、前の待ちの費用の借りを払い終える（次の step が、tick を進めなくても 1 tick 分の燃料で動ける） */
+        fun repayDebt() = tickUntil("借りを払い終えない") { m.lock.withLockValue { m.fuelAccount.estimate(h.scheduler.now) == m.fuelAccount.fuelPerTick } }
+
         fun send(text: String) = m.lock.withLockValue {
             val b = text.toByteArray()
             (m.kernel.objects[input] as ByteStream).write(b, 0, b.size, m.wakeSink)
@@ -234,20 +237,33 @@ class AsyncRewindCostTest {
         }
     }
 
+    /**
+     * 入力を待っていて、借りのないゲスト。待ち 1 回の費用（約 50 万燃料）が、1 tick の燃料より大きい。
+     * 次に待ちを登録する直前に 1 回だけ、入力を足して（条件が最初からそろった形にする）、tick を [ticks] 回進める
+     */
+    private fun Harness.readyAtRegister(ticks: Int = 0): Guest {
+        val g = Guest(this, machine(fuelPerTick = 100_000), "g", guest(1000, live = 60))
+        g.awaitIdle()
+        g.repayDebt()
+        val once = AtomicBoolean()
+        scheduler.hooks.beforeWaitRegister = { mm, pid ->
+            if (mm === g.m && pid == g.pid && once.compareAndSet(false, true)) {
+                g.send("b")
+                repeat(ticks) { scheduler.tick() }
+            }
+        }
+        return g
+    }
+
     @Test
     fun `待つ条件がそろっていても、費用を引いた燃料が残らなければ、燃料が戻ってから巻き直す`() = timeout(limit) {
         for (drained in listOf(false, true)) {
             Harness(execRuntime = EndiveRuntime()).use { h ->
-                // 待ち 1 回の費用（約 50 万燃料）が、1 tick の燃料より大きい
-                val m = h.machine(fuelPerTick = 100_000)
-                val g = Guest(h, m, "g", guest(1000, live = 60))
-                g.awaitIdle()
-                // 次に待ちを登録する直前に入力を足して、条件が最初からそろった形にする
-                val once = AtomicBoolean()
-                h.scheduler.hooks.beforeWaitRegister = { mm, pid -> if (mm === m && pid == g.pid && once.compareAndSet(false, true)) g.send("b") }
+                val g = h.readyAtRegister()
                 assertEquals(0L, h.scheduler.rewindDebtParks.get())
+                // step の間に tick が進むと、その補充で借りを払い終えて、並ばずに続ける（次のテスト）。並んで、その状態を確かめ終えるまで tick を進めない
                 g.send("a")
-                g.tickUntilTrue("燃料待ちに並ばない") { h.scheduler.rewindDebtParks.get() == 1L }
+                eventually(60_000, "燃料待ちに並ばない") { h.scheduler.rewindDebtParks.get() == 1L }
                 assertTrue(g.runnable(), "${g.rt.process.state}: ${g.rt.lastError}")
                 assertEquals(1, g.written(), "巻き直して読んだ")
                 if (drained) {
@@ -264,16 +280,27 @@ class AsyncRewindCostTest {
     }
 
     @Test
+    fun `待つ条件がそろっていて、待ちを登録するまでに進んだtickの補充で費用を払い終えていれば、並ばずに続ける`() = timeout(limit) {
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            // 費用を払い終える数だけ、step の途中で tick を進める（遅いマシンで step が長くかかった形）
+            val g = h.readyAtRegister(ticks = 10)
+            g.send("a")
+            eventually(60_000, "続かない") { g.written() == 2 && g.waiting() }
+            assertEquals(0L, h.scheduler.rewindDebtParks.get(), "払い終えているのに並んだ")
+        }
+    }
+
+    @Test
     fun `小さな関数の深い再帰は、入力待ちでも燃料切れでも続く`() = timeout(limit) {
         Harness(deepStack, execRuntime = EndiveRuntime()).use { h ->
             val g = Guest(h, h.big(), "g", guest(20_000))
             g.awaitIdle()
             repeat(3) { g.echo() }
             val s = Guest(h, h.machine(fuelPerTick = 1_000_000), "s", guest(20_000, spin = true))
-            val unwinds = h.scheduler.fuelUnwinds.get()
+            // step の間に tick が進むと、費用を引いても燃料が残り、燃料待ち（fuelUnwinds）でなく譲り（fuelYields）に数える。どちらも数える台の数え口で見る
             eventually(60_000, "巻き戻して続かない") {
                 h.scheduler.tick()
-                h.scheduler.fuelUnwinds.get() >= unwinds + 5 || s.rt.process.state.isTerminal
+                s.m.fuelUnwindCount >= 5 || s.rt.process.state.isTerminal
             }
             assertTrue(!s.rt.process.state.isTerminal, "${s.rt.lastError}")
         }
@@ -305,7 +332,7 @@ class AsyncRewindCostTest {
 
     /**
      * Lua は C の呼び出しの入れ子を 200 までで止めるので、その底で待っても上限に届かない。大きな関数（luaV_execute など）の 1 段の費用は、
-     * どの命令の呼び出しで止まったかで変わるので、入れ子になる形を並べる（設計書 3.2 節に書いた形）
+     * どの命令の呼び出しで止まったかで変わるので、入れ子になる形を並べる（`docs/design/resources.md` の「中断と再開の費用」に書いた形）
      */
     @Test
     fun `Luaの入れ子の限界で待っても続く`() = timeout(limit) {

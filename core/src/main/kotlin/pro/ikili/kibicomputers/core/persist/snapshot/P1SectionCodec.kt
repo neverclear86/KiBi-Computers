@@ -6,6 +6,7 @@ import pro.ikili.kibicomputers.core.kernel.process.ModuleHash
 import pro.ikili.kibicomputers.core.kernel.process.ModuleSource
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import pro.ikili.kibicomputers.core.persist.SnapshotFormatException
+import pro.ikili.kibicomputers.core.persist.SnapshotVersionException
 import pro.ikili.kibicomputers.core.persist.SnapshotSection
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceState
 
@@ -91,7 +92,7 @@ internal object P1SectionCodec {
         budget: ChunkReadBudget = ChunkReadBudget.unlimited(),
     ): DecodedP1Process {
         if (layerVersion != InstanceStateCodec.VERSION_1 && layerVersion != InstanceStateCodec.VERSION_2) {
-            throw SnapshotFormatException("p1 の層の版 $layerVersion を知らない")
+            throw SnapshotVersionException("p1 の層の版 $layerVersion を知らない")
         }
         val input = SnapshotReader(payload)
         val (source, loaded) = readModuleReference(input)
@@ -122,7 +123,7 @@ internal object P1SectionCodec {
     @Throws(SnapshotFormatException::class)
     fun readModuleSource(payload: ByteArray, layerVersion: Int): ModuleSource {
         if (layerVersion != InstanceStateCodec.VERSION_1 && layerVersion != InstanceStateCodec.VERSION_2) {
-            throw SnapshotFormatException("p1 の層の版 $layerVersion を知らない")
+            throw SnapshotVersionException("p1 の層の版 $layerVersion を知らない")
         }
         return readModuleReference(SnapshotReader(payload)).first
     }

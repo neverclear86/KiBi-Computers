@@ -66,6 +66,7 @@ import run.endive.wasm.UnlinkableException
 import run.endive.wasm.WasmEngineException
 import run.endive.wasm.types.ActiveDataSegment
 import run.endive.wasm.types.ActiveElement
+import run.endive.wasm.types.DataSegment
 import run.endive.wasm.types.ExternalType
 import run.endive.wasm.types.FunctionImport
 import run.endive.wasm.types.FunctionType
@@ -1039,6 +1040,8 @@ internal class MemoryLimitFailure(message: String) : RuntimeException(message, n
 
 /**
  * `grow` を [budget] で数える Endive のメモリ（#39）。ほかの操作は [inner] にそのまま渡す。
+ * `by inner` は Java の default メソッドを渡さないので、[inner] の側が上書きしているもの（[copy] と 3 引数の [initialize]）は
+ * ここでも書く（漏れは `ImportedMemoryTest` が落とす。#1346）。
  *
  * [reserved] は [budget] から確保したページ数。インスタンスを閉じたときに [releaseAll] で返す。
  */
@@ -1067,6 +1070,11 @@ private class BudgetedMemory(
         reserved += size
         return previous
     }
+
+    override fun initialize(instance: Instance, dataSegments: Array<DataSegment>?, memoryIndex: Int) =
+        inner.initialize(instance, dataSegments, memoryIndex)
+
+    override fun copy(dest: Int, src: Int, size: Int) = inner.copy(dest, src, size)
 
     /** 確保した分をすべて返す。以後 `grow` は数えない（閉じたインスタンスのメモリ）。2回呼んでもよい */
     @Synchronized
@@ -1616,6 +1624,9 @@ private class EndiveWasmModule(
      */
     override val retainedCodeBytes: Long by lazy { RetainedCode.bytesOf(module) }
 
+    /** インスタンス 1 つの固定費の見積もり（#1290） */
+    private val overheadBytes: Long = InstanceOverhead.estimate(module)
+
     /** import の関数の型（関数の番号の順） */
     private val importFunctionTypes: List<FunctionType>
 
@@ -1828,7 +1839,17 @@ private class EndiveWasmModule(
 
     @Throws(WasmLinkException::class, WasmLoadException::class, WasmTrapException::class)
     override fun instantiate(config: WasmInstanceConfig): WasmInstance {
-        val wrapper = EndiveWasmInstance(this, config)
+        // 作る前に数える（#1290）。返すのは、作れなかったときと閉じたとき
+        val overhead = InstanceOverhead.reserve(config.tableBudget, overheadBytes)
+        return try {
+            instantiate(config, EndiveWasmInstance(this, config, overhead))
+        } catch (t: Throwable) {
+            overhead.release()
+            throw t
+        }
+    }
+
+    private fun instantiate(config: WasmInstanceConfig, wrapper: EndiveWasmInstance): WasmInstance {
         val values = ImportValues.builder()
         for (imp in rawImports) {
             if (sharesFuel && imp.module == WasmFuel.IMPORT_MODULE && imp.name == WasmFuel.IMPORT_GLOBAL) {
@@ -1957,7 +1978,8 @@ private class EndiveWasmModule(
                 if (actual != imp.functionType) throw WasmLinkException("import の型が違う: $imp に $actual")
                 values.addFunction(ImportFunction.exportAsImport(imp.module, imp.name, raw, name))
             }
-            WasmExternKind.MEMORY -> values.addMemory(ImportMemory(imp.module, imp.name, raw.exports().memory(name)))
+            // 元のメモリをそのまま渡すと、持ち主の memory.init がこのインスタンスのデータを引く（#1346）
+            WasmExternKind.MEMORY -> values.addMemory(ImportMemory(imp.module, imp.name, ImportedMemory(raw.exports().memory(name).withoutImport())))
             WasmExternKind.TABLE -> values.addTable(ImportTable(imp.module, imp.name, raw.exports().table(name)))
             WasmExternKind.GLOBAL -> values.addGlobal(ImportGlobal(imp.module, imp.name, raw.exports().global(name)))
             WasmExternKind.TAG -> values.addTag(ImportTag(imp.module, imp.name, raw.exports().tag(name)))
@@ -2150,7 +2172,11 @@ private const val RECOUNT_WORK_SLACK: Long = 1L shl 16
 /** 区切りの間に持つヒープの見積もりに足す余裕（#1095。[GcRecountRun.heapEstimate]） */
 private const val HEAP_ESTIMATE_SLACK: Long = 4L * 1024
 
-private class EndiveWasmInstance(override val module: EndiveWasmModule, private val config: WasmInstanceConfig) : WasmInstance {
+private class EndiveWasmInstance(
+    override val module: EndiveWasmModule,
+    private val config: WasmInstanceConfig,
+    private val overhead: InstanceOverhead,
+) : WasmInstance {
     private var raw: Instance? = null
     private var memoryWrapper: WasmMemory? = null
 
@@ -2318,7 +2344,7 @@ private class EndiveWasmInstance(override val module: EndiveWasmModule, private 
 
     override fun exportedMemory(name: String): WasmMemory? {
         if (module.exportKind(name) != WasmExternKind.MEMORY) return null
-        return exportMemories.getOrPut(name) { EndiveWasmMemory(instance().exports().memory(name)) }
+        return exportMemories.getOrPut(name) { EndiveWasmMemory(instance().exports().memory(name).withoutImport()) }
     }
 
     fun attach(instance: Instance) {
@@ -2531,6 +2557,7 @@ private class EndiveWasmInstance(override val module: EndiveWasmModule, private 
             budgetedMemories.forEach { it.releaseAll() }
             budgetedTables.forEach { it.releaseAll() }
             gcAllocations?.releaseAll()
+            overhead.release()
         }
     }
 }

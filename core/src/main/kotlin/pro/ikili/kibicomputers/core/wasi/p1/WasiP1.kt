@@ -15,6 +15,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.fsError
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.HostFuel
+import pro.ikili.kibicomputers.core.runtime.validation.UserReasons
 import pro.ikili.kibicomputers.core.runtime.WasmAsyncState
 import pro.ikili.kibicomputers.core.runtime.WasmExternKind
 import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
@@ -168,34 +169,53 @@ internal object WasiP1 {
         var needsRealloc: String? = null
         for (imp in module.imports) {
             val name = "${imp.module}.${imp.name}"
+            fun refuse(message: String, userReason: String = UserReasons.notAvailable(name)): Nothing =
+                fsError(Errno.NOEXEC, message, userReason)
             if (imp.module.startsWith(WasiP1Kibi.PREFIX)) {
-                if (imp.kind != WasmExternKind.FUNCTION) fsError(Errno.NOEXEC, "関数でない import は許可していない: $name（${imp.kind}）")
+                if (imp.kind != WasmExternKind.FUNCTION) refuse("関数でない import は許可していない: $name（${imp.kind}）")
                 if (imp.module !in WasiP1Kibi.modules) {
                     val base = imp.module.substringBefore('@')
-                    if (WasiP1Kibi.modules.any { it.substringBefore('@') == base }) {
-                        fsError(Errno.NOEXEC, "独自拡張の版が違う: ${imp.module}（出しているのは ${WasiP1Kibi.modules.filter { it.startsWith("$base@") }}）")
+                    val supported = WasiP1Kibi.modules.filter { it.substringBefore('@') == base }
+                    if (supported.isNotEmpty()) {
+                        refuse(
+                            "独自拡張の版が違う: ${imp.module}（出しているのは $supported）",
+                            UserReasons.unsupportedVersion(imp.module, supported.joinToString()),
+                        )
                     }
-                    fsError(Errno.NOEXEC, "許可していない import: $name")
+                    refuse("許可していない import: $name")
                 }
-                val expected = WasiP1Kibi.typeOf(imp.module, imp.name) ?: fsError(Errno.NOEXEC, "許可していない import: $name")
-                if (imp.functionType != expected) fsError(Errno.NOEXEC, "import の型が違う: $name は $expected（モジュールは ${imp.functionType}）")
+                // 版の付いたモジュール名の後ろに `.` で関数名をつなぐと読みにくいので、画面の文は `#` で区切る
+                val shown = "${imp.module}#${imp.name}"
+                val expected = WasiP1Kibi.typeOf(imp.module, imp.name)
+                    ?: refuse("許可していない import: $name", UserReasons.notInThisVersion(shown))
+                if (imp.functionType != expected) {
+                    refuse("import の型が違う: $name は $expected（モジュールは ${imp.functionType}）", UserReasons.wrongType(shown))
+                }
                 if (WasiP1Kibi.needsRealloc(imp.module, imp.name)) needsRealloc = name
                 continue
             }
             if (imp.module == KIBI_RESERVED && imp.name in OLD_KIBI_NAMES) {
-                fsError(Errno.NOEXEC, "旧名の import: $name（#73 で ${WasiP1Kibi.MEMORY} に改名した）")
+                refuse("旧名の import: $name（#73 で ${WasiP1Kibi.MEMORY} に改名した）")
             }
-            if (imp.module != P1.MODULE) fsError(Errno.NOEXEC, "許可していない import: $name")
-            if (imp.kind != WasmExternKind.FUNCTION) fsError(Errno.NOEXEC, "関数でない import は許可していない: $name（${imp.kind}）")
-            if (imp.name !in specFunctions) fsError(Errno.NOEXEC, "WASI p1 にない関数の import: $name")
+            if (imp.module != P1.MODULE) refuse("許可していない import: $name")
+            if (imp.kind != WasmExternKind.FUNCTION) refuse("関数でない import は許可していない: $name（${imp.kind}）")
+            if (imp.name !in specFunctions) refuse("WASI p1 にない関数の import: $name")
             val expected = typeOf(imp.name) ?: continue
-            if (imp.functionType != expected) fsError(Errno.NOEXEC, "import の型が違う: $name は $expected（モジュールは ${imp.functionType}）")
+            if (imp.functionType != expected) {
+                refuse("import の型が違う: $name は $expected（モジュールは ${imp.functionType}）", UserReasons.wrongType(name))
+            }
         }
         if (needsRealloc != null) {
             val ok = module.exports.any {
                 it.name == WasiP1Kibi.REALLOC && it.kind == WasmExternKind.FUNCTION && it.functionType == WasiP1Kibi.REALLOC_TYPE
             }
-            if (!ok) fsError(Errno.NOEXEC, "$needsRealloc を import するのに ${WasiP1Kibi.REALLOC}: ${WasiP1Kibi.REALLOC_TYPE} を export していない")
+            if (!ok) {
+                fsError(
+                    Errno.NOEXEC,
+                    "$needsRealloc を import するのに ${WasiP1Kibi.REALLOC}: ${WasiP1Kibi.REALLOC_TYPE} を export していない",
+                    UserReasons.needsRealloc(needsRealloc),
+                )
+            }
         }
     }
 

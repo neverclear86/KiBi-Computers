@@ -45,6 +45,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmRuntime
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.runtime.validation.LoadDeadline
 import pro.ikili.kibicomputers.core.runtime.validation.ModuleLimits
+import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
 import java.util.UUID
@@ -65,6 +66,9 @@ import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 class RestoreModuleWaitTest {
     @TempDir
     lateinit var dir: Path
+
+    /** スケジューラと保存の置き場で共有する、モジュールの置き場（#1285） */
+    private val modules = MemoryModuleStore()
 
     private val limit = Duration.ofSeconds(120)
     private val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
@@ -241,8 +245,7 @@ class RestoreModuleWaitTest {
 
     @Test
     fun `復元のモジュールの読み込みも、JVMの中の共有の表を通る（#991）`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        val modules = MemoryModuleStore()
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         // 保存する側が exec で読み込んだ prompt が、共有の表に入る
         val saved = save(store, modules).single()
         // 共有する（既定の）スケジューラで復元する。ProgramCache は新しいので、復元の読み込みは差し込み口まで届く
@@ -261,8 +264,7 @@ class RestoreModuleWaitTest {
 
     @Test
     fun `起動用のスレッドが1本でも、読み込みを待つ復元の間に別の台の冷えた起動が進む`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        val modules = MemoryModuleStore()
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         val saved = save(store, modules, count = 2)
         restoringHarness(modules).use { h ->
             val gate = CountDownLatch(1)
@@ -309,8 +311,7 @@ class RestoreModuleWaitTest {
 
     @Test
     fun `読み込みが混んでいたら、スレッドを持たずにやり直して戻す`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        val modules = MemoryModuleStore()
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         val saved = save(store, modules).single()
         restoringHarness(modules).use { h ->
             val gate = CountDownLatch(1)
@@ -360,8 +361,7 @@ class RestoreModuleWaitTest {
 
     @Test
     fun `組の読み込みの数とバイト数の上限に達していても、復元の読み込みは断らず、数に入れて待つ`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        val modules = MemoryModuleStore()
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         val saved = save(store, modules).single()
         val ownerId = UUID(0, 1)
         val group = FairShareGroup.of(ownerId)
@@ -413,8 +413,7 @@ class RestoreModuleWaitTest {
 
     @Test
     fun `読み込みを待つ間にstopすると、読み込みを取り消してCANCELLEDが1回だけ届く`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        val modules = MemoryModuleStore()
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         val saved = save(store, modules).single()
         restoringHarness(modules).use { h ->
             val gate = CountDownLatch(1)
@@ -453,8 +452,7 @@ class RestoreModuleWaitTest {
 
     @Test
     fun `読み込みを待つ復元が残っていても、スケジューラの停止で全部終わる`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        val modules = MemoryModuleStore()
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         val saved = save(store, modules, count = 2)
         restoringHarness(modules).use { h ->
             val gate = CountDownLatch(1)
@@ -481,8 +479,8 @@ class RestoreModuleWaitTest {
 
     @Test
     fun `置き場にないモジュールで冷えた起動にしても、取り消しの登録が残らない`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        val saved = save(store, MemoryModuleStore()).single()
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        val saved = save(store, modules).single()
         // 戻す側の置き場は空
         restoringHarness(MemoryModuleStore()).use { h ->
             volumes(h)
@@ -495,8 +493,11 @@ class RestoreModuleWaitTest {
 
     @Test
     fun `KERNEL節が壊れていれば、置き場にないモジュールよりUNREADABLEが先に出る`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        val broken = rewrite(store, save(store, MemoryModuleStore()).single(), ::breakKernel)
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        val saved = save(store, modules).single()
+        val broken = rewrite(store, saved, ::breakKernel)
+        // 前の世代が残っていると、壊れた世代を飛ばしてそちらを試す（#1284）
+        Files.delete(store.generationFile(saved.id, saved.generation))
         assertFalse(store.readGeneration(broken.id, broken.generation).snapshot.requiresColdBoot, "KILLED 節ではなく復号で断る写し")
         restoringHarness(MemoryModuleStore()).use { h ->
             volumes(h)
@@ -509,8 +510,7 @@ class RestoreModuleWaitTest {
 
     @Test
     fun `KERNEL節が壊れていれば、読み込めないモジュールよりUNREADABLEが先に出る`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        val modules = MemoryModuleStore()
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         val saved = save(store, modules).single()
         // 壊れていなければ MODULE_MISMATCH（戻す側のサーバーは読み込みの上限が厳しい）
         restoringHarness(modules, ModuleLimits(maxBytes = 1)).use { h ->
@@ -520,6 +520,7 @@ class RestoreModuleWaitTest {
             assertNoCancelRegistration(m)
         }
         val broken = rewrite(store, saved, ::breakKernel)
+        Files.delete(store.generationFile(saved.id, saved.generation))
         assertFalse(store.readGeneration(broken.id, broken.generation).snapshot.requiresColdBoot)
         restoringHarness(modules, ModuleLimits(maxBytes = 1)).use { h ->
             volumes(h)
@@ -532,8 +533,7 @@ class RestoreModuleWaitTest {
 
     @Test
     fun `別々のモジュールが2つある写しは、順に1つずつ読み込んで戻す`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        val modules = MemoryModuleStore()
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         val saved = save(store, modules, second = true).single()
         restoringHarness(modules).use { h ->
             val gate = CountDownLatch(1)
@@ -567,8 +567,7 @@ class RestoreModuleWaitTest {
 
     @Test
     fun `読み込みが混んでやり直しを待つ間にstopすると、CANCELLEDが1回だけ届き、読み込みを積まない`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        val modules = MemoryModuleStore()
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         val saved = save(store, modules).single()
         restoringHarness(modules).use { h ->
             val gate = CountDownLatch(1)
@@ -642,8 +641,7 @@ class RestoreModuleWaitTest {
 
     @Test
     fun `読み込みが時間切れでも、失敗を忘れてからやり直して続きから動く`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        val modules = MemoryModuleStore()
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         val saved = save(store, modules).single()
         for (failures in 1..MachineRestore.MAX_TIMEOUT_RETRIES) {
             val runtime = FailingRuntime { n -> if (n <= failures) timedOut() else null }
@@ -661,8 +659,7 @@ class RestoreModuleWaitTest {
 
     @Test
     fun `時間切れのやり直しを使い切ったら冷えた起動にする`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        val modules = MemoryModuleStore()
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         val saved = save(store, modules).single()
         val runtime = FailingRuntime { timedOut() }
         restoringHarness(modules, runtime = runtime, failureTtlNanos = shortTtl).use { h ->
@@ -677,8 +674,7 @@ class RestoreModuleWaitTest {
 
     @Test
     fun `時間切れの回数はモジュールごとに数える`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        val modules = MemoryModuleStore()
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         val saved = save(store, modules, second = true).single()
         // 読み込みの順は「1 つ目: 失敗 2 回・成功、2 つ目: 失敗 2 回・成功」。合わせて数えると、2 つ目の 1 回目で使い切る
         val runtime = FailingRuntime { n -> if (n % 3 == 0) null else timedOut() }
@@ -693,8 +689,7 @@ class RestoreModuleWaitTest {
 
     @Test
     fun `時間切れ以外の読み込みの失敗はやり直さない`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        val modules = MemoryModuleStore()
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         val saved = save(store, modules).single()
         val runtime = FailingRuntime { WasmLoadException("テスト: 読めない") }
         restoringHarness(modules, runtime = runtime, failureTtlNanos = shortTtl).use { h ->
@@ -708,8 +703,7 @@ class RestoreModuleWaitTest {
 
     @Test
     fun `多数の台が同じ時間切れを受けても、読み込み直しは1回で、全台が戻る`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        val modules = MemoryModuleStore()
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         val saved = save(store, modules, count = 3)
         val runtime = FailingRuntime { n -> if (n == 1) timedOut() else null }
         restoringHarness(modules, runtime = runtime, failureTtlNanos = shortTtl).use { h ->
@@ -737,8 +731,7 @@ class RestoreModuleWaitTest {
 
     @Test
     fun `時間切れのやり直しを待つ間にstopすると、タイマーを外してCANCELLEDが1回だけ届く`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        val modules = MemoryModuleStore()
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         val saved = save(store, modules).single()
         val runtime = FailingRuntime { n -> if (n == 1) timedOut() else null }
         val timers = ManualTimerService(ManualClock())
@@ -771,8 +764,7 @@ class RestoreModuleWaitTest {
 
     @Test
     fun `時間切れのやり直しを待った時間は、混雑の上限に数えない（#1214）`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        val modules = MemoryModuleStore()
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         val saved = save(store, modules).single()
         val runtime = FailingRuntime { n -> if (n == 1) timedOut() else null }
         val timers = ManualTimerService(ManualClock())

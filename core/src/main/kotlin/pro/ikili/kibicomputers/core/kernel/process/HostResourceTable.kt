@@ -1,6 +1,7 @@
 package pro.ikili.kibicomputers.core.kernel.process
 
 import pro.ikili.kibicomputers.core.kernel.ResourceLimitException
+import pro.ikili.kibicomputers.core.kernel.obj.HostFootprint
 import pro.ikili.kibicomputers.core.kernel.obj.ObjectTable
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
@@ -14,6 +15,9 @@ import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
 internal abstract class HostResourceEntry {
     /** 持っているカーネルのオブジェクトの参照（なければ 0）。エントリを外すとき・表を閉じるときに 1 つ返す */
     abstract val objectId: Int
+
+    /** この項目のホストの費用（#1290）。[objectId] の指すオブジェクトの分は含まない。RAM の勘定に数えるのは #1350 */
+    abstract val footprint: HostFootprint
 
     /** 保存の写し（状態を写した新しいインスタンス。変わらないエントリは `this` を返してよい） */
     abstract fun copyForSnapshot(): HostResourceEntry
@@ -38,6 +42,10 @@ internal class HostResourceTable {
      */
     var initialCwd: VfsPath? = null
 
+    /** 全項目を見る操作が触った項目の数の合計（テスト用の数え口。#1290） */
+    var visited: Long = 0
+        private set
+
     /** 入っているエントリの数 */
     val size: Int get() = entries?.size ?: 0
 
@@ -60,14 +68,21 @@ internal class HostResourceTable {
 
     /** 入っているエントリ（順は決めない） */
     fun forEach(action: (rep: Int, entry: HostResourceEntry) -> Unit) {
+        visited += size
         entries?.forEach { (k, v) -> action(k, v) }
     }
 
     /** [predicate] に当たるエントリがあるか */
-    fun any(predicate: (HostResourceEntry) -> Boolean): Boolean = entries?.values?.any(predicate) == true
+    fun any(predicate: (HostResourceEntry) -> Boolean): Boolean {
+        visited += size
+        return entries?.values?.any(predicate) == true
+    }
 
     /** [predicate] に当たるエントリの数 */
-    fun count(predicate: (HostResourceEntry) -> Boolean): Int = entries?.values?.count(predicate) ?: 0
+    fun count(predicate: (HostResourceEntry) -> Boolean): Int {
+        visited += size
+        return entries?.values?.count(predicate) ?: 0
+    }
 
     /** すべてのエントリを外し、持っている参照を返す（プロセスの終わり。オブジェクトが既にない参照は飛ばす） */
     fun closeAll(objects: ObjectTable, sink: WakeSink) {
@@ -91,5 +106,8 @@ internal class HostResourceTable {
     companion object {
         /** 1 プロセスのホストの resource の上限（仮の値。確定は #251。`CanonLimits.MAX_HANDLES` より小さくする） */
         const val LIMIT: Int = 4096
+
+        /** 全項目を見る操作（[forEach]・[any]・[count]）の、項目 1 つの燃料（仮の値。確定は #251。#1290） */
+        const val VISIT_FUEL: Long = 1
     }
 }

@@ -605,14 +605,16 @@ class AsyncP1Test {
     private fun savedAndRestored(command: ByteArray) {
         val program = Program.loadMetered(EndiveRuntime(), command, null, WasiP1.WAIT_IMPORTS)
         assertTrue(program.module.isAsyncified)
+        val modules = MemoryModuleStore()
         val store = pro.ikili.kibicomputers.core.persist.MachineSaveStore(
             java.nio.file.Files.createDirectories(saveDir.resolve("saves")),
             pro.ikili.kibicomputers.core.persist.MachineIdIndex(),
             "test",
+            modules = modules,
         )
         val owner = pro.ikili.kibicomputers.core.persist.MachineOwner("minecraft:overworld", 0, 64, 0)
         val fs = TestMemoryFileSystem()
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             h.scheduler.hooks.bootVolumes = BootVolumeOpener { id -> if (id == "root") BootVolume(fs, readOnly = false) else null }
             val m = h.machine(fuelPerTick = 10_000_000)
             m.vfs.mount(VfsPath.ROOT, fs, readOnly = false, source = "disk:root")

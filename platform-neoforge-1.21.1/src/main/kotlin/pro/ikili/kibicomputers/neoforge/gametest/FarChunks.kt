@@ -69,7 +69,7 @@ internal object FarChunks {
     /**
      * チャンク [chunk] の `ChunkHolder` があるか（どの段階でも読み込まれているか、アンロード待ちか）。
      * `ServerChunkCache.hasChunk` は FULL のチャンクでしか真にならず、ほかのチケットの縁で読み込まれた段階 34〜44 のチャンクを
-     * 見落とすので、`ServerMachines.findHolder` と同じく、見える表・更新中の表・アンロード待ちの表を引く（AT で読めるようにしたもの）。
+     * 見落とすので、`ChunkInternals.findHolder` と同じく、見える表・更新中の表・アンロード待ちの表を引く（AT で読めるようにしたもの）。
      * まだ処理されていないチケットの変化は数えない
      */
     fun isTracked(level: ServerLevel, chunk: ChunkPos): Boolean {

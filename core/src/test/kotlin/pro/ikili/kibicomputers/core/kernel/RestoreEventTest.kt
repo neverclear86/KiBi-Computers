@@ -50,6 +50,9 @@ class RestoreEventTest {
     @TempDir
     lateinit var dir: Path
 
+    /** スケジューラと保存の置き場で共有する、モジュールの置き場（#1285） */
+    private val modules = MemoryModuleStore()
+
     private val limit = Duration.ofSeconds(120)
     private val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
 
@@ -152,8 +155,8 @@ class RestoreEventTest {
     }
 
     private fun jumpCase(before: ManualClock, after: ManualClock, realtime: Long, world: Long) = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val saved = save(h, store, before)
             val r = restore(h, store, saved, after, probe = { it.restoredEventQueues to it.describeProcesses() })
             assertEquals(RestoreOutcome.RESTORED, r.outcome)
@@ -203,8 +206,8 @@ class RestoreEventTest {
 
     @Test
     fun `取り出さずにもう一度保存して戻すと2件になる`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val saved = save(h, store, ManualClock(realtime = 100L, world = 1))
             var second: MachineIdentity? = null
             restore(h, store, saved, ManualClock(realtime = 300L, world = 4), keep = { m ->
@@ -224,8 +227,8 @@ class RestoreEventTest {
 
     @Test
     fun `表に入れる途中で失敗したときは出さない`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val saved = save(h, store, ManualClock())
             var seen: Map<String, List<KernelEvent>>? = null
             // 時計を戻した後（キューは表に入っている）で落とす
@@ -247,8 +250,7 @@ class RestoreEventTest {
 
     @Test
     fun `冷えた起動になったときは出さず、起動したinitが開いたキューにも入らない`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        val modules = MemoryModuleStore()
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val saved = save(h, store, ManualClock(realtime = 1_000L, world = 10))
             // モジュールを置き場から消して、前段で戻せなくする（MODULE_MISSING で冷えた起動待ち）
@@ -297,8 +299,8 @@ class RestoreEventTest {
 
     @Test
     fun `取り消したときは出さない`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val saved = save(h, store, ManualClock(realtime = 1_000L, world = 10))
             val entered = CountDownLatch(1)
             val release = CountDownLatch(1)
@@ -339,8 +341,8 @@ class RestoreEventTest {
 
     @Test
     fun `restoredを待っていたプロセスは起き、受け手が返るまで動かない`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val saved = save(
                 h, store, ManualClock(realtime = 1_000L, world = 10),
                 program = "kibi-events-wasi.wasm", args = listOf("restored"), harnessQueues = false,

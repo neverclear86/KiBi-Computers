@@ -101,6 +101,14 @@ pub fn main() u8 {
             return if (e == error.NOENT) 127 else 126;
         };
         var r = exec.Reader{ .fd = fd, .buf = &input_buf, .prompt = false, .name = script };
+        const refusal = r.refuseBinary() catch |e| {
+            exec.handleTopError(e);
+            return state.status;
+        };
+        if (refusal) |why| {
+            util.complain(&.{ script, ": ", why });
+            return 126;
+        }
         r.runAll() catch |e| exec.handleTopError(e);
         return state.status;
     }

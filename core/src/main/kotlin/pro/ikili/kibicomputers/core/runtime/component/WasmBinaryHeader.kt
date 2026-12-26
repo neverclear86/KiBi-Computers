@@ -31,14 +31,14 @@ internal object WasmBinaryHeader {
      */
     fun kindOf(bytes: ByteArray): WasmBinaryKind? = kindOf(bytes, 0, bytes.size)
 
+    /** [bytes] の [offset] から WASM のマジック（`\0asm`）で始まるか（長さは 4 バイト以上なら足りる） */
+    fun hasMagic(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size - offset): Boolean =
+        length >= 4 && bytes[offset].toInt() == 0x00 && bytes[offset + 1].toInt() == 0x61 &&
+            bytes[offset + 2].toInt() == 0x73 && bytes[offset + 3].toInt() == 0x6d
+
     /** [bytes] の [offset] から [length] バイトの種類（[kindOf] と同じ） */
     fun kindOf(bytes: ByteArray, offset: Int, length: Int): WasmBinaryKind? {
-        if (length < SIZE) return null
-        if (bytes[offset].toInt() != 0x00 || bytes[offset + 1].toInt() != 0x61 ||
-            bytes[offset + 2].toInt() != 0x73 || bytes[offset + 3].toInt() != 0x6d
-        ) {
-            return null
-        }
+        if (length < SIZE || !hasMagic(bytes, offset, length)) return null
         return when (u16(bytes, offset + 6)) {
             0 -> WasmBinaryKind.CORE_MODULE
             1 -> WasmBinaryKind.COMPONENT

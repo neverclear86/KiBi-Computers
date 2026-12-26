@@ -24,7 +24,7 @@ class GuestLogLimiterTest {
     fun `1台が同じことを1000回起こしても、詳しい行は1本、間が過ぎると要約が1本で止まる`() {
         val limiter = GuestLogLimiter(windowTicks = 100, log = rec.logger)
         val a = Source(7)
-        repeat(1000) { limiter.report(a, Kind.MODULE_STORE, now = 5) { "書けない $it" } }
+        repeat(1000) { limiter.report(a, Kind.AUTO_MOUNT, now = 5) { "書けない $it" } }
         val first = rec.records().single()
         assertEquals(Level.WARNING, first.level)
         assertTrue(first.message.startsWith("書けない 0"), first.message)
@@ -33,16 +33,16 @@ class GuestLogLimiterTest {
         limiter.tick(105)
         val summary = rec.messages().drop(1).single()
         assertTrue(summary.contains("999 回あった（1 台）"), summary)
-        assertTrue(summary.contains("${Kind.MODULE_STORE.label} 999 回"), summary)
+        assertTrue(summary.contains("${Kind.AUTO_MOUNT.label} 999 回"), summary)
         assertTrue(summary.contains("マシン 7 が 999 回"), summary)
         // 数え直すので、もう出ない
         limiter.tick(10_000)
         limiter.flushPending()
         assertEquals(2, rec.records().size)
         // 間が過ぎても、同じ台の同じ種類は詳しく出さない。別の種類は出す
-        limiter.report(a, Kind.MODULE_STORE, now = 20_000) { "もう一度" }
+        limiter.report(a, Kind.AUTO_MOUNT, now = 20_000) { "もう一度" }
         assertEquals(2, rec.records().size)
-        limiter.report(a, Kind.AUTO_MOUNT, now = 20_000) { "別の種類" }
+        limiter.report(a, Kind.UNSAVEABLE_PROCESS, now = 20_000) { "別の種類" }
         assertEquals(3, rec.records().size)
     }
 
@@ -149,7 +149,7 @@ class GuestLogLimiterTest {
         repeat(3) { limiter.report(a, Kind.AUTO_MOUNT, now = 0) { "x" } }
         limiter.tick(100)
         limiter.report(a, Kind.LOCK_LEAK, now = 0) { throw IllegalStateException("本文を作れない") }
-        assertThrows<OutOfMemoryError> { limiter.report(a, Kind.MODULE_STORE, now = 0) { throw OutOfMemoryError("テスト") } }
+        assertThrows<OutOfMemoryError> { limiter.report(a, Kind.AUTO_MOUNT, now = 0) { throw OutOfMemoryError("テスト") } }
     }
 
     @Test
@@ -163,7 +163,7 @@ class GuestLogLimiterTest {
             Thread {
                 start.await()
                 repeat(perThread) {
-                    limiter.report(source, Kind.MODULE_STORE, now = it.toLong()) { "x" }
+                    limiter.report(source, Kind.AUTO_MOUNT, now = it.toLong()) { "x" }
                     if (t == 0) limiter.tick(it + 1L)
                 }
             }.also(Thread::start)

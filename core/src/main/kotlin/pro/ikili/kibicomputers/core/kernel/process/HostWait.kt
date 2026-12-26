@@ -1,6 +1,8 @@
 package pro.ikili.kibicomputers.core.kernel.process
 
+import pro.ikili.kibicomputers.core.kernel.obj.HostFootprint
 import pro.ikili.kibicomputers.core.kernel.obj.KernelObject
+import pro.ikili.kibicomputers.core.kernel.obj.ObjectQuota
 import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import java.util.concurrent.CompletableFuture
@@ -14,6 +16,8 @@ import java.util.concurrent.CompletableFuture
  * プロセスの終わりで閉じる）。カーネルロックの中で使う。
  */
 internal class HostCompletion : KernelObject() {
+    override val footprint: HostFootprint get() = HostFootprint.counted(ObjectQuota.HOST_WAITS)
+
     /** 処理が終わった（成功・失敗・取り消しのどれでも） */
     var done: Boolean = false
 
@@ -60,6 +64,8 @@ internal class ExecWait internal constructor(
 internal class PendingExec internal constructor(
     /** 読み込む WASM のパス（シバンをたどった後ならインタプリタ） */
     val path: String,
+    /** 読み込むファイルが WASM の印（`\0asm`）で始まるか（動かせないときに、理由をコンソールに書くか。#1333） */
+    val wasmMagic: Boolean,
     /** プロセスに渡す argv */
     val args: List<String>,
     val drivers: ProcessDriverFactory,

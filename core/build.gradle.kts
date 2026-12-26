@@ -151,6 +151,10 @@ val heavyTestClassSeconds = mapOf(
     // #1202 で足したクラス。これも CI の測定がまだなく、手元の Windows で、触ったほかのクラスと一緒に回した秒数
     "wasi.p1.WasiTestsuiteRustTest" to 18,
     "wasi.p1.WasiTestsuiteTest" to 5,
+    // #1283 で足したクラス。これも手元の Windows で単独で回した秒数
+    "persist.SaveCrashEnumerationTest" to 13,
+    // #1286 で足したクラス。これも手元の Windows で単独で回した秒数
+    "kernel.ShellSwapTest" to 15,
 ).mapKeys { "pro.ikili.kibicomputers.core.${it.key}" }
 
 // -Pkibi.test.shard=k/N（1 ≤ k ≤ N）。書式の誤りは構成の段階で落とす（黙って全部や 0 件を回さない）
@@ -238,18 +242,25 @@ fun Test.coreTestDefaults(classFilter: (FileTreeElement) -> Boolean = { true }) 
     // 通った回でも CI のログで頻度が見える）も写す（#983）
     // スタックの底を掃くテスト（MemoryAccountStackExhaustionTest・TmpFileSystemStackExhaustionTest）が毎回出す、余裕を引いた分け方で
     // 除いた深さの数の行（「#1043 余裕」。本番と同じ段数の確かめでは落ちていた形が、通った回でどれだけ出たかが見える）も写す（#1043）
+    // 掃引が窓に届かずにやり直した行（sweepToWindow の「#1408 窓に届かない」。やり直しで通った回でも頻度が見える）も写す（#1408）
     val testLogger = logger
-    val copiedPrefixes = listOf("#868 遅れ", "#916 遅れ", "#927 ダンプ", "#983 回し直し", "#1043 余裕")
+    val copiedPrefixes = listOf("#868 遅れ", "#916 遅れ", "#927 ダンプ", "#983 回し直し", "#1043 余裕", "#1408 窓に届かない")
     addTestOutputListener { descriptor, event ->
         if (copiedPrefixes.any { event.message.startsWith(it) }) testLogger.lifecycle("${descriptor.className} > ${descriptor.name}: ${event.message.trimEnd()}")
     }
     // スレッドダンプの全文の置き場所（#927。ThreadDumpOnTimeout）。作業ディレクトリ（core/）からの相対で渡す（絶対パスはタスクの入力になり、
     // worktree・CI ごとにキャッシュのキーが変わるため）。CI の組どうしで名前が重ならないよう、組をディレクトリに入れる。
     // CI は core/build/thread-dumps/** を artifact に載せる。前の起動のダンプが残らないよう、走る前に消す（出力には宣言しない）
-    val threadDumpDir = "build/thread-dumps/$name" + (testShard?.let { "-shard-${it.first}of${it.second}" } ?: "")
+    val shardedName = name + (testShard?.let { "-shard-${it.first}of${it.second}" } ?: "")
+    val threadDumpDir = "build/thread-dumps/$shardedName"
     systemProperty("kibi.test.threadDumpDir", threadDumpDir)
-    val threadDumpDirFile = layout.projectDirectory.dir(threadDumpDir).asFile
-    doFirst { threadDumpDirFile.deleteRecursively() }
+    // 台を入れ替えるテスト（ShellSwapTest。#1286）が落ちたときの、種・位置・世代のファイルの置き場所。渡し方・消し方はスレッドダンプと同じ
+    val machineSwapDir = "build/machine-swap/$shardedName"
+    systemProperty("kibi.test.machineSwapDir", machineSwapDir)
+    val failureDirs = listOf(threadDumpDir, machineSwapDir).map { layout.projectDirectory.dir(it).asFile }
+    doFirst { failureDirs.forEach { it.deleteRecursively() } }
+    // 入れ替える位置の種と、種を進めて繰り返す回数（#1286。例: `-Pkibi.machineSwap.rounds=20`。ふつうは渡さない）
+    for (name in listOf("kibi.machineSwap.seed", "kibi.machineSwap.rounds")) providers.gradleProperty(name).orNull?.let { systemProperty(name, it) }
     // システムコール仕様書（#79）が実装と WIT からずれていないことを確かめる SyscallDocTest が読むファイル。
     // 入力に宣言しないと、文書だけを変えた変更では :core:test が UP-TO-DATE かビルドキャッシュからの復元になり、テストが走らない
     inputs.dir(rootProject.layout.projectDirectory.dir("docs/syscalls")).withPathSensitivity(PathSensitivity.RELATIVE).withPropertyName("syscallDocs")
@@ -292,6 +303,13 @@ fun Test.coreTestDefaults(classFilter: (FileTreeElement) -> Boolean = { true }) 
         systemProperty("kibi.luaReplMachines", it)
         maxHeapSize = "4g"
     }
+    // RAM を埋める台を、既定の枠（最大ヒープの 1/2）で何台動かすか（#1290。GuestRamFillTest。`-Pkibi.ramFillMachines=100`。ヒープは 4 GiB）
+    providers.gradleProperty("kibi.ramFillMachines").orNull?.let {
+        systemProperty("kibi.ramFillMachines", it)
+        maxHeapSize = "4g"
+    }
+    // インスタンス 1 つの固定費をヒープの差で測る（#1290。InstanceOverheadTest。`-Pkibi.instanceOverheadMeasure=true`。ふつうは動かさない）
+    if (providers.gradleProperty("kibi.instanceOverheadMeasure").orNull == "true") systemProperty("kibi.instanceOverheadMeasure", "true")
 }
 
 val testSerial = tasks.register<Test>("testSerial") {
@@ -374,7 +392,7 @@ if (providers.gradleProperty("kibi.stackHeadroom").orNull == "true") {
 }
 
 // ワーカーのスタックの必要量と、深い再帰の底で待つスレッドのメモリ・GC の停止を測る（#1266。-Pkibi.workerStack=true のときだけ作る。
-// build・CI には入れない。測るだけで合否は付けない）。結果は標準出力の「#1266」の行で、設計書（docs/design/stage1-basic-os.md）の 3.2 節に書く
+// build・CI には入れない。測るだけで合否は付けない）。結果は標準出力の「#1266」の行で、設計書（docs/design/resources.md）の「ワーカーのスタック」に書く
 if (providers.gradleProperty("kibi.workerStack").orNull == "true") {
     for (java in listOf(17, 21)) {
         for ((mode, args) in mapOf("Default" to emptyList(), "Xint" to listOf("-Xint"), "C1" to listOf("-XX:TieredStopAtLevel=1"))) {

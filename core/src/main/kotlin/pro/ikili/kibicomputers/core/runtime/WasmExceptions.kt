@@ -8,7 +8,12 @@ public open class WasmException @JvmOverloads constructor(message: String, cause
 
 /** モジュールを読み込めない（WASM として壊れている、検証に通らない、対応していない機能を使う）。 */
 @ApiStatus.Internal
-public open class WasmLoadException @JvmOverloads constructor(message: String, cause: Throwable? = null) : WasmException(message, cause)
+public open class WasmLoadException @JvmOverloads constructor(
+    message: String,
+    cause: Throwable? = null,
+    /** 画面に出す短い英語の理由（作り手が直せるものだけ。#1333）。[message] は内部の診断の文 */
+    public val userReason: String? = null,
+) : WasmException(message, cause)
 
 /**
  * 読み込みが時間の上限を超えた（#1214）。作るのは `LoadDeadline` だけ。中身の失敗と違い、サーバーが温まってからやり直せば通りうるので、

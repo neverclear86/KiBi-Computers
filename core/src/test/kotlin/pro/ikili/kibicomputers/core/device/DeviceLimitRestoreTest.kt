@@ -53,6 +53,9 @@ class DeviceLimitRestoreTest {
     @TempDir
     lateinit var dir: Path
 
+    /** スケジューラと保存の置き場で共有する、モジュールの置き場（#1285） */
+    private val modules = MemoryModuleStore()
+
     private val limit = Duration.ofSeconds(120)
     private val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
     private val a = "00000000-0000-4000-8000-000000000601"
@@ -68,8 +71,8 @@ class DeviceLimitRestoreTest {
 
     @Test
     fun `上限1のマシンに戻すと、つなげなかったデバイスのハンドルは残り、積んだ呼び出しはdetachedで終わる`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             h.scheduler.hooks.bootVolumes = BootVolumeOpener { id -> if (id == "root") BootVolume(TestMemoryFileSystem(), readOnly = false) else null }
             // 保存するマシン: 上限は既定（16）で、a・b の2つをつないでいる
             val saved = run {

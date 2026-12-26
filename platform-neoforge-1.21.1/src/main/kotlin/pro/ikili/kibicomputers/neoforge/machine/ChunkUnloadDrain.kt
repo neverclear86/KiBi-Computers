@@ -3,8 +3,8 @@ package pro.ikili.kibicomputers.neoforge.machine
 import com.mojang.logging.LogUtils
 import net.minecraft.server.MinecraftServer
 import net.minecraft.server.level.ServerChunkCache
+import pro.ikili.kibicomputers.core.persist.TaskQueueDrain
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.locks.LockSupport
 
 /**
  * サーバーの停止の前に、チャンクのアンロードの列（`ChunkMap.unloadQueue`）を流しきる（#540）。
@@ -19,7 +19,9 @@ import java.util.concurrent.locks.LockSupport
  * ここでは [net.neoforged.neoforge.event.server.ServerStoppingEvent]（`stopServer` の前）で、列にある分を1回ずつ流し、
  * 残ったら、ディメンションのメインスレッドの仕事（[ServerChunkCache.pollTask]: チケットの更新、世代のタスクの開始と、
  * メインスレッドで進む段）を進める、を列が空になるまで繰り返す。積み直された仕事は、世代のタスクが終わって参照が外れれば、
- * 何もせずに終わる（読み込み直されたチャンクは、アンロードを待つ表にもういない）。上限（[timeoutMillis]）を過ぎたら諦める。
+ * 何もせずに終わる（読み込み直されたチャンクは、アンロードを待つ表にもういない）。上限（既定は [DEFAULT_TIMEOUT_MILLIS]）を過ぎたら諦める。
+ * 流し方は core の [TaskQueueDrain]。
+ * 列を別の仕組みに替える MOD（Moonrise など）では列がないので、何もせずに終わる（#1288）。
  *
  * 列が流れないのは、tick が重くて時間が残らないとき（同期の書き込みが続くアンロード。#84 で軽くする）に起きやすい。
  */
@@ -28,9 +30,6 @@ internal object ChunkUnloadDrain {
 
     /** 停止の前に流しきるのを待つ上限の既定値 */
     const val DEFAULT_TIMEOUT_MILLIS: Long = 30_000
-
-    /** 何も進まなかったときに、ほかのスレッド（世代のタスク・読み書き）を待つ1回の時間 */
-    private val IDLE_NANOS = TimeUnit.MILLISECONDS.toNanos(1)
 
     /**
      * [server] の全ディメンションの列を流しきる。メインスレッドで呼ぶ。
@@ -42,7 +41,7 @@ internal object ChunkUnloadDrain {
         var drained = true
         for (level in server.allLevels) {
             val cache = level.chunkSource
-            val queued = cache.chunkMap.unloadQueue.size
+            val queued = ChunkInternals.unloadQueue(cache)?.size ?: 0
             if (queued == 0) continue
             val start = System.nanoTime()
             val ok = drain(cache, deadline)
@@ -57,7 +56,7 @@ internal object ChunkUnloadDrain {
                     "Chunk unloads in {} did not finish within {} ms before the server stop ({} left)",
                     level.dimension().location(),
                     timeoutMillis,
-                    cache.chunkMap.unloadQueue.size,
+                    ChunkInternals.unloadQueue(cache)?.size ?: 0,
                 )
                 drained = false
             }
@@ -70,20 +69,6 @@ internal object ChunkUnloadDrain {
      *
      * @return 列が空になった
      */
-    fun drain(cache: ServerChunkCache, deadline: Long): Boolean {
-        val queue = cache.chunkMap.unloadQueue
-        while (true) {
-            // 今ある分だけ流す（積み直された分は、メインスレッドの仕事を進めてから流す）
-            for (i in 0 until queue.size) {
-                val task = queue.poll() ?: break
-                task.run()
-            }
-            if (queue.isEmpty()) return true
-            var progressed = false
-            while (cache.pollTask()) progressed = true
-            if (queue.isEmpty()) return true
-            if (System.nanoTime() >= deadline) return false
-            if (!progressed) LockSupport.parkNanos(IDLE_NANOS)
-        }
-    }
+    fun drain(cache: ServerChunkCache, deadline: Long): Boolean =
+        TaskQueueDrain.drain(ChunkInternals.unloadQueue(cache), deadline, cache::pollTask)
 }

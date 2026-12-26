@@ -13,6 +13,8 @@ internal object WasiUtf8 {
 
     /** [s] を UTF-8 にする。対になっていないサロゲートは U+FFFD にする */
     fun encode(s: String): ByteArray {
+        // サロゲートがなければ結果は同じで、呼び出しごとにエンコーダーを作らずに済む（一覧は文字列の数だけ呼ぶ。#1290）
+        if (s.none { it.isSurrogate() }) return s.toByteArray(Charsets.UTF_8)
         val encoder = Charsets.UTF_8.newEncoder()
             .onMalformedInput(CodingErrorAction.REPLACE)
             .onUnmappableCharacter(CodingErrorAction.REPLACE)

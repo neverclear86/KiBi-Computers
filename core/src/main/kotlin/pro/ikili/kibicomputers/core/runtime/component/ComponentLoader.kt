@@ -111,7 +111,9 @@ internal object ComponentLoader {
         }
         deadline.check(VALIDATION_PHASE)
         for (import in root.imports) {
-            policy.reject(import)?.let { throw WasmLoadException("許可しない import ${import.name}: $it") }
+            policy.reject(import)?.let {
+                throw WasmLoadException("許可しない import ${import.name}: $it", userReason = ComponentImportPolicy.userReason(import))
+            }
         }
         for (range in modules) {
             if (CoreModuleImports.RESERVED_MODULE in CoreModuleImports.moduleNames(bytes, range)) {

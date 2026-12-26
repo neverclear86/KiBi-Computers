@@ -11,6 +11,8 @@ import pro.ikili.kibicomputers.core.KiBiComputers
 import pro.ikili.kibicomputers.core.computer.ComputerStatus
 import pro.ikili.kibicomputers.core.persist.ColdBootCause
 import pro.ikili.kibicomputers.core.persist.RestoreOutcome
+import pro.ikili.kibicomputers.core.persist.StoreChange
+import pro.ikili.kibicomputers.core.persist.StoreChangeHook
 import pro.ikili.kibicomputers.neoforge.computer.CaseBlockEntity
 import pro.ikili.kibicomputers.neoforge.gametest.LoadGameTests
 import pro.ikili.kibicomputers.neoforge.gametest.LoadOs
@@ -49,7 +51,7 @@ object CrashRestartGameTests {
     /**
      * 2 回目で、世代 N から続く代わりに認める冷えた起動の理由（理由は画面にも出ること）。今の規則では、NBT が指す世代はそろっているので
      * 必ず続くため、空。どの理由も落とすので、別の JVM の変換が一致しない（[ColdBootCause.MODULE_MISMATCH]）のもここで落ちる。
-     * 保存の規則を変えてこの場面が冷えた起動になるなら（#1284）、その理由を足す
+     * 保存の規則を変えてこの場面が冷えた起動になるなら、その理由を足す
      */
     private val ACCEPTED_COLD_BOOTS: Set<ColdBootCause> = emptySet()
 
@@ -112,8 +114,8 @@ object CrashRestartGameTests {
         val saved = case.identity
         helper.assertTrue(saved != null, "the case should have saved an identity")
         val next = store.generationFile(saved!!.id, saved.generation + 1)
-        store.beforeRename = { file ->
-            if (file == next) {
+        store.changeHook = StoreChangeHook { change, file ->
+            if (change == StoreChange.RENAME && file == next) {
                 Files.writeString(marker, "${saved.id} ${saved.generation} ${pos.asLong()}")
                 // 停止の手順もシャットダウンフックも走らせない（強制終了と同じ）
                 Runtime.getRuntime().halt(exitCode)

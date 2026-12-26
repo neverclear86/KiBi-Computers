@@ -34,11 +34,13 @@ import pro.ikili.kibicomputers.core.kernel.fd.StdioSource
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSpec
 import pro.ikili.kibicomputers.core.kernel.obj.HandleEntry
 import pro.ikili.kibicomputers.core.kernel.obj.HandleRights
+import pro.ikili.kibicomputers.core.kernel.obj.ObjectQuota
 import pro.ikili.kibicomputers.core.kernel.process.DEFAULT_HANDLE_LIMIT
 import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
 import pro.ikili.kibicomputers.core.kernel.process.KillResult
 import pro.ikili.kibicomputers.core.kernel.process.KillSignal
 import pro.ikili.kibicomputers.core.kernel.process.PendingExec
+import pro.ikili.kibicomputers.core.kernel.process.HostResourceTable
 import pro.ikili.kibicomputers.core.kernel.process.Process
 import pro.ikili.kibicomputers.core.kernel.process.ProcessArgs
 import pro.ikili.kibicomputers.core.kernel.process.ProcessDriver
@@ -103,6 +105,8 @@ import pro.ikili.kibicomputers.core.runtime.InterpreterReason
 import pro.ikili.kibicomputers.core.runtime.StateCaptureMode
 import pro.ikili.kibicomputers.core.persist.ColdBootReason
 import pro.ikili.kibicomputers.core.persist.KernelStateCopy
+import pro.ikili.kibicomputers.core.persist.ModuleStore
+import pro.ikili.kibicomputers.core.persist.SaveRefusal
 import pro.ikili.kibicomputers.core.kernel.process.SnapshotCapableDriver
 import pro.ikili.kibicomputers.core.persist.MachineSnapshotSource
 import pro.ikili.kibicomputers.core.persist.map
@@ -112,8 +116,11 @@ import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.WasmMemory
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
+import pro.ikili.kibicomputers.core.runtime.component.WasmBinaryHeader
 import pro.ikili.kibicomputers.core.runtime.validation.ModuleLimits
+import pro.ikili.kibicomputers.core.runtime.validation.UserReasons
 import java.io.ByteArrayOutputStream
+import java.nio.file.Path
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
@@ -866,6 +873,14 @@ public class Machine private constructor(
     private var coldBootPending = false
 
     /**
+     * 前段が、ディスクの世代を全部捨てると決めた（再起動の途中の写しだった・どの世代も中身が壊れていた。#1284 の X10・V10）。
+     * [RestoreOutcome.COLD_BOOT] の知らせを受けたケースが、冷えた起動の前に見て、世代を消す
+     */
+    @Volatile
+    internal var coldBootDiscardsSaves: Boolean = false
+        private set
+
+    /**
      * 冷えた起動の前にコンソールに書く知らせ（#86、ADR 0086・#1197。冷えた起動の理由。init を写しの中で殺した写しは ADR 0086 の文言）。
      * [coldBootPending] と一緒に立て、一緒に下ろす（[coldBootAfterRestore] が書くか、取り消しで捨てる）。カーネルロックの中で触る
      */
@@ -1035,7 +1050,7 @@ public class Machine private constructor(
     /**
      * このマシンだけを止める（#81）。スケジューラの `tryActivate` が、このマシンのプロセスに新しい step（と燃料）を割り当てなくなる。
      * 走っている step は待機点（または燃料切れ）まで走る。返した [QuiesceHandle] の `close()` で続ける。重ねて呼んでもよい
-     * （すべて `close()` するまで止まる）。全体の一時停止（[MachineScheduler.pauseAll]）とは別に働く。どのスレッドから呼んでもよい。待たない
+     * （すべて `close()` するまで止まる）。どのスレッドから呼んでもよい。待たない
      */
     public fun quiesce(): QuiesceHandle {
         quiesceCount.incrementAndGet()
@@ -1113,14 +1128,15 @@ public class Machine private constructor(
 
     /**
      * 待っても直らない「保存できないもの」でないか（#82）: ドライバーが保存に対応している（[SnapshotCapableDriver]）、
-     * モジュールがストアにある（[pro.ikili.kibicomputers.core.persist.ModuleStore.contains]。メモリの集合を引くだけ）、
-     * インスタンスが1つ以下（`CREATED` は 0）、コンポーネントでない（#263。保存の形は #269）。型の判定と集合の引きだけなので軽い
+     * モジュールの元のバイト列を持ち、置き場がある（書くのは世代を書くとき。#1285）、
+     * インスタンスが1つ以下（`CREATED` は 0）、コンポーネントでない（#263。保存の形は #269）。型と参照の判定だけなので軽い
      */
     private fun isStaticallySaveableLocked(rt: ProcessRuntime): Boolean =
         rt.driver is SnapshotCapableDriver &&
             rt.program.component == null &&
             rt.instances.size <= 1 &&
-            scheduler.moduleStore.contains(rt.program.moduleSource.originalHash)
+            rt.program.savedModule != null &&
+            scheduler.moduleStore !== ModuleStore.NONE
 
     /**
      * カーネルの状態の写しを取る（#81）。カーネルロックの中で写し（[pro.ikili.kibicomputers.core.persist.KernelStateCopy]）を作り、
@@ -1231,6 +1247,7 @@ public class Machine private constructor(
         val hostWaits = HashMap<Int, IntArray>()
         for ((pid, rt) in runtimes) if (rt.hostWaits.isNotEmpty()) hostWaits[pid] = rt.hostWaits.keys.toIntArray()
         val copy = KernelStateCopy.of(kernel, kernel.clocks.snapshot(environment.clock, scheduler.now), hostWaits)
+        copy.fairShareGroup = fairShareGroup
         // 戻した直後の起こしをまだ使っていないプロセスは、次の保存でも起こす（#85）
         for ((pid, rt) in runtimes) if (rt.restoreWake) copy.markWakeOnRestore(pid)
         if (wholeTransient) {
@@ -1389,10 +1406,10 @@ public class Machine private constructor(
                 copy.killInCopy(pid)
                 if (copy.coldBootReason != ColdBootReason.NONE) return
             } else {
-                copy.putAbi(pid, driver.abiLayer, driver.abiLayerVersion, payload, mode == StateCaptureMode.FULL_AND_TRACK)
+                copy.putAbi(pid, driver.abiLayer, driver.abiLayerVersion, payload, mode == StateCaptureMode.FULL_AND_TRACK, rt!!.program.savedModule)
                 // 全体の写しでは、追い始めたものは置き場が書けるのを待つ。ほかは基準なし（差分の写しでは変えない）
                 if (copy.fullSave) {
-                    rt!!.memoryBase = if (mode == StateCaptureMode.FULL_AND_TRACK && instance != null) {
+                    rt.memoryBase = if (mode == StateCaptureMode.FULL_AND_TRACK && instance != null) {
                         MemoryBase.Pending(copy.token, instance)
                     } else {
                         MemoryBase.None
@@ -1589,6 +1606,9 @@ public class Machine private constructor(
         // 前段で開けずに表から落としたマウントを知らせる（#56。保存したときの位置で1回だけ。失敗・取り消し・冷えた起動では出さない）
         for ((diskId, point) in prepared.droppedDisks) postDiskEventLocked(DiskEvents.REMOVED, diskId, point)
         postRestoreFinishedLocked(RestoreOutcome.RESTORED, null)
+        // 写しの TTY に残っていた出力を配る印を付け直す（印は写しに入らない。#1286）。付けないと、次に誰かが書くまで画面に出ず、
+        // TTY が満杯で書き込みを待つプロセスは起きない。受け手（画面をつなぐ）より後ろに並べる
+        if (((kernel.objects[kernel.consoleTtyId] as? Tty)?.outputAvailable ?: 0) > 0) markConsoleDirty()
         // 写しの中で殺したプロセスを知らせる（#86、ADR 0086）。受け手（画面をつなぐ）より後ろに並べるので、つないだ画面に出る
         noticeKilledOnSaveLocked(prepared.killedPids)
         true
@@ -1653,12 +1673,18 @@ public class Machine private constructor(
 
     /**
      * 前段から（#85）: 戻せなかったので冷えた起動待ちにして知らせる（取り消されていたら何もしない）。
-     * [reason] が [ColdBootReason.INIT_KILLED]（写しの中で init を殺した）なら、冷えた起動の前にそうコンソールに書く（#86、ADR 0086）
+     * [reason] が [ColdBootReason.INIT_KILLED]（写しの中で init を殺した）なら、冷えた起動の前にそうコンソールに書く（#86、ADR 0086）。
+     * [discardSaves] は [coldBootDiscardsSaves]
      */
-    internal fun restoreFellBack(cause: ColdBootCause, reason: ColdBootReason? = null): Unit = lock.withLockValue {
+    internal fun restoreFellBack(
+        cause: ColdBootCause,
+        reason: ColdBootReason? = null,
+        discardSaves: Boolean = false,
+    ): Unit = lock.withLockValue {
         if (!restoringValue || restoreCancelled) return@withLockValue
         restoringValue = false
         coldBootPending = true
+        coldBootDiscardsSaves = discardSaves
         // 理由は画面にも書く（#1197）。init を殺した写しは、より具体的な文言にする（ADR 0086）
         coldBootNotice = if (reason == ColdBootReason.INIT_KILLED) INIT_KILLED_NOTICE else cause.consoleNotice
         // 前段が終わった: 取り消しの登録を外す（#587）
@@ -1953,6 +1979,8 @@ public class Machine private constructor(
             require(metered || options.allowUnmetered) { "燃料を計測しないモジュールはプロセスにできない" }
             val parent = parentLocked(parentPid)
             if (kernel.processes.limitedCount() >= config.maxProcesses) throw ResourceLimitException("プロセスの数が上限（${config.maxProcesses}）")
+            // init は断らない（原則 4）。復元はここを通らない
+            if (!asInit) checkModuleRoomLocked(program)
             val env = options.env ?: parent?.env ?: emptyMap()
             ProcessArgs.check(options.args, env)
             // 前もって決めた作業ディレクトリ・preopen は、親の作業ディレクトリが同じときだけ使う（親の cwd を変えるのは親自身のスレッドだけ）
@@ -2230,26 +2258,23 @@ public class Machine private constructor(
             loader.load(runtime, bytes, limits, metered, waitImports, host)
         }
         // 元のバイト列は待つ側に持たせない（読み込むまでは ProgramCache の読み込み 1 つが、読み込んだ後は Program が、1 個だけ持つ。#1267）
-        return PendingExec(executable.path.toString(), executable.args, drivers, options, parentPid, future)
+        val wasmMagic = WasmBinaryHeader.hasMagic(executable.bytes)
+        return PendingExec(executable.path.toString(), wasmMagic, executable.args, drivers, options, parentPid, future)
     }
 
     /**
-     * [program] の元のバイト列（[Program.sourceBytes]）をモジュールの置き場に書く（#82）。プロセスを作る前に、カーネルロックの外で呼ぶ
-     * （書く時機は #1285 で見直す）。コンポーネントは保存できないので書かない（#1267）。
-     * [ModuleStore.contains] で飛ばさず、いつも [ModuleStore.put] を呼ぶ（#551）。`contains` は作るときの種（ファイル名だけ）でも
-     * 真になるので、飛ばすと壊れた種のファイルを確かめる機会がなくなる。`put` は中身を確かめたものなら I/O をせずに戻る。
-     * 書けなくても続ける（そのプロセスは保存できない）
+     * [program] のプロセスを足すと、生きているプロセスのモジュールの合計（中身の重複を除く。同梱は 0）が 1 台の上限
+     * （[MachineLimits.MAX_LIVE_MODULE_BYTES]）を超えるなら `AGAIN` で断る（#1285。カーネルロックの中）。動き出したものは必ず保存するので、
+     * 1 回の保存で書くモジュールの量を、ここで抑える。もう動いているものと同じ中身なら増えないので断らない
      */
-    private fun storeModule(program: Program) {
-        val original = program.sourceBytes ?: return
-        val store = scheduler.moduleStore
-        val hash = program.moduleSource.originalHash
-        try {
-            store.put(hash, original)
-        } catch (e: Exception) {
-            reportGuestLog(GuestLogLimiter.Kind.MODULE_STORE) {
-                "マシン $id が実行するモジュール ${program.moduleSource.originalHex} を置き場に書けない（このモジュールのプロセスは保存できない）: $e"
-            }
+    @Throws(FsException::class)
+    private fun checkModuleRoomLocked(program: Program) {
+        val module = program.savedModule ?: return
+        if (module.countedBytes == 0L) return
+        val live = runtimes.values.filter { !it.process.state.isTerminal }.mapNotNull { it.program.savedModule }.distinctBy { it.hex }
+        if (live.any { it.hex == module.hex }) return
+        if (live.sumOf { it.countedBytes } + module.countedBytes > MachineLimits.MAX_LIVE_MODULE_BYTES) {
+            fsError(Errno.AGAIN, "動いているプログラムの元のバイト列の合計が上限（${MachineLimits.MAX_LIVE_MODULE_BYTES} バイト）")
         }
     }
 
@@ -2287,24 +2312,33 @@ public class Machine private constructor(
      */
     @Throws(FsException::class)
     internal fun finishExec(pending: PendingExec, asInit: Boolean = false): Int {
-        val program = usableProgram(pending)
-        val driver = pending.drivers.create(program)
+        val (program, driver) = programAndDriver(pending)
         return spawn(program, driver, pending.options.copy(args = pending.args), pending.parentPid, asInit)
     }
 
     /** [finishExec] と同じだが、子のハンドルを親の fd 表に入れて返す（[spawnWithHandle]。#74） */
     @Throws(FsException::class)
     internal fun finishExecWithHandle(pending: PendingExec, place: HandlePlacement? = null): ProcessHandle {
-        val program = usableProgram(pending)
-        val driver = pending.drivers.create(program)
+        val (program, driver) = programAndDriver(pending)
         return spawnWithHandle(program, driver, pending.options.copy(args = pending.args), pending.parentPid, place)
     }
 
-    /** [loadedProgram] に、プロセスを作る前にすること（燃料切れの断りのログと、置き場への書き込み）を足したもの */
+    /**
+     * 読み込みの終わった [pending] の [Program] とドライバー。ゲストの spawn はどれもここを通る（[finishExec]・[finishExecWithHandle]）。
+     * WASM の印で始まるのに動かせない（`NOEXEC`）ときは、理由の 1 行をコンソールに書いてから、同じ例外を投げ直す（#1333。
+     * spawn が親に返すのは errno だけで、理由を受け取る口がないため）。起動の init（親がない）は、起動の失敗として別に知らせる。
+     * 燃料切れを待ち点にできないプログラムの記録も、ここで出す（[reportFuelYieldRejection]）
+     */
     @Throws(FsException::class)
-    private fun usableProgram(pending: PendingExec): Program = loadedProgram(pending).also {
-        reportFuelYieldRejection(it)
-        storeModule(it)
+    private fun programAndDriver(pending: PendingExec): Pair<Program, ProcessDriver> = try {
+        val program = loadedProgram(pending)
+        reportFuelYieldRejection(program)
+        program to pending.drivers.create(program)
+    } catch (e: FsException) {
+        if (e.errno == Errno.NOEXEC && pending.wasmMagic && pending.parentPid != 0) {
+            writeConsoleLine(UserReasons.consoleLine(pending.path, e.userReason))
+        }
+        throw e
     }
 
     /**
@@ -2318,8 +2352,10 @@ public class Machine private constructor(
         return try {
             awaitProgram(future, null)
         } catch (e: WasmLoadException) {
-            Program.unsuspendableReason(e)?.let { fsError(Errno.NOEXEC, "${pending.path} は待機点に変換できない作りなので動かせない: $it") }
-            fsError(Errno.NOEXEC, "${pending.path} は WASM として読めない: ${e.message}")
+            Program.unsuspendableReason(e)?.let {
+                fsError(Errno.NOEXEC, "${pending.path} は待機点に変換できない作りなので動かせない: $it", UserReasons.UNSUSPENDABLE)
+            }
+            fsError(Errno.NOEXEC, "${pending.path} は WASM として読めない: ${e.message}", e.userReason)
         } catch (e: ProgramLoadBusyException) {
             fsError(Errno.AGAIN, "${pending.path} を読み込めない: ${e.message}")
         } catch (e: WasmTrapException) {
@@ -2735,7 +2771,7 @@ public class Machine private constructor(
 
     /**
      * イベントを、種類の合うイベントキューに配る（#63、ADR 0063。出す側はタイマー #64、デバイス #65・#67、入力 #143、ネットワーク #164）。
-     * どのスレッドから呼んでもよい。待たない（カーネルロックを短く取る）。一時停止中・止まったマシンでも受け付ける（キューがなければ捨てる）。
+     * どのスレッドから呼んでもよい。待たない（カーネルロックを短く取る）。quiesce で止めている間・止まったマシンでも受け付ける（キューがなければ捨てる）。
      * 配ったキューの数を返す（あふれて捨てた分は数えない）
      */
     internal fun postEvent(event: KernelEvent): Int = lock.withLockValue { kernel.events.post(event, kernel.objects, wakeSink) }
@@ -2745,9 +2781,11 @@ public class Machine private constructor(
     /**
      * プロセス [pid] に、待たずに積むデバイスの呼び出し（[PendingDeviceCall]、[state]）を作って fd 表に入れ、fd とオブジェクトを返す
      * （読む権利だけ）。カーネルロックの中で呼ぶ。実行に回すのは、ロックを放してから [dispatchPendingDeviceCall] で行う。
-     * [countTowardLimit] なら、そのプロセスの `pending-call` が [DeviceLimits.MAX_PENDING_CALLS] 個あるときに `AGAIN`
-     * （`false` は p1 の待機点型の `invoke` が結果を待つ間に持つもの。1プロセスに同時に1つしかないので数えない。#77、ADR 0077）。
-     * 上限は fd 表と p2 のハンドル（[Process.hostResources]）の分を合わせて数える（#685）。
+     * [countTowardLimit] なら、そのプロセスの `pending-call` が [DeviceLimits.MAX_PENDING_CALLS] 個あるときと、1 台の合計が
+     * [DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE] 個あるとき（#1396）に `AGAIN`
+     * （`false` は p1 の待機点型の `invoke` が結果を待つ間に持つもの。1プロセスに同時に1つしかないので断らず、1 プロセスの数にも数えない。
+     * #77、ADR 0077。1 台の合計は、表にあるものをすべて数えるので、この分も入る）。
+     * 1 プロセスの数は fd 表と p2 のハンドル（[Process.hostResources]）の分を合わせて数える（#685）。
      * 置き場 [place]（`null` なら fd 表）が満杯なら `MFILE`
      */
     @Throws(FsException::class)
@@ -2761,14 +2799,26 @@ public class Machine private constructor(
         if (countTowardLimit) {
             // fd 表と p2 のハンドル（ホストの resource の表）の両方を数える（#685。p2 の `start` で上限を素通りさせない）
             var open = process.handles.entries().values.count { kernel.objects[it.objectId] is PendingDeviceCall }
+            payHostResourceVisitLocked(process)
             process.hostResources.forEach { _, e -> if (e.objectId != 0 && kernel.objects[e.objectId] is PendingDeviceCall) open++ }
             if (open >= DeviceLimits.MAX_PENDING_CALLS) {
                 fsError(Errno.AGAIN, "待たずに積んだデバイスの呼び出しは ${DeviceLimits.MAX_PENDING_CALLS} 個まで")
+            }
+            if (kernel.objects.count(ObjectQuota.DEVICE_CALLS) >= DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE) {
+                fsError(Errno.AGAIN, "待たずに積んだデバイスの呼び出しは、1 台で ${DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE} 個まで")
             }
         }
         val obj = PendingDeviceCall(state)
         val slot = (place ?: FdPlacement(process, kernel.objects, wakeSink)).openLocked(kernel.objects, wakeSink, obj, HandleRights.READ)
         return slot to obj
+    }
+
+    /**
+     * [process] のホストの resource の表を全部見る分を、そのプロセスのホストの仕事の燃料に足す（#1290。項目がなければ 0）。
+     * ホスト関数の中で、そのプロセスのスレッドから、カーネルロックの中で呼ぶ（払うのは関数の出口）
+     */
+    internal fun payHostResourceVisitLocked(process: Process) {
+        runtimes[process.pid]?.hostWork?.add(process.hostResources.size * HostResourceTable.VISIT_FUEL)
     }
 
     /**
@@ -3099,8 +3149,10 @@ public class Machine private constructor(
         return true
     }
 
-    /** 燃料待ち（・一時停止の解除待ち）のプロセス（カーネルロック） */
+    /** 燃料待ち（・quiesce の解除待ち）のプロセス（カーネルロック） */
     private val fuelWaiters = ArrayList<ProcessRuntime>()
+
+    /** ディスパッチャーの列に入っている（カーネルロック。列に入れ終えてから立て、列から外すと決めたときに下ろす。#1327） */
     private var inDispatcher = false
 
     /** 燃料待ちの数（テスト用） */
@@ -3132,13 +3184,14 @@ public class Machine private constructor(
             }
         }
         if (!inDispatcher) {
-            inDispatcher = true
+            // 先に印を立てると、列を伸ばせずに投げたとき、列にいないのに二度と入れない台になる（#1327）
             scheduler.dispatcher.add(this)
+            inDispatcher = true
         }
     }
 
     /**
-     * 燃料待ちを起こす（燃料があるか、燃料を計測しないプロセスで、一時停止でなければ）。カーネルロックの中で呼ぶ。
+     * 燃料待ちを起こす（燃料があるか、燃料を計測しないプロセスで、マシンが止められていなければ）。カーネルロックの中で呼ぶ。
      * 起こすだけで燃料は渡さない（渡すのは、起こされたプロセスが CPU を取るとき）。起こした数を返す。
      *
      * 起こす順は、燃料待ちの列の順（入った順。ただし、スライスを使い切った直後に並んだ待ち手は、CPU の待ち行列にいたプロセスの後ろ。
@@ -3151,15 +3204,30 @@ public class Machine private constructor(
      * 列に残し、スレッドが外れたら（[fuelWaiterThreadDetachedLocked]）続きを起こす（その tick の燃料が残っていれば。尽きていれば列の前に残り、次の tick に先に起こされる）。止めずに起こすと、その待ち手が CPU の待ち行列に
      * 入るのはスレッドが外れてから（[ProcessRuntime.pendingSchedule]）になり、列で後ろにいる待ち手（スライスを使い切った側）に先を越されて、
      * tick の境目の順がスレッドの外れ方でぶれ、同じ側が続けて得をした
+     *
+     * 燃料待ちの列から外すのは、CPU の待ち行列へ入れ終えてから（#1327）。途中で投げても（ヒープ不足など）待ち手は列に残り、
+     * 次に起こすときにやり直す。入れ終えた印は [ProcessRuntime.fuelReady] で、印の立った待ち手は起こし直さずに外す（二重に動かさない）
+     *
+     * 投げない（#1327）。呼び手はディスパッチャーのほかに、燃料を返したプロセス、step のスレッドの後始末（[fuelWaiterThreadDetachedLocked]）、
+     * quiesce の解除で、例外が届くと、返した側のプロセスが落ちる・スレッドの登録が残る・ディスパッチャーへの知らせが飛ぶ。受け止めて記録し
+     * （`Dispatcher.noteFailure`）、残った待ち手はディスパッチャーが次の tick にやり直す。投げた回は 0 を返す
      */
-    internal fun wakeFuelWaitersLocked(): Int {
-        if (fuelWaiters.isEmpty() || scheduler.isPausedFor(this)) return 0
+    internal fun wakeFuelWaitersLocked(): Int = try {
+        wakeEachFuelWaiterLocked()
+    } catch (t: Throwable) {
+        scheduler.dispatcher.noteFailure(t)
+        0
+    }
+
+    /** [wakeFuelWaitersLocked] の中身。途中で投げうる */
+    private fun wakeEachFuelWaiterLocked(): Int {
+        if (fuelWaiters.isEmpty() || isQuiesced) return 0
         val hasFuel = fuelAccount.estimate(scheduler.now) > 0
         var woken = 0
         fuelWakeBlockedBy = null
         for (rt in fuelWaiters.toList()) {
-            if (rt.process.state.isTerminal) {
-                fuelWaiters.remove(rt)
+            if (rt.process.state.isTerminal || rt.fuelReady) {
+                leaveFuelWaitLocked(rt)
                 continue
             }
             if (!hasFuel && !rt.process.unmetered) {
@@ -3184,12 +3252,8 @@ public class Machine private constructor(
                 fuelWakeBlocks++
                 break
             }
-            fuelWaiters.remove(rt)
-            rt.fuelWaitBehindCpu = false
-            rt.fuelQueuedYield = false
-            woken++
+            scheduler.hooks.duringFuelWake?.invoke(this, rt.pid, false)
             if (rt.fuelWaitThreadless) {
-                rt.fuelWaitThreadless = false
                 scheduleThreadlessLocked(rt)
             } else {
                 // 起き上がりを待たずに、列の順で CPU の待ち行列の位置を取る（#742、#737）。スレッドは acquireCpu で受け取る。
@@ -3197,11 +3261,22 @@ public class Machine private constructor(
                 // 取り消す者がいなくなって CPU が終わったプロセスのものになったままになる。止める印の書き込みもここもカーネルロックの中なので、
                 // 印を見て予約しなければ、止められた後の予約は起こらない（印の前の予約は、割り込まれた側の cancelReservation が外す）
                 if (!rt.killed) cpu.reserve(rt)
-                rt.fuelReady = true
                 rt.fuelCondition.signalAll()
             }
+            rt.fuelReady = true
+            scheduler.hooks.duringFuelWake?.invoke(this, rt.pid, true)
+            leaveFuelWaitLocked(rt)
+            woken++
         }
         return woken
+    }
+
+    /** 燃料待ちの列から外し、列にいる間の印を下ろす。カーネルロックの中で呼ぶ */
+    private fun leaveFuelWaitLocked(rt: ProcessRuntime) {
+        rt.fuelWaitThreadless = false
+        rt.fuelWaitBehindCpu = false
+        rt.fuelQueuedYield = false
+        fuelWaiters.remove(rt)
     }
 
     /**
@@ -3251,17 +3326,15 @@ public class Machine private constructor(
         wakeFuelWaitersLocked()
     }
 
-    /** ディスパッチャーから: 燃料待ちを起こし、（起こした数, まだ残っているか）を返す */
-    internal fun dispatchFuelWaiters(): Pair<Int, Boolean> {
-        lock.lock()
-        try {
-            val woken = wakeFuelWaitersLocked()
-            val remaining = fuelWaiters.isNotEmpty()
-            if (!remaining) inDispatcher = false
-            return woken to remaining
-        } finally {
-            lock.unlock()
-        }
+    /**
+     * ディスパッチャーから: 燃料待ちを起こし、まだ残っているか（ディスパッチャーの列に残すか）を返す。
+     * 投げたら [inDispatcher] は立ったままで、ディスパッチャーも列に残す。印を下ろした後には、投げうること（確保など）をしない（#1327）
+     */
+    internal fun dispatchFuelWaiters(): Boolean = lock.withLockValue {
+        scheduler.dispatcher.woken.addAndGet(wakeFuelWaitersLocked().toLong())
+        val remaining = fuelWaiters.isNotEmpty()
+        if (!remaining) inDispatcher = false
+        remaining
     }
 
     /** この台が今取っている、スレッドを持つ待ちの枠の数（#1266）。カーネルロックの中で読み書きする */
@@ -3390,7 +3463,17 @@ public class Machine private constructor(
      * [BootVolumeOpener.forDisks]（開くたびに今の表を読む）
      */
     internal fun openerForCurrentDisks(): BootVolumeOpener =
-        scheduler.hooks.bootVolumes ?: BootVolumeOpener.forDisks(DiskResolver { inserted[it]?.disk }, hostFiles)
+        scheduler.hooks.bootVolumes
+            ?: BootVolumeOpener.forDisks(DiskResolver { inserted[it]?.disk }, hostFiles, scheduler.config.diskSpace, ::noteDiskFolderMissing)
+
+    /**
+     * あるはずのディスクのフォルダがなく、空で作ったことを知らせる（#1319。カーネルロックの外）。起動の途中ならコンソールにも出す。
+     * コンソールはプレイヤーが見るので、ホストの絶対パスは WARN だけに書く
+     */
+    private fun noteDiskFolderMissing(diskId: String, directory: Path) {
+        LOG.log(System.Logger.Level.WARNING, "マシン $id のディスク $diskId のフォルダがないので、空で作った: ${directory.toAbsolutePath()}")
+        if (isBooting) writeConsoleLine("kibi: disk folder was missing, created empty: disks/$diskId")
+    }
 
     /**
      * [diskId] を予約する（カーネルロックの中）。[insertion] があれば、それがまだ今の表にあって抜かれていないことを確かめる。
@@ -4128,6 +4211,19 @@ public class Machine private constructor(
         for (entry in kernel.mounts.entries.sortedByDescending { it.point.depth }) vfs.unmount(entry.id)
     }
 
+    /** コンソールに出した、保存を断られた理由（[noteSaveRefused]。メインスレッドだけが触る） */
+    private var notedRefusal: SaveRefusal? = null
+
+    /**
+     * この台の保存が、総量か空きの上限で断られた（#1285。メインスレッド）。離れるときに前の世代へ戻りうるので、断られ始めたときに 1 回だけ、
+     * 理由をコンソールに書く（周期ごとには書かない）。保存できたら `null` で呼ぶ（次に断られたとき、また書く）
+     */
+    public fun noteSaveRefused(refusal: SaveRefusal?) {
+        if (refusal == notedRefusal) return
+        notedRefusal = refusal
+        if (refusal != null) writeConsoleLine(refusal.consoleNotice)
+    }
+
     /** カーネルのメッセージを1行、コンソールに書く（改行を足す） */
     internal fun writeConsoleLine(line: String) {
         writeConsole((line + "\n").toByteArray(Charsets.UTF_8))
@@ -4741,6 +4837,15 @@ internal object MachineLimits {
 
     /** 実行ファイルの大きさの上限（バイト。仮の値。確定は #251） */
     internal const val MAX_EXECUTABLE_BYTES: Int = ModuleLimits.DEFAULT_MAX_BYTES
+
+    /**
+     * 1 台の、生きているプロセスのモジュール（元のバイト列。中身の重複を除く。同梱は 0）の合計の上限（バイト。#1285。仮の値。確定は #251）。
+     * 1 回の保存で書くモジュールの量になる
+     */
+    internal const val MAX_LIVE_MODULE_BYTES: Long = 32L * 1024 * 1024
+
+    /** 1 台で開いているファイルのパスの重さ（[OpenFile.pathCost]）の合計の上限（バイト。#1396。仮の値。確定は #251） */
+    internal const val OPEN_PATH_BYTES: Long = 8L * 1024 * 1024
 
     /** コンソールの TTY の入力の上限（読める入力＋編集中の行。仮の値。確定は #251） */
     internal const val CONSOLE_INPUT_BYTES: Int = 4 * 1024

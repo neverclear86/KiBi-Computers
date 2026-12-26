@@ -4,7 +4,7 @@ package pro.ikili.kibicomputers.core.runtime
  * ホスト関数 1 回の費用の宣言（#1268）。登録に必ず要り、省ける形は置かない。
  *
  * 基本料金（[HostFuel.CALL]）は、どの作り方でも入る（テスト専用の [exactForTest] を除く）。引数だけで決まらない量（iovec の合計・
- * ファイルの大きさ・件数）は、関数の本体が [HostWork] に足す。今の決まりは `docs/design/stage1-basic-os.md` の 3.8
+ * ファイルの大きさ・件数）は、関数の本体が [HostWork] に足す。今の決まりは `docs/design/resources.md`
  */
 internal class HostCost private constructor(private val base: Long, private val extra: (LongArray) -> Long) {
     /** core の引数 [args] で呼んだときの燃料（基本料金を含む） */
@@ -60,7 +60,8 @@ internal object HostFuel {
 
 /**
  * ホスト関数の途中で足した、まだ払っていない燃料（#1268）。関数の本体は、ループと確保の前に、頼まれた量を [add] で足すだけにする。
- * 払うのはカーネルの包みの出口の 1 か所（`ProcessRunner.payHostWork`）なので、終わり・`AGAIN`・エラー・トラップ・巻き戻しでも払われる。
+ * コンポーネントの lift・lower の分も、`LinkEnv.addWork` からここに足す（#1371）。
+ * 払うのはカーネルの包みの出口（`ProcessRunner.payingHostWork`）だけなので、終わり・`AGAIN`・エラー・トラップ・巻き戻しでも払われる。
  *
  * プロセスのスレッドだけが触る（ロックを取らない）。待ち点ではいつも 0 なので、保存しない
  */

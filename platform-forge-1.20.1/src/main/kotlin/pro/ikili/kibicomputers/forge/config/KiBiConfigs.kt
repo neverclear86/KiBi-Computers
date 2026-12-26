@@ -21,6 +21,7 @@ import pro.ikili.kibicomputers.core.config.KiBiConfig
 import pro.ikili.kibicomputers.core.config.LongEntry
 import pro.ikili.kibicomputers.core.display.ScreenSyncTraffic
 import pro.ikili.kibicomputers.core.kernel.SchedulerConfig
+import pro.ikili.kibicomputers.core.persist.MachineSaveConfig
 import pro.ikili.kibicomputers.core.persist.ModuleStore
 import java.util.EnumMap
 import java.util.IdentityHashMap
@@ -53,6 +54,9 @@ object KiBiConfigs {
     /** サーバーの設定の今の値からスケジューラの設定を作る。[OWNER_GROUPS] を渡す（#897）。#224 のスケジューラの組み立てはこれを使う */
     fun schedulerConfig(moduleStore: ModuleStore): SchedulerConfig =
         KiBiConfig.schedulerConfig(server, moduleStore, OWNER_GROUPS)
+
+    /** サーバーの設定の今の値から待機点保存の設定を作る。[OWNER_GROUPS] を渡す（#1285）。#224 の保存の組み立てはこれを使う */
+    fun machineSaveConfig(): MachineSaveConfig = KiBiConfig.machineSaveConfig(server, OWNER_GROUPS)
 
     /** サーバーの設定の今の値から画面の同期の送信量の勘定を作る。[OWNER_GROUPS] を渡す（#897）。#224 の画面の組み立てはこれを使う */
     fun <P : Any> screenSyncTraffic(): ScreenSyncTraffic<P> = KiBiConfig.screenSyncTraffic(server, OWNER_GROUPS)

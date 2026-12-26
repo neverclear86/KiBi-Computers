@@ -1,5 +1,6 @@
 package pro.ikili.kibicomputers.neoforge.gametest
 
+import com.mojang.logging.LogUtils
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
 import net.minecraft.gametest.framework.GameTest
@@ -33,11 +34,16 @@ import pro.ikili.kibicomputers.core.input.KeyboardEventCodec
 import pro.ikili.kibicomputers.core.kernel.Machine
 import pro.ikili.kibicomputers.core.kernel.MachineConfig
 import pro.ikili.kibicomputers.core.kernel.MachineState
+import pro.ikili.kibicomputers.core.persist.CaptureAttempt
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import pro.ikili.kibicomputers.core.persist.ClaimResult
 import pro.ikili.kibicomputers.core.persist.ColdBootCause
 import pro.ikili.kibicomputers.core.persist.MachineIdentity
+import pro.ikili.kibicomputers.core.persist.MachineResidences
+import pro.ikili.kibicomputers.core.persist.PendingSave
 import pro.ikili.kibicomputers.core.persist.RestoreOutcome
+import pro.ikili.kibicomputers.core.persist.SaveReadiness
+import pro.ikili.kibicomputers.core.persist.SaveRefusal
 import pro.ikili.kibicomputers.neoforge.computer.CaseBlockEntity
 import pro.ikili.kibicomputers.neoforge.display.ScreenBlock
 import pro.ikili.kibicomputers.neoforge.display.ScreenBlockEntity
@@ -46,6 +52,7 @@ import pro.ikili.kibicomputers.neoforge.machine.MachineKey
 import pro.ikili.kibicomputers.neoforge.machine.ServerMachines
 import pro.ikili.kibicomputers.neoforge.machine.WorldMachineSaves
 import pro.ikili.kibicomputers.neoforge.registry.KiBiBlocks
+import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -183,6 +190,126 @@ object MachineRestoreGameTests {
             helper.assertTrue(text.any { it == "restored-ok" }, "the restored shell should answer: $text")
         }.thenExecute {
             copy!!.pressPowerButton()
+            helper.setBlock(CASE, Blocks.AIR)
+        }.thenSucceed()
+    }
+
+    /** 画面の文字を、行をつなげて読む（折り返した長い行を 1 つの文字列で探す） */
+    private fun screenText(be: CaseBlockEntity): String {
+        val text = be.wiring.connectedScreen?.text ?: return ""
+        return buildString { for (y in 0 until text.height) for (x in 0 until text.width) appendCodePoint(text.getCodePoint(x, y)) }
+    }
+
+    /** 持ち主ごとの総量の上限を 1 バイトにして [block] を行う（一度でも書いた持ち主は断られる）。前後で書き込みのスレッドを空にする */
+    private fun <T> overOwnerLimit(block: () -> T): T {
+        val store = checkNotNull(WorldMachineSaves.current)
+        val original = store.maxSavedBytesPerOwner
+        ServerMachines.drainSaves()
+        store.maxSavedBytesPerOwner = 1
+        try {
+            val result = block()
+            ServerMachines.drainSaves()
+            return result
+        } finally {
+            store.maxSavedBytesPerOwner = original
+        }
+    }
+
+    /** [block] の間にこのスレッドが書いたログの「レベル ロガー名」。数えられていることを確かめる 1 行も、始めに書く */
+    private fun loggedOnThisThread(block: () -> Unit): List<String> {
+        val counter = MainThreadLogCounter(Thread.currentThread().name)
+        counter.start()
+        try {
+            counter.begin()
+            LogUtils.getLogger().info("Counting the log lines of this thread")
+            block()
+            return counter.end().map { it.first }
+        } finally {
+            counter.stop()
+        }
+    }
+
+    /**
+     * 持ち主の総量の上限で断られる台（#1285）: 自動保存は写さずに、理由をコンソールに出す。書けた後のアンロードでは、予約の世代を
+     * NBT に載せた後に書き込みのスレッドが断る。断りの完了は warn を出さずに理由をコンソールに出し、断った世代を指す NBT からは
+     * 前の世代に戻る。上限は置き場の全部の台に当たるので、別のバッチにし、変えた上限は同じ tick の中で戻す
+     */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = BOOT_TIMEOUT_TICKS, batch = "refused_save")
+    fun refusedSavesTellTheConsoleAndKeepThePreviousGeneration(helper: GameTestHelper) {
+        val first = placeComputer(helper)
+        val initial = ReadySave()
+        val saved = ReadySave()
+        var pending: PendingSave? = null
+        var refusedTag: CompoundTag? = null
+        var logged = emptyList<String>()
+        var copy: CaseBlockEntity? = null
+        fun notices(): Int = screenText(first).split(SaveRefusal.OWNER_LIMIT.consoleNotice).size - 1
+        helper.startSequence().thenWaitUntil { assertPrompt(helper, first) }.thenWaitUntil {
+            saveWhenReady(helper, first, initial)
+        }.thenExecute {
+            initial.take(helper)
+            val before = first.identity
+            val attempt = overOwnerLimit { first.captureAndSubmitAttempt(CapturePolicy.SKIP_IF_TRANSIENT) }
+            helper.assertTrue(attempt == CaptureAttempt.Declined, "the autosave should not capture: $attempt")
+            helper.assertTrue(first.pendingSave == null && first.identity == before, "nothing should be reserved: ${first.pendingSave}")
+        }.thenWaitUntil {
+            helper.assertTrue(notices() == 1, "the autosave should tell the console: ${screenText(first)}")
+        }.thenWaitUntil {
+            // 書けた保存の後は、次に断られたときにまた知らせる
+            saveWhenReady(helper, first, saved)
+        }.thenWaitUntil {
+            if (refusedTag != null) return@thenWaitUntil
+            first.computer.prepareUnload()
+            try {
+                val readiness = first.computer.saveReadiness()
+                helper.assertTrue(readiness == SaveReadiness.READY, "the machine should be at a wait point but was $readiness")
+                overOwnerLimit {
+                    logged = loggedOnThisThread {
+                        // アンロードの手順の順: 取り出して予約し、書き終わりを待たずに NBT に載せる
+                        pending = first.captureAndSubmit(CapturePolicy.KILL_TRANSIENT)
+                        first.adoptPendingSave()
+                        refusedTag = first.saveWithFullMetadata(helper.level.registryAccess())
+                        ServerMachines.drainSaves()
+                    }
+                }
+            } finally {
+                first.computer.endQuiesce()
+            }
+        }.thenExecute {
+            saved.take(helper)
+            val previous = saved.identity!!
+            val refused = pending?.identity
+            helper.assertTrue(
+                refused != null && refused.id == previous.id && refused.generation == previous.generation + 1,
+                "the unload should reserve the next generation: $refused after $previous",
+            )
+            helper.assertTrue(
+                first.identity == refused && first.pendingSave == null,
+                "the case should keep the refused reservation: ${first.identity}, ${first.pendingSave}",
+            )
+            val store = WorldMachineSaves.current!!
+            helper.assertTrue(!Files.exists(store.generationFile(previous.id, refused!!.generation)), "the refused generation should not be written")
+            helper.assertTrue(Files.isRegularFile(store.generationFile(previous.id, previous.generation)), "the previous generation should be kept")
+            helper.assertTrue(logged.any { it.endsWith("MachineRestoreGameTests") }, "the log lines should be counted: $logged")
+            helper.assertTrue(
+                logged.none { it.startsWith("WARN ") && "CaseBlockEntity" in it },
+                "a refusal should not be warned as a failure: $logged",
+            )
+        }.thenWaitUntil {
+            helper.assertTrue(notices() == 2, "the refused completion should tell the console again: ${screenText(first)}")
+        }.thenExecute {
+            copy = reload(helper, refusedTag!!)
+        }.thenWaitUntil {
+            assertRestored(helper, copy!!)
+        }.thenExecute {
+            val be = copy!!
+            helper.assertTrue(
+                be.lastRestoreOutcome == RestoreOutcome.RESTORED && be.lastRestoreSource?.generation == pending!!.identity.generation,
+                "the NBT of the refused generation should restore the previous one: source=${be.lastRestoreSource}, " +
+                    "outcome=${be.lastRestoreOutcome}, claim=${be.lastClaim}, ${be.computer}",
+            )
+            be.pressPowerButton()
             helper.setBlock(CASE, Blocks.AIR)
         }.thenSucceed()
     }
@@ -653,6 +780,42 @@ object MachineRestoreGameTests {
             val text = lines(copy!!.wiring.connectedScreen!!.text)
             helper.assertTrue(text.any { it == "pending" }, "Enter after Esc should run the line: $text")
         }.thenExecute {
+            copy!!.pressPowerButton()
+            helper.setBlock(CASE, Blocks.AIR)
+        }.thenSucceed()
+    }
+
+    /**
+     * 電源を切って入れ直した後に、入れ直す前のチャンクの NBT（電源が入っていて、前の走りの世代を指す）を読み直すと、前の走りには戻らず、
+     * 戻せる世代がない冷えた起動になる（#1284。入れ直した直後にサーバーが落ち、チャンクが保存されていなかったのと同じ）
+     */
+    @JvmStatic
+    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = BOOT_TIMEOUT_TICKS)
+    fun powerCycledCaseDoesNotReturnToTheDiscardedRun(helper: GameTestHelper) {
+        val first = placeComputer(helper)
+        var copy: CaseBlockEntity? = null
+        val save = ReadySave()
+        helper.startSequence().thenWaitUntil { assertPrompt(helper, first) }.thenExecute {
+            typeLine(helper, helper.getBlockEntity(KEYBOARD), "echo old-run > /tmp/m1284; cat /tmp/m1284")
+        }.thenWaitUntil { assertScreenShows(helper, first, "old-run") }.thenWaitUntil {
+            saveWhenReady(helper, first, save)
+        }.thenExecute {
+            val tag = save.take(helper)
+            helper.assertTrue(tag.getBoolean(CaseBlockEntity.POWERED_ON_TAG), "a running case should save PoweredOn: $tag")
+            helper.assertTrue(first.pressPowerButton() == ComputerStatus.OFF, "the case should turn off: ${first.computer}")
+            helper.assertTrue(first.pressPowerButton() == ComputerStatus.RUNNING, "the case should turn on again: ${first.computer}")
+            copy = reload(helper, tag)
+        }.thenWaitUntil {
+            helper.assertTrue(copy!!.lastRestoreOutcome != null, "the restore should finish: ${copy!!.computer}")
+        }.thenExecute {
+            val be = copy!!
+            helper.assertTrue(
+                be.lastRestoreOutcome == RestoreOutcome.COLD_BOOT && be.lastColdBootCause == ColdBootCause.NO_GENERATION,
+                "the discarded run should be gone but was ${be.lastRestoreOutcome} (${be.lastColdBootCause}), source=${be.lastRestoreSource}",
+            )
+        }.thenWaitUntil { assertPrompt(helper, copy!!) }.thenExecute {
+            typeLine(helper, helper.getBlockEntity(KEYBOARD), "cat /tmp/m1284 || echo $NO_MARKER")
+        }.thenWaitUntil { assertScreenShows(helper, copy!!, NO_MARKER) }.thenExecute {
             copy!!.pressPowerButton()
             helper.setBlock(CASE, Blocks.AIR)
         }.thenSucceed()
@@ -1203,8 +1366,8 @@ object MachineRestoreGameTests {
     }
 
     /**
-     * 復元の数え口（#708）: [ServerMachines.recordRestoreStart]・[ServerMachines.countRestoreFinished] が、結果ごとに決まった口だけを1つずつ増やす。
-     * 1回の tick の中で前後を比べるので、並行するほかのテストの復元は混ざらない。終わりの側は、ログを出す [ServerMachines.recordRestoreFinished]
+     * 復元の数え口（#708）: [ServerMachines.Stats.recordRestoreStart]・[ServerMachines.Stats.recordRestoreFinished] が、結果ごとに決まった口だけを1つずつ増やす。
+     * 1回の tick の中で前後を比べるので、並行するほかのテストの復元は混ざらない。終わりの側は、ログを出す [MachineResidences.recordRestoreFinished]
      * ではなく数えるだけの口を呼ぶ（作り物の冷えた起動をログに出さず、「起動ごとに1回の要約」（#88）も使い切らない。ログの出し方は core の
      * `ColdBootLogTest` が受け持つ）
      */
@@ -1217,32 +1380,32 @@ object MachineRestoreGameTests {
         }
 
         var before = RestoreStats.now()
-        ServerMachines.recordRestoreStart(fromSave = true)
+        ServerMachines.Stats.recordRestoreStart(fromSave = true)
         expect("from save", before, before.copy(fromSave = before.fromSave + 1))
 
         before = RestoreStats.now()
-        ServerMachines.recordRestoreStart(fromSave = false)
+        ServerMachines.Stats.recordRestoreStart(fromSave = false)
         expect("cold start", before, before.copy(coldStarts = before.coldStarts + 1))
 
         before = RestoreStats.now()
-        ServerMachines.countRestoreFinished(RestoreOutcome.RESTORED, null)
+        ServerMachines.Stats.recordRestoreFinished(RestoreOutcome.RESTORED, null)
         expect("restored", before, before.copy(restored = before.restored + 1))
 
         before = RestoreStats.now()
-        ServerMachines.countRestoreFinished(RestoreOutcome.COLD_BOOT, ColdBootCause.RESTORE_FAILED)
+        ServerMachines.Stats.recordRestoreFinished(RestoreOutcome.COLD_BOOT, ColdBootCause.RESTORE_FAILED)
         expect("fallback", before, before.copy(fallbacks = before.fallbacks + 1))
 
         // 保存元のない冷えた起動の理由も同じ口に入る（#1221）
         before = RestoreStats.now()
-        ServerMachines.countRestoreFinished(RestoreOutcome.COLD_BOOT, ColdBootCause.NO_IDENTITY)
+        ServerMachines.Stats.recordRestoreFinished(RestoreOutcome.COLD_BOOT, ColdBootCause.NO_IDENTITY)
         expect("no identity", before, before.copy(fallbacks = before.fallbacks + 1))
 
         before = RestoreStats.now()
-        ServerMachines.countRestoreFinished(RestoreOutcome.COLD_BOOT, ColdBootCause.MOD_VERSION)
+        ServerMachines.Stats.recordRestoreFinished(RestoreOutcome.COLD_BOOT, ColdBootCause.MOD_VERSION)
         expect("version mismatch", before, before.copy(fallbacks = before.fallbacks + 1, versionMismatches = before.versionMismatches + 1))
 
         before = RestoreStats.now()
-        ServerMachines.countRestoreFinished(RestoreOutcome.CANCELLED, null)
+        ServerMachines.Stats.recordRestoreFinished(RestoreOutcome.CANCELLED, null)
         expect("cancelled", before, before)
         helper.succeed()
     }

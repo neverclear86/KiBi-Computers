@@ -50,6 +50,12 @@ pub fn close(fd: Fd) Error!void {
     try errno.check(wasi.fd_close(fd));
 }
 
+/// 書いた中身を、ホストのディスクまで書き出す（fsync）。ディスク以外（`/tmp` など）では何もせず成功する。重い（燃料も多く引かれる）ので、
+/// 失えないファイルを書き終えたときにだけ、書いた fd を閉じる前に呼ぶ
+pub fn sync(fd: Fd) Error!void {
+    try errno.check(wasi.fd_sync(fd));
+}
+
 pub const Whence = enum(u8) { set = wasi.WHENCE_SET, cur = wasi.WHENCE_CUR, end = wasi.WHENCE_END };
 
 /// 位置を動かす。動かした後の位置

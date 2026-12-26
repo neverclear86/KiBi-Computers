@@ -38,9 +38,6 @@ internal class GuestLogLimiter(
         /** 燃料切れを待ち点にできないプログラムを読み込んだ。どのプログラムかを知らせるので、1台で [FUEL_YIELD_PROGRAMS] 個まで出す */
         FUEL_YIELD_REJECTED("燃料切れを待ち点にできないプログラム", System.Logger.Level.INFO, FUEL_YIELD_PROGRAMS),
 
-        /** 実行ファイルをモジュールの置き場に書けない */
-        MODULE_STORE("モジュールの置き場への書き込みの失敗", System.Logger.Level.WARNING),
-
         /** プロセスのスレッドが、カーネルのロックか待ち手を残した */
         LOCK_LEAK("カーネルのロックの取り残し", System.Logger.Level.ERROR),
 

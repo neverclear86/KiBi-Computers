@@ -88,6 +88,9 @@ class KernelStateRoundTripTest {
     @TempDir
     lateinit var dir: Path
 
+    /** スケジューラと保存の置き場で共有する、モジュールの置き場（#1285） */
+    private val modules = MemoryModuleStore()
+
     @Test
     fun `保存の対象の全フィールドと全種類のカーネルオブジェクトが、2通り以上の値で往復する`() = timeout(Duration.ofSeconds(180)) {
         val coverage = StateCoverage()
@@ -116,8 +119,8 @@ class KernelStateRoundTripTest {
         val environment = MachineEnvironment.builder().clock(clock).build()
         val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
         val states = SavedStateComparison(coverage)
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             h.scheduler.hooks.bootVolumes = BootVolumeOpener { id -> if (id == "root") BootVolume(TestMemoryFileSystem(), readOnly = false) else null }
             for (full in listOf(false, true)) {
                 val m = h.machine(fuelPerTick = FUEL, environment = environment)

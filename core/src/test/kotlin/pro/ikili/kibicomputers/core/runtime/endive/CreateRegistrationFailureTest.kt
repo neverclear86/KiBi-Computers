@@ -23,6 +23,7 @@ import run.endive.wasm.types.ValType
 class CreateRegistrationFailureTest {
     /** 本物（ProcessMemory）と同じく、返せるのは正のバイト数だけ。返しすぎは `check` で落ちる */
     private class Budget : WasmTableBudget {
+        override val instanceOverheadBytes = java.util.concurrent.atomic.AtomicLong()
         var used = 0L
 
         override fun tryReserveBytes(bytes: Long): Boolean = tryReserveBytes(bytes, 0)
