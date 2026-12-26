@@ -508,10 +508,7 @@ fn trimBlanks(s: []const u8) []const u8 {
 }
 
 /// [path]（絶対パス）を引数 [argv] で動かし、終わるまで待つ。WASM でないファイル（`NOEXEC`）は [interpreterFor] のプログラムに渡す。
-/// 自分が TTY の前景なら、待つ間は子を前景にする（Ctrl+C が子に届く）。終わったら自分に戻す。
-/// TTY は標準入力・標準エラー・標準出力の順に、最初に TTY だったものを見る（`seq 3 | xargs sleep 9` のように
-/// 標準入力がパイプでも、シェルが前景にした自分の子に Ctrl+C を届けるため。#482）。
-/// 前景にした子が Ctrl+C・Ctrl+\ で止まったときは、自分も同じシグナルで止まる。
+/// 子は自分と同じプロセスグループに入るので、Ctrl+C・Ctrl+\ は自分にも子にも届く（`seq 3 | xargs sleep 9` も。#482・#1277）。
 /// 子が終わったら（正常・異常・殺された）、起こす前の端末のモードに戻す（[saveTtyMode]。#1184）
 pub fn run(path: []const u8, argv: []const []const u8, options: process.SpawnOptions) Error!process.ExitStatus {
     const saved = saveTtyMode();
@@ -533,23 +530,7 @@ pub fn run(path: []const u8, argv: []const []const u8, options: process.SpawnOpt
         break :blk try process.spawn(interp.path, list[0 .. lead + rest.len], options);
     };
     defer child.release();
-    const me = process.selfPid();
-    const term = ttyFd();
-    const fg = if (term) |fd| (tty.getForeground(fd) catch 0) == me else false;
-    if (!fg) return child.wait();
-    tty.setForeground(term.?, child.pid()) catch {};
-    const s = child.wait() catch |e| {
-        tty.setForeground(term.?, me) catch {};
-        return e;
-    };
-    tty.setForeground(term.?, me) catch {};
-    // 前景の子が Ctrl+C・Ctrl+\ で止まったら、自分も同じシグナルで止まる（Unix で同じプロセスグループにいるのと同じ。
-    // シェルはこれを見て、パイプラインの残りも止める）。無視しているなら戻る
-    switch (s) {
-        .killed => |sig| if (sig) |x| if (x == .interrupt or x == .quit) process.killPid(me, x) catch {},
-        else => {},
-    }
-    return s;
+    return child.wait();
 }
 
 /// 標準入力・標準エラー・標準出力のうち、最初に TTY だったもの（なければ null）
@@ -566,8 +547,7 @@ pub const SavedTty = struct { fd: io.Fd, mode: tty.Mode, fg: u32 };
 
 /// 子を起こす前に、端末のモードと前景を覚える（標準入力・標準エラー・標準出力のどれも TTY でなければ null）。
 /// 起こしてから覚えると、子がもう変えた後のモードを覚えかねないので、起こす前に呼ぶ。
-/// 前景が自分でなくても覚える。前景を持たない前面のスクリプト（`./s.sh | tee log` の途中の段。対話型の sh は動いている
-/// 最後の段にしか前景を渡さない）でも、raw にした子が殺されたら戻すため（#1184 のレビュー）
+/// 前景が自分の pid でなくても覚える。前面のスクリプト（`./s.sh | tee log`）は、先頭の段のグループに入って動くため（#1277）
 pub fn saveTtyMode() ?SavedTty {
     const fd = ttyFd() orelse return null;
     const mode = tty.getMode(fd) catch return null;

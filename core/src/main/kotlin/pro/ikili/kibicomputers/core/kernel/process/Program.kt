@@ -330,6 +330,24 @@ internal class Program private constructor(
     }
 }
 
+/** 子を入れるプロセスグループ（#1277。`kibi:process` の `spawn-group`） */
+internal sealed interface SpawnGroup {
+    /** 親と同じグループ（親がなければ、自分を先頭とする新しいグループ） */
+    data object Inherit : SpawnGroup
+
+    /** 子を先頭とする新しいグループ。前景は変えない */
+    data object NewGroup : SpawnGroup
+
+    /**
+     * 子を先頭とする新しいグループを作り、親の fd [fd] の TTY の前景にする（子を表に入れるのと同じカーネルロックの中なので、子が動き出す前に移る）。
+     * 開いていない fd は `BADF`、TTY でなければ `NOTTY`
+     */
+    data class NewForeground(val fd: Int) : SpawnGroup
+
+    /** グループ [group]。刈り取られていないプロセスが 1 つも入っていなければ `SRCH` */
+    data class Join(val group: Int) : SpawnGroup
+}
+
 /**
  * プロセスを作るときの指定（#45）。
  *
@@ -357,6 +375,8 @@ internal data class SpawnOptions(
      * fd が 3 未満・上限以上なら `BADF`
      */
     val fds: Map<Int, StdioSource> = emptyMap(),
+    /** 子を入れるプロセスグループ（#1277） */
+    val group: SpawnGroup = SpawnGroup.Inherit,
 ) {
     companion object {
         /** fd 3 に根 `/` を preopen として置く（WASI p1 のプログラムがパスで辿る起点。#71）。起動の手順が init に渡す */

@@ -5,16 +5,21 @@
 //   kibi-tty cooked   cooked のまま fd 0 を1回読み、読んだバイトを出す
 //   kibi-tty values   is-tty・get-mode・set-mode・get-size・get-foreground・set-foreground の値
 //   kibi-tty errors   bad-descriptor・no-tty・invalid と、mode の定義外のビット
+//   kibi-tty denied   poll（FD_READ）で待ち、前景を失ったら error を出す。続けて read・set-mode が断られるのを出す
+//   kibi-tty denied-read  read で待ち、前景を失ったら errno を出す
 //   kibi-tty resize   tty-resize のキューを poll で待ち、取り出したイベントと get-size を出す
+#include <errno.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <wasi/api.h>
 
 #include "kibi_events.h"
 #include "kibi_io.h"
+#include "kibi_process.h"
 
 // take の結果の場所を取る
 __attribute__((export_name("cabi_realloc")))
@@ -48,10 +53,10 @@ static int64_t get_foreground(uint32_t fd) {
     return r.is_err ? -1 - (int64_t)r.val.err : (int64_t)r.val.ok;
 }
 
-static int64_t set_foreground(uint32_t fd, uint32_t pid) {
+static int64_t set_foreground(uint32_t fd, uint32_t group) {
     kibi_result_unit_t r;
     memset(&r, 0xAA, sizeof r);
-    kibi_io_tty_set_foreground(fd, pid, &r);
+    kibi_io_tty_set_foreground(fd, group, &r);
     return r.is_err ? -1 - (int64_t)r.err : (r.err == 0 ? 0 : -1000);
 }
 
@@ -110,6 +115,7 @@ static int run_values(void) {
     print_size(0);
     printf("fg %lld %lld %lld\n", (long long)get_foreground(0), (long long)set_foreground(0, 5), (long long)get_foreground(2));
     printf("fg max %lld %lld\n", (long long)set_foreground(0, 0x7fffffffu), (long long)get_foreground(0));
+    printf("fg self %lld %d\n", (long long)set_foreground(0, kibi_process_self_pid()), get_foreground(2) == kibi_process_self_pid());
     printf("fg none %lld %lld\n", (long long)set_foreground(2, 0), (long long)get_foreground(0));
     return 0;
 }
@@ -127,6 +133,26 @@ static int run_errors(void) {
     // 定義外の上位ビットは読まない
     printf("high %lld %lld %lld %lld\n", (long long)set_mode(0, (int32_t)0xffffffe0u), (long long)get_mode(0),
            (long long)set_mode(0, -1), (long long)get_mode(0));
+    return 0;
+}
+
+static int run_denied(int poll_first) {
+    if (poll_first) {
+        __wasi_subscription_t sub;
+        memset(&sub, 0, sizeof sub);
+        sub.userdata = 7;
+        sub.u.tag = __WASI_EVENTTYPE_FD_READ;
+        sub.u.u.fd_read.file_descriptor = 0;
+        __wasi_event_t ev;
+        __wasi_size_t n = 0;
+        __wasi_errno_t e = __wasi_poll_oneoff(&sub, &ev, 1, &n);
+        printf("poll %d %zu error %d\n", e, (size_t)n, ev.error);
+    }
+    uint8_t buf[16];
+    errno = 0;
+    ssize_t n = read(0, buf, sizeof buf);
+    printf("read %zd errno %d\n", n, errno);
+    printf("set-mode %lld mode %lld\n", (long long)set_mode(0, 0), (long long)get_mode(0));
     return 0;
 }
 
@@ -178,6 +204,8 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "cooked") == 0) return run_cooked();
     if (strcmp(mode, "values") == 0) return run_values();
     if (strcmp(mode, "errors") == 0) return run_errors();
+    if (strcmp(mode, "denied") == 0) return run_denied(1);
+    if (strcmp(mode, "denied-read") == 0) return run_denied(0);
     if (strcmp(mode, "resize") == 0) return run_resize();
     return 2;
 }

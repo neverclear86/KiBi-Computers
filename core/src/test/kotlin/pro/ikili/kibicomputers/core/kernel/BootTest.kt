@@ -508,7 +508,7 @@ class BootTest {
         for (signal in KillSignal.entries) {
             assertEquals(KillResult.NOT_PERMITTED, m.lock.withLockValue { m.killLocked(1, signal) })
         }
-        m.lock.withLockValue { m.consoleTtyLocked().foregroundPid = 1 }
+        m.lock.withLockValue { m.consoleTtyLocked().foregroundGroup = 1 }
         m.offerConsoleInput(byteArrayOf(0x03, 0x1C))
         tickFor(30)
         assertEquals(MachineState.RUNNING, m.state)

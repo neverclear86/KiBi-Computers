@@ -23,7 +23,11 @@ import pro.ikili.kibicomputers.core.device.PendingDeviceCall
 import pro.ikili.kibicomputers.api.device.DeviceMethods
 import pro.ikili.kibicomputers.core.kernel.Harness
 import pro.ikili.kibicomputers.core.kernel.Machine
+import pro.ikili.kibicomputers.core.kernel.Gate
 import pro.ikili.kibicomputers.core.kernel.TestDriver
+import pro.ikili.kibicomputers.core.kernel.emptyModule
+import pro.ikili.kibicomputers.core.kernel.gated
+import pro.ikili.kibicomputers.core.kernel.spawnTest
 import pro.ikili.kibicomputers.core.kernel.eventually
 import pro.ikili.kibicomputers.core.kernel.event.EventLimits
 import pro.ikili.kibicomputers.core.kernel.fd.FdTable
@@ -142,8 +146,8 @@ class KibiP2BehaviourTest {
         call("wasi:io/poll", "poll", CanonValue.Items(listOf(CanonValue.Handle((p as CanonValue.Handle).value))))
     }
 
-    private fun spawnOptions(fds: List<CanonValue> = emptyList()): CanonValue = CanonValue.Fields(
-        listOf(CanonValue.Items(emptyList()), CanonValue.NONE, CanonValue.NONE, CanonValue.Items(fds)),
+    private fun spawnOptions(fds: List<CanonValue> = emptyList(), group: CanonValue = CanonValue.Case(0, null)): CanonValue = CanonValue.Fields(
+        listOf(CanonValue.Items(emptyList()), CanonValue.NONE, CanonValue.NONE, CanonValue.Items(fds), group),
     )
 
     private fun fdAssign(fd: Int, parent: Int?): CanonValue = CanonValue.Fields(
@@ -151,6 +155,96 @@ class KibiP2BehaviourTest {
     )
 
     private fun handleAssign(fd: Int, kind: Int, v: CanonValue): CanonValue = CanonValue.Fields(listOf(CanonValue.I32(fd), CanonValue.Case(kind, v)))
+
+    @Test
+    fun `端末を待つ間に前景を失うと、pollableはそろい、blocking-readとreadはioで失敗し、set-modeは断られる`() = timeout(limit) {
+        Harness().use { h ->
+            val m = machine(h)
+            val other = m.spawnTest(h.program(emptyModule()), gated(Gate(m), kind = ProcessKind.WAIT_POINT))
+            fun foreground(group: Int) = m.lock.withLockValue { m.kernel.setForeground(m.consoleTtyLocked(), group, m.wakeSink) }
+            val failure = AtomicReference<Throwable>()
+            val stage = AtomicInteger()
+            val streams = "wasi:io/streams"
+            val driver = TestDriver(ProcessKind.BLOCKING) { ctx ->
+                try {
+                    // result<_, stream-error> の err(last-operation-failed)
+                    fun assertFailed(v: CanonValue?) {
+                        val c = v as CanonValue.Case
+                        assertEquals(1 to 0, c.index to (c.payload as CanonValue.Case).index, "$v")
+                    }
+                    foreground(ctx.pid)
+                    val input = ctx.call("wasi:cli/stdin", "get-stdin")!!
+                    val p = ctx.call(streams, "[method]input-stream.subscribe", input)!!
+                    assertEquals(CanonValue.Bool(false), ctx.call("wasi:io/poll", "[method]pollable.ready", p))
+                    stage.set(1)
+                    ctx.call("wasi:io/poll", "[method]pollable.block", p)
+                    assertFailed(ctx.call(streams, "[method]input-stream.read", input, CanonValue.I64(16)))
+                    assertEquals("not-permitted", errName(ctx.call("kibi:io/tty", "set-mode", CanonValue.I32(0), CanonValue.Flags(0))))
+                    foreground(ctx.pid)
+                    val again = ctx.call("wasi:cli/stdin", "get-stdin")!!
+                    stage.set(2)
+                    assertFailed(ctx.call(streams, "[method]input-stream.blocking-read", again, CanonValue.I64(16)))
+                } catch (t: Throwable) {
+                    failure.set(t)
+                }
+                StepResult.Exit(0)
+            }
+            val pid = m.spawn(empty, driver, SpawnOptions(), 0)
+            for (n in 1..2) {
+                eventually(60_000, "$n: 端末を待たない: ${failure.get()}") {
+                    h.scheduler.tick()
+                    m.stateOf(pid).isTerminal || (stage.get() == n && m.stateOf(pid) == ProcessState.WAITING_EVENT)
+                }
+                failure.get()?.let { throw it }
+                foreground(other)
+            }
+            eventually(60_000, "終わらない") {
+                h.scheduler.tick()
+                m.stateOf(pid).isTerminal
+            }
+            failure.get()?.let { throw it }
+            m.stop()
+        }
+    }
+
+    @Test
+    fun `spawnのgroup・new-group・kill-groupは、p1と同じ`() = timeout(limit) {
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            val m = machine(h)
+            write(m, "/bin/ok", RuntimeSelfCheck.RUN_COMMAND_COMPONENT)
+            scenario(h, m) { ctx ->
+                val process = "kibi:process/process"
+                fun case(index: Int, value: Int? = null) = CanonValue.Case(index, value?.let { CanonValue.I32(it) })
+                fun spawn(group: CanonValue) = ctx.call(process, "[static]process.spawn", CanonValue.str("/bin/ok"), spawnOptions(group = group))
+                assertEquals(CanonValue.I32(ctx.pid), ctx.call(process, "new-group"))
+                assertEquals("no-such-process", errName(spawn(case(3, 12345))))
+                assertEquals("no-such-process", errName(spawn(case(3, 0))))
+                assertEquals("bad-descriptor", errName(spawn(case(2, 200))))
+                // 標準入出力は閉じてある。fd 3 はディレクトリ
+                assertEquals("no-tty", errName(spawn(case(2, 3))))
+                val child = ok(spawn(case(1)))!!
+                val childPid = (ctx.call(process, "[method]process.pid", child) as CanonValue.I32).value
+                val groups = (ctx.call(process, "list-processes") as CanonValue.Items).items.associate {
+                    val f = (it as CanonValue.Fields).fields
+                    f[0] to f[4]
+                }
+                assertEquals(CanonValue.I32(childPid), groups[CanonValue.I32(childPid)])
+                assertEquals(CanonValue.I32(ctx.pid), groups[CanonValue.I32(ctx.pid)])
+                // 終わっていても（ゾンビ）成功
+                ok(ctx.call(process, "kill-group", CanonValue.I32(childPid), case(2)))
+                for (group in listOf(0, 12345, Int.MIN_VALUE)) {
+                    assertEquals("no-such-process", errName(ctx.call(process, "kill-group", CanonValue.I32(group), case(2))))
+                }
+                for (sig in 4..8) {
+                    assertEquals("not-supported", errName(ctx.call(process, "kill-group", CanonValue.I32(12345), case(sig))))
+                    assertEquals("not-supported", errName(ctx.call(process, "kill-pid", CanonValue.I32(12345), case(sig))))
+                    assertEquals("not-supported", errName(ctx.call(process, "[method]process.kill", child, case(sig))))
+                    assertEquals("not-supported", errName(ctx.call(process, "set-signal-ignored", case(sig), CanonValue.TRUE)))
+                }
+                ctx.drop(child)
+            }
+        }
+    }
 
     @Test
     fun `イベントキューとタイマー・pollableで待ち、子が残る親のdropはトラップ`() = timeout(limit) {

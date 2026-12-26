@@ -160,17 +160,17 @@ class WasiP1KibiDeviceRestoreTest {
 
     /**
      * invoke で待つマシンの保存データの節の形と版が、この機能の前と変わらない（#77 は保存形式を変えない。ADR 0077）:
-     * `KERNEL`（版 1）の後に、プロセス1つ分の `PROCESS_ABI`（版 1。pid・p1 の層・層の版 2）だけが並ぶ。
+     * `KERNEL`（版 2。1 からの変更は #1277）の後に、プロセス1つ分の `PROCESS_ABI`（版 1。pid・p1 の層・層の版 2）だけが並ぶ。
      * 待っている `pending-call` は、これまでの fd 表とオブジェクト表の形のまま `KERNEL` 節に入る
      */
     private fun assertSectionLayout(snapshot: MachineSnapshot) {
         // 版は保存済みのデータが読めるかどうかの境目なので、定数の名前ではなく数そのものを固定する
-        assertEquals(1, SnapshotSection.KERNEL_VERSION)
+        assertEquals(2, SnapshotSection.KERNEL_VERSION)
         assertEquals(1, SnapshotSection.PROCESS_ABI_VERSION)
         assertEquals(2, SnapshotSection.P1_LAYER_VERSION)
         val sections = snapshot.sections
         assertEquals(listOf(SnapshotSection.KERNEL, SnapshotSection.PROCESS_ABI), sections.map { it.kind }, sections.toString())
-        assertEquals(listOf(1, 1), sections.map { it.version }, sections.toString())
+        assertEquals(listOf(2, 1), sections.map { it.version }, sections.toString())
         val abi = ByteBuffer.wrap(sections[1].payload)
         assertEquals(1, abi.getInt(), "pid")
         assertEquals(SnapshotSection.ABI_LAYER_P1, abi.getShort().toInt() and 0xffff, "ABI 層")

@@ -1,5 +1,6 @@
 package pro.ikili.kibicomputers.core.kernel.wait
 
+import pro.ikili.kibicomputers.core.kernel.obj.KernelObject
 import pro.ikili.kibicomputers.core.kernel.obj.ObjectTable
 import java.util.concurrent.locks.Condition
 
@@ -91,12 +92,13 @@ internal class WaitSet private constructor(val keys: List<WaitKey>, val waiter: 
     private var registered = true
 
     /**
-     * そろっている key（オブジェクトが見つからない key を含む）。カーネルロックの中で呼ぶ。
+     * そろっている key（オブジェクトが見つからない key と、[refused] が「待っても断られる」とした key を含む）。カーネルロックの中で呼ぶ。
+     * プロセスの待ちは、端末の決まりを当てる `KernelState.readyKeys` を通す。
      * 起こされた後でも空のことがある（そのときは呼び出し側が [rearm] して待ち直す）。
      */
-    fun readyKeys(objects: ObjectTable): List<WaitKey> = keys.filter { key ->
+    inline fun readyKeys(objects: ObjectTable, refused: (WaitKey, KernelObject) -> Boolean): List<WaitKey> = keys.filter { key ->
         val obj = objects[key.objectId]
-        obj == null || obj.isReady(key.condition)
+        obj == null || obj.isReady(key.condition) || refused(key, obj)
     }
 
     /** 待ち直し: [Waiter] の印を下ろす（登録は残したまま）。カーネルロックの中で呼ぶ */

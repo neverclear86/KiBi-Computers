@@ -93,7 +93,8 @@ pub fn yield() void {
 // ---- kibi:process/process ----
 
 
-/// enum signal
+/// enum signal。この後に、番号だけ取ってあるもの（`hangup`・`stop`・`continue`・`user1`・`user2`）が続くが、送っても `NOTSUP` で、
+/// 終わり方にも出ないので、ここには足さない（ADR 1276）
 pub const Signal = enum(u8) {
     /// Ctrl+C
     interrupt = 0,
@@ -136,6 +137,18 @@ pub const FdAssign = extern struct {
     }
 };
 
+/// variant spawn-group: 子を入れるプロセスグループ（#1277）。どの失敗でも、子は作られない
+pub const SpawnGroup = union(enum(u8)) {
+    /// 親と同じグループ
+    inherit = 0,
+    /// 子を先頭とする新しいグループ（前景は変えない）
+    new_group = 1,
+    /// 子を先頭とする新しいグループを作り、この fd の端末の前景にする（子が動き出す前に移る）
+    new_foreground: u32 = 2,
+    /// この番号のグループ。刈り取られていない者が 1 つもいなければ `SRCH`
+    join: u32 = 3,
+};
+
 const ResultProcess = extern struct { is_err: u8, val: u32 };
 
 const raw = struct {
@@ -152,6 +165,8 @@ const raw = struct {
         cwd_len: u32,
         fds_ptr: [*]const FdAssign,
         fds_len: u32,
+        group: i32,
+        group_val: u32,
         ret: *ResultProcess,
     ) void;
     extern "kibi:process/process@0.1.0" fn @"[method]process.pid"(self: u32) u32;
@@ -159,6 +174,8 @@ const raw = struct {
     extern "kibi:process/process@0.1.0" fn @"[method]process.kill"(self: u32, sig: i32, ret: *io.ResultUnit) void;
     extern "kibi:process/process@0.1.0" fn @"[resource-drop]process"(self: u32) void;
     extern "kibi:process/process@0.1.0" fn @"kill-pid"(pid: u32, sig: i32, ret: *io.ResultUnit) void;
+    extern "kibi:process/process@0.1.0" fn @"kill-group"(group: u32, sig: i32, ret: *io.ResultUnit) void;
+    extern "kibi:process/process@0.1.0" fn @"new-group"() u32;
     extern "kibi:process/process@0.1.0" fn @"self-pid"() u32;
     extern "kibi:process/process@0.1.0" fn @"parent-pid"() u32;
     extern "kibi:process/process@0.1.0" fn @"set-signal-ignored"(sig: i32, ignored: i32, ret: *io.ResultUnit) void;
@@ -177,6 +194,8 @@ pub const SpawnOptions = struct {
     /// 根 `/` の preopen（fd 3。`fs.ROOT`）を子にも渡す（[fds] に fd 3 があればそちらを使う）。
     /// 標準 OS のプログラムはパスを fd 3 から開くので、普通は渡す
     inherit_root: bool = true,
+    /// 子を入れるプロセスグループ
+    group: SpawnGroup = .inherit,
 };
 
 /// [SpawnOptions.fds] の数の上限
@@ -272,6 +291,11 @@ pub fn spawn(path: []const u8, argv: []const []const u8, options: SpawnOptions) 
         @intCast(cwd.len),
         &fds,
         @intCast(nfds),
+        @intFromEnum(options.group),
+        switch (options.group) {
+            .inherit, .new_group => 0,
+            .new_foreground, .join => |v| v,
+        },
         &r,
     );
     if (r.is_err != 0) return io.kibiError(@truncate(r.val));
@@ -283,6 +307,18 @@ pub fn killPid(target: u32, sig: Signal) Error!void {
     var r: io.ResultUnit = undefined;
     raw.@"kill-pid"(target, @intFromEnum(sig), &r);
     try io.checkUnit(r);
+}
+
+/// グループ [group] の全員に、1 回でシグナルを送る（待たない。誰もいなければ `SRCH`。#1277）
+pub fn killGroup(group: u32, sig: Signal) Error!void {
+    var r: io.ResultUnit = undefined;
+    raw.@"kill-group"(group, @intFromEnum(sig), &r);
+    try io.checkUnit(r);
+}
+
+/// 自分を先頭とする新しいグループに移り、その番号（自分の pid）を返す。もう先頭なら何も変えない。端末の前景は変えない（#1277）
+pub fn newGroup() u32 {
+    return raw.@"new-group"();
 }
 
 /// 自分の pid
@@ -329,9 +365,9 @@ pub const RawExitStatus = extern struct {
 };
 
 /// enum の判別子（variant process-state）
-pub const ProcessStateTag = enum(u8) { starting = 0, running = 1, waiting = 2, finished = 3, _ };
+pub const ProcessStateTag = enum(u8) { starting = 0, running = 1, waiting = 2, finished = 3, stopped = 4, _ };
 
-/// record process-info（28 バイト、align 4。core/src/main/wasm/common/kibi_process.h と同じ）
+/// record process-info（32 バイト、align 4。core/src/main/wasm/common/kibi_process.h と同じ）
 pub const ProcessInfo = extern struct {
     pid: u32,
     parent_pid: u32,
@@ -342,6 +378,8 @@ pub const ProcessInfo = extern struct {
     },
     args_ptr: [*]const String,
     args_len: u32,
+    /// プロセスグループの番号
+    group: u32,
 
     /// argv の先頭から、個数 16・UTF-8 の合計 255 バイトまで（切ったことは分からない）
     pub fn args(self: *const ProcessInfo) []const String {
@@ -369,8 +407,8 @@ pub fn listProcesses() []const ProcessInfo {
 
 comptime {
     if (@sizeOf(RawExitStatus) != 8 or @alignOf(RawExitStatus) != 4 or @offsetOf(RawExitStatus, "val") != 4) @compileError("exit-status");
-    if (@sizeOf(ProcessInfo) != 28 or @alignOf(ProcessInfo) != 4) @compileError("process-info");
-    if (@offsetOf(ProcessInfo, "state") != 8 or @offsetOf(ProcessInfo, "args_ptr") != 20 or @offsetOf(ProcessInfo, "args_len") != 24) @compileError("process-info fields");
+    if (@sizeOf(ProcessInfo) != 32 or @alignOf(ProcessInfo) != 4) @compileError("process-info");
+    if (@offsetOf(ProcessInfo, "state") != 8 or @offsetOf(ProcessInfo, "args_ptr") != 20 or @offsetOf(ProcessInfo, "args_len") != 24 or @offsetOf(ProcessInfo, "group") != 28) @compileError("process-info fields");
     if (@sizeOf(List) != 8) @compileError("list<process-info>");
 }
 

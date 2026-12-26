@@ -76,7 +76,7 @@ internal object FdIo {
         val r = ctx.withKernelLock {
             val entry = resolve(ctx.kernel) ?: return@withKernelLock IoResult.Error(Errno.BADF)
             val f = openFileOf(ctx.kernel, entry, HandleRights.READ)
-            if (f == null) return@withKernelLock readEntryLocked(ctx.kernel, ctx.vfs, ctx.wakeSink, entry, dst, off, len)
+            if (f == null) return@withKernelLock readEntryLocked(ctx.kernel, ctx.vfs, ctx.wakeSink, ctx.pid, entry, dst, off, len)
             file = f
             null
         }
@@ -194,7 +194,8 @@ internal object FdIo {
      * - fd が開いていない、fd にその権利（[HandleRights]）がない: `BADF`
      * - パイプ（[ByteStream]、[PipeEnd]）: 読みは読めるバイト（`nbytes`）、書きは空き。相手側が閉じていれば `hangup`。
      *   向きの違うパイプの端は `BADF`
-     * - コンソール（[Tty]）: 読みは今読めるバイト、書きは出力の空き
+     * - コンソール（[Tty]）: 読みは今読めるバイト、書きは出力の空き。[pid] が前景グループの者でなく、前景が空でもなければ、読みは `IO`
+     *   （[KernelState.mayUseTerminal]。#1277。まだとすると、読めない入力を待ち続ける）
      * - ファイル・ディレクトリ（[OpenFile]）: 常にそろう（POSIX の `poll` と同じ）。ファイルの読みは残りのバイトの目安（I/O をしない [Vfs.sizeHintLocked]）、ほかは 0
      * - 子のハンドル（[ProcessObject]。#74、ADR 0074）: 読みは、子が終われば `nbytes` 0 でそろう。まだなら `(objectId, EXITED)` の key
      *   （`ProcessLifecycle.onFinishedLocked` が起こす key と同じ）。書きは待てない（`INVAL`。権利が `READ` だけなので、ふつうはその前に `BADF`）
@@ -206,14 +207,14 @@ internal object FdIo {
         val reading = condition == WaitCondition.READABLE
         val process = checkNotNull(kernel.processes[pid]) { "プロセス $pid がない" }
         val entry = process.handles[fd] ?: return FdReadiness.Error(Errno.BADF)
-        return pollEntryLocked(kernel, vfs, entry, condition)
+        return pollEntryLocked(kernel, vfs, pid, entry, condition)
     }
 
     /**
-     * [pollLocked] の中身。fd 表ではなく、解決済みの [entry] で判定する（p2 の pollable。#267）。ファイルの読みの残りの目安は
+     * [pollLocked] の中身。fd 表ではなく、解決済みの [entry] で判定する（p2 の pollable。#267）。[pid] は読み書きするプロセス。ファイルの読みの残りの目安は
      * [OpenFile.position] からのもの
      */
-    fun pollEntryLocked(kernel: KernelState, vfs: Vfs, entry: HandleEntry, condition: WaitCondition): FdReadiness {
+    fun pollEntryLocked(kernel: KernelState, vfs: Vfs, pid: Int, entry: HandleEntry, condition: WaitCondition): FdReadiness {
         require(condition == WaitCondition.READABLE || condition == WaitCondition.WRITABLE) { "fd で待てる条件ではない: $condition" }
         val reading = condition == WaitCondition.READABLE
         return try {
@@ -228,6 +229,7 @@ internal object FdIo {
                     else -> FdReadiness.Ready((obj.capacity - obj.available).toLong())
                 }
                 is Tty -> when {
+                    reading && !kernel.mayUseTerminal(pid, obj) -> FdReadiness.Error(Errno.IO)
                     !obj.isReady(condition) -> FdReadiness.Pending(WaitKey(obj.id, condition))
                     reading -> FdReadiness.Ready(obj.inputAvailable.toLong())
                     else -> FdReadiness.Ready(obj.outputFree.toLong())
@@ -260,11 +262,11 @@ internal object FdIo {
         if (off < 0 || len < 0 || off.toLong() + len > dst.size) return IoResult.Error(Errno.FAULT)
         val process = checkNotNull(kernel.processes[pid]) { "プロセス $pid がない" }
         val entry = process.handles[fd] ?: return IoResult.Error(Errno.BADF)
-        return readEntryLocked(kernel, vfs, sink, entry, dst, off, len)
+        return readEntryLocked(kernel, vfs, sink, pid, entry, dst, off, len)
     }
 
-    /** [readLocked] の中身（解決済みの [entry] から読む。ファイルはその場で読むので、プロセスからは [readHandle] を使う） */
-    fun readEntryLocked(kernel: KernelState, vfs: Vfs, sink: WakeSink, entry: HandleEntry, dst: ByteArray, off: Int, len: Int): IoResult {
+    /** [readLocked] の中身（プロセス [pid] が、解決済みの [entry] から読む。ファイルはその場で読むので、プロセスからは [readHandle] を使う） */
+    fun readEntryLocked(kernel: KernelState, vfs: Vfs, sink: WakeSink, pid: Int, entry: HandleEntry, dst: ByteArray, off: Int, len: Int): IoResult {
         if (off < 0 || len < 0 || off.toLong() + len > dst.size) return IoResult.Error(Errno.FAULT)
         return try {
             if (entry.rights and HandleRights.READ == 0) return IoResult.Error(Errno.BADF)
@@ -276,10 +278,15 @@ internal object FdIo {
                     ReadResult.WouldBlock -> IoResult.WouldBlock(WaitKey(obj.id, WaitCondition.READABLE))
                     ReadResult.Eof -> IoResult.Eof
                 }
-                is Tty -> when (val r = obj.read(dst, off, len, sink)) {
-                    is ReadResult.Bytes -> IoResult.Bytes(r.count)
-                    ReadResult.WouldBlock -> IoResult.WouldBlock(WaitKey(obj.id, WaitCondition.READABLE))
-                    ReadResult.Eof -> IoResult.Eof
+                // たまった入力を見る前に断る（前景でない者に、前景の入力を取らせない。#1277）
+                is Tty -> if (!kernel.mayUseTerminal(pid, obj)) {
+                    IoResult.Error(Errno.IO)
+                } else {
+                    when (val r = obj.read(dst, off, len, sink)) {
+                        is ReadResult.Bytes -> IoResult.Bytes(r.count)
+                        ReadResult.WouldBlock -> IoResult.WouldBlock(WaitKey(obj.id, WaitCondition.READABLE))
+                        ReadResult.Eof -> IoResult.Eof
+                    }
                 }
                 is OpenFile -> {
                     val n = vfs.read(obj, dst, off, len)

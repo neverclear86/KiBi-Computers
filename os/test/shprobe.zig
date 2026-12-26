@@ -10,8 +10,8 @@
 //! - `nap`: 標準入力を読まずに少し待ち、`napped` と書いて終わる（前景の子が自分で終わるのを確かめる）
 //! - `rawdie`: 端末を raw（改行を CR LF にしないモード）にして、自分に KILL を送って終わる（#1196）
 //! - `rawexit`: 端末を raw にして、普通（0）に終わる（#1184）
-//! - `ttymode`: 標準入力の端末のモードを `mode=1f` の形で書く（#1184）
-//! - `fgother`・`fgraw`: 端末の前景を自分にして終わる（`fgraw` は raw にもする）。前景がほかのプロセスにいるときの試し（#1184）
+//! - `ttymode`: 端末のモードを `mode=1f` の形で書く（#1184）
+//! - `fgraw`: 自分のグループを作って端末の前景にし、raw にして、止められるまで待つ。前景がほかのグループにいるときの試し（#1184・#1277）
 const kibi = @import("kibi");
 const io = kibi.io;
 const process = kibi.process;
@@ -64,8 +64,8 @@ pub fn main() u8 {
         return 0;
     }
     if (eql(name, "ttymode")) {
-        // 標準入力の端末のモードを 16 進で書く（cooked は 1f、raw は 00。#1184）
-        const m = kibi.tty.getMode(io.STDIN) catch return 107;
+        // 端末のモードを 16 進で書く（cooked は 1f、raw は 00。#1184）
+        const m = kibi.tty.getMode(term()) catch return 107;
         const b: u8 = @bitCast(m);
         const hex = "0123456789abcdef";
         io.out("mode=");
@@ -77,16 +77,11 @@ pub fn main() u8 {
         kibi.tty.setMode(term(), kibi.tty.Mode.raw) catch return 104;
         return 0;
     }
-    if (eql(name, "fgother")) {
-        // 端末の前景を自分にして終わる（呼んだ側から見ると、前景が別のプロセスに移ったのと同じ。#1184）
-        kibi.tty.setForeground(term(), process.selfPid()) catch return 108;
-        return 0;
-    }
     if (eql(name, "fgraw")) {
-        // 端末の前景を自分にして、raw にして終わる（前景のプログラム（nano）が設定したモードの代わり。#1184）
-        kibi.tty.setForeground(term(), process.selfPid()) catch return 108;
+        // 前景のプログラム（nano）が設定したモードの代わり
+        kibi.tty.setForeground(term(), process.newGroup()) catch return 108;
         kibi.tty.setMode(term(), kibi.tty.Mode.raw) catch return 104;
-        return 0;
+        while (true) kibi.time.sleep(60 * 1_000_000_000) catch return 103;
     }
     if (eql(name, "rawdie")) {
         kibi.tty.setMode(term(), kibi.tty.Mode.raw) catch return 104;

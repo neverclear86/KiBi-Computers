@@ -76,7 +76,7 @@ class TtyControlTest {
                 ),
                 results.toList(),
             )
-            assertEquals(pid, m.lock.withLockValue { m.consoleTtyLocked().foregroundPid })
+            assertEquals(pid, m.lock.withLockValue { m.consoleTtyLocked().foregroundGroup })
         }
     }
 }

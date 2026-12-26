@@ -130,7 +130,7 @@ class StdioTest {
                 assertTrue(machine.lock.isHeldByCurrentThread, "カーネルロックの中で呼ぶ")
                 got += signal to fg
             }
-            m.lock.withLockValue { m.consoleTtyLocked().foregroundPid = 7 }
+            m.lock.withLockValue { m.consoleTtyLocked().foregroundGroup = 7 }
             val full = ByteArray(MachineLimits.CONSOLE_INPUT_BYTES + 10) { 'x'.code.toByte() }
             assertEquals(MachineLimits.CONSOLE_INPUT_BYTES - 1, m.offerConsoleInput(full))
             assertEquals(2, m.offerConsoleInput(byteArrayOf(0x03, 0x1C)))

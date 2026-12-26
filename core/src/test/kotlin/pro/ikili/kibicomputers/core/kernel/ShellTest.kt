@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import pro.ikili.kibicomputers.core.kernel.ShellFixture.ConsoleHost
 import pro.ikili.kibicomputers.core.kernel.ShellFixture.Result
+import pro.ikili.kibicomputers.core.kernel.ShellFixture.foregroundProcesses
 import pro.ikili.kibicomputers.core.kernel.ShellFixture.imageFile
 import pro.ikili.kibicomputers.core.kernel.ShellFixture.imageStat
 import pro.ikili.kibicomputers.core.kernel.ShellFixture.put
@@ -477,11 +478,10 @@ class ShellTest {
                 return host.text().substring(seen)
             }
 
-            /** 前面が [target]（引数を空白でつないだもの）になったのを確かめてから、[key] を 1 回だけ送る */
+            /** 前景グループに [target]（引数を空白でつないだもの）がいるのを確かめてから、[key] を 1 回だけ送る */
             fun press(line: String, target: String, key: Byte) = step({ "$target が前面にならない: $line / ${live()}\n${host.text()}" }) {
                 m.lock.withLockValue {
-                    val fg = m.kernel.processes[m.consoleTtyLocked().foregroundPid]
-                    val ready = fg != null && !fg.state.isTerminal && fg.args.joinToString(" ") == target
+                    val ready = m.foregroundProcesses().any { it.args.joinToString(" ") == target }
                     if (ready) m.offerConsoleInput(byteArrayOf(key))
                     ready
                 }
@@ -540,6 +540,74 @@ class ShellTest {
             press("exec", "sleep 1000", 3)
             step({ "シェルが終わらない: ${live()}\n${host.text()}" }) { m.stateOf(pid).isTerminal }
             assertEquals(130, m.lock.withLockValue { m.kernel.processes[pid]!!.exitCode })
+        }
+    }
+
+    @Test
+    fun `会話的なシェルの前面のコマンドは1つのグループで、Ctrl+C 1 回で孫まで止まり、後ろのジョブは止まらない`() = timeout(limit) {
+        // #1277: 前景がグループなので、無視する段・途中のコマンド置換・スクリプトの中の子があっても、推測なしで全員に届く
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            val host = ConsoleHost()
+            val m = h.machine(fuelPerTick = 10_000_000, host = host, memoryBytes = 32L * 1024 * 1024)
+            root(m, mapOf("/home/s.sh" to "sleep 1000\necho no\"tyet\"\n", "/home/nest.sh" to "sh\ncat\n"))
+            for (name in listOf("sleep", "tee", "yes")) m.put("/bin/$name", imageFile("/bin/$name"))
+            val pid = m.exec("/bin/sh", KernelDrivers.DEFAULT, SpawnOptions(args = listOf("sh"), env = mapOf("PATH" to "/bin"), fds = SpawnOptions.ROOT_PREOPEN))
+            fun live() = m.lock.withLockValue { m.kernel.processes.all().filter { !it.state.isTerminal }.map { it.args.joinToString(" ") } }
+            fun step(what: String, done: () -> Boolean) = eventuallyDescribe(150_000, { "$what / ${live()} / 前景 ${m.foregroundProcesses().map { it.args }}\n${host.text()}" }) {
+                h.scheduler.tick()
+                Thread.sleep(1)
+                done()
+            }
+            fun send(line: String): Int = host.text().length.also { m.offerConsoleInput("$line\n".toByteArray()) }
+            fun awaitPrompt(seen: Int, what: String) = step("プロンプトに戻らない: $what") { host.text().let { it.length > seen && it.endsWith("$ ") } }
+
+            /** 前景グループがちょうど [names] になったのを確かめて、Ctrl+C を 1 回だけ送る */
+            fun interruptAt(what: String, names: Set<String>) = step("前景が $names にならない: $what") {
+                m.lock.withLockValue {
+                    val ready = m.foregroundProcesses().map { it.args.joinToString(" ") }.toSet() == names
+                    if (ready) m.offerConsoleInput(byteArrayOf(3))
+                    ready
+                }
+            }
+
+            step("プロンプトが出ない") { host.text().endsWith("$ ") }
+            // 後ろのジョブは別のグループ。プロンプトでの Ctrl+C でも、前面のコマンドの Ctrl+C でも止まらない
+            var seen = send("sleep 777 &")
+            awaitPrompt(seen, "後ろのジョブ")
+            seen = host.text().length
+            m.offerConsoleInput(byteArrayOf(3))
+            awaitPrompt(seen, "プロンプトの Ctrl+C")
+            val rest = listOf("sh", "sleep 777")
+            assertEquals(rest, live())
+
+            // 最後の段が Ctrl+C を無視しても、書く側が止まれば終わる
+            seen = send("yes | tee -i /tmp/log >/tmp/out")
+            interruptAt("tee -i", setOf("yes", "tee -i /tmp/log"))
+            awaitPrompt(seen, "tee -i")
+            assertEquals(rest, live())
+            // スクリプトの中の子（シェルから見て孫）も残らない
+            seen = send("sh /home/s.sh | tee /tmp/log")
+            interruptAt("スクリプト", setOf("sh /home/s.sh", "sleep 1000", "tee /tmp/log"))
+            awaitPrompt(seen, "スクリプト")
+            assertEquals(rest, live())
+
+            // 途中のコマンド置換は前景を動かさない。先に起こした cat は、端末を読みながら待ち続ける
+            seen = send("cat | echo $(args z)")
+            step("コマンド置換の出力が出ない") { host.text().indexOf("<z>", seen) >= 0 }
+            step("cat が待たない") { m.foregroundProcesses().singleOrNull()?.let { it.args == listOf("cat") && it.state == ProcessState.WAITING_EVENT } == true }
+            interruptAt("コマンド置換", setOf("cat"))
+            awaitPrompt(seen, "コマンド置換")
+
+            // 入れ子の会話的なシェルを抜けると、前景はスクリプトのグループに戻る
+            seen = send("sh /home/nest.sh")
+            step("内側のシェルが前景にならない") { m.foregroundProcesses().map { it.args } == listOf(listOf("sh")) && host.text().let { it.length > seen && it.endsWith("$ ") } }
+            seen = send("exit 3")
+            interruptAt("入れ子の後", setOf("sh /home/nest.sh", "cat"))
+            awaitPrompt(seen, "入れ子の後")
+            assertEquals(rest, live())
+            assertFalse(host.text().contains("notyet"), host.text())
+            send("kill -9 $!; exit")
+            step("終わらない") { m.stateOf(pid).isTerminal }
         }
     }
 
@@ -649,30 +717,20 @@ class ShellTest {
     }
 
     @Test
-    fun `前景を持たない sh や cli_run は、前景が待つ間に動かなければ戻し、ほかへ移ったら戻さない`() {
-        // #1184 のレビュー: 前景を自分にする fgother・fgraw で、前景が別のプロセスにいる状態にする（前景は終わった後もそのプロセスのまま。
-        // 0 でも sh 自身でもない）
-        val cases = listOf(
-            // 前景がほかにいて、待つ間も動かない（`./s.sh | tee log` の途中の段・`./s.sh < file` のように、前景をもらっていない前面の
-            // スクリプト）: 子が raw にしたまま終わっても殺されても、戻す
-            "fgother; rawexit; ttymode" to "mode=1f\n",
-            "fgother; rawdie; ttymode" to "mode=1f\n",
-            "fgother; rawexit | cat; ttymode" to "mode=1f\n",
-            "fgother; (rawexit; true); ttymode" to "mode=1f\n",
-            "fgother; x=${'$'}(rawexit; echo out); ttymode" to "mode=1f\n",
-            "fgother; env rawexit; ttymode" to "mode=1f\n",
-            "fgother; echo a | xargs rawexit; ttymode" to "mode=1f\n",
-            // 待つ間に前景がほかに移った（後ろのジョブ（`&`）の中の sh・env・xargs が子を待つ間に、利用者が前景で nano などを
-            // 動かしたとき）: 前景のプログラムが設定したモードを戻さない。子が前景を取って raw にしたまま
-            "fgraw; ttymode" to "mode=00\n",
-            "fgother; fgraw; ttymode" to "mode=00\n",
-            "env fgraw; ttymode" to "mode=00\n",
-            "echo a | xargs fgraw; ttymode" to "mode=00\n",
-        )
-        for ((script, expected) in cases) {
-            val r = run(listOf("-c", script))
-            assertTrue(r.console.endsWith(expected), "$script: ${r.console}")
-        }
+    fun `前面のグループの先頭でないスクリプトも、子が raw にした端末のモードを戻す`() {
+        // #1184 のレビュー: `./s.sh | tee log` のように、前景の番号が自分の pid でない前面のスクリプト（ここでは 2 段目）でも戻す
+        val r = run(emptyList(), input = listOf("nap | sh -c 'rawexit; ttymode; env rawexit; ttymode; echo a | xargs rawexit; ttymode'", "exit"))
+        assertEquals(3, Regex("(?m)^mode=1f$").findAll(r.console).count(), r.console)
+    }
+
+    @Test
+    fun `前景をほかのグループが持つ間は、モードを変えることも戻すこともカーネルに断られる`() {
+        // #1257・#1277: fgraw は後ろのジョブ（自分のグループ）で、前景を取って raw にし、生きたまま待つ。sh と env はその後も子を待ち終えるたびに
+        // 覚えたモードに戻そうとするが、前景のプログラムが設定したモードは変わらない。rawexit は set-mode を断られると 104 で終わる
+        val d = "${'$'}"
+        val script = "fgraw & while [ \"$d(ttymode)\" != mode=00 ]; do nap; done >/dev/null; rawexit; echo st $d?; env rawexit; echo st $d?; ttymode; kill -9 $d!"
+        val r = run(listOf("-c", script))
+        assertTrue(r.console.endsWith("st 104\nst 104\nmode=00\n"), r.console)
     }
 
     @Test
@@ -1296,38 +1354,36 @@ class ShellTest {
             val m = h.machine(fuelPerTick = 10_000_000, host = host, memoryBytes = 16L * 1024 * 1024)
             root(m, emptyMap())
             val pid = m.exec("/bin/sh", KernelDrivers.DEFAULT, SpawnOptions(args = listOf("sh"), env = mapOf("PATH" to "/bin"), fds = SpawnOptions.ROOT_PREOPEN))
-            // (打つ行, Ctrl+C を送る相手の名前)。#473: Ctrl+C は、その名前の生きているプロセスが前景になったのを
-            // カーネルで確かめてから1回だけ送る。出力や時間で待つと、遅いときに前景が移る前の子（nap）へ届いてしまう。
+            // (打つ行, Ctrl+C を送る相手の名前)。#473: Ctrl+C は、前景グループの生きているプロセスがちょうどその並びになったのを
+            // カーネルで確かめてから1回だけ送る。出力や時間で待つと、遅いときに先に終わるはずの子（nap）へも届いてしまう。
             // 余分に送ると、行の編集中に入って $? を 130 にし、検査が偽の成功にも偽の失敗にもなりうる
-            val steps = listOf<Pair<String, String?>>(
+            val steps = listOf<Pair<String, List<String>?>>(
                 "x=a; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do x=${'$'}x${'$'}x; done" to null,
                 // echo の出力はパイプより大きく、hang は読まない
-                "echo \"${'$'}x\" | hang" to "hang",
+                "echo \"${'$'}x\" | hang" to listOf("hang"),
                 "echo after ${'$'}?" to null,
                 // ためる上限（64 KiB）より大きく、空きを待つ間に Ctrl+C を受ける
-                "y=${'$'}x${'$'}x${'$'}x${'$'}x${'$'}x${'$'}x${'$'}x${'$'}x; echo \"${'$'}y\" | hang" to "hang",
+                "y=${'$'}x${'$'}x${'$'}x${'$'}x${'$'}x${'$'}x${'$'}x${'$'}x; echo \"${'$'}y\" | hang" to listOf("hang"),
                 "echo big ${'$'}?" to null,
-                // 3 段: 前景の cat が Ctrl+C で止まったら、読まない途中の hang も止めて、空きを待つのをやめる
-                "echo \"${'$'}y\" | hang | cat" to "cat",
+                // 3 段: 読まない途中の hang にも届き、空きを待つのをやめる
+                "echo \"${'$'}y\" | hang | cat" to listOf("hang", "cat"),
                 "echo three ${'$'}?" to null,
-                // 前景にした最後の段（外のコマンド nap）が先に自分で終わったら、動いている hang に前景を移す。
-                // 前景が hang に移ったのを確かめてから Ctrl+C を送るので、移らなければ終わらない（空きを待つ間と、子を待つ間）
-                "echo \"${'$'}y\" | hang | nap" to "hang",
+                // 最後の段（外のコマンド nap）が先に自分で終わっても、残っている hang に届く（空きを待つ間と、子を待つ間）
+                "echo \"${'$'}y\" | hang | nap" to listOf("hang"),
                 "echo moved ${'$'}?" to null,
-                "hang | nap" to "hang",
+                "hang | nap" to listOf("hang"),
                 "echo waited ${'$'}?" to null,
                 // 最後の段がシェルの中で動く
-                "hang | echo last" to "hang",
+                "hang | echo last" to listOf("hang"),
                 "echo second ${'$'}?" to null,
                 "exit" to null,
             )
             fun live() = m.lock.withLockValue { m.kernel.processes.all().filter { !it.state.isTerminal }.map { it.pid to it.args } }
-            fun foreground() = m.lock.withLockValue { m.consoleTtyLocked().foregroundPid }
             var next = 0
-            var target: String? = null
+            var target: List<String>? = null
             var sent = false
             var seen = 0
-            eventuallyDescribe(150_000, { "終わらない（前景が移らない？）: ${steps.getOrNull(next - 1)?.first} / ${live()} / ${foreground()}\n${host.text()}" }) {
+            eventuallyDescribe(150_000, { "終わらない: ${steps.getOrNull(next - 1)?.first} / ${live()} / ${m.foregroundProcesses().map { it.args }}\n${host.text()}" }) {
                 h.scheduler.tick()
                 Thread.sleep(1)
                 val text = host.text()
@@ -1341,9 +1397,8 @@ class ShellTest {
                         m.offerConsoleInput((line + "\n").toByteArray())
                     }
                     target != null && !sent -> m.lock.withLockValue {
-                        // 確かめてから送るまでを同じロックの中で行う（hang と cat は自分では終わらないので、前景は変わらない）
-                        val fg = m.consoleTtyLocked().foregroundPid
-                        if (m.kernel.processes.all().any { !it.state.isTerminal && it.pid == fg && it.args.firstOrNull() == target }) {
+                        // 確かめてから送るまでを同じロックの中で行う（hang と cat は自分では終わらないので、並びは変わらない）
+                        if (m.foregroundProcesses().map { it.args.first() } == target) {
                             m.offerConsoleInput(byteArrayOf(3))
                             sent = true
                         }
@@ -1358,7 +1413,7 @@ class ShellTest {
             // 前景にした段が Ctrl+C で止まったら、最後の段が 0 で終わっていても 130（打った行の残りを捨てる。#1275）
             assertTrue(text.contains("moved 130\n"), text)
             assertTrue(text.contains("waited 130\n"), text)
-            // nap は2回とも自分で終わっている（前景を移す経路を通った）
+            // nap は2回とも自分で終わっている
             assertEquals(2, Regex("napped\n").findAll(text).count(), text)
             assertTrue(text.contains("last\n"), text)
             assertTrue(text.contains("second 130\n"), text)

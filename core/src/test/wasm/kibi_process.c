@@ -17,6 +17,7 @@
 //   kp nowait-misaligned    待たない設定で、揃っていない args の ptr で spawn（引数を読む前に again になるはず）
 //   kp self                 self-pid・parent-pid
 //   kp ps                   眠る子・終わった子（ゾンビ）・親なしのゾンビ・シバンの子を作ってから list-processes を表示する（#452）
+//   kp group                spawn の group の 4 通り・new-group・kill-group・process-info の group と、その誤り、番号だけのシグナル（#1277）
 //   kp ps-realloc           list-processes の cabi_realloc の中で、もう一度 list-processes を呼ぶ（トラップしないはず）
 // 子:
 //   kp exit <n>             proc_exit(n)（32 ビットそのまま）
@@ -52,7 +53,7 @@ void *cabi_realloc(void *ptr, size_t old_size, size_t align, size_t new_size) {
     (void)old_size;
     if (realloc_spawn) {
         kibi_result_process_t res;
-        kibi_process_spawn(SELF, strlen(SELF), NULL, 0, 0, NULL, 0, 0, NULL, 0, NULL, 0, &res);
+        kibi_process_spawn(SELF, strlen(SELF), NULL, 0, 0, NULL, 0, 0, NULL, 0, NULL, 0, KIBI_PROCESS_GROUP_INHERIT, 0, &res);
     }
     if (realloc_list) {
         // 入れ子は1段だけ
@@ -80,7 +81,7 @@ static int64_t spawn_full(const char *path, int argc, const char **argv, const k
     }
     kibi_result_process_t res;
     memset(&res, 0xAA, sizeof res);
-    kibi_process_spawn(path, strlen(path), args, (size_t)argc, 0, NULL, 0, cwd != NULL, cwd, cwd ? strlen(cwd) : 0, fds, nfds, &res);
+    kibi_process_spawn(path, strlen(path), args, (size_t)argc, 0, NULL, 0, cwd != NULL, cwd, cwd ? strlen(cwd) : 0, fds, nfds, KIBI_PROCESS_GROUP_INHERIT, 0, &res);
     return res.is_err ? -1 - (int64_t)res.val.err : (int64_t)res.val.ok;
 }
 
@@ -232,15 +233,15 @@ static int run_errors(void) {
     printf("noent %lld\n", (long long)spawn_full("/nope", 0, NULL, NULL, 0, NULL));
     printf("noexec %lld\n", (long long)spawn_full("/bin/text", 0, NULL, NULL, 0, NULL));
     // UTF-8 でない path
-    kibi_process_spawn("\xff", 1, NULL, 0, 0, NULL, 0, 0, NULL, 0, NULL, 0, &res);
+    kibi_process_spawn("\xff", 1, NULL, 0, 0, NULL, 0, 0, NULL, 0, NULL, 0, KIBI_PROCESS_GROUP_INHERIT, 0, &res);
     printf("utf8 %d\n", res.is_err ? -1 - (int)res.val.err : 0);
     // args が多すぎる（要素は読まない）・範囲外
-    kibi_process_spawn(SELF, strlen(SELF), (const kibi_process_string_t *)0x10, 5000, 0, NULL, 0, 0, NULL, 0, NULL, 0, &res);
+    kibi_process_spawn(SELF, strlen(SELF), (const kibi_process_string_t *)0x10, 5000, 0, NULL, 0, 0, NULL, 0, NULL, 0, KIBI_PROCESS_GROUP_INHERIT, 0, &res);
     printf("args-count %d\n", res.is_err ? -1 - (int)res.val.err : 0);
-    kibi_process_spawn(SELF, strlen(SELF), (const kibi_process_string_t *)0x7ffffff0, 2, 0, NULL, 0, 0, NULL, 0, NULL, 0, &res);
+    kibi_process_spawn(SELF, strlen(SELF), (const kibi_process_string_t *)0x7ffffff0, 2, 0, NULL, 0, 0, NULL, 0, NULL, 0, KIBI_PROCESS_GROUP_INHERIT, 0, &res);
     printf("args-fault %d\n", res.is_err ? -1 - (int)res.val.err : 0);
     // option の判別子
-    kibi_process_spawn(SELF, strlen(SELF), NULL, 0, 2, NULL, 0, 0, NULL, 0, NULL, 0, &res);
+    kibi_process_spawn(SELF, strlen(SELF), NULL, 0, 2, NULL, 0, 0, NULL, 0, NULL, 0, KIBI_PROCESS_GROUP_INHERIT, 0, &res);
     printf("env-disc %d\n", res.is_err ? -1 - (int)res.val.err : 0);
     // fds: 同じ fd を2回・判別子の誤り・親の fd が開いていない
     kibi_process_fd_assign_t dup[2] = {{1, {KIBI_PROCESS_FD_SOURCE_CLOSED, 0}}, {1, {KIBI_PROCESS_FD_SOURCE_CLOSED, 0}}};
@@ -251,7 +252,7 @@ static int run_errors(void) {
     printf("fds-badf %lld\n", (long long)spawn_full(SELF, 0, NULL, badfd, 1, NULL));
     // 環境変数の名前に = がある（読み込みの前に断る）
     kibi_process_env_t env[1] = {{{"A=B", 3}, {"c", 1}}};
-    kibi_process_spawn(SELF, strlen(SELF), NULL, 0, 1, env, 1, 0, NULL, 0, NULL, 0, &res);
+    kibi_process_spawn(SELF, strlen(SELF), NULL, 0, 1, env, 1, 0, NULL, 0, NULL, 0, KIBI_PROCESS_GROUP_INHERIT, 0, &res);
     printf("env-name %d\n", res.is_err ? -1 - (int)res.val.err : 0);
     // cwd がない
     printf("cwd-noent %lld\n", (long long)spawn_full(SELF, 0, NULL, NULL, 0, "/nope"));
@@ -287,14 +288,14 @@ static int run_misaligned(const char *which) {
     memset(&res, 0xAA, sizeof res);
     printf("spawning %s\n", which);
     if (strcmp(which, "args") == 0) {
-        kibi_process_spawn(SELF, strlen(SELF), MISALIGNED, 0, 0, NULL, 0, 0, NULL, 0, NULL, 0, &res);
+        kibi_process_spawn(SELF, strlen(SELF), MISALIGNED, 0, 0, NULL, 0, 0, NULL, 0, NULL, 0, KIBI_PROCESS_GROUP_INHERIT, 0, &res);
     } else if (strcmp(which, "env") == 0) {
-        kibi_process_spawn(SELF, strlen(SELF), NULL, 0, 1, MISALIGNED, 0, 0, NULL, 0, NULL, 0, &res);
+        kibi_process_spawn(SELF, strlen(SELF), NULL, 0, 1, MISALIGNED, 0, 0, NULL, 0, NULL, 0, KIBI_PROCESS_GROUP_INHERIT, 0, &res);
     } else if (strcmp(which, "env-cwd") == 0) {
         // 揃っていない env の list のトラップが、後の cwd の判別子の誤り（invalid）より先
-        kibi_process_spawn(SELF, strlen(SELF), NULL, 0, 1, MISALIGNED, 0, 2, NULL, 0, NULL, 0, &res);
+        kibi_process_spawn(SELF, strlen(SELF), NULL, 0, 1, MISALIGNED, 0, 2, NULL, 0, NULL, 0, KIBI_PROCESS_GROUP_INHERIT, 0, &res);
     } else if (strcmp(which, "fds") == 0) {
-        kibi_process_spawn(SELF, strlen(SELF), NULL, 0, 0, NULL, 0, 0, NULL, 0, MISALIGNED, 0, &res);
+        kibi_process_spawn(SELF, strlen(SELF), NULL, 0, 0, NULL, 0, 0, NULL, 0, MISALIGNED, 0, KIBI_PROCESS_GROUP_INHERIT, 0, &res);
     } else {
         return 2;
     }
@@ -309,22 +310,22 @@ static int run_misaligned_order(void) {
     // path が長すぎる（name-too-long）のが、揃っていない args より先
     memset(long_path, 'a', sizeof long_path);
     long_path[0] = '/';
-    kibi_process_spawn(long_path, sizeof long_path, MISALIGNED, 0, 0, NULL, 0, 0, NULL, 0, NULL, 0, &res);
+    kibi_process_spawn(long_path, sizeof long_path, MISALIGNED, 0, 0, NULL, 0, 0, NULL, 0, NULL, 0, KIBI_PROCESS_GROUP_INHERIT, 0, &res);
     printf("path-first %d\n", res.is_err ? -1 - (int)res.val.err : 0);
     // args が多すぎる（too-big。要素は読まない）のが、揃っていない env より先
-    kibi_process_spawn(SELF, strlen(SELF), (const kibi_process_string_t *)0x10, 5000, 1, MISALIGNED, 0, 0, NULL, 0, NULL, 0, &res);
+    kibi_process_spawn(SELF, strlen(SELF), (const kibi_process_string_t *)0x10, 5000, 1, MISALIGNED, 0, 0, NULL, 0, NULL, 0, KIBI_PROCESS_GROUP_INHERIT, 0, &res);
     printf("args-first %d\n", res.is_err ? -1 - (int)res.val.err : 0);
     // env の option の判別子が不正（invalid）なのが、揃っていない fds より先
-    kibi_process_spawn(SELF, strlen(SELF), NULL, 0, 2, NULL, 0, 0, NULL, 0, MISALIGNED, 0, &res);
+    kibi_process_spawn(SELF, strlen(SELF), NULL, 0, 2, NULL, 0, 0, NULL, 0, MISALIGNED, 0, KIBI_PROCESS_GROUP_INHERIT, 0, &res);
     printf("disc-first %d\n", res.is_err ? -1 - (int)res.val.err : 0);
     // env が none なら env_ptr は揃っていなくても確かめない（標準 OS の process.zig は none でも ptr を渡す）。ない path で no-entry
-    kibi_process_spawn("/nope", 5, NULL, 0, 0, MISALIGNED, 3, 0, NULL, 0, NULL, 0, &res);
+    kibi_process_spawn("/nope", 5, NULL, 0, 0, MISALIGNED, 3, 0, NULL, 0, NULL, 0, KIBI_PROCESS_GROUP_INHERIT, 0, &res);
     printf("env-none %d\n", res.is_err ? -1 - (int)res.val.err : 0);
     // cwd が長すぎる（name-too-long）のが、揃っていない fds より先
-    kibi_process_spawn(SELF, strlen(SELF), NULL, 0, 0, NULL, 0, 1, long_path, sizeof long_path, MISALIGNED, 0, &res);
+    kibi_process_spawn(SELF, strlen(SELF), NULL, 0, 0, NULL, 0, 1, long_path, sizeof long_path, MISALIGNED, 0, KIBI_PROCESS_GROUP_INHERIT, 0, &res);
     printf("cwd-first %d\n", res.is_err ? -1 - (int)res.val.err : 0);
     // cwd の option の判別子が不正（invalid）なのが、揃っていない fds より先
-    kibi_process_spawn(SELF, strlen(SELF), NULL, 0, 0, NULL, 0, 2, NULL, 0, MISALIGNED, 0, &res);
+    kibi_process_spawn(SELF, strlen(SELF), NULL, 0, 0, NULL, 0, 2, NULL, 0, MISALIGNED, 0, KIBI_PROCESS_GROUP_INHERIT, 0, &res);
     printf("cwd-disc-first %d\n", res.is_err ? -1 - (int)res.val.err : 0);
     return 0;
 }
@@ -417,6 +418,66 @@ static const kibi_process_info_t *find_process(const kibi_process_list_process_i
         if (list->ptr[i].pid == pid) return &list->ptr[i];
     }
     return NULL;
+}
+
+static int64_t spawn_group(int32_t group, uint32_t val) {
+    kibi_process_string_t args[] = {{"kp", 2}, {"sleep", 5}, {"60000", 5}};
+    kibi_result_process_t res;
+    memset(&res, 0xAA, sizeof res);
+    kibi_process_spawn(SELF, strlen(SELF), args, 3, 0, NULL, 0, 0, NULL, 0, NULL, 0, group, val, &res);
+    return res.is_err ? -1 - (int64_t)res.val.err : (int64_t)res.val.ok;
+}
+
+static int64_t kill_group(uint32_t group, int32_t sig) {
+    kibi_result_unit_t res;
+    memset(&res, 0xAA, sizeof res);
+    kibi_process_kill_group(group, sig, &res);
+    return unit(res);
+}
+
+static int run_group(void) {
+    uint32_t self = kibi_process_self_pid();
+    printf("new-group %d\n", kibi_process_new_group() == self);
+    int64_t a = spawn_group(KIBI_PROCESS_GROUP_INHERIT, 0xffffffffu); // 値は見ない
+    int64_t b = spawn_group(KIBI_PROCESS_GROUP_NEW, 0xffffffffu);
+    if (a < 0 || b < 0) return 1;
+    uint32_t pa = kibi_process_pid((uint32_t)a), pb = kibi_process_pid((uint32_t)b);
+    int64_t c = spawn_group(KIBI_PROCESS_GROUP_JOIN, pb);
+    if (c < 0) return 1;
+    uint32_t pc = kibi_process_pid((uint32_t)c);
+    kibi_process_list_process_info_t list;
+    kibi_process_list_processes(&list);
+    printf("groups %d %d %d %d\n", find_process(&list, self)->group == self, find_process(&list, pa)->group == self,
+           find_process(&list, pb)->group == pb, find_process(&list, pc)->group == pb);
+    printf("join %lld %lld %lld\n", (long long)spawn_group(KIBI_PROCESS_GROUP_JOIN, 0),
+           (long long)spawn_group(KIBI_PROCESS_GROUP_JOIN, 0x80000000u), (long long)spawn_group(KIBI_PROCESS_GROUP_JOIN, 12345));
+    // fd 1 は TTY でないストリーム
+    printf("new-foreground %lld %lld %lld\n", (long long)spawn_group(KIBI_PROCESS_GROUP_NEW_FOREGROUND, 0x80000000u),
+           (long long)spawn_group(KIBI_PROCESS_GROUP_NEW_FOREGROUND, 200), (long long)spawn_group(KIBI_PROCESS_GROUP_NEW_FOREGROUND, 1));
+    printf("bad-group %lld\n", (long long)spawn_group(4, 0));
+    printf("kill-group %lld %lld %lld %lld\n", (long long)kill_group(0, KIBI_PROCESS_SIGNAL_KILL),
+           (long long)kill_group(0x80000000u, KIBI_PROCESS_SIGNAL_KILL), (long long)kill_group(12345, KIBI_PROCESS_SIGNAL_KILL),
+           (long long)kill_group(12345, 9));
+    // 番号だけのシグナルは、相手によらず断る
+    for (int32_t sig = KIBI_PROCESS_SIGNAL_HANGUP; sig <= KIBI_PROCESS_SIGNAL_USER2; sig++) {
+        kibi_result_unit_t u, v;
+        kibi_process_kill_pid(12345, sig, &u);
+        kibi_process_set_signal_ignored(sig, 1, &v);
+        printf("reserved %lld %lld %lld %lld\n", (long long)handle_kill((uint32_t)a, sig), (long long)unit(u), (long long)kill_group(12345, sig),
+               (long long)unit(v));
+    }
+    printf("kill %lld\n", (long long)kill_group(pb, KIBI_PROCESS_SIGNAL_TERMINATE));
+    if (wait_exit((uint32_t)b) != 0 || wait_exit((uint32_t)c) != 0) return 1;
+    char sa[64], sb[64], sc[64];
+    status_text((uint32_t)a, sa, sizeof sa);
+    status_text((uint32_t)b, sb, sizeof sb);
+    status_text((uint32_t)c, sc, sizeof sc);
+    printf("status %s, %s, %s\n", sa, sb, sc);
+    fflush(stdout);
+    // 自分のグループに送ると、自分も止まる
+    kill_group(self, KIBI_PROCESS_SIGNAL_KILL);
+    printf("alive\n");
+    return 0;
 }
 
 static int run_ps(void) {
@@ -533,11 +594,12 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "misaligned-order") == 0) return run_misaligned_order();
     if (strcmp(mode, "nowait-misaligned") == 0) {
         kibi_result_process_t res;
-        kibi_process_spawn(SELF, strlen(SELF), MISALIGNED, 0, 0, NULL, 0, 0, NULL, 0, NULL, 0, &res);
+        kibi_process_spawn(SELF, strlen(SELF), MISALIGNED, 0, 0, NULL, 0, 0, NULL, 0, NULL, 0, KIBI_PROCESS_GROUP_INHERIT, 0, &res);
         printf("nowait %d\n", res.is_err ? -1 - (int)res.val.err : 0);
         return 0;
     }
     if (strcmp(mode, "ps") == 0) return run_ps();
+    if (strcmp(mode, "group") == 0) return run_group();
     if (strcmp(mode, "ps-realloc") == 0) {
         realloc_list = 1;
         kibi_process_list_process_info_t list;
