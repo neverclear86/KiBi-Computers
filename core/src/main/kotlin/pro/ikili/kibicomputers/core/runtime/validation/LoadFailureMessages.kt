@@ -1,7 +1,7 @@
 package pro.ikili.kibicomputers.core.runtime.validation
 
-import run.endive.wasm.InvalidException
-import run.endive.wasm.MalformedException
+import pro.ikili.kibicomputers.engine.endive.wasm.InvalidException
+import pro.ikili.kibicomputers.engine.endive.wasm.MalformedException
 
 /**
  * 読み込みの失敗（Endive の parse・検証の例外）を [pro.ikili.kibicomputers.core.runtime.WasmLoadException] に包むときの、メッセージと原因の大きさの上限（#1037）。

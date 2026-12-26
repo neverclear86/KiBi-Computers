@@ -7,6 +7,7 @@
 - 追記（#1267）: コンポーネントの元のバイト列は、モジュールの置き場に書かなくなった（保存できないので使われない）。今の決まりは設計書（`docs/design/resources.md`）の「実行ファイルのバイト列と、読み込んだプログラムの枠」
 - 追記（#685）: `KernelDrivers.COMPONENT_HOST` は合成ホスト `KernelComponentHost`（`wasi:*` → `WasiP2Host`、`kibi:*` → `KibiP2Host`）になった（ADR 0685）
 - 追記（#1272）: 中の core モジュールが WasmGC・型付き関数参照を使うコンポーネントは、読み込みで断る。今の決まりは設計書（`docs/design/stage1-basic-os.md`）の決定 2
+- 追記（#1302）: 下の「Endive を差し替える（fork・shade）は、Jar-in-Jar とコンパイルしたコードの呼び出しを壊しやすい」という理由は、今は当てはまらない。Endive と ASM は、ビルドで専用の名前に移して 1 つの jar で同梱している（ADR 1302）
 
 ## 背景
 

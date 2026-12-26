@@ -3,12 +3,12 @@ package pro.ikili.kibicomputers.core.runtime.fuel
 import pro.ikili.kibicomputers.core.runtime.validation.EquivalenceWork
 import pro.ikili.kibicomputers.core.runtime.validation.TypeCosts
 import pro.ikili.kibicomputers.core.runtime.validation.TypeShape
-import run.endive.wasm.WasmModule
-import run.endive.wasm.types.ExternalType
-import run.endive.wasm.types.GlobalImport
-import run.endive.wasm.types.Instruction
-import run.endive.wasm.types.OpCode
-import run.endive.wasm.types.ValType
+import pro.ikili.kibicomputers.engine.endive.wasm.WasmModule
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ExternalType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.GlobalImport
+import pro.ikili.kibicomputers.engine.endive.wasm.types.Instruction
+import pro.ikili.kibicomputers.engine.endive.wasm.types.OpCode
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ValType
 
 /**
  * 実行時に具体的な型と比べる命令の、命令そのものの 1 に足す燃料（#1114。ADR 0028 の重みの一覧、ADR 0048 の「関数の型とサブタイプの比べ（#1038）」）。

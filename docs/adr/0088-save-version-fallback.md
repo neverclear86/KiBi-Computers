@@ -3,6 +3,7 @@
 - 状態: 採用
 - Issue: #88（task）。前提: ADR 0081（保存データの外枠）、ADR 0082（節の中身・変換器の版）、ADR 0083（差分）、ADR 0085（復元）、ADR 0030（同じモジュールにしか戻せない）
 - 追記（#1271）: Endive を 1.3.1 に上げ、引数の多い関数の型の回避（本文の `MANY_PARAMETERS`。#1139）を外した。「追記（#680）」の表は 1.3.1 のもの。今の決まりは設計書（`docs/design/stage1-basic-os.md`）の 3.10 節
+- 注記（#1198）: ゲストが起こすログの量の今の決まりは、設計書の 3.13 節
 
 ## 決めたこと（要約）
 
@@ -64,6 +65,8 @@ MOD を更新して初めてワールドを読み込むと、電源の入って�
 
 ## 追記（#680）: Endive の実行時ログ
 
+（注: #1302 で、同梱の Endive のパッケージは `pro.ikili.kibicomputers.engine.endive`、ロガーの名前は `kibicomputers.endive` になった。`kibicomputers` の経路に入るので、下の「決めたこと」の `endive` の根の経路と `CoreLogRouting.ENDIVE_ROOT` はもうない。洗い出しの表は今の扱いに直してある。ADR 1302）
+
 #673 で `kibicomputers.*` のログは `latest.log` に流れるようになったが、Endive（WASM ランタイム）のログは対象の外だった。Endive 1.2.0 のソースを洗い出した結果、Issue の前提（Endive は `System.getLogger("endive")` で出す）は半分しか合っていなかった。
 
 ### 洗い出し（Endive 1.3.1）
@@ -72,8 +75,8 @@ MOD を更新して初めてワールドを読み込むと、電源の入って�
 | --- | --- | --- | --- | --- |
 | `compiler` の `InterpreterFallback.WARN`（JVM のメソッドの上限を超えた関数をインタプリタに回した） | **`System.err.println` に直に**（`Warning: using interpreted mode for WASM function index: N`）。1.21.1 の GameTest のサーバーで確かめると、`latest.log` には出ず、プロセスの標準エラー（Gradle・サーバーのコンソールの出力）にだけ1回ごとに出た。バニラの `Bootstrap.wrapStreams` が `System.err` を log4j に流す環境なら、`[STDERR]` の INFO になる。どちらでも、運用者のログ（`latest.log`）の外か、1回ごとの行になる | 出る（大きな関数を持ち、例外処理を使わない WASM を、コンパイルするたび） | 要る（性能の苦情を調べる手がかり）。ただし1回ごとの行は要らない | `InterpreterFallback.SILENT` にし、`kibicomputers.wasm` に自分で出して間引く（下） |
 | `compiler` のメソッドの分割（`Compiler.planMethodSplits`。1.3 で増えた。分割した関数ごとに `Info: ... split into N chunks`） | `System.err.println` | 出ない（分割は既定で無効で、KiBi は有効にしていない） | 要らない | そのまま。分割を有効にすると（#1303）、`InterpreterFallback.SILENT` のときのほかは出る。KiBi は `FAIL` なので、有効にするときに扱いを決める |
-| `wasi` の `WasiPreview1`（`System.getLogger("endive")`。ほぼ `tracef`、`errorf` は `fd_fdstat_set_rights` の1つ） | `System.Logger` | 出ない（本番で作るのは `ComponentValidator` だけで、黙らせるロガーを渡している） | 要らない（trace） | `endive` の根にも経路を付ける（保険。下） |
-| `runtime` の `CompilerInterpreterMachine`（インタプリタの関数を呼ぶたび） | `System.err.println` | 出ない（システムプロパティ `endive.compiler.printUseOfInterpretedFunctions` のときだけ） | 要らない | そのまま |
+| `wasi` の `WasiPreview1`（`System.getLogger("kibicomputers.endive")`。#1302 で名前を `endive` から移した。ほぼ `tracef`、`errorf` は `fd_fdstat_set_rights` の1つ） | `System.Logger` | 出ない（本番で作るのは `ComponentValidator` だけで、黙らせるロガーを渡している） | 要らない（trace） | そのまま。`kibicomputers` の経路に入る（#1302。`endive` の根に付けていた経路は消した） |
+| `runtime` の `CompilerInterpreterMachine`（インタプリタの関数を呼ぶたび） | `System.err.println` | 出ない（システムプロパティ `kibicomputers.endive.compiler.printUseOfInterpretedFunctions` のときだけ。#1302 で鍵を移した） | 要らない | そのまま |
 | runtime・wasm・codegen のほかの箇所 | ロガーも標準エラーも使わない | — | — | — |
 
 ### 決めたこと

@@ -3,6 +3,7 @@ package pro.ikili.kibicomputers.core.runtime.component
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import pro.ikili.kibicomputers.engine.endive.log.SystemLogger
 import java.io.File
 import java.lang.reflect.InvocationTargetException
 import java.net.URLClassLoader
@@ -11,15 +12,13 @@ import java.net.URLClassLoader
  * 検証器のクラスが足りない（製品の環境で jar の同梱が漏れた）ときも、[ComponentLoader.load] は
  * [pro.ikili.kibicomputers.core.runtime.WasmLoadException] を投げる（#262）。
  *
- * テストのクラスパスから Endive のログ（`run.endive:log`）の jar だけを抜いたクラスローダーで、core のクラスを読み直して確かめる。
+ * 同梱の jar（#1302）の Endive のログのクラスだけが見つからないクラスローダーで、core のクラスを読み直して確かめる。
  */
 class ComponentValidatorLinkageTest {
     @Test
     fun `検証器のクラスが読めなくてもWasmLoadExceptionになる`() {
         val entries = System.getProperty("java.class.path").split(File.pathSeparator).filter { it.isNotEmpty() }
-        val (log, rest) = entries.partition { isEndiveLog(it) }
-        assertEquals(1, log.size) { "クラスパスに Endive のログの jar が1つだけあるはず: $log" }
-        URLClassLoader(rest.map { File(it).toURI().toURL() }.toTypedArray(), ClassLoader.getPlatformClassLoader()).use { loader ->
+        WithoutEndiveLog(entries).use { loader ->
             val loaderClass = loader.loadClass(ComponentLoader::class.java.name)
             assertTrue(loaderClass.classLoader === loader)
             val instance = loaderClass.getField("INSTANCE").get(null)
@@ -37,11 +36,22 @@ class ComponentValidatorLinkageTest {
                 assertTrue(e!!.message!!.contains("内部の失敗")) { e.message }
                 assertTrue(e.cause is LinkageError) { "原因: ${e.cause}" }
             }
+            assertTrue(loader.hidden.isNotEmpty()) { "Endive のログのクラスを引いていない" }
         }
     }
 
-    private fun isEndiveLog(path: String): Boolean {
-        val f = File(path)
-        return f.name.matches(Regex("""log-[\d.]+\.jar""")) && f.path.replace(File.separatorChar, '/').contains("run.endive/log/")
+    private class WithoutEndiveLog(entries: List<String>) :
+        URLClassLoader(entries.map { File(it).toURI().toURL() }.toTypedArray(), getPlatformClassLoader()) {
+        val hidden = mutableSetOf<String>()
+
+        override fun findClass(name: String): Class<*> {
+            if (!name.startsWith(LOG_PACKAGE)) return super.findClass(name)
+            hidden += name
+            throw ClassNotFoundException(name)
+        }
+    }
+
+    private companion object {
+        val LOG_PACKAGE: String = SystemLogger::class.java.packageName + "."
     }
 }

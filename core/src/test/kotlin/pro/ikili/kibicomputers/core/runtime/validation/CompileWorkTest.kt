@@ -16,7 +16,7 @@ import pro.ikili.kibicomputers.core.runtime.component.link.ComponentProgram
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
-import run.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
 import java.io.ByteArrayOutputStream
 
 /**

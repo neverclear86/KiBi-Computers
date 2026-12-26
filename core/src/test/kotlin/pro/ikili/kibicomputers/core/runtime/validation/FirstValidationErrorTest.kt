@@ -10,9 +10,9 @@ import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
-import run.endive.wasm.InvalidException
-import run.endive.wasm.MalformedException
-import run.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.InvalidException
+import pro.ikili.kibicomputers.engine.endive.wasm.MalformedException
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
 import java.util.Properties
 import kotlin.random.Random
 

@@ -6,6 +6,8 @@ dependencies {
     // Zig の配布アーカイブ（.tar.xz）を展開するため
     implementation(libs.commons.compress)
     implementation(libs.xz)
+    // Endive と ASM の名前を移すため（#1302）
+    implementation(libs.asm.commons)
 
     testImplementation(platform(libs.junit.bom))
     testImplementation(libs.junit.jupiter)

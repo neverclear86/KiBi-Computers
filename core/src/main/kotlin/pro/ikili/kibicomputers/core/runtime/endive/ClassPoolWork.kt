@@ -1,10 +1,10 @@
 package pro.ikili.kibicomputers.core.runtime.endive
 
 import pro.ikili.kibicomputers.core.runtime.validation.CompileWork
-import run.endive.wasm.types.ExternalType
-import run.endive.wasm.types.Instruction
-import run.endive.wasm.types.OpCode
-import run.endive.wasm.WasmModule as EndiveModule
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ExternalType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.Instruction
+import pro.ikili.kibicomputers.engine.endive.wasm.types.OpCode
+import pro.ikili.kibicomputers.engine.endive.wasm.WasmModule as EndiveModule
 
 /**
  * Endive 1.3.1 のコンパイラが作るクラスの定数プール（JVM の上限 65,535）の見積もり（#1136）。

@@ -1,9 +1,9 @@
 package pro.ikili.kibicomputers.core.runtime.validation
 
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
-import run.endive.wasm.types.CompType
-import run.endive.wasm.types.TypeSection
-import run.endive.wasm.types.ValType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.CompType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.TypeSection
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ValType
 
 /**
  * 型の表の、サブタイプの比べの手間に関わる形（#1038）。自前の読み手（[ModulePrescan] の型のセクション）と、Endive が読んだ型の表の

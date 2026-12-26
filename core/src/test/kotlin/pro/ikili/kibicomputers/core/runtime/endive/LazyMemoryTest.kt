@@ -7,9 +7,9 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import pro.ikili.kibicomputers.core.runtime.TestWasiP1
 import pro.ikili.kibicomputers.core.runtime.WasmMemory
-import run.endive.runtime.ByteBufferMemory
-import run.endive.runtime.WasmRuntimeException
-import run.endive.wasm.types.MemoryLimits
+import pro.ikili.kibicomputers.engine.endive.runtime.ByteBufferMemory
+import pro.ikili.kibicomputers.engine.endive.runtime.WasmRuntimeException
+import pro.ikili.kibicomputers.engine.endive.wasm.types.MemoryLimits
 import kotlin.random.Random
 
 /** 書き込んだページだけ確保する線形メモリ（#334） */

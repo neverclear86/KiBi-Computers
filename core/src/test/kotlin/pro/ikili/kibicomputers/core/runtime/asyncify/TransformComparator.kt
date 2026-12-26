@@ -22,10 +22,10 @@ import pro.ikili.kibicomputers.core.runtime.endive.isCompiled
 import pro.ikili.kibicomputers.core.runtime.endive.rawInstance
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelInjector
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
-import run.endive.runtime.Instance
-import run.endive.wasm.Parser
-import run.endive.wasm.types.ExternalType
-import run.endive.wasm.types.ValType
+import pro.ikili.kibicomputers.engine.endive.runtime.Instance
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ExternalType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ValType
 import java.util.zip.CRC32
 
 /**

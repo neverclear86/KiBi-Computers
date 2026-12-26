@@ -16,6 +16,7 @@
  * Endive 1.3.1 の run/endive/wasm/Validator.java（run.endive:wasm:1.3.1 の sources jar。1.2.0 から変わっていない）の写し（#1037）。
  * KiBi で変えたところ（「KiBi」のコメントを付けた行）だけが元と違う:
  * - パッケージとクラスの名前、import、コンストラクターの引数（時間の上限の確かめ tick）
+ * - Endive の import のパッケージは、同梱するときに移した名前（pro.ikili.kibicomputers.engine.endive。#1302）
  * - errors のリストに例外を積む代わりに、最初の 1 件で DeferredError を投げる（関数の終わりにまとめて投げる処理を消した）
  * - 関数・命令の番号を覚え、関数ごとと 65,536 命令ごとに tick を呼ぶ
  * ほかは変えない（変えると、Endive の検証と同じ道をたどることが保証できなくなる）。Endive を上げたら、新しい版の Validator.java から
@@ -35,38 +36,38 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.stream.Stream;
-import run.endive.wasm.InvalidException; // KiBi
-import run.endive.wasm.MalformedException; // KiBi
-import run.endive.wasm.WasmModule; // KiBi
-import run.endive.wasm.types.ActiveDataSegment;
-import run.endive.wasm.types.ActiveElement;
-import run.endive.wasm.types.AnnotatedInstruction;
-import run.endive.wasm.types.ArrayType;
-import run.endive.wasm.types.BlockType;
-import run.endive.wasm.types.CatchOpCode;
-import run.endive.wasm.types.CompType;
-import run.endive.wasm.types.Element;
-import run.endive.wasm.types.ExternalType;
-import run.endive.wasm.types.FieldType;
-import run.endive.wasm.types.FunctionBody;
-import run.endive.wasm.types.FunctionImport;
-import run.endive.wasm.types.FunctionType;
-import run.endive.wasm.types.Global;
-import run.endive.wasm.types.GlobalImport;
-import run.endive.wasm.types.Instruction;
-import run.endive.wasm.types.MutabilityType;
-import run.endive.wasm.types.OpCode;
-import run.endive.wasm.types.StorageType;
-import run.endive.wasm.types.StructType;
-import run.endive.wasm.types.SubType;
-import run.endive.wasm.types.Table;
-import run.endive.wasm.types.TableImport;
-import run.endive.wasm.types.TagImport;
-import run.endive.wasm.types.TagSection;
-import run.endive.wasm.types.TagType;
-import run.endive.wasm.types.TypeSection;
-import run.endive.wasm.types.ValType;
-import run.endive.wasm.types.Value;
+import pro.ikili.kibicomputers.engine.endive.wasm.InvalidException; // KiBi
+import pro.ikili.kibicomputers.engine.endive.wasm.MalformedException; // KiBi
+import pro.ikili.kibicomputers.engine.endive.wasm.WasmModule; // KiBi
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ActiveDataSegment;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ActiveElement;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.AnnotatedInstruction;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ArrayType;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.BlockType;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.CatchOpCode;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.CompType;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.Element;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ExternalType;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.FieldType;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.FunctionBody;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.FunctionImport;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.FunctionType;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.Global;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.GlobalImport;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.Instruction;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.MutabilityType;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.OpCode;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.StorageType;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.StructType;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.SubType;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.Table;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.TableImport;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.TagImport;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.TagSection;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.TagType;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.TypeSection;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ValType;
+import pro.ikili.kibicomputers.engine.endive.wasm.types.Value;
 
 // Heavily inspired by wazero
 // https://github.com/tetratelabs/wazero/blob/5a8a053bff0ae795b264de9672016745cb842070/internal/wasm/func_validation.go

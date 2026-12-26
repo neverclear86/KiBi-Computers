@@ -337,6 +337,13 @@ KiBi のコンピューターは、Minecraft の中のブロック（ケース�
 
 **Endive の版に合わせた今の決まり**（版は 1.3.1。#1271。ADR 0029・0048・0088・0329 は決めた時点の記録で、下が今の扱い）
 
+- 同梱の形（#1302。[ADR 1302](../adr/1302-relocated-engine.md)）:
+  - Endive と ASM は、公式の jar の名前を `pro.ikili.kibicomputers.engine.endive`・`.asm` に移し、1 つの jar（サブプロジェクト `:engine`）にまとめて同梱する。変えるのは名前だけ。ほかの MOD が同梱する Endive や、ローダーの ASM とは混ざらない。
+  - core と接続層は、移した名前だけを使う。ローダーの ASM を使ってよいのは、ゲームのクラスファイルを読む `ChunkReferenceProbe`（1.21.1）だけ（`checkBundledLibraries` が確かめる）。
+  - `pro.ikili.kibicomputers.engine` の下に、KiBi のクラスを置かない（モジュールのパッケージが割れて、起動できない）。
+  - Endive のロガーの名前は `kibicomputers.endive`。
+  - Endive が読むシステムプロパティの鍵も移す（`endive.*` → `kibicomputers.endive.*`。`wasm.Parser.DIGEST_ALGORITHM` はパッケージ名と一緒に移る）。公式の名前の設定（別の MOD やその起動引数のもの）は、KiBi の engine に効かない。`kibicomputers.endive.hugeMethodLimit` は設定しない（`CompileWork`・`ClassPoolWork` の定数は、既定の 8,000 が前提）。
+  - Endive を上げるときは、`gradle/libs.versions.toml` の `asm` を Endive の compiler の pom の版にそろえ、`engine/licenses/`（wasm-tools の Rust の部品も）を見直す。`relocateEngine` は、同梱する ASM の部品か版が compiler の pom の求めるものと違うと落ちる。文字列の数の違いで落ちたら、名前を文字列で持つ箇所を確かめてから `expectedStrings` を直す。
 - コンパイルに回すもの・回さないもの:
   - 引数や戻り値の多い関数の型は、避けずに全部コンパイルする。1.2.0 向けの回避（`InterpreterReason.MANY_PARAMETERS`。#1139）はない。
   - 定数式の型の合否は、Endive の `ValType.matches` で決める。1.2.0 向けの `EndiveRuntime.valTypeMatches`（#942）はない。
@@ -408,7 +415,12 @@ KiBi のコンピューターは、Minecraft の中のブロック（ケース�
 - **言語**: `LANG` は電源を入れたプレイヤーのクライアントの言語で、動いている間は変えない（0661）。見る人ごとには変わらない。カーネルの文言は英語。
 - **複数人**: 同じ画面は全員に同じバイト列で送る。同じキーボードのセッションを持てるのは同時に 1 人だけで、後から開こうとした人には使用中と出す（決定 13、#1200、0326 の追記）。
 - **IME**: 日本語の文字は、キーボードの GUI を通って TTY に入る（文字の入力の道）。
-- **ログ**: ゲストがサーバーのログに書かせられる量の上限と、OS の中のログ（dmesg 相当）を持つかは、決まりがない。
+- **ログ**: ゲストの操作がきっかけで出るサーバーのログには、上限がある（#1198。ADR 1198）。
+  - 詳しい行は、1 台・1 種類につき 1 回（燃料切れを待ち点にできないプログラムだけは、違うプログラムで 4 回まで）、サーバー全体で 1 分（1,200 tick）に種類ごとに 64 行まで。 <!-- check: guest-log-fuel-yield-programs=4 --> <!-- check: guest-log-window-ticks=1200 --> <!-- check: guest-log-detail-limit=64 -->
+  - 1 件の本文は 1 行で 500 文字まで。例外を付けるものは、例外の 1 行とスタックの上の 16 フレームまで。復元のログは間引かないが、本文は同じく 1 行で 500 文字まで。 <!-- check: guest-log-max-message-chars=500 --> <!-- check: guest-log-max-stack-frames=16 -->
+  - 超えた分は数え、1 分ごとにサーバー全体で 1 行の要約（種類ごとの件数と、多い 5 台）に出す。 <!-- check: guest-log-top-machines=5 -->
+  - 新しく足すときは、core の `GuestLogLimiter` に種類を足して通す。カーネルロックの中では出さない。デバイスのメソッドの失敗は `DeviceFailureLog`（0065）が、台をまたいで同じ形で間引く。通さずに出すログは `GuestLogSitesTest` がファイルごとの数で持ち、足すと落ちる。
+  - OS の中のログ（dmesg 相当）は持たない。
 
 → どれも 決定 13 で決める。
 
@@ -575,7 +587,7 @@ KiBi のコンピューターは、Minecraft の中のブロック（ケース�
   - 終了コードとシグナルの対応（128 + 番号）を表にする（済。#1196。`docs/syscalls/ja/kibi-process.md` の「終了コード」）。
   - カーネルの文言は英語のまま（`LANG` の前に出るため）。
 - **ログ**:
-  - ゲストが起こすサーバーのログは、台ごとに量の上限を設けて間引く（デバイスの呼び出しで #679 がしている形にそろえる）。
+  - ゲストが起こすサーバーのログは、台ごとに量の上限を設けて間引く（デバイスの呼び出しで #679 がしている形にそろえる）。→ 済み（#1198。今の決まりは 3.13 節、洗い出しは ADR 1198）
   - OS の中のログ（dmesg 相当）は、ステージ1では持たない。
 - **ホストのファイルの守り**: 次の 6 つを 1 つの ADR の原則としてまとめる。今の実装を確かめて書く。→ ADR 1199（#1199。書き込みの頻度を足した 7 項目）
   - パスの抜け出し。

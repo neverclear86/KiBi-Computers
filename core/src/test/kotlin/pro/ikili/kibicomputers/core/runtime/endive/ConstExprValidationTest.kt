@@ -9,7 +9,7 @@ import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
-import run.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
 
 /**
  * グローバルの初期値・表の初期値・アクティブの要素（オフセットと項目）・データのオフセットの定数式を、読み込みで確かめる（#942）。

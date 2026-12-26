@@ -1,17 +1,17 @@
 package pro.ikili.kibicomputers.core.runtime.endive
 
-import run.endive.runtime.Instance
-import run.endive.runtime.WasmRuntimeException
-import run.endive.wasm.WasmEngineException
-import run.endive.wasm.types.DataSegment
-import run.endive.wasm.types.MemoryLimits
-import run.endive.wasm.types.PassiveDataSegment
+import pro.ikili.kibicomputers.engine.endive.runtime.Instance
+import pro.ikili.kibicomputers.engine.endive.runtime.WasmRuntimeException
+import pro.ikili.kibicomputers.engine.endive.wasm.WasmEngineException
+import pro.ikili.kibicomputers.engine.endive.wasm.types.DataSegment
+import pro.ikili.kibicomputers.engine.endive.wasm.types.MemoryLimits
+import pro.ikili.kibicomputers.engine.endive.wasm.types.PassiveDataSegment
 import java.nio.BufferOverflowException
 import java.nio.BufferUnderflowException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.ReadOnlyBufferException
-import run.endive.runtime.Memory as EndiveMemory
+import pro.ikili.kibicomputers.engine.endive.runtime.Memory as EndiveMemory
 
 /**
  * 書き込まれたページだけ JVM のメモリを確保する、共有しない線形メモリ（#334）。

@@ -1,6 +1,6 @@
 package pro.ikili.kibicomputers.core.runtime.validation
 
-import run.endive.wasm.types.TypeSection
+import pro.ikili.kibicomputers.engine.endive.wasm.types.TypeSection
 
 /**
  * 型の表の同値類（[TypeClasses.representatives]）と、rec グループごとの比べの字句（[TypeClasses.TokenSink]）から求める、別のグループとの

@@ -1,12 +1,12 @@
 package pro.ikili.kibicomputers.core.runtime.endive
 
 import pro.ikili.kibicomputers.core.runtime.WasmTableBudget
-import run.endive.runtime.Instance
-import run.endive.runtime.WasmRuntimeException
-import run.endive.wasm.WasmEngineException
-import run.endive.wasm.types.DataSegment
-import run.endive.wasm.types.MemoryLimits
-import run.endive.wasm.types.PassiveDataSegment
+import pro.ikili.kibicomputers.engine.endive.runtime.Instance
+import pro.ikili.kibicomputers.engine.endive.runtime.WasmRuntimeException
+import pro.ikili.kibicomputers.engine.endive.wasm.WasmEngineException
+import pro.ikili.kibicomputers.engine.endive.wasm.types.DataSegment
+import pro.ikili.kibicomputers.engine.endive.wasm.types.MemoryLimits
+import pro.ikili.kibicomputers.engine.endive.wasm.types.PassiveDataSegment
 import java.nio.BufferOverflowException
 import java.nio.BufferUnderflowException
 import java.nio.ByteBuffer
@@ -14,7 +14,7 @@ import java.nio.ByteOrder
 import java.nio.ReadOnlyBufferException
 import java.util.function.IntFunction
 import java.util.function.Supplier
-import run.endive.runtime.Memory as EndiveMemory
+import pro.ikili.kibicomputers.engine.endive.runtime.Memory as EndiveMemory
 
 /**
  * 初期データの 4 KiB の区画と、初めて書き込んだ 4 KiB の区画の数で RAM を数える、共有しない線形メモリ（#407・#1265。#370 で決定）。

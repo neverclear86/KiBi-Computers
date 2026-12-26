@@ -8,16 +8,17 @@ import pro.ikili.kibicomputers.core.runtime.fuel.TypeComparePlan
 import pro.ikili.kibicomputers.core.runtime.fuel.typeCompareFuel
 import pro.ikili.kibicomputers.core.runtime.validation.LoadFailureMessages
 import pro.ikili.kibicomputers.core.runtime.validation.UserReasons
-import run.endive.wasm.Parser
-import run.endive.wasm.WasmModule
-import run.endive.wasm.types.AnnotatedInstruction
-import run.endive.wasm.types.ExternalType
-import run.endive.wasm.types.FunctionImport
-import run.endive.wasm.types.GlobalImport
-import run.endive.wasm.types.OpCode
-import run.endive.wasm.types.TableImport
-import run.endive.wasm.types.TagImport
-import run.endive.wasm.types.ValType
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.WasmModule
+import pro.ikili.kibicomputers.engine.endive.wasm.types.AnnotatedInstruction
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ExternalType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.FieldType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.FunctionImport
+import pro.ikili.kibicomputers.engine.endive.wasm.types.GlobalImport
+import pro.ikili.kibicomputers.engine.endive.wasm.types.OpCode
+import pro.ikili.kibicomputers.engine.endive.wasm.types.TableImport
+import pro.ikili.kibicomputers.engine.endive.wasm.types.TagImport
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ValType
 import java.io.ByteArrayOutputStream
 
 /**
@@ -742,7 +743,7 @@ private class Transformer(
     private fun isExternRef(t: Int): Boolean = !isTyped(t) && isRef(t) && ((t and 0xFF) == 0x6F || (t and 0xFF) == 0x72)
 
     /** ストレージの型（struct のフィールド・array の要素）を、取り出したときの値の型にする（i8・i16 は i32） */
-    private fun storage(f: run.endive.wasm.types.FieldType): Int = f.storageType().valType()?.let(::exact) ?: I32
+    private fun storage(f: FieldType): Int = f.storageType().valType()?.let(::exact) ?: I32
 
     /** 止まりうる関数（元の番号） */
     private val suspendable = HashSet<Int>()

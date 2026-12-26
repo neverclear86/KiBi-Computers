@@ -161,6 +161,9 @@ providers.gradleProperty("kibi.moonbitWasmDir").orNull?.let { dir ->
 
 dependencies {
     implementation(project(":core"))
+    // 測定用に公式の名前のまま使う（core のものは専用の名前に移してある。#1302）
+    implementation(libs.endive.runtime)
+    implementation(libs.endive.wasm)
 
     testImplementation(platform(libs.junit.bom))
     testImplementation(libs.junit.jupiter)

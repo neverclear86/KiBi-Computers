@@ -16,6 +16,9 @@ rootProject.name = "kibicomputers"
 // Minecraft 非依存のコア（WASMランタイム、カーネル、VFS、状態保存など）
 include(":core")
 
+// Endive と ASM を専用の名前に移して 1 つにまとめた jar（#1302）
+include(":engine")
+
 // 開発環境でだけ使う、クライアントの自動操作の口（リリースの jar には入れない）
 include(":dev-driver")
 

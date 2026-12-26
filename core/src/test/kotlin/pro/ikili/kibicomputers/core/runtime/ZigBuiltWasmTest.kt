@@ -4,9 +4,9 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
-import run.endive.runtime.Instance
-import run.endive.wasm.Parser
-import run.endive.wasm.WasmModule
+import pro.ikili.kibicomputers.engine.endive.runtime.Instance
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.WasmModule
 
 /** Gradle の zig cc でビルドしたテスト用 WASM（`core/src/test/wasm/`）を読み込めるか（#9）。 */
 class ZigBuiltWasmTest {

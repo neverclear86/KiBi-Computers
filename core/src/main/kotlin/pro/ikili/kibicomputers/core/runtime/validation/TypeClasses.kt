@@ -1,9 +1,9 @@
 package pro.ikili.kibicomputers.core.runtime.validation
 
-import run.endive.wasm.types.FieldType
-import run.endive.wasm.types.SubType
-import run.endive.wasm.types.TypeSection
-import run.endive.wasm.types.ValType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.FieldType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.SubType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.TypeSection
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ValType
 
 /**
  * Endive が読んだ型の表で、構造で等しい（Endive の `TypeSection.canonicallyEquivalent` が true を返しうる）別の型を持たない型を見分ける（#1118）。

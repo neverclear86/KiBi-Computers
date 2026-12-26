@@ -1,6 +1,6 @@
 package pro.ikili.kibicomputers.core.runtime.endive
 
-import run.endive.wasm.WasmModule as EndiveModule
+import pro.ikili.kibicomputers.engine.endive.wasm.WasmModule as EndiveModule
 
 /**
  * 読み込みの後も [EndiveRuntime] のモジュールが持ち続ける、パースした関数の本体（命令の列）のヒープの見積もり（#1129）。

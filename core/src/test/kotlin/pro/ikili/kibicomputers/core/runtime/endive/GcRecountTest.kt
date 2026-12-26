@@ -15,8 +15,8 @@ import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelInjector
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
-import run.endive.wasm.Parser
-import run.endive.wasm.types.GlobalImport
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.types.GlobalImport
 
 /**
  * GC のオブジェクトの RAM の勘定を、生きている量で数え直す（#1002。ADR 0048 の「GC のオブジェクト」）。

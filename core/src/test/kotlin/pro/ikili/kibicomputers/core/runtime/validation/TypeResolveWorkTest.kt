@@ -20,11 +20,11 @@ import pro.ikili.kibicomputers.core.runtime.component.link.LinkTesting
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
-import run.endive.wasm.Parser
-import run.endive.wasm.WasmModule
-import run.endive.wasm.types.GlobalImport
-import run.endive.wasm.types.TableImport
-import run.endive.wasm.types.ValType
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.WasmModule
+import pro.ikili.kibicomputers.engine.endive.wasm.types.GlobalImport
+import pro.ikili.kibicomputers.engine.endive.wasm.types.TableImport
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ValType
 import java.io.ByteArrayInputStream
 
 /**

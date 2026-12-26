@@ -12,7 +12,7 @@ import pro.ikili.kibicomputers.core.runtime.component.ComponentLimits
 import pro.ikili.kibicomputers.core.runtime.component.ComponentLoader
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
-import run.endive.wasm.types.NameCustomSection
+import pro.ikili.kibicomputers.engine.endive.wasm.types.NameCustomSection
 import java.util.zip.ZipInputStream
 import kotlin.random.Random
 
