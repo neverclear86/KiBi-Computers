@@ -2,7 +2,7 @@
 
 - 状態: 採用（WIT の案の全文は、2026-12-26 に PR #1360 でオーナーが承認した）
 - Issue: #1276（U2）。方針は 2026-12-24 のオーナーの回答（`docs/design/foundation-review.md` の質問 2 の 10 項目と、原則 9・19・20）
-- **今の決まり**: 互換の規則・値の規則・上限は [`docs/design/kibi-abi.md`](../design/kibi-abi.md)。型と関数の形は WIT（`core/src/main/wit/`）と、まだ入れていない分の案（`core/src/main/wit-draft/v0.1/`）
+- **今の決まり**: 互換の規則・値の規則・上限は [`docs/design/kibi-abi.md`](../design/kibi-abi.md)（読み書き・iovec の数・乱数の 1 回の上限は [`docs/design/resources.md`](../design/resources.md)）。型と関数の形は WIT（`core/src/main/wit/`）と、まだ入れていない分の案（`core/src/main/wit-draft/v0.1/`）
 - 番号は Issue 番号にそろえている
 
 ## 問題
@@ -55,7 +55,7 @@
 
 ### 7. 1 回の上限と WASI p1 の 2 つの動き（#1268・#1280・#1202）
 
-- 上限の値は設計書の表。途中で止められない 1 回の仕事に上限がないと、安い呼び出しで 57〜288 ms を取られる（測定は #1268・#1280）。
+- 上限の値は設計書の表（読み書き・iovec の数・乱数は `docs/design/resources.md` の「1 回の上限」、ほかは `docs/design/kibi-abi.md` の 5 節）。途中で止められない 1 回の仕事に上限がないと、安い呼び出しで 57〜288 ms を取られる（測定は #1268・#1280）。
 - パスの 128 段は、ホストのディスクの中だけに掛け、マウントの根から数える。費用が掛かるのはその段だけで、絶対パスで数えると、同じディスクがマウントの位置によって通ったり通らなかったりする。
 - `fd_renumber` の閉じた番号への付け替えは `BADF`。`kibi:io/fd.dup-to` は閉じた先を許すまま。
 - 書く権利なしの `TRUNC` を通す。検査は p1・p2 が共有する `Vfs.open` にあるので、p2 の `open-at` も同じになる（ADR 1183）。`Vfs` の `ROFS` の検査は `write` だけでなく `truncate` も見る（#1202 で入れた）。そうしないと、読み取り専用のマウントの中身を消せてしまう。
@@ -185,7 +185,7 @@ p1 に足す import は、ADR 0073 の規則のとおり: `new-group () -> i32`�
 | 0063 | `EventValue` に配列・表・`none` がない | `value` にそろえる |
 | 0065（Q2・Q6） | デバイスの値は入れ子なし。中断は `failed("interrupted")` | `array`・`table` を持つ。中断は `interrupted` |
 | 0073（Q5-A）・0685 | 版の完全一致 | 0.1 系を n を問わず受ける |
-| 0074・0075・0077・0426・0427 | p3 の仮置き（`*-async`・`imports-p3`）を `kibi:*` に置く | 外す |
+| 0056・0073・0074・0075・0077・0426・0427 | p3 の仮置き（`*-async`・`imports-p3`）を `kibi:*` に置く | 外す |
 | 0077 | `device-info`・`method-info`・`call-error`・`value` の配置 | 上の配置の表 |
 | 0326 | キーは同報。文字と貼り付けはイベントにしない | 端末につないだ入力は前景グループだけ。文字と貼り付けのイベントを足す |
 | 0426 | `clock` は `uptime-ticks` と `world-ticks` | `world-day-ticks` を足す |
