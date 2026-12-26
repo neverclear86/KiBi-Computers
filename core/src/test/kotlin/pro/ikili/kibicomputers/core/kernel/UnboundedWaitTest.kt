@@ -80,6 +80,22 @@ class UnboundedWaitTest {
     }
 
     @Test
+    fun `eventuallyAfterは起こす前からもう真なら、起こさずに落ちる`() {
+        var caused = 0
+        val e = assertThrows<AssertionError> { eventuallyAfter({ "前からのプロンプト" }, cause = { caused++ }) { true } }
+        assertTrue(e.message!!.contains("出来事の前から成り立っている: 前からのプロンプト"), e.message)
+        assertEquals(0, caused, "落とすときは起こさない")
+    }
+
+    @Test
+    fun `eventuallyAfterは1回だけ起こし、真になるまでの間だけstepを回す`() {
+        val calls = ArrayList<String>()
+        var steps = 0
+        eventuallyAfter({ "進まない" }, cause = { calls += "cause" }, step = { calls += "step"; steps++ }) { steps >= 3 }
+        assertEquals(listOf("cause", "step", "step", "step"), calls)
+    }
+
+    @Test
     fun `eventuallyは割り込まれたら説明を付けて落ち、割り込みのフラグを立て直す`() {
         val lines = capturedLines {
             try {
