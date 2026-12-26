@@ -1207,8 +1207,11 @@ object MachineSaveGameTests {
         helper.startSequence().thenWaitUntil {
             helper.assertTrue(machine.state == MachineState.RUNNING && !machine.isBooting, "the machine should boot but was ${machine.state}")
             helper.assertTrue(be.identity == null, "the case should not be saved yet")
-            // 周期を始める前に、台が待機点（READY）にいるのを待つ（標準 OS の init が動き始めたばかりで step が走っていると、
-            // 止めてから autosaveQuiesceTicks のうちに READY にならず、窓と関係なく飛ばされて、あとの検査が別の文言で落ちる）
+            // 周期を始める前に、シェルが入力を待って台が待機点（READY）にいるのを待つ（標準 OS の起動の途中で step が走っていると、
+            // 止めてから autosaveQuiesceTicks のうちに READY にならず、窓と関係なく飛ばされて、あとの検査が別の文言で落ちる）。
+            // READY だけでは、init が一度も走っていなくても真になる
+            val processes = machine.describeProcesses()
+            helper.assertTrue("/bin/sh=WAITING_EVENT " in processes, "the shell should wait for input but was $processes")
             val readiness = machine.saveReadiness()
             helper.assertTrue(readiness == SaveReadiness.READY, "the machine should be at a wait point but was $readiness")
         }.thenExecute {

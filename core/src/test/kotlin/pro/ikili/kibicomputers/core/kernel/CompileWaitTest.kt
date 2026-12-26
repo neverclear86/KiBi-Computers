@@ -278,7 +278,8 @@ class CompileWaitTest {
         val outB = AtomicReference<Any>()
         val a = m.spawnTest(h.program(emptyModule()), execer("/bin/x", outA))
         val b = m.spawnTest(h.program(emptyModule()), execer("/bin/y", outB, ProcessKind.WAIT_POINT))
-        tickUntil { m.awaitingLoad(a) && m.awaitingLoad(b) }
+        // 1 本目の読み込みが始まってから止める（始まっていなければ、どちらも取り消されて「読み込みは続き」を確かめられない）
+        tickUntil { loading.size == 1 && m.awaitingLoad(a) && m.awaitingLoad(b) }
         m.lock.withLockValue {
             m.killLocked(a, KillSignal.KILL)
             m.killLocked(b, KillSignal.KILL)
@@ -502,7 +503,8 @@ class CompileWaitTest {
         b.mountRoot(*files.toTypedArray())
         // 台 A が上限まで積み、台 B が同じものを exec して全部に相乗りする
         val pidsA = files.map { (path, _) -> a.spawnTest(h.program(emptyModule()), execer(path, AtomicReference())) }
-        tickUntil { programs.pendingOf(a.id) == limit && pidsA.all { a.stateOf(it) == ProcessState.WAITING_HOST } }
+        // 数は、読み込みが始まる前にもそろう。始まる前に A を止めると、1 本目も B の数に移る（#1419）
+        tickUntil { loading.size == 1 && programs.pendingOf(a.id) == limit && pidsA.all { a.stateOf(it) == ProcessState.WAITING_HOST } }
         val outsB = files.map { AtomicReference<Any>() }
         val pidsB = files.mapIndexed { i, (path, _) -> b.spawnTest(h.program(emptyModule()), execer(path, outsB[i])) }
         tickUntil { pidsB.all { b.stateOf(it) == ProcessState.WAITING_HOST } }
