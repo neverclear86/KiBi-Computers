@@ -16,6 +16,7 @@ import pro.ikili.kibicomputers.core.runtime.component.link.ComponentPlan
 import pro.ikili.kibicomputers.core.runtime.component.link.ComponentProgram
 import pro.ikili.kibicomputers.core.runtime.component.link.ExportItem
 import pro.ikili.kibicomputers.core.runtime.component.link.FuncRef
+import pro.ikili.kibicomputers.core.runtime.validation.UserReasons
 
 /**
  * p2 のコマンド（`wasi:cli/run` を export するコンポーネント）のドライバー（#267。ADR 0267）。`run` を呼ぶ。
@@ -84,7 +85,10 @@ internal class WasiP2Driver private constructor(private val run: FuncRef, waitPo
         /** [plan] の `run`（[create] の規則）。合わなければ `NOEXEC` の `FsException` */
         fun runOf(plan: ComponentPlan): FuncRef {
             val names = plan.exports.keys.filter { WasiP2Versions.key(it) == WasiP2Host.RUN }
-            if (names.isEmpty()) fsError(Errno.NOEXEC, "wasi:cli/run@0.2.<n> を export していない")
+            if (names.isEmpty()) {
+                val p3 = plan.exports.keys.any { it.startsWith("${WasiP2Host.RUN}@0.3.") }
+                fsError(Errno.NOEXEC, "wasi:cli/run@0.2.<n> を export していない", if (p3) UserReasons.WASI_P3 else UserReasons.NO_RUN)
+            }
             if (names.size > 1) fsError(Errno.NOEXEC, "wasi:cli/run の export が 2 つ以上ある（$names）")
             val inst = plan.exports.getValue(names.single()) as? ExportItem.Instance ?: fsError(Errno.NOEXEC, "${names.single()} がインスタンスでない")
             val f = (inst.exports["run"] as? ExportItem.Func)?.ref ?: fsError(Errno.NOEXEC, "${names.single()} に run がない")

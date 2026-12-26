@@ -139,7 +139,7 @@ internal class MachineSwapper(
     /** 書いた世代と、その元の台の表 */
     private class Saved(val identity: MachineIdentity, val states: SavedStateComparison)
 
-    private val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+    private val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = h.moduleStore)
     private val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
     private val random = Random(plan.seed)
     private val postponed = TreeMap<String, Int>()

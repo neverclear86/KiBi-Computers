@@ -61,7 +61,7 @@ class ScreenWatchersTest {
         assertTrue(traffic.bytesSent(near) > 0)
 
         // 描いた分は描画命令で届き、キーフレームは増えない
-        text.write(0, 0, "hi", 0xFFFFFF, 0)
+        text.write(0, 0, "hi", CellColor.rgb(0xFFFFFF), CellColor.DEFAULT)
         w.step(1)
         assertEquals(2, host.messages(near))
         assertEquals(1, host.keyframes(near))
@@ -100,6 +100,24 @@ class ScreenWatchersTest {
         w.step(10)
         assertEquals(2, host.candidateCalls)
         assertTrue(w.isWatching(p))
+    }
+
+    @Test
+    fun `screens with different phases scan on different ticks after the first one`() {
+        fun scanTicks(phase: Int): List<Long> {
+            val w = ScreenWatchers<Player>(scanIntervalTicks = 10, scanPhase = phase)
+            val h = Host()
+            val s = ScreenSyncSender(TextBuffer(10, 3))
+            return (3L..30L).filter { now ->
+                val before = h.candidateCalls
+                w.tick(now, s, h, null)
+                h.candidateCalls > before
+            }
+        }
+        // 最初の tick は、位相に関係なくすぐ探す
+        assertEquals(listOf(3L, 10L, 20L, 30L), scanTicks(0))
+        assertEquals(listOf(3L, 7L, 17L, 27L), scanTicks(3))
+        assertEquals(listOf(3L, 4L, 14L, 24L), scanTicks(-4))
     }
 
     @Test
@@ -251,13 +269,15 @@ class ScreenWatchersTest {
 
     @Test
     fun `per-player budget limits the total and near or quiet screens go first`() {
-        // 予算は 1 tick あたり 25 バイト（1秒分は 500 バイト）。キーフレーム（10x3 の文字画面）は約 260 バイト、
+        // 予算は 1 tick あたり 25 バイト（1秒分は 500 バイト）。キーフレーム（色の違うセルで埋めた 10x3 の文字画面）は約 220 バイト、
         // 1 tick の描画命令は十数バイト
         val tr = ScreenSyncTraffic<Player>(playerBytesPerSecond = 25 * 20, serverBytesPerSecond = 1 shl 30)
         val p = Player("p", 0.0)
         host.players += p
         val nearText = TextBuffer(10, 3)
         val farText = TextBuffer(10, 3)
+        nearText.fillWithDistinctColors()
+        farText.fillWithDistinctColors()
         val near = ScreenSyncSender(nearText)
         val far = ScreenSyncSender(farText)
         val nearHost = Host().also { it.players += p }
@@ -277,16 +297,16 @@ class ScreenWatchersTest {
         assertEquals(1, farHost.keyframes(p))
         // 予算を使い切らせる
         repeat(30) { t ->
-            nearText.write(0, t % 3, "n$t", 0xFFFFFF, 0)
-            farText.write(0, t % 3, "f$t", 0xFFFFFF, 0)
+            nearText.write(0, t % 3, "n$t", CellColor.rgb(0xFFFFFF), CellColor.DEFAULT)
+            farText.write(0, t % 3, "f$t", CellColor.rgb(0xFFFFFF), CellColor.DEFAULT)
             tick(1L + t)
         }
         val before = tr.bytesSent(p)
         val farBefore = farHost.messages(p)
         val nearBefore = nearHost.messages(p)
         for (t in 31L..230L) {
-            nearText.write(0, (t % 3).toInt(), "n$t", 0xFFFFFF, 0)
-            farText.write(0, (t % 3).toInt(), "f$t", 0xFFFFFF, 0)
+            nearText.write(0, (t % 3).toInt(), "n$t", CellColor.rgb(0xFFFFFF), CellColor.DEFAULT)
+            farText.write(0, (t % 3).toInt(), "f$t", CellColor.rgb(0xFFFFFF), CellColor.DEFAULT)
             tick(t)
         }
         val sent = tr.bytesSent(p) - before
@@ -321,16 +341,17 @@ class ScreenWatchersTest {
         val w = watchers(resync = 40)
         val p = Player("p", 1.0)
         host.players += p
+        text.fillWithDistinctColors()
         // 初めの予算は 20 バイトしかないが、残りが正なのでキーフレームは送る（残りは負になる）
         w.step(0, tr)
         assertEquals(1, host.keyframes(p))
-        text.write(0, 0, "x", 0xFFFFFF, 0)
+        text.write(0, 0, "x", CellColor.rgb(0xFFFFFF), CellColor.DEFAULT)
         w.step(1, tr)
         assertTrue(w.isThrottled(p), "commands over the budget should throttle the player")
         assertEquals(1L, tr.throttled(p))
         // 予算がずっと負なので、止められたまま。画面全体を作り直してもみない
         for (t in 2L..100L) {
-            text.write(0, 1, "y$t", 0xFFFFFF, 0)
+            text.write(0, 1, "y$t", CellColor.rgb(0xFFFFFF), CellColor.DEFAULT)
             w.step(t, tr)
         }
         assertEquals(1, host.keyframes(p))
@@ -356,7 +377,7 @@ class ScreenWatchersTest {
         val b = Player("b", 2.0)
         host.players += listOf(a, b)
         repeat(200) { t ->
-            text.write(0, t % 3, "t$t", 0xFFFFFF, 0)
+            text.write(0, t % 3, "t$t", CellColor.rgb(0xFFFFFF), CellColor.DEFAULT)
             w.step(t.toLong(), tr)
         }
         assertTrue(tr.totalBytes <= 200 * 10 + 10 * 20 + 300, "sent ${tr.totalBytes} bytes")

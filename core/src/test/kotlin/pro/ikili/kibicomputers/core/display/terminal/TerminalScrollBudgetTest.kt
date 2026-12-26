@@ -49,13 +49,13 @@ class TerminalScrollBudgetTest {
     }
 
     @Test
-    fun `続けて来たスクロールは1回の写しと消去になる`() {
+    fun `続けて来たスクロールは1回のスクロールになる`() {
         val t = AnsiTerminal(TextBuffer(160, 50), 256)
         t.write("top\r\n")
         val before = t.buffer.revision
         t.write("\u001b[S".repeat(5000))
-        // 写し・消去・カーソルの3つだけ（1回ごとに写すと 10,000 回になる）
-        assertTrue(t.buffer.revision - before <= 3, "revisions: ${t.buffer.revision - before}")
+        // スクロールとカーソルの2つだけ（1回ごとに書くと 5,000 回になる）
+        assertTrue(t.buffer.revision - before <= 2, "revisions: ${t.buffer.revision - before}")
         // 画面の高さ以上送ったので、全部消えている
         assertTrue(rows(t.buffer).all { it.isEmpty() })
         // 重さは、読んだバイトと画面1枚分
@@ -99,14 +99,49 @@ class TerminalScrollBudgetTest {
     }
 
     @Test
-    fun `1行送りの連打は上限で止まる`() {
+    fun `160x50 の1行のスクロールの重さは 200 以下`() {
+        val t = AnsiTerminal(TextBuffer(160, 50), 256)
+        // 下端の LF・SU と DL、上端の RI・SD と IL（どれも 1 行分）
+        for (seq in listOf("\u001b[50;1H\n", "\u001b[S", "\u001b[H\u001bM", "\u001b[T", "\u001b[L", "\u001b[M")) {
+            t.write(seq)
+            assertTrue(t.cost <= 200, "${seq.drop(1)}: cost ${t.cost}")
+        }
+    }
+
+    @Test
+    fun `大きさの変更で作り直したセルも重さに数える`() {
+        val t = AnsiTerminal(TextBuffer(4, 2), 256)
+        t.resize(6, 3)
+        assertEquals(6L * 3, t.cost)
+        // 幅が同じなら、増えた行だけを作る
+        t.resize(6, 5)
+        assertEquals(6L * 2, t.cost)
+        // 代替画面の間は、控えの画面の分も数える
+        t.write("\u001b[?1049h")
+        t.resize(8, 5)
+        assertEquals(8L * 5 * 2, t.cost)
+    }
+
+    @Test
+    fun `外から大きさを変えた後の書き込みは、控えの作り直しを数え、上限を超えても1バイトは読む`() {
+        val t = AnsiTerminal(TextBuffer(4, 2), 256)
+        t.write("\u001b[?1049h")
+        t.buffer.resize(6, 3)
+        val bytes = "ab".encodeToByteArray()
+        assertEquals(1, t.write(bytes, 0, bytes.size, 1))
+        // 控えの 6x3 セルと、読んだ1バイトと、書いた1セル
+        assertEquals(6L * 3 + 2, t.cost)
+    }
+
+    @Test
+    fun `1行送りの連打も上限で止まる`() {
         val t = AnsiTerminal(TextBuffer(160, 50), 256)
         // カーソルを最後の行に置き、LF のたびにスクロールさせる
         t.write("\u001b[50;1H")
         val attack = "x\n".repeat(10_000).encodeToByteArray()
         val read = t.write(attack, 0, attack.size, 64_000)
-        // 1行ごとに画面1枚分写すので、64,000 セルなら 8 行ほどで止まる
-        assertTrue(read in 2..40, "read $read")
+        // 1行送りは消した行（160 セル）だけなので、64,000 セルなら 390 行ほど進んで止まる
+        assertTrue(read in 500..1_000, "read $read")
         assertTrue(t.cost < 64_000 + 160 * 50 + 160, "cost ${t.cost}")
     }
 }

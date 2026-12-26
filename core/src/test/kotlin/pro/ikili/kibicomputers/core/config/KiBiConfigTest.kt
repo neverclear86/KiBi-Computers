@@ -82,6 +82,7 @@ class KiBiConfigTest {
             KiBiConfig.MAX_PENDING_LOADS_PER_OWNER,
             KiBiConfig.MAX_BUSY_THREADS_PER_OWNER,
             KiBiConfig.GUARANTEED_BUSY_THREADS_PER_OWNER,
+            KiBiConfig.MAX_SAVED_MIB_PER_OWNER,
             KiBiConfig.SCREEN_OWNER_BYTES_PER_SECOND,
             KiBiConfig.ACCESS_OP_PERMISSION_LEVEL,
             KiBiConfig.ACCESS_PENDING_INVITE_HOURS,
@@ -107,10 +108,13 @@ class KiBiConfigTest {
                 KiBiConfig.HOST_FILES_TOTAL to 100,
                 KiBiConfig.MAX_CONCURRENT_MACHINES_PER_OWNER to 3,
                 KiBiConfig.MAX_PENDING_LOADS_PER_OWNER to 7,
+                KiBiConfig.MAX_SAVED_MIB_PER_OWNER to 5,
                 KiBiConfig.SCREEN_OWNER_BYTES_PER_SECOND to 11_000,
             ),
         )
+        assertEquals(5L * 1024 * 1024, KiBiConfig.machineSaveConfig(values).maxSavedBytesPerOwner)
         for (v in listOf(values, ConfigValues.DEFAULTS)) {
+            assertEquals(0L, KiBiConfig.machineSaveConfig(v, ownerGroups = false).maxSavedBytesPerOwner)
             val scheduler = KiBiConfig.schedulerConfig(v, ModuleStore.NONE, ownerGroups = false)
             assertEquals(0, scheduler.maxConcurrentMachinesPerGroup)
             assertEquals(0, scheduler.maxPendingLoadsPerGroup)

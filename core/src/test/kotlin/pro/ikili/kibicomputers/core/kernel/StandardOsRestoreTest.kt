@@ -55,6 +55,9 @@ class StandardOsRestoreTest {
     @TempDir
     lateinit var dir: Path
 
+    /** スケジューラと保存の置き場で共有する、モジュールの置き場（#1285） */
+    private val modules = MemoryModuleStore()
+
     private val limit = Duration.ofSeconds(180)
     private val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
 
@@ -220,8 +223,8 @@ class StandardOsRestoreTest {
 
     @Test
     fun `shは戻るとプロンプトと入力中の行を描き直し、続きの入力も効く`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val (saved, pid) = saveRunning(h, store, "sh") { m, host, _ ->
                 assertTrue(host.text().endsWith("$ "), host.text())
                 m.offerConsoleInput("echo hi".toByteArray())
@@ -274,8 +277,8 @@ class StandardOsRestoreTest {
      * @param prefix 保存前に、1 回の入力で送るエスケープシーケンスの途中まで
      */
     private fun restoredShellRedrawsAfterEscape(prefix: String) = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val (saved, pid) = saveRunning(h, store, "sh") { m, host, p ->
                 assertTrue(host.text().endsWith("$ "), host.text())
                 m.offerConsoleInput("echo hi".toByteArray())
@@ -330,8 +333,8 @@ class StandardOsRestoreTest {
      * 頭から描く
      */
     private fun restoredShellKeepsKilledNotice(blockers: Int) = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val word = "x".repeat(170)
             val (m0, host0, pid) = start(h, "sh")
             m0.offerConsoleInput("echo $word".toByteArray())
@@ -393,7 +396,7 @@ class StandardOsRestoreTest {
      * あふれた分だけなら、画面はそのままのことが多いので、相対の描き直しで同じ場所に描き、画面は変わらない
      */
     private fun shellRedrawsOnQueueSignal(withRestored: Boolean) = timeout(limit) {
-        Harness(execRuntime = EndiveRuntime()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val (m, host, pid) = start(h, "sh")
             val line = "$ echo " + "x".repeat(73)
             m.offerConsoleInput(("echo " + "x".repeat(170)).toByteArray())
@@ -449,8 +452,8 @@ class StandardOsRestoreTest {
     @Test
     fun `保存したときにTTYに残っていた出力は、誰も書かなくても戻した画面に出る`() = timeout(limit) {
         // #1286: 配る印は写しに入らないので、復元で付け直す。cat は入力を待つだけで、戻っても何も書かない
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val (m, before, _) = start(h, "cat")
             val captured = m.lock.withLockValue {
                 val left = "left over\n".toByteArray()
@@ -473,8 +476,8 @@ class StandardOsRestoreTest {
     @Test
     fun `保存したときにTTYが満杯で書き込みを待つプロセスは、戻ると起きて書き終える`() = timeout(limit) {
         // #1286: 配る印を付け直さないと、戻した台の TTY は空かず、WRITABLE を待つ書き手は起きない
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val (m, before, pid) = start(h, "cat")
             val filler = "z".repeat(MachineLimits.CONSOLE_OUTPUT_BYTES)
             m.lock.withLockValue {
@@ -506,8 +509,8 @@ class StandardOsRestoreTest {
 
     @Test
     fun `nanoは戻ると代替画面に入り直して全体を描き直す`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val (saved, pid) = saveRunning(h, store, "nano", listOf("note.txt")) { m, host, _ ->
                 assertTrue(host.terminal.alternateScreen)
                 m.offerConsoleInput("hello".toByteArray())
@@ -543,10 +546,10 @@ class StandardOsRestoreTest {
 
     @Test
     fun `lsdev -wは戻ると一覧を読み直して差を書き、続きの接続も書く`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         val a = "00000000-0000-4000-8000-0000000001a1"
         val b = "00000000-0000-4000-8000-0000000001b2"
-        Harness(execRuntime = EndiveRuntime()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val (saved, pid) = saveRunning(h, store, "lsdev", listOf("-w")) { m, host, _ ->
                 assertTrue(m.devices.attach(a, Gadget()))
                 assertTrue(m.devices.attach(b, Gadget()))
@@ -577,8 +580,8 @@ class StandardOsRestoreTest {
 
     @Test
     fun `manは戻ると代替画面に入り直し、rawのまま同じページの同じ位置を描き直す`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             var before = ""
             val (saved, pid) = saveRunning(h, store, "man", listOf("man"), mapOf("/usr/share/man/man1/man.1" to imageFile("/usr/share/man/man1/man.1"))) { m, host, p ->
                 assertTrue(host.terminal.alternateScreen)
@@ -613,7 +616,7 @@ class StandardOsRestoreTest {
 
     @Test
     fun `キューを開けなくてもshは入力だけを待って動く`() = timeout(limit) {
-        Harness(execRuntime = EndiveRuntime()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val host = ScreenHost()
             val m = h.machine(fuelPerTick = 10_000_000, host = host, memoryBytes = 16L * 1024 * 1024)
             m.vfs.mount(VfsPath.ROOT, TestMemoryFileSystem(), readOnly = false, source = "test:root")
@@ -650,7 +653,7 @@ class StandardOsRestoreTest {
      * 不正なハンドルを drop せず（drop はトラップ）に手放し、入力だけを待って続ける（#87、ADR 0087）
      */
     private fun survivesBrokenQueue(program: String, args: List<String>, typed: String, expect: (ScreenHost) -> Boolean) = timeout(limit) {
-        Harness(execRuntime = EndiveRuntime()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val host = ScreenHost()
             val m = h.machine(fuelPerTick = 10_000_000, host = host, memoryBytes = 16L * 1024 * 1024)
             m.vfs.mount(VfsPath.ROOT, TestMemoryFileSystem(), readOnly = false, source = "test:root")
@@ -687,8 +690,8 @@ class StandardOsRestoreTest {
 
     @Test
     fun `viは戻ると代替画面に入り直して全体を描き直し、挿入を続けられる`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val (saved, pid) = saveRunning(h, store, "vi", listOf("note.txt")) { m, host, _ ->
                 assertTrue(host.terminal.alternateScreen)
                 m.offerConsoleInput("ihello".toByteArray())

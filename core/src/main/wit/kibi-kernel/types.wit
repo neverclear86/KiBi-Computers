@@ -4,7 +4,8 @@ package kibi:kernel@0.1.0;
 interface types {
     /// エラー。WASI p1 の errno（`wasi_snapshot_preview1`）から success を除いた名前を、同じ順に並べる。
     /// p1 向けの import では、p1 の errno = 判別子 + 1 で写る（例: `invalid` は判別子 27、p1 の `inval` は 28）。
-    /// マシン全体の上限に当たったら `nfile`、プロセスのハンドル表が満杯なら `mfile`。
+    /// プロセスのハンドル表が満杯なら `mfile`。マシン全体の上限は、ふつうは `nfile`。`again`・`mfile` を返すものもある
+    /// （docs/syscalls/ja/kibi-abi.md と各関数の説明）。
     enum error-code {
         too-big,
         access,

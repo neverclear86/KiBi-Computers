@@ -9,6 +9,7 @@ import pro.ikili.kibicomputers.core.kernel.io.PipeEnd
 import pro.ikili.kibicomputers.core.kernel.obj.HandleEntry
 import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
+import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.kernel.process.StepResult
 import pro.ikili.kibicomputers.core.kernel.time.Timer
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
@@ -93,7 +94,7 @@ class MachineSnapshotContentTest {
     }
 
     @Test
-    fun `モジュールがストアにないプロセスはUNSAVEABLE`() = timeout(limit) {
+    fun `モジュールがまだ置き場になくても、元のバイト列を持っていれば保存できる`() = timeout(limit) {
         val store = MemoryModuleStore()
         Harness(moduleStore = store).use { h ->
             val m = h.machine()
@@ -101,10 +102,9 @@ class MachineSnapshotContentTest {
             val program = h.program(emptyModule())
             val pid = m.spawnTest(program, gated(gate, kind = ProcessKind.WAIT_POINT))
             h.tickUntilTrue { m.stateOf(pid) == ProcessState.WAITING_EVENT }
+            assertFalse(store.contains(program.moduleSource.originalHash))
             assertEquals(SaveReadiness.READY, m.saveReadiness())
-            store.remove(program.moduleSource.originalHash)
-            assertEquals(SaveReadiness.UNSAVEABLE, m.saveReadiness())
-            assertEquals(listOf(pid), m.captureCopy(CapturePolicy.SKIP_IF_TRANSIENT)!!.killedPids)
+            assertEquals(emptyList<Int>(), m.captureCopy(CapturePolicy.SKIP_IF_TRANSIENT)!!.killedPids)
             gate.open()
             m.stop()
         }
@@ -188,12 +188,32 @@ class MachineSnapshotContentTest {
     }
 
     @Test
-    fun `execで読み込んだモジュールは置き場に書く`() = timeout(limit) {
-        val store = MemoryModuleStore()
-        Harness(moduleStore = store).use { h ->
-            val program = h.program(emptyModule())
-            assertTrue(store.contains(program.moduleSource.originalHash))
-            assertTrue(store.contains(ModuleStore.sha256(store.get(program.moduleSource.originalHash)!!)))
+    fun `写しに残ったプロセスのモジュールだけを、中身の重複を除いて渡す`() = timeout(limit) {
+        Harness().use { h ->
+            val m = h.machine()
+            val gate = Gate(m)
+            fun waiting(program: Program, saveable: Boolean = true): Int {
+                val driver = gated(gate, kind = ProcessKind.WAIT_POINT)
+                if (!saveable) driver.abiPayload = null
+                return m.spawnTest(program, driver).also { pid -> h.tickUntilTrue { m.stateOf(pid) == ProcessState.WAITING_EVENT } }
+            }
+            val shared = h.program(emptyModule())
+            val other = h.program(emptyModule())
+            waiting(shared)
+            waiting(shared)
+            waiting(other)
+            // 写しの中で殺すプロセスのモジュールは入らない
+            val killed = waiting(h.program(emptyModule()), saveable = false)
+            val copy = m.captureCopy(CapturePolicy.SKIP_IF_TRANSIENT)!!
+            assertEquals(listOf(killed), copy.killedPids)
+            val source = copy.toSource()
+            assertEquals(listOf(shared, other).map { it.moduleSource.originalHex }, source.modules.map { it.hex })
+            assertTrue(source.modules.first().bytes === shared.sourceBytes, "写さずに渡す")
+            // 台を外した後は写しだけがバイト列を持つので、書き込み待ちの見積もりに入れる
+            val abi = copy.abiCaptures.values.sumOf { it.payload.estimatedBytes }
+            assertEquals(abi + source.modules.sumOf { it.bytes.size.toLong() }, source.estimatedBytes)
+            gate.open()
+            m.stop()
         }
     }
 }

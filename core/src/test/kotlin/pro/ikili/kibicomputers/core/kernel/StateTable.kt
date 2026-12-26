@@ -94,6 +94,7 @@ internal class SavedStateRules(
                 "KernelClocks.monotonicOffsetNanos" to "今の JVM の時計に対するずれ。保存するのは snapshot の値（ADR 0064）。続くことは SavedStateComparison が確かめる",
                 "KernelClocks.uptimeOffsetTicks" to "今の tick の番号に対するずれ（同上）",
                 "ObjectTable.counts" to "中身から数え直す（ObjectTable.recount。#1290）",
+                "ObjectTable.pathBytes" to "中身から数え直す（ObjectTable.recount。#1396）",
                 "ObjectTable.visited" to "テスト用の数え口（#1290）",
                 "ProcessTable.limit" to "戻す側の設定から来る（MachineConfig.maxProcesses）",
                 "EventHub.maxQueues" to "戻す側の設定から来る（#719）",

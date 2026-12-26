@@ -8,9 +8,10 @@ import org.jetbrains.annotations.ApiStatus
  * 見ているプレイヤーがいる間だけ、画面バッファに描画命令を記録させる。tick の終わりに [flush] を1回呼ぶと、
  * その tick に送るバイト列（フラグメントの並び）を返す。見ている全員に同じバイト列を送る。
  *
- * - 命令が画面全体（キーフレーム）の大きさの半分を超えた tick は、命令を捨ててキーフレームを送る。
+ * - 命令の勘定（バイト数 + 再生の重さの分。[DrawLog]。#1300）が画面全体（キーフレーム）の大きさの半分を超えた tick は、
+ *   命令を捨ててキーフレームを送る。
  * - 新しく見に来たプレイヤーには、その tick の終わりの画面をキーフレームで送る。
- * - 1画面あたりの送信量（バイト/秒）が [bytesPerSecond] を超えたら送るのを止め、余裕ができたらキーフレームを送る。
+ * - 1画面あたりの勘定が [bytesPerSecond] を超えたら送るのを止め、余裕ができたらキーフレームを送る。
  * - 1つのフラグメントは [maxFragmentSize] バイト以下にする（パケット1つの大きさの上限に収めるため）。
  *
  * バイト列の形式は、同じ版の MOD のサーバーとクライアントの間だけで使う（保存しない）。
@@ -73,6 +74,7 @@ public constructor(
         fun keyframe(): List<ByteArray> = keyframe ?: fragments(encodeKeyframe()).also { keyframe = it }
 
         var forWatchers: List<ByteArray> = emptyList()
+        var forWatchersWorkCharge = 0
         if (hasWatchers) {
             val log = log
             val needsKeyframe = keyframePending || log == null || log.overflow
@@ -81,7 +83,7 @@ public constructor(
                 if (budget <= 0) {
                     // 送りすぎなので、この tick は送らない。余裕ができたら画面全体を送る
                     keyframePending = true
-                } else if (log == null || needsKeyframe || log.size > keyframeSize() / 2) {
+                } else if (log == null || needsKeyframe || log.charge > keyframeSize() / 2) {
                     forWatchers = keyframe()
                     keyframePending = false
                 } else {
@@ -89,7 +91,9 @@ public constructor(
                     out.byte(SyncOps.KIND_COMMANDS)
                     out.put(log.out.bytes, 0, log.size)
                     forWatchers = fragments(out)
+                    forWatchersWorkCharge = log.workCharge
                     charge(forWatchers)
+                    budget -= forWatchersWorkCharge
                 }
             }
         }
@@ -97,7 +101,7 @@ public constructor(
         val forNewWatchers = if (hasNewWatchers) keyframe() else emptyList()
         keyframe?.let { charge(it) }
         startRecording()
-        return ScreenSyncFlush(forWatchers, forNewWatchers)
+        return ScreenSyncFlush(forWatchers, forNewWatchers, forWatchersWorkCharge)
     }
 
     private fun startRecording() {
@@ -119,10 +123,11 @@ public constructor(
 
     private fun keyframeSize(): Int = text.snapshotSize + (pixels?.snapshotSize ?: 0)
 
-    /** いまキーフレームを送ると、フラグメントの合計で何バイトになるか（目安）。 */
+    /** いまキーフレームを送ると、フラグメントの合計で何バイトになるかの上限。 */
     internal val keyframeBytes: Int
         get() {
-            val message = keyframeSize() + 2
+            // ピクセル画面の snapshotSize は、そのまま上限
+            val message = text.maxSnapshotSize + (pixels?.snapshotSize ?: 0) + 2
             return message + (message + maxFragmentSize - 2) / (maxFragmentSize - 1)
         }
 
@@ -180,11 +185,13 @@ public constructor(
  *
  * @property forWatchers 前から見ているプレイヤー全員に送るもの。空なら送らない
  * @property forNewWatchers この tick に新しく見に来たプレイヤー全員に送るもの（キーフレーム）。空なら送らない
+ * @property forWatchersWorkCharge [forWatchers] の再生の重さの分。予算の勘定は、バイト数にこれを足した値（#1300。キーフレームは 0）
  */
 @ApiStatus.Internal
 public class ScreenSyncFlush(
     @JvmField public val forWatchers: List<ByteArray>,
     @JvmField public val forNewWatchers: List<ByteArray>,
+    @JvmField public val forWatchersWorkCharge: Int,
 ) {
     /** 何も送らないか。 */
     public val isEmpty: Boolean
@@ -193,7 +200,7 @@ public class ScreenSyncFlush(
     public companion object {
         /** 何も送らない。 */
         @JvmField
-        public val EMPTY: ScreenSyncFlush = ScreenSyncFlush(emptyList(), emptyList())
+        public val EMPTY: ScreenSyncFlush = ScreenSyncFlush(emptyList(), emptyList(), 0)
     }
 }
 
@@ -214,18 +221,35 @@ public interface ScreenSyncTarget {
  * クライアント側の、1つの画面の同期（#140）。[ScreenSyncSender] が作ったフラグメントを順に受け取り、
  * 画面バッファに再生する。再生には、サーバーと同じ `core` の描画関数を使う。
  *
+ * クライアントの画面は、サーバーが知らないうちに作り直されて空になることがある（壊すのを断られたときなど）。そのため、
+ * キーフレームを受けるまでは描画命令を当てずに捨て、送り直し（キーフレーム）を1回だけ頼む（#1300）。命令が来ない画面は、
+ * 描こうとしてから [KEYFRAME_WAIT_TICKS] の間キーフレームが届かなければ頼む。
+ *
  * スレッドセーフではない。
  */
 @ApiStatus.Internal
 public class ScreenSyncReceiver {
     private var pending: SyncWriter? = null
 
+    // キーフレームを当てたか
+    private var hasKeyframe = false
+
+    // キーフレームを受ける前の描画命令を捨てたか
+    private var droppedCommands = false
+
+    // 送り直しを頼んだ（頼むことにした）か。キーフレームが届くまで、もう頼まない
+    private var requested = false
+
+    // キーフレームがないまま、最初に描こうとした tick
+    private var drawnSince: Long? = null
+
     /**
      * フラグメントを1つ受け取る。メッセージの最後のフラグメントなら、[target] に書き込む。
      *
-     * @return メッセージを書き込んだか（途中のフラグメントなら false）
+     * @return メッセージを書き込んだか（途中のフラグメントと、キーフレームを受ける前の描画命令なら false）
      * @throws IllegalArgumentException データが壊れているとき。それまでに受け取ったフラグメントは捨てる。
-     *   画面が途中まで書き換わっていることがあるので、キーフレームを送り直してもらう
+     *   画面が途中まで書き換わっていることがあるので、キーフレームを送り直してもらう（呼んだ側が頼む。
+     *   次のキーフレームまで、描画命令は捨てる）
      */
     @Throws(IllegalArgumentException::class)
     public fun receive(fragment: ByteArray, target: ScreenSyncTarget): Boolean {
@@ -245,16 +269,48 @@ public class ScreenSyncReceiver {
                 buffered.put(fragment, 1, fragment.size - 1)
                 SyncReader(buffered.bytes, 0, buffered.size)
             }
-            apply(reader, target)
-            return true
+            return apply(reader, target)
         } catch (e: IllegalArgumentException) {
-            pending = null
+            discard()
             throw e
         } catch (e: RuntimeException) {
             // 範囲外の添字など、壊れたデータで起きうるものはまとめて壊れたデータとして扱う
-            pending = null
+            discard()
             throw IllegalArgumentException("malformed screen sync data", e)
         }
+    }
+
+    /** [receive] の後に呼ぶ。キーフレームを受ける前の描画命令を捨てていて、送り直しを頼むべきなら true（1回だけ）。 */
+    public fun takeResyncRequest(): Boolean = droppedCommands && request()
+
+    /**
+     * 画面を描こうとするたびに呼ぶ。キーフレームを受けないまま [KEYFRAME_WAIT_TICKS] が過ぎていて、
+     * 送り直しを頼むべきなら true（1回だけ）。
+     *
+     * @param now いまの tick
+     */
+    public fun takeResyncRequestOnDraw(now: Long): Boolean {
+        if (hasKeyframe || requested) return false
+        val since = drawnSince
+        // 時計が戻ったら（クライアントのゲーム時間はサーバーに合わせ直される）、数え直す
+        if (since == null || now < since) {
+            drawnSince = now
+            return false
+        }
+        return now - since >= KEYFRAME_WAIT_TICKS && request()
+    }
+
+    private fun request(): Boolean {
+        if (requested) return false
+        requested = true
+        return true
+    }
+
+    // 壊れたデータを受けた: 受け取り途中を捨て、画面はキーフレームが届くまで信用しない。送り直しは呼んだ側が頼む
+    private fun discard() {
+        pending = null
+        hasKeyframe = false
+        requested = true
     }
 
     /** 受け取り途中のフラグメントを捨てる（画面を見るのをやめたときなど）。 */
@@ -262,7 +318,7 @@ public class ScreenSyncReceiver {
         pending = null
     }
 
-    private fun apply(input: SyncReader, target: ScreenSyncTarget) {
+    private fun apply(input: SyncReader, target: ScreenSyncTarget): Boolean {
         when (val kind = input.byte()) {
             SyncOps.KIND_KEYFRAME -> {
                 target.text.readSnapshot(input)
@@ -274,21 +330,37 @@ public class ScreenSyncReceiver {
                     target.pixelsIfCreated()?.clear()
                 }
                 require(!input.hasMore) { "trailing data after keyframe" }
+                hasKeyframe = true
+                droppedCommands = false
+                requested = false
+                drawnSince = null
             }
-            SyncOps.KIND_COMMANDS -> while (input.hasMore) command(input, target)
+            SyncOps.KIND_COMMANDS -> {
+                if (!hasKeyframe) {
+                    droppedCommands = true
+                    return false
+                }
+                while (input.hasMore) command(input, target)
+            }
             else -> throw IllegalArgumentException("unknown message kind: $kind")
         }
+        return true
+    }
+
+    public companion object {
+        /** 描こうとした画面がキーフレームを受けないまま、送り直しを頼むまでの tick 数（2秒）。仮の値 */
+        public const val KEYFRAME_WAIT_TICKS: Int = 40
     }
 
     private fun command(input: SyncReader, target: ScreenSyncTarget) {
         val text = target.text
         when (val op = input.byte()) {
-            SyncOps.TEXT_SET -> text.set(input.uint(), input.uint(), input.uint(), input.rgb(), input.rgb())
+            SyncOps.TEXT_SET -> text.set(input.uint(), input.uint(), input.uint(), input.color(), input.color())
             SyncOps.TEXT_WRITE -> {
                 val x = input.uint()
                 val y = input.uint()
-                val fg = input.rgb()
-                val bg = input.rgb()
+                val fg = input.color()
+                val bg = input.color()
                 val n = input.count(input.remaining)
                 val sb = StringBuilder(n)
                 repeat(n) {
@@ -299,11 +371,12 @@ public class ScreenSyncReceiver {
                 text.write(x, y, sb.toString(), fg, bg)
             }
             SyncOps.TEXT_FILL -> text.fill(
-                input.uint(), input.uint(), input.uint(), input.uint(), input.uint(), input.rgb(), input.rgb(),
+                input.uint(), input.uint(), input.uint(), input.uint(), input.uint(), input.color(), input.color(),
             )
             SyncOps.TEXT_COPY -> text.copy(input.sint(), input.sint(), input.sint(), input.sint(), input.sint(), input.sint())
             SyncOps.TEXT_RESIZE -> text.resize(input.uint(), input.uint())
             SyncOps.TEXT_CURSOR -> text.setCursor(input.uint(), input.uint(), input.byte() == 1)
+            SyncOps.TEXT_SCROLL -> text.scroll(input.uint(), input.uint(), input.sint(), input.color(), input.color())
             else -> pixelCommand(op, input, target)
         }
     }

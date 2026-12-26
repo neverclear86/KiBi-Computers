@@ -6,6 +6,7 @@
 - 番号は Issue 番号にそろえている
 - 追記（#1182）: `BLOCKING` はテスト専用（変換の比較用）。本番の `exec` は作らず、`maxBlockingProcesses` の設定も外した。本番でスレッドを持つ待ちの決まりは ADR 1182
 - 追記（#1266）: スレッドを持つ待ちには本数の枠があり、ワーカーのスタックは仮に 5 MiB（ほかのスレッドは 16 MiB のまま）。今の値は `docs/design/resources.md` の「スレッドを持つ待ちの枠」「ワーカーのスタック」
+- 追記（#1327）: 全台を止める `pauseAll`・`PauseHandle` は消した。止める口とディスパッチャーの今の決まりは `docs/design/resources.md` の「CPU と RAM の勘定」
 - 追記（#685）: p2 の `kibi:*` の pollable は、ハンドルのエントリに `WaitKey` を持たせず、親（stream か `kibi:*` の resource）が指すオブジェクトの `WaitKey` で待つ形にした（ADR 0685）
 
 ## 決めたこと（要約）

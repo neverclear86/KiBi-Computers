@@ -13,6 +13,7 @@ import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.kernel.process.ProgramCache
 import pro.ikili.kibicomputers.core.kernel.process.SnapshotCapableDriver
 import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
+import pro.ikili.kibicomputers.core.persist.ModulePut
 import pro.ikili.kibicomputers.core.persist.ModuleStore
 import pro.ikili.kibicomputers.core.persist.SnapshotSection
 import pro.ikili.kibicomputers.core.kernel.process.StepResult
@@ -112,14 +113,21 @@ internal class MemoryModuleStore : ModuleStore {
     /** [get] が呼ばれた数 */
     val gets = AtomicInteger()
 
-    override fun put(sha256: ByteArray, bytes: ByteArray): Boolean {
+    override fun put(sha256: ByteArray, bytes: ByteArray): ModulePut {
         puts.incrementAndGet()
         require(ModuleStore.sha256(bytes).contentEquals(sha256)) { "ハッシュが合わない" }
-        modules[ModuleStore.hex(sha256)] = bytes.copyOf()
+        return if (modules.put(ModuleStore.hex(sha256), bytes.copyOf()) == null) ModulePut.ADDED else ModulePut.PRESENT
+    }
+
+    override fun sizeOf(hex: String): Long = modules[hex]?.size?.toLong() ?: 0
+
+    override fun remove(hex: String): Boolean {
+        modules.remove(hex)
         return true
     }
 
-    override fun contains(sha256: ByteArray): Boolean = sha256.size == 32 && modules.containsKey(ModuleStore.hex(sha256))
+    /** 置いてあるか */
+    fun contains(sha256: ByteArray): Boolean = modules.containsKey(ModuleStore.hex(sha256))
 
     override fun get(sha256: ByteArray): ByteArray? {
         gets.incrementAndGet()
@@ -128,7 +136,7 @@ internal class MemoryModuleStore : ModuleStore {
 
     /** [sha256] のモジュールを消す（「ストアにない」を作る） */
     fun remove(sha256: ByteArray) {
-        modules.remove(ModuleStore.hex(sha256))
+        remove(ModuleStore.hex(sha256))
     }
 }
 
@@ -148,7 +156,7 @@ internal class Harness(
     asyncify: Boolean = true,
     /** スケジューラの読み込みの上限（#40）。`null` ならカーネルは [ModuleLimits.DEFAULT] の値で上限をかける */
     moduleLimits: ModuleLimits? = if (execRuntime != null) ModuleLimits.DEFAULT else null,
-    /** モジュールの置き場（#82）。既定はメモリ上のもの。[program] で作ったモジュールはここに置く */
+    /** モジュールの置き場（#82）。既定はメモリ上のもの。保存して戻すテストは、`MachineSaveStore` にも同じものを渡す（#1285） */
     val moduleStore: ModuleStore = MemoryModuleStore(),
     /** ゲストの再起動で起動し直すまでの待ち（#635） */
     rebootBackoff: RebootBackoff = RebootBackoff.DEFAULT,
@@ -237,9 +245,7 @@ internal class Harness(
     fun program(module: FakeModule): Program {
         val bytes = "fake-module-${counter++}".toByteArray()
         runtime.define(bytes, module)
-        val program = Program.load(runtime, bytes)
-        moduleStore.put(ModuleStore.sha256(bytes), bytes)
-        return program
+        return Program.load(runtime, bytes)
     }
 
     fun module(program: Program): WasmModule = program.module
@@ -308,6 +314,19 @@ internal class Harness(
  * （コンポーネントの起動の途中などで、一時的に取っていることがある）
  */
 internal fun Harness.assertNoThreadHolds() = eventually(30_000, "スレッドを持つ待ちの枠を使っている") { scheduler.blockingProcesses == 0 }
+
+/**
+ * [machines] を全部止め（[Machine.quiesce]）、燃料を受け取って動いているプロセスがサーバー全体で 0 になるまで待つ。返したものを閉じると、
+ * 全部続ける。止めるのはスライスの単位なので、待つのは手持ちを使い切るまで。止めないマシンや、燃料を計測しないプロセスが
+ * 動いていると 0 にならない
+ */
+internal fun Harness.quiesceAndAwait(vararg machines: Machine): AutoCloseable {
+    val handles = machines.map { it.quiesce() }
+    // 止める前に「止められていない」と読んだ tryActivate はカーネルロックの中なので、ロックを一度取れば、その分も数え終わっている
+    machines.forEach { m -> m.lock.withLockValue { } }
+    eventuallyEquals(0, "止めたのに動いているプロセスがある") { scheduler.activeProcesses }
+    return AutoCloseable { handles.forEach { it.close() } }
+}
 
 internal fun Machine.spawnTest(program: Program, driver: ProcessDriver, unmetered: Boolean = false, parentPid: Int = 0): Int =
     spawn(program, driver, SpawnOptions(allowUnmetered = unmetered), parentPid)

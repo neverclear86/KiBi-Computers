@@ -47,6 +47,9 @@ class LimitLoweredRestoreTest {
     @TempDir
     lateinit var dir: Path
 
+    /** スケジューラと保存の置き場で共有する、モジュールの置き場（#1285） */
+    private val modules = MemoryModuleStore()
+
     private val limit = Duration.ofSeconds(120)
     private val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
 
@@ -109,13 +112,13 @@ class LimitLoweredRestoreTest {
         return m to outcomes.single()
     }
 
-    private fun harness(): Harness = Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).also { h ->
+    private fun harness(): Harness = Harness(execRuntime = EndiveRuntime(), moduleStore = modules).also { h ->
         h.scheduler.hooks.bootVolumes = BootVolumeOpener { id -> if (id == "root") BootVolume(TestMemoryFileSystem(), readOnly = false) else null }
     }
 
     @Test
     fun `キューとタイマーの上限を下げても戻り、新しく作るものだけを断る`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         harness().use { h ->
             val saved = save(h, store)
             val lowered = MachineConfig.builder().fuelPerTick(10_000_000).maxBlockingProcesses(64).maxEventQueues(1).maxArmedTimers(1).build()
@@ -137,7 +140,7 @@ class LimitLoweredRestoreTest {
 
     @Test
     fun `RAMを下げて写しが収まらなければ、上限の理由で冷えた起動になる`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         harness().use { h ->
             // RAM は書き込んだ区画だけを数えるので、プロセスを足して 1 ページ（64 KiB）より確かに多く使わせる
             val saved = save(h, store, extraProcesses = 7)

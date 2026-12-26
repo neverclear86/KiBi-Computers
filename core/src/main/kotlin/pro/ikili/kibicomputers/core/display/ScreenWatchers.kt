@@ -37,7 +37,8 @@ public interface ScreenSyncHost<P : Any> {
  *
  * - 目からの距離が [startDistance] 以内に入ったら見はじめ、[stopDistance] より遠ざかったらやめる（ヒステリシス）。
  *   見はじめる人は [scanIntervalTicks] に1回だけ探す（待っている画面の tick ごとの負荷を抑えるため）。
- *   見ている人が遠ざかったかは毎 tick 調べる。
+ *   見ている人が遠ざかったかは毎 tick 調べる。探す tick は [scanPhase] で画面ごとにずらし、全部の画面が同じ tick に
+ *   探さないようにする（#1300）。最初の tick は、ずらさずに探す（置いた直後に見えるように）。
  * - 見はじめた人には、その tick の終わりに画面全体（キーフレーム）を送り、以後は描画命令を送る。
  * - クライアントからの「送り直してほしい」（[requestResync]）は、お願いとして扱う。
  *   見ている人のものだけ受け付け、画面全体の送り直しは、プレイヤーと画面の組ごとに [resyncIntervalTicks] に1回までにする。
@@ -54,6 +55,7 @@ public interface ScreenSyncHost<P : Any> {
  * @param resyncIntervalTicks 画面全体を送り直す最短の間隔（tick）。仮の値（確定は #251）
  * @param scanIntervalTicks 見はじめる人を探す間隔（tick）
  * @param throttleRetryTicks 送信量の予算で止められた人に、画面全体を送ってみる最短の間隔（tick）。[ScreenSyncTraffic] の巡回の位置を残す間隔より短くする（上限あり）。仮の値（確定は #251）
+ * @param scanPhase 見はじめる人を探す tick の位相。接続層は画面の座標のハッシュを渡す
  */
 @ApiStatus.Internal
 public class ScreenWatchers<P : Any>
@@ -65,6 +67,7 @@ public constructor(
     private val resyncIntervalTicks: Int = DEFAULT_RESYNC_INTERVAL_TICKS,
     private val scanIntervalTicks: Int = DEFAULT_SCAN_INTERVAL_TICKS,
     private val throttleRetryTicks: Int = DEFAULT_THROTTLE_RETRY_TICKS,
+    private val scanPhase: Int = 0,
 ) {
     init {
         require(startDistance >= 0.0) { "startDistance must not be negative: $startDistance" }
@@ -165,7 +168,7 @@ public constructor(
     public fun needsTick(now: Long, sender: ScreenSyncSender): Boolean =
         isScanTick(now) || watchers.isNotEmpty() || fresh.isNotEmpty() || throttled.isNotEmpty() || sender.isRecording
 
-    private fun isScanTick(now: Long): Boolean = !scanned || Math.floorMod(now, scanIntervalTicks.toLong()) == 0L
+    private fun isScanTick(now: Long): Boolean = !scanned || Math.floorMod(now + scanPhase, scanIntervalTicks.toLong()) == 0L
 
     /**
      * tick の終わりに1回呼ぶ。見ている人を決め直し、[sender] の、その tick の分を送る。
@@ -218,7 +221,9 @@ public constructor(
             while (it.hasNext()) {
                 val p = it.next()
                 val last = lastKeyframe[p]
-                if ((last == null || now - last >= throttleRetryTicks) && (traffic == null || traffic.hasBudget(p, keyframeBytes, group))) {
+                if ((last == null || now - last >= throttleRetryTicks) &&
+                    (traffic == null || traffic.tryReserve(p, keyframeBytes, group, host.distanceSquared(p)))
+                ) {
                     it.remove()
                     fresh.add(p)
                 }
@@ -227,13 +232,13 @@ public constructor(
 
         val flush = sender.flush(watchers.isNotEmpty(), fresh.isNotEmpty())
         if (flush.forWatchers.isNotEmpty()) {
-            for (p in watchers) deliver(host, traffic, p, flush.forWatchers, keyframe = false)
+            for (p in watchers) deliver(host, traffic, p, flush.forWatchers, keyframe = false, flush.forWatchersWorkCharge)
         }
         if (flush.forNewWatchers.isNotEmpty()) {
             // 送れなかったときも、画面全体を試した tick として数える（止められた人が毎 tick 試さないように）
             for (p in fresh) {
                 lastKeyframe[p] = now
-                deliver(host, traffic, p, flush.forNewWatchers, keyframe = true)
+                deliver(host, traffic, p, flush.forNewWatchers, keyframe = true, workCharge = 0)
             }
         }
         watchers.addAll(fresh)
@@ -266,11 +271,12 @@ public constructor(
         player: P,
         fragments: List<ByteArray>,
         keyframe: Boolean,
+        workCharge: Int,
     ) {
         if (traffic == null) {
             for (f in fragments) host.send(player, f)
         } else {
-            traffic.enqueue(this, host, player, fragments, keyframe, host.distanceSquared(player))
+            traffic.enqueue(this, host, player, fragments, keyframe, host.distanceSquared(player), workCharge)
         }
     }
 

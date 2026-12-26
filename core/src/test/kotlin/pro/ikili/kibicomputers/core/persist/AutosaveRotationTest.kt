@@ -476,6 +476,45 @@ class AutosaveRotationTest {
     }
 
     @Test
+    fun `どの処理で投げた台も飛ばして残りを書き、次の周期の先頭に回す（#1288）`() {
+        val rotation = AutosaveRotation<FakeMachine>(config)
+        val target = Target()
+        val machines = List(4) { FakeMachine(it) }
+        val (inPlanned, inQuiesce, inWrite, healthy) = machines
+        val throwing = object : AutosaveTarget<FakeMachine> by target {
+            override fun plannedWrites(machine: FakeMachine): Int {
+                check(machine !== inPlanned) { "見積もり" }
+                return target.plannedWrites(machine)
+            }
+
+            override fun quiesce(machine: FakeMachine): QuiesceHandle {
+                check(machine !== inQuiesce) { "止める" }
+                return target.quiesce(machine)
+            }
+
+            override fun writeIfReady(machine: FakeMachine, handle: QuiesceHandle): Int {
+                check(machine !== inWrite) { "取り出し" }
+                return target.writeIfReady(machine, handle)
+            }
+        }
+        runCycle(rotation, target, machines, via = throwing)
+        assertEquals(1 to 3, rotation.writtenInCycle to rotation.skippedInCycle)
+        assertEquals(1, healthy.writeCalls)
+        assertTrue(target.open.isEmpty(), "止めた台は閉じる")
+
+        rotation.startCycle(listOf(healthy, inWrite, inQuiesce, inPlanned))
+        val order = ArrayList<FakeMachine>()
+        val recording = object : AutosaveTarget<FakeMachine> by target {
+            override fun quiesce(machine: FakeMachine): QuiesceHandle {
+                order += machine
+                return target.quiesce(machine)
+            }
+        }
+        rotation.tick(recording)
+        assertEquals(healthy, order.last(), "投げた台が先: $order")
+    }
+
+    @Test
     fun `UNSAVEABLEのまま窓に当たり続ける台も、2倍のautosaveQuiesceTicksまでに飛ばされ、周期は終わる`() {
         val rotation = AutosaveRotation<FakeMachine>(config)
         val target = Target()

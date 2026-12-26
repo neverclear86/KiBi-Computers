@@ -235,8 +235,9 @@ fun Test.coreTestDefaults(classFilter: (FileTreeElement) -> Boolean = { true }) 
     // 通った回でも CI のログで頻度が見える）も写す（#983）
     // スタックの底を掃くテスト（MemoryAccountStackExhaustionTest・TmpFileSystemStackExhaustionTest）が毎回出す、余裕を引いた分け方で
     // 除いた深さの数の行（「#1043 余裕」。本番と同じ段数の確かめでは落ちていた形が、通った回でどれだけ出たかが見える）も写す（#1043）
+    // 掃引が窓に届かずにやり直した行（sweepToWindow の「#1408 窓に届かない」。やり直しで通った回でも頻度が見える）も写す（#1408）
     val testLogger = logger
-    val copiedPrefixes = listOf("#868 遅れ", "#916 遅れ", "#927 ダンプ", "#983 回し直し", "#1043 余裕")
+    val copiedPrefixes = listOf("#868 遅れ", "#916 遅れ", "#927 ダンプ", "#983 回し直し", "#1043 余裕", "#1408 窓に届かない")
     addTestOutputListener { descriptor, event ->
         if (copiedPrefixes.any { event.message.startsWith(it) }) testLogger.lifecycle("${descriptor.className} > ${descriptor.name}: ${event.message.trimEnd()}")
     }

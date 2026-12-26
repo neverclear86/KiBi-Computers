@@ -1,7 +1,6 @@
 package pro.ikili.kibicomputers.core.kernel.vfs
 
 import org.junit.jupiter.api.Assertions.assertEquals
-import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import pro.ikili.kibicomputers.core.kernel.MachineClock
 import pro.ikili.kibicomputers.core.kernel.MemoryAccount
@@ -35,6 +34,7 @@ import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
  * 短い書き込みの後も木と勘定が合うことを確かめる
  *
  * ホストの関数の本体から入る道（[hostBody]）は、包みの確かめ（[StackHeadroom.HOST_CALL_FRAMES]）が通った後、本体が深くなってから操作に入る。
+ * どの掃引も、窓（断られる深さ）に届かなければ確かめたと数えずにやり直す（[sweepToWindow]。#1408）。
  * カーネルのプロセス（`ctx.vfs` で `/tmp` を開く・書く・名前を変える・消す）を通した確かめは `TmpFileSystemStackExhaustionKernelTest`。
  *
  * #902 で、木の道全般の型（日本語の名前の作成・入れ子の削除・別のディレクトリへの移動・中身のあるディレクトリの移動・別のディレクトリの置き換え）と、
@@ -361,20 +361,29 @@ class TmpFileSystemStackExhaustionTest {
         result
     }
 
+    /** 試験が底をまたいだ（断られた深さと、確かめが通らない深さがある）か。まだなら理由 */
+    private fun missedBottom(r: Result): String? = when {
+        r.refused == 0 -> "操作が断られた深さがない（試験の窓が底まで届かない）"
+        r.lacking.isEmpty() -> "確かめが通らない深さがない（試験の窓が底まで届かない）"
+        else -> null
+    }
+
     private fun check(op: Op) {
-        val r = sweep(op, hostBody = false)
-        assertEquals(emptyList<String>(), r.drifts, "$op: 勘定・木がずれた")
-        assertEquals(0, r.unexpectedSuccess, "$op: ${op.expected} で断られるはずが通った深さがある")
-        // 試験が底をまたいでいること（どちらかが 0 だと、確かめられていない）。エラーで断られる型は、期待したエラーで終わった深さ
-        if (op.expected == null) {
-            assertTrue(r.completed > 0, "$op: 操作が通った深さがない（試験の窓が底から遠い）")
-        } else {
-            assertTrue(r.failedAsExpected > 0, "$op: ${op.expected} で断られた深さがない（試験の窓が底から遠い）")
-        }
-        assertTrue(r.refused > 0, "$op: 操作が断られた深さがない（試験の窓が底まで届かない）")
-        assertTrue(r.lacking.isNotEmpty(), "$op: 確かめが通らない深さがない（試験の窓が底まで届かない）")
-        // 入口の確かめがあるなら、通らない深さでは必ず断られる（なければ、通って数える）
-        assertEquals(0, r.lackingButCompleted, "$op: 確かめが通らない深さで、操作が通った（入口の確かめがない）")
+        sweepToWindow("$op", {
+            val r = sweep(op, hostBody = false)
+            assertEquals(emptyList<String>(), r.drifts, "$op: 勘定・木がずれた")
+            assertEquals(0, r.unexpectedSuccess, "$op: ${op.expected} で断られるはずが通った深さがある")
+            // 入口の確かめがあるなら、通らない深さでは必ず断られる（なければ、通って数える）
+            assertEquals(0, r.lackingButCompleted, "$op: 確かめが通らない深さで、操作が通った（入口の確かめがない）")
+            r
+        }, { r ->
+            // 試験が底をまたいでいること（どちらかが 0 だと、確かめられていない）。エラーで断られる型は、期待したエラーで終わった深さ
+            when {
+                op.expected == null && r.completed == 0 -> "操作が通った深さがない（試験の窓が底から遠い）"
+                op.expected != null && r.failedAsExpected == 0 -> "${op.expected} で断られた深さがない（試験の窓が底から遠い）"
+                else -> missedBottom(r)
+            }
+        })
     }
 
     /**
@@ -382,17 +391,19 @@ class TmpFileSystemStackExhaustionTest {
      * 深さが、底をまたいで通ること。[expectShort] なら書けた分だけの短い書き込み、そうでなければ `NOSPC`
      */
     private fun checkTight(op: Op, headroom: Long, expectShort: Boolean) {
-        val r = sweep(op, hostBody = false, headroom = headroom)
-        assertEquals(emptyList<String>(), r.drifts, "$op: 勘定・木がずれた（サーバー全体の残り $headroom）")
-        if (expectShort) {
-            assertTrue(r.short > 0, "$op: 短い書き込みになった深さがない")
-        } else {
-            assertTrue(r.noSpace > 0, "$op: NOSPC になった深さがない")
-        }
-        assertEquals(0, if (expectShort) r.noSpace else r.short, "$op: 組んだ枝と違う断られ方になった深さがある")
-        assertTrue(r.refused > 0, "$op: 操作が断られた深さがない（試験の窓が底まで届かない）")
-        assertTrue(r.lacking.isNotEmpty(), "$op: 確かめが通らない深さがない（試験の窓が底まで届かない）")
-        assertEquals(0, r.lackingButCompleted, "$op: 確かめが通らない深さで、操作が通った（入口の確かめがない）")
+        sweepToWindow("$op（サーバー全体の残り $headroom）", {
+            val r = sweep(op, hostBody = false, headroom = headroom)
+            assertEquals(emptyList<String>(), r.drifts, "$op: 勘定・木がずれた（サーバー全体の残り $headroom）")
+            assertEquals(0, if (expectShort) r.noSpace else r.short, "$op: 組んだ枝と違う断られ方になった深さがある")
+            assertEquals(0, r.lackingButCompleted, "$op: 確かめが通らない深さで、操作が通った（入口の確かめがない）")
+            r
+        }, { r ->
+            when {
+                expectShort && r.short == 0 -> "短い書き込みになった深さがない"
+                !expectShort && r.noSpace == 0 -> "NOSPC になった深さがない"
+                else -> missedBottom(r)
+            }
+        })
     }
 
     @Test
@@ -503,10 +514,17 @@ class TmpFileSystemStackExhaustionTest {
     @Test
     fun `ホストの関数の本体から変える操作が、包みの確かめを通った後に断られても、勘定と木はずれない`() {
         for (op in listOf(Op.WRITE_MULTI, Op.CREATE_FILE, Op.RENAME_REPLACE_FILE, Op.VFS_TRUNCATE)) {
-            val r = sweep(op, hostBody = true)
-            assertEquals(emptyList<String>(), r.drifts, "$op: 勘定・木がずれた")
-            assertTrue(r.completed > 0, "$op: 本体からの操作が通った深さがない")
-            assertTrue(r.refused > 0, "$op: 包みを通った後に、本体からの操作が断られた深さがない（本体の途中で尽きる窓が確かめられていない）")
+            sweepToWindow("$op（ホストの関数の本体）", {
+                val r = sweep(op, hostBody = true)
+                assertEquals(emptyList<String>(), r.drifts, "$op: 勘定・木がずれた")
+                r
+            }, { r ->
+                when {
+                    r.completed == 0 -> "本体からの操作が通った深さがない"
+                    r.refused == 0 -> "包みを通った後に、本体からの操作が断られた深さがない（本体の途中で尽きる窓が確かめられていない）"
+                    else -> null
+                }
+            })
         }
     }
 

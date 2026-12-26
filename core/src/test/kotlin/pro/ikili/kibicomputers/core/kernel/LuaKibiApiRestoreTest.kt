@@ -46,6 +46,9 @@ class LuaKibiApiRestoreTest {
     @TempDir
     lateinit var dir: Path
 
+    /** スケジューラと保存の置き場で共有する、モジュールの置き場（#1285） */
+    private val modules = MemoryModuleStore()
+
     private val limit = Duration.ofSeconds(120)
     private val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
     private val address = "00000000-0000-4000-8000-0000000000c3"
@@ -90,11 +93,11 @@ class LuaKibiApiRestoreTest {
         onSaved: (queuedHostCalls: Int) -> Unit = {},
         manualTime: Boolean = false,
     ): String {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         val timers = if (manualTime) ManualTimerService(ManualClock()) else null
         // 時計とタイマーは組にする（片方だけだと、Lua が読む時刻とタイマーの期限が食い違って待ち直し続ける）
         val environment = timers?.let { MachineEnvironment.builder().clock(it.clock).build() } ?: MachineEnvironment.DEFAULT
-        return Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore(), timers = timers).use { h ->
+        return Harness(execRuntime = EndiveRuntime(), moduleStore = modules, timers = timers).use { h ->
             h.scheduler.hooks.bootVolumes = BootVolumeOpener { id -> if (id == "root") BootVolume(TestMemoryFileSystem(), readOnly = false) else null }
             val m = h.machine(fuelPerTick = 10_000_000, maxHostCallsPerTick = maxHostCallsPerTick, environment = environment)
             m.vfs.mount(VfsPath.ROOT, TestMemoryFileSystem(), readOnly = false, source = "disk:root")

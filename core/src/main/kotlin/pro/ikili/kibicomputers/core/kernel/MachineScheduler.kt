@@ -3,6 +3,7 @@ package pro.ikili.kibicomputers.core.kernel
 import org.jetbrains.annotations.ApiStatus
 import pro.ikili.kibicomputers.core.device.DeviceFailureLog
 import pro.ikili.kibicomputers.core.kernel.process.ProcessRuntime
+import pro.ikili.kibicomputers.core.persist.DiskSpaceGuard
 import pro.ikili.kibicomputers.core.persist.ModuleStore
 import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.kernel.process.PendingBytesLimits
@@ -33,7 +34,6 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -45,7 +45,7 @@ import java.util.concurrent.locks.ReentrantLock
  *
  * - 同時に WASM を実行するマシンの数は、公平な許可（[PermitPool]）で [SchedulerConfig.maxConcurrentMachines] までに抑える
  * - [tick] はメインスレッドから毎 tick 呼ぶ。tick の番号を進め、通知のあるマシンだけ [MachineHost] に配る。台数によらない
- * - 保存の前に [pauseAll] で全マシンを止める
+ * - 保存の前に止めるのは、マシンごとの [Machine.quiesce]（全体を一度に止める口はない）
  *
  * スレッド: [tick] はメインスレッドから呼ぶ。ほかはどのスレッドから呼んでもよい（[awaitTermination] はカーネルのスレッドから呼べない）。
  */
@@ -169,7 +169,7 @@ public class MachineScheduler private constructor(
             KernelThread("KiBi-boot-${counter.incrementAndGet()}", config.threadStackBytes, r)
         }.apply { allowCoreThreadTimeOut(true) }
     }
-    internal val dispatcher = Dispatcher<Machine>(config.threadStackBytes) { machine -> machine.dispatchFuelWaiters() }
+    internal val dispatcher = Dispatcher<Machine>(config.threadStackBytes, now = { now }) { machine -> machine.dispatchFuelWaiters() }
 
     internal val hooks = KernelTestHooks()
 
@@ -211,10 +211,8 @@ public class MachineScheduler private constructor(
     /** 待機点保存が指すモジュールの置き場（#82） */
     internal val moduleStore: ModuleStore = options.moduleStore ?: config.moduleStore
 
-    private val pauseLock = ReentrantLock()
-    private val pauseCondition = pauseLock.newCondition()
-    private var paused = false
-    private var activeCount = 0
+    /** 燃料を受け取って動いているプロセスの数（[tryActivate]・[deactivate]） */
+    private val activeCount = AtomicInteger()
 
     @Volatile
     private var closed = false
@@ -251,7 +249,7 @@ public class MachineScheduler private constructor(
 
     /**
      * 燃料切れで、スレッドを持ったまま燃料を待った回数（数え口。#339）。
-     * スレッドを持ったまま譲った（[fuelYields]）後、CPU を取り直したらその tick の燃料が残っていなかった（か一時停止）ときと、
+     * スレッドを持ったまま譲った（[fuelYields]）後、CPU を取り直したらその tick の燃料が残っていなかった（か quiesce 中）ときと、
      * 燃料待ちの列に並んで起こせなかったとき（#1085）も、ここに数える（#47）
      */
     internal val fuelBlockingWaits = AtomicLong()
@@ -266,10 +264,10 @@ public class MachineScheduler private constructor(
     internal val fuelSliceRenewals = AtomicLong()
 
     /**
-     * スライスを使い切り、マシンの燃料がまだ残っている（一時停止でない）のに CPU と許可を返した回数（数え口。#47）。
+     * スライスを使い切り、マシンの燃料がまだ残っている（quiesce 中でない）のに CPU と許可を返した回数（数え口。#47）。
      * ほかのプロセスに譲ったときと、手持ちを渡した tick が進んだので許可を回したときの両方。
      * 巻き戻して返したものも、スレッドを持ったまま返したものも数える。巻き戻すものは、巻き戻しの費用を引いた後の燃料が正のときだけ数える。
-     * 燃料が残っていない・一時停止のときは [fuelUnwinds]・[fuelBlockingWaits] に数え、ここには数えない。
+     * 燃料が残っていない・quiesce 中のときは [fuelUnwinds]・[fuelBlockingWaits] に数え、ここには数えない。
      * 譲った後、CPU を取り直したら燃料が残っていなかったものは、ここと [fuelBlockingWaits] の両方に数える。
      * 譲って燃料待ちの列に並んだものが、起こす側に燃料がなくて起こせなかったときも、ここと [fuelBlockingWaits] の両方に数える（#1085）
      */
@@ -546,14 +544,8 @@ public class MachineScheduler private constructor(
 
     internal val isClosed: Boolean get() = closed
 
-    /** 一時停止の印（カーネルロックの中から読む） */
-    internal val isPaused: Boolean get() = pauseLock.withLockValue { paused }
-
-    /** 全体の一時停止か、[machine] が止められている（`Machine.quiesce`。#81） */
-    internal fun isPausedFor(machine: Machine): Boolean = machine.isQuiesced || isPaused
-
-    /** 一時停止の数えに入っているプロセスの数（テスト用） */
-    internal val activeProcesses: Int get() = pauseLock.withLockValue { activeCount }
+    /** 燃料を受け取って動いているプロセスの数（テスト用） */
+    internal val activeProcesses: Int get() = activeCount.get()
 
     /** スレッドを持つ待ちの枠の、今の数（待機点型とブロッキング型の合計。#1266） */
     internal val blockingProcesses: Int get() = threadHolds.held
@@ -713,50 +705,6 @@ public class MachineScheduler private constructor(
     }
 
     /**
-     * 全マシンを一時停止する。実行中のプロセスがなくなったら返す。返した [PauseHandle] の `close()` で再開する。
-     *
-     * 止まるまでの上限は、実行中のプロセスが手持ちの燃料（最大でスライス `MachineConfig.fuelSlice`。#47）を使い切るまで。
-     * 時間内に止まらなければ、一時停止を解いてから [TimeoutException] を投げる（燃料を計測しないプロセスが計算中なら必ずこれになる）。
-     *
-     * @throws IllegalStateException もう一時停止している
-     */
-    @Throws(TimeoutException::class, InterruptedException::class)
-    public fun pauseAll(timeoutMillis: Long): PauseHandle {
-        pauseLock.withLockValue {
-            check(!paused) { "もう一時停止している" }
-            paused = true
-        }
-        val handle = object : PauseHandle {
-            private val done = AtomicBoolean(false)
-
-            override fun close() {
-                if (done.compareAndSet(false, true)) unpause()
-            }
-        }
-        try {
-            pauseLock.lockInterruptibly()
-            try {
-                var remaining = TimeUnit.MILLISECONDS.toNanos(timeoutMillis.coerceAtLeast(0))
-                while (activeCount > 0) {
-                    if (remaining <= 0) throw TimeoutException("${timeoutMillis} ms のうちに止まらなかった（実行中 $activeCount）")
-                    remaining = pauseCondition.awaitNanos(remaining)
-                }
-            } finally {
-                pauseLock.unlock()
-            }
-        } catch (t: Throwable) {
-            handle.close()
-            throw t
-        }
-        return handle
-    }
-
-    private fun unpause() {
-        pauseLock.withLockValue { paused = false }
-        dispatcher.signal()
-    }
-
-    /**
      * 全マシンの `stop()` を呼び、新しいマシンを断り、ディスパッチャーとワーカーを閉じる。待たずに返す。
      * 実行ファイルの読み込み（コンパイル）を待っている起動・プロセスも、読み込みの終わりを待たずに戻る（#344）
      */
@@ -831,26 +779,21 @@ public class MachineScheduler private constructor(
 
     private class TickWake(val tick: Long, val seq: Long, val machine: Machine)
 
-    /** 一時停止でなければ、[rt] を実行中に数えて `true`。カーネルロックの中から呼ぶ（このロックは末端） */
-    internal fun tryActivate(rt: ProcessRuntime): Boolean = pauseLock.withLockValue {
-        // 全体の一時停止と、マシン1台だけを止める印（Machine.quiesce。#81）
-        if (paused || rt.machine.isQuiesced) return@withLockValue false
+    /** [rt] のマシンが止められて（`Machine.quiesce`。#81）いなければ、[rt] を実行中に数えて `true`。カーネルロックの中から呼ぶ（[ProcessRuntime.active] を守る） */
+    internal fun tryActivate(rt: ProcessRuntime): Boolean {
+        if (rt.machine.isQuiesced) return false
         if (!rt.active) {
             rt.active = true
-            activeCount++
+            activeCount.incrementAndGet()
         }
-        true
+        return true
     }
 
-    /** [rt] を実行中の数えから外す */
+    /** [rt] を実行中の数えから外す。カーネルロックの中から呼ぶ */
     internal fun deactivate(rt: ProcessRuntime) {
         if (!rt.active) return
-        pauseLock.withLockValue {
-            if (!rt.active) return@withLockValue
-            rt.active = false
-            activeCount--
-            if (activeCount == 0) pauseCondition.signalAll()
-        }
+        rt.active = false
+        activeCount.decrementAndGet()
     }
 }
 
@@ -937,13 +880,6 @@ internal class TickBudget(private val clock: () -> Long, val limitNanos: Long) {
         if (!expired && elapsed() >= limitNanos) expired = true
         return expired
     }
-}
-
-/** 一時停止の解除。`close()` で再開する（2回呼んでもよい）。 */
-@ApiStatus.Internal
-public fun interface PauseHandle : AutoCloseable {
-    /** 一時停止を解く */
-    override fun close()
 }
 
 /**
@@ -1043,6 +979,9 @@ public class SchedulerConfig private constructor(builder: Builder) {
      */
     public val moduleStore: ModuleStore = builder.moduleStore
 
+    /** ホストのディスクの空きの番人（#1285。ワールドごと。接続層が渡す）。足りない間は、ゲストのディスクの伸びを断る。既定は、空きを見ない */
+    public val diskSpace: DiskSpaceGuard = builder.diskSpace
+
     /**
      * メインスレッドで行うカーネルの処理（通知の配布とホスト呼び出し）の、サーバー全体の tick ごとの時間の予算（ナノ秒。#356、ADR 0356）。
      * 通知は半分まで、ホスト呼び出しは通知の残りを含めて全部まで使う。超えた分は次の tick 以降に持ち越す（捨てない・断らない）。
@@ -1076,6 +1015,7 @@ public class SchedulerConfig private constructor(builder: Builder) {
         internal var programCacheBytes: Long = 32L * 1024 * 1024
         internal var totalMemoryBytes: Long? = null
         internal var moduleStore: ModuleStore = ModuleStore.NONE
+        internal var diskSpace: DiskSpaceGuard = DiskSpaceGuard.UNLIMITED
         internal var mainThreadBudgetNanos: Long = DEFAULT_MAIN_THREAD_BUDGET_NANOS
         internal var hostFilesTotal: Int = DEFAULT_HOST_FILES_TOTAL
         internal var rebootBackoff: RebootBackoff = RebootBackoff.DEFAULT
@@ -1163,6 +1103,9 @@ public class SchedulerConfig private constructor(builder: Builder) {
 
         /** 待機点保存が指すモジュールの置き場（#82） */
         public fun moduleStore(value: ModuleStore): Builder = apply { moduleStore = value }
+
+        /** ホストのディスクの空きの番人（#1285） */
+        public fun diskSpace(value: DiskSpaceGuard): Builder = apply { diskSpace = value }
 
         /** メインスレッドの tick ごとの時間の予算（ナノ秒。1 以上。`Long.MAX_VALUE` で実質なし。#356） */
         public fun mainThreadBudgetNanos(value: Long): Builder = apply {

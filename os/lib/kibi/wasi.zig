@@ -116,6 +116,7 @@ pub extern "wasi_snapshot_preview1" fn environ_sizes_get(count: *Size, buf_size:
 pub extern "wasi_snapshot_preview1" fn environ_get(environ: [*][*:0]u8, buf: [*]u8) u16;
 pub extern "wasi_snapshot_preview1" fn clock_time_get(id: u32, precision: Timestamp, time: *Timestamp) u16;
 pub extern "wasi_snapshot_preview1" fn fd_close(fd: Fd) u16;
+pub extern "wasi_snapshot_preview1" fn fd_sync(fd: Fd) u16;
 pub extern "wasi_snapshot_preview1" fn fd_read(fd: Fd, iovs: [*]const Iovec, n: Size, nread: *Size) u16;
 pub extern "wasi_snapshot_preview1" fn fd_write(fd: Fd, iovs: [*]const Ciovec, n: Size, written: *Size) u16;
 pub extern "wasi_snapshot_preview1" fn fd_seek(fd: Fd, offset: i64, whence: u8, newoffset: *Filesize) u16;

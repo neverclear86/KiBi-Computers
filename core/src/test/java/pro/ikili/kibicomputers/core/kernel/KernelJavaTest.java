@@ -1,8 +1,7 @@
 package pro.ikili.kibicomputers.core.kernel;
 
 import org.junit.jupiter.api.Test;
-
-import java.util.concurrent.TimeoutException;
+import pro.ikili.kibicomputers.core.persist.QuiesceHandle;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -11,7 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /** 接続層が使うカーネルの型（#43）が Java から自然に使えることを確かめる。 */
 class KernelJavaTest {
     @Test
-    void schedulerAndMachineFromJava() throws InterruptedException, TimeoutException {
+    void schedulerAndMachineFromJava() throws InterruptedException {
         MachineScheduler scheduler = new MachineScheduler(
                 SchedulerConfig.builder().maxConcurrentMachines(2).maxBlockingProcesses(64).build());
         try {
@@ -21,7 +20,7 @@ class KernelJavaTest {
             assertEquals(MachineState.STOPPED, machine.getState());
             assertEquals(MachineConfig.DEFAULT, machine.getConfig());
             scheduler.tick();
-            try (PauseHandle paused = scheduler.pauseAll(1000)) {
+            try (QuiesceHandle quiesced = machine.quiesce()) {
                 boolean saveable = machine.isAtWaitPoint();
                 assertTrue(saveable);
             }

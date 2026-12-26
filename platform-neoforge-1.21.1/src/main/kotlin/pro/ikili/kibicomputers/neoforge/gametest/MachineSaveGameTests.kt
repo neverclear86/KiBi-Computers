@@ -117,6 +117,9 @@ object MachineSaveGameTests {
         helper.assertTrue(!store.chunkGeneration(id).isPresent, "the mark should not move for a non-owner tag")
         helper.assertTrue(ServerMachines.markChunkGenerations(dimension, chunkData(tag)) == 1, "the owner's tag should mark")
         helper.assertTrue(store.chunkGeneration(id).asLong == identity.generation, "the mark should point at the saved generation")
+        // 印はブロックエンティティの種類を見ない（#1287）。持ち主の位置にある、別の種類で同じ ID のタグも数える
+        val otherType = tag.copy().apply { putString("id", "minecraft:chest") }
+        helper.assertTrue(ServerMachines.markChunkGenerations(dimension, chunkData(otherType)) == 1, "a tag of another block entity type should mark")
 
         // /data merge で ID を書き換えても、確定した ID は変わらない
         val merged = tag.copy().apply { putString(CaseBlockEntity.MACHINE_ID_TAG, UUID.randomUUID().toString()) }
@@ -1186,7 +1189,7 @@ object MachineSaveGameTests {
         val inner = ServerMachines.autosaveTarget
         val target = object : AutosaveTarget<CaseBlockEntity> by inner {
             override fun writeIfReady(machine: CaseBlockEntity, handle: QuiesceHandle): Int {
-                val writes = ServerMachines.writeIfReady(machine, handle) {
+                val writes = ServerMachines.writeIfReady(handle) {
                     if (fakedCaptures < 2) {
                         // 窓に当たった取り出し（2回。別々の窓）: 写さず TRANSIENT で断る。handle は READY のまま
                         fakedCaptures++

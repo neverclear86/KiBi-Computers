@@ -7,6 +7,7 @@ import pro.ikili.kibicomputers.core.runtime.fuel.FuelSites
 import pro.ikili.kibicomputers.core.runtime.fuel.TypeComparePlan
 import pro.ikili.kibicomputers.core.runtime.fuel.typeCompareFuel
 import pro.ikili.kibicomputers.core.runtime.validation.LoadFailureMessages
+import pro.ikili.kibicomputers.core.runtime.validation.UserReasons
 import pro.ikili.kibicomputers.engine.endive.wasm.Parser
 import pro.ikili.kibicomputers.engine.endive.wasm.WasmModule
 import pro.ikili.kibicomputers.engine.endive.wasm.types.AnnotatedInstruction
@@ -341,7 +342,9 @@ internal object Asyncify {
         for (i in 0 until imports.importCount()) {
             val imp = imports.getImport(i)
             if (imp.module() == WasmAsync.IMPORT_MODULE && imp.name() in WasmAsync.RESERVED_IMPORTS) {
-                throw WasmLoadException("${imp.module()}.${imp.name()} は予約された import")
+                val name = "${imp.module()}.${imp.name()}"
+                // 画面の理由は、燃料の挿入が断る予約名（FuelInjector）と同じにする（#1333）
+                throw WasmLoadException("$name は予約された import", userReason = UserReasons.notAvailable(name))
             }
         }
         val exports = module.exportSection()

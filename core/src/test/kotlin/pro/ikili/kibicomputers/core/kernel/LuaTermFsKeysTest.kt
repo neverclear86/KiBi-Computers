@@ -7,6 +7,8 @@ import org.junit.jupiter.api.Test
 import pro.ikili.kibicomputers.core.device.KeyboardDevice
 import pro.ikili.kibicomputers.core.display.TextBuffer
 import pro.ikili.kibicomputers.core.display.terminal.AnsiTerminal
+import pro.ikili.kibicomputers.core.display.drawnBackground
+import pro.ikili.kibicomputers.core.display.drawnForeground
 import pro.ikili.kibicomputers.core.display.terminal.TerminalColors
 import pro.ikili.kibicomputers.core.input.Key
 import pro.ikili.kibicomputers.core.input.KeyboardEvent
@@ -125,9 +127,9 @@ class LuaTermFsKeysTest {
 
     private fun TextBuffer.row(y: Int): String = buildString { for (x in 0 until width) appendCodePoint(getCodePoint(x, y)) }
 
-    private fun TextBuffer.fg(x: Int, y: Int): Int = getForeground(x, y) and 0xFFFFFF
+    private fun TextBuffer.fg(x: Int, y: Int): Int = drawnForeground(x, y)
 
-    private fun TextBuffer.bg(x: Int, y: Int): Int = getBackground(x, y) and 0xFFFFFF
+    private fun TextBuffer.bg(x: Int, y: Int): Int = drawnBackground(x, y)
 
     // ---- colors・colours ----
 

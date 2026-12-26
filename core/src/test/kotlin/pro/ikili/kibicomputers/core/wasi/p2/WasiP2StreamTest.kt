@@ -14,6 +14,7 @@ import pro.ikili.kibicomputers.core.kernel.Harness
 import pro.ikili.kibicomputers.core.kernel.Machine
 import pro.ikili.kibicomputers.core.kernel.TestDriver
 import pro.ikili.kibicomputers.core.kernel.eventually
+import pro.ikili.kibicomputers.core.kernel.fillOpenPaths
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSource
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSpec
 import pro.ikili.kibicomputers.core.kernel.io.ByteStream
@@ -32,6 +33,7 @@ import pro.ikili.kibicomputers.core.kernel.rt
 import pro.ikili.kibicomputers.core.kernel.stateOf
 import pro.ikili.kibicomputers.core.kernel.time.TimerLimits
 import pro.ikili.kibicomputers.core.kernel.vfs.DiskFileSystem
+import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
@@ -1199,6 +1201,35 @@ class WasiP2StreamTest {
                 val pf = fsTypes.type<CanonType.Flags>("path-flags").value()
                 assertEquals("no-entry", errName(ctx.p2(ty, "[method]descriptor.stat-at", root, pf, CanonValue.str("new.txt"))))
                 assertEquals(5L, ctx.vfs.stat(VfsPath.parse("/a.txt")).size)
+            }
+            m.stop()
+        }
+    }
+
+    @Test
+    fun `1台で開いているパスの合計が上限なら、open-atはトラップせずinsufficient-memoryで、作りも空にもしない（#1396）`() = timeout(limit) {
+        Harness().use { h ->
+            val m = h.machine(fuelPerTick = 10_000_000)
+            m.vfs.mount(VfsPath.ROOT, TestMemoryFileSystem(), readOnly = false, source = "test:root")
+            val f = m.vfs.open(VfsPath.parse("/a.txt"), OpenOptions(read = true, write = true, create = true))
+            m.vfs.write(f, "abcde".toByteArray(), 0, 5)
+            val input = pipe(m)
+            val output = pipe(m)
+            scenario(h, m, input.readEnd, output.writeEnd) { ctx ->
+                val root = root(ctx)
+                val filled = ctx.withKernelLock { fillOpenPaths(ctx.kernel.objects, VfsPath.parse("/a.txt")) }
+                val state = { ctx.withKernelLock { listOf(ctx.kernel.objects.size.toLong(), ctx.kernel.objects.pathBytes, P2.tableLocked(ctx).size.toLong()) } }
+                val before = state()
+                assertEquals("insufficient-memory", errName(openAt(ctx, root, "a.txt")))
+                assertEquals("insufficient-memory", errName(openAt(ctx, root, "new.txt", open = arrayOf("create"), flags = arrayOf("read", "write"))))
+                assertEquals("insufficient-memory", errName(openAt(ctx, root, "a.txt", open = arrayOf("truncate"), flags = arrayOf("read", "write"))))
+                assertEquals(before, state())
+                assertEquals(5L, ctx.vfs.stat(VfsPath.parse("/a.txt")).size)
+                assertThrows<FsException> { ctx.vfs.stat(VfsPath.parse("/new.txt")) }
+                ctx.withKernelLock { ctx.kernel.objects.release(filled.last(), ctx.wakeSink) }
+                val file = ok(openAt(ctx, root, "a.txt"))!!
+                assertEquals(before, state().let { listOf(it[0], it[1], it[2] - 1) })
+                ctx.drop(file)
             }
             m.stop()
         }

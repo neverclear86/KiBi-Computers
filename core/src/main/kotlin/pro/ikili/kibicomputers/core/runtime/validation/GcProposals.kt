@@ -28,7 +28,8 @@ internal object GcProposals {
     ).mapTo(HashSet()) { it.code().toLong() }
 
     /** 使っている場所 [use] を理由にして断る */
-    fun reject(use: String): Nothing = throw WasmLoadException("WasmGC・型付き関数参照には対応していない: $use")
+    fun reject(use: String): Nothing =
+        throw WasmLoadException("WasmGC・型付き関数参照には対応していない: $use", userReason = UserReasons.GC)
 
     /** [module] が GC・型付き関数参照を使う最初の場所の説明。使っていなければ `null`。[deadline] を途中で確かめる */
     fun findUse(module: WasmModule, deadline: LoadDeadline? = null): String? {

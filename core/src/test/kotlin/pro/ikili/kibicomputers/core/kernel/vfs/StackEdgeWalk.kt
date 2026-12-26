@@ -96,6 +96,35 @@ internal fun walkStackEdge(
     return StackEdgeWalk(edge, firstCrashed, firstBatch, retries)
 }
 
+/**
+ * 深さを 1 段ずつ深くする掃引（深さごとに組を 1 つ使う形。`MemoryAccountStackExhaustionTest` など）を、窓に届くまでやり直す（#1408）。
+ *
+ * この形の掃引は、操作の外（ホストの関数の本体をまねる再帰など）で尽きると、そこで打ち切られる。掃引の途中で JIT が入ってその再帰の
+ * フレームが大きくなると、残りのスタックが 1 段の間に再帰の段数の分だけ減り、操作が断られる深さ（窓）を飛び越して打ち切られうる（#1399）。
+ * そこで、窓に届かなかった掃引は「確かめた」と数えない: [missed] が理由を返したら、新しい [sweep] をやり直し（JIT が落ち着いた後は
+ * フレームが変わらない）、[EDGE_RETRIES] 回のやり直しを使い切ったら「窓に届かなかった」と落とす。
+ *
+ * 不具合の確かめ（勘定・木のずれ、入口の確かめの漏れ）は、[sweep] の中で毎回行う（やり直しに隠れないように）。[missed] は、試験の窓が
+ * 底をまたいだか（通った・断られた深さがあるか）だけを見る。
+ *
+ * 届かなかった回は [log] に出す。「#1408 窓に届かない」で始まる行は、通った回も CI のログに写る（`core/build.gradle.kts`）ので、
+ * わざと届かなくするテストは [log] を替える
+ */
+internal fun <R> sweepToWindow(
+    what: String,
+    sweep: () -> R,
+    missed: (R) -> String?,
+    log: (String) -> Unit = ::println,
+): R {
+    var reason: String? = null
+    repeat(EDGE_RETRIES + 1) { attempt ->
+        val result = sweep()
+        reason = missed(result) ?: return result
+        log("#1408 窓に届かない: $what（${attempt + 1} 回目の掃引）: $reason")
+    }
+    throw AssertionError("$what: 掃引が窓に届かなかった（${EDGE_RETRIES + 1} 回掃引した）: $reason")
+}
+
 /** 境目を探し直す間隔（回） */
 internal const val EDGE_REFIND_EVERY = 120
 

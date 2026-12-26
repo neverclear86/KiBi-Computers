@@ -12,8 +12,10 @@
 | 資源（メモリ・スレッド・CPU の分け方、上限と守り、設定） | [resources.md](resources.md) | [0047](../adr/0047-fuel-slice-scheduling.md)・[0048](../adr/0048-memory-total.md)・[0202](../adr/0202-config.md)・[0738](../adr/0738-owner-fair-scheduling.md) | #1342・#201 |
 | 保存（保存・復元・電源、台の一生） | [persistence.md](persistence.md) | [0081](../adr/0081-wait-point-save-lifecycle.md)・[0085](../adr/0085-restore-on-load.md)・[1188](../adr/1188-save-power-state-table.md) | #80・#1342 |
 | 端末と OS（起動、端末、ファイル、システムコール、標準 OS と Lua） | `terminal-os.md`（まだない）。今は 3.1、3.4（画面の同期を除く。fd 表・パイプ・出力の道を含む）、3.6、3.8、3.11、3.13、決定 6〜8・11〜13 | [0060](../adr/0060-tty.md)・[0073](../adr/0073-kibi-wit.md)・[0101](../adr/0101-shell.md)・[0461](../adr/0461-standard-os-boot-path.md) | #57・#68・#90・#97 |
-| デバイスと画面 | `devices-screen.md`（まだない）。今は 3.4 の画面の同期、3.7、決定 9 | [0031](../adr/0031-screen-sync.md)・[0065](../adr/0065-device-model.md)・[0355](../adr/0355-display-device.md)・[1187](../adr/1187-drive-media-path.md) | #62・#119・#134・#152 |
+| デバイスと画面 | [devices-screen.md](devices-screen.md) | [0031](../adr/0031-screen-sync.md)・[0065](../adr/0065-device-model.md)・[0355](../adr/0355-display-device.md)・[1187](../adr/1187-drive-media-path.md) | #62・#119・#134・#152 |
 | 検証（確かめ方と進め方） | [verification.md](verification.md) | [1202](../adr/1202-wasi-p1-testsuite.md) | #1 |
+
+網と大型サーバーには領域の文書がないので、次の機能が守る約束は、[devices-screen.md](devices-screen.md) の「次の機能が守る約束」に置く（約束 2 と 5）。
 
 ## 領域の文書の作り方
 

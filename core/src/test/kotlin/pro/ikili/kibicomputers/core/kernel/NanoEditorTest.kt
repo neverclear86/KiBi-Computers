@@ -305,6 +305,24 @@ class NanoEditorTest {
     }
 
     @Test
+    fun `新しいluaは1行目にシバンが入り、何も打たずに終われば保存を聞かない`() {
+        nano(listOf("new.lua")) {
+            assertEquals("#!/bin/lua", row(1))
+            assertEquals(0 to 2, host.cursor())
+            assertFalse(row(0).contains("Modified"), row(0))
+            keys(ctrlX)
+            assertEquals(0, finish())
+            assertEquals(null, file("/home/new.lua"))
+        }
+        nano(listOf("hello.lua")) {
+            keys("print(1)")
+            keys(ctrlS + ctrlX)
+            assertEquals(0, finish())
+            assertEquals("#!/bin/lua\nprint(1)\n", file("/home/hello.lua")!!.decodeToString())
+        }
+    }
+
+    @Test
     fun `読み取り専用の場所に保存できなくても、編集を続けて別の名前で書き出せる`() = nano(
         listOf("/ro/a.txt"),
         setup = { m ->
@@ -338,6 +356,49 @@ class NanoEditorTest {
         m.vfs.mount(VfsPath.parse("/d"), fs, readOnly = false, source = "test:tight")
         m.put("/d/a.txt", content.toByteArray())
         fs.free = 0
+    }
+
+    /** `/d/a.txt` の 1 行目を消して保存する。[free] は `/d` の空き */
+    private fun saveOnce(free: Long, failSync: Boolean, body: Editor.(TightFileSystem) -> Unit) {
+        val fs = TightFileSystem()
+        nano(
+            listOf("/d/a.txt"),
+            setup = { m ->
+                tightDisk(fs, "hello world\nsecond\n")(m)
+                fs.free = free
+                fs.failSync = failSync
+            },
+        ) {
+            keys(ctrlK)
+            keys(ctrlS)
+            body(fs)
+        }
+    }
+
+    @Test
+    fun `保存は、全部書いた一時ファイルをsyncしてから名前を変える。直接書くときは長さを合わせてからsyncする（#1319）`() {
+        saveOnce(free = 1000, failSync = false) { fs ->
+            assertTrue(row(22).contains("Wrote 1 line"), screen)
+            assertEquals(listOf("sync second\n", "rename /.a.txt.nano0 /a.txt"), fs.saves)
+        }
+        saveOnce(free = 0, failSync = false) { fs ->
+            assertTrue(row(22).contains("Wrote 1 line"), screen)
+            assertEquals(listOf("sync second\n"), fs.saves)
+        }
+    }
+
+    @Test
+    fun `syncの失敗は保存の失敗として見せ、変えた印を残す。置き換える道では元のファイルに触らない（#1319）`() {
+        // 空きがあれば元のまま。空きがなく直接書く道では、中身はもう新しい（長さも戻さない）
+        for ((free, content) in listOf(1000L to "hello world\nsecond\n", 0L to "second\n")) {
+            saveOnce(free, failSync = true) { fs ->
+                assertTrue(row(22).contains("Error writing /d/a.txt: I/O error"), screen)
+                assertEquals(listOf("sync second\n"), fs.saves)
+                assertEquals(content, file("/d/a.txt")!!.decodeToString())
+                assertEquals(null, file("/d/.a.txt.nano0"))
+                assertTrue(row(0).contains("Modified"), row(0))
+            }
+        }
     }
 
     @Test
@@ -722,7 +783,8 @@ class NanoEditorTest {
             assertTrue(host.bytes() - before < 4_000, "${host.bytes() - before} バイト書いた")
             keys(ctrlS + ctrlX)
             assertEquals(0, finish())
-            assertEquals(lua, file("/home/p.lua")!!.decodeToString())
+            // 新しい `.lua` なので、1 行目のシバンと、その下の空の行の後ろの改行が残る
+            assertEquals("#!/bin/lua\n$lua\n", file("/home/p.lua")!!.decodeToString())
         }
     }
 
@@ -738,7 +800,7 @@ class NanoEditorTest {
             paste(text)
             keys(ctrlS + ctrlX)
             assertEquals(0, finish())
-            assertEquals(text, file("/home/big.lua")!!.decodeToString())
+            assertEquals("#!/bin/lua\n$text\n", file("/home/big.lua")!!.decodeToString())
         }
     }
 

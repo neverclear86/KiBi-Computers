@@ -148,7 +148,7 @@ class ComponentExecTest {
 
     @Test
     fun `コンポーネントは読み込んだ後は元のバイト列を持たず、置き場にも書かない`() = timeout(limit) {
-        // コンポーネントは保存できないので、置き場に書いても使われない（#1267）
+        // コンポーネントは保存できないので、元のバイト列も、保存データが指すモジュールも持たない（#1267）
         Harness(execRuntime = EndiveRuntime()).use { h ->
             val m = machine(h)
             write(m, "/bin/hello", hello)
@@ -165,8 +165,7 @@ class ComponentExecTest {
             val program = loaded.single()
             assertNotNull(program.component)
             assertNull(program.sourceBytes)
-            assertEquals(0, (h.moduleStore as MemoryModuleStore).puts.get())
-            assertFalse(h.moduleStore.contains(ModuleStore.sha256(hello)))
+            assertNull(program.savedModule)
         }
     }
 

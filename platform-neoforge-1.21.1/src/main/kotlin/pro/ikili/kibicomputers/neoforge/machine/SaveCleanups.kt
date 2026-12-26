@@ -14,7 +14,6 @@ import net.minecraft.resources.ResourceKey
 import net.minecraft.resources.ResourceLocation
 import net.minecraft.server.MinecraftServer
 import net.minecraft.world.level.ChunkPos
-import net.minecraft.world.level.block.entity.BlockEntityType
 import net.minecraft.server.level.ChunkHolder
 import net.minecraft.server.level.ChunkMap
 import net.minecraft.server.level.FullChunkStatus
@@ -40,7 +39,6 @@ import pro.ikili.kibicomputers.core.persist.MachineSaveStore
 import pro.ikili.kibicomputers.core.persist.SaveCleanup
 import pro.ikili.kibicomputers.core.persist.SaveCleanupSettings
 import pro.ikili.kibicomputers.neoforge.computer.CaseBlockEntity
-import pro.ikili.kibicomputers.neoforge.registry.KiBiBlocks
 import java.io.IOException
 import java.lang.reflect.Field
 import java.lang.reflect.Method
@@ -236,15 +234,23 @@ internal fun interface MixinRegistry {
 }
 
 /**
+ * マシンの ID を NBT に持つブロックエンティティ（#1287）。掃除（[ChunkReferenceProbe]）は、種類でなくこれで、読み込まれたチャンクの中の参照を見る
+ */
+interface MachineReferrer {
+    /** [id] のマシンを指しているか（確定した ID か、NBT から読んだ生の ID。#564） */
+    fun referencesMachine(id: UUID): Boolean
+}
+
+/**
  * `owner.bin` の位置のチャンクに、その ID のケースがあるかを答える（#564。[MachineReferenceProbe]）。メインスレッドで問われ、答えはどのスレッドからでも返る。
  *
  * - ディメンションが今のサーバーにない（MOD を外しただけかもしれない）: [MachineReference.UNKNOWN]
- * - チャンクの `ChunkHolder` がある（見える表・更新中の表・アンロード待ち。[ServerMachines.findHolder]）: ディスクの NBT は古いかもしれないので、ディスクは読まない（[referenceInHolder]）。
+ * - チャンクの `ChunkHolder` がある（見える表・更新中の表・アンロード待ち。[ChunkInternals.findHolder]）: ディスクの NBT は古いかもしれないので、ディスクは読まない（[referenceInHolder]）。
  *   - holder が FULL のチャンク（`fullStatus` が FULL 以上で、最新のチャンクが `LevelChunk`）を持っていれば、メモリのブロックエンティティで判定する:
  *     その座標にその ID のケースがあれば [MachineReference.PRESENT]、なければ [MachineReference.ABSENT]（ディレクトリを消す側）。
  *     読み込まれたケースは claim するので、ふつうは「このサーバーで見た ID」として先に外れる（ここで ABSENT になるのは、その位置にもうケースがない ID）
  *   - FULL でない（途中の段階・INACCESSIBLE に降りた `LevelChunk`・アンロード待ち）: [MachineReference.UNKNOWN]
- * - それ以外: `ChunkMap.read`（IOWorker。書き込み待ちのデータを返す）の `block_entities` に、その座標のケースのタグがあり、
+ * - それ以外: `ChunkMap.read`（IOWorker。書き込み待ちのデータを返す）の `block_entities` に、その座標のタグがあり（種類は見ない。#1287）、
  *   その ID を持つなら [MachineReference.PRESENT]、なければ（チャンクがディスクにないときも）[MachineReference.ABSENT]。読みが失敗したら [MachineReference.UNKNOWN]。
  *   ディスクの確認と読みは IO のスレッド（`Util.ioPool`）の仕事で、メインスレッドは stat も読みもしない（答えは次の tick 以降に返る）。
  *   `RegionFileStorage` は、読むだけでもリージョンファイルがなければ空のものを作る。そこで、リージョンファイル（`ChunkMap` が実際に開く保存先の `r.X.Z.mca`。[regionFile]）がないと確かめられ、
@@ -277,7 +283,7 @@ internal class ChunkReferenceProbe(
         }
         val pos = BlockPos(owner.x, owner.y, owner.z)
         val chunk = ChunkPos(pos)
-        val holder = ServerMachines.findHolder(level, chunk.toLong())
+        val holder = ChunkInternals.findHolder(level, chunk.toLong())
         if (holder != null) {
             answer.accept(referenceInHolder(holder, id, pos))
             return
@@ -714,17 +720,18 @@ internal class ChunkReferenceProbe(
          */
         fun referenceInMemory(chunk: LevelChunk, id: UUID, pos: BlockPos): MachineReference {
             val be = chunk.getBlockEntity(pos, LevelChunk.EntityCreationType.CHECK)
-            return if (be is CaseBlockEntity && be.referencesMachine(id)) MachineReference.PRESENT else MachineReference.ABSENT
+            return if (be is MachineReferrer && be.referencesMachine(id)) MachineReference.PRESENT else MachineReference.ABSENT
         }
 
-        /** チャンクの NBT [data] の `block_entities` に、[pos] のケースのタグがあり ID が [id] か（どのスレッドから呼んでもよい） */
+        /**
+         * チャンクの NBT [data] の `block_entities` に、[pos] のタグがあり ID が [id] か（どのスレッドから呼んでもよい）。
+         * ブロックエンティティの種類は見ない（#1287。迷ったら残す側）
+         */
         fun referenceIn(data: CompoundTag, id: UUID, pos: BlockPos): MachineReference {
-            val caseId = BlockEntityType.getKey(KiBiBlocks.CASE_BLOCK_ENTITY.get())?.toString() ?: return MachineReference.UNKNOWN
             val list = data.getList("block_entities", Tag.TAG_COMPOUND.toInt())
             for (i in 0 until list.size) {
                 val tag = list.getCompound(i)
                 if (tag.getInt("x") != pos.x || tag.getInt("y") != pos.y || tag.getInt("z") != pos.z) continue
-                if (tag.getString("id") != caseId) continue
                 if (tag.getString(CaseBlockEntity.MACHINE_ID_TAG) == id.toString()) return MachineReference.PRESENT
             }
             return MachineReference.ABSENT

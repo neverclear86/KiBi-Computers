@@ -69,7 +69,7 @@ KiBi Computers provides WASI p1 (module name `wasi_snapshot_preview1`) with the 
 
 ## What is rejected at load time
 
-When a program is run (by `spawn` in `kibi:process`, from the shell, and so on), the kernel checks the module's imports and exports. If any of the following applies, it refuses to run the module with `NOEXEC`:
+When a program is run (by `spawn` in `kibi:process`, from the shell, and so on), the kernel checks the module's imports and exports. If any of the following applies, it refuses to run the module with `NOEXEC`. The screen then shows one line, `kibi: cannot run <path>: <reason>` (the reason is specific only for things the author can fix, such as a version mismatch, a missing import, or a wrong type). The program that called `spawn` only gets `NOEXEC`:
 
 - A function from `wasi_snapshot_preview1` whose name is not in the table above
 - An import of an implemented p1 function with a type different from witx
@@ -132,7 +132,7 @@ An executable that is not a regular file returns `ACCES`; one that is too large 
 - If the base fd is not open, `BADF`; if it is not a directory, `NOTDIR`
 - There are no links. The `SYMLINK_FOLLOW` bit of `lookupflags` is accepted and ignored; unknown bits return `INVAL`
 - A trailing `/` means "`NOTDIR` if it is not a directory"
-- `path_open`: `oflags` uses `CREAT`, `DIRECTORY`, `EXCL`, and `TRUNC`. `rights_base` is looked at only for `FD_READ` (read) and `FD_WRITE` (write). `TRUNC` empties the file even without `FD_WRITE` (the opened fd still cannot write; a read-only mount returns `ROFS`). `APPEND` without `FD_WRITE` returns `INVAL`. `fdflags` uses `APPEND` and `NONBLOCK`; `DSYNC`, `RSYNC`, and `SYNC` return `NOTSUP`, unknown bits `INVAL`. If the fd table is full, `MFILE` is returned before opening (so `TRUNC` never empties a file and then fails)
+- `path_open`: `oflags` uses `CREAT`, `DIRECTORY`, `EXCL`, and `TRUNC`. `rights_base` is looked at only for `FD_READ` (read) and `FD_WRITE` (write). `TRUNC` empties the file even without `FD_WRITE` (the opened fd still cannot write; a read-only mount returns `ROFS`). `APPEND` without `FD_WRITE` returns `INVAL`. `fdflags` uses `APPEND` and `NONBLOCK`; `DSYNC`, `RSYNC`, and `SYNC` return `NOTSUP`, unknown bits `INVAL`. If the fd table is full, or the paths open on the machine reach the limit (provisionally 8 MiB of host memory; with short paths the fd table fills up first, with only paths nested to 4,096 bytes it is about 73 of them), `MFILE` is returned before opening (so `TRUNC` never empties a file and then fails)
 
 ## poll_oneoff
 
@@ -188,7 +188,7 @@ p1 has no function to read or change the working directory (cwd). The kernel kee
 The functions that may block are the ones in the table of [Imports that may block](./kibi-abi.md#imports-that-may-block).
 
 - At load time, the kernel **converts the module to wait points** (it rewrites the module so that the state in the middle of a call can be moved out of the linear memory). While a converted process waits in a function that may block, it holds no thread; its machine can be saved with the world, and after loading, the call continues where it was. Running out of fuel usually stops the process in the same way
-- **A module whose code cannot be converted fails at load time with `NOEXEC`.** This happens when a function that can reach a blocking call has a v128 local, has a SIMD instruction directly inside a block that contains a blocking call, keeps a v128 value across a blocking call or in the result of a function or block, makes a tail call to a blocking function, and so on. The error message says which function and which feature. A module that imports no function that may block is never rejected for this reason
+- **A module whose code cannot be converted fails at load time with `NOEXEC`.** This happens when a function that can reach a blocking call has a v128 local, has a SIMD instruction directly inside a block that contains a blocking call, keeps a v128 value across a blocking call or in the result of a function or block, makes a tail call to a blocking function, and so on. The reason line on the screen only says that the program cannot be paused while it waits (not which function or feature). A module that imports no function that may block is never rejected for this reason
 - Exceptions: inside the module's start function (while the instance is being created) and inside `cabi_realloc`, the state cannot be moved out. Waiting inside the start function holds a thread while waiting. **Calling a function that may block inside `cabi_realloc` traps** ([Common rules for kibi:*](./kibi-abi.md#cabi_realloc))
 - After restoring from a save, the call that was waiting is retried (`fd_read` from before the read, `poll_oneoff` with the same deadline). `spawn` starts loading again if the child was not yet created, and never creates it twice. `invoke` returns `failed("interrupted")` for a main-thread method that was running ([kibi:device](./kibi-device.md))
 - The detailed rules on when saves happen and on processes that could not be saved are in ADR [0081](https://github.com/neverclear86/KiBi-Computers/blob/main/docs/adr/0081-wait-point-save-lifecycle.md) and [0085](https://github.com/neverclear86/KiBi-Computers/blob/main/docs/adr/0085-restore-on-load.md) (in Japanese)
