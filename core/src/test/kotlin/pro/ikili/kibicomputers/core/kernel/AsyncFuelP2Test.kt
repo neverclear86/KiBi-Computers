@@ -618,13 +618,13 @@ class AsyncFuelP2Test {
             // 動いている（許可を持つ）分だけがスレッドを持つ。許可を返してから登録を外すまでの間の重なりを見込んで 2 倍まで
             assertTrue(maxThreads <= permits * 2, "スレッドを持つプロセスが多すぎる: $maxThreads（${spins.size} 本）")
             assertTrue(h.scheduler.dedicatedThreads.isEmpty(), "専用スレッドがある")
-            for (s in spins) s.m.lock.withLockValue { s.m.killLocked(s.pid, KillSignal.KILL) }
             // 接続層の負荷試験（#821）が読む口は、数え口と同じ値を返す。動いている間は別スレッドが数え口を増やすので、
             // 全部殺して、走っているステップが終わってから比べる（2 回の読みの間の増分で落ちない）。
             // 数え口が少しの間変わらないことは、kill が効く前にも成り立つので、終わったことを見る
-            eventually(30_000, "殺したのに終わらない") {
-                spins.all { it.m.processState(it.pid)?.isTerminal != false } && h.scheduler.workers.activeSteps.get() == 0
-            }
+            eventuallyAfter(
+                describe = { "殺したのに終わらない" },
+                cause = { for (s in spins) s.m.lock.withLockValue { s.m.killLocked(s.pid, KillSignal.KILL) } },
+            ) { spins.all { it.m.processState(it.pid)?.isTerminal != false } && h.scheduler.workers.activeSteps.get() == 0 }
             assertEquals(h.scheduler.fuelUnwinds.get(), h.scheduler.fuelUnwindCount)
             assertEquals(h.scheduler.fuelBlockingWaits.get(), h.scheduler.fuelBlockingWaitCount)
             assertEquals(h.scheduler.fuelOverdrafts.get(), h.scheduler.fuelOverdraftCount)

@@ -273,7 +273,8 @@ class CompileWaitTest {
     @Test
     fun `execの読み込みを待つ間にkillされたら止まる`() = env {
         val m = h.machine(fuelPerTick = 1_000_000)
-        m.mountRoot("/bin/x" to exe(), "/bin/y" to exe())
+        val x = exe()
+        m.mountRoot("/bin/x" to x, "/bin/y" to exe())
         val outA = AtomicReference<Any>()
         val outB = AtomicReference<Any>()
         val a = m.spawnTest(h.program(emptyModule()), execer("/bin/x", outA))
@@ -289,9 +290,18 @@ class CompileWaitTest {
         assertFalse(m.stateOf(b) == ProcessState.EXITED)
         assertEquals(null, outA.get())
         assertEquals(null, outB.get())
+        // 始まっていない読み込みは取り消し、始まっていた読み込みは、待つ側がいなくなっても続ける
+        assertEquals(1, h.scheduler.programs.loadingCount)
         // 読み込みは続き、終われば共有される（子は作らない）
+        val started = if (loading.single() == String(x)) "/bin/x" else "/bin/y"
         gate.countDown()
         eventually { h.scheduler.programs.loadingCount == 0 }
+        // 同じ実行ファイルの exec は、読み込み直さずに子を作る
+        val again = AtomicReference<Any>()
+        val c = m.spawnTest(h.program(emptyModule()), execer(started, again))
+        tickUntil { m.stateOf(c).isTerminal }
+        assertTrue(again.get() is Int, again.get().toString())
+        assertEquals(1L, h.scheduler.programs.loads.get(), "続いた読み込みの結果が残っていない")
         m.stop()
         m.awaitTerminationOrFail()
     }

@@ -342,9 +342,11 @@ class RestoreModuleWaitTest {
 
                 val finished = Finished()
                 val tasksBefore = h.scheduler.bootExecutor.completedTaskCount
-                assertTrue(m.restore(request(saved, store, finished)))
                 // やり直しの合間は、起動用のスレッドを持たない
-                eventually(10_000, "やり直しの合間に起動用のスレッドが空かない") { h.bootThreadsFinished(tasksBefore) }
+                eventuallyAfter(
+                    describe = { "やり直しの合間に起動用のスレッドが空かない" },
+                    cause = { assertTrue(m.restore(request(saved, store, finished))) },
+                ) { h.bootThreadsFinished(tasksBefore) }
                 Thread.sleep(200)
                 h.scheduler.tick()
                 assertTrue(m.isRestoring, "混んでいる間は冷えた起動に落とさない")
@@ -595,8 +597,10 @@ class RestoreModuleWaitTest {
 
                 val finished = Finished()
                 val tasksBefore = h.scheduler.bootExecutor.completedTaskCount
-                assertTrue(m.restore(request(saved, store, finished)))
-                eventually(10_000, "やり直しの合間に起動用のスレッドが空かない") { h.bootThreadsFinished(tasksBefore) }
+                eventuallyAfter(
+                    describe = { "やり直しの合間に起動用のスレッドが空かない" },
+                    cause = { assertTrue(m.restore(request(saved, store, finished))) },
+                ) { h.bootThreadsFinished(tasksBefore) }
                 Thread.sleep(100)
                 assertTrue(m.isRestoring)
 
@@ -616,8 +620,9 @@ class RestoreModuleWaitTest {
                     val getsAfterCancel = modules.gets.get()
                     // 溜まった続きを動かす（取り消し済みなので、読み込みを頼まない）。塞いだ仕事と続きの 2 つが終わるまで待つ
                     val tasksBeforeRelease = h.scheduler.bootExecutor.completedTaskCount
-                    blocker.countDown()
-                    eventually(10_000, "溜まった続きが動かない") { h.bootThreadsFinished(tasksBeforeRelease, tasks = 2) }
+                    eventuallyAfter(describe = { "溜まった続きが動かない" }, cause = { blocker.countDown() }) {
+                        h.bootThreadsFinished(tasksBeforeRelease, tasks = 2)
+                    }
                     // タイマーが残っていても、頼まず、積まない
                     Thread.sleep(200)
                     assertEquals(getsAfterCancel, modules.gets.get(), "取り消した後に読み込みを頼んだ")
