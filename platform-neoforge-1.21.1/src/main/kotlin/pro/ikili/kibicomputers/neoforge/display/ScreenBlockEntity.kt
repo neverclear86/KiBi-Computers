@@ -80,7 +80,8 @@ class ScreenBlockEntity(pos: BlockPos, state: BlockState) :
 
     // サーバー: 同期の送り手（映す表示デバイスごとに作り直す）と、見ているプレイヤー（誰が見ているかは距離からサーバーが決める。#359）
     private var sender = ScreenSyncSender(display.text)
-    private val watchers = ScreenWatchers<ServerPlayer>()
+    // 見はじめる人を探す tick は、座標のハッシュで画面ごとにずらす（#1300）
+    private val watchers = ScreenWatchers<ServerPlayer>(scanPhase = pos.hashCode())
     private val host by lazy { ScreenSync.Host(this) }
 
     // サーバー: 表示デバイスのロックが取れずに、同期を飛ばした tick の数
@@ -248,13 +249,20 @@ class ScreenBlockEntity(pos: BlockPos, state: BlockState) :
     /**
      * クライアント: 同期のフラグメントを受け取って画面バッファに再生する。
      *
-     * @return 正しく受け取れたか。false なら画面が途中まで書き換わっているので、キーフレームを送り直してもらう
+     * @return キーフレームの送り直しを頼むべきか（壊れたデータで画面が途中まで書き換わったときと、キーフレームを受ける前の
+     *   描画命令を捨てたとき）
      */
     fun receiveSync(fragment: ByteArray): Boolean = try {
         receiver.receive(fragment, target)
-        true
+        receiver.takeResyncRequest()
     } catch (e: IllegalArgumentException) {
-        false
+        true
+    }
+
+    /** クライアント: 画面を描こうとするたびに呼ぶ。キーフレームが届かないままで、送り直しを頼むべきなら true（1回だけ。#1300）。 */
+    fun takeResyncRequestOnDraw(): Boolean {
+        val level = level ?: return false
+        return receiver.takeResyncRequestOnDraw(level.gameTime)
     }
 
     companion object {

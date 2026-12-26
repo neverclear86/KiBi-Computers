@@ -3,9 +3,6 @@ package pro.ikili.kibicomputers.neoforge.gametest
 import net.minecraft.core.BlockPos
 import net.minecraft.gametest.framework.GameTest
 import net.minecraft.gametest.framework.GameTestHelper
-import net.minecraft.gametest.framework.GameTestInfo
-import net.minecraft.gametest.framework.GameTestListener
-import net.minecraft.gametest.framework.GameTestRunner
 import net.minecraft.nbt.CompoundTag
 import net.minecraft.nbt.ListTag
 import net.minecraft.nbt.Tag
@@ -120,6 +117,9 @@ object MachineSaveGameTests {
         helper.assertTrue(!store.chunkGeneration(id).isPresent, "the mark should not move for a non-owner tag")
         helper.assertTrue(ServerMachines.markChunkGenerations(dimension, chunkData(tag)) == 1, "the owner's tag should mark")
         helper.assertTrue(store.chunkGeneration(id).asLong == identity.generation, "the mark should point at the saved generation")
+        // 印はブロックエンティティの種類を見ない（#1287）。持ち主の位置にある、別の種類で同じ ID のタグも数える
+        val otherType = tag.copy().apply { putString("id", "minecraft:chest") }
+        helper.assertTrue(ServerMachines.markChunkGenerations(dimension, chunkData(otherType)) == 1, "a tag of another block entity type should mark")
 
         // /data merge で ID を書き換えても、確定した ID は変わらない
         val merged = tag.copy().apply { putString(CaseBlockEntity.MACHINE_ID_TAG, UUID.randomUUID().toString()) }
@@ -969,7 +969,7 @@ object MachineSaveGameTests {
     }
 
     /**
-     * ADR 1188 の S08×E07〜S10×E07: 停止の手順で取り出し済みの台（`isCaptured`）のチャンクに、そのあと `ChunkEvent.Unload`
+     * 状態表の S08×E07〜S10×E07: 停止の手順で取り出し済みの台（`isCaptured`）のチャンクに、そのあと `ChunkEvent.Unload`
      * （`saveForUnload(adopt = true)`）が来ると、チャンクの NBT が古い世代を指していれば、チャンクに未保存の印を付ける（もう一度
      * 取り出しはしない）。上の `demotionOfACapturedMachineRaisesTheHolderFlag` と同じ枝の、アンロードの側
      */
@@ -1180,18 +1180,7 @@ object MachineSaveGameTests {
         val be = placeRunning(helper, CASE)
         val machine = be.computer.machine!!
         val rotation = AutosaveRotation<CaseBlockEntity>(ServerMachines.saveConfig)
-        // 片付け: テストが終わったとき（成功・失敗・タイムアウト）に止めている handle を閉じる（忘れると台が止まったまま残る）
-        helper.testInfo.addListener(
-            object : GameTestListener {
-                override fun testStructureLoaded(info: GameTestInfo) {}
-
-                override fun testPassed(info: GameTestInfo, runner: GameTestRunner) = rotation.clear()
-
-                override fun testFailed(info: GameTestInfo, runner: GameTestRunner) = rotation.clear()
-
-                override fun testAddedForRerun(old: GameTestInfo, new: GameTestInfo, runner: GameTestRunner) {}
-            },
-        )
+        clearRotationWhenDone(helper, rotation)
         var fakedCaptures = 0
         var realCaptures = 0
         var realWrites = 0
@@ -1200,7 +1189,7 @@ object MachineSaveGameTests {
         val inner = ServerMachines.autosaveTarget
         val target = object : AutosaveTarget<CaseBlockEntity> by inner {
             override fun writeIfReady(machine: CaseBlockEntity, handle: QuiesceHandle): Int {
-                val writes = ServerMachines.writeIfReady(machine, handle) {
+                val writes = ServerMachines.writeIfReady(handle) {
                     if (fakedCaptures < 2) {
                         // 窓に当たった取り出し（2回。別々の窓）: 写さず TRANSIENT で断る。handle は READY のまま
                         fakedCaptures++

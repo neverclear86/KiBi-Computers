@@ -59,7 +59,7 @@ import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.runtime.endive.WrittenPagesMemory
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -74,6 +74,9 @@ class MachineRestoreTest {
     @TempDir
     lateinit var dir: Path
 
+    /** スケジューラと保存の置き場で共有する、モジュールの置き場（#1285） */
+    private val modules = MemoryModuleStore()
+
     private val limit = Duration.ofSeconds(120)
     private val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
 
@@ -82,13 +85,13 @@ class MachineRestoreTest {
 
     /** 終わりの知らせの記録 */
     private class Finished {
-        val outcomes: MutableList<Triple<Machine, RestoreOutcome, ColdBootCause?>> = Collections.synchronizedList(ArrayList())
+        val outcomes: MutableList<Triple<Machine, RestoreOutcome, ColdBootCause?>> = CopyOnWriteArrayList()
 
         @Volatile
         var onFinished: ((Machine, RestoreOutcome) -> Unit)? = null
 
         /** 受け手の中で失敗した確かめ（受け手の例外はマシンが捨てるので、ここに取っておく） */
-        val errors: MutableList<Throwable> = Collections.synchronizedList(ArrayList())
+        val errors: MutableList<Throwable> = CopyOnWriteArrayList()
 
         val listener = RestoreListener { m, outcome, cause ->
             try {
@@ -116,6 +119,7 @@ class MachineRestoreTest {
         store: MachineSaveStore,
         root: TestMemoryFileSystem,
         tmpBytes: Int = 0,
+        args: List<String> = emptyList(),
         beforeSave: (Machine) -> Unit = {},
     ): Saved {
         // 戻すマシンには、新しい空のファイルシステムを渡す（閉じたマシンの根は使わない）
@@ -137,7 +141,7 @@ class MachineRestoreTest {
             ByteStream(4096).also { m.kernel.objects.add(it) }.id to ByteStream(64 * 1024).also { m.kernel.objects.add(it) }.id
         }
         val stdio = StdioSpec(StdioSource.Object(input, HandleRights.READ), StdioSource.Object(output, HandleRights.WRITE), StdioSource.Closed)
-        val pid = m.exec("/bin/prompt", KernelDrivers.DEFAULT, SpawnOptions(args = listOf("prompt"), stdio = stdio))
+        val pid = m.exec("/bin/prompt", KernelDrivers.DEFAULT, SpawnOptions(args = listOf("prompt") + args, stdio = stdio))
         m.lock.withLockValue { m.kernel.initPid = pid }
         eventually(60_000, "入力を待たない") {
             h.scheduler.tick()
@@ -296,8 +300,8 @@ class MachineRestoreTest {
     @Test
     fun `戻したプロセスも、インタプリタで動くコードを持つプログラムの数え口に数える`() = timeout(limit) {
         // #931: サーバーを立て直した後（exec を通らず保存から戻した台）も、どの台かの手がかりが 0 にならない
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = InterpretedRuntime(EndiveRuntime()), moduleStore = MemoryModuleStore()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = InterpretedRuntime(EndiveRuntime()), moduleStore = modules).use { h ->
             val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem())
             // 保存した台は exec で1回数えた
             assertEquals(1L, h.scheduler.interpretedProcessCount(InterpreterReason.TOO_LARGE_FUNCTIONS))
@@ -325,8 +329,8 @@ class MachineRestoreTest {
 
     @Test
     fun `入力を待っていたp1のプロセスを戻し、続きの入力に答える`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem())
             val m = h.machine(fuelPerTick = 10_000_000)
             val finished = Finished()
@@ -378,9 +382,9 @@ class MachineRestoreTest {
 
     @Test
     fun `devの開いたファイルとデバイスのハンドルは戻り、戻したdevもデバイスの表と乱数の元を使う`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         val address = "00000000-0000-4000-8000-000000000054"
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             var randomId = 0
             var handleId = 0
             val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem()) { m ->
@@ -419,8 +423,8 @@ class MachineRestoreTest {
 
     @Test
     fun `後段の後も、知らせ（RESTORED）が返るまでは保存しない`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem())
             val m = h.machine(fuelPerTick = 10_000_000)
             val finished = Finished()
@@ -460,8 +464,8 @@ class MachineRestoreTest {
 
     @Test
     fun `後段の後、知らせを配る前にstopしても、TRANSIENTのまま残らない`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem())
             val m = h.machine(fuelPerTick = 10_000_000)
             val finished = Finished()
@@ -496,8 +500,8 @@ class MachineRestoreTest {
 
     @Test
     fun `受け手がない復元も、知らせの後は写せる`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem())
             val m = h.machine(fuelPerTick = 10_000_000)
             assertTrue(m.restore(RestoreRequest(RestoreSource(store, saved.identity.id, saved.identity.generation), bootConfig(), null)))
@@ -517,7 +521,7 @@ class MachineRestoreTest {
 
     @Test
     fun `戻せる世代がなければ冷えた起動待ちになり、受け手が始める`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         Harness().use { h ->
             val identity = store.assignNewId(owner)!!
             val m = h.machine()
@@ -549,7 +553,7 @@ class MachineRestoreTest {
 
     @Test
     fun `受け手がなければ冷えた起動を自分で始める`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         Harness().use { h ->
             val identity = store.assignNewId(owner)!!
             val m = h.machine()
@@ -565,8 +569,8 @@ class MachineRestoreTest {
 
     @Test
     fun `表に入れる前にstopすると取り消し、マシンは止まったまま`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem())
             val entered = CountDownLatch(1)
             val release = CountDownLatch(1)
@@ -606,8 +610,8 @@ class MachineRestoreTest {
 
     @Test
     fun `表に入れる途中で失敗したらCRASHEDにし、知らせは送らず、作ったものを返す`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem(), tmpBytes = 10_000)
             val disk = CountingDisk()
             openRootAs(h, disk)
@@ -653,8 +657,8 @@ class MachineRestoreTest {
 
     @Test
     fun `採用済みの親と未採用の子が混ざる位置で後段が失敗しても、未採用の子は表に残ったままKILLEDになり、awaitTerminationが返る`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             // 親（init）と、その子の2つが、入力待ちで保存される
             val (saved, childPid) = saveWaitingPromptWithChild(h, store)
             val parentPid = saved.pid
@@ -706,8 +710,8 @@ class MachineRestoreTest {
 
     @Test
     fun `採用済みの子と未採用の親が混ざる位置で後段が失敗しても、両方KILLEDになり、awaitTerminationが返る`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             // 子（pid の小さい方）と、その親（init。pid の大きい方）の2つが、入力待ちで保存される。
             // pid が一周して使い回され、子の pid が親より小さくなった状態を、表の親子の印で作る（#696）
             val (saved, childPid) = saveWaitingPromptWithChild(h, store, childFirst = true)
@@ -773,8 +777,8 @@ class MachineRestoreTest {
 
     @Test
     fun `表に何も入れる前に後段が失敗しても、作ったものを返す`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem(), tmpBytes = 10_000)
             val disk = CountingDisk()
             openRootAs(h, disk)
@@ -807,7 +811,7 @@ class MachineRestoreTest {
 
     @Test
     fun `冷えた起動待ちで知らせを配る前にstopすると、CANCELLEDが1回だけ届く`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         Harness().use { h ->
             val identity = store.assignNewId(owner)!!
             val m = h.machine()
@@ -833,8 +837,8 @@ class MachineRestoreTest {
 
     @Test
     fun `取り消した後のrestoreは断り、古い前段のものは返す`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem(), tmpBytes = 10_000)
             val base = h.scheduler.memoryAccount.usedBytes
             val entered = CountDownLatch(1)
@@ -872,9 +876,9 @@ class MachineRestoreTest {
 
     @Test
     fun `サーバー全体のRAMが足りずにインスタンスを作り直せなければNO_MEMORY`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         val config = SchedulerConfig.builder().maxConcurrentMachines(4).maxBlockingProcesses(64).totalMemoryBytes(256L * 1024 * 1024).build()
-        Harness(config, execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(config, execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem())
             val total = h.scheduler.memoryAccount
             val filler = total.limitBytes - total.usedBytes
@@ -894,11 +898,94 @@ class MachineRestoreTest {
         }
     }
 
+    /** 退避の配列がRAM に数えない大きさ（512 個）より伸びる深さで待つ（#1279） */
+    private val deep = listOf("deep", "300")
+
+    @Test
+    fun `退避した値の配列の分も戻した台のRAMに数え、戻せなくても捨てても返す`() = timeout(limit) {
+        val ram = HashMap<Boolean, Long>()
+        for (args in listOf(emptyList(), deep)) {
+            val store = MachineSaveStore(dir.resolve("s${args.size}"), MachineIdIndex(), "test", modules = modules)
+            Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
+                val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem(), args = args)
+                assertEquals(0L, h.scheduler.memoryAccount.usedBytes)
+                val m = h.machine(fuelPerTick = 10_000_000)
+                val finished = Finished()
+                // 1 回目は後段の手前で取り消す（discard）、2 回目は戻す
+                h.scheduler.hooks.beforeRestoreInstall = { it.stop() }
+                assertTrue(m.restore(request(saved, store, finished)))
+                eventually(60_000, "取り消しが終わらない") {
+                    h.scheduler.tick()
+                    finished.outcomes.isNotEmpty() && h.scheduler.memoryAccount.usedBytes == 0L
+                }
+                assertEquals(RestoreOutcome.CANCELLED, finished.outcomes.single().second)
+                h.scheduler.hooks.beforeRestoreInstall = null
+                val m2 = h.machine(fuelPerTick = 10_000_000)
+                val finished2 = Finished()
+                assertTrue(m2.restore(request(saved, store, finished2)))
+                eventually(60_000, "復元が終わらない") {
+                    h.scheduler.tick()
+                    finished2.outcomes.isNotEmpty()
+                }
+                assertEquals(RestoreOutcome.RESTORED, finished2.outcomes.single().second)
+                ram[args.isEmpty()] = m2.rt(saved.pid).memory.usedBytes
+                m2.close()
+                m.close()
+                assertEquals(0L, h.scheduler.memoryAccount.usedBytes, "RAM の勘定が残った")
+            }
+        }
+        assertTrue(ram.getValue(false) - ram.getValue(true) >= (2048 - 512) * 8L, "$ram")
+    }
+
+    @Test
+    fun `作り直しに失敗したら、数えた退避の配列の分を返す`() = timeout(limit) {
+        for (runtime in listOf(LinkFailingRestoreRuntime(EndiveRuntime()), TableRefusingRestoreRuntime(EndiveRuntime()))) {
+            val store = MachineSaveStore(dir.resolve(runtime.javaClass.simpleName), MachineIdIndex(), "test", modules = modules)
+            Harness(execRuntime = runtime, moduleStore = modules).use { h ->
+                val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem(), args = deep)
+                val m = h.machine(fuelPerTick = 10_000_000)
+                val finished = Finished()
+                assertTrue(m.restore(request(saved, store, finished)))
+                eventually(60_000, "知らせが来ない") {
+                    h.scheduler.tick()
+                    finished.outcomes.isNotEmpty()
+                }
+                assertEquals(RestoreOutcome.COLD_BOOT, finished.outcomes.single().second)
+                m.close()
+                assertEquals(0L, h.scheduler.memoryAccount.usedBytes, "RAM の勘定が残った")
+            }
+        }
+    }
+
+    @Test
+    fun `退避した値の配列をRAMに数えられなければNO_MEMORY`() = timeout(limit) {
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        val config = SchedulerConfig.builder().maxConcurrentMachines(4).maxBlockingProcesses(64).totalMemoryBytes(256L * 1024 * 1024).build()
+        Harness(config, execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
+            val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem(), args = deep)
+            val total = h.scheduler.memoryAccount
+            // 配列が 512 → 1,024 個に伸びる分だけ残す（作り直しは、値を戻してからインスタンスを作る）
+            val filler = total.limitBytes - total.usedBytes - 512 * 8
+            assertTrue(total.tryReserveBytes(filler))
+            val m = h.machine(fuelPerTick = 10_000_000)
+            val finished = Finished()
+            assertTrue(m.restore(request(saved, store, finished)))
+            eventually(60_000, "知らせが来ない") {
+                h.scheduler.tick()
+                finished.outcomes.isNotEmpty()
+            }
+            assertEquals(ColdBootCause.NO_MEMORY, finished.outcomes.single().third)
+            m.close()
+            assertEquals(filler, total.usedBytes)
+            total.releaseBytes(filler)
+        }
+    }
+
     @Test
     fun `区画の表の増えた分を断られてインスタンスを作り直せなければNO_MEMORY`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         val runtime = TableRefusingRestoreRuntime(EndiveRuntime())
-        Harness(execRuntime = runtime, moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = runtime, moduleStore = modules).use { h ->
             val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem())
             val m = h.machine(fuelPerTick = 10_000_000)
             val finished = Finished()
@@ -914,6 +1001,9 @@ class MachineRestoreTest {
             m.close()
         }
     }
+
+    /** [RetainedCodeRuntime] で命令の列を 1,000 バイト持つと見せた `prompt` の重さ（元のバイト列の分も入る。#1267） */
+    private val promptWeight: Long by lazy { 1_000L + resource("prompt-wasi.wasm").size }
 
     /** 読み込んだモジュールが、使っている間に命令の列を [retained] バイト持つと見せるランタイム（#1164） */
     private class RetainedCodeRuntime(private val inner: WasmRuntime, private val retained: Long) : WasmRuntime by inner {
@@ -931,8 +1021,8 @@ class MachineRestoreTest {
 
     @Test
     fun `戻したプロセスも命令の列をサーバー全体の勘定に数える`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = RetainedCodeRuntime(EndiveRuntime(), 1_000), moduleStore = MemoryModuleStore()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = RetainedCodeRuntime(EndiveRuntime(), 1_000), moduleStore = modules).use { h ->
             val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem())
             assertEquals(0L, h.scheduler.retainedCodeBytesNow, "保存した台を閉じたら返る")
             val m = h.machine(fuelPerTick = 10_000_000)
@@ -944,18 +1034,18 @@ class MachineRestoreTest {
             }
             finished.assertNoErrors()
             assertEquals(RestoreOutcome.RESTORED, finished.outcomes.single().second)
-            assertEquals(1_000L, h.scheduler.retainedCodeBytesNow)
+            assertEquals(promptWeight, h.scheduler.retainedCodeBytesNow)
             m.close()
             assertEquals(0L, h.scheduler.retainedCodeBytesNow)
         }
     }
 
     @Test
-    fun `命令の列のサーバー全体の上限でインスタンスを作り直せなければNO_MEMORYで、数えた分は残らない`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = RetainedCodeRuntime(EndiveRuntime(), 1_000), moduleStore = MemoryModuleStore()).use { h ->
+    fun `使用中のプログラムの上限が埋まっていても、復元は断らずに数えて戻す`() = timeout(limit) {
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = RetainedCodeRuntime(EndiveRuntime(), 1_000), moduleStore = modules).use { h ->
             val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem())
-            // ほかのプログラムが勘定を使っていて、戻すプロセスの分が上限に収まらない
+            // ほかのプログラムが勘定を使っていて、戻すプロセスの分が上限に収まらない（断ると冷えた起動になり、状態を失う。#1267）
             h.scheduler.hooks.retainedCodeLimit = 1_500
             val filler = Any()
             assertTrue(h.scheduler.retainedCode.tryAcquire(filler, 1_000))
@@ -967,19 +1057,19 @@ class MachineRestoreTest {
                 finished.outcomes.isNotEmpty()
             }
             finished.assertNoErrors()
-            assertEquals(RestoreOutcome.COLD_BOOT, finished.outcomes.single().second)
-            assertEquals(ColdBootCause.NO_MEMORY, finished.outcomes.single().third)
-            assertEquals(1L, h.scheduler.retainedCodeRefusalCount)
-            assertEquals(1_000L, h.scheduler.retainedCodeBytesNow, "断った復元の分は残らない")
+            assertEquals(RestoreOutcome.RESTORED, finished.outcomes.single().second, "${finished.outcomes.single().third}")
+            assertEquals(0L, h.scheduler.retainedCodeRefusalCount)
+            assertEquals(1_000L + promptWeight, h.scheduler.retainedCodeBytesNow, "上限を超えても数える")
             m.close()
+            assertEquals(1_000L, h.scheduler.retainedCodeBytesNow)
             h.scheduler.retainedCode.release(filler)
         }
     }
 
     @Test
     fun `作り直した後にインスタンスの作り直しが失敗したら、数えた命令の列の分は返り、断った扱いにもならない`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = RetainedCodeRuntime(LinkFailingRestoreRuntime(EndiveRuntime()), 1_000), moduleStore = MemoryModuleStore()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = RetainedCodeRuntime(LinkFailingRestoreRuntime(EndiveRuntime()), 1_000), moduleStore = modules).use { h ->
             val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem())
             val m = h.machine(fuelPerTick = 10_000_000)
             val finished = Finished()
@@ -999,8 +1089,8 @@ class MachineRestoreTest {
 
     @Test
     fun `表に入れる前にstopして取り消すと、前段で数えた命令の列の分は返る`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = RetainedCodeRuntime(EndiveRuntime(), 1_000), moduleStore = MemoryModuleStore()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = RetainedCodeRuntime(EndiveRuntime(), 1_000), moduleStore = modules).use { h ->
             val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem())
             val entered = CountDownLatch(1)
             val release = CountDownLatch(1)
@@ -1013,7 +1103,7 @@ class MachineRestoreTest {
             val finished = Finished()
             assertTrue(m.restore(request(saved, store, finished)))
             entered.awaitOrFail()
-            assertEquals(1_000L, h.scheduler.retainedCodeBytesNow, "前段で数えている")
+            assertEquals(promptWeight, h.scheduler.retainedCodeBytesNow, "前段で数えている")
             m.stop()
             release.countDown()
             eventually(10_000, "取り消しの知らせが来ない") {
@@ -1030,8 +1120,8 @@ class MachineRestoreTest {
 
     @Test
     fun `RAMの不足でなくインスタンスを作り直せなければRESTORE_FAILED`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = LinkFailingRestoreRuntime(EndiveRuntime()), moduleStore = MemoryModuleStore()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = LinkFailingRestoreRuntime(EndiveRuntime()), moduleStore = modules).use { h ->
             val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem())
             val m = h.machine(fuelPerTick = 10_000_000)
             val finished = Finished()
@@ -1049,8 +1139,7 @@ class MachineRestoreTest {
 
     @Test
     fun `モジュールが置き場になければ冷えた起動にする`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        val modules = MemoryModuleStore()
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem())
             modules.remove(pro.ikili.kibicomputers.core.persist.ModuleStore.sha256(resource("prompt-wasi.wasm")))
@@ -1071,8 +1160,8 @@ class MachineRestoreTest {
 
     @Test
     fun `戻したプロセスは知らせが返るまで動かない`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem())
             val m = h.machine(fuelPerTick = 10_000_000)
             val finished = Finished()
@@ -1108,7 +1197,7 @@ class MachineRestoreTest {
     /** 戻したマシンで電源の求めを確かめる接続層（#306）。再起動の求めでは、既定の実装（`boot(lastBootConfig)`）に任せる */
     private class PowerHost : MachineHost {
         val reboots = AtomicInteger()
-        val failures: MutableList<BootFailure> = Collections.synchronizedList(ArrayList())
+        val failures: MutableList<BootFailure> = CopyOnWriteArrayList()
 
         /** 再起動の求めを受けたときの [Machine.lastBootConfig] */
         @Volatile
@@ -1163,8 +1252,8 @@ class MachineRestoreTest {
 
     @Test
     fun `戻したマシンでもプロセスの再起動の求めを受け付け、戻した表を片付けて最後のBootConfigで起動し直す`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val host = PowerHost()
             val returned = AtomicInteger()
             val asker = TestDriver(ProcessKind.BLOCKING) { ctx ->
@@ -1194,8 +1283,8 @@ class MachineRestoreTest {
 
     @Test
     fun `戻したマシンでプロセスが停止を求めると、再起動せずに止まる`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val host = PowerHost()
             val asker = TestDriver(ProcessKind.BLOCKING) { ctx -> ctx.requestShutdown() }
             val (m, saved, _) = restoreThenAsk(h, store, host, asker)

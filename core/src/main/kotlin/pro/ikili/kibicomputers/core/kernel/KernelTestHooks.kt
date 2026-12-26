@@ -7,8 +7,8 @@ import pro.ikili.kibicomputers.core.kernel.process.ProcessRuntime
  * テスト用の内部のフック。競合の順番をテストで作るために、決まった場所で止められる。既定は何もしない。
  *
  * 多くは `(マシン, pid)` を受け取る（[beforeInitExec] などはマシンだけ、[atSpawnStage] は段（[SpawnStage]）だけ）。
- * [afterFinishLocked]・[stopBeforeInterrupt]・[duringRestoreInstall]・[afterRestoreAdopt]・[duringInitSpawn]・[duringSpawn]・[atSpawnStage]・[duringRebootPost] は
- * カーネルロックの中、ほかはロックの外で呼ぶ（それぞれの KDoc を見る）。ロックの中のフックで、カーネルロックを要る別のスレッドを待つとデッドロックする。
+ * [afterFinishLocked]・[stopBeforeInterrupt]・[duringRestoreInstall]・[afterRestoreAdopt]・[duringInitSpawn]・[duringSpawn]・[atSpawnStage]・[duringRebootPost]・
+ * [duringFuelWake] はカーネルロックの中、ほかはロックの外で呼ぶ（それぞれの KDoc を見る）。ロックの中のフックで、カーネルロックを要る別のスレッドを待つとデッドロックする。
  */
 internal class KernelTestHooks {
     /** step（専用スレッド）の終わりの、登録を外す前（WASM は終わっている） */
@@ -75,17 +75,33 @@ internal class KernelTestHooks {
     @Volatile
     var gcRecountHeapLimit: Long? = null
 
-    /** 使われている間のプログラムが持ち続ける命令の列の、サーバー全体の上限の差し替え（#1164。バイト。`null` なら最大ヒープの 1/8） */
+    /** 使われている間のプログラムが持ち続けるヒープの、サーバー全体の上限の差し替え（#1164。バイト。`null` なら最大ヒープの 1/8） */
     @Volatile
     var retainedCodeLimit: Long? = null
 
-    /** 使われている間のプログラムが持ち続ける命令の列の、1 台あたりの上限の差し替え（#1164。バイト。`null` なら全体の上限（差し替えを含む）の 1/4） */
+    /** 使われている間のプログラムが持ち続けるヒープの、1 台あたりの上限の差し替え（#1164。バイト。`null` なら全体の上限（差し替えを含む）の 1/4） */
     @Volatile
     var retainedCodeOwnerLimit: Long? = null
+
+    /** 読み込みを待つ実行ファイルのバイト数の、サーバー全体の上限の差し替え（#1267。`null` なら最大ヒープの 1/8） */
+    @Volatile
+    var pendingLoadBytesLimit: Long? = null
+
+    /** 読み込みを待つ実行ファイルのバイト数の、1 台あたりの上限の差し替え（#1267。`null` なら 32 MiB） */
+    @Volatile
+    var pendingLoadBytesMachineLimit: Long? = null
 
     /** GC の数え直しの区切りを辿った後（カーネルロックの外。プロセスのスレッド。#1095。引数は、終わったか） */
     @Volatile
     var afterGcRecountSlice: ((Machine, Int, Boolean) -> Unit)? = null
+
+    /**
+     * 燃料待ちの待ち手 1 つを起こす途中（カーネルロックの中。起こす側のスレッド: ディスパッチャー、燃料を返したプロセス、外れた step、
+     * quiesce の解除。#1327）。3 つ目の引数は、CPU の待ち行列へ入れ終えたか（`false` なら入れる前、`true` なら入れた後・燃料待ちの列から外す前）。
+     * 例外を投げると、起こす途中のヒープ不足などを作れる（[Machine.wakeFuelWaitersLocked] が受け止める）
+     */
+    @Volatile
+    var duringFuelWake: ((Machine, Int, Boolean) -> Unit)? = null
 
     /**
      * スレッドを持つプロセスが燃料待ちから起こされた後・CPU を取りに行く前（カーネルロックの外。プロセスのスレッド。#742）。

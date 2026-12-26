@@ -33,7 +33,7 @@ import pro.ikili.kibicomputers.core.persist.RestoreSource
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.concurrent.withLock
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
@@ -46,6 +46,9 @@ import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 class LimitLoweredRestoreTest {
     @TempDir
     lateinit var dir: Path
+
+    /** スケジューラと保存の置き場で共有する、モジュールの置き場（#1285） */
+    private val modules = MemoryModuleStore()
 
     private val limit = Duration.ofSeconds(120)
     private val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
@@ -98,7 +101,7 @@ class LimitLoweredRestoreTest {
     /** [config] の台に [saved] を戻し、結果と理由を返す */
     private fun restore(h: Harness, store: MachineSaveStore, saved: MachineIdentity, config: MachineConfig): Pair<Machine, Pair<RestoreOutcome, ColdBootCause?>> {
         val m = h.scheduler.createMachine({ _, _, _ -> }, config)
-        val outcomes = Collections.synchronizedList(ArrayList<Pair<RestoreOutcome, ColdBootCause?>>())
+        val outcomes = CopyOnWriteArrayList<Pair<RestoreOutcome, ColdBootCause?>>()
         val listener = RestoreListener { _, outcome, cause -> outcomes += outcome to cause }
         val boot = BootConfig.builder().addBootDisk("none").build()
         assertTrue(m.restore(RestoreRequest(RestoreSource(store, saved.id, saved.generation), boot, listener)))
@@ -109,13 +112,13 @@ class LimitLoweredRestoreTest {
         return m to outcomes.single()
     }
 
-    private fun harness(): Harness = Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).also { h ->
+    private fun harness(): Harness = Harness(execRuntime = EndiveRuntime(), moduleStore = modules).also { h ->
         h.scheduler.hooks.bootVolumes = BootVolumeOpener { id -> if (id == "root") BootVolume(TestMemoryFileSystem(), readOnly = false) else null }
     }
 
     @Test
     fun `キューとタイマーの上限を下げても戻り、新しく作るものだけを断る`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         harness().use { h ->
             val saved = save(h, store)
             val lowered = MachineConfig.builder().fuelPerTick(10_000_000).maxBlockingProcesses(64).maxEventQueues(1).maxArmedTimers(1).build()
@@ -137,7 +140,7 @@ class LimitLoweredRestoreTest {
 
     @Test
     fun `RAMを下げて写しが収まらなければ、上限の理由で冷えた起動になる`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         harness().use { h ->
             // RAM は書き込んだ区画だけを数えるので、プロセスを足して 1 ページ（64 KiB）より確かに多く使わせる
             val saved = save(h, store, extraProcesses = 7)

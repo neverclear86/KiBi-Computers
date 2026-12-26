@@ -13,8 +13,8 @@ import org.junit.jupiter.api.io.TempDir
 import pro.ikili.kibicomputers.core.kernel.joinOrFail
 import java.nio.file.Files
 import java.nio.file.Path
-import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -46,7 +46,7 @@ class MachineDeferredClaimTest {
         // 持ち主: 0〜3 は at(0)、4・5 は at(1)
         for ((i, id) in ids.withIndex()) writeOwner(id, OwnerRecord(if (i == 3) 5 else 0, at(if (i >= 4) 1 else 0)))
         val store = MachineSaveStore(dir, MachineIdIndex())
-        val opened = Collections.synchronizedList(ArrayList<UUID>())
+        val opened = CopyOnWriteArrayList<UUID>()
         val stuck = CountDownLatch(1)
         val release = CountDownLatch(1)
         // 2 件目を開いたところで止める（1 件目の結果はもう入っている）
@@ -353,15 +353,17 @@ class MachineDeferredClaimTest {
         val id = UUID.randomUUID()
         writeOwner(id, OwnerRecord(0, at(0)))
         val manual = ManualSaveExecutor()
-        // 列はほかの台の仕事で詰まっている（読みの仕事を走らせない）
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test", manual, claimWaitMillis = 50)
+        // 列はほかの台の仕事で詰まっている（読みの仕事を走らせない）。上限は、超える前は長くしておき、超えた後は 0 にする
+        // （短い上限を置くと、遅いマシンでは「上限の前」の確かめの前に過ぎる。#1376）
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", manual, claimWaitMillis = 60_000)
         val first = Key("first")
         val second = Key("second")
         assertNull(store.claimOrDefer(id.toString(), 0, 0, at(0), first))
         assertNull(store.claimOrDefer(id.toString(), 0, 0, at(1), second))
         assertEquals(1, store.writerOwnerReadRequests)
         assertTrue(store.pollDeferredClaims().isEmpty(), "上限の前は待つ")
-        Thread.sleep(120)
+        store.claimWaitMillis = 0
+        Thread.sleep(1)
         val done = store.pollDeferredClaims()
         assertEquals(listOf(first, second), done.map { it.key }, "来た順に、上限を過ぎた分を新しい ID にする")
         for (d in done) {

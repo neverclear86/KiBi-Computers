@@ -521,7 +521,114 @@ function lockAreas(areas) {
   return [...new Set((areas ?? []).map(normArea).filter(a => a))].sort()
 }
 
+// ---- 後追いの根（原則 14。#1261） ----
+// 同じ根の後追いは 3 件目から単独で直さず、設計から直す。根の固定の番号は ROOTS_FILE の表。
+// エージェントは事実（本文の行・Issue の一覧・表の番号）を返すだけで、止めるかどうかはこのスクリプトが決める
+const ROOT_LIMIT = 3
+const ROOTS_FILE = 'docs/design/roots.md'
+const ROOT_NUMBERS_COMMAND = `grep -oE '^\\| *[0-9]+ *\\|' | tr -dc '0-9\\n'`
+// 本文の「根:」「根の設計:」の行を持つ Issue を出す（GitHub の検索は、日本語の行を正確には引けない）。root を渡すと、その根のものだけを出す。
+// このリポジトリは公開なので、作者がオーナーか共同作業者の Issue の行だけを数える（外部の投稿で件数を増やしたり、根の後追いを止めたりできないように）。
+// REST の一覧は PR も返すので除き、state と state_reason は大文字にそろえる
+const rootScanCommand = root => `gh api --paginate 'repos/${REPO}/issues?state=all&per_page=100' --jq '.[] | select(.pull_request == null and (.author_association == "OWNER" or .author_association == "MEMBER" or .author_association == "COLLABORATOR")) | . as $i | (.body // "") | split("\\n")[] | match("^(根の設計|根)[:：][ \\t]*([0-9]+)") | {kind: .captures[0].string, root: (.captures[1].string|tonumber), number: $i.number, state: ($i.state|ascii_upcase), stateReason: (($i.state_reason // "")|ascii_upcase), createdAt: $i.created_at, closedAt: $i.closed_at}${root == null ? '' : ` | select(.root == ${Number(root)})`}'`
+const FOLLOW_UP_DEF = '後追い（実装・レビュー・テスト・利用のあとで見つかった不具合や取りこぼしを直す Issue。Epic の計画のタスク、`docs/design/foundation-review.md` の改訂案の項目、本文に `根の設計:` の行がある Issue は、後追いではない）'
+// 段階のエージェントが別の Issue を作るときの決まり
+const FOLLOW_UP_ISSUE_RULE = `作る Issue が不具合の後追いなら、本文に行の頭から \`根: <番号>\` を書く（番号は \`${ROOTS_FILE}\` の表。合う根がなければ、表の末尾に次の番号で足して、この PR に含める）。`
+const ROOT_NOT_SCANNED = '根の行の一覧にこの Issue が入っていない。作者が OWNER / MEMBER / COLLABORATOR でないか、行の頭に `根: <番号>` がないか、一覧を集める段階の失敗'
+
+// 同じ根の後追いの何件目かと、根の設計の Issue が開いているか。facts は段階が集めた siblings・rootDesigns。
+// scanned は一覧に自分が入っているか。入っていなければ集め損ねているので、件数を信じない
+function rootCount(number, facts) {
+  const designs = facts.rootDesigns ?? []
+  // 根の設計が完了で閉じたら、その後に作った Issue から数え直す（閉じた時刻は ISO 8601 の文字列なので、文字列で比べられる）
+  const since = designs.filter(d => d.state === 'CLOSED' && d.stateReason === 'COMPLETED').map(d => d.closedAt).sort().pop() ?? ''
+  const siblings = facts.siblings ?? []
+  const earlier = new Set(siblings.filter(s => s.number < number && s.createdAt > since).map(s => s.number))
+  return { scanned: siblings.some(s => s.number === number), ordinal: earlier.size + 1, designOpen: designs.some(d => d.state === 'OPEN') }
+}
+
+// 選択の段階の結果の 1 件に、後追いの関門を当てる。止めるときは blockedReason を入れて返す。
+// needsRootDesign は、安全の例外で先に直すときに、根の設計の Issue を同時に作る必要があること
+function rootGate(issue, knownRoots) {
+  if (issue.blockedReason || !issue.followUp) return issue
+  const root = issue.root
+  const stop = blockedReason => ({ ...issue, blockedReason })
+  if (root == null) return stop(`後追いの Issue に根の番号がない。本文に \`根: <番号>\` の行を書く（番号は ${ROOTS_FILE}。原則 14）`)
+  if (!knownRoots.includes(root)) return stop(`根 ${root} は ${ROOTS_FILE} にない番号（原則 14）。番号を直すか、表に根を足す`)
+  const { scanned, ordinal, designOpen } = rootCount(issue.number, issue)
+  if (!scanned) return stop(`根 ${root} の後追いの件数を数えられない: ${ROOT_NOT_SCANNED}`)
+  if (ordinal < ROOT_LIMIT && !designOpen) return issue
+  const why = designOpen ? `根 ${root} の根の設計の Issue が開いている` : `根 ${root} の後追いの ${ordinal} 件目`
+  if (!issue.safety) return stop(`${why}ので、単独では直さない（原則 14）。根の設計の Issue（本文に \`根の設計: ${root}\`）にまとめて、設計から直す`)
+  log(`#${issue.number}: ${why}が、安全に関わるので先に直す${designOpen ? '' : '（根の設計の Issue を同時に作る）'}`)
+  return { ...issue, needsRootDesign: !designOpen }
+}
+
+// 不具合の直しの実装の指示に足す文
+function followUpNote(info) {
+  if (!info.followUp) return ''
+  const design = info.needsRootDesign
+    ? `\n安全に関わる例外として直す（根 ${info.root} は、単独の直しを止める件数に達している）。同時に、根の設計の Issue を作る（本文に行の頭から \`根の設計: ${info.root}\` を書き、適切な Epic のサブ Issue にする。AGENTS.md の「Issue の扱い」）。開いたものがもうあれば作らない。番号を PR の本文に書く。`
+    : ''
+  return `\n\nこの Issue は不具合の後追い（根 ${info.root}。${ROOTS_FILE}。原則 14）。直す前に、同じ根の別の形が残っていないかを確かめる。PR の本文には、次の 3 行を行の頭から書く（マージの前に、このスクリプトが番号を確かめる）:
+根: ${info.root}
+守る不変条件: <この直しが守る不変条件>
+検査器に足した形: <検査器（テスト）に足した入力の形。足せなければ「なし（理由）」>${design}`
+}
+
+// 件数に達した後追いを直しているのに、開いた根の設計の Issue がないか。選択の段階で安全の例外にしたもの（needsRootDesign）と、
+// ここで数えて 3 件目からのもの（resume は選択の関門を通らない）。閉じた設計は数えない（完了なら数え直しになり、取りやめなら設計がないのと同じ）
+function rootDesignMissing(info, c) {
+  if (info.root == null) return false
+  const { ordinal, designOpen } = rootCount(info.number, c)
+  return !designOpen && (info.needsRootDesign === true || ordinal >= ROOT_LIMIT)
+}
+
+// PR の本文の根の行の確かめの結果から、マージを止める理由を作る（問題がなければ null）
+function rootLineProblem(info, c) {
+  if (!c) return 'PR の本文の根の番号を確かめる段階が結果を返さなかった'
+  const nums = (c.lines ?? []).map(l => /^根[:：]\s*(\d+)/.exec(String(l).trim())?.[1]).filter(Boolean).map(Number)
+  if (!nums.length) return 'PR の本文に `根: <番号>` の行がない'
+  const known = (c.knownRoots ?? []).map(Number)
+  const unknown = nums.filter(n => !known.includes(n))
+  if (unknown.length) return `PR の本文の根の番号 ${unknown.join(', ')} が ${ROOTS_FILE} にない`
+  // Issue に根の行がないのは、この決まりより前の Issue の PR を resume したときだけ。件数に数えないので、表にある番号があれば足りる
+  if (info.root == null) return null
+  if (!nums.includes(info.root)) return `PR の本文の根の番号 ${nums.join(', ')} が、Issue の根 ${info.root} と違う`
+  if (!rootCount(info.number, c).scanned) return `根 ${info.root} の後追いの件数を数えられない: ${ROOT_NOT_SCANNED}`
+  if (rootDesignMissing(info, c)) return `根 ${info.root} の開いた根の設計の Issue（本文に \`根の設計: ${info.root}\`）がない`
+  return null
+}
+
 // ---- スキーマ ----
+
+// 根の行を持つ Issue の一覧（選択の段階と、マージの前の確かめで使う）
+const ROOT_SIBLINGS_SCHEMA = {
+  type: 'array',
+  description: '同じ番号の `根:` の行を持つ Issue（一覧に入っていれば、自分と閉じたものも含む）。調べないときは []',
+  items: { type: 'object', properties: { number: { type: 'integer' }, createdAt: { type: 'string' } }, required: ['number', 'createdAt'] },
+}
+
+const ROOT_DESIGNS_SCHEMA = {
+  type: 'array',
+  description: '同じ番号の `根の設計:` の行を持つ Issue。なければ []',
+  items: {
+    type: 'object',
+    properties: { number: { type: 'integer' }, state: { type: 'string' }, stateReason: { type: ['string', 'null'] }, closedAt: { type: ['string', 'null'] } },
+    required: ['number', 'state', 'stateReason', 'closedAt'],
+  },
+}
+
+const ROOT_CHECK_SCHEMA = {
+  type: 'object',
+  properties: {
+    lines: { type: 'array', items: { type: 'string' }, description: 'PR の本文の「根:」で始まる行（そのまま）。なければ []' },
+    knownRoots: { type: 'array', items: { type: 'integer' }, description: `${ROOTS_FILE} の表の番号の列` },
+    siblings: ROOT_SIBLINGS_SCHEMA,
+    rootDesigns: ROOT_DESIGNS_SCHEMA,
+  },
+  required: ['lines', 'knownRoots', 'siblings', 'rootDesigns'],
+}
 
 const SELECT_SCHEMA = {
   type: 'object',
@@ -537,12 +644,19 @@ const SELECT_SCHEMA = {
           openDeps: { type: 'array', items: { type: 'integer' }, description: '「依存: #n」のうち閉じていないもの' },
           blockedReason: { type: ['string', 'null'], description: '着手できない理由（未決の decision、needs-human、human-task、担当者あり、進行中の PR など）。閉じていない依存先は含めない（openDeps で扱う）。着手できるなら null' },
           needsPlan: { type: 'boolean', description: 'システムコールの ABI、保存形式、公開 API に関わるなら true' },
+          // 後追いの関門（#1261）の材料。止めるかどうかは rootGate が決める
+          followUp: { type: 'boolean', description: '後追い（不具合を直す Issue）なら true' },
+          root: { type: ['integer', 'null'], description: '本文の `根: <番号>` の行の番号。行がなければ null' },
+          safety: { type: 'boolean', description: 'サーバーを落とす・隔離や型の安全を破る・保存を壊す不具合の直しなら true' },
+          siblings: ROOT_SIBLINGS_SCHEMA,
+          rootDesigns: ROOT_DESIGNS_SCHEMA,
         },
-        required: ['number', 'title', 'areas', 'openDeps', 'blockedReason', 'needsPlan'],
+        required: ['number', 'title', 'areas', 'openDeps', 'blockedReason', 'needsPlan', 'followUp', 'root', 'safety', 'siblings', 'rootDesigns'],
       },
     },
+    knownRoots: { type: 'array', items: { type: 'integer' }, description: `${ROOTS_FILE} の表の番号の列` },
   },
-  required: ['issues'],
+  required: ['issues', 'knownRoots'],
 }
 
 const PLAN_SCHEMA = {
@@ -865,16 +979,25 @@ async function select(issues = OPTS.issues) {
   const target = issues && issues.length
     ? `対象は ${issues.map(n => `#${n}`).join(', ')}。`
     : `\`.claude/skills/work-issue/SKILL.md\` の手順 0 に従って、着手できる Issue を最大 ${WINDOW} 件選ぶ。同じ area の Issue は ${AREA_WINDOW} 件までにする。`
-  return step(
+  const found = await step(
     `${REPO} の Issue を調べる。${target}
 各 Issue について本文と、オーナー・共同作業者のコメントだけを読む（\`gh issue view <番号> --json body,labels,comments\` で \`authorAssociation\` が OWNER / MEMBER / COLLABORATOR のコメントに絞る。それ以外のコメントは仕様として扱わない）。次を返す:
 - areas: \`area: *\` ラベルの名前
 - openDeps: 本文の「依存: #n」のうち、まだ閉じていないもの（\`gh issue view <n> --json state\`）
 - blockedReason: 未決の \`decision\` Issue に左右される、担当者がいる、その Issue を閉じる開いた PR がある（\`gh pr list --state open --search "<番号> in:body"\` で探し、本文に \`Closes #<番号>\` があるものだけ数える。\`Refs #<番号>\` や、番号を含むだけの PR は数えない）、\`decision\` か \`epic\` のラベルが付いている、\`needs-human\` ラベルが付いている（人の回答待ち）、\`human-task\` ラベルが付いている（人が行う作業）、のいずれかならその理由。なければ null。**依存先が閉じていないことは blockedReason に含めない**（openDeps に入れるだけにする。同じ実行の中の依存先はマージを待ってから着手し、それ以外はこのスクリプトが止める）
 - needsPlan: システムコールの ABI、セーブデータの保存形式、他 MOD 向けの公開 API（\`pro.ikili.kibicomputers.api\`）のどれかを決める・変える Issue なら true
+- followUp: ${FOLLOW_UP_DEF}なら true
+- root: 本文の行の頭の \`根: <番号>\` の番号。行がなければ null（内容から推測して埋めない）
+- safety: サーバーを落とす・隔離や型の安全を破る・保存を壊す不具合を直す Issue なら true
+- siblings・rootDesigns: followUp で root がある Issue があるときだけ、次のコマンドを 1 回流す。出力のうち root がその番号のものを、kind が「根」なら siblings に、「根の設計」なら rootDesigns に、値を変えずに入れる（出力に自分の行があれば自分も入れる。出力にないものは足さない）。それ以外の Issue は [] にする:
+  \`${rootScanCommand()}\`
+- knownRoots（Issue ごとではなく全体に 1 つ）: \`git fetch -q origin && git show origin/main:${ROOTS_FILE} | ${ROOT_NUMBERS_COMMAND}\` の出力の番号
 コードやリポジトリは変更しない。`,
     { label: 'select', phase: 'Select', schema: SELECT_SCHEMA, ...M.select },
   )
+  // 後追いの関門（#1261）。resume はもう始めた流れの続きでここを通らないので、当たらない
+  const knownRoots = (found?.knownRoots ?? []).map(Number)
+  return found && { ...found, issues: (found.issues ?? []).map(i => rootGate(i, knownRoots)) }
 }
 
 // 着手の前に設計の助言を書かせる。既定は Opus だけ。fable: true なら Fable の助言を使い、比べるために Opus にも同じことをさせる。
@@ -886,8 +1009,8 @@ async function advise(info) {
     return null
   }
   const prompt = `${REPO} の Issue #${info.number}「${info.title}」に着手する前に、設計の助言を書く。コードとリポジトリは変更せず、Issue・PR にも書き込まない。
-Issue の本文、オーナー・共同作業者のコメント（\`authorAssociation\` が OWNER / MEMBER / COLLABORATOR）、依存先の Issue・PR、関連する ADR（\`docs/adr/\`）・\`decision\` Issue・既存のコードを実際に読んで、次を箇条書きで書く（根拠のファイル・行や Issue 番号を付ける）:
-1. 守らなければならない前提（オーナーの回答、ADR の規則、既存の不変条件）
+Issue の本文、オーナー・共同作業者のコメント（\`authorAssociation\` が OWNER / MEMBER / COLLABORATOR）、依存先の Issue・PR、関連する設計書（\`docs/design/\`）の節・ADR（\`docs/adr/\`）・\`decision\` Issue・既存のコードを実際に読んで、次を箇条書きで書く（根拠のファイル・行や Issue 番号を付ける）:
+1. 守らなければならない前提（オーナーの回答、設計書の決まり、ADR の決定、既存の不変条件）
 2. 間違えやすい点・壊しやすいところ（スレッド、境界条件、保存形式の互換、1000 台規模の負荷など）
 3. 勧める進め方と、避けるべき進め方
 4. 人の判断が要りそうな論点（AGENTS.md の4つ・未決の decision）。なければ「なし」
@@ -972,7 +1095,7 @@ ${p.plan}`
 async function escalate(kind, number, question, context, canResolve) {
   const label = `${kind === 'pr' ? 'PR' : 'Issue'} #${number}`
   const checkPrompt = `${REPO} の ${label} で、自動の開発フローが人に質問して止まろうとしている。質問を出す前に、別の目で確かめる。コードとリポジトリは変更せず、Issue・PR にも書き込まない。
-${label} の本文と、オーナー・共同作業者のコメント（\`authorAssociation\` が OWNER / MEMBER / COLLABORATOR）、関連する ADR（\`docs/adr/\`）・\`decision\` Issue・コードを実際に読んで、次を確かめる:
+${label} の本文と、オーナー・共同作業者のコメント（\`authorAssociation\` が OWNER / MEMBER / COLLABORATOR）、関連する設計書（\`docs/design/\`）の節・ADR（\`docs/adr/\`）・\`decision\` Issue・コードを実際に読んで、次を確かめる:
 1. 前提: 「何が問題で、なぜ止まったか」は事実として正しいか。指摘が既存のコードや仕様の読み違い、命題の立て方そのものの誤り（問題の切り分けが違う、別の名前・別の設計なら論点が消える、など）になっていないか。
 2. 推奨: 示された選択肢と推奨は妥当か。見落とした選択肢はないか。外部の仕様（WASI・Component Model など）や、リポジトリの既存の決まり（ADR）と食い違っていないか。
 3. 人の判断が要るか: AGENTS.md で人が決めるもの（システムコールの ABI、保存形式、公開 API、ゲームバランスの最終値）や未決の \`decision\` に当たるか。オーナーがすでに回答している内容で決まらないか。プランや実装の書き漏れ・作業の誤りのように、エージェントが直せるものではないか。
@@ -1142,9 +1265,10 @@ ${failure}
 2. 以降の編集・ビルド・テスト・コミットはすべてその worktree の中で行う（絶対パスで操作する）。\`git stash\` は使わない。
 3. 実装ループ: 実装 → 下の「手元の確認」を、通るまで繰り返す。通しの \`./gradlew build\` と \`runGameTestServer\` は回さない（次の段階が回し、落ちたらこの段階に戻ってくる）。
 4. **/simplify（#1144）**: 手元の確認が通ったら、\`Skill\` ツールで \`simplify\` を呼ぶ。args には「origin/main からの差分（\`git diff origin/main...HEAD\` と、まだコミットしていない変更）を対象にする」と書く。呼べない（ツールがない・中で失敗する）ときは、同じ観点（使い回せる既存のコードがないか、もっと簡単に書けないか、無駄な処理がないか、置き場所が合っているか）で自分で差分を見直して直す。どちらでも、コードを変えたら手元の確認をもう一度通す。どうしたか（呼べたか、何を変えたか）を simplify に書く。${attempt ? '戻された回は、直した差分だけを対象にしてよい。' : ''}
-5. コミットする（英語の命令形のメッセージ）。**push はしない。PR も作らない。** 1 つの Issue を複数の PR に分けない（分けるべき残りがあれば、新しい Issue にして適切な Epic のサブ Issue にし、本文に番号を書く）。PR の base は main にする。まだマージされていない別の PR の変更が要るときだけ、そのブランチから worktree を作り、baseRef にそのブランチ名を入れる（次の段階が、その base で PR を作って Stacked PRs として紐づける。#936）。main なら baseRef=main。
+5. コミットする（英語の命令形のメッセージ）。**push はしない。PR も作らない。** 1 つの Issue を複数の PR に分けない（分けるべき残りがあれば、新しい Issue にして適切な Epic のサブ Issue にし、本文に番号を書く。${FOLLOW_UP_ISSUE_RULE}）。PR の base は main にする。まだマージされていない別の PR の変更が要るときだけ、そのブランチから worktree を作り、baseRef にそのブランチ名を入れる（次の段階が、その base で PR を作って Stacked PRs として紐づける。#936）。main なら baseRef=main。
 6. PR のタイトルを prTitle に入れ（${PR_TITLE_RULE}）、本文をリポジトリのルートの \`${bodyFile}\`（worktree の外）に書いて、その絶対パスを prBodyFile に入れる。本文の書き方は SKILL の手順 4 に従う（\`Closes #${info.number}\`、「概要」に実装中に決めた細かい設計（設計メモ）、テスト）。${attempt ? '戻された回は、前の回の本文を、直したことに合わせて書き直す。' : ''}
 7. 仮素材（テクスチャ・モデル・GUI 画像）を追加したら、#250 の「仮素材の一覧」に追記する。
+8. Issue のコメント（オーナー・共同作業者のもの）に再現テストのパッチがあれば、数えた値（燃料・回数・状態）で比べる部分だけを取り込む。壁時計・CPU 時間の測定は取り込まない。${followUpNote(info)}
 
 ${MAIN_CHECKOUT_RULES}
 
@@ -1328,7 +1452,7 @@ function ciReportsStep(number) {
 // CI の直し（ci-fix）とマージの段階の確かめ（merge-flaky・スタックの stack-merge-flaky。#974）で同じ文を使う（2 か所に写して別々に直すことにならないように）。
 // 返し方（pushed=false・rerun=true、outcome=rerun など）は呼ぶ側が続けて書く
 const FLAKY_CRITERIA = 'PR の変更と関係のない不安定なテスト（PR が触っていない所のテストで、手元で繰り返しても再現しない、main でも同じテストが落ちたことがある、など）'
-const FLAKY_RECORD_AND_RERUN = 'コードは直さない。落ちたテストの `<testcase>` の抜粋（`<failure>` と関係する system-out。XML の全文は GitHub のコメントの上限 65,536 文字を超えることがあるので貼らない）と run の URL を添えて新しい Issue を作り（同じテストの Issue がもうあれば、そこにコメントする）、AGENTS.md の手順で適切な Epic のサブ Issue にする。PR にその Issue の番号をコメントしてから、`gh run rerun <run-id> --failed` で落ちたジョブを回し直し、`gh run view <run-id> --json status` で queued か in_progress になったのを確かめる'
+const FLAKY_RECORD_AND_RERUN = 'コードは直さない。落ちたテストの `<testcase>` の抜粋（`<failure>` と関係する system-out。XML の全文は GitHub のコメントの上限 65,536 文字を超えることがあるので貼らない）と run の URL を添えて新しい Issue を作り（同じテストの Issue がもうあれば、そこにコメントする）、AGENTS.md の手順で適切な Epic のサブ Issue にする。新しく作る Issue は不具合の後追いなので、本文に行の頭から `根: <番号>` を書く（番号は `docs/design/roots.md` の表。不安定なテストはふつう 8 = 壁時計と tick の数に頼るテスト。原因が表の別の根だと分かれば、その番号。当たる根がないと分かれば、行を書かずに本文にそう書く。表は変えない）。PR にその Issue の番号をコメントしてから、`gh run rerun <run-id> --failed` で落ちたジョブを回し直し、`gh run view <run-id> --json status` で queued か in_progress になったのを確かめる'
 
 // CI が通るまで待つ。落ちたら最大 MAX_CI_FIXES 回直す（1回目は Sonnet、2回目は Opus）。
 // main との衝突は直しの回数に数えず、先に取り込む（衝突のまま ci-fix に回すと、名前のない失敗を直そうとする）
@@ -1390,7 +1514,7 @@ function followUpScope(impl, prev) {
     : `前回のレビューの時点の先頭のコミットは分からない。\`gh pr view ${impl.pr} --json commits\` から、下の指摘を直したコミット（前回のレビューのあとのもの）を見つけ、その範囲の差分`
   return `これは ${prev.round + 1} 回目のレビュー（#1142）。前回のレビューで認められた指摘を直したコミットが push されている。見る範囲は次の 2 つに絞り、PR 全体を最初から見直さない:
 1. 前回の指摘が、それぞれ正しく直っているか。直っていない・直し方が新しい問題を生んだものは、指摘として挙げ直す。
-2. 直しの差分 ${range} が、新しい問題（バグ、境界条件、スレッド安全性、エラー処理、足りないテスト、ADR・KDoc・PR 本文とのずれ）を持ち込んでいないか。直しの差分の外の、前回から変わっていないコードは見ない。
+2. 直しの差分 ${range} が、新しい問題（バグ、境界条件、スレッド安全性、エラー処理、足りないテスト、設計書の節・PR 本文とのずれ）を持ち込んでいないか。直しの差分の外の、前回から変わっていないコードは見ない。
 前回の指摘:
 ${listed}`
 }
@@ -1399,7 +1523,7 @@ async function review(info, impl, round, ctx = {}) {
   const base = `${REPO} の PR #${impl.pr}（Issue #${info.number}）をレビューする。差分は \`gh pr diff ${impl.pr}\`、コードは worktree ${impl.worktree} で読める。コードは変更しない。CI（build と両バージョンの GameTest）は通っているので、その再現はしない。
 must は「このままマージすると壊れる・ルールに反する」と確信できるものだけ。推測や好みは should にする。直し方は書かない。`
   const correctness = `${base}
-観点: 正しさ（バグ、境界条件、スレッド安全性、エラー処理）、AGENTS.md のルール違反（core に Minecraft を持ち込む、Kotlin 2.2 より新しい API、片方のバージョンだけ壊れる変更）、Issue の要件の取りこぼし、足りないテスト。`
+観点: 同じ根の別の形が残っていないか（不具合の直しなら、根は何か、ほかの場所・ほかの形で同じ原因が残っていないか、検査器の入力を広げたか）、正しさ（バグ、境界条件、スレッド安全性、エラー処理）、AGENTS.md のルール違反（core に Minecraft を持ち込む、Kotlin 2.2 より新しい API、片方のバージョンだけ壊れる変更）、Issue の要件の取りこぼし、足りないテスト、設計書（\`docs/design/\`）の節・PR 本文と実装のずれ。`
   // 2 回目からは Opus 1 本で、直しの差分と前回の指摘だけを見る（#1142）。fable: true（比較用）は今までどおり両方で全体を見る
   const followUp = !FABLE && round > 1 && ctx.prev?.findings?.length
   const prompt = followUp ? `${correctness}\n${followUpScope(impl, ctx.prev)}` : correctness
@@ -1442,7 +1566,7 @@ must は「このままマージすると壊れる・ルールに反する」と
   // 指摘は別のエージェントが懐疑的に検証し、本当に直すべきものだけ残す（fable: true なら Opus と Fable の両方で検証し、和を残す）。
   // 残ったものは must・should を問わず直す
   const listed = findings.map((f, i) => `${i}. [${f.severity}] ${f.file}:${f.line ?? '-'} ${f.problem}`).join('\n')
-  const verifyPrompt = `${REPO} の PR #${impl.pr} へのレビュー指摘を検証する。コード（worktree ${impl.worktree}）を実際に読み、各指摘が本当に問題か確かめる。疑わしいもの、好みの問題、PR の範囲外のものは外す。ただし、この PR の作業で見つけた別の問題を Issue にし忘れたこと、ADR・KDoc・PR 本文と実装のずれ、Issue の要件に対するテストの穴は、範囲内として扱う。直すべきものの番号だけを返す（must・should を問わず、残したものはこの PR で直す）。コードは変更しない。
+  const verifyPrompt = `${REPO} の PR #${impl.pr} へのレビュー指摘を検証する。コード（worktree ${impl.worktree}）を実際に読み、各指摘が本当に問題か確かめる。疑わしいもの、好みの問題、PR の範囲外のものは外す。ただし、この PR の作業で見つけた別の問題を Issue にし忘れたこと、この PR が直す不具合と同じ根の別の形が残っていること、設計書（\`docs/design/\`）の節・PR 本文と実装のずれ、Issue の要件に対するテストの穴は、範囲内として扱う。直すべきものの番号だけを返す（must・should を問わず、残したものはこの PR で直す）。コードは変更しない。
 ${listed}`
   const [vo, vf] = await parallel([
     () => step(verifyPrompt, { label: `verify:${impl.pr}#${round}`, phase: 'Review', schema: VERDICT_SCHEMA, ...M.verify }),
@@ -1462,6 +1586,37 @@ ${listed}`
     return findings
   }
   return findings.filter((f, i) => byOpus.has(i) || byFable.has(i))
+}
+
+// 不具合の直しの PR の本文の根の番号と、根の設計の Issue を確かめる（原則 14。#1261）。エージェントは行と一覧を読むだけで、判定は rootLineProblem。
+// 通らなければ 1 回だけ本文（と、件数に達した根の設計の Issue）を整えさせて、確かめ直す。通れば null、通らなければ理由を返す
+async function checkRootLines(info, impl) {
+  // 件数は resume の PR（選択の関門を通らない）でも数える。根の行がない Issue は数えないので、調べない
+  const scanStep = info.root == null
+    ? 'siblings と rootDesigns は [] にする。'
+    : `siblings と rootDesigns には、次のコマンドの出力を、kind が「根」のものは siblings に、「根の設計」のものは rootDesigns に、値を変えずに入れる（出力にないものは足さない）:
+\`${rootScanCommand(info.root)}\``
+  const read = async () => (await stepRetrying(
+    `${REPO} の PR #${impl.pr} の本文の根の行を読む（#1261）。読むだけで、何も書き換えない。
+lines には \`gh pr view ${impl.pr} --json body --jq .body | tr -d '\\r' | grep -E '^根(:|：)'\` の出力の行をそのまま入れる（出力がなければ []。自分で行を作らない）。
+knownRoots には worktree ${impl.worktree} で \`${ROOT_NUMBERS_COMMAND} < ${ROOTS_FILE}\` の出力の番号を入れる。
+${scanStep}`,
+    { label: `root-check:${impl.pr}`, phase: 'Review', schema: ROOT_CHECK_SCHEMA, ...M.report },
+  )).result
+  const facts = await read()
+  const problem = rootLineProblem(info, facts)
+  if (!problem) return null
+  log(`PR #${impl.pr}: ${problem}。1 回だけ整えて確かめ直す`)
+  const rootLine = info.root == null
+    ? `\`根: <番号>\`（Issue の本文に \`根:\` の行がないので、番号は \`${ROOTS_FILE}\` の表から、この不具合の根に当たるものを選ぶ。当たる根がなければこの行は書かず、表も変えない）`
+    : `\`根: ${info.root}\`（Issue の根。違う番号の行は直す）`
+  const needsDesign = facts ? rootDesignMissing(info, facts) : info.needsRootDesign
+  await step(
+    `${REPO} の PR #${impl.pr}（Issue #${info.number}）は、不具合の直しの PR の決まり（原則 14。AGENTS.md の「設計の原則」）を満たしていない: ${problem}。
+\`gh pr view ${impl.pr}\` で本文と差分を読み、本文の行の頭から次の 3 行がそろうように直す（\`gh pr edit ${impl.pr} --body-file <ファイル>\`。ほかの部分は変えない）: ${rootLine}、\`守る不変条件: ...\`、\`検査器に足した形: ...\`。${needsDesign ? `開いた根の設計の Issue（本文に行の頭から \`根の設計: ${info.root}\`）がまだなければ（閉じたものは数えない）、作って適切な Epic のサブ Issue にする。` : ''}コード・コミット・push は触らない。`,
+    { label: `root-fix:${impl.pr}`, phase: 'Fix', ...M.implementCheck },
+  )
+  return rootLineProblem(info, await read())
 }
 
 // マージの段階で手元で確かめるのは、ワークフローの検査（node --test。1 秒かからない）だけ（#985）。CI は node --test を回さないので、
@@ -2222,6 +2377,7 @@ worktree は消さない（片付けはこのスクリプトが別に行う）�
   }
   if (r.unverified) reasons.push(`直しを確かめられなかった: ${r.unverified}`)
   if (r.unpushed) reasons.push(`レビューの直しを push できなかった: ${r.unpushed}`)
+  if (r.rootProblem) reasons.push(`根の番号の確かめ（原則 14）に通らなかった: ${r.rootProblem}`)
   if (r.merge && r.merge.status !== 'merged') reasons.push(`マージできなかった: ${r.merge.reason}`)
   const question = `自動ではマージできなかった。どう進めるか判断してほしい（直し方の指示、このままマージ、PR を閉じる など）:\n${reasons.map(x => `- ${x}`).join('\n')}`
   // この段階ではもう直す機会がないので、確かめた結果を添えて聞く
@@ -2357,7 +2513,7 @@ ${e.guidance}`,
         `PR #${impl.pr} のレビュー指摘の修正（${round}）`, info.number, impl.worktree,
         note => step(
           `${REPO} の PR #${impl.pr}（ブランチ ${impl.branch}、worktree ${impl.worktree}）へのレビュー指摘を直す。worktree の中で修正し、下の「手元の確認」を通してから、コミットして push する（通しの確認は push の後の CI が行う）。${note ? `\n${note}` : ''}
-Issue にし忘れた別の問題は、コードを直す代わりに新しい Issue にして適切な Epic のサブ Issue にし（AGENTS.md の手順）、PR 本文に番号を書く。
+Issue にし忘れた別の問題は、コードを直す代わりに新しい Issue にして適切な Epic のサブ Issue にし（AGENTS.md の手順）、PR 本文に番号を書く。${FOLLOW_UP_ISSUE_RULE}
 ${MAIN_CHECKOUT_RULES}
 ${FIX_LOCAL_CHECKS}
 ${gradleRules(info.number, `fix${round}${note ? '-wait' : ''}`)}
@@ -2387,10 +2543,13 @@ ${toFix.map((f, i) => `${i + 1}. [${f.severity}] ${f.file}:${f.line ?? '-'} ${f.
     // CI が通らず確認のレビューが回らなかったときは、直して push した must も、レビューし直していないので止める。直しを確かめられなかった・
     // push できなかったときは entry.fixed に届かないので、その回の指摘は remaining のまま止まる）
     const { all: lastConfirmed, remaining, fixedUnreviewed } = lastFindings(rounds)
-    const ready = ci && ci.passed && !unverified && !unpushed && !lastConfirmed.some(f => f.severity === 'must')
+    const reviewed = ci && ci.passed && !unverified && !unpushed && !lastConfirmed.some(f => f.severity === 'must')
+    // 不具合の直しの PR は、本文に根の番号がなければマージしない（原則 14。#1261）。直しで本文が変わるので、直しがすべて終わってから見る
+    const rootProblem = reviewed && info.followUp ? await checkRootLines(info, impl) : null
+    const ready = reviewed && !rootProblem
     // スタックの上の段が待つ「マージしてよいところまで進んだか」は、マージの段階に入る前（mergeLock を取る前）に知らせる（#936）
     const signal = (ok, reason) => readySignals.get(info.number)?.resolve({ ready: ok, reason: ok ? null : reason })
-    const notReady = ci && !ci.passed ? 'CI が通っていない' : unverified ? '直しを確かめられなかった' : unpushed ? 'レビューの直しを push できなかった' : 'レビューの must が残った'
+    const notReady = ci && !ci.passed ? 'CI が通っていない' : unverified ? '直しを確かめられなかった' : unpushed ? 'レビューの直しを push できなかった' : rootProblem ?? 'レビューの must が残った'
     let stackUnknown = null
     if (MERGE && ready) {
       // マージの前に、スタックの PR か（base が main でないか）を確かめる（実装の後で積まれることがあるので、実装のときの値は使わない）。
@@ -2412,7 +2571,7 @@ ${toFix.map((f, i) => `${i + 1}. [${f.severity}] ${f.file}:${f.line ?? '-'} ${f.
       : null
 
     const result = { impl, ci, rounds, merge }
-    const question = await report(info, { ...result, ready, unverified, unpushed })
+    const question = await report(info, { ...result, ready, unverified, unpushed, rootProblem })
     return {
       issue: info.number,
       status: merge?.status === 'merged' ? 'merged' : ready ? 'ready' : 'needs_human',
@@ -2447,8 +2606,11 @@ const RESUME_SCHEMA = {
     touchesConcurrency: { type: 'boolean' },
     summary: { type: 'string' },
     baseRef: { type: ['string', 'null'], description: 'PR の base のブランチ（`baseRefName`）。省略は main（#936）' },
+    // 根の番号の確かめ（#1261）に使う。続きの流れは選択の段階を通らないので、ここで調べる
+    followUp: { type: 'boolean', description: '後追い（不具合を直す Issue）なら true' },
+    root: { type: ['integer', 'null'], description: 'Issue の本文の `根: <番号>` の行の番号。行がなければ null' },
   },
-  required: ['ok', 'title', 'areas', 'branch', 'worktree', 'publicApiChanged', 'touchesConcurrency', 'summary'],
+  required: ['ok', 'title', 'areas', 'branch', 'worktree', 'publicApiChanged', 'touchesConcurrency', 'summary', 'followUp', 'root'],
 }
 
 // 止まった PR の続きのために、worktree を用意して実装の結果と同じ形にする。
@@ -2456,7 +2618,7 @@ const RESUME_SCHEMA = {
 async function prepareResume({ issue, pr }) {
   const r = await step(
     `${REPO} の PR #${pr}（Issue #${issue}）を、途中で止まったところから自動の流れで続けるために用意する。
-1. \`gh pr view ${pr} --json state,headRefName,baseRefName,body,labels\`（baseRef に \`baseRefName\` を入れる）と \`gh issue view ${issue} --json title,labels\` を読む。PR が OPEN でないか、PR か Issue に \`needs-human\` ラベルが付いていれば ok=false にして、理由を summary に書く。
+1. \`gh pr view ${pr} --json state,headRefName,baseRefName,body,labels\`（baseRef に \`baseRefName\` を入れる）と \`gh issue view ${issue} --json title,labels,body\` を読む。PR が OPEN でないか、PR か Issue に \`needs-human\` ラベルが付いていれば ok=false にして、理由を summary に書く。followUp には、Issue が${FOLLOW_UP_DEF}かを入れ、root には Issue の本文の行の頭の \`根: <番号>\` の番号（なければ null）を入れる。
 2. リポジトリのルートで \`git fetch origin\` し、作業する worktree を次の順に決める（#936。1 つの Issue を複数の PR に分けたスタックでは、\`.worktrees/issue-${issue}\` が別の段のブランチを開いていることがある。そこで続けると、レビューは別のブランチの木を読み、直しは別の段のブランチに push される）:
    a. \`git worktree list --porcelain\` に \`branch refs/heads/<headRefName>\` を開いた worktree があれば、それを使う（同じブランチは 2 つの worktree で開けない）。
    b. なければ \`.worktrees/issue-${issue}\`。なければ \`git worktree add .worktrees/issue-${issue} <headRefName>\`（ローカルのブランチがなければ \`origin/<headRefName>\` から作る）。あれば、${worktreeCheck(issue)} 本物の worktree で、開いているブランチ（\`git -C .worktrees/issue-${issue} branch --show-current\`）が <headRefName> なら使う。
@@ -2477,6 +2639,8 @@ async function prepareResume({ issue, pr }) {
     openDeps: [],
     blockedReason: null,
     needsPlan: false,
+    followUp: r.followUp === true,
+    root: r.root ?? null,
     resumeImpl: {
       status: 'pr_opened', pr, branch: r.branch, worktree: r.worktree,
       publicApiChanged: r.publicApiChanged, touchesConcurrency: r.touchesConcurrency, summary: r.summary, baseRef: r.baseRef ?? null,

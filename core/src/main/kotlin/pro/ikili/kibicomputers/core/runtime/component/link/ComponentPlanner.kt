@@ -29,6 +29,7 @@ import pro.ikili.kibicomputers.core.runtime.component.canon.CanonResourceMatch
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonType
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonTypeConvert
 import pro.ikili.kibicomputers.core.runtime.validation.LoadDeadline
+import pro.ikili.kibicomputers.core.runtime.validation.UserReasons
 
 /**
  * コンポーネントをなぞって、リンクの計画（[ComponentPlan]）を作る（#263。ADR 0263）。
@@ -89,7 +90,7 @@ internal class ComponentPlanner private constructor(
             return Planned(p.steps.toList(), p.lifts.toList(), p.lowers.toList(), p.frames, exports, p.resources.toList())
         }
 
-        private fun fail(message: String): Nothing = throw WasmLoadException(message)
+        private fun fail(message: String, userReason: String? = null): Nothing = throw WasmLoadException(message, userReason = userReason)
     }
 
     /**
@@ -119,7 +120,7 @@ internal class ComponentPlanner private constructor(
         /** インスタンス型。中身は import・alias のたびに解決する（resource をそのたびに作るため） */
         class InstanceDecl(val decls: List<TypeDecl>, val scope: TypeScope) : TypeEntry
         data object ComponentDecl : TypeEntry
-        class Unresolved(val reason: String) : TypeEntry
+        class Unresolved(val reason: String, val userReason: String? = null) : TypeEntry
     }
 
     /** インスタンス型を解決した形の export 1 つ */
@@ -152,13 +153,13 @@ internal class ComponentPlanner private constructor(
 
         override fun value(index: Int): CanonType = when (val e = ref(index)) {
             is TypeEntry.Value -> e.type
-            is TypeEntry.Unresolved -> throw CanonTypeConvert.Unresolved(e.reason)
+            is TypeEntry.Unresolved -> throw CanonTypeConvert.Unresolved(e.reason, e.userReason)
             else -> throw CanonTypeConvert.Unresolved("型 $index は値の型ではない")
         }
 
         override fun resource(index: Int): Int = when (val e = ref(index)) {
             is TypeEntry.Resource -> e.id
-            is TypeEntry.Unresolved -> throw CanonTypeConvert.Unresolved(e.reason)
+            is TypeEntry.Unresolved -> throw CanonTypeConvert.Unresolved(e.reason, e.userReason)
             else -> throw CanonTypeConvert.Unresolved("型 $index は resource ではない")
         }
 
@@ -175,7 +176,7 @@ internal class ComponentPlanner private constructor(
         private inline fun resolving(block: () -> TypeEntry): TypeEntry = try {
             block()
         } catch (e: CanonTypeConvert.Unresolved) {
-            TypeEntry.Unresolved(e.message!!)
+            TypeEntry.Unresolved(e.message!!, e.userReason)
         }
     }
 
@@ -400,7 +401,7 @@ internal class ComponentPlanner private constructor(
             is Canon.ResourceNew -> f.coreFuncs += resourceOp(f, CoreRef.ResourceOp.Op.NEW, c.typeIndex)
             is Canon.ResourceRep -> f.coreFuncs += resourceOp(f, CoreRef.ResourceOp.Op.REP, c.typeIndex)
             is Canon.ResourceDrop -> f.coreFuncs += resourceOp(f, CoreRef.ResourceOp.Op.DROP, c.typeIndex)
-            is Canon.Builtin -> fail("canon ${c.op.label} はまだ扱えない（#266）")
+            is Canon.Builtin -> fail("canon ${c.op.label} はまだ扱えない（#266）", UserReasons.WASI_P3)
         }
     }
 
@@ -423,7 +424,7 @@ internal class ComponentPlanner private constructor(
 
     private fun funcEntry(e: TypeEntry, what: String): CanonFunction = when (e) {
         is TypeEntry.Func -> e.function
-        is TypeEntry.Unresolved -> fail("$what を Canonical ABI の型にできない: ${e.reason}")
+        is TypeEntry.Unresolved -> fail("$what を Canonical ABI の型にできない: ${e.reason}", e.userReason)
         else -> fail("$what は関数の型ではない")
     }
 
@@ -462,7 +463,7 @@ internal class ComponentPlanner private constructor(
     private fun hostImport(f: Frame, name: String, desc: ExternDesc): Item {
         if (desc !is ExternDesc.Instance) fail("import $name: ホストはインスタンスだけを出す（${desc.sort.label}）")
         val decl = f.scope.ref(desc.typeIndex) as? TypeEntry.InstanceDecl ?: fail("import $name の型がインスタンス型でない")
-        val iface = host.interfaceOf(name) ?: fail("ホストが出さないインターフェース $name")
+        val iface = host.interfaceOf(name) ?: fail("ホストが出さないインターフェース $name", UserReasons.notAvailable(name))
         val exports = LinkedHashMap<String, Item>()
         for ((member, shape) in shapeOf(decl)) {
             exports[member] = when (shape) {
@@ -477,13 +478,17 @@ internal class ComponentPlanner private constructor(
                     val guest = funcEntry(shape.entry, "import $name の関数 $member の型")
                     val declared = iface.functions[member]
                     val hf = when {
-                        declared != null -> declared.also { if (!sameFunction(guest, it.type)) fail("ホストのインターフェース $name の関数 $member の型が違う") }
-                        else -> iface.fallback?.function(member, guest)?.let { HostFunction(guest, body = it) }
-                            ?: fail("ホストのインターフェース $name に関数 $member がない")
+                        declared != null -> declared.also {
+                            if (!sameFunction(guest, it.type)) {
+                                fail("ホストのインターフェース $name の関数 $member の型が違う", UserReasons.wrongType("$name#$member"))
+                            }
+                        }
+                        else -> iface.fallback?.function(member, guest)
+                            ?: fail("ホストのインターフェース $name に関数 $member がない", UserReasons.notInThisVersion("$name#$member"))
                     }
                     Item.Func(FuncRef.Host(name, member, hf, guest))
                 }
-                Shape.Other -> fail("ホストのインターフェース $name は $member を出さない（関数と型だけ）")
+                Shape.Other -> fail("ホストのインターフェース $name は $member を出さない（関数と型だけ）", UserReasons.notAvailable("$name#$member"))
             }
         }
         return Item.Instance(exports)
@@ -497,7 +502,8 @@ internal class ComponentPlanner private constructor(
         if (resources[guest]?.impl is ResourceImpl.Guest) fail("ホストのインターフェース $iface の resource $member が、ゲストの定義した resource を指す")
         val bound = hostResources[guest]
         when {
-            host == null && bound == null -> fail("ホストのインターフェース $iface に resource $member がない")
+            host == null && bound == null ->
+                fail("ホストのインターフェース $iface に resource $member がない", UserReasons.notInThisVersion("$iface#$member"))
             host == null -> Unit
             bound == null -> {
                 hostResources[guest] = host.id

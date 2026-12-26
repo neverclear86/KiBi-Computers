@@ -7,7 +7,7 @@ import org.junit.jupiter.api.Test
 import pro.ikili.kibicomputers.api.device.DeviceValue
 import pro.ikili.kibicomputers.core.kernel.Harness
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /** スピーカーのデバイス（#65、ADR 0065）: 丸め、配っていない分の上限、tick の中で鳴らす */
@@ -18,7 +18,7 @@ class SpeakerDeviceTest {
     fun `beepは値を丸めて、次のtickの中でメインスレッドから鳴らす`() = timeout(limit) {
         Harness().use { h ->
             val m = h.machine()
-            val log = Collections.synchronizedList(ArrayList<String>())
+            val log = CopyOnWriteArrayList<String>()
             val main = Thread.currentThread()
             val speaker = SpeakerDevice { f, d -> log += "${Thread.currentThread() === main}:$f/$d" }
             assertFalse(speaker.beep(440, 100), "つないでいなければ鳴らさない")
@@ -66,7 +66,7 @@ class SpeakerDeviceTest {
     fun `受け手が投げても、後の通知は配られる`() = timeout(limit) {
         Harness().use { h ->
             val m = h.machine()
-            val log = Collections.synchronizedList(ArrayList<String>())
+            val log = CopyOnWriteArrayList<String>()
             m.devices.attach(SPEAKER_ADDRESS, SpeakerDevice { _, _ -> throw IllegalStateException("接続層のバグ") })
             val ok = SpeakerDevice { f, _ -> log += "ok:$f" }
             m.devices.attach("00000000-0000-4000-8000-000000000004", ok)

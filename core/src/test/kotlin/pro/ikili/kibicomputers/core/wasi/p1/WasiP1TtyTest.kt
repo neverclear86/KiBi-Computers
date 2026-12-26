@@ -26,7 +26,7 @@ import pro.ikili.kibicomputers.core.kernel.stateOf
 import pro.ikili.kibicomputers.core.kernel.tty.TtySignal
 import pro.ikili.kibicomputers.core.kernel.withLockValue
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
@@ -48,7 +48,7 @@ class WasiP1TtyTest {
     private inner class Run(val h: Harness, val m: Machine, val mode: Mode, args: List<String>) {
         private val output: Int = m.lock.withLockValue { m.kernel.objects.add(ByteStream(64 * 1024)) }
         private val text = StringBuilder()
-        val signals: MutableList<Pair<TtySignal, Int>> = Collections.synchronizedList(ArrayList())
+        val signals: MutableList<Pair<TtySignal, Int>> = CopyOnWriteArrayList()
         val pid: Int
         val rt: ProcessRuntime
 

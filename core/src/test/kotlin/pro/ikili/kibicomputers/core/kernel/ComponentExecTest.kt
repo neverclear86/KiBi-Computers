@@ -1,6 +1,9 @@
 package pro.ikili.kibicomputers.core.kernel
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
@@ -21,6 +24,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
+import pro.ikili.kibicomputers.core.persist.ModuleStore
 import pro.ikili.kibicomputers.core.runtime.RuntimeSelfCheck
 import pro.ikili.kibicomputers.core.runtime.WasmModule
 import pro.ikili.kibicomputers.core.runtime.WasmModuleShape
@@ -142,6 +146,29 @@ class ComponentExecTest {
         }
     }
 
+    @Test
+    fun `コンポーネントは読み込んだ後は元のバイト列を持たず、置き場にも書かない`() = timeout(limit) {
+        // コンポーネントは保存できないので、元のバイト列も、保存データが指すモジュールも持たない（#1267）
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            val m = machine(h)
+            write(m, "/bin/hello", hello)
+            val loaded = mutableListOf<Program>()
+            val capturing = object : ProcessDriverFactory {
+                override val waitImports: Set<String> get() = KernelDrivers.DEFAULT.waitImports
+
+                override fun create(program: Program): ProcessDriver {
+                    loaded += program
+                    return KernelDrivers.DEFAULT.create(program)
+                }
+            }
+            assertEquals("Hello from WASI\n", execAndWait(h, m, "/bin/hello", capturing).first)
+            val program = loaded.single()
+            assertNotNull(program.component)
+            assertNull(program.sourceBytes)
+            assertNull(program.savedModule)
+        }
+    }
+
     /** wasmtime のアダプターで包んだ path-wasi（wasi:filesystem を通ってパスを操作する p2 のコマンド） */
     private val pathWasi: ByteArray by lazy { P2Testing.wrap("path-wasi") }
 
@@ -199,7 +226,7 @@ class ComponentExecTest {
             val other = machine(h)
             write(other, "/bin/hello", hello)
             assertEquals("Hello from WASI\n" to 0, execAndWait(h, other, "/bin/hello"))
-            assertEquals(0, h.scheduler.blockingProcesses)
+            h.assertNoThreadHolds()
         }
     }
 

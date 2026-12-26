@@ -22,7 +22,7 @@ import pro.ikili.kibicomputers.core.kernel.shutdownInCleanup
 import pro.ikili.kibicomputers.core.machine.MachineManager
 import java.io.ByteArrayOutputStream
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.locks.ReentrantLock
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
@@ -104,7 +104,7 @@ class ScreenDeviceDisplayTest {
     @Test
     fun `書く先にはプロセスのスレッドから書く`() = timeout(limit) {
         // 書いたスレッドと中身
-        val writes = Collections.synchronizedList(ArrayList<Pair<Thread, String>>())
+        val writes = CopyOnWriteArrayList<Pair<Thread, String>>()
         val written = ByteArrayOutputStream()
         val sink = object : ConsoleSink {
             override val lock = ReentrantLock()
@@ -126,7 +126,7 @@ class ScreenDeviceDisplayTest {
                 synchronized(written) { written.toString(Charsets.UTF_8).contains("m100") }
             }
             // プログラムの出力は、tick を回すスレッドでは書かない（tick を回すスレッドが書くのは、キー入力のエコー。#1270）
-            val fromTick = synchronized(writes) { writes.filter { it.first === Thread.currentThread() && it.second.contains("m5") } }
+            val fromTick = writes.filter { it.first === Thread.currentThread() && it.second.contains("m5") }
             assertTrue(fromTick.isEmpty(), "tick を回すスレッドで書いた出力: $fromTick")
         }
     }

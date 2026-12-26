@@ -24,7 +24,7 @@ import pro.ikili.kibicomputers.core.kernel.event.KernelEvent
 import pro.ikili.kibicomputers.core.kernel.joinOrFail
 import java.io.ByteArrayOutputStream
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.withLock
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
@@ -39,7 +39,7 @@ class DeviceBusTest {
 
     /** つなぐ・外すの呼ばれ方を記録するデバイス */
     private class Recording(override val kind: String = "test:recording") : Device {
-        val log: MutableList<String> = Collections.synchronizedList(ArrayList())
+        val log: MutableList<String> = CopyOnWriteArrayList()
         var context: DeviceContext? = null
         var methodsRead = 0
 

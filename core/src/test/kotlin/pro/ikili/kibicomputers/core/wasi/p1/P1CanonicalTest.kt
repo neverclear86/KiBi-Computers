@@ -28,6 +28,8 @@ import pro.ikili.kibicomputers.core.kernel.tty.TtySizeInfo
 import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.runtime.FakeMemory
+import pro.ikili.kibicomputers.core.runtime.HostFuel
+import pro.ikili.kibicomputers.core.runtime.HostWork
 import pro.ikili.kibicomputers.core.runtime.WasmMemory
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
@@ -94,15 +96,15 @@ class P1CanonicalTest {
         m.write(0x110, "あ".toByteArray())
         m.putString(0x200, 0, 0x100, 2)
         m.putString(0x200, 1, 0x110, 3)
-        assertEquals(listOf("ab", "あ"), P1Canonical.liftStringList(m, 0x200, 2, 16, 1..64))
-        assertEquals(emptyList<String>(), P1Canonical.liftStringList(m, 0, 0, 16, 1..64))
+        assertEquals(listOf("ab", "あ"), P1Canonical.liftStringList(HostWork(), m, 0x200, 2, 16, 1..64))
+        assertEquals(emptyList<String>(), P1Canonical.liftStringList(HostWork(), m, 0, 0, 16, 1..64))
     }
 
     @Test
     fun `要素の数が上限を超えたら、要素を1つも読まずにinvalid`() {
         for (len in listOf(17, 0x7fff_ffff, -1)) {
             val m = CountingMemory()
-            assertErrno(Errno.INVAL) { P1Canonical.liftStringList(m, 0x200, len, 16, 1..64) }
+            assertErrno(Errno.INVAL) { P1Canonical.liftStringList(HostWork(), m, 0x200, len, 16, 1..64) }
             assertEquals(0L, m.bytesRead, "len $len")
         }
     }
@@ -112,7 +114,7 @@ class P1CanonicalTest {
         val m = CountingMemory()
         m.write(0x100, ByteArray(64) { 'a'.code.toByte() })
         for (i in 0 until 16) m.putString(0x400, i, 0x100, 64)
-        assertEquals(16, P1Canonical.liftStringList(m, 0x400, 16, 16, 1..64).size)
+        assertEquals(16, P1Canonical.liftStringList(HostWork(), m, 0x400, 16, 16, 1..64).size)
         assertEquals(16L * 8 + 16L * 64, m.bytesRead)
     }
 
@@ -121,7 +123,7 @@ class P1CanonicalTest {
         for (len in listOf(0, 65, -1)) {
             val m = CountingMemory()
             m.putString(0x200, 0, 0x100, len)
-            assertErrno(Errno.INVAL) { P1Canonical.liftStringList(m, 0x200, 1, 16, 1..64) }
+            assertErrno(Errno.INVAL) { P1Canonical.liftStringList(HostWork(), m, 0x200, 1, 16, 1..64) }
             assertEquals(8L, m.bytesRead, "len $len")
         }
     }
@@ -133,7 +135,7 @@ class P1CanonicalTest {
             val m = CountingMemory()
             m.write(0x100, b)
             m.putString(0x200, 0, 0x100, b.size)
-            assertErrno(Errno.INVAL) { P1Canonical.liftStringList(m, 0x200, 1, 16, 1..64) }
+            assertErrno(Errno.INVAL) { P1Canonical.liftStringList(HostWork(), m, 0x200, 1, 16, 1..64) }
         }
     }
 
@@ -141,10 +143,10 @@ class P1CanonicalTest {
     fun `配列や要素が線形メモリの外ならfault`() {
         val m = CountingMemory()
         val end = WasmMemory.PAGE_SIZE
-        assertErrno(Errno.FAULT) { P1Canonical.liftStringList(m, end - 8, 2, 16, 1..64) }
-        assertErrno(Errno.FAULT) { P1Canonical.liftStringList(m, -8, 2, 16, 1..64) }
+        assertErrno(Errno.FAULT) { P1Canonical.liftStringList(HostWork(), m, end - 8, 2, 16, 1..64) }
+        assertErrno(Errno.FAULT) { P1Canonical.liftStringList(HostWork(), m, -8, 2, 16, 1..64) }
         m.putString(0x200, 0, end - 4, 8)
-        assertErrno(Errno.FAULT) { P1Canonical.liftStringList(m, 0x200, 1, 16, 1..64) }
+        assertErrno(Errno.FAULT) { P1Canonical.liftStringList(HostWork(), m, 0x200, 1, 16, 1..64) }
     }
 
     /** 揃っていない list の ptr は、メモリを読まずにトラップ（error-code ではない。#430） */
@@ -158,22 +160,22 @@ class P1CanonicalTest {
     @Test
     fun `list_stringのptrがalign4に揃っていなければ、長さ0や上限超えでもトラップ`() {
         for (ptr in listOf(0x201, 0x202, 0x203, -1, 0xffff_fff9.toInt())) {
-            for (len in listOf(0, 1, 17, -1)) assertMisalignedTrap { P1Canonical.liftStringList(it, ptr, len, 16, 1..64) }
+            for (len in listOf(0, 1, 17, -1)) assertMisalignedTrap { P1Canonical.liftStringList(HostWork(), it, ptr, len, 16, 1..64) }
         }
         // 文字列の中身は align 1 なので、要素の ptr は揃っていなくてよい
         val m = CountingMemory()
         m.write(0x101, "ab".toByteArray())
         m.putString(0x200, 0, 0x101, 2)
-        assertEquals(listOf("ab"), P1Canonical.liftStringList(m, 0x200, 1, 16, 1..64))
+        assertEquals(listOf("ab"), P1Canonical.liftStringList(HostWork(), m, 0x200, 1, 16, 1..64))
     }
 
     @Test
     fun `kibi_processのlistのptrもalign4に揃っていなければトラップ`() {
         for (ptr in listOf(0x201, 0x202, -1)) {
             for (len in listOf(0, 1, 5)) {
-                assertMisalignedTrap { P1Canonical.liftArgList(it, ptr, len, 4, P1Canonical.ArgBudget()) }
-                assertMisalignedTrap { P1Canonical.liftEnvList(it, ptr, len, 4, P1Canonical.ArgBudget()) }
-                assertMisalignedTrap { P1Canonical.liftFdAssigns(it, ptr, len, 4) }
+                assertMisalignedTrap { P1Canonical.liftArgList(HostWork(), it, ptr, len, 4, P1Canonical.ArgBudget()) }
+                assertMisalignedTrap { P1Canonical.liftEnvList(HostWork(), it, ptr, len, 4, P1Canonical.ArgBudget()) }
+                assertMisalignedTrap { P1Canonical.liftFdAssigns(HostWork(), it, ptr, len, 4) }
             }
         }
     }
@@ -428,36 +430,36 @@ class P1CanonicalTest {
     fun `stringは上限を超えたら読まずに指定のerrno、範囲外はfault、UTF-8でなければinvalid`() {
         val m = CountingMemory()
         m.write(0x100, "/bin".toByteArray())
-        assertEquals("/bin", P1Canonical.liftString(m, 0x100, 4, 16, Errno.NAMETOOLONG))
-        assertEquals("", P1Canonical.liftString(m, 0, 0, 16, Errno.NAMETOOLONG))
+        assertEquals("/bin", P1Canonical.liftString(HostWork(), m, 0x100, 4, 16, Errno.NAMETOOLONG))
+        assertEquals("", P1Canonical.liftString(HostWork(), m, 0, 0, 16, Errno.NAMETOOLONG))
         m.bytesRead = 0
-        assertErrno(Errno.NAMETOOLONG) { P1Canonical.liftString(m, 0x100, 17, 16, Errno.NAMETOOLONG) }
-        assertErrno(Errno.NAMETOOLONG) { P1Canonical.liftString(m, 0x100, -1, 16, Errno.NAMETOOLONG) }
+        assertErrno(Errno.NAMETOOLONG) { P1Canonical.liftString(HostWork(), m, 0x100, 17, 16, Errno.NAMETOOLONG) }
+        assertErrno(Errno.NAMETOOLONG) { P1Canonical.liftString(HostWork(), m, 0x100, -1, 16, Errno.NAMETOOLONG) }
         assertEquals(0L, m.bytesRead)
-        assertErrno(Errno.FAULT) { P1Canonical.liftString(m, WasmMemory.PAGE_SIZE - 2, 4, 16, Errno.NAMETOOLONG) }
+        assertErrno(Errno.FAULT) { P1Canonical.liftString(HostWork(), m, WasmMemory.PAGE_SIZE - 2, 4, 16, Errno.NAMETOOLONG) }
         m.write(0x200, byteArrayOf(0xff.toByte()))
-        assertErrno(Errno.INVAL) { P1Canonical.liftString(m, 0x200, 1, 16, Errno.NAMETOOLONG) }
+        assertErrno(Errno.INVAL) { P1Canonical.liftString(HostWork(), m, 0x200, 1, 16, Errno.NAMETOOLONG) }
     }
 
     @Test
     fun `argsは数が多すぎれば要素を読まずにtoo-big、合計が予算を超えれば中身を読まずにtoo-big`() {
         val m = CountingMemory()
-        assertErrno(Errno.TOOBIG) { P1Canonical.liftArgList(m, 0x200, 5, 4, P1Canonical.ArgBudget()) }
-        assertErrno(Errno.TOOBIG) { P1Canonical.liftArgList(m, 0x200, -1, 4, P1Canonical.ArgBudget()) }
+        assertErrno(Errno.TOOBIG) { P1Canonical.liftArgList(HostWork(), m, 0x200, 5, 4, P1Canonical.ArgBudget()) }
+        assertErrno(Errno.TOOBIG) { P1Canonical.liftArgList(HostWork(), m, 0x200, -1, 4, P1Canonical.ArgBudget()) }
         assertEquals(0L, m.bytesRead)
         m.write(0x100, "abc".toByteArray())
         m.putString(0x200, 0, 0x100, 3)
         m.putString(0x200, 1, 0x100, 3)
         // "abc " が2つで 8 バイト
-        assertEquals(listOf("abc", "abc"), P1Canonical.liftArgList(m, 0x200, 2, 4, P1Canonical.ArgBudget(8)))
+        assertEquals(listOf("abc", "abc"), P1Canonical.liftArgList(HostWork(), m, 0x200, 2, 4, P1Canonical.ArgBudget(8)))
         m.bytesRead = 0
-        assertErrno(Errno.TOOBIG) { P1Canonical.liftArgList(m, 0x200, 2, 4, P1Canonical.ArgBudget(7)) }
+        assertErrno(Errno.TOOBIG) { P1Canonical.liftArgList(HostWork(), m, 0x200, 2, 4, P1Canonical.ArgBudget(7)) }
         // 2つ目の中身は読まない（要素の (ptr, len) 2つと、1つ目の中身だけ）
         assertEquals(16L + 3L, m.bytesRead)
         // 巨大な長さは、範囲を確かめる前に予算で断る
         m.putString(0x300, 0, 0x100, 0x7fff_ffff)
-        assertErrno(Errno.TOOBIG) { P1Canonical.liftArgList(m, 0x300, 1, 4, P1Canonical.ArgBudget()) }
-        assertErrno(Errno.FAULT) { P1Canonical.liftArgList(m, WasmMemory.PAGE_SIZE - 4, 1, 4, P1Canonical.ArgBudget()) }
+        assertErrno(Errno.TOOBIG) { P1Canonical.liftArgList(HostWork(), m, 0x300, 1, 4, P1Canonical.ArgBudget()) }
+        assertErrno(Errno.FAULT) { P1Canonical.liftArgList(HostWork(), m, WasmMemory.PAGE_SIZE - 4, 1, 4, P1Canonical.ArgBudget()) }
         assertEquals(ProcessArgs.MAX_BYTES.toLong(), P1Canonical.ArgBudget().remaining)
     }
 
@@ -471,11 +473,11 @@ class P1CanonicalTest {
         m.writeI32(0x208, 0x110)
         m.writeI32(0x20c, 5)
         val budget = P1Canonical.ArgBudget(100)
-        assertEquals(listOf("HOME" to "/home"), P1Canonical.liftEnvList(m, 0x200, 1, 4, budget))
+        assertEquals(listOf("HOME" to "/home"), P1Canonical.liftEnvList(HostWork(), m, 0x200, 1, 4, budget))
         assertEquals(100L - (4 + 1 + 5 + 1), budget.remaining)
-        assertErrno(Errno.TOOBIG) { P1Canonical.liftEnvList(m, 0x200, 1, 4, P1Canonical.ArgBudget(10)) }
-        assertErrno(Errno.TOOBIG) { P1Canonical.liftEnvList(m, 0x200, 5, 4, P1Canonical.ArgBudget()) }
-        assertErrno(Errno.FAULT) { P1Canonical.liftEnvList(m, WasmMemory.PAGE_SIZE - 8, 1, 4, P1Canonical.ArgBudget()) }
+        assertErrno(Errno.TOOBIG) { P1Canonical.liftEnvList(HostWork(), m, 0x200, 1, 4, P1Canonical.ArgBudget(10)) }
+        assertErrno(Errno.TOOBIG) { P1Canonical.liftEnvList(HostWork(), m, 0x200, 5, 4, P1Canonical.ArgBudget()) }
+        assertErrno(Errno.FAULT) { P1Canonical.liftEnvList(HostWork(), m, WasmMemory.PAGE_SIZE - 8, 1, 4, P1Canonical.ArgBudget()) }
     }
 
     @Test
@@ -489,14 +491,58 @@ class P1CanonicalTest {
         m.writeI32(0x214, 99)
         assertEquals(
             listOf(KibiProcess.FdAssign(1, 0xffff_ffffL), KibiProcess.FdAssign(5, null)),
-            P1Canonical.liftFdAssigns(m, 0x200, 2, 4),
+            P1Canonical.liftFdAssigns(HostWork(), m, 0x200, 2, 4),
         )
         m.writeU8(0x210, 2)
-        assertErrno(Errno.INVAL) { P1Canonical.liftFdAssigns(m, 0x200, 2, 4) }
+        assertErrno(Errno.INVAL) { P1Canonical.liftFdAssigns(HostWork(), m, 0x200, 2, 4) }
         m.bytesRead = 0
-        assertErrno(Errno.INVAL) { P1Canonical.liftFdAssigns(m, 0x200, 5, 4) }
+        assertErrno(Errno.INVAL) { P1Canonical.liftFdAssigns(HostWork(), m, 0x200, 5, 4) }
         assertEquals(0L, m.bytesRead)
-        assertErrno(Errno.FAULT) { P1Canonical.liftFdAssigns(m, WasmMemory.PAGE_SIZE - 12, 2, 4) }
+        assertErrno(Errno.FAULT) { P1Canonical.liftFdAssigns(HostWork(), m, WasmMemory.PAGE_SIZE - 12, 2, 4) }
+    }
+
+    @Test
+    fun `引数を読む関数は、要素の数とバイト数の燃料を足し、上限を超えて読まない分は足さない（#1268）`() {
+        val m = FakeMemory(1)
+        val work = HostWork()
+        m.write(0x100, ByteArray(40) { 'a'.code.toByte() })
+        m.putString(0x200, 0, 0x100, 17)
+        m.putString(0x200, 1, 0x100, 16)
+        val listOfTwo = 2 * HostFuel.LIST_ELEMENT + HostFuel.bytes(17) + HostFuel.bytes(16)
+        P1Canonical.liftStringList(work, m, 0x200, 2, 16, 1..64)
+        assertEquals(listOfTwo, work.take())
+        P1Canonical.liftArgList(work, m, 0x200, 2, 4, P1Canonical.ArgBudget())
+        assertEquals(listOfTwo, work.take())
+        P1Canonical.liftString(work, m, 0x100, 17, 64, Errno.NAMETOOLONG)
+        assertEquals(HostFuel.bytes(17), work.take())
+        // env の要素は (name, value) の組 1 つ
+        m.writeI32(0x300, 0x100)
+        m.writeI32(0x304, 17)
+        m.writeI32(0x308, 0x100)
+        m.writeI32(0x30c, 16)
+        P1Canonical.liftEnvList(work, m, 0x300, 1, 4, P1Canonical.ArgBudget())
+        assertEquals(HostFuel.LIST_ELEMENT + HostFuel.bytes(33), work.take())
+        m.write(0x400, ByteArray(3 * P1Canonical.FD_ASSIGN_SIZE))
+        P1Canonical.liftFdAssigns(work, m, 0x400, 3, 4)
+        assertEquals(3 * HostFuel.LIST_ELEMENT, work.take())
+        // value は text 17 バイトと bytes 16 バイト
+        for ((i, len) in listOf(17, 16).withIndex()) {
+            val at = 0x500 + i * P1Canonical.DEVICE_VALUE_SIZE
+            m.writeU8(at, if (i == 0) P1Canonical.DEVICE_VALUE_TEXT else P1Canonical.DEVICE_VALUE_BYTES)
+            m.writeI32(at + 8, 0x100)
+            m.writeI32(at + 12, len)
+        }
+        P1Canonical.liftDeviceValues(work, m, 0x500, 2)
+        assertEquals(2 * HostFuel.LIST_ELEMENT + HostFuel.bytes(33), work.take())
+        // 途中で断っても、そこまでの分は払う（2 つ目の中身の前で予算が尽きる）
+        assertErrno(Errno.TOOBIG) { P1Canonical.liftArgList(work, m, 0x200, 2, 4, P1Canonical.ArgBudget(20)) }
+        assertEquals(2 * HostFuel.LIST_ELEMENT + HostFuel.bytes(17), work.take())
+        // 数が上限を超えて、何も読まずに断る分は足さない
+        assertErrno(Errno.INVAL) { P1Canonical.liftStringList(work, m, 0x200, -1, 16, 1..64) }
+        assertErrno(Errno.TOOBIG) { P1Canonical.liftArgList(work, m, 0x200, -1, 4, P1Canonical.ArgBudget()) }
+        assertErrno(Errno.TOOBIG) { P1Canonical.liftDeviceValues(work, m, 0x500, -1) }
+        assertErrno(Errno.NAMETOOLONG) { P1Canonical.liftString(work, m, 0x100, -1, 64, Errno.NAMETOOLONG) }
+        assertEquals(0, work.take())
     }
 
     @Test
@@ -990,28 +1036,28 @@ class P1CanonicalTest {
         m.write(0x410, byteArrayOf(9, 8))
         m.writeI32(at + 80 + 8, 0x410)
         m.writeI32(at + 80 + 12, 2)
-        val values = P1Canonical.liftDeviceValues(m, at, 6)
+        val values = P1Canonical.liftDeviceValues(HostWork(), m, at, 6)
         assertEquals(DeviceValue.Type.NONE, values[0].type)
         assertEquals(-9L, values[1].asLong())
         assertEquals(2.5, values[2].asDouble())
         assertEquals(true, values[3].asBoolean())
         assertEquals("hé", values[4].asText())
         assertArrayEquals(byteArrayOf(9, 8), values[5].bytesUnsafe())
-        assertEquals(emptyList<DeviceValue>(), P1Canonical.liftDeviceValues(m, at, 0))
+        assertEquals(emptyList<DeviceValue>(), P1Canonical.liftDeviceValues(HostWork(), m, at, 0))
     }
 
     @Test
     fun `liftDeviceValuesの個数が上限を超えたら何も読まずにtoo-big、align8に揃っていなければ長さ0でもトラップ`() {
         val m = CountingMemory()
-        assertErrno(Errno.TOOBIG) { P1Canonical.liftDeviceValues(m, 0x200, DeviceLimits.MAX_VALUES + 1) }
-        assertErrno(Errno.TOOBIG) { P1Canonical.liftDeviceValues(m, 0x200, -1) }
+        assertErrno(Errno.TOOBIG) { P1Canonical.liftDeviceValues(HostWork(), m, 0x200, DeviceLimits.MAX_VALUES + 1) }
+        assertErrno(Errno.TOOBIG) { P1Canonical.liftDeviceValues(HostWork(), m, 0x200, -1) }
         assertEquals(0L, m.bytesRead)
         // 上限ちょうどは通る（全部 none）
-        assertEquals(DeviceLimits.MAX_VALUES, P1Canonical.liftDeviceValues(m, 0x200, DeviceLimits.MAX_VALUES).size)
+        assertEquals(DeviceLimits.MAX_VALUES, P1Canonical.liftDeviceValues(HostWork(), m, 0x200, DeviceLimits.MAX_VALUES).size)
         for (ptr in listOf(0x204, 0x201)) {
-            assertThrows<WasmTrapException> { P1Canonical.liftDeviceValues(m, ptr, 0) }
-            assertThrows<WasmTrapException> { P1Canonical.liftDeviceValues(m, ptr, 1) }
-            assertThrows<WasmTrapException> { P1Canonical.liftDeviceValues(m, ptr, 100) }
+            assertThrows<WasmTrapException> { P1Canonical.liftDeviceValues(HostWork(), m, ptr, 0) }
+            assertThrows<WasmTrapException> { P1Canonical.liftDeviceValues(HostWork(), m, ptr, 1) }
+            assertThrows<WasmTrapException> { P1Canonical.liftDeviceValues(HostWork(), m, ptr, 100) }
         }
     }
 
@@ -1019,12 +1065,12 @@ class P1CanonicalTest {
     fun `liftDeviceValuesは配列の外はfault、判別子が不正ならinvalid、中身の長さの合計が上限を超えたら中身を読まずにtoo-big`() {
         val m = CountingMemory()
         // 配列が線形メモリの外
-        assertErrno(Errno.FAULT) { P1Canonical.liftDeviceValues(m, WasmMemory.PAGE_SIZE - 16, 2) }
+        assertErrno(Errno.FAULT) { P1Canonical.liftDeviceValues(HostWork(), m, WasmMemory.PAGE_SIZE - 16, 2) }
         // 判別子が 0..5 の外
         m.writeU8(0x200, 6)
-        assertErrno(Errno.INVAL) { P1Canonical.liftDeviceValues(m, 0x200, 1) }
+        assertErrno(Errno.INVAL) { P1Canonical.liftDeviceValues(HostWork(), m, 0x200, 1) }
         m.writeU8(0x200, 0xff)
-        assertErrno(Errno.INVAL) { P1Canonical.liftDeviceValues(m, 0x200, 1) }
+        assertErrno(Errno.INVAL) { P1Canonical.liftDeviceValues(HostWork(), m, 0x200, 1) }
         // text・bytes の長さの合計が上限を超える（中身は読まない）
         m.writeU8(0x200, 5)
         m.writeI32(0x200 + 8, 0)
@@ -1033,15 +1079,15 @@ class P1CanonicalTest {
         m.writeI32(0x210 + 8, 0)
         m.writeI32(0x210 + 12, DeviceLimits.MAX_PAYLOAD_BYTES / 2 + 1)
         val before = m.bytesRead
-        assertErrno(Errno.TOOBIG) { P1Canonical.liftDeviceValues(m, 0x200, 2) }
+        assertErrno(Errno.TOOBIG) { P1Canonical.liftDeviceValues(HostWork(), m, 0x200, 2) }
         // 読んだのは判別子と長さだけ（要素 2 つで 1 + 4 バイトずつ）
         assertEquals(10L, m.bytesRead - before)
         // 長さが u32 で 2^31 以上でも、符号付きにならずに TOOBIG
         m.writeI32(0x200 + 12, -1)
-        assertErrno(Errno.TOOBIG) { P1Canonical.liftDeviceValues(m, 0x200, 1) }
+        assertErrno(Errno.TOOBIG) { P1Canonical.liftDeviceValues(HostWork(), m, 0x200, 1) }
         // 上限ちょうどは通る
         m.writeI32(0x200 + 12, DeviceLimits.MAX_PAYLOAD_BYTES)
-        assertEquals(DeviceLimits.MAX_PAYLOAD_BYTES, P1Canonical.liftDeviceValues(m, 0x200, 1)[0].bytesUnsafe().size)
+        assertEquals(DeviceLimits.MAX_PAYLOAD_BYTES, P1Canonical.liftDeviceValues(HostWork(), m, 0x200, 1)[0].bytesUnsafe().size)
     }
 
     @Test
@@ -1050,15 +1096,15 @@ class P1CanonicalTest {
         m.writeU8(0x200, 5)
         m.writeI32(0x208, WasmMemory.PAGE_SIZE - 2)
         m.writeI32(0x20c, 4)
-        assertErrno(Errno.FAULT) { P1Canonical.liftDeviceValues(m, 0x200, 1) }
+        assertErrno(Errno.FAULT) { P1Canonical.liftDeviceValues(HostWork(), m, 0x200, 1) }
         m.writeU8(0x200, 4)
-        assertErrno(Errno.FAULT) { P1Canonical.liftDeviceValues(m, 0x200, 1) }
+        assertErrno(Errno.FAULT) { P1Canonical.liftDeviceValues(HostWork(), m, 0x200, 1) }
         // 正しくない UTF-8 は text だけ INVAL。bytes はそのまま読める
         m.write(0x400, byteArrayOf(0xc3.toByte(), 0x28))
         m.writeI32(0x208, 0x400)
         m.writeI32(0x20c, 2)
-        assertErrno(Errno.INVAL) { P1Canonical.liftDeviceValues(m, 0x200, 1) }
+        assertErrno(Errno.INVAL) { P1Canonical.liftDeviceValues(HostWork(), m, 0x200, 1) }
         m.writeU8(0x200, 5)
-        assertArrayEquals(byteArrayOf(0xc3.toByte(), 0x28), P1Canonical.liftDeviceValues(m, 0x200, 1)[0].bytesUnsafe())
+        assertArrayEquals(byteArrayOf(0xc3.toByte(), 0x28), P1Canonical.liftDeviceValues(HostWork(), m, 0x200, 1)[0].bytesUnsafe())
     }
 }

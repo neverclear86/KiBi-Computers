@@ -23,7 +23,7 @@ import pro.ikili.kibicomputers.core.runtime.FakeModule
 import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
 import pro.ikili.kibicomputers.core.runtime.WasmMemory
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
@@ -58,7 +58,7 @@ class WasiP1BasicTest {
     }
 
     private fun runToEnd(h: Harness, m: Machine, module: FakeModule, options: SpawnOptions = SpawnOptions(), body: (WasmMemory, Call) -> Unit) {
-        val errors = Collections.synchronizedList(ArrayList<Throwable>())
+        val errors = CopyOnWriteArrayList<Throwable>()
         val driver = TestDriver(ProcessKind.BLOCKING, onConfigure = { ctx, b -> WasiP1.register(ctx, b, module, true) }) { ctx ->
             try {
                 body(ctx.instance.memory!!, Call { name, args -> ctx.instance.call(name, *args)[0].toInt() })
@@ -185,7 +185,8 @@ class WasiP1BasicTest {
                 // 一度に埋める大きさ（64KiB）と同じ大きさも埋められる
                 assertEquals(0, call("random_get", 0, 65536))
                 assertEquals(Errno.FAULT.code, call("random_get", 65536 - 2, 4))
-                assertEquals(Errno.FAULT.code, call("random_get", 0, -1))
+                // 1 MiB を超える長さは、番地を見ずに断る（#1268）
+                assertEquals(Errno.INVAL.code, call("random_get", 0, -1))
                 assertEquals(0, call("sched_yield"))
             }
         }

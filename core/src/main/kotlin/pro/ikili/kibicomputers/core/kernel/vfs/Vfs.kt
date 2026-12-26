@@ -143,12 +143,13 @@ internal class Vfs(
      * 確かめてから変えるまでの間に、同じマシンのほかのスレッドが変えることがある。`O_CREAT`（`O_EXCL` なし）で作ろうとして
      * `EXIST` になったとき（ほかのスレッドが先に作った）と、開く・`O_TRUNC` で `STALE` になったとき（間に置き換えられた）は、引き直す。
      *
+     * `O_TRUNC` は、書く権利なしでも中身を空にする（開いたファイルには書けないまま。ADR 1202）。追記には書く権利が要る。
+     *
      * 開いたファイルの数の上限（`MFILE`・`NFILE`。[FileSystem.retain]）で失敗するときは、ファイルを作らず、切り詰めもしない（#434）。
      * 作る前に枠を取り（[FileSystem.reserveOpen]）、あるファイルは開いたことを知らせてから切り詰める
      */
     fun open(path: VfsPath, options: OpenOptions, trailingSlash: Boolean = false): OpenFile {
         if (options.create && options.directory) fsError(Errno.INVAL, "O_CREAT と O_DIRECTORY は一緒に使えない")
-        if (options.truncate && !options.write) fsError(Errno.INVAL, "O_TRUNC には書く権利が要る")
         if (options.append && !options.write) fsError(Errno.INVAL, "追記には書く権利が要る")
         repeat(MAX_RETRIES - 1) { openOnce(path, options, trailingSlash, lastTry = false)?.let { return it } }
         return checkNotNull(openOnce(path, options, trailingSlash, lastTry = true))
@@ -165,7 +166,8 @@ internal class Vfs(
             }
             if (options.directory || trailingSlash) fsError(Errno.NOTDIR, "$path はディレクトリではない")
             val loc = locate(path) ?: fsError(Errno.IO, "$path のマウントがない")
-            if (options.write && loc.readOnly) fsError(Errno.ROFS)
+            // 書く権利がなくても、切り詰めは中身を変える。マウントだけが読み取り専用のとき、setSize は FS の側では断られない
+            if ((options.write || options.truncate) && loc.readOnly) fsError(Errno.ROFS)
             ensureCloseHeadroom(loc)
             // 先に開いたことを知らせ（上限なら、切り詰める前に失敗する。#434）、それから切り詰める
             val file = try {
@@ -391,9 +393,10 @@ internal class Vfs(
 
     /**
      * 時刻を変える（`null` は変えない）。書く権利は要らない（POSIX の `futimens` と同じ）。
-     * 読み取り専用のマウントと、マウントの祖先のディレクトリ（どの FS にもない）は `ROFS`
+     * 読み取り専用のマウントと、マウントの祖先のディレクトリ（どの FS にもない）は `ROFS`。両方 `null` なら、何もせず成功する
      */
     fun setTimes(file: OpenFile, accessedNanos: Long?, modifiedNanos: Long?) {
+        if (accessedNanos == null && modifiedNanos == null) return
         if (file.mountId == 0) fsError(Errno.ROFS)
         val fs = fsOf(file)
         if (view.table[file.mountId]?.readOnly != false || fs.readOnly) fsError(Errno.ROFS)

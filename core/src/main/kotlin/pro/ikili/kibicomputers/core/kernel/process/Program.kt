@@ -3,6 +3,7 @@ package pro.ikili.kibicomputers.core.kernel.process
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSource
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSpec
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
+import pro.ikili.kibicomputers.core.persist.SavedModule
 import pro.ikili.kibicomputers.core.runtime.Instrumentation
 import pro.ikili.kibicomputers.core.runtime.InterpreterUse
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
@@ -121,11 +122,25 @@ internal class Program private constructor(
     /**
      * 使っている間に持ち続ける命令の列の見積もり（バイト。#1164）。core モジュールは [WasmModule.retainedCodeBytes]、コンポーネントは
      * [ComponentProgram.retainedCodeBytes]（中の core モジュールの合計）。読み込みのスレッドで決めた値で、プロセスを作るたびに読む（O(1)。
-     * カーネルロックの中で lazy の数えを初めて動かさないように）。0 でなければ、使っている間はサーバー全体の勘定
-     * （`MachineScheduler.retainedCode`）に数える
+     * カーネルロックの中で lazy の数えを初めて動かさないように）
      */
     val retainedCodeBytes: Long = 0,
+    /**
+     * 検証を通った元のバイト列（挿入・変換の前。#1267）。サーバーの中で、読み込んだ後の元のバイト列を持つのはここだけで、モジュールの置き場
+     * （`ModuleStore`）にも、保存のときにここから書く（[savedModule]）。書き換えない。コンポーネントは、保存できず置き場に要らないので `null`
+     */
+    val sourceBytes: ByteArray? = null,
 ) {
+    /** 保存データが指すモジュール（[sourceBytes] と、そのハッシュ。#1285）。保存できないコンポーネントは `null` */
+    val savedModule: SavedModule? = sourceBytes?.let { SavedModule(moduleSource.originalHash, it) }
+
+    /**
+     * 使っている間に、サーバー全体の勘定（`MachineScheduler.retainedCode`）に数えるヒープの重さ（バイト。#1164・#1267）:
+     * [retainedCodeBytes] ＋ [sourceBytes] の大きさ。同梱の WASM（[BundledModules]）は 0 で、勘定に触らない
+     */
+    val heapWeight: Long =
+        if (BundledModules.contains(moduleSource.originalHex)) 0 else retainedCodeBytes + (sourceBytes?.size ?: 0)
+
     /**
      * core モジュール（p1 のプログラム）。
      *
@@ -184,7 +199,7 @@ internal class Program private constructor(
          *   下の待ち、resource の dtor の中の待ち）は、`BLOCKING` で動かさずに [WasmLoadException] で断る（#844。#801 の結論。p1 の [loadMetered] と同じく、
          *   原因は [AsyncifyUnsupported] で [unsuspendableReason] で取り出せる。失敗は `ProgramCache` が覚える）。断る判断はここで渡す
          *   `requireWaitPoints` で、中のコンパイルの前に止める。止まりうる関数がないものは、止まりうる関数の中の作り（v128 のローカルなど）では断らない（#384 と同じ）。
-         *   グローバル・要素セグメントの定数式の `v128.const` も断らない（p1 と同じ。#851）。struct・array の型（GC の提案）を持つ core モジュールは、コンポーネントでは検証（`ComponentValidator`。GC の機能を有効にしていない）が先に断る（p1 の core モジュールは #891 で読める。ADR 0757）。上限は [limits]（`null` なら [ModuleLimits.DEFAULT]）を
+         *   グローバル・要素セグメントの定数式の `v128.const` も断らない（p1 と同じ。#851）。WasmGC・型付き関数参照を使う core モジュールは、p1 でもコンポーネントでも [ModulePrescan] が断る（#1272）。上限は [limits]（`null` なら [ModuleLimits.DEFAULT]）を
          *   中の core モジュールに当てる。上限を外す道は作らない（検証の時間の上限と見張りの前提。ADR 0666）
          * - core モジュール: [metered] なら [loadMetered]、でなければ [load]（今までどおり）
          *
@@ -231,7 +246,14 @@ internal class Program private constructor(
             val module = runtime.load(copy, deadline?.remainingNanos ?: Long.MAX_VALUE, limits?.maxCompileWork ?: Long.MAX_VALUE)
             val hash = ModuleHash.of(copy)
             val retained = module.retainedCodeBytes
-            return Program(hash, module, ModuleSource(hash.bytes(), false, emptyList(), 0, false), cacheWeight = copy.size + retained, retainedCodeBytes = retained)
+            return Program(
+                hash,
+                module,
+                ModuleSource(hash.bytes(), false, emptyList(), 0, false),
+                cacheWeight = copy.size + retained,
+                retainedCodeBytes = retained,
+                sourceBytes = copy,
+            )
         }
 
         /**
@@ -249,7 +271,8 @@ internal class Program private constructor(
          * 関数の本体を書き換えずに待機点型として読み込む（#384）。
          * 変換は2段で試す（#339。[Instrumentation]）: 燃料切れも待ち点にする（段1。[fuelYield]）→ 断られたら入力待ちだけの待ち点（段2）→
          * それも断られたら上のとおり断る（理由は段2のもの）。段2に落ちたら、段1を断った理由をログに出す（[FuelYieldRejectionLog]）。
-         * 予約した名前（`kibi.async_push` など）を使っている WASM も [WasmLoadException] で断る
+         * 予約した名前（`kibi.async_push` など）を使っている WASM も [WasmLoadException] で断る。
+         * [bytes] は写さずに [sourceBytes] として持つので、呼んだ後に書き換えない（#1267）
          */
         @Throws(WasmLoadException::class)
         fun loadMetered(runtime: WasmRuntime, bytes: ByteArray, limits: ModuleLimits? = null, waitImports: Set<String> = emptySet()): Program {
@@ -295,6 +318,7 @@ internal class Program private constructor(
                 applied.fuelYieldRejection,
                 cacheWeight = bytes.size + retained,
                 retainedCodeBytes = retained,
+                sourceBytes = bytes,
             )
         }
 

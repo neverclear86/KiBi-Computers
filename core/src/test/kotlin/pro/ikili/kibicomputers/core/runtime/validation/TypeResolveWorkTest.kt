@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertDoesNotThrow
 import org.junit.jupiter.api.assertThrows
 import pro.ikili.kibicomputers.core.kernel.process.Program
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.Instrumentation
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.component.ComponentLimits
@@ -17,7 +18,6 @@ import pro.ikili.kibicomputers.core.runtime.component.link.HostFunction
 import pro.ikili.kibicomputers.core.runtime.component.link.HostWait
 import pro.ikili.kibicomputers.core.runtime.component.link.LinkTesting
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
-import pro.ikili.kibicomputers.core.runtime.fuel.FuelInjector
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
 import run.endive.wasm.Parser
@@ -48,11 +48,11 @@ class TypeResolveWorkTest {
         for (part in parts) assertTrue(message.contains(part), message)
     }
 
-    /** [wasm] の見積もりがちょうど [expected] で、その上限で構造の確認を通り、1 小さい上限で断る */
+    /** [wasm] の見積もりがちょうど [expected] で、その上限で通り、1 小さい上限で断る */
     private fun assertBoundary(wasm: ByteArray, expected: Long) {
         assertEquals(expected, TypeResolveWork.estimate(wasm))
-        assertDoesNotThrow { ModulePrescan.check(wasm, ModuleLimits(maxTypeResolveWork = expected), null) }
-        assertResolveWork(assertThrows { ModulePrescan.check(wasm, ModuleLimits(maxTypeResolveWork = expected - 1), null) }, "上限 ${expected - 1}")
+        assertDoesNotThrow { TypeResolveWork.check(wasm, expected) }
+        assertResolveWork(assertThrows { TypeResolveWork.check(wasm, expected - 1) }, "上限 ${expected - 1}")
     }
 
     @Test
@@ -337,55 +337,50 @@ class TypeResolveWorkTest {
 
     @Test
     fun `最悪の形は、Endiveのparseに入る前に既定の上限で断る`() {
-        // 500 フィールドの struct を、型のセクションの中の 1,000 個の struct（それぞれ 100 フィールド）の全部のフィールドで指す。約 300 KB で、
-        // 見積もりは約 10^9（上限 10^8 の 10 倍）。型との比べ 1 回の手間（#1038）が既定の上限 100,000 に収まる形にする
-        // （フィールドが多い struct を多くのフィールドから指す形は、型の解決の手間より先に比べの手間の確かめが断る）
-        val wasm = TypeResolveShapes.typeRefs(500, 1_000, 100)
+        // 引数 1,000 個の関数の型を、100,000 個の要素セグメントの型で指す（構造の確認の、要素セグメントの数の上限は広げる）
+        val limits = ModuleLimits(maxElementSegments = 200_000)
+        val elements = WasmBin().u(100_000)
+        repeat(100_000) { elements.b(0x05, 0x63, 0x00).u(0) }
+        val types = WasmBin().u(1).b(0x60).u(1_000)
+        repeat(1_000) { types.b(0x7F) }
+        val wasm = WasmBin.module(1 to types.b(0x00), 9 to elements)
         val atCreation = CountingClock().also { it.deadline() }.calls
         val clock = CountingClock()
-        assertResolveWork(assertThrows { ModulePrescan.check(wasm, ModuleLimits.DEFAULT, clock.deadline()) })
+        assertResolveWork(assertThrows { ModulePrescan.check(wasm, limits, clock.deadline()) })
         // 時計は、セクションを読み終えたところの 1 回だけ（型の解決の手間の確かめの後の確かめと、parse の後の確かめには届いていない）
         assertEquals(atCreation + 1, clock.calls)
         // 通るモジュールは、型の解決の手間の確かめの後の確かめと、parse の後の確かめにも届く
         val passing = CountingClock()
-        ModulePrescan.check(TypeResolveShapes.typeRefs(10, 1, 1), ModuleLimits.DEFAULT, passing.deadline())
+        ModulePrescan.check(wat("(module (func))"), ModuleLimits.DEFAULT, passing.deadline())
         assertTrue(passing.calls >= atCreation + 3, "${passing.calls}")
         // ほかの重い形も、既定の上限で断る
         val heavy = listOf(
+            TypeResolveShapes.typeRefs(500, 1_000, 100),
             TypeResolveShapes.localGroups(10_000, 100_000),
             TypeResolveShapes.globals(10_000, 10_000),
             TypeResolveShapes.funcTypeRefs(1_000, 10_000, 2),
         )
-        for (h in heavy) assertResolveWork(assertThrows { ModulePrescan.check(h, ModuleLimits.DEFAULT, null) })
+        for (h in heavy) assertResolveWork(assertThrows { TypeResolveWork.check(h, ModuleLimits.DEFAULT.maxTypeResolveWork) })
     }
 
     @Test
     fun `燃料なし・燃料ありの読み込みとコンポーネントのcoreモジュールで断る`() {
-        val wasm = TypeResolveShapes.globals(10, 3)
-        val limit = ModuleLimits(maxTypeResolveWork = 3 * w10 - 1)
-        assertResolveWork(assertThrows { Program.load(runtime, wasm, limit) })
-        assertResolveWork(assertThrows { Program.loadMetered(runtime, wasm, limit) })
-        assertDoesNotThrow { Program.load(runtime, wasm, ModuleLimits(maxTypeResolveWork = 3 * w10)) }
-        assertDoesNotThrow { Program.loadMetered(runtime, wasm, ModuleLimits(maxTypeResolveWork = 3 * w10)) }
-
-        val component = wat(
-            """
-            (component
-              (core module %m
-                (type %s (struct ${"(field i32) ".repeat(10)}))
-                (global (ref null %s) (ref.null %s))
-                (global (ref null %s) (ref.null %s))))
-            """.trimIndent(),
+        // 型のセクションの外にだけ具体的な型への参照がある形。参照を使うモジュールは parse の後に断る（#1272）が、parse の手間の上限はその前に効く
+        val fields = "(type %f (func (param ${"i32 ".repeat(7)}))) ${"(global (ref null %f) (ref.null %f)) ".repeat(3)}"
+        val wasm = wat("(module $fields)")
+        val component = wat("(component (core module %m $fields))")
+        val work = TypeResolveWork.estimate(wasm)
+        assertEquals(3 * (TypeResolveWork.RESOLVE_BASE + TypeResolveWork.RESOLVE_PARAM * 7), work)
+        val loads = listOf<(ModuleLimits) -> Unit>(
+            { Program.load(runtime, wasm, it) },
+            { Program.loadMetered(runtime, wasm, it) },
+            { ComponentLoader.load(component, ComponentLimits(moduleLimits = it)) },
         )
-        // コンポーネントの検証は、中の core モジュールの GC を（今は）断る。構造の確認（ModulePrescan）はその前なので、上限の側が先に効く
-        val passed = assertThrows<WasmLoadException> {
-            ComponentLoader.load(component, ComponentLimits(moduleLimits = ModuleLimits(maxTypeResolveWork = 2 * w10)))
+        for (load in loads) {
+            assertResolveWork(assertThrows { load(ModuleLimits(maxTypeResolveWork = work - 1)) }, "上限 ${work - 1}")
+            val passed = assertThrows<WasmLoadException> { load(ModuleLimits(maxTypeResolveWork = work)) }
+            assertTrue(passed.message!!.startsWith("WasmGC・型付き関数参照には対応していない: "), passed.message)
         }
-        assertTrue(!passed.message!!.contains("型の解決の手間"), passed.message)
-        assertResolveWork(
-            assertThrows { ComponentLoader.load(component, ComponentLimits(moduleLimits = ModuleLimits(maxTypeResolveWork = 2 * w10 - 1))) },
-            "上限 ${2 * w10 - 1}",
-        )
     }
 
     /** 待ち点（fd_read）をまたいで、具体的な型への参照と i32 を交互にスタックに積む p1 のモジュール（変換が、退避する値のためのローカルを型ごとの組で足す形） */
@@ -436,54 +431,66 @@ class TypeResolveWorkTest {
         assertEquals("止める", e.message)
     }
 
+    // 下の 2 つの形は、GC・型付き関数参照の断り（#1272）を通り、元のバイト列の見積もりが 0。`ref.func` の値が待ち点をまたぐと、変換が
+    // 具体的な型（`(ref null $f)`）の一時ローカルを足す（#1059）ので、変換の後でだけ増える。この手間を抑えるのは変換の後の確かめだけ
+
     @Test
-    fun `待機点への変換の後のバイト列でも数える`() {
-        // 待ち点（fd_read）をまたいで、具体的な型への参照と i32 を交互にスタックに積む。変換は、退避する値のためのローカルを型ごとの組で足す
-        val wasm = waitingModule()
-        val before = TypeResolveWork.estimate(wasm)
+    fun `p1の読み込みは、待機点への変換の後のバイト列でも数える`() {
+        val wasm = wat(
+            """
+            (module
+              (type %f (func (param i32 i32 i32 i32 i32 i32 i32)))
+              (import "wasi_snapshot_preview1" "fd_read" (func %read (param i32 i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (table 1 funcref)
+              (elem declare func %g)
+              (func %g (type %f))
+              (func (export "_start")
+                (i32.const 0)
+                (ref.func %g)
+                (drop (call %read (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))
+                (table.set 0)))
+            """.trimIndent(),
+        )
+        assertEquals(0, TypeResolveWork.estimate(wasm))
         val after = TypeResolveWork.estimate(Instrumentation.applyDetailed(wasm, WasiP1.WAIT_IMPORTS).bytes)
-        assertTrue(after > before, "変換の前 $before、後 $after")
-        val limits = ModuleLimits(maxTypeResolveWork = before)
-        assertDoesNotThrow { ModulePrescan.check(wasm, limits, null) }
-        assertResolveWork(assertThrows { Program.loadMetered(runtime, wasm, limits, WasiP1.WAIT_IMPORTS) }, "待機点への変換の後")
+        assertTrue(after > 0, "変換の後の見積もりが増えない")
+        val limits = ModuleLimits(maxTypeResolveWork = 0)
+        // 変換しない読み込みは、上限 0 で通る
+        assertDoesNotThrow { Program.loadMetered(runtime, wasm, limits) }
+        assertResolveWork(
+            assertThrows { Program.loadMetered(runtime, wasm, limits, WasiP1.WAIT_IMPORTS) },
+            "上限 0",
+            "燃料の計測コードの挿入と待機点への変換の後",
+        )
         assertDoesNotThrow { Program.loadMetered(runtime, wasm, ModuleLimits(maxTypeResolveWork = after), WasiP1.WAIT_IMPORTS) }
     }
 
-    /** 待ち点（ホストの関数 `get`）をまたいで、具体的な型への参照と i32 を交互にスタックに積む core モジュールを持つコンポーネント */
-    private fun waitingComponent(): ByteArray = wat(
-        """
-        (component
-          (import "test:host/wait" (instance %h (export "get" (func (result u32)))))
-          (alias export %h "get" (func %get))
-          (core func %get_lower (canon lower (func %get)))
-          (core module %main
-            (type %s (struct ${"(field i32) ".repeat(10)}))
-            (import "host" "get" (func %get (result i32)))
-            (func (export "run") (result i32) (local %r (ref null %s))
-              (local.get %r) (i32.const 1) (local.get %r) (i32.const 2) (local.get %r) (i32.const 3)
-              (drop (call %get))
-              (drop) (drop) (drop) (drop) (drop) (drop)
-              (i32.const 0)))
-          (core instance %hx (export "get" (func %get_lower)))
-          (core instance %m (instantiate %main (with "host" (instance %hx))))
-          (func (export "run") (result u32) (canon lift (core func %m "run"))))
-        """.trimIndent(),
-    )
-
     @Test
-    fun `コンポーネントのcoreモジュールも、燃料の計測コードの挿入の後と待機点への変換の後のバイト列で数える`() {
+    fun `コンポーネントのcoreモジュールも、待機点への変換の後のバイト列で数える`() {
         val host = ComponentHost.of(
-            LinkTesting.host("test:host/wait", "get" to HostFunction(LinkTesting.fn(emptyList(), CanonType.U32), HostWait.UNWIND) { _, _ -> LinkTesting.u32(7) }),
+            LinkTesting.host("test:host/wait", "get" to HostFunction(LinkTesting.fn(emptyList(), CanonType.U32), HostCost.CALL, HostWait.UNWIND) { _, _ -> LinkTesting.u32(7) }),
         )
-        val component = waitingComponent()
-        // wasm-tools の検証は core モジュールの GC を（今は）断るので、差し替えて ComponentProgram の側の確かめまで届かせる
-        val noValidation: (ByteArray) -> Unit = {}
-        val loaded = ComponentLoader.load(component, ComponentLimits.DEFAULT, LinkTesting.ANY_IMPORT, validate = noValidation)
-        val original = loaded.coreModuleBytes(loaded.coreModules.single())
-        val before = TypeResolveWork.estimate(original)
-        assertTrue(before > 0, "元のバイト列の見積もりが 0")
-        // 燃料の計測コードの挿入が足すのは i64・i32 のローカルの組だけで、具体的な型への参照は増えない（挿入の後の確かめは安全網）
-        assertEquals(before, TypeResolveWork.estimate(FuelInjector.inject(original, sharedGlobal = true).bytes))
+        val component = wat(
+            """
+            (component
+              (import "test:host/wait" (instance %h (export "get" (func (result u32)))))
+              (alias export %h "get" (func %get))
+              (core func %get_lower (canon lower (func %get)))
+              (core module %main
+                (type %f (func (param i32 i32 i32 i32 i32 i32 i32)))
+                (import "host" "get" (func %get (result i32)))
+                (table 1 funcref)
+                (elem declare func %g)
+                (func %g (type %f))
+                (func (export "run") (result i32)
+                  (i32.const 0) (ref.func %g) (drop (call %get)) (table.set 0)
+                  (i32.const 0)))
+              (core instance %hx (export "get" (func %get_lower)))
+              (core instance %m (instantiate %main (with "host" (instance %hx))))
+              (func (export "run") (result u32) (canon lift (core func %m "run"))))
+            """.trimIndent(),
+        )
 
         fun load(work: Long, asyncify: Boolean) = ComponentProgram.load(
             LinkTesting.runtime,
@@ -492,44 +499,19 @@ class TypeResolveWorkTest {
             metered = true,
             limits = ComponentLimits(moduleLimits = ModuleLimits(maxTypeResolveWork = work)),
             policy = LinkTesting.ANY_IMPORT,
-            validate = noValidation,
             asyncify = asyncify,
         )
-        // 変換しない（挿入の後のバイト列がそのまま Endive に渡る）読み込みは、元と同じ見積もりで通る
-        assertDoesNotThrow { load(before, asyncify = false) }
-        // 待機点に変換する読み込みは、変換が足したローカルの組の分だけ見積もりが増え、元のバイト列では通る上限で、変換の後のバイト列が断る
-        val e = assertThrows<WasmLoadException> { load(before, asyncify = true) }
-        assertResolveWork(e, "上限 $before", "燃料の計測コードの挿入と待機点への変換の後")
+        // 変換しない読み込みは、上限 0 で通る
+        assertDoesNotThrow { load(0, asyncify = false) }
+        assertResolveWork(assertThrows { load(0, asyncify = true) }, "上限 0", "燃料の計測コードの挿入と待機点への変換の後")
         val p = assertDoesNotThrow { load(ModuleLimits.DEFAULT.maxTypeResolveWork, asyncify = true) }
         assertTrue(p.waitPoints, "${p.waitPointRejection}")
     }
 
     @Test
-    fun `待機点に変換しないpのモジュールの読み込みで断る段の名前は、変換に触れない`() {
-        // 変換するモジュール（待ち点の import あり）が足したローカルの組は、待ち点の import を渡さなければ入らない（waitImports が空なら燃料の挿入だけ）
-        val wasm = TypeResolveShapes.globals(10, 3)
-        val limits = ModuleLimits(maxTypeResolveWork = 3 * w10)
-        assertDoesNotThrow { Program.loadMetered(runtime, wasm, limits) }
-        // 変換の後で超えるモジュールの断る理由は、変換の段の名前を持つ（待機点を渡したときだけ）
-        val waiting = waitingModule()
-        val tight = ModuleLimits(maxTypeResolveWork = TypeResolveWork.estimate(waiting))
-        val withWaits = assertThrows<WasmLoadException> { Program.loadMetered(runtime, waiting, tight, WasiP1.WAIT_IMPORTS) }
-        assertTrue(withWaits.message!!.contains("待機点への変換の後"), withWaits.message)
-        // 待機点を渡さなければ変換しないので、同じ上限で通る（見積もりは元と同じ）
-        assertDoesNotThrow { Program.loadMetered(runtime, waiting, tight) }
-        // 変換しない読み込みが断るときの段の名前は、挿入の後だけ（変換が原因のように読めない）
-        val noWaits = assertThrows<WasmLoadException> {
-            Program.loadMetered(runtime, waiting, ModuleLimits(maxTypeResolveWork = TypeResolveWork.estimate(waiting) - 1))
-        }
-        assertTrue(noWaits.message!!.contains("上限"), noWaits.message)
-    }
-
-    @Test
-    fun `luaと負荷試験のGCのコマンドの見積もりは、既定の上限よりずっと小さい`() {
+    fun `luaの見積もりは、変換の前も後も0`() {
         val lua = requireNotNull(javaClass.getResourceAsStream("/kibicomputers/wasm/lua.wasm")) { "lua.wasm がない" }.use { it.readBytes() }
         assertEquals(0, TypeResolveWork.estimate(lua))
         assertEquals(0, TypeResolveWork.estimate(Instrumentation.applyDetailed(lua, WasiP1.WAIT_IMPORTS).bytes))
-        val gc = WitTool.wat(requireNotNull(javaClass.getResource("/kibicomputers/wat/gc-load.wat")) { "gc-load.wat がない" }.readText())
-        assertTrue(TypeResolveWork.estimate(gc) < ModuleLimits.DEFAULT.maxTypeResolveWork / 1_000)
     }
 }

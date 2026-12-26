@@ -12,6 +12,7 @@ import pro.ikili.kibicomputers.neoforge.computer.DeviceWiring
 import pro.ikili.kibicomputers.neoforge.config.KiBiConfigs
 import pro.ikili.kibicomputers.neoforge.computer.WorldDisks
 import pro.ikili.kibicomputers.neoforge.display.ScreenSync
+import pro.ikili.kibicomputers.neoforge.gametest.GameTestTickFloor
 import pro.ikili.kibicomputers.neoforge.input.KeyboardInput
 import pro.ikili.kibicomputers.neoforge.machine.SaveCleanups
 import pro.ikili.kibicomputers.neoforge.machine.ServerMachines
@@ -56,6 +57,8 @@ object KiBiComputersNeoForge {
         CaseAccess.register()
         AccessRequests.register()
         KiBiCommands.register()
+        // GameTest のサーバーでだけ働く（#1376）
+        GameTestTickFloor.register()
         // クライアントのクラスは、クライアントでだけ読み込む
         if (FMLEnvironment.dist.isClient) KiBiClient.register(container, MOD_BUS)
         startDevDriver()

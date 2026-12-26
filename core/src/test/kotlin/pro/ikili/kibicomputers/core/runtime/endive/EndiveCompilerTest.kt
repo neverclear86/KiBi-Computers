@@ -14,7 +14,6 @@ import pro.ikili.kibicomputers.core.runtime.WasmBinary
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
-import pro.ikili.kibicomputers.core.runtime.asyncify.Asyncify
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelInjector
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
@@ -66,14 +65,16 @@ class EndiveCompilerTest {
     }
 
     @Test
-    fun `逆の順（変換 → 挿入）だとlua_wasmはコンパイルできず、モジュール全体をインタプリタで動かす`() {
-        // 変換で足した細かい if の分だけ燃料のセグメントが増え、luaV_execute が JVM のメソッドの上限を超える（ASM が落ちる）。
-        // 例外処理を使うモジュールなので、関数ごとに混ぜず全体をインタプリタにする（#37 で見つけた）
-        val lua = resource("lua.wasm")
-        val module = EndiveRuntime().load(FuelInjector.inject(Asyncify.transform(lua, WasiP1.WAIT_IMPORTS).bytes).bytes)
+    fun `例外処理を使うモジュールに大きすぎる関数があるときは、モジュール全体をインタプリタで動かす`() {
+        // 例外処理を使うモジュールは関数ごとに混ぜないので、1 つでもコンパイルできないと全体をインタプリタにする（#37 で見つけた）。
+        // lua.wasm を逆の順（変換 → 燃料の挿入）にした形では確かめない: その失敗は、長い分岐を書き直す ASM の不具合で起きていて、
+        // 出力の並びが変わるだけで通るようになる（#1279 で起きた）。製品の順（挿入 → 変換）は上のテストで確かめる
+        val add = "(local.set 0 (i32.add (local.get 0) (i32.const 100003)))\n".repeat(TOO_LARGE_GROUPS)
+        val bytes = WitTool.wat("(module (tag \$t) (func (export \"big\") (result i32) (local i32) $add (local.get 0)))")
+        val module = EndiveRuntime().load(bytes)
         assertFalse(isCompiled(module))
         assertUse(module, setOf(InterpreterReason.WHOLE_MODULE), wholeModules = 1, functions = 0)
-        assertTrue(module.isAsyncified && module.isFuelMetered)
+        assertEquals((100_003L * TOO_LARGE_GROUPS).toInt(), module.instantiate(WasmInstanceConfig.EMPTY).use { it.call("big")[0] }.toInt())
     }
 
     @Test
@@ -116,7 +117,7 @@ class EndiveCompilerTest {
 
     @Test
     fun `v128のローカル変数を持つ関数だけをインタプリタで動かし、ほかはコンパイルする`() {
-        // v128 のローカル変数を持つ関数（#0。Endive のコンパイラは扱えない）と、持たない関数（#1）
+        // v128 のローカル変数を持つ関数（#0。KiBi はコンパイルに回さない。#443）と、持たない関数（#1）
         val bytes = WasmBinary().run {
             exportFunc("seven", func(emptyList(), listOf(WasmBinary.I32), WasmBinary.code(0x41, 7), locals = listOf(0x7B)))
             exportFunc("eight", func(emptyList(), listOf(WasmBinary.I32), WasmBinary.code(0x41, 8)))
@@ -282,7 +283,7 @@ class EndiveCompilerTest {
 
     @Test
     fun `関数の型にv128があるときは、モジュール全体をインタプリタで動かす`() {
-        // (v128) -> i32 の関数は、呼び出しの橋渡しをコンパイルできない
+        // (v128) -> i32 のように型に v128 がある関数を持つモジュールは、KiBi がコンパイルに回さない（#443）
         val bytes = WasmBinary().run {
             val takesV128 = func(listOf(0x7B), listOf(WasmBinary.I32), WasmBinary.code(0x20, 0, 0xFD, 0x1B, 2))
             // v128.const（i32x4 で 0, 0, 9, 0）を渡す
@@ -615,7 +616,7 @@ class EndiveCompilerTest {
         // 深い方をインタプリタに回せば、その関数の命令の数も見積もりも数えない（関数の型 × 関数の数の項は、インタプリタに回す関数も
         // 照合するので残る。#1140）
         val flat = EndiveRuntime.compileInstructions(parsed, setOf(1))
-        val dispatch = pro.ikili.kibicomputers.core.runtime.validation.CompileWork.dispatchWork(parsed)
+        val dispatch = pro.ikili.kibicomputers.core.runtime.validation.CompileWork.dispatch(parsed).work
         assertTrue(dispatch > 0)
         assertEquals(flat * EndiveRuntime.RETRY_WORK_PER_INSTRUCTION + dispatch, EndiveRuntime.compileCost(parsed, setOf(1), BIG))
         // 命令の数だけで上限を超えるなら、見積もりに行かずにその値を返す（上限を超えている）
@@ -827,9 +828,13 @@ class EndiveCompilerTest {
 
     @Test
     fun `本体のクラスが溢れうるモジュールは、1回のコンパイルを2回分に数え、最初のコンパイルも手間の上限で止める`() {
-        // #1136: 関数が多いと Endive は本体のクラスの溢れで bridge に切り替え、1 回のコンパイルで全体を 2 回作りうる
+        // #1136: 直に呼ぶ関数が多いと Endive は本体のクラスの溢れで bridge に切り替え、1 回のコンパイルで全体を 2 回作りうる。
+        // 1 つの型に 128 個を超えて一致すると、本体のクラスから直には呼ばないので、引数の並びの違う型 190 個に 120 個ずつ分ける
         val bytes = WasmBinary().run {
-            repeat(24_000) { func(emptyList(), listOf(WasmBinary.I32), WasmBinary.code(0x41, 1)) }
+            repeat(190) { t ->
+                val params = List(8) { if ((t shr it) and 1 == 0) WasmBinary.I32 else WasmBinary.I64 }
+                repeat(120) { func(params, listOf(WasmBinary.I32), WasmBinary.code(0x41, 1)) }
+            }
             build()
         }
         val parsed = Parser.parse(bytes)

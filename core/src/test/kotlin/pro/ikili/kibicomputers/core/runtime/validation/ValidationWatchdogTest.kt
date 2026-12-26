@@ -187,7 +187,7 @@ class ValidationWatchdogTest {
                 0,
                 TimeUnit.MILLISECONDS,
             )
-            assertTrue(ran.await(10, TimeUnit.SECONDS))
+            ran.awaitOrFail()
             val t = worker.get()
             assertEquals(1, executor.queue.size)
             // 長い予定が残っている間は、idleMillis（50 ms）を過ぎてもスレッドは終わらない
@@ -195,8 +195,7 @@ class ValidationWatchdogTest {
             assertTrue(t.isAlive) { "予定が残っているのにタイマーのスレッドが終わった" }
             assertFalse(w.finish())
             assertEquals(0, executor.queue.size)
-            t.join(10_000)
-            assertFalse(t.isAlive) { "見張りを終えた後もタイマーのスレッドが終わらない" }
+            t.joinOrFail("見張りを終えた後もタイマーのスレッドが終わらない")
         } finally {
             executor.shutdownNow()
         }

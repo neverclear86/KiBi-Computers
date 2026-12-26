@@ -21,6 +21,7 @@ import pro.ikili.kibicomputers.core.kernel.fillFuel
 import pro.ikili.kibicomputers.core.kernel.hostCallModule
 import pro.ikili.kibicomputers.core.kernel.host
 import pro.ikili.kibicomputers.core.kernel.fd.FdTable
+import pro.ikili.kibicomputers.core.kernel.io.ByteStream
 import pro.ikili.kibicomputers.core.kernel.process.KillSignal
 import pro.ikili.kibicomputers.core.kernel.process.ProcessContext
 import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
@@ -34,7 +35,8 @@ import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -73,7 +75,7 @@ class DeviceDispatcherTest {
     fun `直接のメソッドは呼んだスレッドでその場で実行し、メインスレッドのメソッドはtickの中で実行する`() = timeout(limit) {
         Harness().use { h ->
             val m = h.machine()
-            val threads = Collections.synchronizedMap(HashMap<String, Thread>())
+            val threads = ConcurrentHashMap<String, Thread>()
             val methods = DeviceMethods.builder()
                 .direct("d") { ctx, args ->
                     threads["d"] = Thread.currentThread()
@@ -176,7 +178,7 @@ class DeviceDispatcherTest {
     fun `後で返すメソッドは後のtickで終わり、2回目の終わりは無視し、ホスト呼び出しの件数を使わない`() = timeout(limit) {
         Harness().use { h ->
             val m = h.machine(maxHostCallsPerTick = 1)
-            val completions = Collections.synchronizedList(ArrayList<DeviceCompletion>())
+            val completions = CopyOnWriteArrayList<DeviceCompletion>()
             val methods = DeviceMethods.builder()
                 .mainThread("slow") { ctx, _ ->
                     completions += ctx.defer()
@@ -253,7 +255,7 @@ class DeviceDispatcherTest {
                 .direct("fail") { _, _ -> throw DeviceException("broken") }
                 .build()
             m.devices.attach(address, TestDevice(methods))
-            val out = Collections.synchronizedList(ArrayList<Any>())
+            val out = CopyOnWriteArrayList<Any>()
             val pid = m.spawnTest(
                 h.program(hostCallModule()),
                 runDriver(configure = { ctx, b ->
@@ -285,7 +287,7 @@ class DeviceDispatcherTest {
     fun `待機点型はメインスレッドの呼び出しをstartDeviceCallで積み、スレッドを持たずにfdを待ち、出した順に実行する`() = timeout(limit) {
         Harness().use { h ->
             val m = h.machine().also { it.fillFuel() }
-            val order = Collections.synchronizedList(ArrayList<Long>())
+            val order = CopyOnWriteArrayList<Long>()
             m.devices.attach(
                 address,
                 TestDevice(DeviceMethods.builder().mainThread("put") { _, args -> order += args.getLong(0); arrayOf(DeviceValue.of(args.getLong(0))) }.build()),
@@ -326,6 +328,49 @@ class DeviceDispatcherTest {
             h.tickUntil { m.stateOf(pid) == ProcessState.EXITED }
             assertEquals((1L..DeviceLimits.MAX_PENDING_CALLS).toList(), order.toList(), "出した順")
             assertEquals((1L..DeviceLimits.MAX_PENDING_CALLS).map { values(DeviceValue.of(it)) }, results.get())
+        }
+    }
+
+    @Test
+    fun `4つのプロセスが16個ずつ積むと、5つ目のstartはagainでメソッドは動かず、invokeの待ちは積め、減れば積める（#1396）`() = timeout(limit) {
+        Harness().use { h ->
+            val m = h.machine().also { it.fillFuel() }
+            val calls = AtomicInteger()
+            m.devices.attach(address, TestDevice(DeviceMethods.builder().direct("put") { _, _ -> calls.incrementAndGet(); emptyArray() }.build()))
+            val gate = m.lock.withLock { m.kernel.objects.add(ByteStream(1)) }
+            fun start(body: (ProcessContext) -> Unit): Int {
+                val failure = AtomicReference<Throwable>()
+                val pid = m.spawnTest(
+                    h.program(emptyModule()),
+                    TestDriver(ProcessKind.WAIT_POINT) { ctx ->
+                        runCatching { body(ctx) }.onFailure(failure::set)
+                        StepResult.Wait(listOf(WaitKey(gate, WaitCondition.READABLE)))
+                    },
+                )
+                h.tickUntil { m.stateOf(pid) == ProcessState.WAITING_EVENT }
+                failure.get()?.let { throw it }
+                return pid
+            }
+            // 積んだプロセスと、その fd を 1 つ
+            val (first, firstCall) = List(4) {
+                var fd = -1
+                start { ctx -> repeat(DeviceLimits.MAX_PENDING_CALLS) { fd = ctx.startDeviceCall(address, "put", emptyList()) } } to fd
+            }.first()
+            assertEquals(DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE, calls.get())
+            val fifth = start { ctx ->
+                assertEquals(Errno.AGAIN, assertThrows<FsException> { ctx.startDeviceCall(address, "put", emptyList()) }.errno)
+            }
+            assertEquals(DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE, calls.get(), "断られたメソッドは動かない")
+            m.lock.withLock {
+                fun open(limited: Boolean) = m.openPendingDeviceCallLocked(fifth, PendingDeviceCall.State.Running, countTowardLimit = limited).first
+                fun close(pid: Int, fd: Int) = FdTable(m.kernel.processes[pid]!!, m.kernel.objects, m.wakeSink).close(fd)
+                val invoke = open(limited = false)
+                close(first, firstCall)
+                assertEquals(Errno.AGAIN, assertThrows<FsException> { open(limited = true) }.errno, "invoke の待ちも 1 台の数に入る")
+                close(fifth, invoke)
+                open(limited = true)
+                assertEquals(Errno.AGAIN, assertThrows<FsException> { open(limited = true) }.errno)
+            }
         }
     }
 

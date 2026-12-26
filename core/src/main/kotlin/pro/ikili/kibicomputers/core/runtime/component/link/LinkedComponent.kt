@@ -1,5 +1,6 @@
 package pro.ikili.kibicomputers.core.runtime.component.link
 
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.WasmAsyncStack
 import pro.ikili.kibicomputers.core.runtime.WasmAsyncState
 import pro.ikili.kibicomputers.core.runtime.WasmExternKind
@@ -37,8 +38,14 @@ internal interface LinkEnv {
      */
     fun configure(builder: WasmInstanceConfig.Builder) {}
 
-    /** canon lower で作るホストの関数（core の import）を包む（カーネルなら、呼んだインスタンスの照合） */
-    fun wrapHost(function: WasmHostFunction): WasmHostFunction = function
+    /** canon lower で作るホストの関数（core の import）を包む（カーネルなら、呼んだインスタンスの照合と、費用 [cost] の支払い。#1268） */
+    fun wrapHost(cost: HostCost, function: WasmHostFunction): WasmHostFunction = function
+
+    /**
+     * [wrapHost] の包みを通らずに lower した関数・組み込みの本体へ入るとき（lift した関数の中身がそれ自身のとき）に、[block] を費用 [cost]
+     * （引数 [args]）の支払いで包む（#1268）。どの道でもちょうど 1 回払う
+     */
+    fun <T> payHost(cost: HostCost, args: LongArray, block: () -> T): T = block()
 
     /** ホスト側の処理の中からゲストのコード（realloc・post-return）を呼ぶ（カーネルなら、止まる口を使えなくする。ADR 0073） */
     fun <T> callGuest(block: () -> T): T = block()
@@ -46,8 +53,14 @@ internal interface LinkEnv {
     /** core インスタンスを 1 つ作った（作った順に呼ぶ。インスタンス化が途中で失敗したら、作ったものは linker が閉じる） */
     fun onInstanceCreated(instance: WasmInstance) {}
 
-    /** lift・lower で写した量の費用 [amount] を燃料から引く */
-    fun chargeFuel(amount: Long) {}
+    /**
+     * lift・lower で写した量の費用 [fuel] を、まだ払っていない燃料に足す（#1371）。払うのは、外側の [wrapHost]・[payHost]・[payWork] の出口。
+     * スタックが尽きた後の `finally` からも呼ぶので、足すだけにする（ロックを取らない・投げない）
+     */
+    fun addWork(fuel: Long) {}
+
+    /** [block] の中で [addWork] に足した分を、出口で払う（例外で抜けても払う）。ホストの関数の包みの外の [LinkedComponent.call] が使う。基本料金はない */
+    fun <T> payWork(block: () -> T): T = block()
 
     /**
      * lift した一時的な値の分として、RAM に [bytes]（正）バイトを予約する（#1269。[CanonHold] が刻みごとに呼ぶ）。
@@ -253,15 +266,21 @@ internal class LinkedComponent private constructor(
                 is CoreRef.Lowered -> {
                     val spec = plan.lowers[ref.lower]
                     val results = ref.functionType.results.size
-                    builder.hostFunction(imp.module, imp.name, ref.functionType, env.wrapHost { caller, args -> callLowered(spec, args, results, caller.memory) })
+                    builder.hostFunction(imp.module, imp.name, ref.functionType, env.wrapHost(costOf(spec)) { caller, args -> callLowered(spec, args, results, caller.memory) })
                 }
                 is CoreRef.ResourceOp ->
-                    builder.hostFunction(imp.module, imp.name, ref.functionType, env.wrapHost { _, args -> guarded { resourceOp(ref, args) } })
+                    builder.hostFunction(imp.module, imp.name, ref.functionType, env.wrapHost(HostCost.CALL) { _, args -> guarded { resourceOp(ref, args) } })
             }
         }
         val instance = module.instantiate(builder.build())
         instances += instance
         env.onInstanceCreated(instance)
+    }
+
+    /** lower した import の費用: ホストの関数なら宣言したもの、ゲストの関数なら境界を越える基本料金（中の計算は、呼ばれた側が命令ごとに払う） */
+    private fun costOf(spec: LowerSpec): HostCost = when (val callee = spec.callee) {
+        is FuncRef.Host -> callee.host.cost
+        is FuncRef.Lifted -> HostCost.CALL
     }
 
     private fun extern(ref: CoreRef.Export) = instanceOf(ref).extern(ref.name) ?: throw WasmLinkException("$ref を渡せない（ランタイムが対応していない）")
@@ -316,8 +335,14 @@ internal class LinkedComponent private constructor(
             return guarded {
                 val budget = CanonBudget(hold = hold)
                 // ホストが渡したリストはホストのもの（参照を切るだけで、中身は消さない）
-                val r = callFunc(func, LiftedArgs(args, heldBytes, heldValues, outerHold), budget) { it }
-                env.chargeFuel(cost(budget))
+                // 巻き戻しでも、戻る前に払い終える（カーネルは、戻った後の手持ちを読んでマシンに返す）
+                val r = env.payWork {
+                    try {
+                        callFunc(func, LiftedArgs(args, heldBytes, heldValues, outerHold), budget) { it }
+                    } finally {
+                        env.addWork(cost(budget))
+                    }
+                }
                 if (unwinding) {
                     // 巻き戻して戻った: 状態をそろえて NORMAL に戻す（待っている間は常に NORMAL）
                     unwinding = false
@@ -405,7 +430,7 @@ internal class LinkedComponent private constructor(
         val cx = context(spec.options, spec.instance, budget)
         // 仕様の Subtask: 引数の borrow の lift で貸したハンドルを、呼び出しが済んだら（post-return の後）戻す（deliver_resolve）
         val lenders = lenderTop
-        val out = try {
+        try {
             // lift した値は名前のある変数に置かない（callee が動いている間、このフレームから参照を残さない。#753）
             callFunc(spec.callee, liftArgs(spec, cx, args, outerBytes, outerValues, outerHold), budget, callerMemory) {
                 // 巻き戻すなら、結果を lower しない（retptr に書かず、realloc も呼ばない）。core の関数の型どおりの数の 0 を返す（捨てられる）
@@ -416,9 +441,9 @@ internal class LinkedComponent private constructor(
             if (lenderTop != lenders) returnLenders(lenders)
             heldBytes = outerBytes
             heldValues = outerValues
+            // トラップ・巻き戻しでも、写した（写そうとした）分を払う（#1371）。払うのは、この呼び出しを包む wrapHost・payHost の出口
+            env.addWork(cost(budget))
         }
-        env.chargeFuel(cost(budget))
-        out
     }
 
     /** [spec] の引数を lift し、持っている量を [heldBytes]・[heldValues] に足して包む */
@@ -502,8 +527,11 @@ internal class LinkedComponent private constructor(
     private fun callCore(ref: CoreRef, args: LongArray): LongArray = when (ref) {
         is CoreRef.Export -> instanceOf(ref).call(ref.name, *args)
         // lift した関数の中身・realloc・post-return として呼ぶ lower は、呼び手の core インスタンスがない（#777）
-        is CoreRef.Lowered -> callLowered(plan.lowers[ref.lower], args, ref.functionType.results.size, null)
-        is CoreRef.ResourceOp -> resourceOp(ref, args)
+        is CoreRef.Lowered -> {
+            val spec = plan.lowers[ref.lower]
+            env.payHost(costOf(spec), args) { callLowered(spec, args, ref.functionType.results.size, null) }
+        }
+        is CoreRef.ResourceOp -> env.payHost(HostCost.CALL, args) { resourceOp(ref, args) }
     }
 
     /** ホスト側の処理の中から、`may_leave` を下ろしてゲストの [block] を呼ぶ */

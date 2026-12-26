@@ -9,6 +9,7 @@ import net.minecraft.nbt.CompoundTag
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.level.block.Blocks
+import pro.ikili.kibicomputers.core.persist.AutosaveRotation
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import pro.ikili.kibicomputers.core.persist.MachineIdentity
 import pro.ikili.kibicomputers.core.persist.MachineSaveConfig
@@ -171,6 +172,21 @@ internal fun restoreSaveConfigWhenDone(helper: GameTestHelper, original: Machine
     )
 }
 
+/** GameTest 用: テストが終わったとき（成功・失敗・タイムアウト）に、[rotation] が止めている台を放す（忘れると台が止まったまま残る） */
+internal fun clearRotationWhenDone(helper: GameTestHelper, rotation: AutosaveRotation<CaseBlockEntity>) {
+    helper.testInfo.addListener(
+        object : GameTestListener {
+            override fun testStructureLoaded(info: GameTestInfo) {}
+
+            override fun testPassed(info: GameTestInfo, runner: GameTestRunner) = rotation.clear()
+
+            override fun testFailed(info: GameTestInfo, runner: GameTestRunner) = rotation.clear()
+
+            override fun testAddedForRerun(old: GameTestInfo, new: GameTestInfo, runner: GameTestRunner) {}
+        },
+    )
+}
+
 /**
  * GameTest 用: 列の外の `owner.bin` の読み手（#877）を止めておく。[WriterGate] は書き込みのスレッドだけを止めるので、列の外の読み手に回る claim
  * （その ID の仕事が列にない ID）の読みは止まらない。claim の確定を tick をまたいで待たせたいテストが、[WriterGate] と並べて使う。
@@ -282,7 +298,7 @@ internal fun claimDecideDiagnostics(
     wait: WallClockWait,
     cases: List<CaseBlockEntity>,
     helper: GameTestHelper? = null,
-) = "waited $wait; deferred in store=${cases.map { store.isClaimDeferred(it) }}, waitingClaims=${store.waitingClaims}, " +
+) = "waited $wait; deferred in store=${cases.map { store.isClaimDeferred(it.residence) }}, waitingClaims=${store.waitingClaims}, " +
     "sideOwnerReadRequests=${store.sideOwnerReadRequests}, sideOwnerReadRetries=${store.sideOwnerReadRetries}, " +
     "writerOwnerReadRequests=${store.writerOwnerReadRequests}, deferredClaimTimeouts=${store.deferredClaimTimeouts}, " +
     "claimWaitMillis=${store.claimWaitMillis}" + (helper?.let { ", tick=${it.tick}" } ?: "")

@@ -1,5 +1,7 @@
 package pro.ikili.kibicomputers.core.runtime.component
 
+import pro.ikili.kibicomputers.core.runtime.validation.UserReasons
+
 /**
  * コンポーネントのトップレベルの import を許すかの判定（#262。#40 の「許可しない import の拒否」をコンポーネントに広げたもの）。
  *
@@ -32,6 +34,21 @@ internal fun interface ComponentImportPolicy {
         }
 
         private val WASI_P2 = Regex("""0\.2\.(0|[1-9][0-9]*)""")
+
+        /** [DEFAULT] が断った [import] の、画面に出す理由（#1333） */
+        fun userReason(import: ComponentImport): String {
+            val name = InterfaceName.parse(import.name)
+            if (import.desc !is ExternDesc.Instance || name == null) return UserReasons.notAvailable(import.name)
+            return when (name.namespace) {
+                "wasi" -> if (name.version?.startsWith("0.3.") == true) {
+                    UserReasons.WASI_P3
+                } else {
+                    UserReasons.unsupportedVersion(import.name, "wasi 0.2")
+                }
+                "kibi" -> UserReasons.unsupportedVersion(import.name, "kibi @$KIBI_VERSION")
+                else -> UserReasons.notAvailable(import.name)
+            }
+        }
 
         /**
          * 既定の判定:

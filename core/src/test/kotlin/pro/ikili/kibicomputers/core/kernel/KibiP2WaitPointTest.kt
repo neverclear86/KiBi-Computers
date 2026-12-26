@@ -42,8 +42,8 @@ import pro.ikili.kibicomputers.core.wasi.p2.KernelComponentHost
 import pro.ikili.kibicomputers.core.wasi.p2.KibiP2WitTool
 import pro.ikili.kibicomputers.core.wasi.p2.P2Testing
 import java.time.Duration
-import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -74,7 +74,7 @@ class KibiP2WaitPointTest {
     private class Dev : Device {
         override val kind: String = "test:dev"
         val calls: MutableMap<String, AtomicInteger> = ConcurrentHashMap()
-        val deferred: MutableList<DeviceCompletion> = Collections.synchronizedList(ArrayList())
+        val deferred: MutableList<DeviceCompletion> = CopyOnWriteArrayList()
 
         fun calls(name: String): Int = calls[name]?.get() ?: 0
 
@@ -867,7 +867,7 @@ class KibiP2WaitPointTest {
     @Test
     fun `巻き直して着いたのにspawnの読み込みがなければbeginExecからやり直して子は1つだけ、新しい呼び出しは残った読み込みを閉じてから始める`() = gated(spawnGuardCommand, manualClock = true) { runtime ->
         assertParked()
-        val spawned = Collections.synchronizedList(ArrayList<Int>())
+        val spawned = CopyOnWriteArrayList<Int>()
         h.scheduler.hooks.duringSpawn = { _, child -> spawned += child }
         val stale = suspend.pendingSpawn!!
         val staleId = stale.key.objectId

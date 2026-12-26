@@ -71,7 +71,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmValueType
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
@@ -87,6 +87,9 @@ import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 class KernelStateRoundTripTest {
     @TempDir
     lateinit var dir: Path
+
+    /** スケジューラと保存の置き場で共有する、モジュールの置き場（#1285） */
+    private val modules = MemoryModuleStore()
 
     @Test
     fun `保存の対象の全フィールドと全種類のカーネルオブジェクトが、2通り以上の値で往復する`() = timeout(Duration.ofSeconds(180)) {
@@ -116,8 +119,8 @@ class KernelStateRoundTripTest {
         val environment = MachineEnvironment.builder().clock(clock).build()
         val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
         val states = SavedStateComparison(coverage)
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             h.scheduler.hooks.bootVolumes = BootVolumeOpener { id -> if (id == "root") BootVolume(TestMemoryFileSystem(), readOnly = false) else null }
             for (full in listOf(false, true)) {
                 val m = h.machine(fuelPerTick = FUEL, environment = environment)
@@ -143,7 +146,7 @@ class KernelStateRoundTripTest {
                 clock.monotonic.addAndGet(7_000_000_000)
                 val r = h.machine(fuelPerTick = FUEL, environment = environment)
                 states.restoring(h, identity) {
-                    val outcomes = Collections.synchronizedList(ArrayList<RestoreOutcome>())
+                    val outcomes = CopyOnWriteArrayList<RestoreOutcome>()
                     val listener = RestoreListener { _, outcome, _ -> outcomes += outcome }
                     val bootConfig = BootConfig.builder().addBootDisk("none").build()
                     assertTrue(r.restore(RestoreRequest(RestoreSource(store, identity.id, identity.generation), bootConfig, listener)))

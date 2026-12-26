@@ -20,7 +20,7 @@ import kotlin.concurrent.withLock
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
- * 使われている間のプログラムが持ち続ける命令の列（`Program.retainedCodeBytes`）の、サーバー全体の上限（#1164。ADR 0048 の「追記（#1164）」）:
+ * 使われている間のプログラムが持ち続けるヒープの重さ（`Program.heapWeight`。命令の列と元のバイト列）の、サーバー全体の上限（#1164・#1267）:
  * 最初のインスタンスを作る前に数え、上限を超える子はメモリ不足で `CRASHED` にする。同じプログラムは 1 回だけ数え、
  * プロセスがマシンの表から外れる（刈り取り・close）まで返さない（ゾンビも命令の列を持ち続けるので）。
  * 見積もりはダミーのモジュールで決めた値にし、ヒープ・時間は測らない
@@ -28,8 +28,14 @@ import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 class RetainedCodeLimitTest {
     private val limit = Duration.ofSeconds(60)
 
-    /** 命令の列を [bytes] バイト持つ、燃料を計測しないダミーのプログラム（[Harness.program] は呼ぶたびに別のバイト列にする） */
-    private fun Harness.heavy(bytes: Long): Program = program(FakeModule.builder().retainedCodeBytes(bytes).build())
+    private var serial = 0
+
+    /** 重さ（命令の列 ＋ 元のバイト列）が [weight] の、燃料を計測しないダミーのプログラム（呼ぶたびに別のバイト列にする） */
+    private fun Harness.heavy(weight: Long, define: FakeModule.Builder.() -> Unit = {}): Program {
+        val bytes = "heavy-%04d".format(serial++).toByteArray()
+        runtime.define(bytes, FakeModule.builder().apply(define).retainedCodeBytes(weight - bytes.size).build())
+        return Program.load(runtime, bytes).also { check(it.heapWeight == weight) }
+    }
 
     /** すぐ終わるドライバー（親なしで作るので、終わったプロセスはゾンビとして表に残る） */
     private fun exitDriver() = TestDriver(ProcessKind.BLOCKING) { StepResult.Exit(0) }
@@ -63,14 +69,14 @@ class RetainedCodeLimitTest {
             assertState(ProcessState.CRASHED, a, refused)
             assertTrue(a.rt(refused).lastError is WasmLinkException, "${a.rt(refused).lastError}")
             assertTrue(a.rt(refused).lastError!!.message!!.contains("サーバー全体の上限"), "${a.rt(refused).lastError}")
-            assertEquals("cannot instantiate module (out of memory, interpreter code limit reached)", a.rt(refused).crashReason)
+            assertEquals("cannot instantiate module (out of memory, program memory limit reached)", a.rt(refused).crashReason)
             assertEquals(2_000L, h.scheduler.retainedCodeBytesNow, "断った子は数えない")
             assertEquals(1L, h.scheduler.retainedCodeRefusalCount)
             assertEquals(2_000L, h.scheduler.takeRetainedCodeMaxBytes())
             // 断った子のゾンビは、数えていない命令の列を生かし続けない（数えたゾンビは、返すまで持つ）
             assertThrows<IllegalStateException> { a.rt(refused).program }
             assertThrows<IllegalStateException> { a.rt(refused).driver }
-            assertEquals(1_000L, a.rt(first).program.retainedCodeBytes)
+            assertEquals(1_000L, a.rt(first).program.heapWeight)
             // 刈り取ると返り、次の子は作れる
             a.lock.withLock { a.reapLocked(first) }
             assertEquals(1_000L, h.scheduler.retainedCodeBytesNow)
@@ -108,7 +114,7 @@ class RetainedCodeLimitTest {
             val m = h.machine()
             assertState(ProcessState.EXITED, m, h.run(m, h.heavy(1_000)))
             assertEquals(1_000L, h.scheduler.retainedCodeBytesNow)
-            assertState(ProcessState.CRASHED, m, h.run(m, h.heavy(1)))
+            assertState(ProcessState.CRASHED, m, h.run(m, h.heavy(20)))
             m.close()
         }
     }
@@ -117,13 +123,13 @@ class RetainedCodeLimitTest {
     fun `killやstopで終わったプロセスもゾンビの間は数え、刈り取り・closeで返す`() = timeout(limit) {
         Harness().use { h ->
             val m = h.machine()
-            fun spin(bytes: Long) = h.program(
-                FakeModule.builder().fuelMetered().retainedCodeBytes(bytes).export("run", VOID) { ctx, _ ->
+            fun spin(weight: Long) = h.heavy(weight) {
+                fuelMetered().export("run", VOID) { ctx, _ ->
                     while (true) ctx.step(1)
                     @Suppress("UNREACHABLE_CODE")
                     LongArray(0)
-                }.build(),
-            )
+                }
+            }
             val killed = m.spawnTest(spin(700), runDriver())
             val stopped = m.spawnTest(spin(300), runDriver())
             eventually(30_000, "2 つとも数えられない") {
@@ -145,15 +151,24 @@ class RetainedCodeLimitTest {
     }
 
     @Test
-    fun `命令の列を持たないプログラムは、勘定が埋まっていても勘定に触らずに動く`() = timeout(limit) {
+    fun `同梱のWASMは、命令の列を持っていても重さが0で、勘定が埋まっていても勘定に触らずに動く`() = timeout(limit) {
         Harness().use { h ->
             h.scheduler.hooks.retainedCodeLimit = 1
             val filler = Any()
             assertTrue(h.budget.tryAcquire(filler, 1_000))
             val m = h.machine()
-            repeat(3) { assertState(ProcessState.EXITED, m, h.run(m, h.program(FakeModule.builder().build()))) }
+            // 混んでいると、同梱のものも全体インタプリタに落ちて命令の列を持ちうる
+            val lua = requireNotNull(javaClass.getResourceAsStream("/kibicomputers/wasm/lua.wasm")) { "lua.wasm がない" }.use { it.readBytes() }
+            h.runtime.define(lua, FakeModule.builder().retainedCodeBytes(500).build())
+            val bundled = Program.load(h.runtime, lua)
+            assertEquals(500L, bundled.retainedCodeBytes)
+            assertEquals(0L, bundled.heapWeight)
+            repeat(3) { assertState(ProcessState.EXITED, m, h.run(m, bundled)) }
             assertEquals(1, h.budget.programsNow)
             assertEquals(0L, h.scheduler.retainedCodeRefusalCount)
+            // 命令の列がなくても、同梱でないものは元のバイト列の分を数える
+            assertState(ProcessState.CRASHED, m, h.run(m, h.program(FakeModule.builder().build())))
+            assertEquals(1L, h.scheduler.retainedCodeRefusalCount)
             h.budget.release(filler)
             m.close()
         }
@@ -172,7 +187,7 @@ class RetainedCodeLimitTest {
             // a の合計 1,000 に新しい 1,000 は足せない（全体は 10,000 まで空いている）
             val refused = h.run(a, h.heavy(1_000))
             assertState(ProcessState.CRASHED, a, refused)
-            assertEquals("cannot instantiate module (out of memory, interpreter code limit reached)", a.rt(refused).crashReason)
+            assertEquals("cannot instantiate module (out of memory, program memory limit reached)", a.rt(refused).crashReason)
             assertTrue(a.rt(refused).lastError!!.message!!.contains("1 台あたりの上限"), a.rt(refused).lastError.toString())
             assertEquals(1L, h.scheduler.retainedCodeRefusalCount)
             assertEquals(1L, h.budget.ownerRefusalCount)
@@ -241,7 +256,7 @@ class RetainedCodeLimitTest {
             assertEquals(bytes, h.scheduler.retainedCodeBytesNow)
             val refused = runComponent(second)
             assertState(ProcessState.CRASHED, m, refused)
-            assertEquals("cannot instantiate module (out of memory, interpreter code limit reached)", m.rt(refused).crashReason)
+            assertEquals("cannot instantiate module (out of memory, program memory limit reached)", m.rt(refused).crashReason)
             assertEquals(bytes, h.scheduler.retainedCodeBytesNow, "断った子は数えない")
             assertEquals(1L, h.scheduler.retainedCodeRefusalCount)
             assertThrows<IllegalStateException> { m.rt(refused).program }

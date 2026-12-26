@@ -3,6 +3,7 @@
 - 状態: 採用
 - Issue: #71（task）。前提: ADR 0051（VFS の中核）、0058（fd 表と標準入出力）、0070（p1 の `fd_*`）、0261（p1 の層を直接実装する）
 - 後続: #72（`poll_oneoff`）、#332（cwd と wasi-libc の `PWD`。ADR 0332）、#74（子プロセスへの preopen の渡し方）、#54（`/dev`。ADR 0054 で済んだ）、#267・#268（p2・p3 の `wasi:filesystem`）
+- 追記（#1202）: `path_open` の `TRUNC` は、`FD_WRITE` がなくても中身を空にする形に改めた。決定は [ADR 1202](1202-wasi-p1-testsuite.md)、今の決まりは `docs/syscalls/ja/wasi-p1.md` の「パス」
 - 番号は Issue 番号にそろえている
 
 ## 決めたこと（要約）

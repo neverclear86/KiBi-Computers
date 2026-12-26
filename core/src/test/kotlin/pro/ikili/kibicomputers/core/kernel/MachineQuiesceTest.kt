@@ -225,6 +225,43 @@ class MachineQuiesceTest {
         }
     }
 
+    /**
+     * `SKIP_IF_TRANSIENT` は TRANSIENT のプロセスを写しの中で殺さないので、step の途中の待機点型を生かしたまま中身を写さないことは、
+     * 台の判定で TRANSIENT が UNSAVEABLE より先に立つことだけが守る（#1274。自動保存は UNSAVEABLE の台も取り出す）
+     */
+    @Test
+    fun `stepの途中の待機点型と保存できないプロセスがいる台はTRANSIENTで、SKIP_IF_TRANSIENTの取り出しは断る`() = timeout(limit) {
+        Harness().use { h ->
+            val m = h.machine()
+            val gate = Gate(m)
+            // 台の判定はプロセスの順に見るので、UNSAVEABLE を先に作る
+            val blocking = m.spawnTest(h.program(emptyModule()), gated(gate))
+            h.tickUntilTrue { m.stateOf(blocking) == ProcessState.WAITING_EVENT }
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val stepping = TestDriver(ProcessKind.WAIT_POINT, onResume = { _, _ -> StepResult.Exit(0) }) {
+                entered.countDown()
+                release.await()
+                StepResult.Wait(listOf(gate.key))
+            }
+            val pid = m.spawnTest(h.program(emptyModule()), stepping)
+            h.releaseOnClose { release.countDown() }
+            h.tickUntilTrue("step が始まらない") { entered.count == 0L }
+            assertEquals(SaveReadiness.TRANSIENT, m.saveReadiness())
+            assertSame(CaptureAttempt.Transient, m.captureCopyAttempt(CapturePolicy.SKIP_IF_TRANSIENT))
+            // init が保存できない台でも、待てば写せる断りが先（init の Declined にしない）
+            m.lock.withLockValue { m.kernel.initPid = blocking }
+            assertSame(CaptureAttempt.Transient, m.captureCopyAttempt(CapturePolicy.SKIP_IF_TRANSIENT))
+            m.lock.withLockValue { m.kernel.initPid = 0 }
+            assertTrue(stepping.modes.isEmpty(), "中身を取らない")
+            release.countDown()
+            // step が終われば、UNSAVEABLE のプロセスだけを落として写せる
+            h.tickUntilTrue { m.stateOf(pid) == ProcessState.WAITING_EVENT }
+            assertEquals(listOf(blocking), m.captureCopy(CapturePolicy.SKIP_IF_TRANSIENT)!!.killedPids)
+            m.stop()
+        }
+    }
+
     @Test
     fun `待機点にいないブロッキング型はUNSAVEABLEで、自動保存の写しでも殺す`() = timeout(limit) {
         Harness().use { h ->

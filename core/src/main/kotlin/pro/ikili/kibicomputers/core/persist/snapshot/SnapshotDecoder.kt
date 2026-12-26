@@ -5,6 +5,7 @@ import pro.ikili.kibicomputers.core.persist.MachineSnapshot
 import pro.ikili.kibicomputers.core.persist.SnapshotFormatException
 import pro.ikili.kibicomputers.core.persist.SnapshotLimitException
 import pro.ikili.kibicomputers.core.persist.SnapshotSection
+import pro.ikili.kibicomputers.core.persist.SnapshotVersionException
 import pro.ikili.kibicomputers.core.persist.StoredSnapshot
 
 /**
@@ -45,7 +46,13 @@ internal object SnapshotDecoder {
                 throw SnapshotFormatException("基準 ${stored.machineId}/${stored.generation} が DELTA_BASE 節 $deltaBase と合わない")
             }
             if (stored.deltaBase != null) throw SnapshotFormatException("基準が差分の世代")
-            if (stored.requiresColdBoot) throw SnapshotFormatException("基準が冷えた起動の写し")
+            if (stored.requiresColdBoot) {
+                // 理由の値・節の版を知らないだけなら、壊れているとは言わない（#1284）
+                if (stored.coldBootReason == null && !stored.isKilledSectionBroken) {
+                    throw SnapshotVersionException("基準の KILLED 節を解釈できない（理由 ${stored.coldBootCode}）")
+                }
+                throw SnapshotFormatException("基準が冷えた起動の写し")
+            }
             p1Layers(stored, ChunkReadBudget.forPages(maxMemoryPages))
         } else {
             null
@@ -54,7 +61,7 @@ internal object SnapshotDecoder {
         if (kernelSections.size != 1) throw SnapshotFormatException("KERNEL 節が ${kernelSections.size} 個")
         val kernelSection = kernelSections.single()
         if (kernelSection.version != SnapshotSection.KERNEL_VERSION) {
-            throw SnapshotFormatException("KERNEL 節の版 ${kernelSection.version}")
+            throw SnapshotVersionException("KERNEL 節の版 ${kernelSection.version}")
         }
         val kernel = KernelSectionCodec.read(kernelSection.payloadUnsafe(), KernelLimits(maxProcesses))
 
@@ -99,7 +106,7 @@ internal object SnapshotDecoder {
         val tmpfs = HashMap<Int, DecodedTmpfs>()
         for (section in snapshot.sections) {
             if (section.kind != SnapshotSection.TMPFS) continue
-            if (section.version != SnapshotSection.TMPFS_VERSION) throw SnapshotFormatException("TMPFS 節の版 ${section.version}")
+            if (section.version != SnapshotSection.TMPFS_VERSION) throw SnapshotVersionException("TMPFS 節の版 ${section.version}")
             val decoded = TmpfsSectionCodec.read(section.payloadUnsafe())
             if (tmpfs.put(decoded.mountId, decoded) != null) throw SnapshotFormatException("マウント ${decoded.mountId} の TMPFS 節が重なる")
         }
@@ -127,7 +134,7 @@ internal object SnapshotDecoder {
                 throw SnapshotLimitException("PROCESS_ABI 節が今の上限 $limit 個より多い")
             }
             if (section.version != SnapshotSection.PROCESS_ABI_VERSION) {
-                throw SnapshotFormatException("PROCESS_ABI 節の版 ${section.version}")
+                throw SnapshotVersionException("PROCESS_ABI 節の版 ${section.version}")
             }
             val input = SnapshotReader(section.payloadUnsafe())
             input.i32()
@@ -141,7 +148,7 @@ internal object SnapshotDecoder {
     /** `PROCESS_ABI` 節を読む（pid・層・p1 の層なら中身） */
     private fun readAbiSection(section: SnapshotSection, budget: ChunkReadBudget): Triple<Int, Int, DecodedP1Process?> {
         if (section.version != SnapshotSection.PROCESS_ABI_VERSION) {
-            throw SnapshotFormatException("PROCESS_ABI 節の版 ${section.version}")
+            throw SnapshotVersionException("PROCESS_ABI 節の版 ${section.version}")
         }
         val input = SnapshotReader(section.payloadUnsafe())
         val pid = input.i32()

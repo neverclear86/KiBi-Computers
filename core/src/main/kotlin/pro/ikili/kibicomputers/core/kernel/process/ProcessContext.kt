@@ -23,6 +23,8 @@ import pro.ikili.kibicomputers.core.kernel.vfs.Vfs
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
+import pro.ikili.kibicomputers.core.runtime.HostCost
+import pro.ikili.kibicomputers.core.runtime.HostWork
 import pro.ikili.kibicomputers.core.runtime.WasmHostFunction
 import pro.ikili.kibicomputers.core.runtime.WasmInstance
 import pro.ikili.kibicomputers.core.runtime.WasmLinkException
@@ -309,9 +311,15 @@ internal interface ProcessContext {
     /**
      * ABI 層のホスト関数を包む。ABI 層はホスト関数をすべてこれで作る。包みは入口で停止の印を確かめ（[ProcessKilledException]）、
      * 渡された instance を照合する（作っている途中なら仮の holder にする／同じか確かめる。そうでなければ [fuelHolder] と同じか確かめる。
-     * 違えばマシンを `CRASHED`）。その後 [f] を呼ぶ
+     * 違えばマシンを `CRASHED`）。その後 [f] を呼ぶ。
+     *
+     * 燃料（#1268）: 宣言した費用 [cost]（基本料金を含む）と、[f] が [hostWork] に足した量を、出口で 1 回だけ払う（例外で抜けるときも）。
+     * 戻り値は [cost] を持つ（[pro.ikili.kibicomputers.core.runtime.CostedHostFunction]）
      */
-    fun hostFunction(f: KernelHostFunction): WasmHostFunction
+    fun hostFunction(cost: HostCost, f: KernelHostFunction): WasmHostFunction
+
+    /** 今のホスト関数の仕事の燃料。本体は、ループと確保の前に頼まれた量を足すだけにする（払うのは [hostFunction] の出口。#1268） */
+    val hostWork: HostWork
 
     /**
      * start・resume かホスト関数の中で、コアインスタンスを1つ作る。[configurer] でホスト import を登録させ
@@ -388,7 +396,10 @@ internal interface ProcessContext {
     @Throws(WasmMemoryAccessException::class)
     fun commitMemory(memory: WasmMemory, address: Int, length: Int, keepBytes: Long): Boolean
 
-    /** システムコールの費用を今の holder の手持ちから引く（ADR 0028）。燃料を計測しないプロセスでは何もしない */
+    /**
+     * 費用を今の holder の手持ちからその場で引く（ADR 0028）。燃料を計測しないプロセスでは何もしない。
+     * ホスト関数の本体の仕事は、これでなく [hostWork] に足す（#1268）。lift・lower の分も同じ（#1371）。これを使うのは `mount` だけ
+     */
     fun chargeFuel(amount: Long)
 
     /**
@@ -491,8 +502,9 @@ internal interface ProcessContext {
 
     /**
      * [invokeDevice] と同じ呼び出しを待たずに積み、`pending-call` の fd（読む権利だけ。終わると `READABLE`）を返す（WIT の `start`）。
-     * 出した順に実行する。燃料を払う。1プロセス [pro.ikili.kibicomputers.core.device.DeviceLimits.MAX_PENDING_CALLS] 個までで、
-     * 超えたら `FsException(AGAIN)`。ハンドル表が満杯なら `FsException(MFILE)`。カーネルロックを持たずに呼ぶ
+     * 出した順に実行する。燃料を払う。1プロセス [pro.ikili.kibicomputers.core.device.DeviceLimits.MAX_PENDING_CALLS] 個、1 台の合計で
+     * [pro.ikili.kibicomputers.core.device.DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE] 個（#1396）までで、どちらも超えたら `FsException(AGAIN)`。
+     * ハンドル表が満杯なら `FsException(MFILE)`。カーネルロックを持たずに呼ぶ
      */
     @Throws(FsException::class)
     fun startDeviceCall(address: String, method: String, args: List<DeviceValue>): Int
@@ -634,7 +646,7 @@ internal interface ProcessContext {
 
     /**
      * [startDeviceCall] と同じだが、`pending-call` のハンドルを [place] に置いてその番号を返す。
-     * 上限 `MAX_PENDING_CALLS` は fd 表と p2 のハンドルを合わせて数える
+     * 上限 `MAX_PENDING_CALLS` は fd 表と p2 のハンドルを合わせて数える（1 台の合計の上限も [startDeviceCall] と同じ）
      */
     @Throws(FsException::class)
     fun startDeviceCall(device: HandleEntry, method: String, args: List<DeviceValue>, place: HandlePlacement): Int
@@ -681,6 +693,8 @@ internal abstract class KernelLinkEnv(val ctx: ProcessContext) : LinkEnv {
     val suspend: ComponentSuspend = ComponentSuspend(ctx)
 
     override fun onRewound() = suspend.onArrived()
+
+    override fun addWork(fuel: Long) = ctx.hostWork.add(fuel)
 }
 
 /** 作っている途中の記録（実行時だけ。[ProcessRuntime.loading]） */

@@ -11,6 +11,8 @@ import pro.ikili.kibicomputers.api.device.DeviceContext
 import pro.ikili.kibicomputers.api.device.DeviceException
 import pro.ikili.kibicomputers.api.device.DeviceMethods
 import pro.ikili.kibicomputers.api.device.DeviceValue
+import pro.ikili.kibicomputers.core.device.DeviceLimits
+import pro.ikili.kibicomputers.core.device.PendingDeviceCall
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSource
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSpec
 import pro.ikili.kibicomputers.core.kernel.io.ByteStream
@@ -250,6 +252,14 @@ class LuaKibiApiTest {
         fun waitFor(line: String) = waitUntil("「$line」が出ない: $text（${m.stateOf(pid)}）") { text.contains(line) }
 
         /**
+         * Lua がイベントを待つ待機点に入るまで進める。キューは pullEvent が開いた後でなければ受け取れないので、その後に起こすことを
+         * 接続などで作る前に呼ぶ。決まった回数の tick では、重いマシンで Lua がまだ pullEvent に着いていないことがある（#1376）
+         */
+        fun waitUntilPulling() = waitUntil("イベントを待たない: $text（${m.stateOf(pid)}）") {
+            m.stateOf(pid) == ProcessState.WAITING_EVENT && m.isAtWaitPoint
+        }
+
+        /**
          * [finish] と同じだが、ホスト呼び出しが列にある間は、燃料が尽きて待つプロセスがいるときだけ tick を進める
          * （tick の中で列の呼び出しが実行されるので、Lua の速さと tick の間隔によらず、終わるまで列に残す）
          */
@@ -443,8 +453,7 @@ class LuaKibiApiTest {
         ).use { r ->
             r.waitFor("wrapped\n")
             r.m.devices.detach(ADDRESS)
-            // キューは pullEvent が開いた後でなければ受け取れないので、待ちに入るまで少し進めてからつなぐ
-            repeat(20) { r.h.scheduler.tick(); Thread.sleep(2) }
+            r.waitUntilPulling()
             r.m.devices.attach(ADDRESS, TestDev("test:other").let { other -> OtherKind(other) })
             val out = r.finish()
             val lines = out.lines()
@@ -473,7 +482,7 @@ class LuaKibiApiTest {
             """.trimIndent(),
         ).use { r ->
             r.waitFor("ready\n")
-            repeat(20) { r.h.scheduler.tick(); Thread.sleep(2) }
+            r.waitUntilPulling()
             r.m.devices.attach(OTHER, TestDev())
             r.waitUntil("接続のイベントが届かない") { r.drain().contains("peripheral\t$OTHER\n") }
             r.m.devices.detach(OTHER)
@@ -1059,8 +1068,10 @@ class LuaKibiApiTest {
         }
     }
 
-    @Test
-    fun `startがagainを返したら、コルーチンの中でもinvokeでその場で待つ`() = timeout(limit) {
+    /** 表は空のまま、カーネルの上限に当てる。[perMachine] なら 1 台の合計（ほかのプロセスが積んだ分。#1396）、そうでなければ 1 プロセス 16 個 */
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun `startがagainを返したら、コルーチンの中でもinvokeでその場で待つ`(perMachine: Boolean) = timeout(limit) {
         Run(
             """
             local p = peripheral.wrap("$ADDRESS")
@@ -1069,9 +1080,12 @@ class LuaKibiApiTest {
             print(coroutine.status(co))
             """.trimIndent(),
         ).use { r ->
-            // 表は空のまま、カーネルの上限（1 プロセス 16 個）に当てる
             r.m.lock.withLockValue {
-                repeat(16) { r.m.openPendingDeviceCallLocked(r.pid, pro.ikili.kibicomputers.core.device.PendingDeviceCall.State.Running) }
+                if (perMachine) {
+                    repeat(DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE) { r.m.kernel.objects.add(PendingDeviceCall(PendingDeviceCall.State.Running)) }
+                } else {
+                    repeat(DeviceLimits.MAX_PENDING_CALLS) { r.m.openPendingDeviceCallLocked(r.pid, PendingDeviceCall.State.Running) }
+                }
             }
             assertEquals("true\t5\t6\ndead\n", r.finish())
             assertEquals(2, r.dev.mainCalls.get())

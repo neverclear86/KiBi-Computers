@@ -94,11 +94,15 @@ public enum class ComputerError {
  * @property tier ケースのティア
  * @param events マシンからの通知（状態、コンソールの出力、起動の失敗、再起動）をそのまま受け取る相手。
  *   ケース自身の処理（CRASHED・起動の失敗でエラーにする、ゲストが止めたら外す）の後に呼ぶ。`null` なら渡さない（再起動の求めは、既定どおり前回の設定で起動し直す）
+ * @param newRunStarting 前の走りを捨てて、新しい走りを始める直前に呼ぶ（#1284。[pro.ikili.kibicomputers.core.persist.MachineResidence.discardPreviousRun] が、保存した世代を消す仕事を入れる）。呼ぶのは、
+ *   電源を入れてマシンを作った後（[turnOn]）、ゲストの再起動で起動し直す前、前の世代を全部捨てると決めた冷えた起動の前だけ。
+ *   混雑・RAM・I/O・版の違いなど、ほかの理由の冷えた起動では呼ばない（前の世代に戻れるように残す）
  */
 @ApiStatus.Internal
 public class ComputerCase<K : Any> @JvmOverloads constructor(
     public val tier: CaseTier,
     private val events: MachineHost? = null,
+    private val newRunStarting: Runnable? = null,
     private val poweredOnChanged: Runnable? = null,
 ) {
     private val slot = MachineSlot<K>()
@@ -163,6 +167,7 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
         }
 
         override fun onRebootRequested(machine: Machine) {
+            if (machine === slot.machine) newRunStarting?.run()
             val e = events
             if (e != null) e.onRebootRequested(machine) else super.onRebootRequested(machine)
         }
@@ -215,7 +220,10 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
     ): ComputerStatus {
         if (status == ComputerStatus.RUNNING) return status
         isRestorePending = false
-        if (load(manager, key, parts, hasPower, config, environment) != null) setPoweredOn(true)
+        if (load(manager, key, parts, hasPower, config, environment) != null) {
+            setPoweredOn(true)
+            newRunStarting?.run()
+        }
         return status
     }
 
@@ -311,7 +319,7 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
      * [Machine.coldBootAfterRestore] を呼ぶ。[source] がない（ID がない・新しい ID）か、受け付けられなければ、
      * マシンの復元の経路は通さずに（`quiesce` も取らない）、[onReady] → [bootConfig] での起動 → `finished`
      * （[RestoreOutcome.COLD_BOOT]。理由は [coldStartCause]、受け付けられなければ [ColdBootCause.RESTORE_FAILED]）の順に、
-     * この関数の中から同期で進める（#1221、ADR 1188 の S04×E21）。マシンを作れなければ（部品・電力・管理・作る処理が投げた）
+     * この関数の中から同期で進める（#1221、状態表の S04×E21）。マシンを作れなければ（部品・電力・管理・作る処理が投げた）
      * `finished` は呼ばない。
      *
      * [onReady] が投げても（接続層の不具合）、後の手順（回し直し・冷えた起動・同期の起動・`finished`）は必ず走らせる（#677）。
@@ -357,7 +365,10 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
                 if (m === slot.machine) {
                     when (outcome) {
                         RestoreOutcome.RESTORED -> steps.attempt { m.redispatchRestoredDeviceCalls() }
-                        RestoreOutcome.COLD_BOOT -> steps.attempt { m.coldBootAfterRestore() }
+                        RestoreOutcome.COLD_BOOT -> {
+                            if (m.coldBootDiscardsSaves) steps.attempt { newRunStarting?.run() }
+                            steps.attempt { m.coldBootAfterRestore() }
+                        }
                         RestoreOutcome.CANCELLED -> {}
                     }
                 }
@@ -370,6 +381,7 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
             source == null -> coldStartCause
             else -> {
                 beforeRestoreRequest?.invoke(machine)
+                source.store.prepareRestore(source.id)
                 // 受け付けられなかった（スケジューラが閉じたときなど）なら RESTORE_FAILED
                 if (machine.restore(RestoreRequest(source, bootConfig, listener))) null else ColdBootCause.RESTORE_FAILED
             }
@@ -473,7 +485,7 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
 
     /**
      * マシンの写しを取る（[MachineSlot.capture]）。マシンがない・CRASHED の台（#698）なら `null`。
-     * 写す前と後に [settleStoppedMachine] を呼ぶのは呼び手（接続層のアンロード・停止の経路）
+     * 写す前と後に [settleStoppedMachine] を呼ぶのは呼び手（`MachineResidences` のアンロード・降格・停止の経路）
      */
     @JvmOverloads
     public fun capture(
@@ -620,6 +632,12 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
     override fun toString(): String = "ComputerCase($tier, $status${error?.let { ", $it" } ?: ""})"
 
     public companion object {
+        /**
+         * 復元が、前の保存の書き込みの終わりを長く待っているときに画面へ書く1行（#1351）。電源を切ると保存した状態を捨てるので、
+         * 切らないように書く。最も狭い画面（50 桁）で折り返さない長さにする
+         */
+        public const val WAITING_FOR_SAVE_NOTICE: String = "kibi: waiting for a save to finish; keep power on"
+
         /**
          * [ComputerError.MISSING_PARTS] で、マシンを作れずに画面へ書く1行（#1197。カーネルの文言と同じ英語）。
          * マシンがあれば、カーネルが書く。足りない部品がなければ空の文字列

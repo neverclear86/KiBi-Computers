@@ -15,7 +15,7 @@ import pro.ikili.kibicomputers.core.persist.MachineIdentity
 import pro.ikili.kibicomputers.core.persist.MachineSnapshotSource
 import pro.ikili.kibicomputers.core.runtime.StateCaptureMode
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceState
-import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -113,7 +113,7 @@ internal class SavedStateComparison(private val coverage: StateCoverage? = null)
         val saved = written[identity] ?: fail("世代 $identity の元の表がない")
         val hooks = h.scheduler.hooks
         check(hooks.beforeRestoreInstall == null && hooks.duringRestoreInstall == null && hooks.afterRestoreAdopt == null) { "フックがもう使われている" }
-        val parts = Collections.synchronizedMap(LinkedHashMap<String, StateNode>())
+        val parts = ConcurrentHashMap<String, StateNode>()
         val installs = AtomicInteger()
         val problem = AtomicReference<Throwable>()
         val startNanos = AtomicLong()

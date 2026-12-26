@@ -45,8 +45,8 @@ import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
@@ -61,11 +61,14 @@ class RestoreVersionTest {
     @TempDir
     lateinit var dir: Path
 
+    /** スケジューラと保存の置き場で共有する、モジュールの置き場（#1285） */
+    private val modules = MemoryModuleStore()
+
     private val limit = Duration.ofSeconds(120)
     private val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
 
     private fun store(version: String): MachineSaveStore =
-        MachineSaveStore(Files.createDirectories(dir.resolve("saves")), MachineIdIndex(), version)
+        MachineSaveStore(Files.createDirectories(dir.resolve("saves")), MachineIdIndex(), version, modules = modules)
 
     private fun resource(name: String): ByteArray =
         requireNotNull(javaClass.getResourceAsStream("/kibicomputers/wasm/$name")) { "$name がリソースにない" }.use { it.readBytes() }
@@ -73,7 +76,7 @@ class RestoreVersionTest {
     private fun bootConfig(): BootConfig = BootConfig.builder().addBootDisk("none").build()
 
     private class Finished {
-        val outcomes: MutableList<Pair<RestoreOutcome, ColdBootCause?>> = Collections.synchronizedList(ArrayList())
+        val outcomes: MutableList<Pair<RestoreOutcome, ColdBootCause?>> = CopyOnWriteArrayList()
         val listener = RestoreListener { _, outcome, cause -> outcomes += outcome to cause }
     }
 
@@ -181,7 +184,6 @@ class RestoreVersionTest {
 
     @Test
     fun `MODのバージョンが違えばMOD_VERSIONで冷えた起動にし、モジュールの読み込みを頼まない`() = timeout(limit) {
-        val modules = MemoryModuleStore()
         Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             openFreshRoot(h)
             val identity = savePrompt(h, store("old"))
@@ -209,7 +211,7 @@ class RestoreVersionTest {
         val old = store("old")
         val identity = old.write(old.assignNewId(owner)!!, owner, fake(coldBoot = ColdBootReason.INIT_KILLED)).identity
         assertTrue(old.readGeneration(identity.id, identity.generation).snapshot.requiresColdBoot)
-        Harness().use { h ->
+        Harness(moduleStore = modules).use { h ->
             val finished = Finished()
             val m = restore(h, store("new"), identity, finished)
             assertColdBoot(m, finished, ColdBootCause.MOD_VERSION)
@@ -231,7 +233,7 @@ class RestoreVersionTest {
         Files.write(file, Files.readAllBytes(file) + byteArrayOf(0x00))
         assertEquals("old", old.readGenerationModVersion(identity.id, identity.generation))
         assertThrows(IOException::class.java) { old.readGeneration(identity.id, identity.generation) }
-        Harness().use { h ->
+        Harness(moduleStore = modules).use { h ->
             val finished = Finished()
             val m = restore(h, store("new"), identity, finished)
             assertColdBoot(m, finished, ColdBootCause.MOD_VERSION)
@@ -254,7 +256,7 @@ class RestoreVersionTest {
             // MOD のバージョンの途中（長さの u16 の後の1バイト目）で切る
             "外枠の途中で切れた" to { b -> b.copyOf(4 + 2 + 2 + 1) },
         )
-        Harness().use { h ->
+        Harness(moduleStore = modules).use { h ->
             for ((name, corrupt) in corruptions) {
                 val identity = old.write(old.assignNewId(owner)!!, owner, fake()).identity
                 val file = old.generationFile(identity.id, identity.generation)
@@ -281,7 +283,7 @@ class RestoreVersionTest {
         val written = s.readGeneration(delta.identity.id, delta.identity.generation).snapshot
         assertEquals("new", written.modVersion)
         assertEquals(base, written.deltaBase)
-        Harness().use { h ->
+        Harness(moduleStore = modules).use { h ->
             val finished = Finished()
             val m = restore(h, s, delta.identity, finished)
             assertColdBoot(m, finished, ColdBootCause.MOD_VERSION)
@@ -291,7 +293,6 @@ class RestoreVersionTest {
 
     @Test
     fun `変換器の版が違うモジュールは読み込まず、使う終わっていないプロセスがあればMODULE_MISMATCH`() = timeout(limit) {
-        val modules = MemoryModuleStore()
         val s = store("test")
         Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             openFreshRoot(h)
@@ -312,7 +313,6 @@ class RestoreVersionTest {
 
     @Test
     fun `変換器の版が違うモジュールを終わったプロセスだけが参照するなら、読み込まずに戻す`() = timeout(limit) {
-        val modules = MemoryModuleStore()
         val s = store("test")
         Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             openFreshRoot(h)
@@ -333,11 +333,14 @@ class RestoreVersionTest {
                 h.scheduler.tick()
                 m.stateOf(other).isTerminal && m.isAtWaitPoint
             }
-            val dead = captureCopy(m).toSource().build(UUID.randomUUID(), 1, "test")
+            val deadSource = captureCopy(m).toSource()
+            val dead = deadSource.build(UUID.randomUUID(), 1, "test")
             assertTrue(dead.sections.none { it.kind == SnapshotSection.PROCESS_ABI && pidOf(it) == other }, "終わったプロセスの節は書かない")
             // 終わったプロセスの節（変換器の版だけ違う）を足して書く
             val sections = dead.sections + withInstrumentationVersion(otherSection, Instrumentation.VERSION + 1)
             val identity = s.write(s.assignNewId(owner)!!, owner, sectionsSource(sections)).identity
+            // [sectionsSource] は節だけを書くので、写しが指すモジュール（init の分）は別に置く
+            for (module in deadSource.modules) modules.put(module.sha256, module.bytes)
             m.close()
 
             // other のモジュールを置き場から消しても読みに行かない（読みに行けば MODULE_MISSING を覚えるが、使わないので結果は同じ。

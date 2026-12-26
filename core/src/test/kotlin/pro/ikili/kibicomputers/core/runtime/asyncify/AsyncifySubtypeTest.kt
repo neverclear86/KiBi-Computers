@@ -5,11 +5,7 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
-import pro.ikili.kibicomputers.core.runtime.WasmAsyncStack
-import pro.ikili.kibicomputers.core.runtime.WasmAsyncState
-import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
-import pro.ikili.kibicomputers.core.runtime.WasmValueType
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.runtime.endive.interpretedFunctions
 import pro.ikili.kibicomputers.core.runtime.endive.isCompiled
@@ -21,16 +17,6 @@ import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
  * 止まりうる関数が、型の違う（上位の型の）間接呼び出しから呼ばれても、呼んだ側を書き換えて巻き戻せること
  */
 class AsyncifySubtypeTest {
-    private class Stack : WasmAsyncStack {
-        val values = ArrayList<Long>()
-
-        override fun push(value: Long) {
-            values += value
-        }
-
-        override fun pop(): Long = values.removeAt(values.size - 1)
-    }
-
     /**
      * 変換した [wasm] を、本番の既定のランタイムコンパイラ（`call_indirect` は `Compiler.compileCallIndirect` の照合）と、
      * インタプリタ（`call_indirect` は別の実装）の両方で動かし（[runWithWait]）、どちらも [expected] になること
@@ -54,29 +40,14 @@ class AsyncifySubtypeTest {
             assertTrue(isCompiled(module), "コンパイルできずにインタプリタに回った")
             assertEquals(emptySet<Int>(), interpretedFunctions(module))
         }
-        val stack = Stack()
+        val stack = SaveStack(acceptRefs = false)
         var unwound = false
         val config = WasmInstanceConfig.builder()
-            .hostFunction("w", "wait", WasmFunctionType.of(emptyList(), listOf(WasmValueType.I32))) { instance, _ ->
-                if (unwound && instance.asyncState == WasmAsyncState.NORMAL) {
-                    longArrayOf(41)
-                } else if (instance.asyncState == WasmAsyncState.REWINDING) {
-                    assertTrue(stack.values.isEmpty())
-                    instance.asyncState = WasmAsyncState.NORMAL
-                    longArrayOf(41)
-                } else {
-                    unwound = true
-                    instance.asyncState = WasmAsyncState.UNWINDING
-                    longArrayOf(0)
-                }
-            }
+            .waitImport(stack, unwind = { !unwound.also { unwound = true } }) { 41 }
             .asyncStack(stack)
             .build()
         return module.instantiate(config).use { instance ->
-            instance.call("run")
-            assertEquals(WasmAsyncState.UNWINDING, instance.asyncState)
-            instance.asyncState = WasmAsyncState.REWINDING
-            instance.call("run")[0].also { assertTrue(stack.values.isEmpty()) }
+            instance.callRewinding("run")[0].also { assertTrue(unwound && stack.isEmpty) }
         }
     }
 

@@ -8,8 +8,6 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.runtime.Instrumentation
-import pro.ikili.kibicomputers.core.runtime.WasmAsyncStack
-import pro.ikili.kibicomputers.core.runtime.WasmAsyncState
 import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
@@ -112,27 +110,6 @@ class ConstExprInstrumentationTest {
     private fun contains(haystack: ByteArray, needle: ByteArray): Boolean =
         (0..haystack.size - needle.size).any { i -> needle.indices.all { haystack[i + it] == needle[it] } }
 
-    private class Stack : WasmAsyncStack {
-        val values = ArrayList<Long>()
-
-        /** 巻き戻しで退避した参照（#1059） */
-        val refs = ArrayList<Any>()
-
-        override fun push(value: Long) {
-            values += value
-        }
-
-        override fun pop(): Long = values.removeAt(values.size - 1)
-
-        override fun pushRef(value: Any) {
-            refs += value
-        }
-
-        override fun popRef(): Any = refs.removeAt(refs.size - 1)
-
-        override fun refRoots(): Array<Any?> = refs.toTypedArray()
-    }
-
     /**
      * 変換したモジュールの `run` を、`w.wait` で毎回巻き戻して巻き直しながら最後まで動かし、`run` と `lanes` の結果を返す。
      * `w.wait` は 1, 2, … を返す。[sharedFuel] なら共有の燃料で動かす
@@ -140,26 +117,13 @@ class ConstExprInstrumentationTest {
     private fun drive(module: WasmModule, sharedFuel: Boolean = false): Pair<Long, Long> {
         var next = 0L
         var unwinds = 0
-        val stack = Stack()
+        val stack = SaveStack()
         val builder = WasmInstanceConfig.builder()
-            .hostFunction("w", "wait", WasmFunctionType.of(emptyList(), listOf(WasmValueType.I32))) { instance, _ ->
-                if (instance.asyncState == WasmAsyncState.REWINDING) {
-                    instance.asyncState = WasmAsyncState.NORMAL
-                    longArrayOf(++next)
-                } else {
-                    unwinds++
-                    instance.asyncState = WasmAsyncState.UNWINDING
-                    longArrayOf(0)
-                }
-            }
+            .waitImport(stack, unwind = { unwinds++; true }) { ++next }
             .asyncStack(stack)
         if (sharedFuel) builder.sharedFuel(WasmSharedFuel(1L shl 40)) else if (module.isFuelMetered) builder.fuel(1L shl 40, null)
         return module.instantiate(builder.build()).use { instance ->
-            var result = instance.call("run")
-            while (instance.asyncState == WasmAsyncState.UNWINDING) {
-                instance.asyncState = WasmAsyncState.REWINDING
-                result = instance.call("run")
-            }
+            val result = instance.callRewinding("run")
             assertEquals(2, unwinds, "巻き戻していない")
             assertTrue(stack.values.isEmpty())
             result.single() to instance.call("lanes").single()
@@ -171,7 +135,7 @@ class ConstExprInstrumentationTest {
         var next = 0L
         val builder = WasmInstanceConfig.builder()
             .hostFunction("w", "wait", WasmFunctionType.of(emptyList(), listOf(WasmValueType.I32))) { _, _ -> longArrayOf(++next) }
-            .asyncStack(Stack())
+            .asyncStack(SaveStack())
         if (sharedFuel) builder.sharedFuel(WasmSharedFuel(1L shl 40)) else if (module.isFuelMetered) builder.fuel(1L shl 40, null)
         return module.instantiate(builder.build()).use { it.call("run").single() to it.call("lanes").single() }
     }
@@ -557,7 +521,7 @@ class ConstExprInstrumentationTest {
         assertTrue(p.module.isAsyncified)
         assertTrue(p.module.isFuelMetered)
         // ref.i31 の 5 + array.new_fixed の長さ 2
-        p.module.instantiate(WasmInstanceConfig.builder().fuel(1L shl 40, null).asyncStack(Stack()).build()).use {
+        p.module.instantiate(WasmInstanceConfig.builder().fuel(1L shl 40, null).asyncStack(SaveStack()).build()).use {
             assertEquals(7L, it.call("f").single())
         }
         // 計測も変換もしない、製品の EndiveRuntime（コンパイルあり）の読み込み（simdFunctions が struct・array の型で落ちない）

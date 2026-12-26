@@ -29,7 +29,7 @@ import pro.ikili.kibicomputers.neoforge.registry.KiBiBlocks
  *   tick が重くなりすぎない、カーネルのスレッドが台数に比例して増えない、を確かめる。Lua の REPL と標準 OS のシェルの両方で1回ずつ動かす（#476）。
  *   標準 OS の試験では最後にまとめてアンロードし、ケースのあるチャンクが全部アンロードされることも確かめる（#540）
  * - 測定用: `runLoadTestServer -PloadTestCounts=100,500,1000` で動く。台数ごとに MSPT・スレッド数・ヒープ使用量をログに書く。
- *   OS は `-PloadTestOs=lua|standard|standard-p2|standard-gc`（[LoadOs]。既定は Lua の REPL。`standard-p2`（#821）と `standard-gc`（#1063）は測定用だけ）。
+ *   OS は `-PloadTestOs=lua|standard|standard-p2`（[LoadOs]。既定は Lua の REPL。`standard-p2`（#821）は測定用だけ）。
  *   テンプレートを名前空間 [MEASURE_NAMESPACE] のもの（`src/dev/resources`。jar には入らない）にして、
  *   測定用の起動（その名前空間だけを有効にする）でほかの GameTest が混ざらないようにする
  */
@@ -92,11 +92,12 @@ object LoadGameTests {
         2 * (ServerMachines.schedulerConfig ?: SchedulerConfig.DEFAULT).maxConcurrentMachines + CI_MAX_IDLE_KERNEL_THREADS
 
     /**
-     * 起動（上限 15,000 tick）と出力を待つ間（上限 10,000 tick）、ほかの段階を足しても収まる長さ。
+     * 起動（上限 15,000 tick）と出力を待つ間（上限 10,000 tick）、1 台に複数の計算の測る区間を延ばす間（上限 10,000 tick。#1376）、
+     * ほかの段階を足しても収まる長さ。
      * 書き込みの終わりの待ちを tick で数えるようにした分（1 つの段階で多くて 6,000 tick。待つ段階は多くて AUTOSAVE と UNLOAD の 2 つなので 12,000 tick。#854）と、
      * UNLOAD の測る区間の後にアンロードの列を流す上限（[LoadRun.UNLOAD_DRAIN_TIMEOUT_TICKS] の 2,000 tick。#872）を足してある
      */
-    private const val CI_TIMEOUT_TICKS = 44_000
+    private const val CI_TIMEOUT_TICKS = 54_000
     private const val MEASURE_TIMEOUT_TICKS = 200_000
 
     /** 実際のサーバーの1 tick（20 TPS） */
@@ -211,7 +212,8 @@ object LoadGameTests {
             helper.assertTrue(compute.fuel!!.consumed > 0 && compute.fuel.permits > 0, "the computing machines should use fuel: ${compute.fuel}")
             // 1台に計算するプロセスが複数（#740）: 標準 OS のシェルだけで動かす。同じ台の中でスライスごとに譲り合う。
             // 「譲った」（fuelYields）は、tick をそろえない CI ではプロセスが1本の台でも増える（手持ちを渡した tick が進んだので許可を回した分）ので、
-            // 譲り合いの検査にならない。測りはじめにあった計算するシェルが1本残らず、測った区間にスライスを受け取ったか（飢えていないか）で見る
+            // 譲り合いの検査にならない。測りはじめにあった計算するシェルが1本残らず、測った区間にスライスを受け取ったか（飢えていないか）で見る。
+            // 測る区間は、全部が受け取るか、飢えていると数えた値で分かるまで延びる（LoadRun.awaitsFirstGrants。#1376）
             val multi = report.phaseOrNull(LoadPhase.COMPUTE_MULTI)
             if (os.backgroundCommand != null) {
                 helper.assertTrue(multi != null, "the multi-process phase should run with ${os.id}")
@@ -285,7 +287,6 @@ object LoadGameTests {
             hostCallMicros = LoadSettings.intProperty(LoadSettings.HOST_CALL_MICROS_PROPERTY).toLong().takeIf { it > 0 }
                 ?: LoadSettings.DEFAULT_HOST_CALL_MICROS,
             hostCallParallel = LoadSettings.intProperty(LoadSettings.HOST_CALL_PARALLEL_PROPERTY).coerceAtLeast(1),
-            gc = if (os == LoadOs.STANDARD_GC) GcLoadSettings.fromProperties(count) else null,
         )
         LoadRun(helper, settings) { report -> LOGGER.info("Load test ({} computers, {})\n{}", count, os.id, report.toMarkdown()) }.start()
     }

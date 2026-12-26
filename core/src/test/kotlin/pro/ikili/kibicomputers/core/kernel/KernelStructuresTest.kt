@@ -12,7 +12,9 @@ import pro.ikili.kibicomputers.core.kernel.io.ReadResult
 import pro.ikili.kibicomputers.core.kernel.io.WriteResult
 import pro.ikili.kibicomputers.core.kernel.obj.HandleEntry
 import pro.ikili.kibicomputers.core.kernel.obj.HandleTable
+import pro.ikili.kibicomputers.core.kernel.obj.HostFootprint
 import pro.ikili.kibicomputers.core.kernel.obj.KernelObject
+import pro.ikili.kibicomputers.core.kernel.obj.ObjectQuota
 import pro.ikili.kibicomputers.core.kernel.obj.ObjectTable
 import pro.ikili.kibicomputers.core.kernel.process.ModuleHash
 import pro.ikili.kibicomputers.core.kernel.process.Program
@@ -66,6 +68,7 @@ class HandleTableTest {
 
 class ObjectTableTest {
     private class Obj : KernelObject() {
+        override val footprint: HostFootprint get() = HostFootprint.counted(ObjectQuota.HANDLES)
         var closed = 0
 
         override fun copyForSnapshot(): KernelObject = Obj()

@@ -1,6 +1,8 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jetbrains.kotlin.gradle.dsl.KotlinVersion
+import java.security.MessageDigest
 import java.util.Properties
+import java.util.zip.ZipFile
 
 // Minecraft に依存しないコア。1.20.1（Java 17）でも動かすため Java 17 をターゲットにする。
 plugins {
@@ -100,6 +102,8 @@ val serialTestClasses: Set<String> = (
         "pro.ikili.kibicomputers.core.kernel.LuaParallelScaleTest",
         // シェルの深い入れ子が、ワーカーのスタック（5 MiB）の残りに頼る（#1266）。JIT のコンパイルが遅れるとフレームが大きいまま深く潜る
         "pro.ikili.kibicomputers.core.kernel.ShellTest",
+        // 読み込んだばかりの深い再帰が、ワーカーのスタックに収まることに頼る（#1279）。同じく JIT が遅れると落ちる
+        "pro.ikili.kibicomputers.core.kernel.AsyncRewindCostTest",
         // 入れ子の JUnit の @Timeout(300 ms) の中で、持ち主のロックを待つスレッドが park してからダンプを撮るのを確かめる（#927）
         "pro.ikili.kibicomputers.core.testing.ThreadDumpOnTimeoutTest",
     )
@@ -138,6 +142,19 @@ val heavyTestClassSeconds = mapOf(
     "kernel.InstantiateStackExhaustionKernelTest" to 7,
     "kernel.ComponentProcessTest" to 6,
     "kernel.LuaCoroutineRestoreTest" to 5,
+    // #1262 で足したクラス。CI の測定がまだないので、手元の Windows で単独で回した秒数（足さないと、名前のハッシュで 5 つのうち 4 つが同じ組に入る）
+    "runtime.asyncify.WasmSpecControlTest" to 11,
+    "runtime.asyncify.WasmSpecMemoryTest" to 6,
+    "runtime.asyncify.WasmSpecTableTest" to 5,
+    "runtime.asyncify.WasmSpecNumericTest" to 6,
+    "runtime.asyncify.TransformComparatorTest" to 5,
+    // #1202 で足したクラス。これも CI の測定がまだなく、手元の Windows で、触ったほかのクラスと一緒に回した秒数
+    "wasi.p1.WasiTestsuiteRustTest" to 18,
+    "wasi.p1.WasiTestsuiteTest" to 5,
+    // #1283 で足したクラス。これも手元の Windows で単独で回した秒数
+    "persist.SaveCrashEnumerationTest" to 13,
+    // #1286 で足したクラス。これも手元の Windows で単独で回した秒数
+    "kernel.ShellSwapTest" to 15,
 ).mapKeys { "pro.ikili.kibicomputers.core.${it.key}" }
 
 // -Pkibi.test.shard=k/N（1 ≤ k ≤ N）。書式の誤りは構成の段階で落とす（黙って全部や 0 件を回さない）
@@ -187,6 +204,19 @@ val testForks: Int = providers.gradleProperty("kibi.test.forks").orNull?.let {
     it.toIntOrNull()?.takeIf { n -> n >= 1 } ?: throw GradleException("kibi.test.forks は 1 以上の整数にする: '$it'")
 } ?: if (benchmarkOn) 1 else (Runtime.getRuntime().availableProcessors() / 5).coerceIn(1, 6)
 
+// WASI p1 の準拠テスト（公開の wasi-testsuite のビルド済み。#1202、ADR 1202）。WasiTestsuiteTest・WasiTestsuiteRustTest が動かす（MOD には入れない）。
+// アーカイブは p3 などを含めて展開すると大きいので、p1 の分だけを出す。取得したものは、CI のキャッシュのキーを分けるため downloads とは別の場所に置く。
+// 展開先は core/ からの相対パスでテストに渡す（threadDumpDir と同じく、絶対パスは worktree・CI ごとにビルドキャッシュのキーを変えるため）
+val wasiTestsuiteDir = "build/sources/wasi-testsuite"
+val wasiTestsuite = kibiWasm.sourceArchive("wasi-testsuite") {
+    val props = Properties().apply { rootProject.file("gradle/wasi-testsuite.properties").reader(Charsets.UTF_8).use(::load) }
+    url = "https://github.com/WebAssembly/wasi-testsuite/archive/${props.getProperty("commit")}.tar.gz"
+    sha256 = props.getProperty("sha256")
+    includes = listOf("assemblyscript", "c", "rust").map { "tests/$it/testsuite/wasm32-wasip1/" }
+    downloadsDir = gradle.gradleUserHomeDir.resolve("kibicomputers/wasi-testsuite")
+    outputDir = layout.projectDirectory.dir(wasiTestsuiteDir)
+}
+
 // :core:test と :core:testSerial に共通の設定。StackHeadroom のタスク（下）には付けない。
 // classFilter は組の絞り込みと AND でかける（include(Spec) を 2 回呼ぶと OR になるので、include はここで 1 回だけ呼ぶ）
 fun Test.coreTestDefaults(classFilter: (FileTreeElement) -> Boolean = { true }) {
@@ -212,18 +242,25 @@ fun Test.coreTestDefaults(classFilter: (FileTreeElement) -> Boolean = { true }) 
     // 通った回でも CI のログで頻度が見える）も写す（#983）
     // スタックの底を掃くテスト（MemoryAccountStackExhaustionTest・TmpFileSystemStackExhaustionTest）が毎回出す、余裕を引いた分け方で
     // 除いた深さの数の行（「#1043 余裕」。本番と同じ段数の確かめでは落ちていた形が、通った回でどれだけ出たかが見える）も写す（#1043）
+    // 掃引が窓に届かずにやり直した行（sweepToWindow の「#1408 窓に届かない」。やり直しで通った回でも頻度が見える）も写す（#1408）
     val testLogger = logger
-    val copiedPrefixes = listOf("#868 遅れ", "#916 遅れ", "#927 ダンプ", "#983 回し直し", "#1043 余裕")
+    val copiedPrefixes = listOf("#868 遅れ", "#916 遅れ", "#927 ダンプ", "#983 回し直し", "#1043 余裕", "#1408 窓に届かない")
     addTestOutputListener { descriptor, event ->
         if (copiedPrefixes.any { event.message.startsWith(it) }) testLogger.lifecycle("${descriptor.className} > ${descriptor.name}: ${event.message.trimEnd()}")
     }
     // スレッドダンプの全文の置き場所（#927。ThreadDumpOnTimeout）。作業ディレクトリ（core/）からの相対で渡す（絶対パスはタスクの入力になり、
     // worktree・CI ごとにキャッシュのキーが変わるため）。CI の組どうしで名前が重ならないよう、組をディレクトリに入れる。
     // CI は core/build/thread-dumps/** を artifact に載せる。前の起動のダンプが残らないよう、走る前に消す（出力には宣言しない）
-    val threadDumpDir = "build/thread-dumps/$name" + (testShard?.let { "-shard-${it.first}of${it.second}" } ?: "")
+    val shardedName = name + (testShard?.let { "-shard-${it.first}of${it.second}" } ?: "")
+    val threadDumpDir = "build/thread-dumps/$shardedName"
     systemProperty("kibi.test.threadDumpDir", threadDumpDir)
-    val threadDumpDirFile = layout.projectDirectory.dir(threadDumpDir).asFile
-    doFirst { threadDumpDirFile.deleteRecursively() }
+    // 台を入れ替えるテスト（ShellSwapTest。#1286）が落ちたときの、種・位置・世代のファイルの置き場所。渡し方・消し方はスレッドダンプと同じ
+    val machineSwapDir = "build/machine-swap/$shardedName"
+    systemProperty("kibi.test.machineSwapDir", machineSwapDir)
+    val failureDirs = listOf(threadDumpDir, machineSwapDir).map { layout.projectDirectory.dir(it).asFile }
+    doFirst { failureDirs.forEach { it.deleteRecursively() } }
+    // 入れ替える位置の種と、種を進めて繰り返す回数（#1286。例: `-Pkibi.machineSwap.rounds=20`。ふつうは渡さない）
+    for (name in listOf("kibi.machineSwap.seed", "kibi.machineSwap.rounds")) providers.gradleProperty(name).orNull?.let { systemProperty(name, it) }
     // システムコール仕様書（#79）が実装と WIT からずれていないことを確かめる SyscallDocTest が読むファイル。
     // 入力に宣言しないと、文書だけを変えた変更では :core:test が UP-TO-DATE かビルドキャッシュからの復元になり、テストが走らない
     inputs.dir(rootProject.layout.projectDirectory.dir("docs/syscalls")).withPathSensitivity(PathSensitivity.RELATIVE).withPropertyName("syscallDocs")
@@ -232,6 +269,9 @@ fun Test.coreTestDefaults(classFilter: (FileTreeElement) -> Boolean = { true }) 
     inputs.files(fileTree("src/main/wit-draft")).withPathSensitivity(PathSensitivity.RELATIVE).withPropertyName("witDraftSources")
     // 基本 OS の設計書（#1181）の数と名前をコードと突き合わせる DesignDocTest が読むファイル。同じ理由で入力に宣言する
     inputs.dir(rootProject.layout.projectDirectory.dir("docs/design")).withPathSensitivity(PathSensitivity.RELATIVE).withPropertyName("designDocs")
+    // wasi-testsuite（上の wasiTestsuite。#1202）。タスクの出力を入力にするので、取得と展開もこのタスクの前に走る
+    inputs.dir(wasiTestsuite.flatMap { it.outputDir }).withPathSensitivity(PathSensitivity.RELATIVE).withPropertyName("wasiTestsuite")
+    systemProperty("kibi.test.wasiTestsuiteDir", wasiTestsuiteDir)
     // ThreadDumpWatchdogScriptTest が回す CI の見張りのスクリプト（#927）。同じ理由で入力に宣言する（スクリプトだけの変更でもテストが走るように）
     inputs.file(rootProject.layout.projectDirectory.file(".github/scripts/with-thread-dump-watchdog.sh"))
         .withPathSensitivity(PathSensitivity.RELATIVE).withPropertyName("threadDumpWatchdogScript")
@@ -265,6 +305,13 @@ fun Test.coreTestDefaults(classFilter: (FileTreeElement) -> Boolean = { true }) 
         systemProperty("kibi.luaReplMachines", it)
         maxHeapSize = "4g"
     }
+    // RAM を埋める台を、既定の枠（最大ヒープの 1/2）で何台動かすか（#1290。GuestRamFillTest。`-Pkibi.ramFillMachines=100`。ヒープは 4 GiB）
+    providers.gradleProperty("kibi.ramFillMachines").orNull?.let {
+        systemProperty("kibi.ramFillMachines", it)
+        maxHeapSize = "4g"
+    }
+    // インスタンス 1 つの固定費をヒープの差で測る（#1290。InstanceOverheadTest。`-Pkibi.instanceOverheadMeasure=true`。ふつうは動かさない）
+    if (providers.gradleProperty("kibi.instanceOverheadMeasure").orNull == "true") systemProperty("kibi.instanceOverheadMeasure", "true")
 }
 
 val testSerial = tasks.register<Test>("testSerial") {
@@ -283,9 +330,22 @@ val testSerial = tasks.register<Test>("testSerial") {
     }
 }
 
+// テストの書き方の検査（#1376）のクラス。直列の組ではないので :core:test だけが回す。名前を変えたら下の check で落ちる
+val testOrderRulesClass = "pro.ikili.kibicomputers.core.testing.TestOrderRulesTest"
+check(file("src/test/kotlin/${testOrderRulesClass.replace('.', '/')}.kt").isFile) { "検査のクラスがない: $testOrderRulesClass" }
+
 tasks.test {
     val testTask = this
     coreTestDefaults { testTask.cliTestPatterns().isNotEmpty() || !isSerialClass(it) }
+    // TestOrderRulesTest が読む接続層の GameTest のソース（検査の側の選び方と同じ形にする）。入力に宣言しないと、GameTest だけの
+    // 変更では検査が走らない。製品のコードの変更や、検査を回さない組では core のテストを回し直さないように、ここに絞る
+    if (testShard?.let { (k, n) -> shardOfClass(testOrderRulesClass, n) == k - 1 } != false) {
+        inputs.files(
+            fileTree(rootProject.layout.projectDirectory) {
+                for (ext in listOf("kt", "java")) include("platform-*/src/**/gametest/**/*.$ext", "platform-*/src/**/*GameTest*.$ext")
+            },
+        ).withPathSensitivity(PathSensitivity.RELATIVE).withPropertyName("gameTestSources")
+    }
     maxParallelForks = testForks
     finalizedBy(testSerial)
 }
@@ -334,7 +394,7 @@ if (providers.gradleProperty("kibi.stackHeadroom").orNull == "true") {
 }
 
 // ワーカーのスタックの必要量と、深い再帰の底で待つスレッドのメモリ・GC の停止を測る（#1266。-Pkibi.workerStack=true のときだけ作る。
-// build・CI には入れない。測るだけで合否は付けない）。結果は標準出力の「#1266」の行で、設計書（docs/design/stage1-basic-os.md）の 3.2 節に書く
+// build・CI には入れない。測るだけで合否は付けない）。結果は標準出力の「#1266」の行で、設計書（docs/design/resources.md）の「ワーカーのスタック」に書く
 if (providers.gradleProperty("kibi.workerStack").orNull == "true") {
     for (java in listOf(17, 21)) {
         for ((mode, args) in mapOf("Default" to emptyList(), "Xint" to listOf("-Xint"), "C1" to listOf("-XX:TieredStopAtLevel=1"))) {
@@ -569,6 +629,15 @@ kibiWasm {
         sources.from("src/test/wasm/fuel_spin_wasi.c")
         compilerArgs.addAll("-O2", "-s")
     }
+    // C++ の例外（新しい形。try_table と exnref）。WasmGC・型付き関数参照の断り（#1272）に当たらないことを確かめる。
+    // wasi-sdk に clang++ の実行ファイルはないので、clang を C++ のドライバーとして動かし、例外つきの libc++ の場所を渡す
+    wasiSdkModule("cxx-exceptions-p2") {
+        sources.from("src/test/wasm/cxx_exceptions.cpp")
+        compilerArgs.addAll(
+            "--driver-mode=g++", "-O2", "-s", "-fwasm-exceptions", "-mllvm", "-wasm-use-legacy-eh=false",
+            "-isystem", "{sysroot}/include/wasm32-wasip2/eh/c++/v1", "-L{sysroot}/lib/wasm32-wasip2/eh", "-lunwind",
+        )
+    }
     // p3 は #268 まで読み込みで断る（NOEXEC）ことを確かめる
     wasiSdkModule("hello-wasi-p3") {
         sources.from("src/test/wasm/hello_wasi.c")
@@ -778,4 +847,35 @@ val zipOsImage = tasks.register<Zip>("zipOsImage") {
 }
 sourceSets.main {
     resources.srcDir(files(layout.buildDirectory.dir("generated/images/os")) { builtBy(zipOsImage) })
+}
+
+// 同梱の WASM（イメージ os・testboot の中のプログラムと lua.wasm）の SHA-256 の一覧（#1267）。core のリソース
+// `/kibicomputers/bundled-modules.txt`（16進小文字を並べ替えて 1 行に 1 つ）にし、`BundledModules` が読む。
+// 名前を手で並べず、できたイメージの中の `\0asm` で始まるファイルを全部拾うので、プログラムを足しても直さなくてよい
+val bundledModuleHashes = tasks.register("bundledModuleHashes") {
+    description = "Lists the SHA-256 of every bundled WebAssembly module."
+    val images = files(zipOsImage, zipTestbootImage)
+    val modules = files(compileLua.flatMap { it.outputDir }).asFileTree
+    val out = layout.buildDirectory.file("generated/bundled-modules/kibicomputers/bundled-modules.txt")
+    inputs.files(images).withPathSensitivity(PathSensitivity.NONE)
+    inputs.files(modules).withPathSensitivity(PathSensitivity.NONE)
+    outputs.file(out)
+    doLast {
+        val hashes = sortedSetOf<String>()
+        fun add(bytes: ByteArray) {
+            if (bytes.size < 4 || !bytes.copyOf(4).contentEquals(byteArrayOf(0, 0x61, 0x73, 0x6d))) return
+            hashes += MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        }
+        for (image in images) {
+            ZipFile(image).use { zip ->
+                for (entry in zip.entries()) if (!entry.isDirectory) add(zip.getInputStream(entry).use { it.readBytes() })
+            }
+        }
+        for (module in modules) add(module.readBytes())
+        check(hashes.isNotEmpty()) { "同梱の WASM が見つからない" }
+        out.get().asFile.writeText(hashes.joinToString("\n", postfix = "\n"))
+    }
+}
+sourceSets.main {
+    resources.srcDir(files(layout.buildDirectory.dir("generated/bundled-modules")) { builtBy(bundledModuleHashes) })
 }

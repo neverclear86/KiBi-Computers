@@ -222,7 +222,7 @@ object ClaimIoGameTests {
                     )
                     helper.assertTrue(be.computer.isRestorePending, "a powered-on case shows the restore wait: ${be.computer}")
                     helper.assertTrue(!ServerMachines.isRestoreQueued(be), "a waiting case should not be offered to the restore queue")
-                    // S03×E08（ADR 1188）: マシンがないので、自動保存の周期に入れない
+                    // 状態表の S03×E08: マシンがないので、自動保存の周期に入れない
                     helper.assertTrue(be !in ServerMachines.autosaveCandidates(), "a waiting case should not join the autosave cycle")
                     val status = be.computer.status
                     for (policy in CapturePolicy.entries) {
@@ -236,7 +236,7 @@ object ClaimIoGameTests {
                     )
                     // チャンクのアンロード
                     be.onChunkUnloaded()
-                    helper.assertTrue(!be.isClaimDeferred && !store.isClaimDeferred(be), "unloading should cancel the waiting claim")
+                    helper.assertTrue(!be.isClaimDeferred && !store.isClaimDeferred(be.residence), "unloading should cancel the waiting claim")
                     // 対照の台: 取り消した読みより後に、同じ読み手に読みを頼む（onLoad は取り消しより後に来る）
                     store.forgetOwnerForTest(controlId)
                     control = place(helper, COPIES[0], controlId)
@@ -268,7 +268,7 @@ object ClaimIoGameTests {
                     // 取り消した待ちは、読みが終わっても確定しない
                     helper.assertTrue(be.identity == null && be.lastClaim == null, "a cancelled claim should not be decided: ${be.identity}, ${be.lastClaim}")
                     helper.assertTrue(store.index.ownerOf(id) == null, "a cancelled claim should not be indexed")
-                    helper.assertTrue(!store.isClaimDeferred(be), "a cancelled claim should not wait again")
+                    helper.assertTrue(!store.isClaimDeferred(be.residence), "a cancelled claim should not wait again")
                     helper.assertTrue(!ServerMachines.isRestoreQueued(be), "a cancelled claim should not join the restore queue")
                     helper.setBlock(ORIGINAL, Blocks.AIR)
                     helper.setBlock(COPIES[0], Blocks.AIR)
@@ -311,7 +311,7 @@ object ClaimIoGameTests {
             )
             helper.assertTrue(!removed.isClaimDeferred, "a case without an id should not wait")
             for (be in listOf(invalid, removed)) {
-                helper.assertTrue(!store.isClaimDeferred(be), "the old wait should be cancelled")
+                helper.assertTrue(!store.isClaimDeferred(be.residence), "the old wait should be cancelled")
                 helper.assertTrue(ServerMachines.isRestoreQueued(be), "the skipped restore should be offered when the claim is decided: ${be.computer}")
             }
             helper.setBlock(COPIES[0], Blocks.AIR)
@@ -367,7 +367,7 @@ object ClaimIoGameTests {
     }
 
     /**
-     * ADR 1188 の S03×E18 → S03×E05: 電源の入っていた台が claim の待ちの間に起動に要る部品を抜かれると、印と `poweredOn` を下ろして
+     * 状態表の S03×E18 → S03×E05: 電源の入っていた台が claim の待ちの間に起動に要る部品を抜かれると、印と `poweredOn` を下ろして
      * ERROR（`MISSING_PARTS`）にするが、claim の待ちは続く（S03 のまま）。部品を戻して電源ボタンを押しても効かない
      * （`pressPowerButton` の `isClaimDeferred` の守り。部品が足りないままだと、守りがなくても MISSING_PARTS で同じに見えるので、
      * 戻してから押す）。確定しても `poweredOn` が偽なので
@@ -487,7 +487,7 @@ object ClaimIoGameTests {
     }
 
     /**
-     * claim が `owner.bin` の読みを待つ間にプレイヤーが壊した台（#1223。ADR 1188 の S03×E16）: 待ちは確定したら消す待ちになり、
+     * claim が `owner.bin` の読みを待つ間にプレイヤーが壊した台（#1223。状態表の S03×E16）: 待ちは確定したら消す待ちになり、
      * その ID が自分のもの（ここでは運んだ先の引き取り。`TAKEN_OVER`）に決まると、ディレクトリを消す。壊した台は索引に残らず、
      * 同じ tick に置いた同じ ID の写しは、重複でなく、消した ID の持ち主として `KEPT` になる
      */
@@ -517,7 +517,7 @@ object ClaimIoGameTests {
                     val state = helper.level.getBlockState(abs)
                     state.block.playerWillDestroy(helper.level, abs, state, helper.makeMockPlayer(GameType.SURVIVAL))
                     helper.setBlock(ORIGINAL, Blocks.AIR)
-                    helper.assertTrue(!broken.isClaimDeferred && !store.isClaimDeferred(broken), "the broken case should not wait as itself")
+                    helper.assertTrue(!broken.isClaimDeferred && !store.isClaimDeferred(broken.residence), "the broken case should not wait as itself")
                     helper.assertTrue(Files.exists(dir), "the directory should stay until the claim is decided")
                     helper.assertTrue(store.seenThisSession(id), "the id should stay seen while the claim waits")
                     // 同じ ID の写しは、壊した台の待ちの後ろに並ぶ

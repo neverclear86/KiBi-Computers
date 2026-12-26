@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.WasmFuelHandler
 import pro.ikili.kibicomputers.core.runtime.WasmInstance
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
@@ -25,11 +26,11 @@ import pro.ikili.kibicomputers.core.runtime.component.link.LinkTesting.u32
  */
 class ComponentFuelWeightTest {
     private val waitHost: ComponentHost = ComponentHost.of(
-        host("test:host/wait", "get" to HostFunction(fn(emptyList(), CanonType.U32), HostWait.UNWIND) { _, _ -> u32(7) }),
+        host("test:host/wait", "get" to HostFunction(fn(emptyList(), CanonType.U32), HostCost.CALL, HostWait.UNWIND) { _, _ -> u32(7) }),
     )
 
     private val plainHost: ComponentHost = ComponentHost.of(
-        host("test:host/wait", "get" to HostFunction(fn(emptyList(), CanonType.U32), HostWait.NONE) { _, _ -> u32(7) }),
+        host("test:host/wait", "get" to HostFunction(fn(emptyList(), CanonType.U32), HostCost.CALL, HostWait.NONE) { _, _ -> u32(7) }),
     )
 
     /** main は loop で計算してから aux の `spin` を呼び、aux は loop で計算してからホストの関数 `get` を呼ぶ（`ComponentFuelYieldTest` と同じ形） */

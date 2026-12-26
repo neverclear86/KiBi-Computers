@@ -13,6 +13,7 @@ import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
 import pro.ikili.kibicomputers.core.device.SCREEN_ADDRESS
 import pro.ikili.kibicomputers.core.device.ScreenDevice
+import pro.ikili.kibicomputers.core.display.ScreenTier
 import pro.ikili.kibicomputers.core.display.TextBuffer
 import pro.ikili.kibicomputers.core.kernel.BootConfig
 import pro.ikili.kibicomputers.core.kernel.BootFailure
@@ -46,8 +47,8 @@ import pro.ikili.kibicomputers.core.kernel.boot.BootVolumeOpener
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import java.nio.file.Path
-import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -57,7 +58,7 @@ import kotlin.concurrent.withLock
 @Timeout(10, unit = TimeUnit.MINUTES) // 止まったときの保険（合否の基準ではない。#916）
 class ComputerCaseTest {
     /** マネージャーのエラーの出し先に出たもの（#698） */
-    private val managerErrors: MutableList<Pair<String, Throwable>> = Collections.synchronizedList(ArrayList())
+    private val managerErrors: MutableList<Pair<String, Throwable>> = CopyOnWriteArrayList()
     private val manager = MachineManager<String>(
         SchedulerConfig.builder().maxConcurrentMachines(1).build(),
         MachineErrorListener { message, error -> managerErrors += message to error },
@@ -744,6 +745,13 @@ class ComputerCaseTest {
     }
 
     @Test
+    fun `保存の終わりを待つ知らせは、最も狭い画面で折り返さない`() {
+        val notice = ComputerCase.WAITING_FOR_SAVE_NOTICE
+        assertTrue(notice.all { it in ' '..'~' }, notice)
+        assertTrue(notice.length <= ScreenTier.entries.minOf { it.maxColumns }, notice)
+    }
+
+    @Test
     fun `部品が足りないときの画面の文言は、足りない部品を種類の順に並べる`() {
         assertEquals("", ComputerCase.missingPartsNotice(emptyList()))
         assertEquals("kibi: cannot start: missing CPU", ComputerCase.missingPartsNotice(listOf(PartKind.CPU)))
@@ -755,7 +763,7 @@ class ComputerCaseTest {
 
     /** 状態の変化を記録する（ケースの events） */
     private class States : MachineHost {
-        val states: MutableList<MachineState> = Collections.synchronizedList(ArrayList())
+        val states: MutableList<MachineState> = CopyOnWriteArrayList()
         val reboots = AtomicInteger()
 
         override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) {
@@ -770,9 +778,9 @@ class ComputerCaseTest {
 
     /** 起動の失敗の中継を記録する（ケースの events）。届いたときのケースのマシンも覚える */
     private class BootFailures(private val case: () -> ComputerCase<String>) : MachineHost {
-        val failures: MutableList<BootFailure> = Collections.synchronizedList(ArrayList())
-        val machineAtFailure: MutableList<Machine?> = Collections.synchronizedList(ArrayList())
-        val statusAtFailure: MutableList<ComputerStatus> = Collections.synchronizedList(ArrayList())
+        val failures: MutableList<BootFailure> = CopyOnWriteArrayList()
+        val machineAtFailure: MutableList<Machine?> = CopyOnWriteArrayList()
+        val statusAtFailure: MutableList<ComputerStatus> = CopyOnWriteArrayList()
 
         override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) = Unit
 
@@ -833,6 +841,43 @@ class ComputerCaseTest {
         assertEquals(ComputerStatus.RUNNING, case.status)
         assertSame(machine, case.machine)
         assertTrue(case.poweredOn)
+    }
+
+    @Test
+    fun `新しい走りの始まりを、電源を入れてマシンを作った後と、今のマシンの再起動でだけ知らせる`() {
+        var runs = 0
+        var reboots = 0
+        lateinit var case: ComputerCase<String>
+        val events = object : MachineHost {
+            override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) = Unit
+
+            override fun onRebootRequested(machine: Machine) {
+                // 起動し直す（接続層の受け手）より前に知らせる
+                reboots++
+                assertEquals(1 + reboots, runs)
+            }
+        }
+        case = ComputerCase(CaseTier.BASIC, events, {
+            runs++
+            assertTrue(case.machine != null && !case.machine!!.isBooting, "マシンを作った後、起動の前")
+        })
+        // 部品が足りない・マシンを作れないときは始まらない
+        assertEquals(ComputerStatus.ERROR, case.turnOn(manager, "a", Parts(), true, config))
+        assertEquals(ComputerStatus.ERROR, case.turnOn(null, "a", required(case.tier), true, config))
+        assertEquals(0, runs)
+        case.turnOn(manager, "a", required(case.tier), true, config)
+        assertEquals(1, runs)
+        case.turnOn(manager, "a", required(case.tier), true, config)
+        assertEquals(1, runs, "もう動いている")
+        val old = case.machine!!
+        case.host.onRebootRequested(old)
+        assertEquals(2, runs)
+        case.turnOff()
+        assertEquals(2, runs, "電源を切っただけでは始まらない")
+        case.turnOn(manager, "a", required(case.tier), true, config)
+        assertEquals(3, runs)
+        ComputerCase<String>(CaseTier.BASIC, null, { runs++ }).host.onRebootRequested(old)
+        assertEquals(3, runs, "外したマシンの遅れた知らせ")
     }
 
     @Test
@@ -1019,7 +1064,7 @@ class ComputerCaseTest {
     }
 
     /**
-     * ADR 1188 の S11×E10・S12×E10: 止まった・CRASHED の知らせがケースに届く前は、表示が RUNNING のままなので、電源ボタンは `turnOff`。
+     * 状態表の S11×E10・S12×E10: 止まった・CRASHED の知らせがケースに届く前は、表示が RUNNING のままなので、電源ボタンは `turnOff`。
      * CRASHED でも ERROR でなく OFF になり、後で届く知らせは外したマシンのものなので捨てる
      */
     @Test
@@ -1048,7 +1093,7 @@ class ComputerCaseTest {
     }
 
     /**
-     * ADR 1188 の S11×E18・S12×E18: 止まった・CRASHED の知らせがケースに届く前は、表示が RUNNING のままなので、起動に要る部品を抜くと
+     * 状態表の S11×E18・S12×E18: 止まった・CRASHED の知らせがケースに届く前は、表示が RUNNING のままなので、起動に要る部品を抜くと
      * `partsChanged` は同じ判定を通る。マシンを外して `MISSING_PARTS`（足りない部品はそのまま）にし、電源を切る。
      * 後で届く知らせは外したマシンのものなので捨てる（表示は ERROR のまま、CRASHED・OFF に変わらない）
      */
@@ -1083,7 +1128,7 @@ class ComputerCaseTest {
     }
 
     /**
-     * ADR 1188 の S14×E10: FULL でないチャンクで休止した台（`chunkUnloaded` が印と表示だけを下ろし、`poweredOn` は真のまま）は、
+     * 状態表の S14×E10: FULL でないチャンクで休止した台（`chunkUnloaded` が印と表示だけを下ろし、`poweredOn` は真のまま）は、
      * 表示が OFF なので電源ボタンは `turnOn`。復元はせず、新しく起動する。部品が足りなければ S02 にして電源を切る
      */
     @Test
@@ -1257,7 +1302,7 @@ class ComputerCaseTest {
             // 口は閉じていないが、取り消しで待ちが解け、init を作らずに起動を終える
             tickUntil("起動の取り消しで止まらない") { !machine.isBooting }
             assertEquals(MachineState.STOPPED, machine.state)
-            // 取り消した起動は失敗の知らせを出さない（ADR 1188 の E14「`stop` で取り消した起動」）
+            // 取り消した起動は失敗の知らせを出さない（状態表の E14「`stop` で取り消した起動」）
             deliverBootEndNotifications(machine)
             assertNull(case.error, "取り消した起動を失敗として知らせた")
             assertTrue(managerErrors.isEmpty(), "$managerErrors")

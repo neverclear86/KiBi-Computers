@@ -1,6 +1,7 @@
 package pro.ikili.kibicomputers.core.kernel.vfs
 
 import pro.ikili.kibicomputers.core.kernel.process.StackHeadroom
+import pro.ikili.kibicomputers.core.persist.DiskSpaceGuard
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.channels.ClosedChannelException
@@ -43,6 +44,8 @@ import java.util.concurrent.TimeUnit
  *   外で消されたら `STALE`
  * - 容量: 普通のファイルの大きさの合計＋項目（根を除く）1つあたり [ENTRY_COST] バイト（[DiskQuota]）。マウントのときに木をたどって数え、
  *   その後はメモリ上の数で管理する（外での変更は、次のマウントまで数に入らないことがある。CC と同じ）
+ *   ホストの空きが下限を割っている間（[DiskSpaceGuard]。#1285）は、容量が残っていても、伸ばす操作（ファイルを作る・伸ばす書き込み・`setSize` の
+ *   拡大）だけを `NOSPC` で断る。上書き・縮小・削除・名前の変更は通す
  * - 時刻はホストの属性（ctime は mtime と同じ。Java の基本属性に ctime がないため）
  * - ホストのファイルは、fd で開いている間だけ開いたままにする（[retain]・[release]。CC と同じ）。数は [HostFileBudget] で数える。
  *   開いていない node の読み書き（復元した開いたファイルなど）は、その都度開いて閉じる
@@ -56,6 +59,7 @@ internal class DiskFileSystem private constructor(
     private val quota: DiskQuota,
     override val readOnly: Boolean,
     private val budget: HostFileBudget,
+    private val space: DiskSpaceGuard,
     private val lease: HostDiskLeases.Lease,
     private val generation: Long,
 ) : FileSystem {
@@ -756,7 +760,10 @@ internal class DiskFileSystem private constructor(
         val parent = resolveDirectory(parentPath)
         if (findChild(parent, path.name) != null) fsError(Errno.EXIST)
         DiskNames.check(path.name)
-        if (usedEntries >= quota.maxEntries || usedBytes + ENTRY_COST > quota.maxBytes) fsError(Errno.NOSPC, "ディスクがいっぱい")
+        // 空きの番人には、容量の判定を通った後で聞く（[writeAt] と同じ理由）
+        if (usedEntries >= quota.maxEntries || ENTRY_COST > quota.maxBytes - usedBytes || !space.allowsGrowth(ENTRY_COST)) {
+            fsError(Errno.NOSPC, "ディスクがいっぱい")
+        }
         val segs = parent.segments + path.name
         val target = hostPath(segs)
         host {
@@ -859,11 +866,20 @@ internal class DiskFileSystem private constructor(
         if (position > Long.MAX_VALUE - len) fsError(Errno.FBIG)
         val before = ch.size()
         val grow = maxOf(0L, position + len - before)
-        val room = quota.maxBytes - usedBytes
         var count = len
-        if (grow > room) {
-            count = (len - (grow - maxOf(0L, room))).coerceAtMost(len.toLong()).toInt()
-            if (count <= 0) fsError(Errno.NOSPC, "ディスクがいっぱい")
+        if (grow > 0) {
+            // 伸ばさずに書ける分（ファイルの終わりより後ろから書くなら、空く隙間の分だけ負）
+            val keep = len - grow
+            var added = minOf(grow, maxOf(0L, quota.maxBytes - usedBytes))
+            // ホストの空きの番人（#1285）には、容量の判定を通って実際に伸ばすときだけ、その量を聞く。容量で断る分まで足した量に数えると、
+            // 断られる書き込みを繰り返すだけで、書くスレッドが毎回空きを測る
+            if (added > 0 && (keep + added <= 0 || !space.allowsGrowth(added))) added = 0
+            if (added < grow) {
+                // Int にしてから比べない（大きな位置への書き込みは負の大きな値になり、下の 32 ビットだけを取ると正になる）
+                val fits = keep + added
+                if (fits <= 0) fsError(Errno.NOSPC, "ディスクがいっぱい")
+                count = fits.toInt()
+            }
         }
         val buf = ByteBuffer.wrap(src, off, count)
         var pos = position
@@ -877,7 +893,8 @@ internal class DiskFileSystem private constructor(
     private fun resize(node: Long, ch: FileChannel, size: Long) {
         val before = ch.size()
         if (size > before) {
-            if (size - before > quota.maxBytes - usedBytes) fsError(Errno.NOSPC, "ディスクがいっぱい")
+            val grow = size - before
+            if (grow > quota.maxBytes - usedBytes || !space.allowsGrowth(grow)) fsError(Errno.NOSPC, "ディスクがいっぱい")
             ch.write(ByteBuffer.wrap(ByteArray(1)), size - 1)
         } else if (size < before) {
             ch.truncate(size)
@@ -937,7 +954,9 @@ internal class DiskFileSystem private constructor(
          * 同じディレクトリの前の持ち主（ほかの [DiskFileSystem]）は、この時点で古い世代になり、その後の操作は `IO`。
          *
          * [cancelled] は開き手（起動・復元の手順）が取り消されたかを返す。世代を進める直前にリースのロックの中で見て、真なら
-         * 世代を進めずに [DiskOpenCancelledException] を投げる（[HostDiskLeases.acquire]。#588）。volatile を読むだけにする
+         * 世代を進めずに [DiskOpenCancelledException] を投げる（[HostDiskLeases.acquire]。#588）。volatile を読むだけにする。
+         *
+         * [onCreated] は、[root] がなくて新しく作ったときに、作った直後（この後に取り消されても・失敗しても）1回呼ぶ（#1319）
          */
         @Throws(IOException::class)
         fun open(
@@ -945,13 +964,15 @@ internal class DiskFileSystem private constructor(
             quota: DiskQuota = DiskQuota(),
             readOnly: Boolean = false,
             budget: HostFileBudget = HostFileBudget(),
+            space: DiskSpaceGuard = DiskSpaceGuard.UNLIMITED,
             cancelled: () -> Boolean = { false },
+            onCreated: () -> Unit = {},
         ): DiskFileSystem {
-            if (!readOnly) Files.createDirectories(root)
+            if (!readOnly && createRoot(root)) onCreated()
             val real = root.toRealPath()
             if (!Files.isDirectory(real, LinkOption.NOFOLLOW_LINKS)) throw NotDirectoryException(real.toString())
             val (lease, generation) = HostDiskLeases.acquire(real, cancelled)
-            val fs = DiskFileSystem(real, quota, readOnly, budget, lease, generation)
+            val fs = DiskFileSystem(real, quota, readOnly, budget, space, lease, generation)
             try {
                 fs.recount()
             } catch (e: Throwable) {
@@ -959,6 +980,21 @@ internal class DiskFileSystem private constructor(
                 throw e
             }
             return fs
+        }
+
+        /**
+         * [root] のディレクトリがなければ（親ごと）作る。この呼び出しが作ったなら `true`（同時に開いたほかの台が作ったら `false`）。
+         * ディレクトリ以外があるときも `false` で、呼び手が後で確かめる
+         */
+        private fun createRoot(root: Path): Boolean {
+            if (Files.isDirectory(root)) return false
+            root.parent?.let { Files.createDirectories(it) }
+            return try {
+                Files.createDirectory(root)
+                true
+            } catch (e: FileAlreadyExistsException) {
+                false
+            }
         }
 
         private fun nanosOf(t: FileTime): Long = t.to(TimeUnit.NANOSECONDS)

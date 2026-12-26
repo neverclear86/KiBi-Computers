@@ -3,7 +3,9 @@
 - 状態: 採用
 - Issue: #70（task）。前提: ADR 0051（VFS の中核）、0058（fd 表と標準入出力）、0261（p1 の層を直接実装する）
 - 後続: #69（args・clock・proc_exit など）、#71（`path_*` と preopen の構成）、#72（`poll_oneoff`）、#59（パイプ）、#54（`/dev`。ADR 0054 で済んだ）、#79（仕様書）
+- 追記（#1202）: `fd_renumber` は、移す先が閉じていれば `BADF` に改めた。決定は [ADR 1202](1202-wasi-p1-testsuite.md)、今の決まりは `docs/syscalls/ja/wasi-p1.md` の関数の表
 - 番号は Issue 番号にそろえている
+- 追記（#1268）: 1 回の読み書きの上限（1 MiB → 64 KiB）、iovec の個数の上限、燃料の量と払い方（できた量 → 頼まれた量）を変えた。今の決まりは設計書（`docs/design/resources.md`）の「ホスト関数の費用と、1 回の上限」
 
 ## 決めたこと（要約）
 

@@ -14,13 +14,15 @@ import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenFile
 import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
+import pro.ikili.kibicomputers.core.runtime.HostCost
+import pro.ikili.kibicomputers.core.runtime.HostFuel
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonType
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonValue
 import pro.ikili.kibicomputers.core.runtime.component.link.ComponentCall
 import pro.ikili.kibicomputers.core.runtime.component.link.HostFunctionBody
 import pro.ikili.kibicomputers.core.runtime.component.link.HostWait
-import pro.ikili.kibicomputers.core.wasi.p1.WasiP1Fd
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1Poll
+import pro.ikili.kibicomputers.core.wasi.p2.P2.body
 
 /**
  * `wasi:io`（error・poll・streams）の実装（#267。ADR 0267）。読み書きは p1 と同じ [FdIo]（パイプ・TTY）と VFS（ファイル）を使う。
@@ -68,12 +70,15 @@ internal object WasiP2Io {
 
     /**
      * 待ちうる関数（[WaitingBody]）の本体。入口で、巻き直して着いた呼び出しかを受け取る（#757）。`kibi:*` の待ちうる関数
-     * （`invoke`・`spawn`。#800）もこれで作る
+     * （`invoke`・`spawn`。#800）もこれで作る。費用 [cost] は、待って起きてやり直すたびに払う（#1268）
      */
-    fun waiting(f: (ProcessContext, Waiter, List<CanonValue>) -> CanonValue?): WaitingBody = WaitingBody(HostFunctionBody { call, args ->
-        val suspend = P2.suspend(call)
-        f(P2.ctx(call), Waiter(suspend, suspend.enter()), args)
-    })
+    fun waiting(cost: HostCost, f: (ProcessContext, Waiter, List<CanonValue>) -> CanonValue?): P2Function = P2Function(
+        cost,
+        WaitingBody { call, args ->
+            val suspend = P2.suspend(call)
+            f(P2.ctx(call), Waiter(suspend, suspend.enter()), args)
+        },
+    )
 
     /**
      * 待ちうる関数の呼び出し 1 回の、待ち方（#757）。[arrival] は、巻き直して着いた呼び出しなら前に巻き戻したときの情報
@@ -99,7 +104,7 @@ internal object WasiP2Io {
         fun unwind(keys: List<WaitKey>, wait: AsyncWait?) = suspend.unwind(keys, wait)
     }
 
-    fun functions(t: WasiP2Types): Map<String, Map<String, HostFunctionBody>> {
+    fun functions(t: WasiP2Types): Map<String, Map<String, P2Function>> {
         val streamError = t[STREAMS].type<CanonType.Variant>("stream-error")
         val closed = CanonValue.err(streamError.case("closed"))
         fun failed(ctx: ProcessContext, errno: Errno): CanonValue =
@@ -108,10 +113,7 @@ internal object WasiP2Io {
         /** 読みの結果を、`result<list<u8>, stream-error>` にする（[skip] なら数だけ。巻き戻したら `null`） */
         fun readResult(ctx: ProcessContext, r: ReadOutcome, skip: Boolean): CanonValue? = when (r) {
             ReadOutcome.Unwound -> null
-            is ReadOutcome.Bytes -> {
-                ctx.chargeFuel(r.count.toLong() / WasiP1Fd.BYTES_PER_FUEL)
-                CanonValue.ok(if (skip) CanonValue.I64(r.count.toLong()) else CanonValue.Bytes(r.buffer.copyOf(r.count)))
-            }
+            is ReadOutcome.Bytes -> CanonValue.ok(if (skip) CanonValue.I64(r.count.toLong()) else CanonValue.Bytes(r.buffer.copyOf(r.count)))
             ReadOutcome.Empty -> CanonValue.ok(if (skip) CanonValue.I64(0) else EMPTY)
             ReadOutcome.Closed -> closed
             is ReadOutcome.Failed -> failed(ctx, r.errno)
@@ -124,21 +126,19 @@ internal object WasiP2Io {
             is WriteOutcome.Failed -> failed(ctx, r.errno)
         }
 
-        fun body(f: (ProcessContext, List<CanonValue>) -> CanonValue?) = HostFunctionBody { call, args -> f(P2.ctx(call), args) }
-
         val error = mapOf(
-            "[method]error.to-debug-string" to body { ctx, a ->
+            "[method]error.to-debug-string" to body(HostCost.CALL) { ctx, a ->
                 val e = P2.entry<ErrorEntry>(ctx, a[0])
                 CanonValue.str("${e.errno.name.lowercase()}（${WasiP2Errors.name(e.errno)}）")
             },
         )
         val poll = mapOf(
-            "[method]pollable.ready" to body { ctx, a -> CanonValue.Bool(readyOnce(ctx, listOf(rep(a[0])))) },
-            "[method]pollable.block" to waiting { ctx, w, a ->
+            "[method]pollable.ready" to body(HostCost.CALL) { ctx, a -> CanonValue.Bool(readyOnce(ctx, listOf(rep(a[0])))) },
+            "[method]pollable.block" to waiting(HostCost.CALL) { ctx, w, a ->
                 await(ctx, w, listOf(rep(a[0])))
                 null
             },
-            "poll" to waiting { ctx, w, a ->
+            "poll" to waiting(HostCost.CALL) { ctx, w, a ->
                 val items = (a[0] as CanonValue.Items).items
                 if (items.isEmpty()) P2.trap("poll に pollable が 1 つもない")
                 if (items.size > WasiP1Poll.MAX_SUBSCRIPTIONS) P2.trap("poll の pollable が多すぎる（${items.size}）")
@@ -146,44 +146,44 @@ internal object WasiP2Io {
             },
         )
         val streams = mapOf(
-            "[method]input-stream.read" to body { ctx, a -> readResult(ctx, read(ctx, null, a[0], P2.u64(a[1])), skip = false) },
-            "[method]input-stream.blocking-read" to waiting { ctx, w, a -> readResult(ctx, read(ctx, w, a[0], P2.u64(a[1])), skip = false) },
-            "[method]input-stream.skip" to body { ctx, a -> readResult(ctx, read(ctx, null, a[0], P2.u64(a[1])), skip = true) },
-            "[method]input-stream.blocking-skip" to waiting { ctx, w, a -> readResult(ctx, read(ctx, w, a[0], P2.u64(a[1])), skip = true) },
-            "[method]input-stream.subscribe" to body { ctx, a -> subscribe(ctx, a[0], input = true) },
-            "[method]output-stream.check-write" to body { ctx, a ->
+            "[method]input-stream.read" to body(HostCost.CALL) { ctx, a -> readResult(ctx, read(ctx, null, a[0], P2.u64(a[1])), skip = false) },
+            "[method]input-stream.blocking-read" to waiting(HostCost.CALL) { ctx, w, a -> readResult(ctx, read(ctx, w, a[0], P2.u64(a[1])), skip = false) },
+            "[method]input-stream.skip" to body(HostCost.CALL) { ctx, a -> readResult(ctx, read(ctx, null, a[0], P2.u64(a[1])), skip = true) },
+            "[method]input-stream.blocking-skip" to waiting(HostCost.CALL) { ctx, w, a -> readResult(ctx, read(ctx, w, a[0], P2.u64(a[1])), skip = true) },
+            "[method]input-stream.subscribe" to body(HostCost.CALL) { ctx, a -> subscribe(ctx, a[0], input = true) },
+            "[method]output-stream.check-write" to body(HostCost.CALL) { ctx, a ->
                 when (val r = checkWrite(ctx, a[0])) {
                     is CheckWrite.Allowed -> CanonValue.ok(CanonValue.I64(r.bytes))
                     CheckWrite.Closed -> closed
                     is CheckWrite.Failed -> failed(ctx, r.errno)
                 }
             },
-            "[method]output-stream.write" to waiting { ctx, w, a ->
+            "[method]output-stream.write" to waiting(HostCost.CALL) { ctx, w, a ->
                 val data = (a[1] as CanonValue.Bytes).bytes
                 // 巻き直して着いたなら、許可量は前に引いてある
                 if (!w.resumed) takeAllowance(ctx, a[0], data.size.toLong(), "write")
-                writeResult(ctx, write(ctx, w, a[0], data, data.size, w.resumed))
+                writeResult(ctx, writeBytes(ctx, w, a[0], data))
             },
-            "[method]output-stream.blocking-write-and-flush" to waiting { ctx, w, a ->
+            "[method]output-stream.blocking-write-and-flush" to waiting(HostCost.CALL) { ctx, w, a ->
                 val data = (a[1] as CanonValue.Bytes).bytes
                 if (data.size > P2.MAX_BLOCKING_WRITE) P2.trap("blocking-write-and-flush は ${P2.MAX_BLOCKING_WRITE} バイトまで（${data.size}）")
-                writeResult(ctx, write(ctx, w, a[0], data, data.size, w.resumed))
+                writeResult(ctx, writeBytes(ctx, w, a[0], data))
             },
-            "[method]output-stream.flush" to body { ctx, a -> writeResult(ctx, flush(ctx, a[0])) },
-            "[method]output-stream.blocking-flush" to body { ctx, a -> writeResult(ctx, flush(ctx, a[0])) },
-            "[method]output-stream.subscribe" to body { ctx, a -> subscribe(ctx, a[0], input = false) },
-            "[method]output-stream.write-zeroes" to waiting { ctx, w, a ->
+            "[method]output-stream.flush" to body(HostCost.CALL) { ctx, a -> writeResult(ctx, flush(ctx, a[0])) },
+            "[method]output-stream.blocking-flush" to body(HostCost.CALL) { ctx, a -> writeResult(ctx, flush(ctx, a[0])) },
+            "[method]output-stream.subscribe" to body(HostCost.CALL) { ctx, a -> subscribe(ctx, a[0], input = false) },
+            "[method]output-stream.write-zeroes" to waiting(HostCost.CALL) { ctx, w, a ->
                 val n = P2.u64(a[1])
                 if (!w.resumed) takeAllowance(ctx, a[0], n, "write-zeroes")
-                writeResult(ctx, write(ctx, w, a[0], ByteArray(n.toInt()), n.toInt(), w.resumed))
+                writeResult(ctx, writeZeroes(ctx, w, a[0], n.toInt()))
             },
-            "[method]output-stream.blocking-write-zeroes-and-flush" to waiting { ctx, w, a ->
+            "[method]output-stream.blocking-write-zeroes-and-flush" to waiting(HostCost.CALL) { ctx, w, a ->
                 val n = P2.u64(a[1])
                 if (n > P2.MAX_BLOCKING_WRITE) P2.trap("blocking-write-zeroes-and-flush は ${P2.MAX_BLOCKING_WRITE} バイトまで（$n）")
-                writeResult(ctx, write(ctx, w, a[0], ByteArray(n.toInt()), n.toInt(), w.resumed))
+                writeResult(ctx, writeZeroes(ctx, w, a[0], n.toInt()))
             },
-            "[method]output-stream.splice" to waiting { ctx, w, a -> splice(ctx, w, a, blocking = false, ::readResult, ::writeResult, ::failed, closed) },
-            "[method]output-stream.blocking-splice" to waiting { ctx, w, a -> splice(ctx, w, a, blocking = true, ::readResult, ::writeResult, ::failed, closed) },
+            "[method]output-stream.splice" to waiting(HostCost.CALL) { ctx, w, a -> splice(ctx, w, a, blocking = false, ::readResult, ::writeResult, ::failed, closed) },
+            "[method]output-stream.blocking-splice" to waiting(HostCost.CALL) { ctx, w, a -> splice(ctx, w, a, blocking = true, ::readResult, ::writeResult, ::failed, closed) },
         )
         return mapOf(ERROR to error, POLL to poll, STREAMS to streams)
     }
@@ -248,6 +248,8 @@ internal object WasiP2Io {
             buffer = r.buffer
             count = r.count
         }
+        // 読みの分は read が、書きの分はここで、始めに 1 回ずつ足す（続きから書くときは足さない）
+        if (pending == null) ctx.hostWork.add(HostFuel.bytes(count))
         val wr = write(ctx, w, a[0], buffer, count, pending != null)
         if (wr == WriteOutcome.Unwound) {
             ctx.withKernelLock { out.pendingSplice = if (buffer.size == count) buffer else buffer.copyOf(count) }
@@ -255,7 +257,6 @@ internal object WasiP2Io {
         }
         if (wr != WriteOutcome.Done) return writeResult(ctx, wr, null)
         ctx.withKernelLock { out.allowance = maxOf(0L, out.allowance - count) }
-        ctx.chargeFuel(count.toLong() / WasiP1Fd.BYTES_PER_FUEL)
         return CanonValue.ok(CanonValue.I64(count.toLong()))
     }
 
@@ -284,16 +285,17 @@ internal object WasiP2Io {
     }
 
     /**
-     * [self] から [len]（[P2.MAX_READ] で切る）まで読む。[wait] があれば少しでも読めるまで待つ（巻き戻したら [ReadOutcome.Unwound]）。
-     * 確保は切った長さの分だけ（ゲストの決める長さで先に確保しない）
+     * [self] から [len]（[P2.MAX_IO] で切る）まで読む。[wait] があれば少しでも読めるまで待つ（巻き戻したら [ReadOutcome.Unwound]）。
+     * 確保は切った長さの分だけ（ゲストの決める長さで先に確保しない）で、その前に同じ長さの燃料を足す（読めた量でなく。#1268）
      */
     fun read(ctx: ProcessContext, wait: Waiter?, self: CanonValue, len: Long): ReadOutcome {
         val rep = rep(self)
         val e = input(ctx, self)
         val handle = e.handle
         if (e.closed || handle == null) return ReadOutcome.Closed
-        val n = minOf(len, P2.MAX_READ.toLong()).toInt()
+        val n = minOf(len, P2.MAX_IO.toLong()).toInt()
         if (n == 0) return ReadOutcome.Empty
+        ctx.hostWork.add(HostFuel.bytes(n))
         val buf = ByteArray(n)
         val file = if (e.shared) null else ctx.withKernelLock { FdIo.openFileOf(ctx.kernel, handle, HandleRights.READ) }
         if (file != null) {
@@ -374,7 +376,7 @@ internal object WasiP2Io {
     /**
      * [data] の先頭 [len] バイトを全部書く（パイプが一部しか受けなければ待って続ける）。
      * 巻き戻して待つときは、書き終えた数を [StreamEntry.writeProgress] に入れて [WriteOutcome.Unwound]（#757）。
-     * [resumed] なら、巻き直して着いた呼び出しなので、[StreamEntry.writeProgress] から書き続ける（燃料はもう引いてある）
+     * [resumed] なら、巻き直して着いた呼び出しなので、[StreamEntry.writeProgress] から書き続ける。燃料は呼ぶ側が足す
      */
     fun write(ctx: ProcessContext, wait: Waiter, self: CanonValue, data: ByteArray, len: Int, resumed: Boolean): WriteOutcome {
         val rep = rep(self)
@@ -387,7 +389,6 @@ internal object WasiP2Io {
         val handle = e.handle
         if (e.closed || handle == null) return WriteOutcome.Closed
         if (len == 0) return WriteOutcome.Done
-        if (!resumed) ctx.chargeFuel(len.toLong() / WasiP1Fd.BYTES_PER_FUEL)
         val file = if (e.shared) null else ctx.withKernelLock { FdIo.openFileOf(ctx.kernel, handle, HandleRights.WRITE) }
         if (file != null) return writeFile(ctx, e, file, data, len)
         check(done in 0..len) { "書き終えた数 $done が長さ $len を超えている" }
@@ -411,6 +412,18 @@ internal object WasiP2Io {
             }
         }
         return WriteOutcome.Done
+    }
+
+    /** ゲストの [data] を書く。巻き直して着いた呼び出しは続きを書くだけなので、燃料を足さない（#1268） */
+    private fun writeBytes(ctx: ProcessContext, wait: Waiter, self: CanonValue, data: ByteArray): WriteOutcome {
+        if (!wait.resumed) ctx.hostWork.add(HostFuel.bytes(data.size))
+        return write(ctx, wait, self, data, data.size, wait.resumed)
+    }
+
+    /** 0 を [n] バイト（呼ぶ側が上限を確かめた数）書く。0 の並びは巻き直しても確保し直すので、燃料もそのたびに足す（#1268） */
+    private fun writeZeroes(ctx: ProcessContext, wait: Waiter, self: CanonValue, n: Int): WriteOutcome {
+        ctx.hostWork.add(HostFuel.bytes(n))
+        return write(ctx, wait, self, ByteArray(n), n, wait.resumed)
     }
 
     /** ファイルへ、stream の位置（追記なら終わり）から書く（VFS の I/O はカーネルロックの外。ADR 0052） */
@@ -473,12 +486,13 @@ internal object WasiP2Io {
      * 代わりの値に、まだ期限の来ていない時計の pollable の添字を持たせる（[await]）
      */
     private fun evaluate(ctx: ProcessContext, reps: List<Int>): WaitStep<List<Int>> {
-        ctx.chargeFuel(POLLABLE_FUEL * reps.size)
+        ctx.hostWork.add(POLLABLE_FUEL * reps.size)
         val now = ctx.monotonicNanos()
         return ctx.withKernelLock {
             val table = P2.tableLocked(ctx)
             val ready = ArrayList<Int>()
-            val keys = ArrayList<WaitKey>()
+            // 重複を除きながら、順を保つ（p1 の poll_oneoff と同じ。#1268）
+            val keys = LinkedHashSet<WaitKey>()
             val timed = ArrayList<Int>()
             var deadline: Long? = null
             for ((i, rep) in reps.withIndex()) {
@@ -504,12 +518,12 @@ internal object WasiP2Io {
                         }
                         when (val r = FdIo.pollEntryLocked(ctx.kernel, ctx.vfs, handle, p.condition)) {
                             is FdReadiness.Ready, is FdReadiness.Error -> ready += i
-                            is FdReadiness.Pending -> if (r.key !in keys) keys += r.key
+                            is FdReadiness.Pending -> keys += r.key
                         }
                     }
                 }
             }
-            if (ready.isNotEmpty()) WaitStep.Ready(ready) else WaitStep.Pending(keys, deadline, timed)
+            if (ready.isNotEmpty()) WaitStep.Ready(ready) else WaitStep.Pending(keys.toList(), deadline, timed)
         }
     }
 

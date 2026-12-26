@@ -1,7 +1,12 @@
 package pro.ikili.kibicomputers.core.kernel.io
 
+import pro.ikili.kibicomputers.core.kernel.obj.HostFootprint
 import pro.ikili.kibicomputers.core.kernel.obj.KernelObject
+import pro.ikili.kibicomputers.core.kernel.obj.ObjectQuota
 import pro.ikili.kibicomputers.core.kernel.obj.ObjectTable
+import pro.ikili.kibicomputers.core.kernel.vfs.Errno
+import pro.ikili.kibicomputers.core.kernel.vfs.FsException
+import pro.ikili.kibicomputers.core.kernel.vfs.fsError
 import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
 
@@ -21,6 +26,9 @@ internal class PipeEnd(
     /** 読む端なら `true`、書く端なら `false` */
     val reading: Boolean,
 ) : KernelObject() {
+    // 数えるのは中身（ByteStream）の側。端は fd か p2 の stream が指す
+    override val footprint: HostFootprint get() = HostFootprint.counted(ObjectQuota.HANDLES)
+
     /** 待ちは中身の ID で受ける（この端の ID では待たない） */
     override fun canWait(condition: WaitCondition): Boolean = false
 
@@ -40,9 +48,12 @@ internal object Pipes {
 
     /**
      * 容量 [capacity] のパイプを [objects] に作り、読む端と書く端のオブジェクトIDを返す。
-     * 両端とも参照カウントは 1 で、参照は呼び出し側が持つ（fd に入れる、または `release` する）
+     * 両端とも参照カウントは 1 で、参照は呼び出し側が持つ（fd に入れる、または `release` する）。
+     * 1 台のパイプが上限（[ObjectQuota.PIPES]。#1290）なら、何も作らずに `MFILE`
      */
+    @Throws(FsException::class)
     fun create(objects: ObjectTable, capacity: Int = DEFAULT_CAPACITY): PipeIds {
+        if (!objects.hasRoom(ObjectQuota.PIPES)) fsError(Errno.MFILE, "1 台のパイプの数が上限（${ObjectQuota.PIPES.perMachine}）")
         val stream = ByteStream(capacity)
         val streamId = objects.add(stream)
         objects.retain(streamId) // 両端が1つずつ持つ

@@ -3,10 +3,12 @@ package pro.ikili.kibicomputers.core.runtime.fuel
 import pro.ikili.kibicomputers.core.runtime.WasmFuel
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.validation.LoadFailureMessages
+import pro.ikili.kibicomputers.core.runtime.validation.UserReasons
 import run.endive.wasm.Parser
 import run.endive.wasm.types.AnnotatedInstruction
 import run.endive.wasm.types.ExternalType
 import run.endive.wasm.types.FunctionImport
+import run.endive.wasm.types.Import
 import run.endive.wasm.types.OpCode
 import java.io.ByteArrayOutputStream
 
@@ -35,10 +37,42 @@ internal object FuelCosts {
     const val MEMORY_GROW_PAGE_SHIFT: Int = 13
 
     /**
-     * 燃料切れで巻き戻して待つとき（#339）の、退避した値 1 つあたりの燃料（積む・取り出すの分）。
-     * 巻き戻した時点で、退避した値の数 × これを、マシンの燃料から引く
+     * 巻き戻して待つとき（燃料切れ #339、入出力の待ち #1279）の、退避した値 1 つあたりの燃料（積む・取り出すの分。約 30〜75 ns）。
+     * 巻き戻した時点で、[ASYNC_SITE] の分と合わせてマシンの燃料から引く。仮の値（確定は #251）
      */
-    const val ASYNC_VALUE: Long = 2
+    const val ASYNC_VALUE: Long = 8
+
+    /**
+     * 巻き直しで、止まった呼び出しに着くまでに確かめる待ち点 1 つあたりの燃料（#1279。約 10 ns）。変換が関数ごとに選んで埋める。
+     * 大きな関数（変換した後の本体が [ASYNC_HUGE_BODY_BYTES] 以上）は [ASYNC_SITE_HUGE]。仮の値（確定は #251）。
+     *
+     * 変換の出力に入る値なので、変えるときは `Instrumentation.VERSION` も上げる（[ASYNC_SITE_HUGE]・[ASYNC_HUGE_BODY_BYTES]・[ASYNC_SITE_UNITS] も同じ）
+     */
+    const val ASYNC_SITE: Long = 2
+
+    /**
+     * [ASYNC_SITE] の、大きな関数の値（約 100〜280 ns。HotSpot は 8,000 バイトを超えるメソッドを JIT しないので、桁が変わる）。
+     * 変換の出力に入るので、変えるときは `Instrumentation.VERSION` も上げる
+     */
+    const val ASYNC_SITE_HUGE: Long = 32
+
+    /** [ASYNC_SITE_HUGE] にする、変換した後の関数の本体の大きさ（WASM のバイト数）。変えるときは `Instrumentation.VERSION` も上げる */
+    const val ASYNC_HUGE_BODY_BYTES: Int = 4_096
+
+    /**
+     * 待ち点 1 つの重み（#1279）。巻き直しが通るほかの確かめと構造（ラン、待ち点を含む構造とその運ぶ値、参照の上書きの確かめ）は 1 つが重み 1。
+     * フレームの燃料は、「止まった待ち点までの待ち点の数 × これ」と「その手前のほかの確かめと構造の数」の大きい方に、[ASYNC_SITE]（大きな関数は
+     * [ASYNC_SITE_HUGE]）を掛けてこれで割ったもの。待ち点 1 つの単価は、手前のラン・構造 4 つまでを含み、超える分はランなどが 1 つで単価の 1/4。
+     * lua.wasm の大きな関数は待ち点 1 つに約 5〜7 個で、その入れ子の限界の実測の時間（燃料 1 が約 6 ns）に合う。
+     * 変えるときは `Instrumentation.VERSION` も上げる
+     */
+    const val ASYNC_SITE_UNITS: Long = 4
+
+    /**
+     * 1 回の巻き戻し・巻き直しの費用（燃料）の上限（#1279）。巻き直しは途中で止められないので、これを超える深さで待とうとしたプロセスは、
+     * 巻き直す前に終わらせる。燃料 1 は約 4〜9 ns なので 10 ms 台。仮の値（確定は #251）
+     */
+    const val ASYNC_MAX_COST: Long = 2_000_000
 
     /**
      * GC のオブジェクトを作る命令（`struct.new*`・`array.new*`）1 つの、命令そのものの 1 に足す分（#939）。
@@ -257,16 +291,19 @@ internal object FuelInjector {
         val module = Parser.parse(wasm)
         checkpoint()
         val importSection = module.importSection()
+        // 断る import は、画面の理由では「このコンピューターにない import」にする（#1333）
+        fun refuseImport(imp: Import, message: String): Nothing =
+            throw WasmLoadException(message, userReason = UserReasons.notAvailable("${imp.module()}.${imp.name()}"))
         for (i in 0 until importSection.importCount()) {
             val imp = importSection.getImport(i)
             if (imp is FunctionImport && imp.module() == WasmFuel.IMPORT_MODULE && imp.name() == WasmFuel.IMPORT_NAME) {
-                throw WasmLoadException("${WasmFuel.IMPORT_MODULE}.${WasmFuel.IMPORT_NAME} は予約された import")
+                refuseImport(imp, "${WasmFuel.IMPORT_MODULE}.${WasmFuel.IMPORT_NAME} は予約された import")
             }
             if (imp.module() == WasmFuel.IMPORT_MODULE && imp.name() == WasmFuel.IMPORT_GLOBAL) {
-                throw WasmLoadException("${WasmFuel.IMPORT_MODULE}.${WasmFuel.IMPORT_GLOBAL} は予約された import")
+                refuseImport(imp, "${WasmFuel.IMPORT_MODULE}.${WasmFuel.IMPORT_GLOBAL} は予約された import")
             }
             if (imp.module() == WasmFuel.IMPORT_MODULE && imp.name() == WasmFuel.GC_ALLOC_NAME) {
-                throw WasmLoadException("${WasmFuel.IMPORT_MODULE}.${WasmFuel.GC_ALLOC_NAME} は予約された import")
+                refuseImport(imp, "${WasmFuel.IMPORT_MODULE}.${WasmFuel.GC_ALLOC_NAME} は予約された import")
             }
         }
         val exportSection = module.exportSection()
@@ -274,7 +311,10 @@ internal object FuelInjector {
             if (exportSection.getExport(i).name() == WasmFuel.EXPORT_GLOBAL) throw WasmLoadException("${WasmFuel.EXPORT_GLOBAL} は予約された export")
         }
         val importedGlobals = importSection.count(ExternalType.GLOBAL)
-        if (importedGlobals > 0 && !shared) throw WasmLoadException("グローバルの import には対応していない")
+        if (importedGlobals > 0 && !shared) {
+            val first = (0 until importSection.importCount()).map(importSection::getImport).first { it.importType() == ExternalType.GLOBAL }
+            refuseImport(first, "グローバルの import には対応していない")
+        }
 
         val sections = scanSections(wasm)
         val importedFuncs = importSection.count(ExternalType.FUNCTION)

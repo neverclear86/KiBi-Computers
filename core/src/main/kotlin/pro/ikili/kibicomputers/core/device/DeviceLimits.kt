@@ -25,6 +25,9 @@ internal object DeviceLimits {
     /** 1プロセスが同時に持てる、待たずに積んだ呼び出し（`pending-call`）の数 */
     const val MAX_PENDING_CALLS: Int = 16
 
+    /** 1 台が同時に持てる、待たずに積んだ呼び出しの数（#1396）。待っている `invoke` も数に入るが、`invoke` は断らない */
+    const val MAX_PENDING_CALLS_PER_MACHINE: Int = 64
+
     /** 呼び出し1回の基本の燃料 */
     const val CALL_FUEL: Long = 1000
 

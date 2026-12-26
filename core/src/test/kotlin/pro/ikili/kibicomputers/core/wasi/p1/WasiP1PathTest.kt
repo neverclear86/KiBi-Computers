@@ -29,7 +29,7 @@ import pro.ikili.kibicomputers.core.kernel.withLockValue
 import pro.ikili.kibicomputers.core.runtime.FakeModule
 import pro.ikili.kibicomputers.core.runtime.WasmMemory
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
@@ -163,7 +163,7 @@ class WasiP1PathTest {
                     5 to StdioSource.Object(fileId, HandleRights.ALL),
                 ),
             )
-            val errors = Collections.synchronizedList(ArrayList<Throwable>())
+            val errors = CopyOnWriteArrayList<Throwable>()
             val driver = TestDriver(ProcessKind.BLOCKING, onConfigure = { ctx, b -> WasiP1.register(ctx, b, module, true) }) { ctx ->
                 try {
                     val mem = ctx.instance.memory!!
@@ -309,6 +309,14 @@ class WasiP1PathTest {
         assertEquals(0, p.write(a, "Z"))
         assertEquals("12345Z", m.content("/data/new.txt"))
 
+        // 権利が 0 でも切り詰める。開いた fd では書けない。追記には書く権利が要る（断ったら中身は残る。#1202）
+        assertEquals(-Errno.INVAL.code, p.open(4, "new.txt", oflags = P1.OFLAGS_TRUNC, rights = 0, fdflags = P1.FDFLAGS_APPEND))
+        assertEquals("12345Z", m.content("/data/new.txt"))
+        val z = p.open(4, "new.txt", oflags = P1.OFLAGS_TRUNC, rights = 0)
+        assertTrue(z >= 0, "新しい fd: $z")
+        assertEquals("", m.content("/data/new.txt"))
+        assertEquals(Errno.BADF.code, p.write(z, "x"))
+
         // ディレクトリ
         val d = p.open(3, "data", oflags = P1.OFLAGS_DIRECTORY)
         assertEquals(0, p.call("fd_fdstat_get", d.toLong(), P.STAT.toLong()))
@@ -331,6 +339,7 @@ class WasiP1PathTest {
         // 読み取り専用のマウント
         assertEquals(-Errno.ROFS.code, p.open(3, "ro/f", rights = P1.RIGHT_FD_WRITE))
         assertEquals(-Errno.ROFS.code, p.open(3, "ro/g", oflags = P1.OFLAGS_CREAT, rights = P1.RIGHT_FD_WRITE))
+        assertEquals(-Errno.ROFS.code, p.open(3, "ro/f", oflags = P1.OFLAGS_TRUNC, rights = 0))
         assertTrue(p.open(3, "ro/f") >= 0)
     }
 

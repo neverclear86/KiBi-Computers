@@ -6,7 +6,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
 import pro.ikili.kibicomputers.core.kernel.joinOrFail
 import pro.ikili.kibicomputers.core.runtime.InterpreterReason
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -22,7 +22,7 @@ class CompileFallbackLogTest {
     private class Recorder(debug: Boolean) {
         // JUL のロガーは弱参照で持たれるので、ここで持ったままにする
         private val jul: Logger = Logger.getLogger("kibicomputers.test.compile-fallback-${seq.incrementAndGet()}")
-        val lines: MutableList<Pair<Level, String>> = Collections.synchronizedList(ArrayList())
+        val lines: MutableList<Pair<Level, String>> = CopyOnWriteArrayList()
         val logger: System.Logger = System.getLogger(jul.name)
 
         init {

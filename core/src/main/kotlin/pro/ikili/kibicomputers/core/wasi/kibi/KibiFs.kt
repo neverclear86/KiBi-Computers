@@ -22,7 +22,7 @@ internal object KibiFs {
     /** `source` の長さの上限（バイト。`point` と同じ） */
     const val MAX_SOURCE_BYTES: Int = 4096
 
-    /** `list-mounts`・`list-disks` で、呼び出しごとの燃料に加えて1件ごとに引く燃料（仮の値。確定は #251） */
+    /** `list-mounts`・`list-disks` で、呼び出しごとの燃料に加えて1件ごとに払う燃料（仮の値。確定は #251） */
     const val MOUNT_LIST_FUEL_PER_ENTRY: Long = 10
 
     /** WIT の `fs-kind`。[ordinal] が判別子（`disk` 0・`image` 1・`tmp` 2・`dev` 3） */
@@ -46,19 +46,19 @@ internal object KibiFs {
 
     /**
      * マウントの一覧（`list-mounts`。待たない）。並びはマウントを足した順。カーネルロックの中で表を写し、ロックの外で容量を読み
-     * （`ctx.listMounts`）、件数 × [MOUNT_LIST_FUEL_PER_ENTRY] の燃料を引く
+     * （`ctx.listMounts`）、件数 × [MOUNT_LIST_FUEL_PER_ENTRY] の燃料を足す
      */
     fun listMounts(ctx: ProcessContext): List<MountInfo> {
-        val entries = ctx.listMounts().map { mountInfoOf(it) }
-        ctx.chargeFuel(entries.size * MOUNT_LIST_FUEL_PER_ENTRY)
-        return entries
+        val listed = ctx.listMounts()
+        ctx.hostWork.add(listed.size * MOUNT_LIST_FUEL_PER_ENTRY)
+        return listed.map { mountInfoOf(it) }
     }
 
-    /** 挿さっているディスクの一覧（`list-disks`。待たない）。並びはスロットの順。件数 × [MOUNT_LIST_FUEL_PER_ENTRY] の燃料を引く */
+    /** 挿さっているディスクの一覧（`list-disks`。待たない）。並びはスロットの順。件数 × [MOUNT_LIST_FUEL_PER_ENTRY] の燃料を足す */
     fun listDisks(ctx: ProcessContext): List<DiskInfo> {
-        val entries = ctx.listDisks().map { diskInfoOf(it) }
-        ctx.chargeFuel(entries.size * MOUNT_LIST_FUEL_PER_ENTRY)
-        return entries
+        val listed = ctx.listDisks()
+        ctx.hostWork.add(listed.size * MOUNT_LIST_FUEL_PER_ENTRY)
+        return listed.map { diskInfoOf(it) }
     }
 
     /** カーネルの写し [m] を `mount-info` にする */

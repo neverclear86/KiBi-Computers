@@ -12,6 +12,7 @@ permissions:
 # ジョブの構成（#984）:
 # - assemble: core のテストを抜いた build（接続層・build-logic のテスト・ABI の検査など）と GameTest の 4 段
 # - core-test: core のテスト（:core:test と直列の組の :core:testSerial）を、matrix で組に分けて別々のマシンで回す
+# - crash-restart: サーバーを強制終了して開き直す通しの試験（#1264）
 # - build: 上の全部を needs する集約のジョブ。ブランチ保護の必須チェック名 `build` はこのジョブ（名前を変えない）
 jobs:
   assemble:
@@ -146,6 +147,13 @@ jobs:
           path: ~/.gradle/kibicomputers/downloads
           key: wasm-sources-${{ hashFiles('gradle/lua.properties') }}
 
+      # WASI p1 の準拠テスト（gradle/wasi-testsuite.properties で固定。#1202）。使うのは core のテストだけなので、このジョブにだけ置く。
+      # downloads とは置き場もキーも分ける（あちらのキーは lua.properties だけで決まり、先に保存したジョブの中身で固まる）
+      - uses: actions/cache@v6
+        with:
+          path: ~/.gradle/kibicomputers/wasi-testsuite
+          key: wasi-testsuite-${{ hashFiles('gradle/wasi-testsuite.properties') }}
+
       # テストの段の前の時刻（#1000）。これより前に始まった testsuite は、ビルドキャッシュから戻った古い結果とみなす
       # （core を変えない run では、組 1 の :core:test がキャッシュから戻り、XML も前の回のものが復元される）
       - name: Record the start of core tests
@@ -216,6 +224,69 @@ jobs:
             test-reports-core-${{ matrix.shard }}.txt
             **/build/test-results/**/*.xml
             core/build/thread-dumps/**
+            core/build/machine-swap/**
+          if-no-files-found: warn
+          retention-days: 30
+
+  # サーバーを強制終了して開き直す通しの試験（#1264）。GameTest のサーバーを 2 回起動する。
+  # assemble に足すと全体の時間が延びるので、別のマシンで並べて回す
+  crash-restart:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: |
+            17
+            21
+
+      # キャッシュは書かない（assemble と core-test の組 1 が書く）
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: true
+
+      # assemble と同じ（#1051）
+      - name: Lengthen Gradle network retries
+        run: bash .github/scripts/configure-gradle-network-retry.sh
+
+      - uses: actions/cache@v6
+        with:
+          path: ~/.gradle/kibicomputers/zig
+          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gradle/zig.properties') }}
+
+      # dev ソースセットのリソース（負荷試験のイメージ）が core の p2 のコマンドを要るので、ここでも使う
+      - uses: actions/cache@v6
+        with:
+          path: ~/.gradle/kibicomputers/wasi-sdk
+          key: wasi-sdk-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gradle/wasi-sdk.properties') }}
+
+      - uses: actions/cache@v6
+        with:
+          path: ~/.gradle/kibicomputers/downloads
+          key: wasm-sources-${{ hashFiles('gradle/lua.properties') }}
+
+      - name: Crash and restart (NeoForge 1.21.1)
+        timeout-minutes: 40
+        run: ./gradlew :platform-neoforge-1.21.1:runCrashRestartTestServer --console=plain
+
+      # 2 回の起動のログ（1 回目のものは 2 回目の起動で latest.log から退避される）。assemble の artifact と
+      # まとめるときにパスが重ならないように、別の場所に写してから上げる
+      - name: Collect the server logs
+        if: failure() || cancelled()
+        run: |
+          mkdir -p crash-restart-logs
+          cp -r platform-neoforge-1.21.1/run/logs/. crash-restart-logs/ || true
+          echo "job=crash-restart run=${{ github.run_id }} attempt=${{ github.run_attempt }} sha=${{ github.sha }}" > test-reports-crash-restart.txt
+
+      - if: failure() || cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-reports-crash-restart-attempt-${{ github.run_attempt }}
+          path: |
+            test-reports-crash-restart.txt
+            crash-restart-logs/**
           if-no-files-found: warn
           retention-days: 30
 
@@ -223,7 +294,7 @@ jobs:
   # if: always() がないと、ほかのジョブが落ちたときにこのジョブが skipped になり、必須チェックが通った扱いになる
   build:
     if: always()
-    needs: [assemble, core-test]
+    needs: [assemble, core-test, crash-restart]
     runs-on: ubuntu-latest
     steps:
       # どこかのジョブが落ちたかキャンセルされたら、ジョブごとの artifact を test-reports-attempt-<n> に 1 つにまとめる（#394・#984）。
@@ -243,6 +314,7 @@ jobs:
         env:
           ASSEMBLE: ${{ needs.assemble.result }}
           CORE_TEST: ${{ needs.core-test.result }}
+          CRASH_RESTART: ${{ needs.crash-restart.result }}
         run: |
-          echo "assemble: $ASSEMBLE, core-test: $CORE_TEST"
-          test "$ASSEMBLE" = success && test "$CORE_TEST" = success
+          echo "assemble: $ASSEMBLE, core-test: $CORE_TEST, crash-restart: $CRASH_RESTART"
+          test "$ASSEMBLE" = success && test "$CORE_TEST" = success && test "$CRASH_RESTART" = success

@@ -582,6 +582,17 @@ noinline fn openDotFile(name: []const u8) ?io.Fd {
     };
 }
 
+/// [fd]（普通のファイル）の先頭を見て、バイナリなら知らせて true。読む位置は頭に戻す（#1333）。
+/// [dot] の再帰のスタックに先頭のバッファを残さないように、別の関数にする
+noinline fn refuseDotBinary(fd: io.Fd, name: []const u8) bool {
+    var head: [kibi.cli.SCRIPT_HEAD]u8 = undefined;
+    const n = io.readAll(fd, &head) catch 0;
+    _ = io.seek(fd, 0, .set) catch {};
+    const why = exec.binaryRefusal(head[0..n]) orelse return false;
+    util.complain(&.{ ".: ", name, ": ", why });
+    return true;
+}
+
 fn dot(args: []const []const u8) Error!u8 {
     if (args.len == 0) {
         util.complain(&.{".: filename argument required"});
@@ -593,6 +604,12 @@ fn dot(args: []const []const u8) Error!u8 {
         util.complain(&.{ ".: ", args[0], ": ", kibi.errno.describe(e) });
         return 1;
     };
+    // バイナリは文として読まない（大きさの上限より先に見る。WASM は大きいことが多い）
+    if (st.kind == .file and refuseDotBinary(fd, args[0])) {
+        io.close(fd) catch {};
+        state.status = 126;
+        return 126;
+    }
     // 読み込み先は変数・関数と同じ残る領域なので、その半分までにする
     if (st.size > MAX_DOT_SIZE) {
         io.close(fd) catch {};

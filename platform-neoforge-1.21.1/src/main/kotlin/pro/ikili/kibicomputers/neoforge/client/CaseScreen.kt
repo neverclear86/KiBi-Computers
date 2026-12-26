@@ -4,6 +4,7 @@ import net.minecraft.client.gui.GuiGraphics
 import net.minecraft.client.gui.components.Button
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen
 import net.minecraft.network.chat.Component
+import net.minecraft.network.chat.ComponentUtils
 import net.minecraft.util.FormattedCharSequence
 import net.minecraft.world.entity.player.Inventory
 import pro.ikili.kibicomputers.core.KiBiComputers
@@ -42,12 +43,19 @@ class CaseScreen(menu: CaseMenu, playerInventory: Inventory, title: Component) :
     }
 
     override fun renderTooltip(graphics: GuiGraphics, x: Int, y: Int) {
-        // 冷えた起動の理由が欄に収まらないときは、状態の欄を指すと全文を出す（#1197）
-        val cold = coldBootText()
-        if (cold != null && font.width(cold.string) > STATUS_WIDTH &&
-            x >= leftPos + 8 && x < leftPos + imageWidth - 8 && y >= topPos + CaseMenu.STATUS_Y && y < topPos + CaseMenu.STATUS_Y + 18
-        ) {
-            graphics.renderTooltip(font, font.split(cold, TOOLTIP_WIDTH), x, y)
+        // 冷えた起動の理由（#1197）・つなげないデバイスの数（#1295）が欄に収まらないときは、指すと全文を出す。
+        // 理由は状態の行と合わせた2行、数はその下の1行を指す
+        val cut = if (x < leftPos + 8 || x >= leftPos + imageWidth - 8) {
+            null
+        } else {
+            when (y - topPos - CaseMenu.STATUS_Y) {
+                in 0 until DEVICES_LINE -> coldBootText()
+                in DEVICES_LINE until DEVICES_LINE + LINE_HEIGHT -> devicesText()
+                else -> null
+            }
+        }
+        if (cut != null && font.width(cut.string) > STATUS_WIDTH) {
+            graphics.renderTooltip(font, font.split(cut, TOOLTIP_WIDTH), x, y)
             return
         }
         val slot = hoveredSlot
@@ -87,15 +95,17 @@ class CaseScreen(menu: CaseMenu, playerInventory: Inventory, title: Component) :
         if (cold == null) {
             // 2行まで折り返す
             font.split(statusText(), STATUS_WIDTH).take(2).forEachIndexed { i, line ->
-                graphics.drawString(font, line, 19, CaseMenu.STATUS_Y + i * 9, color, false)
+                graphics.drawString(font, line, 19, CaseMenu.STATUS_Y + i * LINE_HEIGHT, color, false)
             }
-            return
+        } else {
+            // 冷えた起動で動いているときは、1行目に状態、2行目に理由を出す（#1197）。理由が長くて幅に収まらないときは、
+            // 2行目を「…」で切り、全文は状態の欄を指したときの吹き出しに出す（折り返すと理由の行が欄の外に出る）
+            val status = statusText()
+            graphics.drawString(font, font.split(status, STATUS_WIDTH).firstOrNull() ?: FormattedCharSequence.EMPTY, 19, CaseMenu.STATUS_Y, color, false)
+            graphics.drawString(font, fitToWidth(cold), 19, CaseMenu.STATUS_Y + LINE_HEIGHT, color, false)
         }
-        // 冷えた起動で動いているときは、1行目に状態、2行目に理由を出す（#1197）。理由が長くて幅に収まらないときは、
-        // 2行目を「…」で切り、全文は状態の欄を指したときの吹き出しに出す（折り返すと理由の行が欄の外に出る）
-        val status = statusText()
-        graphics.drawString(font, font.split(status, STATUS_WIDTH).firstOrNull() ?: FormattedCharSequence.EMPTY, 19, CaseMenu.STATUS_Y, color, false)
-        graphics.drawString(font, fitToWidth(cold), 19, CaseMenu.STATUS_Y + 9, color, false)
+        // つなげないデバイスがあれば、その下の1行に数を出す（#1295）
+        devicesText()?.let { graphics.drawString(font, fitToWidth(it), 19, CaseMenu.STATUS_Y + DEVICES_LINE, LABEL, false) }
     }
 
     /** [text] を幅 [STATUS_WIDTH] に収める。収まらなければ、末尾を「...」に替える */
@@ -108,13 +118,8 @@ class CaseScreen(menu: CaseMenu, playerInventory: Inventory, title: Component) :
     /** 状態の行（エラーの理由・足りない部品を含む） */
     private fun statusText(): Component = when (menu.status) {
         ComputerStatus.ERROR -> when (menu.error) {
-            ComputerError.MISSING_PARTS -> {
-                val names = menu.missingParts.map { partName(it) }
-                val joined = names.drop(1).fold(names.firstOrNull() ?: Component.empty()) { acc, name ->
-                    Component.empty().append(acc).append(", ").append(name)
-                }
-                Component.translatable("$PREFIX.error.missing_parts", joined)
-            }
+            ComputerError.MISSING_PARTS ->
+                Component.translatable("$PREFIX.error.missing_parts", joined(menu.missingParts.map { partName(it) }))
             ComputerError.CRASHED -> Component.translatable("$PREFIX.error.crashed")
             ComputerError.BOOT_FAILED -> menu.bootFailure
                 ?.let { Component.translatable("$PREFIX.error.boot_failed.${it.name.lowercase()}") }
@@ -131,6 +136,15 @@ class CaseScreen(menu: CaseMenu, playerInventory: Inventory, title: Component) :
         return Component.translatable("$PREFIX.cold_boot", Component.translatable("$PREFIX.cold_boot.${cause.name.lowercase()}"))
     }
 
+    /** つなげないデバイスの数の行（#1295）。どちらも 0 なら `null`（電源が入っていなければ 0） */
+    private fun devicesText(): Component? {
+        val reasons = listOf("in_use" to menu.inUseDevices, "over_limit" to menu.overLimitDevices)
+            .filter { (_, count) -> count > 0 }
+            .map { (reason, count) -> Component.translatable("$PREFIX.devices.$reason", count) }
+        if (reasons.isEmpty()) return null
+        return Component.translatable("$PREFIX.devices", joined(reasons))
+    }
+
     private companion object {
         const val PREFIX = "gui.${KiBiComputers.MOD_ID}.case"
         const val POWER_KEY = "$PREFIX.power"
@@ -139,6 +153,10 @@ class CaseScreen(menu: CaseMenu, playerInventory: Inventory, title: Component) :
         const val STATUS_WIDTH = CaseMenu.IMAGE_WIDTH - 19 - 8
         const val TOOLTIP_WIDTH = 160
         const val ELLIPSIS = "..."
+
+        /** 状態の欄の1行の高さと、数の行の位置（状態の欄の上から） */
+        const val LINE_HEIGHT = 9
+        const val DEVICES_LINE = LINE_HEIGHT * 2
 
         const val POWER_X = 124
         const val POWER_Y = 18
@@ -150,6 +168,9 @@ class CaseScreen(menu: CaseMenu, playerInventory: Inventory, title: Component) :
         const val SLOT = 0xFF8B8B8B.toInt()
         const val SLOT_LABEL = 0xFF5A5A5A.toInt()
         const val LABEL = 0xFF404040.toInt()
+
+        /** [names] を「, 」でつなぐ */
+        fun joined(names: List<Component>): Component = ComponentUtils.formatList(names, Component.literal(", ")) { it }
 
         fun statusKey(status: ComputerStatus): String = "$PREFIX.status.${status.name.lowercase()}"
 

@@ -40,7 +40,7 @@ import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -58,10 +58,13 @@ class KilledOnSaveNoticeTest {
     @TempDir
     lateinit var dir: Path
 
+    /** スケジューラと保存の置き場で共有する、モジュールの置き場（#1285） */
+    private val modules = MemoryModuleStore()
+
     private val limit = Duration.ofSeconds(120)
     private val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
 
-    private fun newStore(): MachineSaveStore = MachineSaveStore(Files.createDirectories(dir.resolve("saves")), MachineIdIndex(), "test")
+    private fun newStore(): MachineSaveStore = MachineSaveStore(Files.createDirectories(dir.resolve("saves")), MachineIdIndex(), "test", modules = modules)
 
     private fun bootConfig(): BootConfig = BootConfig.builder().addBootDisk("none").build()
 
@@ -82,7 +85,7 @@ class KilledOnSaveNoticeTest {
 
     /** 知らせの記録。受け手の中で、その時点までにコンソールに配られた出力を取る */
     private class Finished(private val console: Console, private val onFinished: (Machine, RestoreOutcome) -> Unit = { _, _ -> }) {
-        val outcomes: MutableList<Pair<RestoreOutcome, ColdBootCause?>> = Collections.synchronizedList(ArrayList())
+        val outcomes: MutableList<Pair<RestoreOutcome, ColdBootCause?>> = CopyOnWriteArrayList()
 
         @Volatile
         var consoleInListener: String? = null
@@ -94,10 +97,10 @@ class KilledOnSaveNoticeTest {
         }
     }
 
-    private fun capture(m: Machine): MachineSnapshotSource {
+    private fun capture(m: Machine, policy: CapturePolicy = CapturePolicy.SKIP_IF_TRANSIENT): MachineSnapshotSource {
         var source: MachineSnapshotSource? = null
         eventually(10_000, "写しが取れない") {
-            source = m.captureSnapshot(CapturePolicy.SKIP_IF_TRANSIENT, null, FullSaveRule(1.0))
+            source = m.captureSnapshot(policy, null, FullSaveRule(1.0))
             source != null
         }
         return source!!
@@ -167,7 +170,7 @@ class KilledOnSaveNoticeTest {
     @Test
     fun `写しの中で殺したブロッキング型の子は、戻すとKILLEDのゾンビで親に数えてあり、受け手の後にコンソールへ1行ずつ出る`() = timeout(limit) {
         val store = newStore()
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val saved = saveWithBlockers(h, store, listOf("blocker\u001b[2J", null))
             assertEquals(saved.children, saved.killed, "殺した pid を KILLED 節に書いていない")
 
@@ -212,7 +215,7 @@ class KilledOnSaveNoticeTest {
     @Test
     fun `一度に殺した数が上限を超えると、残りは数だけの1行にまとめる`() = timeout(limit) {
         val store = newStore()
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val count = Machine.MAX_KILLED_NOTICES + 3
             val saved = saveWithBlockers(h, store, List(count) { "b$it" })
             assertEquals(count, saved.killed.size)
@@ -229,13 +232,14 @@ class KilledOnSaveNoticeTest {
     @Test
     fun `initを写しの中で殺した写しは、冷えた起動の前に1行出し、取り消せば冷えた起動を始めず出さない`() = timeout(limit) {
         val store = newStore()
-        Harness().use { h ->
+        Harness(moduleStore = modules).use { h ->
             val m = h.machine()
             val gate = Gate(m)
             val init = m.spawnTest(h.program(emptyModule()), gated(gate, kind = ProcessKind.BLOCKING))
             h.tickUntilTrue { m.stateOf(init) == ProcessState.WAITING_EVENT }
             m.lock.withLockValue { m.kernel.initPid = init }
-            val identity = store.write(store.assignNewId(owner)!!, owner, capture(m)).identity
+            // init が保存できない台を写すのは、アンロード・停止の方針だけ（#1274）
+            val identity = store.write(store.assignNewId(owner)!!, owner, capture(m, CapturePolicy.KILL_TRANSIENT)).identity
             assertEquals(ColdBootReason.INIT_KILLED.code, store.readGeneration(identity.id, identity.generation).snapshot.coldBootCode)
             gate.open()
             m.close()
@@ -307,7 +311,7 @@ class KilledOnSaveNoticeTest {
     fun `起動の途中・再起動の待ちの写しの冷えた起動では、initを殺した1行を出さない`() = timeout(limit) {
         for ((reboot, reason) in listOf(false to ColdBootReason.BOOTING, true to ColdBootReason.REBOOT_PENDING)) {
             val store = newStore()
-            Harness().use { h ->
+            Harness(moduleStore = modules).use { h ->
                 val identity = saveWholeTransient(h, store, reboot)
                 // 理由は非 null で、init を殺した写しと同じ KILLED 節に書く（ColdBootCause は KILLED_SECTION のまま）
                 assertEquals(reason.code, store.readGeneration(identity.id, identity.generation).snapshot.coldBootCode, "理由が違う")
@@ -326,7 +330,7 @@ class KilledOnSaveNoticeTest {
     @Test
     fun `殺していない写しの冷えた起動では出さない`() = timeout(limit) {
         val store = newStore()
-        Harness().use { h ->
+        Harness(moduleStore = modules).use { h ->
             val m = h.machine()
             val gate = Gate(m)
             // 保存に対応した待機点型でも、テストの層は読む側が拒む（UNSUPPORTED_PROCESS。殺したものはない）

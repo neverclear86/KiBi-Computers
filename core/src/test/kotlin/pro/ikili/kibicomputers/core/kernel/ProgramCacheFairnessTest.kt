@@ -11,9 +11,9 @@ import pro.ikili.kibicomputers.core.kernel.process.ProgramLoadBusyException
 import pro.ikili.kibicomputers.core.kernel.sched.FairShareGroup
 import pro.ikili.kibicomputers.core.runtime.TestModules
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
-import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
@@ -31,8 +31,8 @@ class ProgramCacheFairnessTest {
     @Suppress("UNUSED_PARAMETER")
     private fun loader(b: ByteArray): Program = Program.load(runtime, TestModules.ADD)
 
-    private fun ProgramCache.load(owner: Long, group: FairShareGroup, n: Int, loader: (ByteArray) -> Program, limitGroup: Boolean = true): CompletableFuture<Program> =
-        load(owner, group, limitGroup, bytes(n), true, emptySet(), loader)
+    private fun ProgramCache.load(owner: Long, group: FairShareGroup, n: Int, loader: (ByteArray) -> Program, refusable: Boolean = true): CompletableFuture<Program> =
+        load(owner, group, refusable, bytes(n), true, emptySet(), loader)
 
     @Test
     fun `1人が多くの台で積んでも、別の持ち主の読み込みは1件ごとに順番が回ってくる`() {
@@ -40,7 +40,7 @@ class ProgramCacheFairnessTest {
         try {
             val cache = ProgramCache(100, Long.MAX_VALUE, pool, maxPendingPerOwner = 100)
             val gate = CountDownLatch(1)
-            val order = Collections.synchronizedList(ArrayList<Int>())
+            val order = CopyOnWriteArrayList<Int>()
             val started = CountDownLatch(1)
             val tracking = { n: Int -> { by: ByteArray -> started.countDown(); gate.await(); order += n; loader(by) } }
             // 持ち主 a の台 1 が読み込み始めて止まってから、a の台 2〜10 が 1 つずつ、後から b の台が 1 つ。
@@ -75,7 +75,7 @@ class ProgramCacheFairnessTest {
             val e = assertThrows<ExecutionException> { cache.load(3, a, 3, slow).get() }
             assertTrue(e.cause is ProgramLoadBusyException)
             // init・復元（上限を見ない）は断らず、組の数には入れる
-            val boot = cache.load(3, a, 4, slow, limitGroup = false)
+            val boot = cache.load(3, a, 4, slow, refusable = false)
             assertEquals(3, cache.pendingOfGroup(a))
             // 別の持ち主は受け付ける。相乗りは数えない
             val other = cache.load(4, b, 5, slow)
@@ -97,7 +97,7 @@ class ProgramCacheFairnessTest {
         try {
             val cache = ProgramCache(100, Long.MAX_VALUE, pool, maxPendingPerOwner = 8)
             val gate = CountDownLatch(1)
-            val started = Collections.synchronizedList(ArrayList<Int>())
+            val started = CopyOnWriteArrayList<Int>()
             val tracking = { n: Int -> { by: ByteArray -> started += n; gate.await(); loader(by) } }
             val running = cache.load(9, b, 9, tracking(9))
             eventually { started.isNotEmpty() }

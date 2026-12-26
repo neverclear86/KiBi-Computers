@@ -318,7 +318,7 @@ object PlayerAccessGameTests {
      * 爆発の後に置く目印の物が検索に出ることで確かめる
      */
     @JvmStatic
-    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = 400)
+    @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = 1200)
     fun ownedCasesSurviveExplosions(helper: GameTestHelper) {
         val alex = player(helper, "Alex131e")
         val stranger = player(helper, "Stranger131e")
@@ -326,6 +326,9 @@ object PlayerAccessGameTests {
         val blasts = ArrayList<Blast>()
         fun setUp(name: String, access: (CaseBlockEntity) -> Unit, explode: (Vec3) -> Unit) {
             val slot = FarChunks.allocate(helper)
+            // エンティティが tick する段には、まわり 2 チャンクが FULL である必要がある。生成はワーカーのスレッドで実時間かかるので、
+            // tick の中で待たず、先に同期で生成する（#1374、#934）
+            FarChunks.generate(level, slot.chunk, radius = 2)
             val pos = slot.pos(8, 200, 8)
             level.setBlock(pos, KiBiBlocks.CASES.getValue(CaseTier.BASIC).get().defaultBlockState(), 3)
             level.setBlock(pos.east(), Blocks.DIRT.defaultBlockState(), 3)
@@ -348,17 +351,14 @@ object PlayerAccessGameTests {
         }) { level.explode(null, it.x, it.y, it.z, 4.0f, Level.ExplosionInteraction.BLOCK) }
 
         // 強制読み込みしたチャンクが FULL に上がり、エンティティのセクションが見えるようになるまで待つ。見えないうちは
-        // 落とし物が検索に出ない（1 tick では上がりきらないことがある）
-        fun ready() = blasts.all { level.areEntitiesLoaded(it.slot.chunk.toLong()) && level.isPositionEntityTicking(it.pos) }
-        fun blastWhenReady(ticksLeft: Int, run: () -> Unit) {
-            if (ready()) {
-                run()
-            } else {
-                helper.assertTrue(ticksLeft > 0, "the blast chunks should become entity ticking")
-                helper.runAfterDelay(1) { blastWhenReady(ticksLeft - 1, run) }
-            }
-        }
-        helper.runAfterDelay(1) { blastWhenReady(200) {
+        // 落とし物が検索に出ない（1 tick では上がりきらないことがある）。エンティティのセクションの読み込みは別のスレッドなので、
+        // 自分で tick を数えて打ち切らず、上限は timeoutTicks に任せる（#1374）。thenIdle はケースの onLoad を待つ分
+        helper.startSequence().thenIdle(1).thenWaitUntil {
+            helper.assertTrue(
+                blasts.all { level.areEntitiesLoaded(it.slot.chunk.toLong()) && level.isPositionEntityTicking(it.pos) },
+                "the blast chunks should become entity ticking",
+            )
+        }.thenExecute {
             val store = WorldMachineSaves.current!!
             for (b in blasts) {
                 b.be.computer.prepareUnload()
@@ -396,8 +396,7 @@ object PlayerAccessGameTests {
                 b.slot.release()
             }
             ServerMachines.drainSaves()
-            helper.succeed()
-        } }
+        }.thenSucceed()
     }
 
     /** mob の破壊（ウィザーなど。`LivingDestroyBlockEvent`）は、持ち主のあるケースでは止まり、持ち主のないケースでは止まらない */

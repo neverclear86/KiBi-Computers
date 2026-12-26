@@ -84,6 +84,23 @@ class MachineSaveStoreTest {
     }
 
     @Test
+    fun `置き換えの直前の口は、tmpを書き終えて世代のファイルがまだない時点で呼ばれる`() {
+        val identity = store.assignNewId(p)!!
+        val seen = ArrayList<Triple<Path, Boolean, Long>>()
+        store.changeHook = StoreChangeHook { change, file ->
+            if (change == StoreChange.RENAME && file.fileName.toString() != OwnerRecord.FILE_NAME) {
+                val tmp = file.resolveSibling("${file.fileName}.tmp")
+                seen += Triple(file, Files.exists(file), Files.size(tmp))
+            }
+        }
+        val written = store.write(identity, p, source)
+        val file = store.generationFile(identity.id, 1)
+        // 世代のファイルの置き換えは 1 回だけ
+        assertEquals(listOf(Triple(file, false, written.fileBytes.toLong())), seen)
+        assertTrue(Files.exists(file))
+    }
+
+    @Test
     fun `tmpが残っても世代として読まない`() {
         val identity = writeTimes(store.assignNewId(p)!!, 1)
         Files.write(store.directoryOf(identity.id).resolve("5.bin.tmp"), byteArrayOf(1))

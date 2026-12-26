@@ -10,6 +10,8 @@ import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
+import pro.ikili.kibicomputers.core.persist.DiskSpace
+import pro.ikili.kibicomputers.core.persist.DiskSpaceGuard
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
@@ -374,6 +376,63 @@ class DiskFileSystemTest {
     }
 
     @Test
+    fun `ホストの空きが足りない間は、伸ばす操作だけをNOSPCで断る`() {
+        val floor = DiskSpaceGuard.MIN_FREE_BYTES
+        var now = 0L
+        var free = 2 * floor
+        var measured = 0
+        val space = DiskSpaceGuard({ measured++; DiskSpace(free, 10 * floor) }, { now })
+        val fs = DiskFileSystem.open(dir.resolve("disk"), DiskQuota(maxBytes = 16L * 1024 * 1024), space = space).also { opened += it }
+        val node = fs.createFile(p("/f"))
+        val bytes = ByteArray(100) { 1 }
+        assertEquals(100, fs.write(node, 0, bytes, 0, 100))
+        free = 0
+        now += Long.MAX_VALUE / 4
+        errno(Errno.NOSPC) { fs.append(node, bytes, 0, 1) }
+        errno(Errno.NOSPC) { fs.setSize(node, 101) }
+        errno(Errno.NOSPC) { fs.allocate(node, 101) }
+        errno(Errno.NOSPC) { fs.createFile(p("/g")) }
+        errno(Errno.NOSPC) { fs.createDirectory(p("/d")) }
+        // 容量に収まる大きな伸びを断られ続けても、測り直さない
+        val before = measured
+        repeat(20) {
+            errno(Errno.NOSPC) { fs.setSize(node, 8L * 1024 * 1024) }
+            errno(Errno.NOSPC) { fs.allocate(node, 8L * 1024 * 1024) }
+        }
+        assertEquals(before, measured)
+        // 上書き・縮小・名前の変更・削除は通す（空きを作る操作を塞がない）。はみ出す書き込みは、伸ばさない分だけ書く
+        assertEquals(100, fs.write(node, 0, bytes, 0, 100))
+        assertEquals(10, fs.write(node, 90, bytes, 0, 100))
+        fs.rename(p("/f"), p("/h"), requireDirectory = false)
+        fs.setSize(node, 50)
+        fs.removeFile(p("/h"))
+        assertEquals(0, fs.usedEntries)
+        free = 2 * floor
+        now += Long.MAX_VALUE / 4
+        fs.createFile(p("/g"))
+    }
+
+    @Test
+    fun `容量で断る伸びは、空きの番人が足した量に数えない`() {
+        var measured = 0
+        // 時計を止めて、足した量でだけ測り直させる
+        val space = DiskSpaceGuard({ measured++; DiskSpace(Long.MAX_VALUE, Long.MAX_VALUE) }, { 0L })
+        val fs = DiskFileSystem.open(dir.resolve("disk"), DiskQuota(maxBytes = 1024 * 1024), space = space).also { opened += it }
+        val node = fs.createFile(p("/f"))
+        assertEquals(1, measured)
+        val bytes = ByteArray(1)
+        repeat(3) {
+            errno(Errno.NOSPC) { fs.setSize(node, DiskSpaceGuard.MEASURE_BYTES) }
+            errno(Errno.NOSPC) { fs.allocate(node, Long.MAX_VALUE) }
+            // 32 ビットを超える位置（下の 32 ビットだけを見ると、容量の残りが正になる）
+            errno(Errno.NOSPC) { fs.write(node, 1L shl 32, bytes, 0, 1) }
+            errno(Errno.NOSPC) { fs.write(node, Long.MAX_VALUE / 2, bytes, 0, 1) }
+        }
+        assertEquals(1, measured)
+        assertEquals(0L, fs.statNode(node).size)
+    }
+
+    @Test
     fun `マウントのときに数え直し、外で上限を超えて置かれていても読める`() {
         val d = Files.createDirectories(dir.resolve("disk"))
         Files.createDirectories(d.resolve("sub"))
@@ -446,6 +505,29 @@ class DiskFileSystemTest {
     }
 
     @Test
+    fun `フォルダを作ったときだけ知らせ、作った後に取り消されても知らせる（#1319）`() {
+        val created = AtomicInteger()
+        val root = dir.resolve("disks/new")
+        assertThrows<DiskOpenCancelledException> { DiskFileSystem.open(root, cancelled = { true }, onCreated = { created.incrementAndGet() }) }
+        assertEquals(1, created.get())
+        opened += DiskFileSystem.open(root, onCreated = { created.incrementAndGet() })
+        assertEquals(1, created.get(), "前からあるフォルダ")
+    }
+
+    @Test
+    fun `置き場が普通のファイルで塞がれていれば、開けず、作らず、ファイルも変えない（#1319）`() {
+        // ディスクの置き方を変える版が、古い版に触らせないための形（docs/design/persistence.md の「方式と置き場」）
+        val blocked = dir.resolve("disks")
+        Files.write(blocked, "moved".toByteArray())
+        val created = AtomicInteger()
+        for (root in listOf(blocked.resolve("id"), blocked)) {
+            assertThrows<java.io.IOException> { DiskFileSystem.open(root, onCreated = { created.incrementAndGet() }) }
+        }
+        assertEquals(0, created.get())
+        assertEquals("moved", String(Files.readAllBytes(blocked)))
+    }
+
+    @Test
     fun `取り消された開き手は世代を進めず、今の持ち主を締め出さず、取った分を返す`() {
         // #588: 取り消しはリースのロックの中で見る
         val leases = HostDiskLeases.size
@@ -513,6 +595,20 @@ class DiskFileSystemTest {
         vfs.close(created)
         errno(Errno.EXIST) { vfs.open(p("/new"), OpenOptions(write = true, create = true, exclusive = true)) }
         assertEquals(0, budget.inUse)
+    }
+
+    @Test
+    fun `書く権利なしのO_TRUNCで、ホストのファイルが空になり、使用量が戻る（#1202）`() {
+        val fs = disk()
+        val vfs = mounted(fs)
+        fs.writeAll("/f", "hello")
+        assertEquals(5 + DiskFileSystem.ENTRY_COST, fs.usedBytes)
+        val f = vfs.open(p("/f"), OpenOptions(read = true, truncate = true))
+        assertEquals(0, Files.size(dir.resolve("disk/f")))
+        assertEquals(DiskFileSystem.ENTRY_COST, fs.usedBytes)
+        errno(Errno.BADF) { vfs.write(f, ByteArray(1), 0, 1) }
+        vfs.close(f)
+        assertEquals(0, fs.openHandles)
     }
 
     // 作る open で createFile が失敗したとき、予約した枠を返す経路（Vfs.openOnce の catch 2つ。#469）

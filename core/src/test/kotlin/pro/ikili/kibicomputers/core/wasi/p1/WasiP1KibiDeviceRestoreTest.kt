@@ -50,7 +50,7 @@ import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import java.nio.ByteBuffer
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
@@ -63,6 +63,9 @@ import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 class WasiP1KibiDeviceRestoreTest {
     @TempDir
     lateinit var dir: Path
+
+    /** スケジューラと保存の置き場で共有する、モジュールの置き場（#1285） */
+    private val modules = MemoryModuleStore()
 
     private val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
     private val address = "00000000-0000-4000-8000-0000000000b7"
@@ -179,16 +182,16 @@ class WasiP1KibiDeviceRestoreTest {
     @ParameterizedTest
     @EnumSource(Stage::class)
     fun `invokeで待っている間に保存して戻しても、メソッドは1回だけ走り、実行中のものはinterrupted`(stage: Stage) = timeout(Duration.ofSeconds(120)) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         val calls = AtomicInteger()
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val saved = save(h, store, stage, calls)
             val before = calls.get()
             assertEquals(if (stage == Stage.QUEUED) 0 else 1, before, "保存する前に走った回数")
 
             val m = h.machine(fuelPerTick = 10_000_000)
-            val outcomes = Collections.synchronizedList(ArrayList<RestoreOutcome>())
-            val errors = Collections.synchronizedList(ArrayList<Throwable>())
+            val outcomes = CopyOnWriteArrayList<RestoreOutcome>()
+            val errors = CopyOnWriteArrayList<Throwable>()
             val listener = RestoreListener { machine, outcome, _ ->
                 try {
                     if (outcome == RestoreOutcome.RESTORED) {
@@ -237,12 +240,12 @@ class WasiP1KibiDeviceRestoreTest {
      */
     @Test
     fun `予算で持ち越しの列にいる間にマシン全体を保存して戻すと、呼び出しを積み直して結果が届く`() = timeout(Duration.ofSeconds(120)) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         val calls = AtomicInteger()
         // 時計はホストの呼び出しの中でだけ進める（hog の1件で予算を使い切る）。結果を実際の時間に依らないものにする
         val clock = AtomicLong(1_000_000)
         val config = SchedulerConfig.builder().maxConcurrentMachines(4).maxBlockingProcesses(64).mainThreadBudgetNanos(BUDGET_NANOS).build()
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore(), schedulerConfig = config, nanoTime = { clock.get() }).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules, schedulerConfig = config, nanoTime = { clock.get() }).use { h ->
             // 予算を使い切る台。毎 tick 1台だけが実行され、残りは持ち越しの列の前に残るので、後から積んだ台はその後ろで待つ
             val hogs = (1..HOGS).map { h.machine() }
             fun tick() {
@@ -282,9 +285,9 @@ class WasiP1KibiDeviceRestoreTest {
             assertEquals(0, calls.get(), "閉じた台の呼び出しは走らない")
 
             val restoredOn = h.machine(fuelPerTick = 10_000_000)
-            val outcomes = Collections.synchronizedList(ArrayList<RestoreOutcome>())
-            val errors = Collections.synchronizedList(ArrayList<Throwable>())
-            val redispatched = Collections.synchronizedList(ArrayList<Int>())
+            val outcomes = CopyOnWriteArrayList<RestoreOutcome>()
+            val errors = CopyOnWriteArrayList<Throwable>()
+            val redispatched = CopyOnWriteArrayList<Int>()
             val listener = RestoreListener { machine, outcome, _ ->
                 try {
                     if (outcome == RestoreOutcome.RESTORED) {

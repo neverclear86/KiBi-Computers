@@ -14,6 +14,7 @@ import pro.ikili.kibicomputers.core.kernel.process.StepResult
 import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import pro.ikili.kibicomputers.core.runtime.FakeModule
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.WasmInstance
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
@@ -383,7 +384,7 @@ class FuelAccountTest {
             release.countDown()
             eventually { m.stateOf(b).isTerminal }
             assertEquals(100, m.lock.withLockValue { m.kernel.fuel }, "100 + min(30, 0)")
-            assertEquals(permitsBefore, h.scheduler.permits.availablePermits())
+            eventuallyEquals(permitsBefore) { h.scheduler.permits.availablePermits() }
         }
     }
 
@@ -499,7 +500,7 @@ class FuelAccountTest {
                     hostCallModule()
                 }
                 val driver = runDriver(configure = { ctx, b ->
-                    val other = ctx.hostFunction { _, _, _ -> LongArray(0) }
+                    val other = ctx.hostFunction(HostCost.exactForTest(0)) { _, _, _ -> LongArray(0) }
                     b.host(ctx) { _, _, _ -> other.call(stranger, LongArray(0)) }
                 })
                 val pid = m.spawnTest(h.program(module), driver)

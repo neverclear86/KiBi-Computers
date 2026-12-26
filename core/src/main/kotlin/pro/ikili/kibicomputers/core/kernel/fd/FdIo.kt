@@ -55,7 +55,7 @@ internal sealed interface FdReadiness {
  *
  * fd の権利（[HandleRights]）がなければ `BADF`。読み書きを持たない種類のオブジェクトは `INVAL`。
  * パイプの端（[PipeEnd]）は中身の [ByteStream] として読み書きする。向きの違う端（読む端への書き込み、書く端からの読み）は、権利があっても `BADF`。
- * 燃料の課金はしない（ABI 層が `ctx.chargeFuel` で行う）。
+ * 燃料の課金はしない（ABI 層が `ctx.hostWork` に足す。#1268）。
  */
 internal object FdIo {
     /**

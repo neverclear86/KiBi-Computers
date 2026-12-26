@@ -77,6 +77,14 @@ val loadTestWorld = "loadtest-world"
 val cleanLoadTestWorld = cleanWorldTask("cleanLoadTestWorld", file("run/$loadTestWorld"))
 // jar の GameTest（#775）は専用の run/jar-gametest で動くので、既定の名前のワールドをそのまま消す
 val cleanJarGameTestWorld = cleanWorldTask("cleanJarGameTestWorld", file("run/jar-gametest/world"))
+// 強制終了して開き直す通しの試験（#1264。dev の CrashRestartGameTests）。同じワールドで GameTest のサーバーを 2 回起動する:
+// runCrashTestServer は決めた終了コードで落ちて目印を残し、runCrashRestartTestServer（入口。1 回目に依存する）がそのワールドを開き直す
+val crashTestWorld = "crashtest-world"
+val cleanCrashTestWorld = cleanWorldTask("cleanCrashTestWorld", file("run/$crashTestWorld"))
+// 1 回目がプロセスを落とすときの終了コード（落ちたテストの数とは重ならない値）
+val crashTestExitCode = 86
+val crashTestCrashMarker = file("run/$crashTestWorld/kibi-crashed.txt")
+val crashTestRestartMarker = file("run/$crashTestWorld/kibi-restarted.txt")
 // Endive は全 run 共通の additionalRuntimeClasspath（レガシーのクラスパス）に載っている。jar の run ではそこから外し、jar に同梱したものだけを読ませる
 configurations.matching { it.name == "jarGameTestServerLegacyClasspath" }.configureEach {
     exclude(group = "run.endive")
@@ -132,13 +140,6 @@ neoForge {
             systemProperty("kibicomputers.loadTest.claimPaste", providers.gradleProperty("loadTestClaimPaste").getOrElse(""))
             // -PloadTestOs=standard で、Lua の REPL ではなく標準 OS のシェルで測る。standard-p2 は、標準 OS のシェルから p2 のコマンドで計算させる（#821）
             systemProperty("kibicomputers.loadTest.os", providers.gradleProperty("loadTestOs").getOrElse("lua"))
-            // -PloadTestOs=standard-gc（#1063）で、GC のオブジェクトの数え直しが走る台を測る。-PloadTestGcMachines=<n> で作っては待つ台数（既定は全台）、
-            // -PloadTestGcElements=<n> で 1 回に作って捨てる配列の要素の数（既定 4096 = 約 64 KiB）、-PloadTestGcWaitMillis=<ms> で待つ時間（既定 50）、
-            // -PloadTestGcHeavyMachines=<n> で最悪の手間（RAM いっぱいの鎖・大きなテーブル）の台数（既定は busy と、サーバー全体の RAM の勘定に収まる数の小さい方）
-            // -PloadTestMachineRam=<MiB> でマシンの RAM を差し替える（#1095。数え直しの区切りを、RAM を大きくした台で測る。既定は 0 = 設定のまま）
-            for ((property, name) in listOf("gcMachines" to "loadTestGcMachines", "gcElements" to "loadTestGcElements", "gcWaitMillis" to "loadTestGcWaitMillis", "gcHeavyMachines" to "loadTestGcHeavyMachines", "machineRam" to "loadTestMachineRam")) {
-                systemProperty("kibicomputers.loadTest.$property", providers.gradleProperty(name).getOrElse("0"))
-            }
             // -PloadTestDevices=<n> で、n 台に1台の割合でケースの隣に他 MOD 役のデバイス（#153）を置く（既定は 0 = 置かない）
             systemProperty("kibicomputers.dev.testDevices", "true")
             systemProperty("kibicomputers.loadTest.devices", providers.gradleProperty("loadTestDevices").getOrElse("0"))
@@ -182,6 +183,20 @@ neoForge {
                 jvmArgument("-Xlog:gc*,safepoint:file=$log:time,uptime,level,tags")
             }
         }
+        // 強制終了して開き直す通しの試験（#1264）の 2 回の起動。専用の名前空間の試験だけを動かす
+        for ((name, phase) in listOf("crashTestServer" to "crash", "crashRestartTestServer" to "restart")) {
+            register(name) {
+                type = "gameTestServer"
+                programArguments.addAll("--world", crashTestWorld)
+                systemProperty("neoforge.enabledGameTestNamespaces", "${modId}_crash")
+                systemProperty("kibicomputers.crashTest.phase", phase)
+                systemProperty("kibicomputers.crashTest.crashMarker", crashTestCrashMarker.absolutePath)
+                systemProperty("kibicomputers.crashTest.restartMarker", crashTestRestartMarker.absolutePath)
+                systemProperty("kibicomputers.crashTest.exitCode", crashTestExitCode.toString())
+                // ワールドを消すのは 1 回目の前だけ
+                if (phase == "crash") taskBefore(cleanCrashTestWorld)
+            }
+        }
         // 製品の jar（Jar-in-Jar で Endive を同梱したもの）を mods/ に置いて読み、GameTest を流す（#775）。
         // 開発環境の run と違い、MOD のソースセットも Endive もクラスパスに載せないので、同梱の漏れ・モジュールとしての読み込みの
         // 問題（開発環境の additionalRuntimeClasspath では気づけないもの）が出る。試験用のデバイス（dev ソースセット）は jar にないので登録しない
@@ -212,6 +227,29 @@ neoForge {
             sourceSet(dev)
             sourceSet(devDriver.sourceSets.main.get())
         }
+    }
+}
+
+// 1 回目は、決めた終了コードと目印の両方を残したときだけ成功にする（halt せずに終わった・ほかの理由で落ちたら失敗）。
+// 2 回目は 1 回目の成功が前提で、終了コード 0 に加えて目印を確かめる（試験が 1 件も動かずに終わったら失敗にする）
+tasks.named<JavaExec>("runCrashTestServer") {
+    val marker = crashTestCrashMarker
+    val expected = crashTestExitCode
+    isIgnoreExitValue = true
+    doFirst { marker.delete() }
+    doLast {
+        val exit = executionResult.get().exitValue
+        if (exit != expected || !marker.isFile) {
+            throw GradleException("1 回目が狙った位置で落ちていない: 終了コード $exit（期待は $expected）、目印 $marker は ${if (marker.isFile) "ある" else "ない"}")
+        }
+    }
+}
+tasks.named<JavaExec>("runCrashRestartTestServer") {
+    dependsOn("runCrashTestServer")
+    val marker = crashTestRestartMarker
+    doFirst { marker.delete() }
+    doLast {
+        if (!marker.isFile) throw GradleException("2 回目の試験が目印 $marker を残していない")
     }
 }
 
@@ -248,37 +286,7 @@ val zipLoadTestP2Image = tasks.register<Zip>("zipLoadTestP2Image") {
     isReproducibleFileOrder = true
 }
 
-// 負荷試験の GC の数え直し（#1063。-PloadTestOs=standard-gc）の起動ディスク `image:loadtest-gc`。標準 OS のイメージに、GC のオブジェクトを
-// 作り続ける p1 のコマンド（core のテストの gc-load.wat。GC の命令は C から出せないので WAT で書き、build-logic の WatToWasm で WASM にする）を
-// `/bin/gc` として足す。core の単体テスト（GcLoadCommandTest）も同じ WAT を読む。置き場は loadtest-p2 と同じ（dev のリソース。jar には入らない）
-val compileLoadTestGcWasm = tasks.register<pro.ikili.kibicomputers.buildlogic.WatToWasm>("compileLoadTestGcWasm") {
-    group = "build"
-    description = "Builds the GC command of the load test (gc.wasm) from core's gc-load.wat."
-    source = core.layout.projectDirectory.file("src/test/resources/kibicomputers/wat/gc-load.wat")
-    output = layout.buildDirectory.file("generated/loadtest-gc/gc.wasm")
-}
-val zipLoadTestGcImage = tasks.register<Zip>("zipLoadTestGcImage") {
-    group = "build"
-    description = "Builds the load test image (loadtest-gc.zip): the standard OS image plus a GC-allocating p1 command as /bin/gc."
-    from(coreOsImage.flatMap { it.archiveFile }.map { zipTree(it) })
-    from(compileLoadTestGcWasm.flatMap { it.output }) {
-        into("bin")
-        rename { "gc" }
-    }
-    // `/bin/gc` が入らないイメージをエラーなしで作らない（`-PloadTestOs=standard-gc` の時間切れまで気づけない）
-    doLast {
-        val image = archiveFile.get().asFile
-        val entries = zipTree(image).matching { include("bin/gc") }.files
-        if (entries.size != 1 || entries.single().length() == 0L) {
-            throw GradleException("${image.name} に /bin/gc（gc-load.wat）が入っていない。compileLoadTestGcWasm の出力を確かめる")
-        }
-    }
-    archiveFileName = "loadtest-gc.zip"
-    destinationDirectory = layout.buildDirectory.dir("generated/loadtest-images/kibicomputers/images")
-    isPreserveFileTimestamps = false
-    isReproducibleFileOrder = true
-}
-dev.resources.srcDir(files(layout.buildDirectory.dir("generated/loadtest-images")) { builtBy(zipLoadTestP2Image, zipLoadTestGcImage) })
+dev.resources.srcDir(files(layout.buildDirectory.dir("generated/loadtest-images")) { builtBy(zipLoadTestP2Image) })
 
 dependencies {
     // core は MOD の一部として jar に直接入れるので、ここではコンパイル時だけ参照する

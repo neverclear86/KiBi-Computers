@@ -8,7 +8,6 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import pro.ikili.kibicomputers.core.runtime.Instrumentation
-import pro.ikili.kibicomputers.core.runtime.WasmAsyncStack
 import pro.ikili.kibicomputers.core.runtime.WasmAsyncState
 import pro.ikili.kibicomputers.core.runtime.WasmBinary
 import pro.ikili.kibicomputers.core.runtime.WasmFuelHandler
@@ -58,16 +57,6 @@ class AsyncifyFuelEstimateTest {
         return b.build()
     }
 
-    private class Stack : WasmAsyncStack {
-        val values = ArrayList<Long>()
-
-        override fun push(value: Long) {
-            values += value
-        }
-
-        override fun pop(): Long = values.removeAt(values.size - 1)
-    }
-
     private val metered = FuelInjector.inject(loopModule())
 
     /**
@@ -92,7 +81,7 @@ class AsyncifyFuelEstimateTest {
         val initial = 1_000_000_000L
         val config = WasmInstanceConfig.builder()
             .hostFunction("w", "wait", WasmFunctionType.of(emptyList(), listOf(WasmValueType.I32))) { _, _ -> longArrayOf(n.toLong()) }
-            .asyncStack(Stack())
+            .asyncStack(SaveStack(acceptRefs = false))
             .fuel(initial, noExhaustion)
             .build()
         return module.instantiate(config).use { instance ->
@@ -162,7 +151,9 @@ class AsyncifyFuelEstimateTest {
         for (yield in listOf(true, false)) {
             val after = i64Consts(transform(AsyncifyFuelWeight.DEFAULT, yield, m))
             assertTrue(after.any { it in 64..126 }, "$after")
-            assertEquals(before.filter { it > 0 }.map { it * 2 }.sorted(), after.filter { it > 0 }.sorted())
+            // 変換した関数 1 つにつき、async_push_site の引数を作る定数（待ち点の単価と重み。#1279）が 2 つ増える
+            val added = listOf(FuelCosts.ASYNC_SITE, FuelCosts.ASYNC_SITE_UNITS)
+            assertEquals((before.filter { it > 0 }.map { it * 2 } + added).sorted(), after.filter { it > 0 }.sorted())
         }
     }
 
@@ -232,20 +223,14 @@ class AsyncifyFuelEstimateTest {
                 return remaining
             }
         }
-        val stack = Stack()
+        val stack = SaveStack(acceptRefs = false)
         val config = WasmInstanceConfig.builder()
             .hostFunction("w", "wait", WasmFunctionType.of(emptyList(), listOf(WasmValueType.I32))) { _, _ -> longArrayOf(n.toLong()) }
             .asyncStack(stack)
             .fuel(grant, handler)
             .build()
         module.instantiate(config).use { instance ->
-            var result = instance.call("run")
-            while (instance.asyncState == WasmAsyncState.UNWINDING) {
-                instance.fuel = unwoundRemaining + grant
-                granted += grant
-                instance.asyncState = WasmAsyncState.REWINDING
-                result = instance.call("run")
-            }
+            val result = instance.rewinding({ unwoundRemaining + grant }, { granted += grant }) { instance.call("run") }
             assertArrayEquals(longArrayOf(7), result)
             assertTrue(stack.values.isEmpty())
             assertTrue(unwinds > 10, "巻き戻し $unwinds 回")

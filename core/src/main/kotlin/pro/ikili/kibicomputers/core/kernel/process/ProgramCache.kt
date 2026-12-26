@@ -43,10 +43,13 @@ import java.util.concurrent.atomic.AtomicLong
  *   重い読み込みの間にすぐ終わる読み込みをはさんでも、見込みはほとんど減らない。待ち行列に何もない間は、借りに続けて同じ割合で減る。
  *   保存しない
  * - 持ち主（マシン）ごとに、読み込み中・待ち行列にある読み込みの数を [maxPendingPerOwner] までにする。組ごとには [maxPendingPerGroup]
- *   までにする（組の上限は、[load] で `limitGroup` を立てたものだけを断る。init・復元の読み込みは断らない。#738）。
+ *   までにする（組の上限は、[load] で `refusable` を立てたものだけを断る。init・復元の読み込みは断らない。#738）。
  *   超えたら [ProgramLoadBusyException] の失敗をすぐに返す（`Machine.exec` は `AGAIN` にする）。
  *   数えるのは自分が始めた読み込みだけで、ほかの台の読み込みに相乗りしたものは数えない（組の数も同じ）
- * - 読み込みの持ち主が待つのをやめたら（その持ち主の future がすべて取り消されたら）、持ち主の数から外す（#383）。
+ * - 同じ増減の点で、読み込みが持つ元のバイト列の大きさも、持ち主・組・全体の 3 段で数えて抑える（[PendingBytesLimits]。#1267。
+ *   今の決まりは設計書 `docs/design/resources.md`）。断るのは `refusable` を立てたものだけ。段に何も数えていなければ
+ *   1 件は許す。同梱の WASM（[BundledModules]）は 0 と数える。全体の段だけは、持ち主がいなくなった読み込み中のものも、終わるまで数える
+ * - 読み込みの持ち主が待つのをやめたら（その持ち主の future がすべて取り消されたら）、持ち主の数・バイト数から外す（#383）。
  *   始まる前で、相乗りした台が残っていれば、残った台のうち最も早く頼んだ台を新しい持ち主にし、その台の列の末尾に移して
  *   その台の数に入れる（その台の数が一時的に上限を超えることもある）。組も、その台が頼んだときの組に移す。
  *   始まっていれば持ち主のない読み込みとして最後まで読み込む
@@ -89,6 +92,8 @@ internal class ProgramCache(
     private val debtThresholdNanos: Long = DEFAULT_DEBT_THRESHOLD_NANOS,
     /** 待ち行列に何もない組・持ち主の借りが減る速さ（経過時間の何分の 1 ずつ減るか。1 以上。#750） */
     private val idleDecayDivisor: Long = DEFAULT_IDLE_DECAY_DIVISOR,
+    /** 読み込み中・待ち行列にあるもののバイト数の上限（#1267。既定は上限なし） */
+    private val pendingBytesLimits: PendingBytesLimits = PendingBytesLimits(),
 ) {
     init {
         require(maxEntries >= 1) { "maxEntries は 1 以上: $maxEntries" }
@@ -109,7 +114,15 @@ internal class ProgramCache(
     private class Ref(val key: Key, program: Program, queue: ReferenceQueue<Program>) : WeakReference<Program>(program, queue)
 
     /** 読み込み1つ（待ち行列にあるか、読み込み中） */
-    private class Job(val key: Key, owner: Long, group: FairShareGroup, val bytes: ByteArray, val loader: (ByteArray) -> Program) {
+    private class Job(
+        val key: Key,
+        owner: Long,
+        group: FairShareGroup,
+        val bytes: ByteArray,
+        /** [bytes] を待ちのバイト数に数える大きさ（同梱の WASM は 0。#1267） */
+        val weight: Long,
+        val loader: (ByteArray) -> Program,
+    ) {
         /**
          * 数に入れている持ち主（始まっていなければ、この持ち主の列にある）。持ち主が待つのをやめて、始まった後なら `null`
          * （どの持ち主の数にも入れない。#383）
@@ -169,6 +182,12 @@ internal class ProgramCache(
     /** 組と持ち主（マシン）の組み合わせ1つの列の鍵（持ち主の組が変わっても、前の組の列と混ぜない） */
     private data class Slot(val group: FairShareGroup, val owner: Long)
 
+    /** 持ち主か組1つの、読み込み中・待ち行列にある読み込みの数と、そのバイト数の合計（[Job.weight]。#1267） */
+    private class Pending {
+        var count = 0
+        var bytes = 0L
+    }
+
     /** 覚えている失敗 */
     private class Failure(val cause: Throwable, val expiresAt: Long)
 
@@ -186,11 +205,14 @@ internal class ProgramCache(
     /** 始まっていない読み込みがある組の、巡回の順（先頭が次） */
     private val ring = ArrayDeque<FairShareGroup>()
 
-    /** 持ち主ごとの、読み込み中・待ち行列にある読み込みの数 */
-    private val pendingByOwner = HashMap<Long, Int>()
+    /** 持ち主ごとの、読み込み中・待ち行列にある読み込み（0 件になった持ち主は消す） */
+    private val pendingByOwner = HashMap<Long, Pending>()
 
-    /** 組ごとの、読み込み中・待ち行列にある読み込みの数（0 になった組は消す。#738） */
-    private val pendingByGroup = HashMap<FairShareGroup, Int>()
+    /** 組ごとの、読み込み中・待ち行列にある読み込み（0 件になった組は消す。#738） */
+    private val pendingByGroup = HashMap<FairShareGroup, Pending>()
+
+    /** [loading] にあるもの全部のバイト数の合計（[Job.weight]。持ち主がいなくなった読み込み中のものも、終わるまで入る。#1267） */
+    private var pendingBytesTotal = 0L
 
     /** 組の間の、使った時間の勘定（#750。借りがなく、待ち行列にも読み込み中にもないものは消す） */
     private val groupLedger = Ledger<FairShareGroup>()
@@ -248,13 +270,13 @@ internal class ProgramCache(
 
     /**
      * 公平の組 [group] の持ち主 [owner] のために読み込む（#738）。ほかは 5 引数の [load] と同じ。
-     * [limitGroup] なら、[group] の読み込みが [maxPendingPerGroup] 個あるときに [ProgramLoadBusyException] の失敗にする。
-     * 立てないもの（init・復元の読み込み）は、組の数には入れるが、組の上限では断らない
+     * [refusable] なら、[group] の読み込みが [maxPendingPerGroup] 個あるときと、バイト数の上限（[PendingBytesLimits]。#1267）を
+     * 超えるときに [ProgramLoadBusyException] の失敗にする。立てないもの（init・復元の読み込み）は、数には入れるが、どちらでも断らない
      */
     fun load(
         owner: Long,
         group: FairShareGroup,
-        limitGroup: Boolean,
+        refusable: Boolean,
         bytes: ByteArray,
         metered: Boolean,
         waitImports: Set<String>,
@@ -280,21 +302,23 @@ internal class ProgramCache(
                 job = existing
             } else {
                 if (closed) return CompletableFuture.failedFuture(closedException(null))
-                val pending = pendingByOwner[owner] ?: 0
-                if (pending >= maxPendingPerOwner) {
+                if ((pendingByOwner[owner]?.count ?: 0) >= maxPendingPerOwner) {
                     return CompletableFuture.failedFuture(ProgramLoadBusyException("読み込みを待つ実行ファイルが多すぎる（上限 $maxPendingPerOwner）"))
                 }
-                val groupPending = pendingByGroup[group] ?: 0
-                if (limitGroup && groupPending >= maxPendingPerGroup) {
-                    return CompletableFuture.failedFuture(
-                        ProgramLoadBusyException("この持ち主の読み込みを待つ実行ファイルが多すぎる（上限 $maxPendingPerGroup）"),
-                    )
+                val weight = if (BundledModules.contains(key.digest)) 0L else bytes.size.toLong()
+                if (refusable) {
+                    if ((pendingByGroup[group]?.count ?: 0) >= maxPendingPerGroup) {
+                        return CompletableFuture.failedFuture(
+                            ProgramLoadBusyException("この持ち主の読み込みを待つ実行ファイルが多すぎる（上限 $maxPendingPerGroup）"),
+                        )
+                    }
+                    pendingBytesRefusalLocked(owner, group, weight)?.let { return CompletableFuture.failedFuture(it) }
                 }
-                job = Job(key, owner, group, bytes, loader)
+                job = Job(key, owner, group, bytes, weight, loader)
                 job.waiters += Waiter(ticket, owner, group)
                 loading[key] = job
-                pendingByOwner[owner] = pending + 1
-                pendingByGroup[group] = groupPending + 1
+                pendingBytesTotal += weight
+                chargeOwnerLocked(owner, group, weight)
                 enqueueLocked(job)
                 created = true
             }
@@ -316,6 +340,19 @@ internal class ProgramCache(
     }
 
     /**
+     * [weight] バイトの読み込みを足すと、台・持ち主・全体のどれかのバイト数の上限を超えるなら、その失敗（#1267）。
+     * 何も数えていない段では、上限より大きくても断らない（1 つの大きな WASM がどこでも読めなくならないように）
+     */
+    private fun pendingBytesRefusalLocked(owner: Long, group: FairShareGroup, weight: Long): ProgramLoadBusyException? {
+        if (weight == 0L) return null
+        fun refusal(stage: String, held: Long, limit: Long): ProgramLoadBusyException? =
+            if (held > 0 && held + weight > limit) ProgramLoadBusyException("${stage}の読み込みを待つ実行ファイルが大きすぎる（上限 $limit バイト）") else null
+        return refusal("この台", pendingByOwner[owner]?.bytes ?: 0, pendingBytesLimits.owner())
+            ?: refusal("この持ち主", pendingByGroup[group]?.bytes ?: 0, pendingBytesLimits.group())
+            ?: refusal("サーバー全体", pendingBytesTotal, pendingBytesLimits.total())
+    }
+
+    /**
      * 待つ側が1つ減った。誰も待たず、まだ始まっていなければ、待ち行列から外す。
      * 持ち主が待たなくなったら、持ち主の数から外し、始まっていなければ残った台に移す（#383）
      */
@@ -330,7 +367,7 @@ internal class ProgramCache(
             }
             val owner = job.owner ?: return
             if (job.waiters.any { it.owner == owner }) return
-            releaseOwnerLocked(owner, job.group)
+            releaseOwnerLocked(owner, job.group, job.weight)
             if (job.started) {
                 job.owner = null
             } else {
@@ -339,8 +376,7 @@ internal class ProgramCache(
                 val next = job.waiters.first()
                 job.owner = next.owner
                 job.group = next.group
-                pendingByOwner[next.owner] = (pendingByOwner[next.owner] ?: 0) + 1
-                pendingByGroup[next.group] = (pendingByGroup[next.group] ?: 0) + 1
+                chargeOwnerLocked(next.owner, next.group, job.weight)
                 enqueueLocked(job)
             }
         }
@@ -349,8 +385,9 @@ internal class ProgramCache(
     /** 始まっていない [job] を、待ち行列と数から外す */
     private fun dropLocked(job: Job) {
         loading.remove(job.key)
+        pendingBytesTotal -= job.weight
         val owner = job.owner ?: return
-        releaseOwnerLocked(owner, job.group)
+        releaseOwnerLocked(owner, job.group, job.weight)
         dequeueLocked(job)
         job.owner = null
     }
@@ -403,11 +440,27 @@ internal class ProgramCache(
         }
     }
 
-    private fun releaseOwnerLocked(owner: Long, group: FairShareGroup) {
-        val n = (pendingByOwner[owner] ?: 0) - 1
-        if (n <= 0) pendingByOwner.remove(owner) else pendingByOwner[owner] = n
-        val g = (pendingByGroup[group] ?: 0) - 1
-        if (g <= 0) pendingByGroup.remove(group) else pendingByGroup[group] = g
+    /** [weight] バイトの読み込み1つを、[owner] と [group] の数に入れる */
+    private fun chargeOwnerLocked(owner: Long, group: FairShareGroup, weight: Long) {
+        fun <K> HashMap<K, Pending>.charge(key: K) {
+            val p = getOrPut(key) { Pending() }
+            p.count++
+            p.bytes += weight
+        }
+        pendingByOwner.charge(owner)
+        pendingByGroup.charge(group)
+    }
+
+    /** [chargeOwnerLocked] で入れた1つを外す */
+    private fun releaseOwnerLocked(owner: Long, group: FairShareGroup, weight: Long) {
+        fun <K> HashMap<K, Pending>.release(key: K) {
+            val p = get(key) ?: return
+            p.count--
+            p.bytes -= weight
+            if (p.count <= 0) remove(key)
+        }
+        pendingByOwner.release(owner)
+        pendingByGroup.release(group)
     }
 
     /**
@@ -555,7 +608,8 @@ internal class ProgramCache(
             // close() が先に外して失敗させていれば、結果は覚えない
             if (loading[job.key] === job) {
                 loading.remove(job.key)
-                job.owner?.let { releaseOwnerLocked(it, job.group) }
+                pendingBytesTotal -= job.weight
+                job.owner?.let { releaseOwnerLocked(it, job.group, job.weight) }
                 job.owner = null
             }
             if (!closed) {
@@ -609,6 +663,7 @@ internal class ProgramCache(
             ring.clear()
             pendingByOwner.clear()
             pendingByGroup.clear()
+            pendingBytesTotal = 0
             groupLedger.usage.clear()
             ownerLedgers.clear()
         }
@@ -621,10 +676,19 @@ internal class ProgramCache(
     val loadingCount: Int get() = synchronized(lock) { loading.size }
 
     /** [owner] の数に入っている、読み込み中・待ち行列にある読み込みの数（テスト用） */
-    fun pendingOf(owner: Long): Int = synchronized(lock) { pendingByOwner[owner] ?: 0 }
+    fun pendingOf(owner: Long): Int = synchronized(lock) { pendingByOwner[owner]?.count ?: 0 }
 
     /** 組 [group] の数に入っている、読み込み中・待ち行列にある読み込みの数（テスト用。#738） */
-    fun pendingOfGroup(group: FairShareGroup): Int = synchronized(lock) { pendingByGroup[group] ?: 0 }
+    fun pendingOfGroup(group: FairShareGroup): Int = synchronized(lock) { pendingByGroup[group]?.count ?: 0 }
+
+    /** [owner] の数に入っている読み込みのバイト数の合計（テスト用。#1267） */
+    fun pendingBytesOf(owner: Long): Long = synchronized(lock) { pendingByOwner[owner]?.bytes ?: 0 }
+
+    /** 組 [group] の数に入っている読み込みのバイト数の合計（テスト用。#1267） */
+    fun pendingBytesOfGroup(group: FairShareGroup): Long = synchronized(lock) { pendingByGroup[group]?.bytes ?: 0 }
+
+    /** 読み込み中・待ち行列にあるもの全部のバイト数の合計（テスト用。#1267） */
+    val pendingBytes: Long get() = synchronized(lock) { pendingBytesTotal }
 
     /**
      * 組 [group] の持ち主 [owner] の借り（ナノ秒。読み込み中のものの経過時間と、待ち行列に入るときに減らす分は入れない。
@@ -742,5 +806,18 @@ internal class ProgramCache(
     }
 }
 
-/** 持ち主（マシン）の読み込みが多すぎて、受け付けなかった（#363。`Machine.exec` は `AGAIN` にする） */
+/**
+ * [ProgramCache] の、読み込み中・待ち行列にある読み込みのバイト数の上限（#1267）。頼まれるたびに読む（テストが差し替える）
+ *
+ * @param owner 持ち主（マシン）1 つの上限
+ * @param group 公平の組（ケースのプレイヤーの持ち主）1 つの上限
+ * @param total サーバー全体の上限
+ */
+internal class PendingBytesLimits(
+    val owner: () -> Long = { Long.MAX_VALUE },
+    val group: () -> Long = { Long.MAX_VALUE },
+    val total: () -> Long = { Long.MAX_VALUE },
+)
+
+/** 読み込みを待つものが多すぎる・大きすぎるので、受け付けなかった（#363・#1267。`Machine.exec` は `AGAIN` にする） */
 internal class ProgramLoadBusyException(message: String) : Exception(message)

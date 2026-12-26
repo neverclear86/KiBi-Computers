@@ -51,7 +51,7 @@ class KibiFsListTest {
     }
 
     @Test
-    fun `list-mountsとlist-disksは1件につきMOUNT_LIST_FUEL_PER_ENTRYの燃料を引く`() = timeout(Duration.ofSeconds(30)) {
+    fun `list-mountsとlist-disksは1件につきMOUNT_LIST_FUEL_PER_ENTRYの燃料を足す`() = timeout(Duration.ofSeconds(30)) {
         val module = FakeModule.builder().fuelMetered().memory(1).build()
         Harness().use { h ->
             // list-disks が0件だと件数 × 係数も 0 になり、引き忘れや係数の誤りを検出できないので、ディスクを3枚挿しておく
@@ -63,14 +63,12 @@ class KibiFsListTest {
             val error = AtomicReference<Throwable>()
             val driver = TestDriver(ProcessKind.BLOCKING) { ctx ->
                 try {
-                    val before = ctx.fuelHolder.fuel
                     val n = KibiFs.listMounts(ctx).size
-                    assertEquals(n * KibiFs.MOUNT_LIST_FUEL_PER_ENTRY, before - ctx.fuelHolder.fuel, "件数 $n に比例して引く")
+                    assertEquals(n * KibiFs.MOUNT_LIST_FUEL_PER_ENTRY, ctx.hostWork.take(), "件数 $n に比例して足す")
                     assertEquals(2, n)
-                    val before2 = ctx.fuelHolder.fuel
                     val d = KibiFs.listDisks(ctx).size
                     assertEquals(3, d)
-                    assertEquals(3 * KibiFs.MOUNT_LIST_FUEL_PER_ENTRY, before2 - ctx.fuelHolder.fuel, "ディスク $d 枚に比例して引く")
+                    assertEquals(3 * KibiFs.MOUNT_LIST_FUEL_PER_ENTRY, ctx.hostWork.take(), "ディスク $d 枚に比例して足す")
                 } catch (t: Throwable) {
                     error.set(t)
                 }

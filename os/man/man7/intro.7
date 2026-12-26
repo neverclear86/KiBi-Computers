@@ -37,10 +37,17 @@ When the computer starts, init (init(8)) starts the shell sh(1) on the console. 
 
 Files on the hard disk (`/home`) are written as soon as a program writes them. The running programs and `/tmp` are saved separately, when the world saves, and the computer goes back to its last save when it stops without a clean save (a crash or a forced stop of the server). After that, a program that was saved earlier can see files on the disk that are newer than it expects. Nothing prevents this, so keep what matters in files on the disk, and check them after a crash.
 
+When the power of the real machine fails, or its operating system crashes, a file that was not synced can also go back to older contents. `nano` and `vi` sync the file when they save. The shell (`>`), `cp` and Lua do not.
+
+- Open a log that a program writes for a long time in append mode (`>>` in the shell, `"a"` in Lua). A program that goes back to its last save then adds to the end instead of writing over newer lines.
+- Write an important file under another name first, then rename it over the old one (`mv`). If the program stops halfway, the old file is still there. This alone does not protect against a power failure, because the new file is not synced.
+
+What a program did to the world through a device does not go back with it. After a crash the same call may run again, either because the system repeats a call that was waiting or because the program makes it again. Read the state of the device before going on. See `devcall(1)`.
+
 ## NOTES
 
 Manual pages are small Markdown files under `/usr/share/man/[LANG/]manN/name.N`. A translation is added by creating a language directory such as `/usr/share/man/fr`; pages without a translation fall back to English.
 
 ## SEE ALSO
 
-man(1), sh(1), access(1), inittab(5), init(8), kibi(7)
+man(1), sh(1), access(1), devcall(1), inittab(5), init(8), kibi(7)

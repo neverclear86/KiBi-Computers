@@ -10,6 +10,7 @@ import pro.ikili.kibicomputers.core.kernel.process.KillSignal
 import pro.ikili.kibicomputers.core.kernel.process.Process
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.kernel.process.ProcessTable
+import pro.ikili.kibicomputers.core.kernel.sched.FairShareGroup
 import pro.ikili.kibicomputers.core.kernel.time.ClockSnapshot
 import pro.ikili.kibicomputers.core.kernel.vfs.MountTable
 import pro.ikili.kibicomputers.core.kernel.vfs.TmpFileSystem
@@ -72,9 +73,19 @@ internal class KernelStateCopy private constructor(
 
     /**
      * ABI 層の写し1つ。[trackedFull] は、インスタンスの状態を全体の形で取り、そこから変わった区画を追い始めた
-     * （`StateCaptureMode.FULL_AND_TRACK`。#83）
+     * （`StateCaptureMode.FULL_AND_TRACK`。#83）。[module] は、この節が指すモジュール（#1285。世代より先に置き場に書く。モジュールを指さない
+     * テスト用の層だけ `null`）
      */
-    class AbiCapture(val layer: Int, val layerVersion: Int, val payload: AbiPayload, val trackedFull: Boolean = false)
+    class AbiCapture(
+        val layer: Int,
+        val layerVersion: Int,
+        val payload: AbiPayload,
+        val trackedFull: Boolean = false,
+        val module: SavedModule? = null,
+    )
+
+    /** 写したときの、マシンの公平の組（持ち主。#1285。保存データの総量をこの組に数える） */
+    var fairShareGroup: FairShareGroup = FairShareGroup.NONE
 
     /** 取り出しの番号（#83。`Machine` ごとに増える） */
     var token: Long = 0
@@ -177,10 +188,13 @@ internal class KernelStateCopy private constructor(
     }
 
     /** [pid] の ABI 層の写しを足す（`Machine.captureCopy` の②） */
-    fun putAbi(pid: Int, layer: Int, layerVersion: Int, payload: AbiPayload, trackedFull: Boolean = false) {
+    fun putAbi(pid: Int, layer: Int, layerVersion: Int, payload: AbiPayload, trackedFull: Boolean = false, module: SavedModule? = null) {
         require(layer in 0..0xFFFF && layerVersion in 0..0xFFFF) { "層の ID と版は u16" }
-        abi[pid] = AbiCapture(layer, layerVersion, payload, trackedFull)
+        abi[pid] = AbiCapture(layer, layerVersion, payload, trackedFull, module)
     }
+
+    /** 写しに残ったプロセスのモジュール（重複を除く。写しの中で殺したもの・冷えた起動の写しの分は入らない。#1285） */
+    private val modules: List<SavedModule> get() = abi.values.mapNotNull { it.module }.distinctBy { it.hex }
 
     /** マウント [mountId] の `/tmp` の写しを足す */
     fun putTmpfs(mountId: Int, snapshot: TmpFileSystem.TmpSnapshot) {
@@ -193,11 +207,12 @@ internal class KernelStateCopy private constructor(
     }
 
     /**
-     * 書き込み待ちの間に持つ大きさの見積もり（バイト。#84）: ABI 層の写し（区画の数 × 4,096 + そのほか）と、`/tmp` の中身の塊の合計
+     * 書き込み待ちの間に持つ大きさの見積もり（バイト。#84）: ABI 層の写し（区画の数 × 4,096 + そのほか）と、`/tmp` の中身の塊と、
+     * 同梱でないモジュールの合計（台を外した後は、写しだけがモジュールのバイト列を持つ。#1285）
      */
     val estimatedBytes: Long
         get() {
-            var total = 0L
+            var total = modules.sumOf { it.countedBytes }
             for (capture in abi.values) total += capture.payload.estimatedBytes
             for (snapshot in tmpfs.values) {
                 for (node in snapshot.nodes) total += node.chunks?.sumOf { it.second.size.toLong() } ?: 0L
@@ -221,8 +236,13 @@ internal class KernelStateCopy private constructor(
     fun toSource(): MachineSnapshotSource {
         val base = if (coldBootReason == ColdBootReason.NONE && !fullSave) deltaBase else null
         val estimated = estimatedBytes
+        val savedModules = modules
         return object : MachineSnapshotSource {
             override val deltaBase: DeltaBase? get() = base
+
+            override val modules: List<SavedModule> get() = savedModules
+
+            override val fairShareGroup: FairShareGroup get() = this@KernelStateCopy.fairShareGroup
 
             override val estimatedBytes: Long get() = estimated
 

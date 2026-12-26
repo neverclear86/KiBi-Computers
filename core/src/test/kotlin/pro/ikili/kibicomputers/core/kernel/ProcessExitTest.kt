@@ -12,7 +12,7 @@ import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.kernel.process.ReapResult
 import pro.ikili.kibicomputers.core.kernel.process.StepResult
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -27,8 +27,8 @@ class ProcessExitTest {
         Harness().use { h ->
             val m = h.machine(fuelPerTick = 1_000_000)
             val program = h.program(emptyModule())
-            val results = Collections.synchronizedList(ArrayList<ReapResult>())
-            val objectIds = Collections.synchronizedList(ArrayList<Int>())
+            val results = CopyOnWriteArrayList<ReapResult>()
+            val objectIds = CopyOnWriteArrayList<Int>()
             val parent = m.spawnTest(program, doing { ctx ->
                 for (code in listOf(3, -1, Int.MAX_VALUE)) {
                     val child = ctx.spawn(program, exiting(code))
@@ -115,8 +115,8 @@ class ProcessExitTest {
             val gateA = Gate(m)
             val gateB = Gate(m)
             val go = Gate(m)
-            val kids = Collections.synchronizedList(ArrayList<Int>())
-            val results = Collections.synchronizedList(ArrayList<ReapResult>())
+            val kids = CopyOnWriteArrayList<Int>()
+            val results = CopyOnWriteArrayList<ReapResult>()
             val parent = m.spawnTest(program, doing { ctx ->
                 kids += ctx.spawn(program, gated(gateA, 1))
                 kids += ctx.spawn(program, gated(gateB, 2))
@@ -149,7 +149,7 @@ class ProcessExitTest {
             val program = h.program(emptyModule())
             val gate = Gate(m)
             val stranger = m.spawnTest(program, gated(gate))
-            val results = Collections.synchronizedList(ArrayList<Any>())
+            val results = CopyOnWriteArrayList<Any>()
             val parent = m.spawnTest(program, doing { ctx ->
                 results += ctx.tryReap(ChildSelector.Any)
                 results += ctx.waitChild(ChildSelector.Any)

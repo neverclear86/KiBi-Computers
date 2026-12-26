@@ -13,7 +13,9 @@ import pro.ikili.kibicomputers.core.kernel.RecordingSink
 import pro.ikili.kibicomputers.core.kernel.io.ByteStream
 import pro.ikili.kibicomputers.core.kernel.obj.HandleEntry
 import pro.ikili.kibicomputers.core.kernel.obj.HandleRights
+import pro.ikili.kibicomputers.core.kernel.obj.HostFootprint
 import pro.ikili.kibicomputers.core.kernel.obj.KernelObject
+import pro.ikili.kibicomputers.core.kernel.obj.ObjectQuota
 import pro.ikili.kibicomputers.core.kernel.process.DEFAULT_HANDLE_LIMIT
 import pro.ikili.kibicomputers.core.kernel.process.ModuleHash
 import pro.ikili.kibicomputers.core.kernel.process.Process
@@ -34,6 +36,7 @@ import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
 /** fd 表の操作（#58）: いちばん小さい番号、dup・dup2・renumber・close と参照カウント、上限、読み書きの振り分け、`/dev/tty`（#485） */
 class FdTableTest {
     private class Obj : KernelObject() {
+        override val footprint: HostFootprint get() = HostFootprint.counted(ObjectQuota.HANDLES)
         var closed = 0
 
         override fun copyForSnapshot(): KernelObject = Obj()
@@ -110,11 +113,27 @@ class FdTableTest {
         assertSame(a, fds.objectOf(fb))
         assertEquals(Errno.BADF, errno { fds.entry(fa) })
         assertEquals(1, kernel.objects.refCount(a.id))
-        fds.renumber(fb, 7)
-        assertSame(a, fds.objectOf(7))
         assertEquals(1, fds.size)
-        fds.renumber(7, 7)
+        fds.renumber(fb, fb)
+        assertSame(a, fds.objectOf(fb))
         assertEquals(1, kernel.objects.refCount(a.id))
+    }
+
+    @Test
+    fun `renumberは先が閉じているか範囲外ならBADFで、元のfdも参照の数も変わらない（#1202）`() {
+        val a = Obj()
+        val fa = fds.open(a, HandleRights.READ, flags = 5)
+        val closed = fds.open(Obj())
+        fds.close(closed)
+        val before = fds.entry(fa)
+        for (to in listOf(closed, 7, 40, DEFAULT_HANDLE_LIMIT - 1, DEFAULT_HANDLE_LIMIT, Int.MAX_VALUE, -1, Int.MIN_VALUE)) {
+            assertEquals(Errno.BADF, errno { fds.renumber(fa, to) }, "先が $to")
+            assertEquals(before, fds.entry(fa))
+            assertEquals(1, fds.size)
+            assertEquals(1, kernel.objects.refCount(a.id))
+        }
+        assertEquals(Errno.BADF, errno { fds.renumber(closed, closed) }, "同じ番号でも、開いていなければ")
+        assertEquals(0, a.closed)
     }
 
     @Test

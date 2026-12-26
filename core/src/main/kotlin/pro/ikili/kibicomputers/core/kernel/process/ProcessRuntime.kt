@@ -5,6 +5,7 @@ import pro.ikili.kibicomputers.core.kernel.MemoryRefusal
 import pro.ikili.kibicomputers.core.kernel.ProcessMemory
 import pro.ikili.kibicomputers.core.kernel.sched.FairShareGroup
 import pro.ikili.kibicomputers.core.kernel.wait.WaitSet
+import pro.ikili.kibicomputers.core.runtime.HostWork
 import pro.ikili.kibicomputers.core.runtime.WasmFuelHandler
 import pro.ikili.kibicomputers.core.runtime.WasmInstance
 import pro.ikili.kibicomputers.core.runtime.component.link.LinkedComponent
@@ -35,8 +36,8 @@ internal class ProcessRuntime(
     val driver: ProcessDriver get() = checkNotNull(driverRef) { "命令の列を手放した後のプロセスの driver を読んだ（pid ${process.pid}）" }
 
     /**
-     * 勘定に数えていない（[retainedCodeCharged] が立っていない）重い [Program]（[Program.retainedCodeBytes] が正）を持ったまま、
-     * 終わったプロセス（断られた子、最初のインスタンスを作る前に kill された子）が、ゾンビとして表に残る間、命令の列を生かし続けないよう、
+     * 勘定に数えていない（[retainedCodeCharged] が立っていない）[Program]（[Program.heapWeight] が正。同梱の WASM のほかはすべて）を持ったまま、
+     * 終わったプロセス（断られた子、最初のインスタンスを作る前に kill された子）が、ゾンビとして表に残る間、命令の列と元のバイト列を生かし続けないよう、
      * [program] とドライバー（これも同じモジュールを持つ）への参照を切る（#1164）。終わった後のプロセスは、どちらも読まない。
      * 勘定に数えているものは、返すまで持ち続けるのでこれを呼ばない。カーネルロックの中、終わりの片付けの最後で呼ぶ
      */
@@ -119,7 +120,7 @@ internal class ProcessRuntime(
     @JvmField
     var consolePumpReserved: Boolean = false
 
-    /** 一時停止の数え（スケジューラの「実行中」）に入っている */
+    /** スケジューラの「実行中」の数えに入っている。カーネルロックの中で読み書きする */
     var active: Boolean = false
 
     /** WASM のスタックがある（step の途中、専用スレッドが動いている間）。待機点かの判定に使う */
@@ -193,7 +194,10 @@ internal class ProcessRuntime(
      */
     var restoreWake: Boolean = false
 
-    /** 燃料待ち（・一時停止の解除待ち）から起こされた */
+    /**
+     * 燃料待ち（・quiesce の解除待ち）から起こされた。燃料待ちの列に入れるときに下ろす。立ったまま列に残っているものは、CPU の待ち行列へ
+     * 入れ終えた後の例外で列から外しそこねたもの（[Machine.wakeFuelWaitersLocked] が、起こし直さずに外す。#1327）。カーネルロックの中で読み書きする
+     */
     var fuelReady: Boolean = false
 
     /** 燃料待ちの列に、スレッドを持たない待ち手として入っている */
@@ -228,10 +232,36 @@ internal class ProcessRuntime(
 
     /**
      * 巻き戻しで退避したフレームが知らせた、次の巻き直しの型の比べの燃料の和（#1155。`WasmAsyncStack.rewindCost`）。WASM を動かしている
-     * スレッドだけが読み書きする（フレームごとにカーネルロックを取らない）。待ち点に着いたとき（`ProcessRunner.drive`）に取り出して 0 に戻し、
-     * マシンの燃料から借りとして引く。保存の対象ではない（巻き戻すたびに、巻き直しの前に引き終える）
+     * スレッドだけが読み書きする（フレームごとにカーネルロックを取らない）。待ち点に着いたとき（`ProcessRunner.takeRewindCost`）に取り出して 0 に
+     * 戻し、マシンの燃料から借りとして引く。保存の対象ではない（巻き戻すたびに、巻き直しの前に引き終える）
      */
-    var rewindCost: Long = 0
+    var rewindCompareCost: Long = 0
+
+    /**
+     * 巻き戻しで退避したフレームの、次の巻き直しで止まった待ち点まで通る燃料の和（#1279。`WasmAsyncStack.pushSite`）。扱いは [rewindCompareCost] と同じ。
+     * フレーム 1 つにつき必ず正の値を足すので、0 なら「前に引いてから巻き戻していない」
+     */
+    var rewindSiteCost: Long = 0
+
+    /**
+     * 退避の配列（[Process.asyncStack]）が `AsyncStack.UNCOUNTED_CAPACITY` より伸びた分として RAM（[memory]）に数えたバイト数（#1279）。WASM を動かしているスレッドが
+     * 足し、[releaseAsyncStackBytes] が返す
+     */
+    private var asyncStackBytes: Long = 0
+
+    /** 退避の配列が伸びる分 [bytes] を RAM に数える。断られたら何も数えずに `false` */
+    fun reserveAsyncStackBytes(bytes: Long): Boolean {
+        if (!memory.tryReserveBytes(bytes)) return false
+        asyncStackBytes += bytes
+        return true
+    }
+
+    /** [reserveAsyncStackBytes] で数えた分を返す（プロセスの終わりと、表に入れずに捨てる復元）。何度呼んでも 1 回だけ返す */
+    fun releaseAsyncStackBytes() {
+        val bytes = asyncStackBytes
+        asyncStackBytes = 0
+        if (bytes > 0) memory.releaseBytes(bytes)
+    }
 
     /**
      * [fuelUnwound] を立てたとき、マシンの燃料がまだ残っていた（燃料切れでなく、譲るための巻き戻し）。数え口を分けるだけ（#47）。
@@ -253,6 +283,9 @@ internal class ProcessRuntime(
      * 実行時だけ（保存しない）。プロセスのスレッドだけが読み書きする
      */
     var guestCallDepth: Int = 0
+
+    /** ホスト関数の途中で足した、まだ払っていない燃料（#1268。払うのは `ProcessRunner.payingHostWork`）。プロセスのスレッドだけが読み書きする */
+    val hostWork: HostWork = HostWork()
 
     /** 燃料待ちの条件変数（カーネルロックの） */
     val fuelCondition: Condition = machine.lock.newCondition()
@@ -288,7 +321,7 @@ internal class ProcessRuntime(
     var instantiateRefusedMemory: Boolean = false
 
     /**
-     * [program] の命令の列（[Program.retainedCodeBytes]）を、サーバー全体の勘定（`MachineScheduler.retainedCode`）に数えている（#1164）。
+     * [program] のヒープの重さ（[Program.heapWeight]）を、サーバー全体の勘定（`MachineScheduler.retainedCode`）に数えている（#1164）。
      * 最初のインスタンスを作る前に立て、プロセスがゾンビを含めてマシンの表（`Machine.runtimes`）から外れるとき（刈り取り・次の起動・
      * マシンの close）か、表に入らずに捨てる復元のとき（`PreparedRestore.discard`）に、`compareAndSet` で 1 回だけ下ろして返す
      * （勘定に数えたゾンビは [program] を持ち続けるので、終わったときには返さない。数えていない重いものは終わりで [dropCode] が参照を切る）
@@ -296,11 +329,18 @@ internal class ProcessRuntime(
     val retainedCodeCharged: AtomicBoolean = AtomicBoolean()
 
     /**
-     * 最初のインスタンスを作る前に、命令の列のサーバー全体の上限（#1164）で断られた。この後の [pro.ikili.kibicomputers.core.runtime.WasmLinkException] の
+     * 最初のインスタンスを作る前に、使用中のプログラムの上限（#1164）で断られた（init と復元は断らない。#1267）。この後の [pro.ikili.kibicomputers.core.runtime.WasmLinkException] の
      * 異常終了は、どの上限に当たったかを書いたメモリ不足にする
      */
     @Volatile
     var retainedCodeRefused: Boolean = false
+
+    /**
+     * ホスト関数の支払いで手持ちが負になった分（0 以下。#1268）。手持ちをマシンに返したら 0。例外で抜けるときに返し（`ProcessRunner.returnDebtLocked`）、
+     * 前借りの上限に届いていれば、次のホスト関数の入口が燃料を待つ（`ProcessRunner.awaitHostDebt`）。プロセスのスレッドだけが触る。
+     * 保存しない（復元した手持ちは 0）
+     */
+    var hostDebt: Long = 0
 
     /** このプロセスの燃料切れの処理（カーネルが作る） */
     lateinit var fuelHandler: WasmFuelHandler

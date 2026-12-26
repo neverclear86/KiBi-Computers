@@ -33,6 +33,15 @@ class CompileWorkTest {
 
     private fun estimate(wasm: ByteArray, limit: Long = Long.MAX_VALUE): Long = CompileWork.estimateFunctions(Parser.parse(wasm), emptySet(), limit)
 
+    /**
+     * 構造の確認（[ModulePrescan]）を飛ばして、燃料なし・燃料あり（待機点への変換なし）で [runtime] に読み込ませる。GC の型を使う形は
+     * 構造の確認が断る（#1272）ので、見積もりの上限はここで直に渡す（GC の分の見積もりは #1305 で消す）
+     */
+    private fun load(wasm: ByteArray, limit: Long = ModuleLimits.DEFAULT.maxCompileWork) = runtime.load(wasm, Long.MAX_VALUE, limit)
+
+    private fun loadMetered(wasm: ByteArray, limit: Long = ModuleLimits.DEFAULT.maxCompileWork) =
+        load(Instrumentation.applyDetailed(wasm, emptySet()).bytes, limit)
+
     private fun assertCompileWork(e: WasmLoadException) {
         val message = e.message!!
         assertTrue(message.startsWith("WASM の構造が上限を超える、または壊れている: コンパイルの手間"), message)
@@ -173,8 +182,8 @@ class CompileWorkTest {
     fun `上限ちょうどなら通り、1つ超えれば断る`() {
         val wasm = module(10, intArrayOf(0x20, 0x00, 0x1A), 7)
         val work = estimate(wasm)
-        assertDoesNotThrow { Program.load(runtime, wasm, ModuleLimits(maxCompileWork = work)) }
-        assertCompileWork(assertThrows { Program.load(runtime, wasm, ModuleLimits(maxCompileWork = work - 1)) })
+        assertDoesNotThrow { load(wasm, work) }
+        assertCompileWork(assertThrows { load(wasm, work - 1) })
         // 上限を超えたところで数えるのをやめる
         assertTrue(estimate(wasm, work - 1) > work - 1)
     }
@@ -196,15 +205,13 @@ class CompileWorkTest {
         )
         for ((name, body) in shapes) {
             val wasm = module(10_000, body, 5_000)
-            // 構造の確認（GC の検証の手間）は通る形
-            assertDoesNotThrow(name) { ModulePrescan.check(wasm, ModuleLimits.DEFAULT, null) }
-            assertCompileWork(assertThrows({ name }) { Program.load(runtime, wasm, ModuleLimits.DEFAULT) })
-            assertCompileWork(assertThrows({ name }) { Program.loadMetered(runtime, wasm, ModuleLimits.DEFAULT) })
+            assertCompileWork(assertThrows({ name }) { load(wasm) })
+            assertCompileWork(assertThrows({ name }) { loadMetered(wasm) })
         }
         for ((name, body) in mapOf("table.get" to intArrayOf(0x41, 0x00, 0x25, 0x00, 0x1A), "table.set" to intArrayOf(0x41, 0x00, 0x20, 0x00, 0x26, 0x00))) {
             val wasm = module(10_000, body, 5_000, table = true)
-            assertCompileWork(assertThrows({ name }) { Program.load(runtime, wasm, ModuleLimits.DEFAULT) })
-            assertCompileWork(assertThrows({ name }) { Program.loadMetered(runtime, wasm, ModuleLimits.DEFAULT) })
+            assertCompileWork(assertThrows({ name }) { load(wasm) })
+            assertCompileWork(assertThrows({ name }) { loadMetered(wasm) })
         }
         // GC の型がなくても、スタックの高さ × ブロック・分岐の数で断る（守りがなければ、手元のコンパイルで約 5 秒かかる形）
         for ((name, body) in mapOf("block" to intArrayOf(0x02, 0x40, 0x0B), "br_if" to intArrayOf(0x41, 0x00, 0x0D, 0x00))) {
@@ -325,6 +332,17 @@ class CompileWorkTest {
     }
 
     @Test
+    fun `引数つきのblockとifから前へ飛ぶ分岐は、引数の分の値も捨てる`() {
+        // 引数 1 つを積んで入り、中で高さ 3 にして飛ぶ。結果がなければ 3 つ捨て、あれば 1 つ運んで 2 つ捨てる（どちらも 3 つを扱う）
+        fun work(enter: String, end: String) = estimate(wat("(module (func (i32.const 0) $enter (i32.const 0) (i32.const 0) (i32.const 1) (br_if 0) $end)))"))
+        val branch = CompileWork.COPY + CompileWork.FRAME * 3 + CompileWork.UNWIND * 3
+        assertEquals(branch, work("(block (param i32)", "(drop) (drop) (drop)"))
+        assertEquals(branch, work("(block (param i32) (result i32)", "(drop) (drop)) (drop"))
+        // else のある if は、入ったときの引数とスタックをもう 1 回写す
+        assertEquals(branch + CompileWork.IF_EXTRA + 2 * CompileWork.COPY, work("(i32.const 1) (if (param i32) (then", "(drop) (drop) (drop)) (else (drop))"))
+    }
+
+    @Test
     fun `br_on_nullとbr_on_non_nullとref_as_non_nullは、参照の型を数える`() {
         val cost = structCost(10)
         val struct = "(type %s (struct ${"(field i32) ".repeat(10)}))"
@@ -409,20 +427,18 @@ class CompileWorkTest {
         val wasm = module(2_000, intArrayOf(0x20, 0x00, 0x1A), 500)
         val work = estimate(wasm)
         assertTrue(work > 10_000_000, "$work")
-        assertCompileWork(assertThrows { Program.load(runtime, wasm, ModuleLimits(maxCompileWork = 10_000_000)) })
-        assertDoesNotThrow { Program.load(runtime, wasm, ModuleLimits(maxCompileWork = Long.MAX_VALUE)) }
+        assertCompileWork(assertThrows { load(wasm, 10_000_000) })
+        assertDoesNotThrow { load(wasm, Long.MAX_VALUE) }
     }
 
     @Test
     fun `大きなモジュールでも、コンパイルの前に断る`() {
         // `local.get 0; drop` を 35 万回（約 1 MB、命令 70 万個）並べる。見積もりは上限を超えたところ（2,000 回ほど）で
-        // やめるので、命令を増やしても同じところで断る。16 MiB まで並べた形は、テストの JVM のヒープ（512 MB）では、構造の確認と Endive の
-        // パースが命令の列を持ちきれない（#1110）ので、ここでは 1 MB ほどにする。時間の上限は広げ、断る理由が
-        // コンパイルの手間であることを確かめる
+        // やめるので、命令を増やしても同じところで断る。16 MiB まで並べた形は、テストの JVM のヒープ（512 MB）では、Endive の
+        // パースが命令の列を持ちきれない（#1110）ので、ここでは 1 MB ほどにする
         val wasm = module(10_000, intArrayOf(0x20, 0x00, 0x1A), 350_000)
         assertTrue(wasm.size > 1_000_000, "${wasm.size}")
-        val limits = ModuleLimits(timeLimitNanos = 600_000_000_000L)
-        assertCompileWork(assertThrows { Program.load(runtime, wasm, limits) })
+        assertCompileWork(assertThrows { load(wasm) })
     }
 
     @Test
@@ -431,8 +447,8 @@ class CompileWorkTest {
         val injected = Instrumentation.applyDetailed(wasm, emptySet()).bytes
         val work = estimate(injected)
         assertTrue(work >= estimate(wasm), "$work")
-        assertDoesNotThrow { Program.loadMetered(runtime, wasm, ModuleLimits(maxCompileWork = work)) }
-        assertCompileWork(assertThrows { Program.loadMetered(runtime, wasm, ModuleLimits(maxCompileWork = work - 1)) })
+        assertDoesNotThrow { loadMetered(wasm, work) }
+        assertCompileWork(assertThrows { loadMetered(wasm, work - 1) })
     }
 
     @Test
@@ -558,7 +574,7 @@ class CompileWorkTest {
     private fun assertCharged(bad: String, good: String, charged: List<Int>, n: Int = 300, defs: (String) -> String): ByteArray {
         val mismatch = twinModule(n, defs(bad))
         val match = twinModule(n, defs(good))
-        assertDoesNotThrow { Program.load(runtime, mismatch, ModuleLimits(maxCompileWork = Long.MAX_VALUE)) }
+        assertDoesNotThrow { load(mismatch, Long.MAX_VALUE) }
         val expected = CompileWork.COMPARE_STEP * charged.sumOf { stepsOf(mismatch, it) }
         assertTrue(expected > 0, "$expected")
         assertEquals(expected, estimate(mismatch) - estimate(match))

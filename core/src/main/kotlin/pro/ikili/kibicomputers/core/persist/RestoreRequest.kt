@@ -6,9 +6,9 @@ import pro.ikili.kibicomputers.core.kernel.Machine
 import java.util.UUID
 
 /**
- * 戻す保存データの在りか（#85）: 置き場 [store] の [id] の、NBT が指す世代 [generation]
- * （`claim` の後の世代。書き込み中なら予約の世代。ADR 0084 の規則 4）。
- * 実際に読む世代は [MachineSaveStore.restorableGeneration] が決める（規則 9・10）
+ * 戻す保存データの在りか（#85）: 置き場 [store] の [id] の、世代 [generation]。これは復元の順番が来たときのケースの今の世代で、
+ * NBT の世代と違うことがある（`claim` の後の世代。書き込み中なら予約の世代。ADR 0084 の規則 4・5）。
+ * 実際に読む世代は [SaveRules.planRestore] の候補から決まる（規則 9・10）。これより大きい世代は、動き出す前に消す（#1284）
  */
 @ApiStatus.Internal
 public class RestoreSource(
@@ -84,7 +84,7 @@ public enum class ColdBootCause(
     /** `claim` が新しい ID を振った（`NEW_ID_*`） */
     NEW_ID("new machine id"),
 
-    /** 戻せる世代がない（`restorableGeneration` が空） */
+    /** 戻せる世代がない（今の世代以下のファイルがない）・世代を列挙できない */
     NO_GENERATION("no saved state"),
 
     /** 保存データを書いた MOD のバージョンが今のものと違う（差分の基準のものを含む。#88、ADR 0088） */
@@ -93,7 +93,7 @@ public enum class ColdBootCause(
     /** `KILLED` 節の理由が 0 以外（起動中・再起動の待ち・init を殺した写し） */
     KILLED_SECTION("saved while booting or without init"),
 
-    /** 読めない・壊れている・`KILLED` 節が読めない・差分の基準がない・合わない */
+    /** 読めない・壊れている（前の世代も全部）・版が違う・`KILLED` 節が読めない・差分の基準がない・合わない */
     UNREADABLE("saved state unreadable"),
 
     /** モジュールが置き場にない */
@@ -133,7 +133,7 @@ public enum class ColdBootCause(
 
     public companion object {
         /**
-         * 復元の順番が来たときに、保存元を作らず最初から冷えた起動にする理由を決める（#1221、ADR 1188 の S04×E21）。
+         * 復元の順番が来たときに、保存元を作らず最初から冷えた起動にする理由を決める（#1221、状態表の S04×E21）。
          * 保存元を作って戻すなら `null`。優先は [NO_IDENTITY] → [NEW_ID]。
          * 書き込みが終わっていない台は、終わるまで順番が来ない（[RestoreQueue]。#1273）ので、ここには来ない。
          *

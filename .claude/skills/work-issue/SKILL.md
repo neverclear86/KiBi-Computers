@@ -22,6 +22,7 @@ gh issue list --state open --label task --label "scope: v1" --limit 100 --json n
 - `needs-human` と `human-task` のラベルが付いていない
 - 担当者（assignee）がいない
 - 進行中の PR がない（`gh pr list --search "<番号> in:body"`）
+- 後追い（不具合の直し）なら、本文に `根: <番号>` の行があり、同じ根の 3 件目からでない（AGENTS.md の原則 14。安全に関わるものは除く。数え方は `docs/design/roots.md`）
 
 選んだら、番号とタイトル、選んだ理由を一言伝えてから進める。
 
@@ -68,7 +69,7 @@ git switch -c issue-<番号>-<短い英語名>
   git push -u origin HEAD
   gh pr create --title "<英語のタイトル>" --body-file <本文ファイル>
   ```
-  本文は `.github/pull_request_template.md` の形で、日本語で書く。全部済んだなら `Closes #<番号>`、一部なら `Refs #<番号>` にし、残りを書く。
+  本文は `.github/pull_request_template.md` の形で、日本語で書く。全部済んだなら `Closes #<番号>`、一部なら `Refs #<番号>` にし、残りを書く。後追いを直す PR は `根:`・`守る不変条件:`・`検査器に足した形:` の 3 行を書く（原則 14）。
 - マージは `issue-to-pr` ワークフローの役割。スキルだけで進めたときは、CI の結果（`gh pr checks`）を確認して報告し、マージしてよいかユーザーに聞く。
 
 ## 5. 途中で見つけたこと

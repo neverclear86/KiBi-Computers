@@ -41,7 +41,7 @@ KiBi Computers は WASI p1（モジュール名 `wasi_snapshot_preview1`）を�
 | `fd_pwrite` | 対応 | 位置を変えません。ストリームは `SPIPE` |
 | `fd_read` | 対応 | 止まりうる。[読み書き](#読み書き) |
 | `fd_readdir` | 対応 | [ディレクトリの読み出し](#ディレクトリの読み出し) |
-| `fd_renumber` | 対応 | 移す先は閉じていてもかまいません（範囲内なら） |
+| `fd_renumber` | 対応 | 移す先も開いている必要があります。閉じているか範囲外なら `BADF` で、何も変えません |
 | `fd_seek` | 対応 | ストリームは `SPIPE`、ディレクトリは `ISDIR`、知らない whence は `INVAL` |
 | `fd_sync` | 対応 | ストリームは `INVAL` |
 | `fd_tell` | 対応 | ストリームは `SPIPE` |
@@ -59,7 +59,7 @@ KiBi Computers は WASI p1（モジュール名 `wasi_snapshot_preview1`）を�
 | `poll_oneoff` | 対応 | 止まりうる。[poll_oneoff](#poll_oneoff) |
 | `proc_exit` | 対応 | モジュールの start 関数の中で呼ぶと、異常終了（crashed）になります |
 | `proc_raise` | `NOSYS` | p1 でも非推奨のため実装しません |
-| `random_get` | 対応 | マシンの環境の乱数の元で埋めます |
+| `random_get` | 対応 | マシンの環境の乱数の元で埋めます。1 回に 1 MiB までで、超えると何も書かずに `INVAL` です |
 | `sched_yield` | 対応 | すぐに 0 を返します。CPU の割り当ては燃料で決まるので、譲る効果はありません |
 | `sock_accept` | `NOSYS` | ソケットは未実装（[#76](https://github.com/neverclear86/KiBi-Computers/issues/76)） |
 | `sock_recv` | `NOSYS` | 同上 |
@@ -69,7 +69,7 @@ KiBi Computers は WASI p1（モジュール名 `wasi_snapshot_preview1`）を�
 
 ## 読み込みで断るもの
 
-プログラムを実行するとき（`kibi:process` の `spawn`、シェルからの起動など）、カーネルはモジュールの import と export を確かめ、次のどれかに当たれば実行せずに `NOEXEC` で断ります。
+プログラムを実行するとき（`kibi:process` の `spawn`、シェルからの起動など）、カーネルはモジュールの import と export を確かめ、次のどれかに当たれば実行せずに `NOEXEC` で断ります。断ったときは、画面に英語の 1 行 `kibi: cannot run <パス>: <理由>` が出ます（理由は、版違い・ない import・型違いなど、作り手が直せるものにだけ具体的に書きます）。`spawn` を呼んだプログラムに返るのは `NOEXEC` だけです。
 
 - `wasi_snapshot_preview1` の、上の表にない名前の関数
 - 実装している p1 の関数の、witx と違う型の import
@@ -78,6 +78,7 @@ KiBi Computers は WASI p1（モジュール名 `wasi_snapshot_preview1`）を�
 - `kibi:*` の import の誤り（出していない関数、型の違い、版の違い）と、`cabi_realloc` が要る関数を import するのに `cabi_realloc` を export していないもの（[kibi:* の共通の規則](./kibi-abi.md)）
 - 予約の名前: モジュール `kibi` の import（カーネルが燃料の計測と待機点への変換に使う空間）。古い名前 `kibi.memory_remaining`・`kibi.memory_commit` も含みます。export の `kibi_fuel`・`kibi_async_state` も予約です
 - 待機点に変換できない作り（[待ち方と保存](#待ち方と保存)）
+- WasmGC か型付き関数参照の提案を使うモジュール（struct・array の型、`(ref $t)` のような具体的な型への参照、`(ref func)` のような null を許さない参照型、`call_ref`、anyref など。Kotlin/Wasm や dart2wasm の出力）。止まりうる関数があるかどうかに関係なく断ります（[#1272](https://github.com/neverclear86/KiBi-Computers/issues/1272)）。funcref・externref・exnref、多値、bulk memory は使えます
 - 大きすぎるモジュール、関数やローカル変数などの数が多すぎるモジュール、読み込みに時間がかかりすぎるモジュール（上限は仮の値）
 
 実行ファイルが普通のファイルでなければ `ACCES`、大きすぎれば `FBIG` です。先頭が `#!` のファイルは、その行のインタプリタで実行します（argv は `[インタプリタ, (#! 行の引数), スクリプトの絶対パス, 元の argv[1..]]`）。
@@ -110,7 +111,9 @@ KiBi Computers は WASI p1（モジュール名 `wasi_snapshot_preview1`）を�
 
 ### 読み書き
 
-- `fd_read`・`fd_write` は、iovec をまとめて1回の読み書きにします。1回に扱うのは合わせて 1 MiB までで、それを超える分は一部だけの読み書きになります
+- `fd_read`・`fd_write` は、iovec をまとめて1回の読み書きにします。1回に扱うのは合わせて 64 KiB までで、それを超える分は一部だけの読み書きになります（`fd_pread`・`fd_pwrite` も同じ）。残りは、返った数だけ進めて繰り返してください（wasi-libc の stdio は自分で繰り返します）
+- iovec は1回に 1,024 個までです。超えると、番地を見ずに `INVAL` です
+- `/dev/random`・`/dev/urandom` の読みは、1回に 256 バイトまでの一部だけの読みです
 - 待つ fd では、読みは少しでも読めるまで、書きは書けるまで待ちます。ストリームへの書きは、少しでも書けたらその数を返すことがあります（一部だけの書き込み。wasi-libc は残りを書き直します）
 - `NONBLOCK` の fd で何もできなければ `AGAIN` です。**`NONBLOCK` は fd ごとの属性**で、POSIX と違い、複製した fd とは共有しません
 - 読みの終わり（EOF）は 0 バイトです
@@ -129,7 +132,7 @@ KiBi Computers は WASI p1（モジュール名 `wasi_snapshot_preview1`）を�
 - 基点の fd が開いていなければ `BADF`、ディレクトリでなければ `NOTDIR`
 - リンクはありません。`lookupflags` の `SYMLINK_FOLLOW` は受け取って無視し、知らないビットは `INVAL` です
 - 末尾の `/` は「ディレクトリでなければ `NOTDIR`」の意味です
-- `path_open`: `oflags` の `CREAT`・`DIRECTORY`・`EXCL`・`TRUNC` を使います。`rights_base` は `FD_READ`（読む）と `FD_WRITE`（書く）だけを見ます。`fdflags` の `APPEND`・`NONBLOCK` を使い、`DSYNC`・`RSYNC`・`SYNC` は `NOTSUP`、知らないビットは `INVAL`。fd の表が満杯なら、開く前に `MFILE`（`TRUNC` で中身を消してから失敗することはありません）
+- `path_open`: `oflags` の `CREAT`・`DIRECTORY`・`EXCL`・`TRUNC` を使います。`rights_base` は `FD_READ`（読む）と `FD_WRITE`（書く）だけを見ます。`TRUNC` は `FD_WRITE` がなくても中身を空にします（開いた fd では書けません。読み取り専用のマウントは `ROFS`）。`APPEND` に `FD_WRITE` がなければ `INVAL` です。`fdflags` の `APPEND`・`NONBLOCK` を使い、`DSYNC`・`RSYNC`・`SYNC` は `NOTSUP`、知らないビットは `INVAL`。fd の表が満杯か、1 台で開いているパスの合計が上限（仮の値。ホストでの重さで 8 MiB。短いパスなら fd の表が先に満杯になり、4,096 バイトまで深いパスだけなら 73 本ほど）なら、開く前に `MFILE`（`TRUNC` で中身を消してから失敗することはありません）
 
 ## poll_oneoff
 
@@ -185,11 +188,11 @@ p1 には作業ディレクトリ（cwd）を読み書きする関数があり�
 止まりうる関数は、[止まりうる import](./kibi-abi.md#止まりうる-import) の表のものです。
 
 - カーネルは読み込みのときに、モジュールを**待機点に変換**します（呼び出しの途中の状態を線形メモリの外へ退避できる形に書き換えます）。変換したプロセスは、止まりうる関数で待つ間、スレッドを持たず、マシンごとワールドに保存して、読み込んだ後にその呼び出しの続きから動けます。燃料が切れたときも、多くの場合は同じように止まります
-- **変換できない作りのモジュールは、読み込みで `NOEXEC` です。** 止まりうる関数を呼びうる関数の中に、SIMD（v128）のローカル変数や命令、型付きの参照型（GC・関数参照）、止まりうる関数への末尾呼び出しなどがある場合です。エラーのメッセージに、どの関数のどの機能かが出ます。止まりうる関数を import しないモジュールは、この理由では断りません
+- **変換できない作りのモジュールは、読み込みで `NOEXEC` です。** 止まりうる関数を呼びうる関数の中に、v128 のローカル変数がある、待つ呼び出しを含むブロックの直下に SIMD の命令がある、v128 の値が待つ呼び出しや関数・ブロックの結果をまたぐ、止まりうる関数への末尾呼び出しがある、などの場合です。画面の理由の 1 行には、待てない作りであることだけが出ます（どの関数のどの機能かまでは出ません）。止まりうる関数を import しないモジュールは、この理由では断りません
 - 例外: モジュールの start 関数の中（インスタンスを作っている途中）と、`cabi_realloc` の中では、退避ができません。start 関数の中で待つと、スレッドを持ったまま待ちます。**`cabi_realloc` の中で止まりうる関数を呼ぶと、トラップになります**（[kibi:* の共通の規則](./kibi-abi.md#cabi_realloc)）
 - 保存から戻ると、待っていた呼び出しはやり直されます（`fd_read` は読む前から、`poll_oneoff` は同じ期限で）。`spawn` は子をまだ作っていなければ読み込みからやり直し、二重には作りません。`invoke` は、実行中だったメインスレッドのメソッドを `failed("interrupted")` で返します（[kibi:device](./kibi-device.md)）
 - 保存の時期と、保存できなかったプロセスの扱いの詳しい規則は、ADR の [0081](https://github.com/neverclear86/KiBi-Computers/blob/main/docs/adr/0081-wait-point-save-lifecycle.md)・[0085](https://github.com/neverclear86/KiBi-Computers/blob/main/docs/adr/0085-restore-on-load.md) にあります
 
 ## 燃料
 
-システムコールの呼び出しは、1回ごとに燃料を少し使います。読み書きしたバイト数、取り出したイベントの数、一覧の件数、ディスクのマウントなど、仕事の量に比例して加わる分もあります。量はすべて仮の値で、正式版の前に決めます（[#251](https://github.com/neverclear86/KiBi-Computers/issues/251)）。
+システムコールの呼び出しは、1回ごとに燃料を少し使います。読み書きしたバイト数、取り出したイベントの数、一覧の件数、ディスクのマウントなど、仕事の量に比例して加わる分もあります。読み書きの分は、読み書きできた数でなく**頼んだ数**（バッファの大きさと iovec の個数）で決まり、ファイルの終わり・`AGAIN`・エラーでも同じだけかかります。小さな読みを待つのに、大きなバッファを渡さないでください。`poll_oneoff` の購読と `kibi:*` の引数の文字列・list も、渡した数とバイト数に比例して加わります。重いシステムコールで燃料が足りなくなると、足りない分は借りになり、その後の計算かシステムコールの前に、補充を待ちます。異常終了しても、使った分はマシンの燃料から引きます。量はすべて仮の値で、正式版の前に決めます（[#251](https://github.com/neverclear86/KiBi-Computers/issues/251)）。

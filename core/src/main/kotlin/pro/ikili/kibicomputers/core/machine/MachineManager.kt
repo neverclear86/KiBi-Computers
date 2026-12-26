@@ -77,7 +77,7 @@ public fun interface MachineErrorListener {
  */
 @ApiStatus.Internal
 public class MachineManager<K : Any> internal constructor(
-    /** マシンを動かすスケジューラ（保存の前の [MachineScheduler.pauseAll] などに使う） */
+    /** マシンを動かすスケジューラ */
     public val scheduler: MachineScheduler,
     private val errors: MachineErrorListener,
     private val tickAction: () -> Unit,
@@ -192,11 +192,6 @@ public class MachineManager<K : Any> internal constructor(
         return true
     }
 
-    /** 一覧にある全マシンを止める（サーバーの停止。[shutdown] まで止めたまま） */
-    public fun quiesceAll() {
-        for (key in ArrayList(entries.keys)) beginQuiesce(key)
-    }
-
     /** [key] のマシンを止めるのをやめて続ける（取り出し済みの印も消す） */
     public fun endQuiesce(key: K) {
         val entry = entries[key] ?: return
@@ -213,7 +208,7 @@ public class MachineManager<K : Any> internal constructor(
 
     /**
      * [key] のマシンの写しを取る（[Machine.captureSnapshot]）。マシンがない・止めている間にもう取り出した・
-     * [CapturePolicy.SKIP_IF_TRANSIENT] で TRANSIENT なら `null`。復元の途中（[Machine.isRestoring]。終わりの知らせが返るまで）と
+     * [CapturePolicy.SKIP_IF_TRANSIENT] で TRANSIENT か、init が保存できない（#1274）なら `null`。復元の途中（[Machine.isRestoring]。終わりの知らせが返るまで）と
      * 冷えた起動待ちは、方針によらず `null`（#589）。CRASHED の台も、方針によらず `null`（#698）。止めている間に取り出したら、取り出し済みの印を付ける
      * （[endQuiesce] で消える。マシンは [release] まで捨てない）
      */
@@ -245,7 +240,7 @@ public class MachineManager<K : Any> internal constructor(
 
     /**
      * [key] のマシンの全体の写しを取り直す（#83。差分の基準が使えず、置き場が書かなかったとき）。取り出し済みの印は見ない（立てたまま）。
-     * マシンがない・[CapturePolicy.SKIP_IF_TRANSIENT] で TRANSIENT なら `null`。復元の途中（[Machine.isRestoring]）と
+     * マシンがない・[CapturePolicy.SKIP_IF_TRANSIENT] で TRANSIENT か、init が保存できない（#1274）なら `null`。復元の途中（[Machine.isRestoring]）と
      * 冷えた起動待ちは、方針によらず `null`（#589）。CRASHED の台も `null`（#698）
      */
     public fun recapture(key: K, policy: CapturePolicy): MachineSnapshotSource? = recaptureAttempt(key, policy).valueOrNull

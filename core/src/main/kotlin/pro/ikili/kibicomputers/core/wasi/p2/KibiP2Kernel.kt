@@ -14,6 +14,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.kernel.vfs.fsError
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonValue
 import pro.ikili.kibicomputers.core.runtime.component.link.HostFunctionBody
 import pro.ikili.kibicomputers.core.wasi.kibi.KibiAccess
@@ -23,7 +24,7 @@ import pro.ikili.kibicomputers.core.wasi.kibi.KibiFs
 import pro.ikili.kibicomputers.core.wasi.kibi.KibiMemory
 import pro.ikili.kibicomputers.core.wasi.kibi.KibiPower
 import pro.ikili.kibicomputers.core.wasi.kibi.KibiTty
-import pro.ikili.kibicomputers.core.wasi.p2.KibiP2.body
+import pro.ikili.kibicomputers.core.wasi.p2.P2.body
 
 /**
  * `kibi:kernel`（events・timers・`*-poll`）、`kibi:io`（tty・pipe-streams）、`kibi:fs/mounts`、`kibi:computer`（memory・clock・power・access）の
@@ -46,27 +47,27 @@ internal object KibiP2Kernel {
     const val EVENT_QUEUE: String = "event-queue"
     const val TIMER: String = "timer"
 
-    fun functions(t: WasiP2Types): Map<String, Map<String, HostFunctionBody>> {
+    fun functions(t: WasiP2Types): Map<String, Map<String, P2Function>> {
         val events = mapOf(
-            "[static]event-queue.open" to body { ctx, a ->
+            "[static]event-queue.open" to body(HostCost.CALL) { ctx, a ->
                 KibiP2.result {
                     val kinds = (a[0] as CanonValue.Items).items.map(P2::str)
                     val cap = (a[1] as CanonValue.Case).payload?.let(KibiP2::u32)
                     CanonValue.Handle(KibiEvents.open(ctx, kinds, cap, KibiP2.placement(ctx, EVENT_QUEUE)))
                 }
             },
-            "[method]event-queue.take" to body { ctx, a ->
+            "[method]event-queue.take" to body(HostCost.CALL) { ctx, a ->
                 KibiP2.result {
                     val max = KibiP2.u32(a[1])
                     if (max < 1) fsError(Errno.INVAL, "max は 1 以上（$max）")
                     val batch = ctx.takeEvents(KibiP2.handle(ctx, a[0], EVENT_QUEUE), max.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
-                    ctx.chargeFuel(batch.events.size.toLong())
+                    ctx.hostWork.add(batch.events.size.toLong())
                     batchValue(batch)
                 }
             },
         )
         val timers = mapOf(
-            "[static]timer.create" to body { ctx, a ->
+            "[static]timer.create" to body(HostCost.CALL) { ctx, a ->
                 KibiP2.result {
                     val some = (a[0] as CanonValue.Case).payload as CanonValue.Fields?
                     val queue = some?.let { KibiP2.handle(ctx, it.fields[0], EVENT_QUEUE) }
@@ -74,46 +75,46 @@ internal object KibiP2Kernel {
                     CanonValue.Handle(ctx.createTimer(queue, tag, KibiP2.placement(ctx, TIMER)))
                 }
             },
-            "[method]timer.set-after" to body { ctx, a -> setTimer(ctx, a, absolute = false) },
-            "[method]timer.set-at" to body { ctx, a -> setTimer(ctx, a, absolute = true) },
-            "[method]timer.cancel" to body { ctx, a ->
+            "[method]timer.set-after" to body(HostCost.CALL) { ctx, a -> setTimer(ctx, a, absolute = false) },
+            "[method]timer.set-at" to body(HostCost.CALL) { ctx, a -> setTimer(ctx, a, absolute = true) },
+            "[method]timer.cancel" to body(HostCost.CALL) { ctx, a ->
                 KibiP2.result {
                     ctx.cancelTimer(KibiP2.handle(ctx, a[0], TIMER))
                     null
                 }
             },
-            "[method]timer.read" to body { ctx, a -> KibiP2.result { CanonValue.I64(ctx.readTimer(KibiP2.handle(ctx, a[0], TIMER))) } },
+            "[method]timer.read" to body(HostCost.CALL) { ctx, a -> KibiP2.result { CanonValue.I64(ctx.readTimer(KibiP2.handle(ctx, a[0], TIMER))) } },
         )
-        val eventsPoll = mapOf("subscribe" to body { ctx, a -> KibiP2.subscribe(ctx, a[0], EVENT_QUEUE) })
-        val timersPoll = mapOf("subscribe" to body { ctx, a -> KibiP2.subscribe(ctx, a[0], TIMER) })
+        val eventsPoll = mapOf("subscribe" to body(HostCost.CALL) { ctx, a -> KibiP2.subscribe(ctx, a[0], EVENT_QUEUE) })
+        val timersPoll = mapOf("subscribe" to body(HostCost.CALL) { ctx, a -> KibiP2.subscribe(ctx, a[0], TIMER) })
 
         val tty = mapOf(
-            "is-tty" to body { ctx, a -> CanonValue.Bool(KibiTty.isTty(ctx, KibiP2.u32(a[0]))) },
-            "get-mode" to body { ctx, a -> KibiP2.result { CanonValue.Flags(KibiTty.mode(ctx, KibiP2.u32(a[0]))) } },
-            "set-mode" to body { ctx, a ->
+            "is-tty" to body(HostCost.CALL) { ctx, a -> CanonValue.Bool(KibiTty.isTty(ctx, KibiP2.u32(a[0]))) },
+            "get-mode" to body(HostCost.CALL) { ctx, a -> KibiP2.result { CanonValue.Flags(KibiTty.mode(ctx, KibiP2.u32(a[0]))) } },
+            "set-mode" to body(HostCost.CALL) { ctx, a ->
                 KibiP2.result {
                     KibiTty.setMode(ctx, KibiP2.u32(a[0]), (a[1] as CanonValue.Flags).bits)
                     null
                 }
             },
-            "get-size" to body { ctx, a ->
+            "get-size" to body(HostCost.CALL) { ctx, a ->
                 KibiP2.result {
                     val info = KibiTty.size(ctx, KibiP2.u32(a[0]))
                     CanonValue.Fields(listOf(CanonValue.I32(info.size.columns), CanonValue.I32(info.size.rows), CanonValue.I64(info.generation)))
                 }
             },
-            "get-foreground" to body { ctx, a -> KibiP2.result { CanonValue.I32(KibiTty.foreground(ctx, KibiP2.u32(a[0]))) } },
-            "set-foreground" to body { ctx, a ->
+            "get-foreground" to body(HostCost.CALL) { ctx, a -> KibiP2.result { CanonValue.I32(KibiTty.foreground(ctx, KibiP2.u32(a[0]))) } },
+            "set-foreground" to body(HostCost.CALL) { ctx, a ->
                 KibiP2.result {
                     KibiTty.setForeground(ctx, KibiP2.u32(a[0]), KibiP2.u32(a[1]))
                     null
                 }
             },
         )
-        val pipeStreams = mapOf("create" to body { ctx, _ -> KibiP2.result { pipe(ctx) } })
+        val pipeStreams = mapOf("create" to body(HostCost.CALL) { ctx, _ -> KibiP2.result { pipe(ctx) } })
 
         val mounts = mapOf(
-            "mount" to body { ctx, a ->
+            "mount" to body(HostCost.CALL) { ctx, a ->
                 KibiP2.result {
                     val source = P2.str(a[0])
                     val point = P2.str(a[1])
@@ -123,7 +124,7 @@ internal object KibiP2Kernel {
                     null
                 }
             },
-            "unmount" to body { ctx, a ->
+            "unmount" to body(HostCost.CALL) { ctx, a ->
                 KibiP2.result {
                     val point = P2.str(a[0])
                     KibiP2.checkBytes(point, VfsPath.MAX_PATH_BYTES, Errno.NAMETOOLONG, "point")
@@ -131,35 +132,38 @@ internal object KibiP2Kernel {
                     null
                 }
             },
-            "list-mounts" to body { ctx, _ -> CanonValue.Items(KibiFs.listMounts(ctx).map(::mountInfo)) },
-            "list-disks" to body { ctx, _ -> CanonValue.Items(KibiFs.listDisks(ctx).map(::diskInfo)) },
+            "list-mounts" to body(HostCost.CALL) { ctx, _ -> CanonValue.Items(KibiFs.listMounts(ctx).map(::mountInfo)) },
+            "list-disks" to body(HostCost.CALL) { ctx, _ -> CanonValue.Items(KibiFs.listDisks(ctx).map(::diskInfo)) },
         )
         val memory = mapOf(
-            "remaining" to body { ctx, _ -> CanonValue.I64(KibiMemory.remaining(ctx)) },
+            "remaining" to body(HostCost.CALL) { ctx, _ -> CanonValue.I64(KibiMemory.remaining(ctx)) },
             // ptr は、lower した commit を import した core インスタンスの線形メモリの番地（#777。ADR 0777）。メモリがない・間に core インスタンスがないなら false。
             // u32 の ptr・len はビットのまま、u64 の keep もビットのまま渡す（p1 と同じ。2^63 以上は必ず断る）
-            "commit" to HostFunctionBody { call, a ->
-                val m = call.callerMemory
-                val ptr = (a[0] as CanonValue.I32).value
-                val len = (a[1] as CanonValue.I32).value
-                val keep = (a[2] as CanonValue.I64).value
-                CanonValue.Bool(m != null && KibiMemory.commit(P2.ctx(call), m, ptr, len, keep))
-            },
+            "commit" to P2Function(
+                HostCost.CALL,
+                HostFunctionBody { call, a ->
+                    val m = call.callerMemory
+                    val ptr = (a[0] as CanonValue.I32).value
+                    val len = (a[1] as CanonValue.I32).value
+                    val keep = (a[2] as CanonValue.I64).value
+                    CanonValue.Bool(m != null && KibiMemory.commit(P2.ctx(call), m, ptr, len, keep))
+                },
+            ),
         )
         val clock = mapOf(
-            "uptime-ticks" to body { ctx, _ -> CanonValue.I64(KibiClock.uptimeTicks(ctx)) },
-            "world-ticks" to body { ctx, _ -> CanonValue.I64(KibiClock.worldTicks(ctx)) },
+            "uptime-ticks" to body(HostCost.CALL) { ctx, _ -> CanonValue.I64(KibiClock.uptimeTicks(ctx)) },
+            "world-ticks" to body(HostCost.CALL) { ctx, _ -> CanonValue.I64(KibiClock.worldTicks(ctx)) },
         )
         val power = mapOf(
             // 戻らない（ProcessKilledException はトラップに書き換えずにそのまま投げる。P2.guard は ResourceLimitException だけを見る）
-            "shutdown" to body { ctx, _ -> KibiPower.shutdown(ctx) },
-            "reboot" to body { ctx, _ -> CanonValue.err(CanonValue.Case(KibiPower.reboot(ctx), null)) },
+            "shutdown" to body(HostCost.CALL) { ctx, _ -> KibiPower.shutdown(ctx) },
+            "reboot" to body(HostCost.CALL) { ctx, _ -> CanonValue.err(CanonValue.Case(KibiPower.reboot(ctx), null)) },
         )
         val access = mapOf(
-            "get-access" to body { ctx, _ -> KibiP2.result { accessInfo(KibiAccess.getAccess(ctx)) } },
-            "request-add" to body { ctx, a -> accessRequest(ctx, a, AccessRequestKind.ADD) },
-            "request-remove" to body { ctx, a -> accessRequest(ctx, a, AccessRequestKind.REMOVE) },
-            "request-transfer" to body { ctx, a -> accessRequest(ctx, a, AccessRequestKind.TRANSFER) },
+            "get-access" to body(HostCost.CALL) { ctx, _ -> KibiP2.result { accessInfo(KibiAccess.getAccess(ctx)) } },
+            "request-add" to body(HostCost.CALL) { ctx, a -> accessRequest(ctx, a, AccessRequestKind.ADD) },
+            "request-remove" to body(HostCost.CALL) { ctx, a -> accessRequest(ctx, a, AccessRequestKind.REMOVE) },
+            "request-transfer" to body(HostCost.CALL) { ctx, a -> accessRequest(ctx, a, AccessRequestKind.TRANSFER) },
         )
         return mapOf(
             EVENTS to events, TIMERS to timers, EVENTS_POLL to eventsPoll, TIMERS_POLL to timersPoll,
@@ -196,19 +200,19 @@ internal object KibiP2Kernel {
      * パイプを作り、読む端を input-stream、書く端を output-stream で返す（大きさは既定）。表に 2 つ分の空きがなければ、何も作らずに `mfile`
      * （p1 の `FdTable.pipe` と同じ）。
      *
-     * パイプの中身は RAM の勘定（`MemoryAccount`）に入れないので、数は p1 と同じ fd の上限（[DEFAULT_HANDLE_LIMIT]）で抑える
-     * （ADR 0059・0685）: この表にあるパイプの端の stream が足して [DEFAULT_HANDLE_LIMIT] を超えるなら `mfile`。
-     * `HostResourceTable.LIMIT` だけで抑えると、書いてから書く端を drop したパイプを読む端 1 つで保てるので、
-     * プロセスあたり p1（約 1 MiB）の 16 倍のバッファが勘定の外に載る。マシン全体の上限はないので `nfile` は返さない
+     * パイプの中身は RAM の勘定（`MemoryAccount`）に入れず、数で抑える（`docs/design/resources.md`）: 1 プロセスは p1 と同じ fd の上限
+     * （この表にあるパイプの端の stream が足して [DEFAULT_HANDLE_LIMIT] まで）、1 台は [Pipes.create] の上限。どちらも `mfile`（`nfile` は返さない）。
+     * 端を数えるのに表を全部見るので、項目の数を燃料で払う（#1290）
      */
     @Throws(FsException::class)
     private fun pipe(ctx: ProcessContext): CanonValue = ctx.withKernelLock {
         val table = P2.tableLocked(ctx)
         if (HostResourceTable.LIMIT - table.size < 2) fsError(Errno.MFILE, "ホストの resource の数が上限（${HostResourceTable.LIMIT}）")
         val objects = ctx.kernel.objects
+        ctx.hostWork.add(table.size * HostResourceTable.VISIT_FUEL)
         val ends = table.count { it is StreamEntry && it.handle != null && objects[it.objectId] is PipeEnd }
         if (ends + 2 > DEFAULT_HANDLE_LIMIT) fsError(Errno.MFILE, "パイプの端が上限（$DEFAULT_HANDLE_LIMIT）")
-        val ids = Pipes.create(ctx.kernel.objects, Pipes.DEFAULT_CAPACITY)
+        val ids = Pipes.create(objects, Pipes.DEFAULT_CAPACITY)
         val read = table.add(StreamEntry(HandleEntry(ids.read, rights = HandleRights.READ), input = true))
         val write = table.add(StreamEntry(HandleEntry(ids.write, rights = HandleRights.WRITE), input = false))
         CanonValue.Fields(listOf(CanonValue.Handle(read), CanonValue.Handle(write)))

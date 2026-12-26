@@ -22,19 +22,22 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 
 /**
- * コンパイルの、関数の型 × 関数の数の照合の手間（#1140。[CompileWork.dispatchWork]）。
+ * コンパイルの、関数の型 × 関数の数の照合の手間（#1140。[CompileWork.dispatch]）。
  *
- * Endive 1.2.0 は、全部の関数の型ごとに全部の関数を照合し（一致が多い型は apply クラスごとに照合し直す）、import の関数の型を引くたびに
+ * Endive 1.3.1 は、全部の関数の型ごとに全部の関数を照合し（一致が多い型は apply クラスに分け、もう 1 回照合する）、import の関数の型を引くたびに
  * import を全部なめ、末尾呼び出しを含む関数ごとに全部の型と照合する。見積もりが型の数・関数の数・import の数どおりに増えることと、
  * 上限を超えるモジュールはコンパイルに入らずに全体をインタプリタで動かすことを確かめる。時間では判定しない
  */
 class DispatchWorkTest {
     private companion object {
-        /** Endive 1.2.0 の `MAX_CALL_INDIRECT_METHODS`（一致がこれを超える型は apply クラスに分ける） */
-        const val MAX_DIRECT_MATCHES = 1_024L
+        /** Endive 1.3.1 の `MAX_CALL_INDIRECT_METHODS`（一致がこれを超える型は apply クラスに分ける） */
+        const val MAX_DIRECT_MATCHES = 128L
 
-        /** apply クラス 1 つの関数の数（`MAX_CALL_INDIRECT_METHODS << 2`） */
-        const val APPLY_CHUNK = 4_096L
+        /** apply クラス 1 つの関数の数（`CALL_INDIRECT_BLOCK_SIZE`） */
+        const val APPLY_CHUNK = 512L
+
+        /** 関数 [f] 個のモジュールの、一致の多い型 1 つの apply クラスの数 */
+        fun applyClasses(f: Long): Long = (f + APPLY_CHUNK - 1) / APPLY_CHUNK
     }
 
     private val runtime = EndiveRuntime()
@@ -112,14 +115,14 @@ class DispatchWorkTest {
     private fun parse(wasm: ByteArray): WasmModule = Parser.builder().withValidation(false).build().parse { ByteArrayInputStream(wasm) }
 
     private fun dispatch(wasm: ByteArray, maxTokens: Int = CompileWork.MAX_TOKENS): Long =
-        CompileWork.dispatchWork(parse(wasm), maxTokens = maxTokens)
+        CompileWork.dispatch(parse(wasm), maxTokens = maxTokens).work
 
     /** `module(distinct = true)` の型 0〜[t] - 1 の引数の数（型 k は k 個）の合計 */
     private fun paramSum(t: Int): Long = t.toLong() * (t - 1) / 2
 
     @Test
     fun `関数の型が1つなら、型のメソッド1つと、関数ごとの照合と一致の手間`() {
-        for (f in listOf(1, 10, 1_000)) {
+        for (f in listOf(1, 10, 128)) {
             assertEquals(
                 CompileWork.TYPE_METHOD + f * (CompileWork.MATCH_EMIT + CompileWork.PAIR + CompileWork.COMPARE_STEP),
                 dispatch(module(1, distinct = true, imports = 0, functions = f)),
@@ -130,7 +133,7 @@ class DispatchWorkTest {
     @Test
     fun `照合は関数の型の数 × 関数の数で増える`() {
         // 引数の数の違う型は、位置 0 の形が違うので、構造の比べは O(1)（1 段）
-        for ((t, f) in listOf(10 to 10, 100 to 50, 300 to 200)) {
+        for ((t, f) in listOf(10 to 10, 100 to 50, 300 to 128)) {
             assertEquals(
                 t * CompileWork.TYPE_METHOD + CompileWork.TYPE_PARAM * paramSum(t) + f * CompileWork.MATCH_EMIT +
                     t.toLong() * f * (CompileWork.PAIR + CompileWork.COMPARE_STEP),
@@ -154,17 +157,51 @@ class DispatchWorkTest {
     }
 
     @Test
-    fun `一致が1024を超える型は、applyクラスごとに全部の関数を照合し直し、一致ごとの手間も重い`() {
+    fun `一致が128を超える型は、applyクラスを作り、照合を2回し、一致ごとの手間も重い`() {
+        for ((f, classes) in listOf(129 to 1, 512 to 1, 513 to 2, 1_000 to 2, 1_024 to 2, 1_025 to 3)) {
+            assertEquals(
+                CompileWork.TYPE_METHOD + 2L * f * (CompileWork.PAIR + CompileWork.COMPARE_STEP) + f * CompileWork.MATCH_EMIT_APPLY +
+                    classes * CompileWork.APPLY_CLASS,
+                dispatch(module(1, distinct = true, imports = 0, functions = f)),
+                "関数 $f 個",
+            )
+        }
         val t = 20
         // どの型も構造で等しいので、全部の関数と一致する
-        val direct = dispatch(module(t, distinct = false, imports = 0, functions = 1_000))
-        assertTrue(direct >= t * 1_000L * CompileWork.MATCH_EMIT, "$direct")
-        // 関数 5,000 個: apply クラスは 2 つ。照合は 1 + 2 回
         val applied = dispatch(module(t, distinct = false, imports = 0, functions = 5_000))
-        assertTrue(applied >= t * 5_000L * (CompileWork.MATCH_EMIT_APPLY + 3 * CompileWork.PAIR), "$applied")
+        assertTrue(applied >= t * (5_000L * (CompileWork.MATCH_EMIT_APPLY + 2 * CompileWork.PAIR) + 10 * CompileWork.APPLY_CLASS), "$applied")
         // 別々の形の型なら、一致は型 0 だけ
         val distinctTypes = dispatch(module(t, distinct = true, imports = 0, functions = 5_000))
         assertTrue(distinctTypes < applied / 5, "$distinctTypes / $applied")
+    }
+
+    @Test
+    fun `一致が128から1025個の型を並べた形は、型の数が前の版の見積もりで上限に当たった数なら、今も上限を超える`() {
+        val limit = ModuleLimits.DEFAULT.maxCompileWork
+        for (f in listOf(128, 129, 512, 1_000, 1_024, 1_025)) {
+            // Endive 1.2.0 では、一致 1,024 個までの型は 1 つにつき MATCH_EMIT で数えていた
+            val t = (limit / (f * CompileWork.MATCH_EMIT) + 1).toInt()
+            val work = dispatch(module(t, distinct = false, imports = 0, functions = f))
+            assertTrue(work > limit, "型 $t 個 × 関数 $f 個: $work")
+        }
+    }
+
+    @Test
+    fun `一致が129個の型でも、関数が多ければ、一致のない範囲のapplyクラスの数でコンパイルに入らない`() {
+        // 構造の同じ型 100 個（関数 129 個と一致）と、形の違う型の関数 50,000 個。apply クラスは型ごとに 98 個
+        val t = 100
+        val others = 50_000
+        val types = List(t) { Bin().b(0x60).u(0).u(0) } + Bin().b(0x60).u(1).b(0x7F).u(0)
+        val wasm = rawModule(types, IntArray(129 + others) { if (it < 129) 0 else t })
+        val limit = ModuleLimits.DEFAULT.maxCompileWork
+        val f = 129L + others
+        // 照合と一致の手間だけなら上限に収まる
+        assertTrue(t * (2 * f * (CompileWork.PAIR + CompileWork.COMPARE_STEP) + 129 * CompileWork.MATCH_EMIT_APPLY) < limit)
+        assertTrue(dispatch(wasm) > limit, "${dispatch(wasm)}")
+        assertEquals(setOf(InterpreterReason.WHOLE_MODULE), Program.load(runtime, wasm, ModuleLimits.DEFAULT).interpreterUse?.reasons)
+        // 一致が 128 個なら、apply クラスを作らない
+        val direct = rawModule(types, IntArray(128 + others) { if (it < 128) 0 else t })
+        assertTrue(dispatch(wasm) - dispatch(direct) > t * applyClasses(f) * CompileWork.APPLY_CLASS)
     }
 
     @Test
@@ -198,11 +235,11 @@ class DispatchWorkTest {
 
     @Test
     fun `Issueの形（構造の同じ型を別々のグループに5万個、関数5万個）は、既定の上限でコンパイルに入らない`() {
-        // 型 1 つ 3 バイト、関数 1 つ 3 バイトほど。Endive がコンパイルすると、照合が 25 億組、apply クラスが 65 万個になる
+        // 型 1 つ 3 バイト、関数 1 つ 3 バイトほど。Endive がコンパイルすると、照合が 50 億組、apply クラスが 490 万個になる
         val n = 50_000
         val wasm = module(n, distinct = false, imports = 0, functions = n)
         val module = Parser.parse(wasm)
-        val work = CompileWork.dispatchWork(module)
+        val work = CompileWork.dispatch(module).work
         println("#1140 型 $n 個 × 関数 $n 個の見積もり: $work")
         assertTrue(work > 100 * ModuleLimits.DEFAULT.maxCompileWork, "$work")
         val use = Program.load(runtime, wasm, ModuleLimits.DEFAULT).interpreterUse
@@ -223,7 +260,7 @@ class DispatchWorkTest {
     }
 
     /**
-     * Endive 1.2.0 の照合（`Compiler.isFuncTypeMatch` → `ValType.heapTypeSubtype` → `TypeSection.canonicallyEquivalent`）を、
+     * Endive 1.3.1 の照合（`Compiler.isFuncTypeMatch` → `ValType.heapTypeSubtype` → `TypeSection.canonicallyEquivalent`）を、
      * そのままの順になぞって、比べの段を数えるもの（見積もりの [CompileWork] とは別に書いた、突き合わせの基準）。
      *
      * 段の数え方は見積もりの単位に合わせる: `canonicallyEquivalent` の呼び出し 1 回に 1 段と、比べた字句 1 つに 1 段。字句は、
@@ -377,7 +414,7 @@ class DispatchWorkTest {
 
     /**
      * Endive が実際にする照合（[EndiveMatching]。一致の数と、字句まで含めた比べの段の数）から作った、見積もりの下限。一致の多い型の
-     * apply クラスごとの照合し直しと、import をなめる手間も、実際の一致の数で数える。末尾呼び出しの表と bridge クラスの半減は含めない
+     * apply クラスを作る手間・照合し直しと、import をなめる手間も、実際の一致の数で数える。末尾呼び出しの表と bridge クラスの半減は含めない
      */
     private fun leastWork(wasm: ByteArray): Long {
         val module = parse(wasm)
@@ -390,10 +427,11 @@ class DispatchWorkTest {
             val func = types.getSubType(e).compType().funcType()
             val slots = (func.params().size + func.returns().size).toLong()
             val directly = actual.matches <= MAX_DIRECT_MATCHES
-            val passes = if (directly) 1L else 1L + (f + APPLY_CHUNK - 1) / APPLY_CHUNK
+            val passes = if (directly) 1L else 2L
             val emit = (if (directly) CompileWork.MATCH_EMIT else CompileWork.MATCH_EMIT_APPLY) + CompileWork.MATCH_PARAM * slots
             least += CompileWork.TYPE_METHOD + CompileWork.TYPE_PARAM * slots + actual.matches * emit +
-                passes * (f * CompileWork.PAIR + importScan + CompileWork.COMPARE_STEP * actual.steps)
+                passes * (f * CompileWork.PAIR + importScan + CompileWork.COMPARE_STEP * actual.steps) +
+                if (directly) 0L else applyClasses(f) * (CompileWork.APPLY_CLASS + CompileWork.TYPE_PARAM * slots)
         }
         return least
     }
@@ -588,14 +626,14 @@ class DispatchWorkTest {
         val onceLeast = leastWork(once)
         assertTrue(onceWork >= 2 * onceLeast, "$onceWork < 2 × $onceLeast")
         assertTrue(onceWork < 3 * onceLeast, "$onceWork / $onceLeast")
-        // さらに、直に呼ぶ関数 5,000 個（1 つ 3 枠）が先頭の組に入ると、6,144 個でも溢れ、3,072 個にする
-        val twice = manyTypes(8_000, spread = 5, per = 1_000)
+        // さらに、直に呼ぶ関数 5,000 個（型 40 個に 125 個ずつ。1 つ 3 枠）が先頭の組に入ると、6,144 個でも溢れ、3,072 個にする
+        val twice = manyTypes(8_000, spread = 40, per = 125)
         val twiceWork = dispatch(twice)
         val twiceLeast = leastWork(twice)
         assertTrue(twiceWork >= 3 * twiceLeast, "$twiceWork < 3 × $twiceLeast")
         assertTrue(twiceWork < 4 * twiceLeast, "$twiceWork / $twiceLeast")
         // 型が少なければ、掛けない
-        val none = manyTypes(4_000, spread = 5, per = 1_000)
+        val none = manyTypes(4_000, spread = 40, per = 125)
         assertTrue(dispatch(none) < 2 * leastWork(none), "${dispatch(none)} / ${leastWork(none)}")
     }
 

@@ -13,8 +13,6 @@ import pro.ikili.kibicomputers.core.runtime.component.InterfaceName
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonValue
 import pro.ikili.kibicomputers.core.runtime.component.link.ComponentCall
 import pro.ikili.kibicomputers.core.runtime.component.link.ComponentHost
-import pro.ikili.kibicomputers.core.runtime.component.link.HostFunction
-import pro.ikili.kibicomputers.core.runtime.component.link.HostFunctionBody
 import pro.ikili.kibicomputers.core.runtime.component.link.HostInterface
 import pro.ikili.kibicomputers.core.runtime.component.link.HostResource
 import pro.ikili.kibicomputers.core.runtime.component.link.HostResourceIds
@@ -50,8 +48,8 @@ internal object KernelComponentHost : ComponentHost {
  * - 関数の実装は WIT の全関数にそろえる（足りない・余るのは作りの誤り）。`fallback` は使わない
  * - 状態を持たない（[WasiP2Host] と同じ）。実体はプロセスの [HostResourceTable] に [KernelEntry] として置き、中身は p1 と同じ
  *   カーネルのオブジェクト。デバイスがあるかは呼び出しのときに見る
- * - 燃料は呼び出しごとに p1 と同じ（[P2.guard]）。エラーは `kibi:kernel/types.error-code`（[KibiErrors]）。ハンドル表が満杯なら
- *   `mfile`、マシン全体の上限（[ResourceLimitException]）は `nfile`。どちらもトラップにしない
+ * - 燃料は関数ごとに宣言する（[P2Function]。量は p1 と同じ。#1268）。エラーは `kibi:kernel/types.error-code`（[KibiErrors]）。ハンドル表が満杯なら
+ *   `mfile`。[ResourceLimitException] は `nfile`、`FsException` はその errno のまま写る。どれもトラップにしない
  */
 internal object KibiP2Host : ComponentHost {
     private class Built(val interfaces: Map<String, HostInterface>, val wit: Map<String, WitInterface>)
@@ -77,7 +75,7 @@ internal object KibiP2Host : ComponentHost {
         val resources = HashMap<Int, HostResource>(WasiP2Host.resources)
         for (id in names.keys) resources[id] = HostResource(id, WasiP2Host.DROP)
         val t = WasiP2Types(wit)
-        val bodies = HashMap<String, Map<String, HostFunctionBody>>()
+        val bodies = HashMap<String, Map<String, P2Function>>()
         bodies.putAll(KibiP2Kernel.functions(t))
         bodies.putAll(KibiP2Process.functions(t))
         bodies.putAll(KibiP2Device.functions(t))
@@ -87,11 +85,7 @@ internal object KibiP2Host : ComponentHost {
             val missing = w.functions.keys - impl.keys
             val extra = impl.keys - w.functions.keys
             check(missing.isEmpty() && extra.isEmpty()) { "$key の実装が WIT と合わない（ない: $missing、余り: $extra）" }
-            // 待ち方は本体から決める（`wasi:*` と同じ。#800）。P2.guard で包む前の本体に当てる
-            val functions = w.functions.mapValues { (n, type) ->
-                val body = impl.getValue(n)
-                HostFunction(type, WasiP2Io.waitOf(body), P2.guard(body))
-            }
+            val functions = w.functions.mapValues { (n, type) -> impl.getValue(n).link(type) }
             out[key] = HostInterface("$key@${ComponentImportPolicy.KIBI_VERSION}", functions, w.resources.mapValues { resources.getValue(it.value) })
         }
         check(bodies.isEmpty()) { "WIT にないインターフェースの実装: ${bodies.keys}" }
@@ -170,6 +164,4 @@ internal object KibiP2 {
         val n = s.toByteArray(Charsets.UTF_8).size
         if (n > max) fsError(errno, "$what は $max バイトまで（$n）")
     }
-
-    fun body(f: (ProcessContext, List<CanonValue>) -> CanonValue?): HostFunctionBody = HostFunctionBody { call, args -> f(P2.ctx(call), args) }
 }

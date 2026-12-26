@@ -32,7 +32,7 @@ import java.io.ByteArrayOutputStream
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -123,9 +123,9 @@ class ChangedImageRestoreTest {
 
     /** ワールドのフォルダーを開いたもの（本番と同じ作り。開き直すと、メモリ上の状態は新しくなる） */
     private inner class World : AutoCloseable {
-        val store = MachineSaveStore(dir.resolve("machines"), MachineIdIndex(), "test")
         val modules: ModuleStore = FileModuleStore(dir.resolve("modules"))
-        private val opened = Collections.synchronizedList(ArrayList<DiskFileSystem>())
+        val store = MachineSaveStore(dir.resolve("machines"), MachineIdIndex(), "test", modules = modules)
+        private val opened = CopyOnWriteArrayList<DiskFileSystem>()
 
         /** `/home` のディスクを開く（本番と同じに、台を起こすたびに開き直す。前に開いたものは古い世代になる） */
         fun openHome(): DiskFileSystem = DiskFileSystem.open(dir.resolve("home")).also { opened += it }
@@ -207,7 +207,7 @@ class ChangedImageRestoreTest {
             current = imageB
             val host = ScreenHost()
             val m = h.machine(fuelPerTick = 10_000_000, host = host, memoryBytes = 32L * 1024 * 1024)
-            val outcomes = Collections.synchronizedList(ArrayList<RestoreOutcome>())
+            val outcomes = CopyOnWriteArrayList<RestoreOutcome>()
             assertTrue(m.restore(RestoreRequest(RestoreSource(store, identity.id, identity.generation), bootConfig, RestoreListener { _, o, _ -> outcomes += o })))
             eventually(90_000, "復元が終わらない") {
                 h.scheduler.tick()

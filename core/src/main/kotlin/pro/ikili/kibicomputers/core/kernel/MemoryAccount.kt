@@ -127,6 +127,9 @@ internal class ProcessMemory(private val machine: MemoryAccount, val limitPages:
     private val usedBytesCounter = AtomicLong()
     private val used = AtomicInteger()
 
+    /** このプロセスのインスタンスの固定費の見積もりの合計（#1290。`InstanceOverhead`。数えない分も含む） */
+    override val instanceOverheadBytes: AtomicLong = AtomicLong()
+
     /** 線形メモリとして今使っているページ数（テーブルの分は入らない） */
     val usedPages: Int get() = used.get()
 

@@ -8,7 +8,9 @@ import pro.ikili.kibicomputers.core.kernel.TestDriver
 import pro.ikili.kibicomputers.core.kernel.emptyModule
 import pro.ikili.kibicomputers.core.kernel.io.ByteStream
 import pro.ikili.kibicomputers.core.kernel.obj.HandleRights
+import pro.ikili.kibicomputers.core.kernel.obj.HostFootprint
 import pro.ikili.kibicomputers.core.kernel.obj.KernelObject
+import pro.ikili.kibicomputers.core.kernel.obj.ObjectQuota
 import pro.ikili.kibicomputers.core.kernel.process.ProcessContext
 import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
@@ -33,11 +35,15 @@ class FdPollTest {
 
     /** 待てない種類 */
     private class Opaque : KernelObject() {
+        override val footprint: HostFootprint get() = HostFootprint.counted(ObjectQuota.HANDLES)
+
         override fun copyForSnapshot(): KernelObject = Opaque()
     }
 
     /** READABLE だけ待てて、[ready] のときにそろう種類 */
     private class Flag(var ready: Boolean) : KernelObject() {
+        override val footprint: HostFootprint get() = HostFootprint.counted(ObjectQuota.HANDLES)
+
         override fun copyForSnapshot(): KernelObject = Flag(ready)
 
         override fun canWait(condition: WaitCondition): Boolean = condition == READABLE

@@ -12,6 +12,7 @@ import pro.ikili.kibicomputers.api.device.DeviceCompletion
 import pro.ikili.kibicomputers.api.device.DeviceException
 import pro.ikili.kibicomputers.api.device.DeviceMethods
 import pro.ikili.kibicomputers.api.device.DeviceValue
+import pro.ikili.kibicomputers.core.device.DeviceLimits
 import pro.ikili.kibicomputers.core.device.PendingDeviceCall
 import pro.ikili.kibicomputers.core.kernel.SharedPrograms
 import pro.ikili.kibicomputers.core.kernel.Harness
@@ -23,6 +24,7 @@ import pro.ikili.kibicomputers.core.kernel.fd.StdioSpec
 import pro.ikili.kibicomputers.core.kernel.io.ByteStream
 import pro.ikili.kibicomputers.core.kernel.io.ReadResult
 import pro.ikili.kibicomputers.core.kernel.obj.HandleRights
+import pro.ikili.kibicomputers.core.kernel.obj.ObjectQuota
 import pro.ikili.kibicomputers.core.kernel.process.KillSignal
 import pro.ikili.kibicomputers.core.kernel.process.ProcessContext
 import pro.ikili.kibicomputers.core.kernel.process.ProcessDriver
@@ -43,7 +45,8 @@ import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
@@ -85,8 +88,8 @@ class WasiP1KibiDeviceTest {
     /** テスト用のデバイス。メソッドごとの呼ばれた回数と、後で返すと決めた呼び出しを記録する */
     private inner class TestDev(private val m: Machine) : Device {
         override val kind: String = "test:dev"
-        val calls: MutableMap<String, AtomicInteger> = Collections.synchronizedMap(HashMap())
-        val deferred: MutableList<DeviceCompletion> = Collections.synchronizedList(ArrayList())
+        val calls: MutableMap<String, AtomicInteger> = ConcurrentHashMap()
+        val deferred: MutableList<DeviceCompletion> = CopyOnWriteArrayList()
         val other = OtherDev()
 
         private fun count(name: String) = calls.getOrPut(name) { AtomicInteger() }.incrementAndGet()
@@ -446,6 +449,28 @@ class WasiP1KibiDeviceTest {
         assertLine("main2 ok 1 i:3", out)
         val probe = Regex("probe (\\d+)\n").find(out)!!.groupValues[1]
         assertLine("probe2 $probe", out)
+    }
+
+    /** ほかのプロセスが積んだ分の代わりに、1 台の上限までの呼び出しをオブジェクト表に入れておく（#1396） */
+    private fun Run.fillPendingCalls() = m.lock.withLockValue {
+        repeat(DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE) { m.kernel.objects.add(PendingDeviceCall(PendingDeviceCall.State.Running)) }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Mode::class, names = ["UNWIND", "BLOCK"])
+    fun `1台の上限まで積まれていたら、1つも積んでいないプロセスのstartもagainで、メソッドは動かない`(mode: Mode) =
+        run(mode, "start", ADDRESS, beforeSpawn = { fillPendingCalls() }) {
+            waitUntil("終わらない") { state().isTerminal }
+            assertLine("start ${kernel(Errno.AGAIN)}", drain())
+            assertEquals(0, dev.calls("main-echo"))
+        }
+
+    @ParameterizedTest
+    @EnumSource(Mode::class, names = ["UNWIND", "BLOCK"])
+    fun `1台の上限まで積まれていても、invokeは通る`(mode: Mode) = run(mode, "once", ADDRESS, "main-echo", beforeSpawn = { fillPendingCalls() }) {
+        finish()
+        assertEquals(1, dev.calls("main-echo"))
+        assertEquals(DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE, m.lock.withLockValue { m.kernel.objects.count(ObjectQuota.DEVICE_CALLS) })
     }
 
     @ParameterizedTest

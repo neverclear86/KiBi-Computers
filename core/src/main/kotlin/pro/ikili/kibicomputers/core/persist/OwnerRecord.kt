@@ -5,13 +5,8 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
-import java.nio.ByteBuffer
-import java.nio.channels.FileChannel
-import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption
-import java.nio.file.StandardOpenOption
 
 /**
  * `owner.bin` の中身（#81、ADR 0081。回答 A の epoch 方式）: 持ち主の位置と epoch。
@@ -83,54 +78,12 @@ public data class OwnerRecord(
             return fromBytes(Files.readAllBytes(file))
         }
 
-        /** [record] を [file] に書く（tmp に書いて fsync し、rename で置き換える） */
+        /** [record] を [file] に書く（tmp に書いて fsync し、rename で置き換える）。[hook] は、ファイルを変える直前に呼ぶ口（[StoreFiles]） */
         @JvmStatic
+        @JvmOverloads
         @Throws(IOException::class)
-        public fun write(file: Path, record: OwnerRecord) {
-            writeAtomically(file, record.toBytes())
+        public fun write(file: Path, record: OwnerRecord, hook: StoreChangeHook? = null) {
+            StoreFiles.writeAtomically(file, record.toBytes(), hook)
         }
-    }
-}
-
-/**
- * [dir] の中の `*.tmp`（書き込みの途中で落ちて残った一時ファイル）を消す（#84 の規則 8）。ディレクトリがなければ何もしない。
- * 世代のファイル・`owner.bin` は消さない
- */
-@Throws(IOException::class)
-internal fun deleteStaleTemps(dir: Path) {
-    if (!Files.isDirectory(dir)) return
-    Files.newDirectoryStream(dir, "*.tmp").use { stream ->
-        for (path in stream) {
-            if (Files.isRegularFile(path)) Files.deleteIfExists(path)
-        }
-    }
-}
-
-/**
- * [bytes] を `<file>.tmp` に書いて fsync し、`ATOMIC_MOVE` で [file] に置き換える（#81）。
- * 親のディレクトリがなければ作る。失敗したら tmp を消して [IOException]
- */
-@Throws(IOException::class)
-internal fun writeAtomically(file: Path, bytes: ByteArray) {
-    val dir = file.parent
-    if (dir != null) Files.createDirectories(dir)
-    val tmp = file.resolveSibling(file.fileName.toString() + ".tmp")
-    try {
-        FileChannel.open(tmp, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING).use { ch ->
-            val buf = ByteBuffer.wrap(bytes)
-            while (buf.hasRemaining()) ch.write(buf)
-            ch.force(true)
-        }
-        try {
-            Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-        } catch (e: AtomicMoveNotSupportedException) {
-            throw IOException("rename を不可分にできない: $file", e)
-        }
-    } catch (e: IOException) {
-        try {
-            Files.deleteIfExists(tmp)
-        } catch (_: IOException) {
-        }
-        throw e
     }
 }

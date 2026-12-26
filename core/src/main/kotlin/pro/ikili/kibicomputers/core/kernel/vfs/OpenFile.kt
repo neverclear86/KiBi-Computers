@@ -1,6 +1,9 @@
 package pro.ikili.kibicomputers.core.kernel.vfs
 
+import pro.ikili.kibicomputers.core.kernel.obj.HostFootprint
 import pro.ikili.kibicomputers.core.kernel.obj.KernelObject
+import pro.ikili.kibicomputers.core.kernel.obj.ObjectQuota
+import pro.ikili.kibicomputers.core.kernel.obj.ObjectTable
 import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
 
@@ -16,7 +19,7 @@ internal data class OpenOptions(
     val create: Boolean = false,
     /** [create] のとき、あれば `EXIST`（`O_EXCL`） */
     val exclusive: Boolean = false,
-    /** 大きさを 0 にする（`O_TRUNC`。[write] が要る） */
+    /** 大きさを 0 にする（`O_TRUNC`。[write] がなくてもよい。読み取り専用のマウントは `ROFS`。ADR 1202） */
     val truncate: Boolean = false,
     /** ディレクトリでなければ `NOTDIR`（`O_DIRECTORY`） */
     val directory: Boolean = false,
@@ -60,6 +63,10 @@ internal class OpenFile(
     /** 書くときは常に終わりに足す（開いたときの値） */
     append: Boolean,
 ) : KernelObject() {
+    override val footprint: HostFootprint get() = HostFootprint.counted(ObjectQuota.HANDLES, VfsPath.MAX_HEAP_BYTES)
+
+    override val pathBytes: Long get() = pathCost(path)
+
     /** 書くときは常に終わりに足す。開いた後に変えられる（WASI p1 の `fd_fdstat_set_flags`、POSIX の `fcntl(F_SETFL)`） */
     var append: Boolean = append
         internal set
@@ -106,5 +113,16 @@ internal class OpenFile(
     // ファイルシステムに閉じたことを知らせる（カーネルロックの中なので、Vfs が後でロックの外で知らせる。#52）
     override fun onLastClose(sink: WakeSink) {
         if (retained) sink.fileClosed(this)
+    }
+
+    companion object {
+        /** [path] を開いたファイル 1 つの重さの見積もり（バイト。1 台の合計に数える分。最大は [footprint] と同じ。#1396） */
+        fun pathCost(path: VfsPath): Long = HostFootprint.OBJECT_BYTES + path.heapBytes
+
+        /** ゲストが [path] を開く前の検査。1 台で開いているパスの合計が上限を超えるなら `MFILE`（#1396）。カーネルロックの中で呼ぶ */
+        @Throws(FsException::class)
+        fun checkPathRoomLocked(objects: ObjectTable, path: VfsPath) {
+            if (!objects.hasPathRoom(pathCost(path))) fsError(Errno.MFILE, "1 台で開いているパスの合計が上限")
+        }
     }
 }

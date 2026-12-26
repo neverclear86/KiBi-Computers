@@ -1,6 +1,5 @@
 package pro.ikili.kibicomputers.core.runtime.component.link
 
-import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
@@ -9,7 +8,9 @@ import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonType
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonValue
-import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
+import pro.ikili.kibicomputers.core.testing.KnownDifferences
+import pro.ikili.kibicomputers.core.testing.TestJson
+import pro.ikili.kibicomputers.core.testing.WastJson
 
 /**
  * Component Model の仕様のテスト（`test/values`・`test/linking`・`test/resources` の wast と `test/async/reentrance.wast`）を、リンカーで動かす（#263・#265・#705）。
@@ -43,9 +44,6 @@ class ComponentSpecTest {
         "async-reentrance",
     )
 
-    /** 通らないと分かっているもの（`ファイル:行` → 理由） */
-    private val known: Map<String, String> = KNOWN
-
     @Test
     fun `仕様のwastを動かす`() {
         val failures = LinkedHashMap<String, String>()
@@ -59,13 +57,7 @@ class ComponentSpecTest {
                 failures.putAll(r.failures)
             }
         }
-        val expected = known + known.mapKeys { "$METERED${it.key}" }
-        val unexpected = failures.filterKeys { it !in expected }
-        val fixed = expected.keys.filter { it !in failures }
-        assertTrue(unexpected.isEmpty() && fixed.isEmpty()) {
-            "通らないもの:\n" + unexpected.entries.joinToString("\n") { "  ${it.key}: ${it.value}" } +
-                "\n通るようになったもの（KNOWN から外す）: $fixed"
-        }
+        KNOWN.assertMatches(failures)
         assertTrue(passed[0] >= 250, "計測なしで通った数が少ない: ${passed[0]}")
         assertTrue(passed[1] >= 250, "計測ありで通った数が少ない: ${passed[1]}")
     }
@@ -73,14 +65,7 @@ class ComponentSpecTest {
     /** [name] の wast を `json-from-wast` にかけた出力（重いので、ファイルごとに 1 回だけ） */
     private fun jsonFromWast(name: String): Map<String, ByteArray> {
         val wast = requireNotNull(javaClass.getResourceAsStream("/component-spec/$name.wast")) { "$name.wast がない" }.readBytes()
-        val outputs = listOf("out/t.json") + (0 until 400).map { "out/t.$it.wasm" }
-        val r = WitTool.run(
-            listOf("json-from-wast", "work/t.wast", "-o", "work/out/t.json", "--wasm-dir", "work/out"),
-            mapOf("t.wast" to wast, "out/.keep" to ByteArray(0)),
-            outputs,
-        )
-        assertEquals(0, r.exitCode, "$name: json-from-wast に失敗: ${r.stderr}")
-        return r.outputs
+        return WastJson.convert(name, wast)
     }
 
     /** [metered] なら、core モジュールに燃料の計測を入れ、インスタンスの間で燃料を共有して動かす */
@@ -93,8 +78,8 @@ class ComponentSpecTest {
         private val instances = HashMap<String, Pair<LinkedComponent?, String?>>()
 
         fun run() {
-            val json = Json.parse(String(outputs.getValue("out/t.json"), Charsets.UTF_8)) as Map<*, *>
-            fun wasm(file: Any?): ByteArray = outputs["out/$file"] ?: error("$name: $file がない")
+            val json = TestJson.parse(String(outputs.getValue(WastJson.SCRIPT), Charsets.UTF_8)) as Map<*, *>
+            fun wasm(file: Any?): ByteArray = outputs["${WastJson.DIR}/$file"] ?: error("$name: $file がない")
             val prefix = if (metered) METERED else ""
             try {
                 for (c in json["commands"] as List<*>) {
@@ -230,100 +215,6 @@ class ComponentSpecTest {
         }
     }
 
-    /** テストのための小さな JSON の読み手（json-from-wast の出力だけを読む） */
-    private object Json {
-        fun parse(text: String): Any? = Reader(text).run { value().also { ws(); require(i == s.length) { "JSON の後ろに余り" } } }
-
-        private class Reader(val s: String) {
-            var i = 0
-
-            fun ws() {
-                while (i < s.length && s[i].isWhitespace()) i++
-            }
-
-            fun value(): Any? {
-                ws()
-                return when (s[i]) {
-                    '{' -> {
-                        i++
-                        val m = LinkedHashMap<String, Any?>()
-                        ws()
-                        if (s[i] == '}') {
-                            i++
-                            return m
-                        }
-                        while (true) {
-                            ws()
-                            val k = string()
-                            ws()
-                            require(s[i++] == ':')
-                            m[k] = value()
-                            ws()
-                            if (s[i++] == '}') return m
-                        }
-                        @Suppress("UNREACHABLE_CODE")
-                        m
-                    }
-                    '[' -> {
-                        i++
-                        val l = ArrayList<Any?>()
-                        ws()
-                        if (s[i] == ']') {
-                            i++
-                            return l
-                        }
-                        while (true) {
-                            l += value()
-                            ws()
-                            if (s[i++] == ']') return l
-                        }
-                        @Suppress("UNREACHABLE_CODE")
-                        l
-                    }
-                    '"' -> string()
-                    't' -> literal("true", true)
-                    'f' -> literal("false", false)
-                    'n' -> literal("null", null)
-                    else -> {
-                        val start = i
-                        while (i < s.length && (s[i] == '-' || s[i] == '+' || s[i] == '.' || s[i] == 'e' || s[i] == 'E' || s[i].isDigit())) i++
-                        s.substring(start, i).toDouble()
-                    }
-                }
-            }
-
-            private fun literal(word: String, v: Any?): Any? {
-                require(s.startsWith(word, i))
-                i += word.length
-                return v
-            }
-
-            fun string(): String {
-                require(s[i++] == '"')
-                val sb = StringBuilder()
-                while (true) {
-                    val c = s[i++]
-                    when (c) {
-                        '"' -> return sb.toString()
-                        '\\' -> when (val e = s[i++]) {
-                            'n' -> sb.append('\n')
-                            't' -> sb.append('\t')
-                            'r' -> sb.append('\r')
-                            'b' -> sb.append('\b')
-                            'f' -> sb.append('\u000c')
-                            'u' -> {
-                                sb.append(s.substring(i, i + 4).toInt(16).toChar())
-                                i += 4
-                            }
-                            else -> sb.append(e)
-                        }
-                        else -> sb.append(c)
-                    }
-                }
-            }
-        }
-    }
-
     private companion object {
         /** 計測ありの失敗の鍵の前に付けるもの */
         const val METERED = "metered:"
@@ -331,16 +222,18 @@ class ComponentSpecTest {
         /** 計測ありで 1 つのインスタンスに渡す燃料（切れないほど大きく） */
         const val FUEL = 1L shl 40
 
-        const val MAP = "map 型（component-model-map）は検証器で有効にしていない（#264 で扱わないとした型）"
-        const val ASYNC = "async（stackful）の機能を使う。#266"
-        const val MULTI_MEMORY = "core モジュールのメモリは 1 つまで（p1 と同じ上限。ModuleLimits・検証器の multi-memory）"
-
-        val KNOWN: Map<String, String> = buildMap {
-            fun add(file: String, reason: String, vararg lines: Int) = lines.forEach { put("$file:$it", reason) }
-            add("values-concat", MAP, 463, 723, 729, 732, 741, 748, 755, 762, 770, 788)
-            add("values-variants", ASYNC, 83, 183, 184, 185, 186)
-            add("async-reentrance", ASYNC, 202, 237, 242, 346, 352, 429, 441, 521, 530, 658, 674, 786, 790, 864)
-            add("linking-unit", MULTI_MEMORY, 261, 295, 296, 297, 298, 299, 300, 301, 302, 308, 344, 345, 346, 347, 348, 349, 350, 351, 355, 374, 375)
+        /** 通らないと分かっているもの（`ファイル:行` → 理由。計測ありは前に [METERED]） */
+        val KNOWN = KnownDifferences {
+            val both = listOf("", METERED)
+            fun add(reason: String, issue: Int?, file: String, vararg lines: Int) =
+                differ(reason, issue, both.flatMap { form -> lines.map { "$form$file:$it" } })
+            val map = "map 型（component-model-map）は検証器で有効にしていない（扱わないとした型）"
+            val async = "async（stackful）の機能を使う"
+            val multiMemory = "core モジュールのメモリは 1 つまで（p1 と同じ上限。ModuleLimits・検証器の multi-memory）"
+            add(map, 264, "values-concat", 463, 723, 729, 732, 741, 748, 755, 762, 770, 788)
+            add(async, 266, "values-variants", 83, 183, 184, 185, 186)
+            add(async, 266, "async-reentrance", 202, 237, 242, 346, 352, 429, 441, 521, 530, 658, 674, 786, 790, 864)
+            add(multiMemory, null, "linking-unit", 261, 295, 296, 297, 298, 299, 300, 301, 302, 308, 344, 345, 346, 347, 348, 349, 350, 351, 355, 374, 375)
         }
     }
 }

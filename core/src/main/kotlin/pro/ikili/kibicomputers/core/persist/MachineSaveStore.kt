@@ -1,12 +1,14 @@
 package pro.ikili.kibicomputers.core.persist
 
 import org.jetbrains.annotations.ApiStatus
+import pro.ikili.kibicomputers.core.kernel.sched.FairShareGroup
 import pro.ikili.kibicomputers.core.util.CanonicalUuid
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
+import java.io.UncheckedIOException
 import java.nio.file.DirectoryStream
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
@@ -14,6 +16,7 @@ import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.OptionalLong
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
@@ -22,6 +25,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
+import java.util.stream.Stream
 import java.util.zip.CRC32C
 import kotlin.concurrent.withLock
 
@@ -45,6 +49,10 @@ internal var openRootEntries: (Path) -> DirectoryStream<Path> = { Files.newDirec
  * 差分の世代（#83、ADR 0083）: 全体の世代を書けたら（完了を受け取ったら）、それを今の基準として覚える（メモリだけ。再起動の後の最初の保存は全体）。
  * 差分の世代は今の基準を指す（[deltaBaseFor] → 取り出し → [submit]。まとめたものが [captureAndSubmit]）。
  *
+ * モジュールと総量（#1285。今の決まりは `docs/design/persistence.md`）: 世代が指すモジュールは、世代のファイルより先に `modules` に書き、指す世代が
+ * なくなったら消す。1 人の持ち主の総量（[maxSavedBytesPerOwner]）かディスクの空き（[space]）の上限に当たる世代は書かない（[SaveRefusal]。
+ * 前の世代は残る）。数えるのは [SaveLedger]。
+ *
  * 書き込みのスレッド（#84、ADR 0084）: 世代の符号化（圧縮を含む）と書き込み、`owner.bin`、古い世代の掃除、
  * ディレクトリの削除は、`executor` の列に入れて順に走らせる。メインスレッドは予約（[submit]。世代を決め、持ち主を確かめる）と、
  * 完了の受け取り（[pollCompleted]）だけをする。[claim] もメインスレッドでは書かない（#585。ADR 0084 の規則 7a）: 引き取りの `owner.bin` は
@@ -67,6 +75,9 @@ internal var openRootEntries: (Path) -> DirectoryStream<Path> = { Files.newDirec
  *   既定は偽で、テストは [startOwnerPrefetch] で走らせ方を決める）
  * @param sideOwnerReads 待ちにした claim の `owner.bin` を、その ID の仕事が列に残っていなければ、書き込みの列の外の読み手
  *   （置き場に 1 本のスレッド）で読むか（#877。サーバーの置き場は真。偽なら今までどおり書き込みの列の後ろで読む）
+ * @param modules 世代が指すモジュールの置き場（#1285。スケジューラに渡したものと同じもの）。既定の [ModuleStore.NONE] では、
+ *   モジュールを指す世代は書けない
+ * @param space ワールドのディスクの空きの番人（#1285）。既定は、空きを見ない
  */
 @ApiStatus.Internal
 public class MachineSaveStore @JvmOverloads constructor(
@@ -78,13 +89,26 @@ public class MachineSaveStore @JvmOverloads constructor(
     claimWaitMillis: Long = MachineSaveConfig.DEFAULT_WRITER_FLUSH_MILLIS,
     prefetchOwners: Boolean = false,
     private val sideOwnerReads: Boolean = false,
+    modules: ModuleStore = ModuleStore.NONE,
+    private val space: DiskSpaceGuard = DiskSpaceGuard.UNLIMITED,
 ) {
     /** 書き込み待ちの写しの見積もりの合計の上限（バイト。GameTest が差し替える） */
     @Volatile
     public var maxPendingBytes: Long = maxPendingBytes
 
+    /** 1 人の持ち主（公平の組）の台の、世代のファイルとモジュールの合計の上限（バイト。0 は上限なし。#1285）。接続層がコンフィグの値を入れる */
+    @Volatile
+    public var maxSavedBytesPerOwner: Long = 0
+
     /** [claim] が `owner.bin` を読む前に、その UUID の仕事を待つ上限（ミリ秒）。待ちにした claim の待ちの上限も兼ねる（#869） */
     public var claimWaitMillis: Long = claimWaitMillis
+
+    /**
+     * 置き場のファイルを変える直前（ディレクトリの作成・tmp の書き込み・rename・削除の全部。[StoreFiles]）に、書き込みのスレッドが呼ぶ口
+     * （#1264・#1283）。保存の手順の途中でプロセスを落とす位置を決めるもので、試験だけが使う。既定は `null`（何もしない）
+     */
+    @Volatile
+    public var changeHook: StoreChangeHook? = null
 
     // ---- メインスレッドだけが触る ----
 
@@ -158,6 +182,9 @@ public class MachineSaveStore @JvmOverloads constructor(
      */
     private val baseOf = ConcurrentHashMap<UUID, HashMap<Long, Long?>>()
 
+    /** どの世代がどのモジュールを指すかと、持ち主ごとの総量（#1285） */
+    private val ledger = SaveLedger(modules)
+
     /** このサーバーで書いたディレクトリ（初めて書く前に、残った `*.tmp` を片付ける。#84 の規則 8） */
     private val initialized: MutableSet<UUID> = ConcurrentHashMap.newKeySet()
 
@@ -177,6 +204,9 @@ public class MachineSaveStore @JvmOverloads constructor(
     private val unreceivedUnusable = ConcurrentHashMap<UUID, Int>()
 
     // ---- 両方が触る ----
+
+    /** 総量の上限で断り始めたことをログに出した持ち主（#1285。上限の中に戻ったら外す） */
+    private val overLimitLogged: MutableSet<FairShareGroup> = ConcurrentHashMap.newKeySet()
 
     /** UUID → 列に入れて終わっていない仕事の数 */
     private val outstanding = ConcurrentHashMap<UUID, Int>()
@@ -198,20 +228,11 @@ public class MachineSaveStore @JvmOverloads constructor(
 
     // ---- owner.bin の先読み（#585） ----
 
-    /** 先読みした `owner.bin`（[startOwnerPrefetch]） */
-    private sealed class Prefetched {
-        class Found(val record: OwnerRecord) : Prefetched()
-
-        object Missing : Prefetched()
-
-        class Unreadable(val reason: String) : Prefetched()
-    }
-
     /**
      * 先読みの結果（#585・#869）。先読みのスレッドが 1 件読むたびに入れ（読み終えた ID は、その時点で claim が使える）、
      * メインスレッドが claim で使うときに抜く。ない ID は、まだ読んでいない（または先読みしない・読まない）
      */
-    private val prefetched = ConcurrentHashMap<UUID, Prefetched>()
+    private val prefetched = ConcurrentHashMap<UUID, OwnerLookup>()
 
     /** 先読みのスレッドが終わった（[ownerPrefetchDone]） */
     @Volatile
@@ -293,7 +314,7 @@ public class MachineSaveStore @JvmOverloads constructor(
                         if (skip) continue
                         try {
                             // 読みを止める（prefetchReading を外す）前に入れる。メインスレッドは、結果がなければ待つ側に回す
-                            prefetched[id] = readOwnerOffMain(prefetchOwnerReader, id)
+                            prefetched[id] = readOwnerWith(prefetchOwnerReader, id)
                         } finally {
                             prefetchLock.withLock {
                                 prefetchReading = null
@@ -313,13 +334,13 @@ public class MachineSaveStore @JvmOverloads constructor(
         )
     }
 
-    /** メインスレッドの外で [id] の `owner.bin` を [reader] で読む（先読み・書き込みのスレッド。例外は [Prefetched.Unreadable] にする） */
-    private fun readOwnerOffMain(reader: (Path) -> OwnerRecord?, id: UUID): Prefetched = try {
-        reader(directoryOf(id).resolve(OwnerRecord.FILE_NAME))?.let { Prefetched.Found(it) } ?: Prefetched.Missing
+    /** [id] の `owner.bin` を [reader] で読む（先読み・書き込みのスレッドと、[readOwner]。例外は [OwnerLookup.Unreadable] にする） */
+    private fun readOwnerWith(reader: (Path) -> OwnerRecord?, id: UUID): OwnerLookup = try {
+        reader(directoryOf(id).resolve(OwnerRecord.FILE_NAME))?.let { OwnerLookup.Found(it) } ?: OwnerLookup.Missing
     } catch (e: IOException) {
-        Prefetched.Unreadable("${e.message}")
+        OwnerLookup.Unreadable("${e.message}")
     } catch (e: RuntimeException) {
-        Prefetched.Unreadable("$e")
+        OwnerLookup.Unreadable("$e")
     }
 
     /** [id] を触った（claim・`delete`・振った）。先読みの値を使わず、先読みのスレッドもその ID を開かない（#585） */
@@ -556,10 +577,10 @@ public class MachineSaveStore @JvmOverloads constructor(
                 continue
             }
             val value = try {
-                readOwnerOffMain(sideOwnerReader, id)
+                readOwnerWith(sideOwnerReader, id)
             } catch (e: Throwable) {
                 LOG.log(System.Logger.Level.WARNING, "Failed to read owner.bin of $id", e)
-                Prefetched.Unreadable("$e")
+                OwnerLookup.Unreadable("$e")
             } finally {
                 prefetchLock.withLock {
                     sideReading = null
@@ -573,7 +594,7 @@ public class MachineSaveStore @JvmOverloads constructor(
         if (!sideReaderClosed) return
         // 止めた後に割り込みで抜けたときに残った頼みは、読めなかったとして返す（書き込みの口が閉じたときと同じ）
         val left = sideQueueLock.withLock { sideQueue.entries.map { it.key to it.value }.also { sideQueue.clear() } }
-        for ((id, seq) in left) ownerReadResults.add(OwnerRead(id, seq, Prefetched.Unreadable("the owner reader is closed")))
+        for ((id, seq) in left) ownerReadResults.add(OwnerRead(id, seq, OwnerLookup.Unreadable("the owner reader is closed")))
     }
 
     /**
@@ -601,7 +622,7 @@ public class MachineSaveStore @JvmOverloads constructor(
         val unread = left + listOfNotNull(taken)
         if (unread.isNotEmpty()) {
             LOG.log(System.Logger.Level.WARNING, "The owner reader of $root had stopped before close; ${unread.size} reads are returned as unreadable")
-            for ((id, seq) in unread) ownerReadResults.add(OwnerRead(id, seq, Prefetched.Unreadable("the owner reader is closed")))
+            for ((id, seq) in unread) ownerReadResults.add(OwnerRead(id, seq, OwnerLookup.Unreadable("the owner reader is closed")))
         }
         return true
     }
@@ -648,6 +669,12 @@ public class MachineSaveStore @JvmOverloads constructor(
     internal var deltaBaseReader: (Path) -> DeltaBase? = { path ->
         DataInputStream(BufferedInputStream(Files.newInputStream(path), 64)).use { MachineSnapshot.readDeltaBase(it) }
     }
+
+    /** ディレクトリの中の名前を列挙する口（テストが、列挙の失敗を差し込むために差し替える。#1283。[listGenerations] だけが使う） */
+    internal var generationLister: (Path) -> Stream<Path> = { Files.list(it) }
+
+    /** 掃除のために、ディレクトリの世代が参照するモジュールを読む口（テストが、見落としを差し込むために差し替える。#1283） */
+    internal var moduleReferenceReader: (Path) -> Set<String>? = { readReferencesIn(it) }
 
     private class Marks(var current: Long? = null) {
         /** 印が最後に変わる直前の値（[previous2] はその1つ前）。`claim` 直後・ID の振り直し直後は空 */
@@ -746,13 +773,13 @@ public class MachineSaveStore @JvmOverloads constructor(
     private val urgentRequested = HashSet<UUID>()
 
     /** 書き込みのスレッド・列の外の読み手が読んで、まだ claim に使っていない `owner.bin`（メインスレッドだけが触る。その ID の待ちがなくなったら捨てる） */
-    private val ownerReads = HashMap<UUID, Prefetched>()
+    private val ownerReads = HashMap<UUID, OwnerLookup>()
 
     /**
      * 書き込みのスレッド・列の外の読み手が読んだ `owner.bin`（メインスレッドが [pollDeferredClaims] で受け取る）。[value] が `null` なのは、
      * 読み手が開く前にその ID の仕事が列に入ったのを見て、読まなかったとき（やり直し。#877）
      */
-    private class OwnerRead(val id: UUID, val seq: Long, val value: Prefetched?)
+    private class OwnerRead(val id: UUID, val seq: Long, val value: OwnerLookup?)
 
     private val ownerReadResults = ConcurrentLinkedQueue<OwnerRead>()
     private var readSeq = 0L
@@ -795,7 +822,7 @@ public class MachineSaveStore @JvmOverloads constructor(
      * 同じ ID に待ちがあれば、後ろに並ぶ（確定は ID ごとに来た順）。同じ [key] の待ちがあれば、取り消してから出し直す。
      * 待っている間は索引に入れず、`owner.bin` も書かない。待ちを取り消すときは [cancelDeferredClaim]
      *
-     * @param key 待ちの鍵（呼び手のブロックエンティティなど。参照で比べる）
+     * @param key 待ちの鍵（[MachineResidence]。参照で比べる）
      * @return 決まった結果。待ちにしたら `null`
      */
     public fun claimOrDefer(rawId: String?, rawGeneration: Long, rawEpoch: Long, self: MachineOwner, key: Any): Claim? {
@@ -833,7 +860,7 @@ public class MachineSaveStore @JvmOverloads constructor(
 
     /**
      * [key] の待ちを、確定したら消す待ちに変える（#1223。プレイヤーの破壊・爆発で、claim が `owner.bin` の読みを待つ間に壊されたとき。
-     * ADR 1188 の S03×E16）。生の ID だけでは持ち主が分からない（運んだ先や写しのものかもしれない）ので、その場では消さない。
+     * 状態表の S03×E16）。生の ID だけでは持ち主が分からない（運んだ先や写しのものかもしれない）ので、その場では消さない。
      * 待ちは同じ ID の並びに残したまま（来た順の確定と、[seenThisSession] の「見た ID」はそのまま）鍵の表から外すので、後の
      * [cancelDeferredClaim]・[isClaimDeferred]・[waitingClaims] には出ない。確定したら [pollDeferredClaims] が返さずに片付ける:
      * `KEPT`・`TAKEN_OVER`（その ID が自分のもの）なら索引から外して [delete]（`TAKEN_OVER` の `owner.bin` の書き込みの後に走る。FIFO）、
@@ -1017,15 +1044,15 @@ public class MachineSaveStore @JvmOverloads constructor(
         enqueue(id, 0, {
             // 読みが IOException・RuntimeException 以外で落ちても結果を返す（返さないと、頼み済みのままその ID の待ちが上限まで残る）
             val value = try {
-                readOwnerOffMain(writerOwnerReader, id)
+                readOwnerWith(writerOwnerReader, id)
             } catch (e: Throwable) {
-                ownerReadResults.add(OwnerRead(id, seq, Prefetched.Unreadable("$e")))
+                ownerReadResults.add(OwnerRead(id, seq, OwnerLookup.Unreadable("$e")))
                 throw e
             }
             ownerReadResults.add(OwnerRead(id, seq, value))
             null
         }, {
-            ownerReadResults.add(OwnerRead(id, seq, Prefetched.Unreadable("the save writer is closed")))
+            ownerReadResults.add(OwnerRead(id, seq, OwnerLookup.Unreadable("the save writer is closed")))
             null
         }, blocksRestore = false)
     }
@@ -1052,10 +1079,11 @@ public class MachineSaveStore @JvmOverloads constructor(
     public var mainOwnerReadNanos: Long = 0
         private set
 
-    private fun readOwner(id: UUID): OwnerRecord? {
+    /** メインスレッドで [id] の `owner.bin` を読む（同期の [claim]。回数と時間を数える） */
+    private fun readOwner(id: UUID): OwnerLookup {
         val start = System.nanoTime()
         try {
-            return OwnerRecord.read(directoryOf(id).resolve(OwnerRecord.FILE_NAME))
+            return readOwnerWith(OwnerRecord::read, id)
         } finally {
             mainOwnerReads++
             mainOwnerReadNanos += System.nanoTime() - start
@@ -1063,100 +1091,90 @@ public class MachineSaveStore @JvmOverloads constructor(
     }
 
     /**
-     * claim の判定。[defer] なら、読みが要るときにメインスレッドで読まず、書き込みのスレッドが読んだ結果（[ownerReads]）があれば使い、
-     * なければ何も変えずに `null` を返す（#869）。[defer] が偽なら、呼んだスレッドで読み、`null` を返さない
+     * claim の手順: 記録を見ずに決まる分（[SaveRules.precheckClaim]）→ 記録を集める（[lookupOwner]）→ 判定（[SaveRules.decideClaim]）→ 適用。
+     * 記録の取り出しには副作用（先読みの値を使う・読む・待つ）があるので、重複などで決まる台では取り出さない（#1282）。
+     * [defer] なら、読みが要るときにメインスレッドで読まず、読んだ結果がまだなければ何も変えずに `null` を返す（#869）。
+     * [defer] が偽なら、呼んだスレッドで読み、`null` を返さない
      */
     private fun claimInner(rawId: String?, rawGeneration: Long, rawEpoch: Long, self: MachineOwner, defer: Boolean): Claim? {
         val id = CanonicalUuid.parse(rawId)
-        if (id == null || !MachineIdentityLimits.isValidCounter(rawGeneration) || !MachineIdentityLimits.isValidCounter(rawEpoch)) {
-            return fresh(self, ClaimResult.NEW_ID_INVALID, "invalid values (id=$rawId, generation=$rawGeneration, epoch=$rawEpoch)")
+        val indexed = id?.let { index.ownerOf(it) }
+        val early = SaveRules.precheckClaim(rawId, id, rawGeneration, rawEpoch, indexed, self)
+        if (early != null) return fresh(self, early.result, early.reason)
+        val lookup = lookupOwner(id!!, defer)
+            ?: return if (defer) null else fresh(self, ClaimResult.NEW_ID_UNREADABLE, busy(id))
+        return when (val decision = SaveRules.decideClaim(id, rawEpoch, lookup, self)) {
+            is ClaimDecision.Reassign -> {
+                decision.remember?.let { owners[id] = it }
+                fresh(self, decision.result, decision.reason)
+            }
+            is ClaimDecision.Accept -> {
+                acceptClaim(id, decision, self)
+                // 印は、読み込んだ NBT（チャンクのファイルから来たもの）の世代から始める。前の印は空
+                marks[id] = Marks(rawGeneration)
+                Claim(MachineIdentity(id, rawGeneration, decision.record.epoch), decision.result)
+            }
         }
-        val indexed = index.ownerOf(id)
-        if (indexed != null && indexed != self) return fresh(self, ClaimResult.NEW_ID_DUPLICATE_LOADED, "$id is already loaded at $indexed")
+    }
+
+    /**
+     * claim の判定に使う [id] の `owner.bin` の記録を集める。覚えている記録 → 消した ID → 根になかった ID → 先読みの値 →
+     * 読んだ結果（[defer] なら [ownerReads]、そうでなければここで読む）の順。
+     * 集められたら [id] を触った（[touch]）ことにする。集められなければ、何も変えずに `null` を返す: [defer] なら読みの結果を待つ、
+     * そうでなければ、その ID の仕事が [claimWaitMillis] の間に終わらなかった
+     */
+    private fun lookupOwner(id: UUID, defer: Boolean): OwnerLookup? {
         val known = owners[id]
-        val record: OwnerRecord? = when {
-            known != null -> known
+        val lookup = when {
+            known != null -> OwnerLookup.Found(known)
             // このサーバーで消した: 削除の仕事の後に書くので「ない」（FIFO）
-            id in deletedIds -> null
+            id in deletedIds -> OwnerLookup.Missing
             // 開いたときに根になく、このサーバーも作っていない（動いている間に外から置かれたディレクトリは見ない。ADR 0084）
-            scanComplete && id !in knownDirectories -> null
-            else -> when (val p = if (id in touched) null else prefetched.remove(id)) {
-                is Prefetched.Found -> p.record.also { prefetchHits++ }
-                Prefetched.Missing -> null.also { prefetchHits++ }
-                is Prefetched.Unreadable -> {
-                    touch(id)
-                    return fresh(self, ClaimResult.NEW_ID_UNREADABLE, "owner.bin of $id is unreadable: ${p.reason}")
-                }
-                null -> if (defer) {
-                    // 書き込みのスレッドが読んだ結果（その ID の前の仕事の後のディスク）。なければ待ち（何も変えない）
-                    when (val r = ownerReads.remove(id) ?: return null) {
-                        is Prefetched.Found -> r.record
-                        Prefetched.Missing -> null
-                        is Prefetched.Unreadable -> {
-                            touch(id)
-                            return fresh(self, ClaimResult.NEW_ID_UNREADABLE, "owner.bin of $id is unreadable: ${r.reason}")
-                        }
-                    }
-                } else {
-                    if (!awaitIdle(id)) return fresh(self, ClaimResult.NEW_ID_UNREADABLE, busy(id))
-                    touch(id)
-                    try {
+            scanComplete && id !in knownDirectories -> OwnerLookup.Missing
+            else -> {
+                val value = if (id in touched) null else prefetched.remove(id)
+                when {
+                    value != null -> value.also { if (it !is OwnerLookup.Unreadable) prefetchHits++ }
+                    // 書き込みのスレッド・列の外の読み手が読んだ結果（その ID の前の仕事の後のディスク）。なければ待ち
+                    defer -> ownerReads.remove(id) ?: return null
+                    !awaitIdle(id) -> return null
+                    else -> {
+                        // 読む前に触ったことにする（先読みのスレッドに開かせない）
+                        touch(id)
                         readOwner(id)
-                    } catch (e: IOException) {
-                        return fresh(self, ClaimResult.NEW_ID_UNREADABLE, "owner.bin of $id is unreadable: ${e.message}")
-                    } catch (e: RuntimeException) {
-                        return fresh(self, ClaimResult.NEW_ID_UNREADABLE, "owner.bin of $id is unreadable: $e")
                     }
                 }
             }
         }
         touch(id)
-        val epoch: Long
-        val result: ClaimResult
-        when {
-            record == null -> {
-                // owner.bin は最初の世代の前に書く（#585）
-                val next = OwnerRecord(rawEpoch, self)
-                renewRegistrationIfOwnerPending(id)
-                owners[id] = next
-                unwrittenOwners[id] = next
+        return lookup
+    }
+
+    /** 受け入れた claim を、記録の表・登録・索引・書き込みの列に当てる */
+    private fun acceptClaim(id: UUID, decision: ClaimDecision.Accept, self: MachineOwner) {
+        val record = decision.record
+        // 前の持ち主の仕事が残っているなら、その owner.bin の書き込みが失敗しても自分の状態を外さないよう、登録を新しくする。
+        // enqueueOwnerWrite より前に見る（列に入れると、その仕事が「残っている」に数えられる）
+        val renewed = renewRegistrationIfOwnerPending(id)
+        // どの書き方でも覚える（ここに載らないと、次の submit が持ち主を確かめられず、新しい UUID に振り直す）
+        owners[id] = record
+        when (decision.write) {
+            // owner.bin は最初の世代の前に書く（#585）
+            OwnerWrite.BEFORE_NEXT_GENERATION -> {
+                unwrittenOwners[id] = record
                 knownDirectories += id
                 deletedIds -= id
                 cleanupDeletesPending -= id
-                epoch = rawEpoch
-                result = ClaimResult.KEPT
             }
-            record.owner == self -> {
-                // NBT の epoch が古いのは、引き取って owner.bin を書いた後、チャンクの保存の前に落ちたとき。記録の値に直す
-                owners[id] = record
-                // 前の持ち主の仕事が残っているなら、その owner.bin の書き込みが失敗しても自分の状態を外さないよう、登録を新しくして書き直す
-                if (renewRegistrationIfOwnerPending(id) && id !in unwrittenOwners) enqueueOwnerWrite(id, record, self)
-                epoch = record.epoch
-                result = ClaimResult.KEPT
-            }
-            rawEpoch >= record.epoch -> {
-                if (record.epoch >= MachineIdentityLimits.MAX_COUNTER) {
-                    return fresh(self, ClaimResult.NEW_ID_INVALID, "epoch of $id cannot be advanced")
-                }
-                val next = OwnerRecord(record.epoch + 1, self)
-                renewRegistrationIfOwnerPending(id)
-                owners[id] = next
+            OwnerWrite.IF_PENDING -> if (renewed && id !in unwrittenOwners) enqueueOwnerWrite(id, record, self)
+            OwnerWrite.NOW -> {
                 unwrittenOwners.remove(id)
                 knownDirectories += id
-                epoch = next.epoch
-                result = ClaimResult.TAKEN_OVER
-                enqueueOwnerWrite(id, next, self)
-            }
-            else -> {
-                owners[id] = record
-                return fresh(self, ClaimResult.NEW_ID_STALE, "$id is a stale copy (epoch $rawEpoch < ${record.epoch}, owner ${record.owner})")
+                enqueueOwnerWrite(id, record, self)
             }
         }
         index.put(id, self)
         registrations.getOrPut(id) { Registration() }
-        // 印は、読み込んだ NBT（チャンクのファイルから来たもの）の世代から始める。前の印は空
-        marks[id] = Marks(rawGeneration)
-        return Claim(MachineIdentity(id, rawGeneration, epoch), result)
     }
 
     /**
@@ -1182,7 +1200,7 @@ public class MachineSaveStore @JvmOverloads constructor(
             prepareDirectory(id)
             awaitPrefetchRead(id)
             try {
-                OwnerRecord.write(directoryOf(id).resolve(OwnerRecord.FILE_NAME), record)
+                OwnerRecord.write(directoryOf(id).resolve(OwnerRecord.FILE_NAME), record, changeHook)
                 // 書けたので、前の登録の失敗の印が残っていても外す（後に入れた世代は書ける）
                 forgetUnusable(id)
                 null
@@ -1431,7 +1449,7 @@ public class MachineSaveStore @JvmOverloads constructor(
                 val start = System.nanoTime()
                 awaitPrefetchRead(id)
                 try {
-                    OwnerRecord.write(directoryOf(id).resolve(OwnerRecord.FILE_NAME), ownerRecord)
+                    OwnerRecord.write(directoryOf(id).resolve(OwnerRecord.FILE_NAME), ownerRecord, changeHook)
                 } catch (e: IOException) {
                     unusable += id
                     return failed(IOException("owner.bin of $id at $self cannot be written", e))
@@ -1439,6 +1457,11 @@ public class MachineSaveStore @JvmOverloads constructor(
                 forgetUnusable(id)
                 fileWriteNanos += System.nanoTime() - start
             }
+            // 断るのは owner.bin の後（書く予定から外してあるので、ここで書かないと二度と書かれない）、符号化とモジュールの前（#1285）
+            val group = snapshot.fairShareGroup
+            adoptGenerations(id, group)
+            val refusal = if (space.allowsGrowth(0)) overLimit(group) else SaveRefusal.LOW_DISK
+            if (refusal != null) return failed(SaveRefusedException(refusal, "generation $generation of $id is refused ($refusal)"))
             val encodeStart = System.nanoTime()
             val built = snapshot.build(id, generation, modVersion)
             check(built.deltaBase == pending.deltaBase) { "写しの基準と保存データの基準が違う" }
@@ -1448,7 +1471,20 @@ public class MachineSaveStore @JvmOverloads constructor(
             val encodeNanos = System.nanoTime() - encodeStart
             val tmpfsBytes = built.sections.sumOf { if (it.kind == SnapshotSection.TMPFS) it.size else 0 }
             val writeStart = System.nanoTime()
-            writeAtomically(generationFile(id, generation), data)
+            val file = generationFile(id, generation)
+            val placed: Long
+            try {
+                // モジュール → 世代の順。逆だと、間で落ちたときに、モジュールのない世代が残る（X14）
+                placed = ledger.place(snapshot.modules)
+                StoreFiles.writeAtomically(file, data, changeHook)
+            } catch (e: Throwable) {
+                // 残すと、失敗を繰り返すたびに増える。世代が残っているかもしれなければ、消さない側に倒す
+                if (Files.notExists(file)) ledger.discardUnused(snapshot.modules)
+                throw e
+            }
+            ledger.add(id, group, generation, SaveLedger.Generation(data.size.toLong(), snapshot.modules.mapTo(HashSet()) { it.hex }))
+            // 足した分を知らせる（多ければ測り直し、次の世代の判定に使う）
+            space.allowsGrowth(placed + data.size)
             fileWriteNanos += System.nanoTime() - writeStart
             baseOf.getOrPut(id) { HashMap() }[generation] = built.deltaBase?.generation
             // 全体の世代（冷えた起動の写しでないもの）を、次の差分の基準にする（覚えるのは完了を受け取ったとき。規則 12）
@@ -1468,11 +1504,77 @@ public class MachineSaveStore @JvmOverloads constructor(
         }
     }
 
+    // ---- 総量と空きの上限（#1285） ----
+
+    /**
+     * 自動保存の取り出しの前に、[group] の台の世代を今は断るかを見る（メインスレッド。無駄な写しと符号化を省くため）。断らなければ `null`。
+     * 最後の判定は書き込みのスレッドがする。離れるとき（アンロード・停止）は、保存する最後の機会なので、これを見ずに取り出して任せる。
+     * 空きはここでは測らない。測る時機なら、書き込みの列に測る仕事を入れる（書く台がいなくなっても、空きが戻ったのに気付くように）
+     */
+    public fun refusalFor(group: FairShareGroup): SaveRefusal? {
+        if (!space.isLow) return overLimit(group)
+        if (space.claimMeasure()) runOnWriter { space.measure() }
+        return SaveRefusal.LOW_DISK
+    }
+
+    /**
+     * [group] の今の総量が上限を超えていれば [SaveRefusal.OWNER_LIMIT]。これから書く世代の大きさは見ない（符号化の前に決めるため。
+     * はみ出すのは 1 世代の分まで）。ログには、断り始めたときと、戻ったときだけ出す
+     */
+    private fun overLimit(group: FairShareGroup): SaveRefusal? {
+        val limit = maxSavedBytesPerOwner
+        val used = ledger.bytesOf(group)
+        if (limit > 0 && used > limit) {
+            if (overLimitLogged.add(group)) {
+                LOG.log(System.Logger.Level.WARNING, "Saves of $group use $used bytes (limit $limit); refusing new saves of its computers")
+            }
+            return SaveRefusal.OWNER_LIMIT
+        }
+        if (overLimitLogged.remove(group)) {
+            LOG.log(System.Logger.Level.INFO, "Saves of $group are within the limit again ($used of $limit bytes)")
+        }
+        return null
+    }
+
+    /** [group] の台の保存データの合計（バイト。このサーバーで書いた台の分。テスト用） */
+    internal fun savedBytesOf(group: FairShareGroup): Long = ledger.bytesOf(group)
+
+    /**
+     * 書き込みのスレッドで、このサーバーで初めて書く台の、前のサーバーが残した世代を台帳に載せる（#1285。起動のときに全部の台は読まない）。
+     * 指すモジュールが読めない世代は、大きさだけを数える（前のサーバーのモジュールは、台帳でなく掃除が消すので、数え漏らしても消えない）
+     */
+    private fun adoptGenerations(id: UUID, group: FairShareGroup) {
+        if (ledger.knows(id)) return
+        val found = HashMap<Long, SaveLedger.Generation>()
+        for (generation in generationsOnDisk(id)) {
+            val file = generationFile(id, generation)
+            try {
+                val hashes = HashSet<String>()
+                try {
+                    readReferences(file, hashes)
+                } catch (e: IOException) {
+                    LOG.log(System.Logger.Level.DEBUG, "Cannot read the module references of $file; counting only its size", e)
+                }
+                found[generation] = SaveLedger.Generation(Files.size(file), hashes)
+            } catch (e: IOException) {
+                LOG.log(System.Logger.Level.WARNING, "Cannot read the size of $file; not counting it", e)
+            }
+        }
+        ledger.adopt(id, group, found)
+    }
+
+    /** 書き込みのスレッドで、[id] の世代 [generation] のファイルを消し、消えたら台帳から引く（指す世代がなくなったモジュールも消える） */
+    @Throws(IOException::class)
+    private fun deleteGeneration(id: UUID, generation: Long) {
+        StoreFiles.deleteIfExists(generationFile(id, generation), changeHook)
+        ledger.remove(id, generation)
+    }
+
     /** 書き込みのスレッドで、このサーバーで初めて書くディレクトリの残った `*.tmp` を片付ける（規則 8） */
     private fun prepareDirectory(id: UUID) {
         if (!initialized.add(id)) return
         try {
-            deleteStaleTemps(directoryOf(id))
+            StoreFiles.deleteStaleTemps(directoryOf(id), changeHook)
         } catch (e: IOException) {
             LOG.log(System.Logger.Level.WARNING, "Failed to delete leftover temporary files of $id", e)
         }
@@ -1651,6 +1753,103 @@ public class MachineSaveStore @JvmOverloads constructor(
         return SaveCompletion(pending, done.result, done.error)
     }
 
+    // ---- 走りの区切り（#1284） ----
+
+    /**
+     * 新しい走りを始める（電源ボタン・ゲストの再起動・前の世代を全部捨てると決めた冷えた起動。`docs/design/persistence.md` の
+     * X01・X02・X10・V10）: [current] の ID の世代を全部消す仕事を書き込みの列に入れ、登録を新しくする。待たない（メインスレッド）。
+     * `owner.bin` とディレクトリ、予約した最大の世代（番号を使い回さないため）は残す。
+     *
+     * 前の走りの書き込みは、列の前にあるので消す仕事より先に終わり、その完了は、登録が替わっているので最新の世代・基準を進めない。
+     * [submit] と同じく、覚えている持ち主・epoch が [self]・[current] と合わなければ、何もせずに `false`。
+     *
+     * 消せなかった（IO の失敗・列が閉じている）ときは、WARNING を出すだけで新しい走りは止めない。残った前の走りの世代へは戻りうる
+     * （`persistence.md` の「全部消す仕事が失敗したとき」。やり直すのは #1312）
+     */
+    public fun beginNewRun(current: MachineIdentity, self: MachineOwner): Boolean {
+        drainCompleted()
+        val id = current.id
+        val record = owners[id]
+        if (record == null || record.owner != self || record.epoch != current.epoch) return false
+        // 前の登録で owner.bin を書く仕事か失敗が残っていれば、新しい登録で書き直す（消す仕事より前に入れる）。書き直さないと、その失敗を
+        // 受け取っても ID が外れず、owner.bin のないディレクトリに世代を書く（受け入れた claim と同じ。#585）
+        if (!renewRegistrationIfOwnerPending(id)) {
+            registrations[id] = Registration()
+        } else if (id !in unwrittenOwners) {
+            enqueueOwnerWrite(id, record, self)
+        }
+        latest.remove(id)
+        bases.remove(id)
+        enqueue(id, 0, {
+            try {
+                deleteGenerations(id) { true }
+            } catch (e: IOException) {
+                LOG.log(System.Logger.Level.WARNING, "Failed to delete the generations of the previous run of $id", e)
+            }
+            null
+        }, {
+            LOG.log(System.Logger.Level.WARNING, "The save writer is closed; the generations of the previous run of $id are not deleted")
+            null
+        })
+        return true
+    }
+
+    /**
+     * [id] を世代から戻す直前に呼ぶ（メインスレッド。[awaitRestorable] が真になった後）: 今の基準を忘れる。復元が消す世代や、壊れていて選ばない
+     * 世代かもしれないため。戻した台はどのみち基準を持たないので、最初の保存は全体の写しになる
+     */
+    public fun prepareRestore(id: UUID) {
+        // 走り終えた書き込みの完了を先に受け取る（後で受け取ると、忘れた基準がまた入る）
+        drainCompleted()
+        bases.remove(id)
+    }
+
+    /**
+     * [id] の、[generation] より大きい世代（捨てた時間線）を消す仕事を書き込みの列に入れる（復元の前段から。どのスレッドから呼んでもよい）。
+     * 消し終えたら返した future が終わり、列挙か削除に失敗した・列が閉じているなら例外で終わる。
+     *
+     * 仕事が走り始めるときに [cancelled] を見て、復元が取り消されていれば何も消さない: 消すと、その後に始まった新しい走りが
+     * 書いた世代まで消しうる（見た後に始まった走りの書き込みは、列の後ろに並ぶ）。
+     * ID が「使えない」（規則 7b）ときも何も消さない（その ID は後で外れ、次の保存が新しい ID を振る）
+     */
+    internal fun discardNewer(id: UUID, generation: Long, cancelled: () -> Boolean): CompletableFuture<Unit> {
+        val done = CompletableFuture<Unit>()
+        enqueue(id, 0, {
+            try {
+                if (!cancelled()) deleteGenerations(id) { it > generation }
+                done.complete(Unit)
+            } catch (e: IOException) {
+                done.completeExceptionally(e)
+            }
+            null
+        }, {
+            done.completeExceptionally(IOException("the save writer is closed; generations of $id newer than $generation are not deleted"))
+            null
+        }, crashed = { e ->
+            done.completeExceptionally(e)
+            null
+        })
+        return done
+    }
+
+    /**
+     * 書き込みのスレッドで、[id] の [which] に当たる世代を小さい順に消す。1 つでも失敗したら、そこで止めて投げる。
+     *
+     * 小さい順なのは、途中で落ちても、残るのが「いちばん新しい世代」か「基準のない差分」になるように: 大きい順だと、もっと古い、
+     * とうに捨てた世代へ戻る。ID が「使えない」（規則 7b）なら何も消さない
+     */
+    @Throws(IOException::class)
+    private fun deleteGenerations(id: UUID, which: (Long) -> Boolean) {
+        if (id in unusable) return
+        val gone = listGenerations(id).filter(which)
+        val known = baseOf[id]
+        for (generation in gone) {
+            deleteGeneration(id, generation)
+            known?.remove(generation)
+        }
+        if (gone.isNotEmpty()) LOG.log(System.Logger.Level.DEBUG, "Deleted discarded generations $gone of $id")
+    }
+
     /** 書き込みに回してよいか（書き込み待ちの見積もりの合計が上限未満。列が空なら必ず真。#84） */
     public val hasCapacity: Boolean get() = pendingBytesCounter.get() < maxPendingBytes
 
@@ -1714,16 +1913,6 @@ public class MachineSaveStore @JvmOverloads constructor(
     public fun reservedGeneration(id: UUID): OptionalLong = reserved[id].toOptional()
 
     /**
-     * 戻す世代（#84 の規則 9、回答 2）: [generation] のファイルがあればそれ。なければ、ディスクにある、それより小さい最大の世代。
-     * それもなければ空（冷えた起動）。#85 が NBT の世代で呼ぶ（読む前に [awaitRestorable] で待つ）
-     */
-    public fun restorableGeneration(id: UUID, generation: Long): OptionalLong {
-        val onDisk = generationsOnDisk(id)
-        if (generation in onDisk) return OptionalLong.of(generation)
-        return onDisk.lastOrNull { it < generation }.toOptional()
-    }
-
-    /**
      * [id] の世代 [generation] のファイルを読む（#83。差分の世代を戻すときは、これで基準を読んで確かめる）。
      * ファイルの長さと CRC32C も返す
      *
@@ -1784,10 +1973,17 @@ public class MachineSaveStore @JvmOverloads constructor(
             // owner.bin は最後（ディレクトリの前）に消す。途中で落ちた・1つが消せなかったときに「owner.bin なし・世代あり」の残骸
             // （掃除が外からの書き換えとして残す形）を作らず、次の掃除が owner.bin から回収できる
             val ownerFile = dir.resolve(OwnerRecord.FILE_NAME)
-            val paths = Files.walk(dir).use { walk -> walk.sorted(Comparator.reverseOrder()).toList() }
-            for (path in paths) if (path != dir && path != ownerFile) Files.deleteIfExists(path)
-            Files.deleteIfExists(ownerFile)
-            Files.deleteIfExists(dir)
+            // 世代は大きい順に消す（名前の順だと 9 が 10 より先に消え、途中で落ちると、基準のない差分が残る。#1284）
+            val order = compareByDescending<Path> { parseGeneration(it.fileName.toString()) ?: -1L }.then(Comparator.reverseOrder())
+            val paths = Files.walk(dir).use { walk -> walk.sorted(order).toList() }
+            for (path in paths) {
+                if (path == dir || path == ownerFile) continue
+                val generation = if (path.parent == dir) parseGeneration(path.fileName.toString()) else null
+                if (generation != null) deleteGeneration(id, generation) else StoreFiles.deleteIfExists(path, changeHook)
+            }
+            StoreFiles.deleteIfExists(ownerFile, changeHook)
+            StoreFiles.deleteIfExists(dir, changeHook)
+            ledger.forget(id)
         } catch (e: Exception) {
             LOG.log(System.Logger.Level.WARNING, "Failed to delete the directory of $id", e)
         }
@@ -1927,7 +2123,7 @@ public class MachineSaveStore @JvmOverloads constructor(
         }
         enqueue(id, 0, {
             val hashes = try {
-                if (cancelled()) null else readReferencesIn(root.resolve(name))
+                if (cancelled()) null else moduleReferenceReader(root.resolve(name))
             } catch (e: RuntimeException) {
                 LOG.log(System.Logger.Level.WARNING, "Cannot read the module references in $name; keeping all modules this time: $e")
                 null
@@ -2016,9 +2212,7 @@ public class MachineSaveStore @JvmOverloads constructor(
         }
         for (file in files) {
             try {
-                DataInputStream(BufferedInputStream(Files.newInputStream(file), 8192)).use { input ->
-                    MachineSnapshot.readModuleReferences(input) { hash -> result += ModuleStore.hex(hash) }
-                }
+                readReferences(file, result)
             } catch (_: NoSuchFileException) {
                 // 読む前に消えた世代（世代の掃除）は、もう参照しない
             } catch (e: IOException) {
@@ -2030,6 +2224,14 @@ public class MachineSaveStore @JvmOverloads constructor(
             }
         }
         return result
+    }
+
+    /** 世代のファイル [file] が指すモジュールを [into] に足す */
+    @Throws(IOException::class)
+    private fun readReferences(file: Path, into: MutableSet<String>) {
+        DataInputStream(BufferedInputStream(Files.newInputStream(file), 8192)).use { input ->
+            MachineSnapshot.readModuleReferences(input) { hash -> into += ModuleStore.hex(hash) }
+        }
     }
 
     // ---- 印と掃除 ----
@@ -2080,7 +2282,7 @@ public class MachineSaveStore @JvmOverloads constructor(
      * 残さない世代を消す（書き込みのスレッド。ADR 0081。#83 で差分の基準を、#84 で直下の世代と書き込み待ちを残すように広げた。ADR 0083・0084）:
      *
      * 1. 候補: K（今の印・前の印2つ・覚えている最新）に入る世代と、今の印より大きい世代。K の世代がディスクにないときは、
-     *    それより小さいうちディスクにある最大の世代も候補にする（規則 10。読み込みで戻す世代）
+     *    それより小さいうちディスクにある最大の世代も候補にする（規則 10。読み込みで戻す世代と同じ [SaveRules.generationToRestore] で選ぶ）
      * 2. 候補の基準: [baseOf] に覚えていればそれ、なければファイルの頭（[deltaBaseReader]）から読んで覚える
      * 3. keep = 候補 ∪ 候補の差分が指す基準 ∪ [extra]（書き込み待ちの世代とその基準・今の基準。規則 11）
      * 4. keep に入らず、今の印より小さい世代を消す
@@ -2092,11 +2294,8 @@ public class MachineSaveStore @JvmOverloads constructor(
         val onDisk = generationsOnDisk(id)
         val present = onDisk.toHashSet()
         val candidates = LinkedHashSet<Long>()
-        for (generation in onDisk) if (generation in k || generation > current) candidates += generation
-        for (generation in k) {
-            if (generation in present) continue
-            onDisk.lastOrNull { it < generation }?.let { candidates += it }
-        }
+        for (generation in onDisk) if (generation > current) candidates += generation
+        for (generation in k) SaveRules.generationToRestore(onDisk, generation)?.let { candidates += it }
         val known = baseOf.getOrPut(id) { HashMap() }
         val keep = HashSet<Long>(extra)
         for (generation in candidates) {
@@ -2122,7 +2321,7 @@ public class MachineSaveStore @JvmOverloads constructor(
         for (generation in onDisk) {
             if (generation >= current || generation in keep) continue
             try {
-                Files.deleteIfExists(generationFile(id, generation))
+                deleteGeneration(id, generation)
                 gone += generation
             } catch (e: IOException) {
                 LOG.log(System.Logger.Level.WARNING, "Failed to delete generation $generation of $id", e)
@@ -2143,19 +2342,30 @@ public class MachineSaveStore @JvmOverloads constructor(
     /** 今の基準（次の差分が指す全体の世代。なければ `null`。#83） */
     public fun currentBase(id: UUID): DeltaBase? = bases[id]
 
-    /** ディスクにある [id] の世代ファイルの世代（小さい順。tmp は含めない） */
-    public fun generationsOnDisk(id: UUID): List<Long> {
+    /** ディスクにある [id] の世代ファイルの世代（小さい順。tmp は含めない）。列挙できなければ warn して空 */
+    public fun generationsOnDisk(id: UUID): List<Long> = try {
+        listGenerations(id)
+    } catch (e: IOException) {
+        LOG.log(System.Logger.Level.WARNING, "Failed to list generations of $id", e)
+        emptyList()
+    }
+
+    /**
+     * [generationsOnDisk] と同じで、「ない」と「分からない」を分ける（#1284）: ディレクトリが確かになければ空、列挙できなければ [IOException]
+     */
+    @Throws(IOException::class)
+    internal fun listGenerations(id: UUID): List<Long> {
         val dir = directoryOf(id)
-        if (!Files.isDirectory(dir)) return emptyList()
+        if (Files.notExists(dir)) return emptyList()
         return try {
-            Files.list(dir).use { paths ->
+            generationLister(dir).use { paths ->
                 val result = ArrayList<Long>()
                 paths.forEach { path -> parseGeneration(path.fileName.toString())?.let(result::add) }
                 result.sorted()
             }
-        } catch (e: IOException) {
-            LOG.log(System.Logger.Level.WARNING, "Failed to list generations of $id", e)
-            emptyList()
+        } catch (e: UncheckedIOException) {
+            // 列挙の途中の失敗
+            throw e.cause!!
         }
     }
 

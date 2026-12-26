@@ -67,14 +67,16 @@ interface bus {
 - `device.open`: an address that is not 36 bytes, or that is not found, returns `detached`. The opened handle has the read right only
 - `device.info` keeps returning the original values after the device is removed. `methods` is empty if the device is removed or its kind changed
 - `device.invoke` is an **import that may block**. It waits until the result is ready (until the next tick for main-thread methods). A method that runs right away on the process's thread returns its result at once
-- `device.start` queues a call without waiting and returns a `pending-call`. Up to 16 per process (provisional); more returns `kernel(again)`. `invoke` does not count toward this
+- `device.start` queues a call without waiting and returns a `pending-call`. Up to 16 per process and 64 per machine (both provisional); beyond either, `kernel(again)`. `invoke` is never refused by these limits, but an `invoke` waiting for its result may count toward the 64 (not toward the 16)
 - A `pending-call` becomes ready for `FD_READ` in `poll_oneoff` when it finishes. `take` returns the result without waiting (`none` if not finished) and does not close it; every call returns the same result. Closing it before it finishes cancels the call
 - A handle stays after its device is removed. Calls through it return `detached`
 
 ### After restoring from a save
 
-- Among main-thread methods that `invoke` was waiting for, those that were running when the save was taken return `failed("interrupted")`. Those that had not started yet run after the restore. Either way, a method never runs twice
-- Calls queued with `start` follow the same rule
+- Among main-thread methods that `invoke` was waiting for, those that were running when the save was taken return `failed("interrupted")`; they may already have run. Those that had not started yet are queued again by the kernel and run after the restore
+- If nothing done after the save was lost (no rollback), the kernel never runs the same call twice. A program that repeats a call after `interrupted` may still run it twice
+- If the computer went back to an earlier save (for example after a crash), the same call may run again on the world: (a) the kernel queues again a call that had not started when the save was taken, or (b) the program makes again a call that it first made after the save. In case (a) the call may run before the program reads `restored`
+- The same applies to calls queued with `start`
 
 ## p1 imports
 

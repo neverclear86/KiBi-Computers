@@ -41,7 +41,7 @@ KiBi Computers provides WASI p1 (module name `wasi_snapshot_preview1`) with the 
 | `fd_pwrite` | Yes | Does not move the position. Streams return `SPIPE` |
 | `fd_read` | Yes | May block. [Reading and writing](#reading-and-writing) |
 | `fd_readdir` | Yes | [Reading directories](#reading-directories) |
-| `fd_renumber` | Yes | The target may be closed (as long as it is in range) |
+| `fd_renumber` | Yes | The target must be open too. If it is closed or out of range, returns `BADF` and changes nothing |
 | `fd_seek` | Yes | Streams return `SPIPE`, directories `ISDIR`, an unknown whence `INVAL` |
 | `fd_sync` | Yes | Streams return `INVAL` |
 | `fd_tell` | Yes | Streams return `SPIPE` |
@@ -59,7 +59,7 @@ KiBi Computers provides WASI p1 (module name `wasi_snapshot_preview1`) with the 
 | `poll_oneoff` | Yes | May block. [poll_oneoff](#poll_oneoff) |
 | `proc_exit` | Yes | Calling it inside the module's start function makes the process end as crashed |
 | `proc_raise` | `NOSYS` | Deprecated even in p1, so it is not implemented |
-| `random_get` | Yes | Filled from the machine environment's entropy source |
+| `random_get` | Yes | Filled from the machine environment's entropy source. At most 1 MiB per call; more returns `INVAL` without writing anything |
 | `sched_yield` | Yes | Returns 0 at once. CPU time is assigned by fuel, so yielding has no effect |
 | `sock_accept` | `NOSYS` | Sockets are not implemented ([#76](https://github.com/neverclear86/KiBi-Computers/issues/76)) |
 | `sock_recv` | `NOSYS` | Same as above |
@@ -69,7 +69,7 @@ KiBi Computers provides WASI p1 (module name `wasi_snapshot_preview1`) with the 
 
 ## What is rejected at load time
 
-When a program is run (by `spawn` in `kibi:process`, from the shell, and so on), the kernel checks the module's imports and exports. If any of the following applies, it refuses to run the module with `NOEXEC`:
+When a program is run (by `spawn` in `kibi:process`, from the shell, and so on), the kernel checks the module's imports and exports. If any of the following applies, it refuses to run the module with `NOEXEC`. The screen then shows one line, `kibi: cannot run <path>: <reason>` (the reason is specific only for things the author can fix, such as a version mismatch, a missing import, or a wrong type). The program that called `spawn` only gets `NOEXEC`:
 
 - A function from `wasi_snapshot_preview1` whose name is not in the table above
 - An import of an implemented p1 function with a type different from witx
@@ -78,6 +78,7 @@ When a program is run (by `spawn` in `kibi:process`, from the shell, and so on),
 - A wrong `kibi:*` import (a function that is not provided, a type mismatch, a version mismatch), or importing a function that needs `cabi_realloc` without exporting `cabi_realloc` ([Common rules for kibi:*](./kibi-abi.md))
 - Reserved names: imports from the module `kibi` (a space the kernel uses for fuel metering and wait-point conversion), including the old names `kibi.memory_remaining` and `kibi.memory_commit`. The exports `kibi_fuel` and `kibi_async_state` are reserved too
 - Code that cannot be converted to wait points ([Waiting and saving](#waiting-and-saving))
+- A module that uses the WasmGC or typed function references proposal (struct and array types, references to a concrete type such as `(ref $t)`, non-nullable reference types such as `(ref func)`, `call_ref`, anyref, and so on; for example, the output of Kotlin/Wasm or dart2wasm). It is rejected whether or not it has a function that may block ([#1272](https://github.com/neverclear86/KiBi-Computers/issues/1272)). funcref, externref, exnref, multi-value, and bulk memory are supported
 - A module that is too large, that has too many functions, locals, and so on, or that takes too long to load (the limits are provisional)
 
 An executable that is not a regular file returns `ACCES`; one that is too large returns `FBIG`. A file that starts with `#!` is run by the interpreter on that line (argv becomes `[interpreter, (arguments on the #! line), absolute path of the script, original argv[1..]]`).
@@ -110,7 +111,9 @@ An executable that is not a regular file returns `ACCES`; one that is too large 
 
 ### Reading and writing
 
-- `fd_read` and `fd_write` combine the iovecs into one read or write. One call handles at most 1 MiB in total; anything beyond that is a partial read or write
+- `fd_read` and `fd_write` combine the iovecs into one read or write. One call handles at most 64 KiB in total; anything beyond that is a partial read or write (`fd_pread` and `fd_pwrite` too). Advance by the returned count and call again for the rest (wasi-libc's stdio does this for you)
+- One call takes at most 1,024 iovecs. More returns `INVAL` without looking at the addresses
+- Reading `/dev/random` or `/dev/urandom` is a partial read of at most 256 bytes per call
 - On a blocking fd, a read waits until at least some data is available, and a write waits until it can write. A write to a stream may return as soon as some bytes are written (a partial write; wasi-libc writes the rest again)
 - On a `NONBLOCK` fd, if nothing can be done, the call returns `AGAIN`. **`NONBLOCK` is a per-fd attribute**: unlike POSIX, it is not shared with duplicated fds
 - End of file is a 0-byte read
@@ -129,7 +132,7 @@ An executable that is not a regular file returns `ACCES`; one that is too large 
 - If the base fd is not open, `BADF`; if it is not a directory, `NOTDIR`
 - There are no links. The `SYMLINK_FOLLOW` bit of `lookupflags` is accepted and ignored; unknown bits return `INVAL`
 - A trailing `/` means "`NOTDIR` if it is not a directory"
-- `path_open`: `oflags` uses `CREAT`, `DIRECTORY`, `EXCL`, and `TRUNC`. `rights_base` is looked at only for `FD_READ` (read) and `FD_WRITE` (write). `fdflags` uses `APPEND` and `NONBLOCK`; `DSYNC`, `RSYNC`, and `SYNC` return `NOTSUP`, unknown bits `INVAL`. If the fd table is full, `MFILE` is returned before opening (so `TRUNC` never empties a file and then fails)
+- `path_open`: `oflags` uses `CREAT`, `DIRECTORY`, `EXCL`, and `TRUNC`. `rights_base` is looked at only for `FD_READ` (read) and `FD_WRITE` (write). `TRUNC` empties the file even without `FD_WRITE` (the opened fd still cannot write; a read-only mount returns `ROFS`). `APPEND` without `FD_WRITE` returns `INVAL`. `fdflags` uses `APPEND` and `NONBLOCK`; `DSYNC`, `RSYNC`, and `SYNC` return `NOTSUP`, unknown bits `INVAL`. If the fd table is full, or the paths open on the machine reach the limit (provisionally 8 MiB of host memory; with short paths the fd table fills up first, with only paths nested to 4,096 bytes it is about 73 of them), `MFILE` is returned before opening (so `TRUNC` never empties a file and then fails)
 
 ## poll_oneoff
 
@@ -185,11 +188,11 @@ p1 has no function to read or change the working directory (cwd). The kernel kee
 The functions that may block are the ones in the table of [Imports that may block](./kibi-abi.md#imports-that-may-block).
 
 - At load time, the kernel **converts the module to wait points** (it rewrites the module so that the state in the middle of a call can be moved out of the linear memory). While a converted process waits in a function that may block, it holds no thread; its machine can be saved with the world, and after loading, the call continues where it was. Running out of fuel usually stops the process in the same way
-- **A module whose code cannot be converted fails at load time with `NOEXEC`.** This happens when a function that can reach a blocking call contains SIMD (v128) locals or instructions, typed references (GC, function references), a tail call to a blocking function, and so on. The error message says which function and which feature. A module that imports no function that may block is never rejected for this reason
+- **A module whose code cannot be converted fails at load time with `NOEXEC`.** This happens when a function that can reach a blocking call has a v128 local, has a SIMD instruction directly inside a block that contains a blocking call, keeps a v128 value across a blocking call or in the result of a function or block, makes a tail call to a blocking function, and so on. The reason line on the screen only says that the program cannot be paused while it waits (not which function or feature). A module that imports no function that may block is never rejected for this reason
 - Exceptions: inside the module's start function (while the instance is being created) and inside `cabi_realloc`, the state cannot be moved out. Waiting inside the start function holds a thread while waiting. **Calling a function that may block inside `cabi_realloc` traps** ([Common rules for kibi:*](./kibi-abi.md#cabi_realloc))
 - After restoring from a save, the call that was waiting is retried (`fd_read` from before the read, `poll_oneoff` with the same deadline). `spawn` starts loading again if the child was not yet created, and never creates it twice. `invoke` returns `failed("interrupted")` for a main-thread method that was running ([kibi:device](./kibi-device.md))
 - The detailed rules on when saves happen and on processes that could not be saved are in ADR [0081](https://github.com/neverclear86/KiBi-Computers/blob/main/docs/adr/0081-wait-point-save-lifecycle.md) and [0085](https://github.com/neverclear86/KiBi-Computers/blob/main/docs/adr/0085-restore-on-load.md) (in Japanese)
 
 ## Fuel
 
-Each system call uses a little fuel. Some calls use more in proportion to the work: bytes read or written, events taken, entries listed, mounting a disk, and so on. All amounts are provisional and will be set before the first release ([#251](https://github.com/neverclear86/KiBi-Computers/issues/251)).
+Each system call uses a little fuel. Some calls use more in proportion to the work: bytes read or written, events taken, entries listed, mounting a disk, and so on. For reads and writes, the amount depends on **what you ask for** (the buffer size and the number of iovecs), not on what was transferred: end of file, `AGAIN` and errors cost the same. Do not pass a large buffer to wait for a small read. Subscriptions of `poll_oneoff` and the strings and lists passed to `kibi:*` functions also cost in proportion to their count and size. When a heavy system call needs more fuel than you have, the rest becomes a debt: the process waits for a refill before it goes on computing or makes another system call. The fuel is taken from the machine even if the process then crashes. All amounts are provisional and will be set before the first release ([#251](https://github.com/neverclear86/KiBi-Computers/issues/251)).

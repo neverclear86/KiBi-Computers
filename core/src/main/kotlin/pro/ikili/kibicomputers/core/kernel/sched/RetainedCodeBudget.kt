@@ -3,8 +3,8 @@ package pro.ikili.kibicomputers.core.kernel.sched
 import java.util.IdentityHashMap
 
 /**
- * 使われている間のプログラムが持ち続ける命令の列（インタプリタで動く関数の本体。`WasmModule.retainedCodeBytes`。#1129）の、
- * サーバー全体の上限（#1164。ADR 0048 の「追記（#1164）」）。
+ * 使われている間のプログラムが持ち続けるヒープ（`Program.heapWeight`。インタプリタで動く関数の命令の列（#1129）と、元のバイト列（#1267））の、
+ * サーバー全体の上限（#1164。今の決まりは設計書 `docs/design/resources.md`）。
  *
  * `ProgramCache` の重さが抑えるのは強い参照で持つ分だけで、プロセスが使っている間の `Program` は弱い参照で生き続ける。
  * 中身を少しずつ変えた重いプログラムを多数の台で動かすと、その分はどこにも数えられないので、ここで見積もりの合計を抑える。
@@ -56,14 +56,15 @@ internal class RetainedCodeBudget(private val limit: () -> Long, private val own
      * [key]（見積もり [bytes]。0 より大きい）を、持ち主 [owner] が使い始める。持ち主がもう [key] を使っていれば、使う数を増やすだけ。
      * そうでなければ、持ち主の合計に足して持ち主の上限に収まるか（持ち主が何も使っていなければ収まらなくても）を見る。全体でまだ数えて
      * いなければ、今の合計に足して上限に収まるか（1 つも数えていなければ収まらなくても）も見る。収まれば数えて `null`、収まらなければ
-     * 数えずに当たった上限（断った回数に足す）。`null` なら、使い終わったら同じ [owner] で [release] を 1 回呼ぶ
+     * 数えずに当たった上限（断った回数に足す）。`null` なら、使い終わったら同じ [owner] で [release] を 1 回呼ぶ。
+     * [refusable] が `false` なら（init と復元。#1267）、上限を見ずにいつも数える（合計は上限を超えうる）
      */
     @Synchronized
-    fun acquire(key: Any, bytes: Long, owner: Any = key): Refusal? {
+    fun acquire(key: Any, bytes: Long, owner: Any = key, refusable: Boolean = true): Refusal? {
         require(bytes > 0) { "見積もりが 0 のものは数えない" }
         val use = owners[owner]
         val counted = entries[key]
-        if (use == null || !use.counts.containsKey(key)) {
+        if (refusable && (use == null || !use.counts.containsKey(key))) {
             if (counted == null && totalBytes > 0 && totalBytes + bytes > limit()) {
                 refusals++
                 return Refusal.SERVER

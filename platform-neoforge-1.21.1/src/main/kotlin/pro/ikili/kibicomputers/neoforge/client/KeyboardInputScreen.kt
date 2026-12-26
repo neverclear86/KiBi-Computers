@@ -13,6 +13,7 @@ import net.minecraft.util.FormattedCharSequence
 import net.neoforged.neoforge.network.PacketDistributor
 import org.lwjgl.glfw.GLFW
 import pro.ikili.kibicomputers.core.KiBiComputers
+import pro.ikili.kibicomputers.core.display.Palette
 import pro.ikili.kibicomputers.core.display.ScreenCells
 import pro.ikili.kibicomputers.core.display.ScreenLayout
 import pro.ikili.kibicomputers.core.display.TextBuffer
@@ -96,7 +97,9 @@ class KeyboardInputScreen(val session: Int, val keyboardPos: BlockPos, initialSc
 
     // 画面の中身を、ウィンドウに収まる大きさに拡大して描く。描く順（奥から）: 地 → ピクセル画面 → 文字の背景 → 文字 → カーソル
     private fun drawScreen(graphics: GuiGraphics, be: ScreenBlockEntity) {
+        ScreenRenderer.requestKeyframeIfMissing(be)
         val text = be.text
+        val palette = be.display.palette
         val contentWidth = text.width * ScreenLayout.CELL_WIDTH
         val contentHeight = text.height * ScreenLayout.CELL_HEIGHT
         val top = BAR_HEIGHT + PADDING
@@ -120,7 +123,7 @@ class KeyboardInputScreen(val session: Int, val keyboardPos: BlockPos, initialSc
         pose.pushPose()
         pose.translate(x0, y0, 0f)
         pose.scale(scale, scale, 1f)
-        graphics.fill(0, 0, contentWidth, contentHeight, OPAQUE or TextBuffer.DEFAULT_BACKGROUND)
+        graphics.fill(0, 0, contentWidth, contentHeight, OPAQUE or palette.background)
         val pixels = if (be.hasPixels) be.pixels else null
         if (pixels != null) {
             val texture = PixelTexture.forScreen(be, pixels)
@@ -129,13 +132,13 @@ class KeyboardInputScreen(val session: Int, val keyboardPos: BlockPos, initialSc
                 pixels.width, pixels.height, pixels.width, pixels.height,
             )
         }
-        ScreenCells.forEachBackgroundRun(text, TextBuffer.DEFAULT_BACKGROUND) { x, y, length, rgb ->
+        ScreenCells.forEachBackgroundRun(text, palette) { x, y, length, rgb ->
             val cx = x * ScreenLayout.CELL_WIDTH
             val cy = y * ScreenLayout.CELL_HEIGHT
             graphics.fill(cx, cy, cx + length * ScreenLayout.CELL_WIDTH, cy + ScreenLayout.CELL_HEIGHT, OPAQUE or rgb)
         }
         val matrix = pose.last().pose()
-        ScreenCells.forEachGlyph(text) { x, y, codePoint, foreground, cells ->
+        ScreenCells.forEachGlyph(text, palette) { x, y, codePoint, foreground, cells ->
             val glyph = FormattedCharSequence.codepoint(codePoint, ScreenRenderer.STYLE)
             // フォントの文字は幅がまちまちなので、セルの真ん中に置く（画面ブロックの描画と同じ）
             val cellWidth = cells * ScreenLayout.CELL_WIDTH
@@ -147,19 +150,19 @@ class KeyboardInputScreen(val session: Int, val keyboardPos: BlockPos, initialSc
             )
         }
         graphics.flush()
-        drawCursor(graphics, text)
+        drawCursor(graphics, text, palette)
         pose.popPose()
     }
 
     // カーソル: セルの下端の線を、そのセルの文字の色で点滅させる
-    private fun drawCursor(graphics: GuiGraphics, text: TextBuffer) {
+    private fun drawCursor(graphics: GuiGraphics, text: TextBuffer, palette: Palette) {
         val x = text.cursorX
         val y = text.cursorY
         if (!text.cursorVisible || x >= text.width || y >= text.height) return
         if ((Util.getMillis() / CURSOR_BLINK_MILLIS) % 2 != 0L) return
         val cx = x * ScreenLayout.CELL_WIDTH
         val cy = (y + 1) * ScreenLayout.CELL_HEIGHT
-        graphics.fill(cx, cy - CURSOR_HEIGHT, cx + ScreenLayout.CELL_WIDTH, cy, OPAQUE or text.getForeground(x, y))
+        graphics.fill(cx, cy - CURSOR_HEIGHT, cx + ScreenLayout.CELL_WIDTH, cy, OPAQUE or ScreenCells.foreground(text, x, y, palette))
     }
 
     /**

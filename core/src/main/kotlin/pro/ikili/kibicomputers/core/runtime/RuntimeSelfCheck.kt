@@ -1,10 +1,12 @@
 package pro.ikili.kibicomputers.core.runtime
 
 import org.jetbrains.annotations.ApiStatus
+import pro.ikili.kibicomputers.core.kernel.process.BundledModules
 import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
 import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
 import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
+import pro.ikili.kibicomputers.core.persist.ModuleStore
 import pro.ikili.kibicomputers.core.runtime.component.ComponentLoader
 import pro.ikili.kibicomputers.core.runtime.component.canon.CanonValue
 import pro.ikili.kibicomputers.core.runtime.component.link.ComponentHost
@@ -55,15 +57,17 @@ public object RuntimeSelfCheck {
      *
      * コンパイラは実行時の ASM でクラスを作るので、ローダーが同梱する ASM の版によっては大きい関数で落ち、
      * 黙ってインタプリタに切り替わる（ログに警告が出るだけ）。それを GameTest で確かめるために使う。重い（1 秒ほど）。
+     * 同梱の WASM の一覧（[BundledModules]。#1267）が読めて `lua.wasm` が載っていることも、ここで確かめる（製品の jar でも読めるか）。
      *
      * @throws WasmLoadException 読み込めない
-     * @throws IllegalStateException `lua.wasm` が同梱されていない
+     * @throws IllegalStateException `lua.wasm` が同梱されていない・一覧に載っていない
      */
     @JvmStatic
     @Throws(WasmLoadException::class)
     public fun compilesBundledLua(): Boolean {
         val lua = checkNotNull(RuntimeSelfCheck::class.java.getResourceAsStream(LUA_RESOURCE)) { "$LUA_RESOURCE が同梱されていない" }
             .use { it.readBytes() }
+        check(BundledModules.contains(ModuleStore.hex(ModuleStore.sha256(lua)))) { "$LUA_RESOURCE が同梱の WASM の一覧（${BundledModules.RESOURCE}）にない" }
         return isCompiled(EndiveRuntime().load(Instrumentation.apply(lua, WasiP1.WAIT_IMPORTS)))
     }
 

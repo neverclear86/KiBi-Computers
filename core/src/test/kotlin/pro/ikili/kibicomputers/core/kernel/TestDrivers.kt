@@ -13,6 +13,7 @@ import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.kernel.process.ProgramCache
 import pro.ikili.kibicomputers.core.kernel.process.SnapshotCapableDriver
 import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
+import pro.ikili.kibicomputers.core.persist.ModulePut
 import pro.ikili.kibicomputers.core.persist.ModuleStore
 import pro.ikili.kibicomputers.core.persist.SnapshotSection
 import pro.ikili.kibicomputers.core.kernel.process.StepResult
@@ -24,6 +25,7 @@ import pro.ikili.kibicomputers.core.persist.MachineSaveStore
 import pro.ikili.kibicomputers.core.persist.SaveExecutor
 import pro.ikili.kibicomputers.core.runtime.FakeModule
 import pro.ikili.kibicomputers.core.runtime.FakeWasmRuntime
+import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmModule
@@ -32,6 +34,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmRuntime
 import pro.ikili.kibicomputers.core.runtime.validation.ModuleLimits
 import pro.ikili.kibicomputers.core.runtime.validation.ValidationWatchdog
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Future
@@ -61,6 +64,12 @@ internal class TestDriver(
     override val abiLayerVersion: Int get() = 1
 
     override fun captureAbi(rt: ProcessRuntime): ByteArray? = abiPayload
+
+    /** [captureBlocker] の値（`null` でなければ、中身を取る前に写しの中で殺される。#1274） */
+    @Volatile
+    var blocker: String? = null
+
+    override fun captureBlocker(rt: ProcessRuntime): String? = blocker
 
     /** [captureAbi] に来たインスタンスの状態の取り方（#83） */
     val modes: MutableList<StateCaptureMode> = java.util.concurrent.CopyOnWriteArrayList()
@@ -104,14 +113,21 @@ internal class MemoryModuleStore : ModuleStore {
     /** [get] が呼ばれた数 */
     val gets = AtomicInteger()
 
-    override fun put(sha256: ByteArray, bytes: ByteArray): Boolean {
+    override fun put(sha256: ByteArray, bytes: ByteArray): ModulePut {
         puts.incrementAndGet()
         require(ModuleStore.sha256(bytes).contentEquals(sha256)) { "ハッシュが合わない" }
-        modules[ModuleStore.hex(sha256)] = bytes.copyOf()
+        return if (modules.put(ModuleStore.hex(sha256), bytes.copyOf()) == null) ModulePut.ADDED else ModulePut.PRESENT
+    }
+
+    override fun sizeOf(hex: String): Long = modules[hex]?.size?.toLong() ?: 0
+
+    override fun remove(hex: String): Boolean {
+        modules.remove(hex)
         return true
     }
 
-    override fun contains(sha256: ByteArray): Boolean = sha256.size == 32 && modules.containsKey(ModuleStore.hex(sha256))
+    /** 置いてあるか */
+    fun contains(sha256: ByteArray): Boolean = modules.containsKey(ModuleStore.hex(sha256))
 
     override fun get(sha256: ByteArray): ByteArray? {
         gets.incrementAndGet()
@@ -120,7 +136,7 @@ internal class MemoryModuleStore : ModuleStore {
 
     /** [sha256] のモジュールを消す（「ストアにない」を作る） */
     fun remove(sha256: ByteArray) {
-        modules.remove(ModuleStore.hex(sha256))
+        remove(ModuleStore.hex(sha256))
     }
 }
 
@@ -140,7 +156,7 @@ internal class Harness(
     asyncify: Boolean = true,
     /** スケジューラの読み込みの上限（#40）。`null` ならカーネルは [ModuleLimits.DEFAULT] の値で上限をかける */
     moduleLimits: ModuleLimits? = if (execRuntime != null) ModuleLimits.DEFAULT else null,
-    /** モジュールの置き場（#82）。既定はメモリ上のもの。[program] で作ったモジュールはここに置く */
+    /** モジュールの置き場（#82）。既定はメモリ上のもの。保存して戻すテストは、`MachineSaveStore` にも同じものを渡す（#1285） */
     val moduleStore: ModuleStore = MemoryModuleStore(),
     /** ゲストの再起動で起動し直すまでの待ち（#635） */
     rebootBackoff: RebootBackoff = RebootBackoff.DEFAULT,
@@ -198,7 +214,7 @@ internal class Harness(
     }
 
     /** 通知の記録（tick() の中で配られたもの） */
-    val events: MutableList<Pair<Long, MachineState>> = java.util.Collections.synchronizedList(ArrayList())
+    val events: MutableList<Pair<Long, MachineState>> = CopyOnWriteArrayList()
 
     fun machine(
         fuelPerTick: Long = 100,
@@ -229,9 +245,7 @@ internal class Harness(
     fun program(module: FakeModule): Program {
         val bytes = "fake-module-${counter++}".toByteArray()
         runtime.define(bytes, module)
-        val program = Program.load(runtime, bytes)
-        moduleStore.put(ModuleStore.sha256(bytes), bytes)
-        return program
+        return Program.load(runtime, bytes)
     }
 
     fun module(program: Program): WasmModule = program.module
@@ -301,6 +315,19 @@ internal class Harness(
  */
 internal fun Harness.assertNoThreadHolds() = eventually(30_000, "スレッドを持つ待ちの枠を使っている") { scheduler.blockingProcesses == 0 }
 
+/**
+ * [machines] を全部止め（[Machine.quiesce]）、燃料を受け取って動いているプロセスがサーバー全体で 0 になるまで待つ。返したものを閉じると、
+ * 全部続ける。止めるのはスライスの単位なので、待つのは手持ちを使い切るまで。止めないマシンや、燃料を計測しないプロセスが
+ * 動いていると 0 にならない
+ */
+internal fun Harness.quiesceAndAwait(vararg machines: Machine): AutoCloseable {
+    val handles = machines.map { it.quiesce() }
+    // 止める前に「止められていない」と読んだ tryActivate はカーネルロックの中なので、ロックを一度取れば、その分も数え終わっている
+    machines.forEach { m -> m.lock.withLockValue { } }
+    eventuallyEquals(0, "止めたのに動いているプロセスがある") { scheduler.activeProcesses }
+    return AutoCloseable { handles.forEach { it.close() } }
+}
+
 internal fun Machine.spawnTest(program: Program, driver: ProcessDriver, unmetered: Boolean = false, parentPid: Int = 0): Int =
     spawn(program, driver, SpawnOptions(allowUnmetered = unmetered), parentPid)
 
@@ -342,6 +369,27 @@ internal fun eventuallyDescribe(timeoutMillis: Long = 5_000, describe: () -> Str
         failOnInterrupt(describe) { Thread.sleep(1) }
     }
 }
+
+/**
+ * [m] のカーネルロックの中で呼んだ [check] が true を返すまで待つ。[step]（`tick` など）は、待つ間にロックの外で回す。
+ *
+ * 見た状態に頼る確かめ・操作は、[check] の中（見たのと同じロックの区間）で行う。ロックを放してから確かめ直すと、間に状態が
+ * 変わることがある（#1365。`docs/design/verification.md` の形 B）
+ */
+internal fun eventuallyLocked(m: Machine, describe: () -> String, step: () -> Unit = {}, check: () -> Boolean) =
+    eventuallyDescribe(60_000, describe) {
+        val done = m.lock.withLockValue(check)
+        if (!done) step()
+        done
+    }
+
+/**
+ * [actual] が [expected] になるまで待つ。許可・CPU・スレッドの枠のように、状態が変わった後に別のスレッドが返すものは、状態を見た
+ * 直後にはまだ返っていないことがある（#1163。`docs/design/verification.md` の形 D）。戻らない（漏れた）ときは、[eventually] と同じく
+ * 保険のタイムアウトで落ち、今の値を出す。「余分に返さない」の確かめには使わない（一度でも [expected] になれば通るため）
+ */
+internal fun <T> eventuallyEquals(expected: T, message: String = "値がそろわない", actual: () -> T) =
+    eventuallyDescribe(5_000, { "$message: $expected を待っているが ${actual()}" }) { actual() == expected }
 
 /** 待ちが遅れたことを報告する行の頭（#916）。core の `test` タスクが、この頭の行を Gradle のコンソール（CI のログ）に写す */
 internal const val SLOW_WAIT_MARKER = "#916 遅れ"
@@ -717,8 +765,9 @@ internal fun hostCallModule(metered: Boolean = true): FakeModule = FakeModule.bu
     .export("run", VOID) { ctx, _ -> ctx.callImport("env", "h") }
     .build()
 
+/** import `env.<name>` をホスト関数にする。燃料を数えるテストが、[f] の中の量だけで数えられるように、基本料金は入れない */
 internal fun WasmInstanceConfig.Builder.host(ctx: ProcessContext, name: String = "h", f: KernelHostFunction): WasmInstanceConfig.Builder =
-    hostFunction("env", name, VOID, ctx.hostFunction(f))
+    hostFunction("env", name, VOID, ctx.hostFunction(HostCost.exactForTest(0), f))
 
 /** ブロッキング型で export `run` を呼んで終わるドライバー */
 internal fun runDriver(

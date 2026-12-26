@@ -66,6 +66,7 @@ import run.endive.wasm.UnlinkableException
 import run.endive.wasm.WasmEngineException
 import run.endive.wasm.types.ActiveDataSegment
 import run.endive.wasm.types.ActiveElement
+import run.endive.wasm.types.DataSegment
 import run.endive.wasm.types.ExternalType
 import run.endive.wasm.types.FunctionImport
 import run.endive.wasm.types.FunctionType
@@ -92,8 +93,8 @@ import run.endive.wasm.WasmModule as EndiveModule
  * 使わず（WARN は標準エラーに直に出す。#680。どちらも、大きすぎる関数を 1 つ見つけるたびにモジュール全体を数えずに作り直す。#1109）、
  * 失敗の例外から大きすぎる関数を読み取って、その関数だけインタプリタに回し、回数を数えてやり直す（[compileWithFallback]。#446）。
  * ログは `kibicomputers.wasm` に自分で出して間引く（[CompileFallbackLog]、#680）。
- * Endive のコンパイラは SIMD（v128）に対応していないので、SIMD を使う関数（[simdFunctions]）もその関数だけインタプリタで動かし、
- * ほかの関数はコンパイルする（#424）。
+ * SIMD（v128）を使う関数（[simdFunctions]）も、その関数だけインタプリタで動かし、ほかの関数はコンパイルする（#424）。Endive 1.3.1 の
+ * コンパイラは SIMD に対応したが、コンパイルの手間の見積もり（[CompileWork]）が SIMD の命令を追えないので、まだ使わない（#443）。
  * コンパイルの後は、関数の本体を除いたモジュール（[CompiledModule.wasmModule]）だけを持ち、パースした命令の列は捨てる
  * （挿入後の lua.wasm で、ヒープが約 18 MB → 約 0.08 MB）。インタプリタで動く関数の本体は残り、その見積もりを
  * [WasmModule.retainedCodeBytes] で出す（[RetainedCode]。`ProgramCache` の重さに入る。#1129）。同じ WASM の読み込みの共有は、呼び出し側（カーネルの `ProgramCache`）が受け持つ。
@@ -225,8 +226,9 @@ public class EndiveRuntime internal constructor(
     /**
      * [module] をコンパイルする。できなければ、モジュール全体をインタプリタで動かす結果（[Compilation.module] が `null`。ログに出す）。
      *
-     * SIMD を使う関数は、初めからインタプリタに回す（[simdFunctions]。#424）。関数の型（引数・戻り値）に v128 があると、
-     * 関数の呼び出しの橋渡しをコンパイルできないので、モジュール全体をインタプリタで動かす。
+     * SIMD を使う関数は、初めからインタプリタに回す（[simdFunctions]。#424）。関数の型（引数・戻り値）などに v128 があるときは、
+     * モジュール全体をインタプリタで動かす。どちらも Endive がコンパイルできないからではなく、コンパイルの手間の見積もり（[CompileWork]）が
+     * SIMD の命令を追えないので、KiBi がコンパイルに回さない（#443）。
      *
      * JVM のメソッドの上限を超える関数は、いつも [InterpreterFallback.FAIL] でコンパイルし、失敗の例外から大きすぎる関数を読み取って足し、
      * やり直す（[compileWithFallback]。#446）。Endive の自動の切り替え（`SILENT`）は、大きすぎる関数を 1 つ見つけるたびにモジュール全体を
@@ -238,7 +240,7 @@ public class EndiveRuntime internal constructor(
      * 呼んだ側の読み込みの時間の上限の残りで、どのモジュールにも、回数によらず掛ける（次のやり直しで超えると見込むなら、やり直さない。
      * 温まっていない JVM では手間の上限より先に当たりうる。入った後は超えても断られない（#1214）ので、スレッドを占有する時間をここで抑える）。
      * [maxCompileWork] はコンパイルの手間の上限（#1079。SIMD を使う関数を決めた後、コンパイルの前に [CompileWork] で見積もる）。
-     * 関数ごとの手間が超えれば断り、関数の型 × 関数の数の照合の手間（[CompileWork.dispatchWork]。#1140）が超えれば、
+     * 関数ごとの手間が超えれば断り、関数の型 × 関数の数の照合の手間（[CompileWork.dispatch]。#1140）が超えれば、
      * コンパイルに入らずに全体をインタプリタで動かす。
      *
      * Endive は、生成したクラスの定数プールが溢れると、1 クラスあたりの関数の数を半分にしてモジュール全体を作り直し（最大 14 回）、
@@ -259,14 +261,6 @@ public class EndiveRuntime internal constructor(
      * （混ぜると、Lua のコルーチンの戻り値が欠けるなど、結果が変わった。#341）。1つでもコンパイルできない関数があれば、
      * モジュール全体をインタプリタで動かす。SIMD を使う関数があるときも同じ。
      *
-     * 引数の多い関数の型で Endive 1.2.0 のコンパイラが正しく扱えない形（[manyParameterFunctions]。#1139）も、コンパイルに入る前に避ける:
-     * 引数の多い `call_indirect`・`call_ref` を含む関数は、SIMD を使う関数と同じく初めからインタプリタに回し（例外処理を使うモジュールなら、
-     * モジュール全体）、コンパイルできない型や、コンパイルすると引数が null になる型（引数が多くてオブジェクトの参照を持つ型）があれば
-     * モジュール全体をインタプリタで動かす。コンパイルして失敗を捕まえるのでなく入る前に避けるのは、
-     * `VerifyError` のたびに Endive が ASM の検査で全メソッドのフレームを文字列にする手間を共有のコンパイル用のスレッドに掛けず、
-     * 意味のないやり直しをせず、バイトコードの検査を切った JVM で壊れたコードを走らせないため。`call_ref` はコンパイルに通るが、動かすと
-     * 誤ってトラップする（結果がインタプリタと変わる）ので、失敗を捕まえる形では避けられない。
-     *
      * [label] は、ログでモジュールを見分ける名前（[moduleLabel]。出すときだけ作る）。
      */
     private fun compileModule(
@@ -281,35 +275,22 @@ public class EndiveRuntime internal constructor(
         val describe = { functions: Set<Int> -> describeFunctions(functions, functionNames(module)) }
         if (simd == null) {
             FALLBACK_LOG.report(InterpreterReason.V128_SIGNATURE) {
-                "${label()} の型（関数の型、struct のフィールド、array の要素）に v128 があってコンパイルできないので、モジュール全体をインタプリタで動かす"
+                "${label()} の型（関数の型、struct のフィールド、array の要素）に v128 があり、SIMD はコンパイルしない（#443）ので、モジュール全体をインタプリタで動かす"
             }
             return Compilation.whole(InterpreterReason.V128_SIGNATURE)
         }
         if (simd.isNotEmpty() && !mixable) {
             FALLBACK_LOG.report(InterpreterReason.SIMD_WITH_EXCEPTIONS) {
-                "例外処理を使う ${label()} の関数 ${describe(simd)} が SIMD を使っていてコンパイルできないので、モジュール全体をインタプリタで動かす"
+                "例外処理を使う ${label()} の関数 ${describe(simd)} が SIMD を使っている。SIMD はコンパイルしない（#443）し、" +
+                    "例外処理を使うモジュールは関数ごとに混ぜないので、モジュール全体をインタプリタで動かす"
             }
             return Compilation.whole(InterpreterReason.SIMD_WITH_EXCEPTIONS)
         }
-        // 引数の多い関数の型で、Endive 1.2.0 が正しくコンパイルできない形（#1139）。コンパイルに入る前に避ける
-        val wide = manyParameterFunctions(module)
-        if (wide == null) {
-            FALLBACK_LOG.report(InterpreterReason.MANY_PARAMETERS) {
-                "${label()} に引数のスロットが ${ENDIVE_MAX_CALL_INDIRECT_PARAM_SLOTS + 1}〜$ENDIVE_MAX_UNBOXED_PARAM_SLOTS の関数の型か、" +
-                    "$ENDIVE_MAX_UNBOXED_PARAM_SLOTS を超えてオブジェクトの参照の引数を持つ関数の型があって、正しくコンパイルできないので、モジュール全体をインタプリタで動かす"
-            }
-            return Compilation.whole(InterpreterReason.MANY_PARAMETERS)
-        }
-        if (wide.isNotEmpty() && !mixable) {
-            FALLBACK_LOG.report(InterpreterReason.MANY_PARAMETERS) {
-                "例外処理を使う ${label()} の関数 ${describe(wide)} が引数の多い call_indirect・call_ref を含んでいてコンパイルできないので、モジュール全体をインタプリタで動かす"
-            }
-            return Compilation.whole(InterpreterReason.MANY_PARAMETERS)
-        }
-        val initial = simd + wide
+        // 関数の型 × 関数の数の照合の見積もり。求めたらこの読み込みの中で使い回す（定数プールの見積もりと、1 回のコンパイルの手間 [compileCost]）
+        val dispatch = CompileWork.dispatch(module)
         // Endive がクラスの定数プールの溢れで組を半分にして作り直さないよう、収まる組の大きさを先に決めて渡す（#1136。ClassPoolWork）。
         // 関数 1 つでも組が溢れうるなら、その関数を初めからインタプリタに回す（#1136 の前の MethodTooLargeException と同じ扱い）
-        val pool = ClassPoolWork.plan(module, initial)
+        val pool = ClassPoolWork.plan(module, simd, dispatch)
         if (pool.tooLarge.isNotEmpty() && !mixable) {
             FALLBACK_LOG.report(InterpreterReason.WHOLE_MODULE) {
                 "例外処理を使う ${label()} の関数 ${describe(pool.tooLarge)} が JVM のクラスの定数プールに収まらないので、" +
@@ -317,32 +298,25 @@ public class EndiveRuntime internal constructor(
             }
             return Compilation.whole(InterpreterReason.WHOLE_MODULE)
         }
-        // 初めからインタプリタに回す関数（SIMD を使う関数、引数の多い関数、定数プールに収まらない関数）
-        val first = if (pool.tooLarge.isEmpty()) initial else LinkedHashSet(initial).also { it += pool.tooLarge }
-        // コンパイルは途中で止められないので、手間が上限を超えるなら入る前に断る（#1079）。照合の手間（dispatch）は、
-        // 求めたらこの読み込みの中で使い回す（1 回のコンパイルの手間 [compileCost] にも足す）
-        val dispatch: Long? = if (maxCompileWork == Long.MAX_VALUE) {
-            null
-        } else {
-            CompileWork.check(module, first, maxCompileWork)
-            // 関数の型 × 関数の数の照合（命令の数によらない。#1140）が上限を超えるなら、コンパイルに入らずに全体をインタプリタで動かす。
-            // 実物の大きな出力（Kotlin/Wasm の development など）もこの手間が大きいので、断らない（#1136 の作り直しの倍率と同じ扱い）
-            val work = CompileWork.dispatchWork(module)
-            if (work > maxCompileWork) {
-                FALLBACK_LOG.report(InterpreterReason.WHOLE_MODULE) {
-                    "${label()} は関数の型 × 関数の数の照合の手間（$work）がコンパイルの手間の上限 $maxCompileWork を超えるので、" +
-                        "モジュール全体をインタプリタで動かす（#1140）"
-                }
-                return Compilation.whole(InterpreterReason.WHOLE_MODULE)
+        // 初めからインタプリタに回す関数（SIMD を使う関数、定数プールに収まらない関数）
+        val first = if (pool.tooLarge.isEmpty()) simd else LinkedHashSet(simd).also { it += pool.tooLarge }
+        // コンパイルは途中で止められないので、手間が上限を超えるなら入る前に断る（#1079）
+        if (maxCompileWork != Long.MAX_VALUE) CompileWork.check(module, first, maxCompileWork)
+        // 関数の型 × 関数の数の照合（命令の数によらない。#1140）が上限を超えるなら、コンパイルに入らずに全体をインタプリタで動かす。
+        // 実物の大きな出力（Kotlin/Wasm の development など）もこの手間が大きいので、断らない（#1136 の作り直しの倍率と同じ扱い）
+        if (dispatch.work > maxCompileWork) {
+            FALLBACK_LOG.report(InterpreterReason.WHOLE_MODULE) {
+                "${label()} は関数の型 × 関数の数の照合の手間（${dispatch.work}）がコンパイルの手間の上限 $maxCompileWork を超えるので、" +
+                    "モジュール全体をインタプリタで動かす（#1140）"
             }
-            work
+            return Compilation.whole(InterpreterReason.WHOLE_MODULE)
         }
         val imported = module.importSection().count(ExternalType.FUNCTION)
         val defined = imported until imported + module.codeSection().functionBodies().size
         // SIMD のないモジュールは、#1109 の前に時計に左右されなかった経路なので、CPU 時間の予算を掛けず、手間の上限だけで止める
         val timeBudget = if (simd.isEmpty()) Long.MAX_VALUE else budgetNanos
         // 本体のクラスが溢れうるなら、Endive は 1 回のコンパイルで全体を 2 回作る（bridge への切り替え）。その倍率を 1 回の手間に掛ける
-        val cost = lazy { saturatingMultiply(compileCost(module, first, maxRetryWork, dispatch), pool.rebuilds) }
+        val cost = lazy { saturatingMultiply(compileCost(module, first, maxRetryWork, dispatch.work), pool.rebuilds) }
         // 倍率の掛かるモジュールは、最初のコンパイルも手間の上限に収まるときだけ行う（入ったら止められない）
         if (pool.rebuilds > 1 && cost.value > maxRetryWork) {
             FALLBACK_LOG.report(InterpreterReason.WHOLE_MODULE) {
@@ -352,7 +326,7 @@ public class EndiveRuntime internal constructor(
         }
         val result = compileWithFallback(
             simd, mixable, defined, { largeFunctions(module) }, clock, timeBudget, label, describe, cost::value, maxRetryWork, deadlineNanos,
-            wide, pool.tooLarge,
+            pool.tooLarge,
         ) { interpreted ->
             // メソッドの名前から関数の番号を読むので、名前の付け方を固定する（既定。func_<番号>）
             val builder = MachineFactoryCompiler.builder(module).withMethodPrefixer(MethodPrefixer.defaultPrefixer())
@@ -364,13 +338,7 @@ public class EndiveRuntime internal constructor(
             if (pool.groupSize != ClassPoolWork.DEFAULT_GROUP_SIZE) builder.withMaxFunctionsPerClass(pool.groupSize)
             builder.compileModule()
         } ?: return Compilation.whole(InterpreterReason.WHOLE_MODULE)
-        if (wide.isNotEmpty()) {
-            FALLBACK_LOG.report(InterpreterReason.MANY_PARAMETERS) {
-                "${label()} の関数 ${describe(wide)} をインタプリタで動かす（引数の多い call_indirect・call_ref を含む。Endive の不具合を避ける）"
-            }
-        }
-        val reasons = listOfNotNull(result.reason, InterpreterReason.MANY_PARAMETERS.takeIf { wide.isNotEmpty() })
-        return Compilation(result.value, result.interpreted, InterpreterUse.functions(reasons, result.interpreted.size))
+        return Compilation(result.value, result.interpreted, result.reason?.let { InterpreterUse.functions(it, result.interpreted.size) })
     }
 
     public companion object {
@@ -480,7 +448,7 @@ public class EndiveRuntime internal constructor(
          * 型の大きさ・スタックの高さ・ローカル変数の数の軸と、関数の型 × 関数の数の照合の見積もり（[CompileWork.estimate]。#1079・#1140。
          * 照合はインタプリタに回す関数も含めて数える）を足す。命令は少ないが
          * [CompileWork] の手間が大きいモジュール（読み込みの上限 `maxCompileWork` に近い、1 回 0.4 秒ほどのもの）でも、回数が時間の上限に収まるようにする。
-         * [dispatch] は、呼んだ側がすでに求めた [CompileWork.dispatchWork] の値（同じモジュールで、もう 1 回求めない）。
+         * [dispatch] は、呼んだ側がすでに求めた [CompileWork.dispatch] の値（同じモジュールで、もう 1 回求めない）。
          * [limit] を超えたら、そこでやめて [limit] を超える値を返す。足し算が溢れるなら `Long.MAX_VALUE`（[limit] が `Long.MAX_VALUE` でも負にならない）
          */
         internal fun compileCost(module: EndiveModule, interpreted: Set<Int>, limit: Long = MAX_RETRY_WORK, dispatch: Long? = null): Long {
@@ -520,7 +488,7 @@ public class EndiveRuntime internal constructor(
         /**
          * [compile] でコンパイルし、失敗したら関数をインタプリタに回してやり直す。結果か、諦めたら `null`（ログに出す）。
          *
-         * [compile] には、インタプリタで動かす関数の番号を渡す（初めは [simd] と [preset]）。失敗したら:
+         * [compile] には、インタプリタで動かす関数の番号を渡す（初めは [simd]）。失敗したら:
          * - [mixable] でなければ、やり直さない（例外処理を使うモジュール。#341）。
          * - クラスの定数プールが溢れた（[classTooLarge]）なら、やり直さない（関数をインタプリタに回しても直らない。#1136）。
          * - 失敗の例外から大きすぎる関数（[tooLargeFunction]）を特定でき、まだ回していなければ、それを足す
@@ -545,10 +513,6 @@ public class EndiveRuntime internal constructor(
          *
          * ログの理由は、SIMD を使う関数だけを回したなら [InterpreterReason.SIMD_FUNCTIONS]、やり直しで関数を足したなら
          * [InterpreterReason.TOO_LARGE_FUNCTIONS]（SIMD のモジュールが先に読まれても、大きすぎる関数の最初の1回は WARNING になる）。
-         * [preset] は、ほかの理由で初めからインタプリタに回す関数（[manyParameterFunctions]。#1139）。その理由のログは呼んだ側が出し、
-         * ここでは理由に数えない（[preset] だけを回して通ったなら、理由は `null`）。ログの関数の並びにも、SIMD を使わない [preset] の関数は
-         * 入れない（SIMD の行は [simd] だけ、やり直しの行は [preset] だけの関数を除いたもの）。[preset] の関数は初めから回しているので、
-         * やり直しで特定した関数にも候補にもならない。
          */
         internal fun <T : Any> compileWithFallback(
             simd: Set<Int>,
@@ -562,12 +526,10 @@ public class EndiveRuntime internal constructor(
             compileCost: () -> Long = { 0L },
             maxRetryWork: Long = MAX_RETRY_WORK,
             deadlineNanos: Long = Long.MAX_VALUE,
-            preset: Set<Int> = emptySet(),
             tooLarge: Set<Int> = emptySet(),
             compile: (Set<Int>) -> T,
         ): Fallback<T>? {
             val interpreted = LinkedHashSet(simd).apply {
-                addAll(preset)
                 addAll(tooLarge)
             }
             var candidates: List<Int>? = null
@@ -585,10 +547,8 @@ public class EndiveRuntime internal constructor(
                         if (identified + unidentified > 0 || tooLarge.isNotEmpty()) {
                             reason = InterpreterReason.TOO_LARGE_FUNCTIONS
                             val what = if (simd.isEmpty()) "JVM のメソッドの上限を超えるなど、コンパイルできない関数" else "SIMD を使う関数と、コンパイルできない関数"
-                            // SIMD を使わない preset の関数は、この理由の関数に並べない（呼んだ側が MANY_PARAMETERS で出す）
-                            val shown = interpreted - (preset - simd)
                             FALLBACK_LOG.report(InterpreterReason.TOO_LARGE_FUNCTIONS) {
-                                "${label()} の関数 ${describe(shown)} をインタプリタで動かす（$what。" +
+                                "${label()} の関数 ${describe(interpreted)} をインタプリタで動かす（$what。" +
                                     "やり直し: 特定した関数で $identified 回、特定できずに $unidentified 回）"
                             }
                         } else if (simd.isNotEmpty()) {
@@ -647,8 +607,7 @@ public class EndiveRuntime internal constructor(
 
         /**
          * [compileWithFallback] の結果。[interpreted] は、インタプリタで動かすと決めて渡した関数の番号、[reason] は、この関数が
-         * ログに出した理由（SIMD を使う関数もやり直しで足した関数もなければ `null`。`preset` だけを回したときは、[interpreted] が
-         * 空でなくても `null` で、呼んだ側が自分の理由を足す。#931・#1139）
+         * ログに出した理由（SIMD を使う関数もコンパイルできない関数もなければ `null`。#931）
          */
         internal class Fallback<T : Any>(val value: T, val interpreted: Set<Int>, val reason: InterpreterReason? = null)
 
@@ -751,69 +710,6 @@ public class EndiveRuntime internal constructor(
         private fun isV128(type: ValType?): Boolean = type == ValType.V128
 
         /**
-         * 関数の型の引数のスロットの合計（[paramSlots]）がこれを超えると、Endive 1.2.0 のコンパイラは引数を `long[]` に詰めて渡す
-         * （Endive の `CompilerUtil.hasTooManyParameters`（`sum(slotCount) > 253`）を写した値。#1139）。
-         * 超える型の `call_indirect` では、`Emitters.CALL_INDIRECT` がオペランドスタックの一番上にある要素の番号（i32）を先に退避せずに
-         * 引数を詰めるので、詰める範囲が 1 つずれ、生成したクラスの読み込みで `VerifyError` になる。`call_ref` はコンパイルに通るが、
-         * 動かすと型の照合を誤ってトラップする（「indirect call type mismatch」。インタプリタは正しく動く）。直接の `call`・`return_call`・
-         * `return_call_indirect`・`return_call_ref` は、引数が数値（i32・i64・f32・f64）だけの型なら正しく動く。オブジェクトの参照
-         * （structref などの GC の参照・externref・exnref。`ValType.isObjectRef`）の引数がある型は、`long[]` に詰めるときに Endive が
-         * 展開せず null を入れる（どの呼び出しでも、呼ばれる側が受け取る値が変わる）ので、[manyParameterFunctions] はモジュール全体を避ける。
-         * Endive が直ったら、この判定を外す
-         */
-        internal const val ENDIVE_MAX_UNBOXED_PARAM_SLOTS: Int = 253
-
-        /**
-         * 関数の型の引数のスロットの合計がこれを超え、[ENDIVE_MAX_UNBOXED_PARAM_SLOTS] 以下（252・253）だと、Endive 1.2.0 のコンパイラは
-         * モジュールのクラスを作れない（#1139）。型ごとに作る `call_indirect` の橋渡しのメソッドの型（`CompilerUtil.callIndirectMethodType`）が、
-         * 引数のまま（詰めずに）要素の番号・表の番号・メモリ・インスタンスの 4 つを足すので、JVM のメソッドの引数のスロットの上限（255）を超える
-         * （`IllegalArgumentException: bad parameter count`）。その型の関数がなくても、型があるだけで起きるので、関数ごとには避けられない
-         */
-        internal const val ENDIVE_MAX_CALL_INDIRECT_PARAM_SLOTS: Int = 255 - 4
-
-        /** Endive の `CompilerUtil.slotCount` と同じ数え方の、引数のスロットの合計（i64・f64 は 2、ほかは 1） */
-        internal fun paramSlots(type: FunctionType): Int =
-            type.params().sumOf { if (it.opcode() == ValType.I64.opcode() || it.opcode() == ValType.F64.opcode()) 2 else 1 }
-
-        /**
-         * 引数の多い関数の型で、Endive 1.2.0 のコンパイラが正しく扱えない形を探す（#1139）。
-         * 引数のスロットの合計が [ENDIVE_MAX_CALL_INDIRECT_PARAM_SLOTS] を超え [ENDIVE_MAX_UNBOXED_PARAM_SLOTS] 以下の関数の型か、
-         * [ENDIVE_MAX_UNBOXED_PARAM_SLOTS] を超えてオブジェクトの参照の引数を持つ関数の型があれば `null`
-         * （モジュールをコンパイルできない、またはコンパイルすると引数が null になる）。なければ、スロットの合計が [ENDIVE_MAX_UNBOXED_PARAM_SLOTS] を超える型の `call_indirect`・`call_ref` を
-         * 含む関数の番号（import を含めた番号）。
-         * そうした型がなければ、関数の本体を見ずに空を返す（ふつうのモジュールは型を見るだけで済む）。
-         * 型の番号は rec グループを平らにした番号で、struct・array の型（`funcType()` が `null`）は数えない
-         */
-        internal fun manyParameterFunctions(module: EndiveModule): Set<Int>? {
-            val types = module.typeSection()
-            val wideTypes = HashSet<Int>()
-            for (i in 0 until types.subTypeCount()) {
-                val func = types.getSubType(i).compType().funcType() ?: continue
-                val slots = paramSlots(func)
-                if (slots > ENDIVE_MAX_UNBOXED_PARAM_SLOTS) {
-                    // 引数を long[] に詰める形は、オブジェクトの参照を運べず null を入れる。呼ぶ側だけをインタプリタに回しても、呼ばれる側が
-                    // 受け取る値が変わるので、直接の call・return_call も含め、モジュール全体を避ける
-                    if (func.params().any { ValType.isObjectRef(it.id(), types) }) return null
-                    wideTypes += i
-                } else if (slots > ENDIVE_MAX_CALL_INDIRECT_PARAM_SLOTS) {
-                    return null
-                }
-            }
-            if (wideTypes.isEmpty()) return emptySet()
-            val imported = module.importSection().count(ExternalType.FUNCTION)
-            val bodies = module.codeSection().functionBodies()
-            val result = LinkedHashSet<Int>()
-            for (i in bodies.indices) {
-                // operand(0) が型の番号（call_indirect の operand(1) は表の番号）
-                val uses = bodies[i].instructions().any { ins ->
-                    (ins.opcode() == OpCode.CALL_INDIRECT || ins.opcode() == OpCode.CALL_REF) && ins.operand(0).toInt() in wideTypes
-                }
-                if (uses) result += i + imported
-            }
-            return result
-        }
-
-        /**
          * 定数式で GC のオブジェクト（struct・array）を作る命令（`struct.new` など）を初期値に持つグローバル・要素セグメントがあれば、
          * その名前（「グローバル 3」「要素セグメント 0」）。なければ `null`（#851）。`ref.i31` などは、オブジェクトを作らないので数えない
          */
@@ -914,7 +810,7 @@ public class EndiveRuntime internal constructor(
          *
          * 式の先頭の `ref.func` の範囲（flag 1・3 の番号の並びを含む）は、Endive の検証（`Validator` のコンストラクターの `declaredFunctions`）が
          * もう断るので、ここに届くのは先頭でない `ref.func` だけ。
-         * 型が合うかは [valTypeMatches]（Endive の `ValType.matches` の、`none` を eq・struct・array・i31 の部分型として扱わない穴をふさいだもの）で決める。
+         * 型が合うかは、Endive の検証と同じ `ValType.matches` で決める。
          * 判定は読み込みのときに 1 回だけ（関数の型とグローバルの一覧は 1 回だけ作る）。コストは「命令が取る値の数（式の長さの和に比例）×
          * 型の照合 1 回のコスト」で、式の長さだけには比例しない: 型の番号の違う型どうしの照合（Endive の `ValType.matches` →
          * `heapTypeSubtype`）は、上位の型を 1 段ずつたどり、各段で rec グループの全部の型を構造で比べ（`TypeSection.canonicallyEquivalent`）、
@@ -1002,7 +898,7 @@ public class EndiveRuntime internal constructor(
             fun pop(op: OpCode, want: ValType): ValType {
                 if (stack.isEmpty()) fail("スタックの値が足りない")
                 val actual = stack.removeAt(stack.size - 1)
-                if (!valTypeMatches(actual, want, types)) fail("命令 $op が取る値の型（$actual）が期待する型（$want）に合わない")
+                if (!ValType.matches(actual, want, types)) fail("命令 $op が取る値の型（$actual）が期待する型（$want）に合わない")
                 return actual
             }
             // struct のフィールド・array の要素の型を、スタックの値の型にしたもの（i8・i16 は i32）
@@ -1105,36 +1001,11 @@ public class EndiveRuntime internal constructor(
                 }
                 if (stack.size != 1) fail("定数式の値が ${stack.size} 個（1 個でない）")
                 val actual = stack[0]
-                if (!valTypeMatches(actual, expected, types)) fail("値の型（$actual）が$what（$expected）に合わない")
+                if (!ValType.matches(actual, expected, types)) fail("値の型（$actual）が$what（$expected）に合わない")
             } catch (e: ConstExprProblem) {
                 return e.message
             }
             return null
-        }
-
-        /**
-         * [actual] が [want] の部分型か（[constExprProblem] が使う）。Endive 1.2.0 の `ValType.matches` の、null の底の型 `none` の穴（eq・struct・array・i31 の部分型として扱わない）をふさいだもの。
-         *
-         * Endive の `heapTypeSubtype` は、`none` を any と番号の struct・array の型の部分型としか扱わず、eq・struct・array・i31 の部分型として扱わない
-         * （仕様では `none` は any の階層の全部の型の部分型）。そのままでは、`(struct.new $X (ref.null none))`（`$X` のフィールドが eqref など）のような
-         * 正しい WASM を断ってしまう（`ref.null none` は Binaryen が any の階層の null に出す標準の形）。`nofunc`・`noextern`・`noexn` は Endive が
-         * 正しく扱うので、そのまま任せる。null を持てるかは、`ValType.matches` と同じく、[actual] が null を持てるなら [want] も持てるときだけ通す。
-         * Endive が直ったら、`ValType.matches` に戻す（#1013）
-         */
-        internal fun valTypeMatches(actual: ValType, want: ValType, types: TypeSection): Boolean {
-            if (actual.isReference && want.isReference && actual.typeIdx() == ValType.TypeIdxCode.NONE.code()) {
-                if (actual.isNullable && !want.isNullable) return false
-                val heap = want.typeIdx()
-                return when (heap) {
-                    ValType.TypeIdxCode.NONE.code(), ValType.TypeIdxCode.ANY.code(), ValType.TypeIdxCode.EQ.code(),
-                    ValType.TypeIdxCode.I31.code(), ValType.TypeIdxCode.STRUCT.code(), ValType.TypeIdxCode.ARRAY.code(),
-                    -> true
-                    else -> heap >= 0 && heap < types.subTypeCount() && types.getSubType(heap).compType().let {
-                        it.structType() != null || it.arrayType() != null
-                    }
-                }
-            }
-            return ValType.matches(actual, want, types)
         }
 
         /** 値をスタックから取って、GC のオブジェクト（struct・array）の中に入れる命令（`*.new_default`・`array.new_elem`・`array.new_data` は値を取らない） */
@@ -1169,6 +1040,8 @@ internal class MemoryLimitFailure(message: String) : RuntimeException(message, n
 
 /**
  * `grow` を [budget] で数える Endive のメモリ（#39）。ほかの操作は [inner] にそのまま渡す。
+ * `by inner` は Java の default メソッドを渡さないので、[inner] の側が上書きしているもの（[copy] と 3 引数の [initialize]）は
+ * ここでも書く（漏れは `ImportedMemoryTest` が落とす。#1346）。
  *
  * [reserved] は [budget] から確保したページ数。インスタンスを閉じたときに [releaseAll] で返す。
  */
@@ -1197,6 +1070,11 @@ private class BudgetedMemory(
         reserved += size
         return previous
     }
+
+    override fun initialize(instance: Instance, dataSegments: Array<DataSegment>?, memoryIndex: Int) =
+        inner.initialize(instance, dataSegments, memoryIndex)
+
+    override fun copy(dest: Int, src: Int, size: Int) = inner.copy(dest, src, size)
 
     /** 確保した分をすべて返す。以後 `grow` は数えない（閉じたインスタンスのメモリ）。2回呼んでもよい */
     @Synchronized
@@ -1572,6 +1450,16 @@ internal fun isCompiled(module: WasmModule): Boolean = (module as? EndiveWasmMod
 /** コンパイルした [module] のうち、インタプリタで動かす関数の番号（import を含めた番号。#424。テスト用） */
 internal fun interpretedFunctions(module: WasmModule): Set<Int> = (module as? EndiveWasmModule)?.interpretedFunctions ?: emptySet()
 
+/** [instance] の Endive のインスタンス（変換の比較器が、参照のグローバル・テーブルの中身を比べる。#1262。テスト用） */
+internal fun rawInstance(instance: WasmInstance): Instance = (instance as EndiveWasmInstance).rawInstance()
+
+/** 参照（externref など、Endive が Object で運ぶもの）を引数・結果に持つ export [name] も呼べる [WasmInstance.call]（#1262。テスト用） */
+internal fun callWithRefs(instance: WasmInstance, name: String, args: LongArray, refs: Array<Any?>): CallResult = try {
+    rawInstance(instance).export(name).applyWithRefs(args, refs)
+} catch (e: Throwable) {
+    rethrow(e)
+}
+
 /** テーブルの空の要素（Endive の `Value.REF_NULL_VALUE`） */
 private const val REF_NULL: Int = -1
 
@@ -1736,6 +1624,9 @@ private class EndiveWasmModule(
      */
     override val retainedCodeBytes: Long by lazy { RetainedCode.bytesOf(module) }
 
+    /** インスタンス 1 つの固定費の見積もり（#1290） */
+    private val overheadBytes: Long = InstanceOverhead.estimate(module)
+
     /** import の関数の型（関数の番号の順） */
     private val importFunctionTypes: List<FunctionType>
 
@@ -1756,6 +1647,35 @@ private class EndiveWasmModule(
 
     /** 型の番号ごとの GC のオブジェクトの見積もり（#1002。生きている量で数え直すときに使う。初めて数え直すときに作る） */
     val gcLayout: GcCosts.Layout by lazy { GcCosts.layout(module.typeSection()) }
+
+    /**
+     * このモジュールのインスタンスの状態を取り出せない作りなら、その理由。取り出せるなら `null`（#82、#1274）。
+     * 保存の写しのたびに命令をなめないように、初めて読むときに 1 回だけ作る
+     */
+    val captureBlocker: String? by lazy { findCaptureBlocker() }
+
+    private fun findCaptureBlocker(): String? {
+        if (module.startSection().isPresent) return "start 関数を持つモジュールは、状態から作り直せない"
+        // グローバル・テーブルの import はランタイムが断る
+        if (module.importSection().count(ExternalType.GLOBAL) > 0) return "グローバルの import を持つモジュール"
+        // 可変のグローバル（モジュールが定義したもの）の、取り出せない型（可変の v128 など。#851）
+        module.globalSection().globals().forEachIndexed { i, g ->
+            if (g.mutabilityType() == MutabilityType.Var && valueType(g.valueType()) == WasmValueType.UNSUPPORTED) {
+                return "取り出せない型の可変のグローバル $i（${g.valueType()}）"
+            }
+        }
+        // GC のオブジェクト（struct・array）を初期値に持つグローバル・要素セグメントは、不変でも写せない。オブジェクトの中身（可変のフィールド）は
+        // 写さないので、戻すと `struct.set`・`array.set` で書いた値が初期値に戻ってしまう（#851。製品の経路（コンパイルあり）でも届く。#891）
+        EndiveRuntime.gcObjectInitializer(module)?.let { return "GC のオブジェクトを初期値に持つ$it" }
+        // テーブルは funcref だけ
+        if (module.importSection().count(ExternalType.TABLE) > 0) return "テーブルの import を持つモジュール"
+        val tables = module.tableSection()
+        for (t in 0 until tables.tableCount()) {
+            val elementType = tables.getTable(t).elementType()
+            if (elementType.isObjectRef()) return "取り出せない型のテーブル $t（$elementType）"
+        }
+        return null
+    }
 
     /**
      * インスタンスを作るときに定数式（グローバルの初期値・アクティブの要素の式）が作る GC のオブジェクトのバイト数（#939。[GcCosts.estimate]）。
@@ -1826,6 +1746,12 @@ private class EndiveWasmModule(
             }
         }
         isAsyncified = asyncParts == 3
+        // 待ち点の番号の退避（#1279）: 待機点に変換したモジュールだけが持てる。型は (i64, i64) -> ()
+        val pushSiteImport = rawImports.firstOrNull { it.module == WasmAsync.IMPORT_MODULE && it.name == WasmAsync.PUSH_SITE }
+        if (pushSiteImport != null) {
+            if (!isAsyncified) throw WasmLoadException("${WasmAsync.IMPORT_MODULE}.${WasmAsync.PUSH_SITE} は待機点に変換したモジュールだけが持てる")
+            if (pushSiteImport.functionType != WasmAsync.PUSH_SITE_TYPE) throw WasmLoadException("${WasmAsync.IMPORT_MODULE}.${WasmAsync.PUSH_SITE} の型が違う")
+        }
         // 参照の退避（#1059）: import 2 つは組で、待機点に変換したモジュールだけが持てる。型は (anyref) -> () と () -> (anyref)
         val (pushRefImport, popRefImport) = refStackImports(WasmAsync.PUSH_REF, WasmAsync.POP_REF, "参照の退避", ::isAnyRef)
         // 関数の参照の退避（#1090）: 参照の退避と同じく、import 2 つは組で、待機点に変換したモジュールだけが持てる。型は (funcref) -> () と () -> (funcref)
@@ -1855,7 +1781,7 @@ private class EndiveWasmModule(
         instantiateGcBytes = if (isFuelMetered) GcCosts.estimate(module).instantiateBytes else 0L
         val hidden = listOfNotNull(
             fuelImport, fuelExport, fuelGlobalImport, pushImport, popImport, stateExport, asyncFuelImport, gcImport, pushRefImport, popRefImport, pushFuncImport, popFuncImport,
-            rewindCostImport, pushExnImport, popExnImport,
+            rewindCostImport, pushExnImport, popExnImport, pushSiteImport,
         )
         imports = rawImports.filter { imp -> hidden.none { it === imp } }
         exports = rawExports.filter { exp -> hidden.none { it === exp } }
@@ -1913,7 +1839,17 @@ private class EndiveWasmModule(
 
     @Throws(WasmLinkException::class, WasmLoadException::class, WasmTrapException::class)
     override fun instantiate(config: WasmInstanceConfig): WasmInstance {
-        val wrapper = EndiveWasmInstance(this, config)
+        // 作る前に数える（#1290）。返すのは、作れなかったときと閉じたとき
+        val overhead = InstanceOverhead.reserve(config.tableBudget, overheadBytes)
+        return try {
+            instantiate(config, EndiveWasmInstance(this, config, overhead))
+        } catch (t: Throwable) {
+            overhead.release()
+            throw t
+        }
+    }
+
+    private fun instantiate(config: WasmInstanceConfig, wrapper: EndiveWasmInstance): WasmInstance {
         val values = ImportValues.builder()
         for (imp in rawImports) {
             if (sharesFuel && imp.module == WasmFuel.IMPORT_MODULE && imp.name == WasmFuel.IMPORT_GLOBAL) {
@@ -1964,6 +1900,11 @@ private class EndiveWasmModule(
                         NO_VALUES
                     },
                 )
+                continue
+            }
+            if (isAsyncified && imp.module == WasmAsync.IMPORT_MODULE && imp.name == WasmAsync.PUSH_SITE) {
+                val stack = config.asyncStack ?: throw WasmLinkException("待機点への変換をかけたモジュールに asyncStack がない")
+                values.addFunction(hostFunction(imp.module, imp.name, type, wrapper) { args -> stack.pushSite(args[0], args[1]); NO_VALUES })
                 continue
             }
             if (isAsyncified && imp.module == WasmAsync.IMPORT_MODULE && (imp.name == WasmAsync.PUSH || imp.name == WasmAsync.POP)) {
@@ -2037,7 +1978,8 @@ private class EndiveWasmModule(
                 if (actual != imp.functionType) throw WasmLinkException("import の型が違う: $imp に $actual")
                 values.addFunction(ImportFunction.exportAsImport(imp.module, imp.name, raw, name))
             }
-            WasmExternKind.MEMORY -> values.addMemory(ImportMemory(imp.module, imp.name, raw.exports().memory(name)))
+            // 元のメモリをそのまま渡すと、持ち主の memory.init がこのインスタンスのデータを引く（#1346）
+            WasmExternKind.MEMORY -> values.addMemory(ImportMemory(imp.module, imp.name, ImportedMemory(raw.exports().memory(name).withoutImport())))
             WasmExternKind.TABLE -> values.addTable(ImportTable(imp.module, imp.name, raw.exports().table(name)))
             WasmExternKind.GLOBAL -> values.addGlobal(ImportGlobal(imp.module, imp.name, raw.exports().global(name)))
             WasmExternKind.TAG -> values.addTag(ImportTag(imp.module, imp.name, raw.exports().tag(name)))
@@ -2230,7 +2172,11 @@ private const val RECOUNT_WORK_SLACK: Long = 1L shl 16
 /** 区切りの間に持つヒープの見積もりに足す余裕（#1095。[GcRecountRun.heapEstimate]） */
 private const val HEAP_ESTIMATE_SLACK: Long = 4L * 1024
 
-private class EndiveWasmInstance(override val module: EndiveWasmModule, private val config: WasmInstanceConfig) : WasmInstance {
+private class EndiveWasmInstance(
+    override val module: EndiveWasmModule,
+    private val config: WasmInstanceConfig,
+    private val overhead: InstanceOverhead,
+) : WasmInstance {
     private var raw: Instance? = null
     private var memoryWrapper: WasmMemory? = null
 
@@ -2398,7 +2344,7 @@ private class EndiveWasmInstance(override val module: EndiveWasmModule, private 
 
     override fun exportedMemory(name: String): WasmMemory? {
         if (module.exportKind(name) != WasmExternKind.MEMORY) return null
-        return exportMemories.getOrPut(name) { EndiveWasmMemory(instance().exports().memory(name)) }
+        return exportMemories.getOrPut(name) { EndiveWasmMemory(instance().exports().memory(name).withoutImport()) }
     }
 
     fun attach(instance: Instance) {
@@ -2476,25 +2422,21 @@ private class EndiveWasmInstance(override val module: EndiveWasmModule, private 
         return MemoryChunkCounts(written, changed)
     }
 
+    override fun captureBlocker(): String? = module.captureBlocker
+
     @Throws(WasmStateException::class)
     override fun captureState(mode: StateCaptureMode): WasmInstanceState {
         val inst = instance()
         val mod = module.module
-        if (mod.startSection().isPresent) throw WasmStateException("start 関数を持つモジュールは、状態から作り直せない")
+        // 取り出せない作りは、メモリの区画を写す前に断る（保存のたびに、捨てる区画を写さない）
+        module.captureBlocker?.let { throw WasmStateException(it) }
         if (mode != StateCaptureMode.FULL && !tracksChanges) throw WasmStateException("このメモリは変わった区画を追えない（$mode）")
-        // 可変のグローバル（モジュールが定義したもの。グローバルの import はランタイムが断る）。取り出せない型（可変の v128 など。#851）なら、
-        // メモリの区画を写す前に断る（保存のたびに、捨てる区画を写さない）
-        if (mod.importSection().count(ExternalType.GLOBAL) > 0) throw WasmStateException("グローバルの import を持つモジュール")
+        // 可変のグローバル（モジュールが定義したもの）
         val globals = ArrayList<WasmInstanceState.GlobalValue>()
         mod.globalSection().globals().forEachIndexed { i, g ->
             if (g.mutabilityType() != MutabilityType.Var) return@forEachIndexed
-            val type = valueType(g.valueType())
-            if (type == WasmValueType.UNSUPPORTED) throw WasmStateException("取り出せない型の可変のグローバル $i（${g.valueType()}）")
-            globals += WasmInstanceState.GlobalValue(i, type, inst.global(i).getValueLow())
+            globals += WasmInstanceState.GlobalValue(i, valueType(g.valueType()), inst.global(i).getValueLow())
         }
-        // GC のオブジェクト（struct・array）を初期値に持つグローバル・要素セグメントは、不変でも写せない。オブジェクトの中身（可変のフィールド）は
-        // 写さないので、戻すと `struct.set`・`array.set` で書いた値が初期値に戻ってしまう（#851。製品の経路（コンパイルあり）でも届く。#891）
-        EndiveRuntime.gcObjectInitializer(mod)?.let { throw WasmStateException("GC のオブジェクトを初期値に持つ$it") }
         // 線形メモリ（0 番）: 書き換えた区画だけ（CHANGED なら、最後の FULL_AND_TRACK から変わった区画だけ。#83）
         var pages = -1
         var indices = IntArray(0)
@@ -2527,11 +2469,9 @@ private class EndiveWasmInstance(override val module: EndiveWasmModule, private 
             }
         }
         // テーブル（funcref だけ。ほかのインスタンスの関数は指せない）
-        if (mod.importSection().count(ExternalType.TABLE) > 0) throw WasmStateException("テーブルの import を持つモジュール")
         val tables = ArrayList<WasmInstanceState.TableState>()
         for (t in 0 until mod.tableSection().tableCount()) {
             val table = inst.table(t)
-            if (table.elementType().isObjectRef()) throw WasmStateException("取り出せない型のテーブル $t（${table.elementType()}）")
             val refs = IntArray(table.size()) { j ->
                 val ref = table.ref(j)
                 val owner = table.instance(j)
@@ -2617,6 +2557,7 @@ private class EndiveWasmInstance(override val module: EndiveWasmModule, private 
             budgetedMemories.forEach { it.releaseAll() }
             budgetedTables.forEach { it.releaseAll() }
             gcAllocations?.releaseAll()
+            overhead.release()
         }
     }
 }

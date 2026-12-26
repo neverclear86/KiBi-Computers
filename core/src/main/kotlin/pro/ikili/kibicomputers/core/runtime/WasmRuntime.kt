@@ -1,6 +1,7 @@
 package pro.ikili.kibicomputers.core.runtime
 
 import org.jetbrains.annotations.ApiStatus
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * WASM のランタイム（#34）。カーネルは特定のランタイムではなく、この抽象を通して WASM を動かす。
@@ -186,6 +187,11 @@ public interface WasmInstance : AutoCloseable {
     @Throws(WasmStateException::class)
     public fun captureState(mode: StateCaptureMode): WasmInstanceState =
         if (mode == StateCaptureMode.FULL) captureState() else throw WasmStateException("このランタイムは変わった区画を追えない（$mode）")
+
+    /**
+     * [captureState] が取り出せないと、状態を写さずに分かる理由（モジュールの作りで決まるもの）。分からなければ `null`（#1274）
+     */
+    public fun captureBlocker(): String? = null
 
     /**
      * 「基準から変わった区画」を追える（#83）。真なら [StateCaptureMode.FULL_AND_TRACK]・[StateCaptureMode.CHANGED] を受け付ける
@@ -378,6 +384,12 @@ internal interface WasmTableBudget {
      * 読んだ後の [tryReserveBytes] が通るとは限らない。分からなければ [Long.MAX_VALUE]（既定）
      */
     val remainingBytes: Long get() = Long.MAX_VALUE
+
+    /**
+     * この勘定で作ったインスタンスの固定費の見積もりの合計（#1290。数えない分も含む）。数えない分はこの合計に 1 回だけ引くので、
+     * 勘定 1 つにつき 1 つ持つ。[pro.ikili.kibicomputers.core.runtime.endive.InstanceOverhead] だけが変える
+     */
+    val instanceOverheadBytes: AtomicLong
 }
 
 /**
@@ -476,6 +488,14 @@ public interface WasmAsyncStack {
     public fun pop(): Long
 
     /**
+     * 巻き戻しで退避した 1 つのフレームの最後の値として、止まった待ち点の番号 [site]（0 から）を積む（#1279）。取り出すのは [pop]。
+     * [frameFuel] は、このフレームを [site] まで巻き直す燃料（正。手前の待ち点の確かめと、通るラン・構造の分）。既定は積むだけ（燃料を数えない退避先）
+     */
+    public fun pushSite(site: Long, frameFuel: Long) {
+        push(site)
+    }
+
+    /**
      * null でない参照 [value]（GC のオブジェクトなど。#1059）を1つ積む。値（[push]）とは別の後入れ先出しの並び。上限を超えたら例外を投げる。
      * 既定は対応しない（例外）。参照の退避の import（[WasmAsync.PUSH_REF]・[WasmAsync.PUSH_EXN]。#1174）を持つモジュールだけが呼ぶ
      */
@@ -514,6 +534,16 @@ public object WasmAsync {
 
     /** 値を1つ取り出す import の名前。型は [POP_TYPE] */
     public const val POP: String = "async_pop"
+
+    /**
+     * フレームの最後の値（止まった待ち点の番号）を積む import の名前（#1279）。型は [PUSH_SITE_TYPE]。ランタイムは [WasmAsyncStack.pushSite] に
+     * つなぐ。[PUSH] と分けるのは、並びの中の番号を退避したローカルと見分けられず、番号で決まる巻き直しの手間を数えられないため
+     */
+    public const val PUSH_SITE: String = "async_push_site"
+
+    /** [PUSH_SITE] の型 `(i64 待ち点の番号, i64 そのフレームの巻き直しの燃料) -> ()` */
+    @JvmField
+    public val PUSH_SITE_TYPE: WasmFunctionType = WasmFunctionType.of(listOf(WasmValueType.I64, WasmValueType.I64), emptyList())
 
     /** 状態（[WasmAsyncState] の順番）を入れる、可変の i32 のグローバルの export 名 */
     public const val STATE_EXPORT: String = "kibi_async_state"
@@ -581,5 +611,5 @@ public object WasmAsync {
 
     /** 予約した import の名前（プログラムが同じ名前を使っていたら、変換が断る） */
     @JvmField
-    public val RESERVED_IMPORTS: Set<String> = setOf(PUSH, POP, FUEL, PUSH_REF, POP_REF, PUSH_FUNC, POP_FUNC, REWIND_COST, PUSH_EXN, POP_EXN)
+    public val RESERVED_IMPORTS: Set<String> = setOf(PUSH, POP, PUSH_SITE, FUEL, PUSH_REF, POP_REF, PUSH_FUNC, POP_FUNC, REWIND_COST, PUSH_EXN, POP_EXN)
 }

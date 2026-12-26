@@ -6,8 +6,8 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
-import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.logging.Handler
 import java.util.logging.Level
 import java.util.logging.LogRecord
@@ -18,7 +18,7 @@ class CoreLogRoutingTest {
 
     // 本物の `kibicomputers` には付けない（ほかのテストのログを乱さない）
     private val root = "kibicomputers-test-${UUID.randomUUID()}"
-    private val lines: MutableList<Line> = Collections.synchronizedList(ArrayList())
+    private val lines: MutableList<Line> = CopyOnWriteArrayList()
     private val sink = CoreLogSink { name, level, message, thrown -> lines += Line(name, level, message, thrown) }
 
     @Test
@@ -63,7 +63,7 @@ class CoreLogRoutingTest {
 
     @Test
     fun doesNotPassLinesToParentConsoleHandler() {
-        val toParent = Collections.synchronizedList(ArrayList<String>())
+        val toParent = CopyOnWriteArrayList<String>()
         val capture = object : Handler() {
             override fun publish(record: LogRecord) {
                 if (record.loggerName?.startsWith(root) == true) toParent += record.message
@@ -97,7 +97,7 @@ class CoreLogRoutingTest {
 
     @Test
     fun restoresParentHandlersWhenHandlerIsClosedByLogManagerReset() {
-        val toParent = Collections.synchronizedList(ArrayList<String>())
+        val toParent = CopyOnWriteArrayList<String>()
         val capture = object : Handler() {
             override fun publish(record: LogRecord) {
                 if (record.loggerName?.startsWith(root) == true) toParent += record.message

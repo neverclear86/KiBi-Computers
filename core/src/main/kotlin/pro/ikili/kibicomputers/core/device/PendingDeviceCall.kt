@@ -1,7 +1,9 @@
 package pro.ikili.kibicomputers.core.device
 
 import pro.ikili.kibicomputers.api.device.DeviceValue
+import pro.ikili.kibicomputers.core.kernel.obj.HostFootprint
 import pro.ikili.kibicomputers.core.kernel.obj.KernelObject
+import pro.ikili.kibicomputers.core.kernel.obj.ObjectQuota
 import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
 
@@ -9,7 +11,8 @@ import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
  * 待たずに積んだデバイスの呼び出し（#65。WIT の `pending-call`）。カーネルオブジェクトで、fd としてプロセスのハンドル表に入る。
  * 終わると `READABLE` になる（`poll_oneoff` で待てる。#358 の `HostCompletion` と同じ待ちの仕組み）。
  *
- * 保存できる値（[state]）だけを持つ。カーネルロックの中で使う。1プロセス [DeviceLimits.MAX_PENDING_CALLS] 個まで。
+ * 保存できる値（[state]）だけを持つ。カーネルロックの中で使う。ゲストが待たずに積めるのは、1プロセス [DeviceLimits.MAX_PENDING_CALLS] 個、
+ * 1 台の合計で [DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE] 個（#1396）まで。
  */
 internal class PendingDeviceCall(state: State) : KernelObject() {
     /** 呼び出しの進み具合 */
@@ -23,6 +26,10 @@ internal class PendingDeviceCall(state: State) : KernelObject() {
         /** 終わった */
         data class Done(val result: CallResult) : State()
     }
+
+    // 引数か結果のどちらか一方。text は JVM で UTF-8 の 2 倍までになる
+    override val footprint: HostFootprint
+        get() = HostFootprint.counted(ObjectQuota.DEVICE_CALLS, 2L * DeviceLimits.MAX_PAYLOAD_BYTES + DeviceLimits.MAX_VALUES * HostFootprint.OBJECT_BYTES)
 
     /** 進み具合 */
     var state: State = state

@@ -38,7 +38,7 @@ import pro.ikili.kibicomputers.core.persist.SnapshotSection
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
@@ -61,6 +61,9 @@ import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 class LuaCoroutineRestoreTest {
     @TempDir
     lateinit var dir: Path
+
+    /** スケジューラと保存の置き場で共有する、モジュールの置き場（#1285） */
+    private val modules = MemoryModuleStore()
 
     private val limit = Duration.ofSeconds(180)
     private val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
@@ -170,7 +173,7 @@ class LuaCoroutineRestoreTest {
     /** [identity] の世代から新しいマシンに戻し、`RESTORED` の知らせが来るまで tick を回す。戻したマシンにデバイスをつなぎ直し、列の呼び出しを積み直す。戻した状態が、保存した台と同じことも確かめる（[states]） */
     private fun restore(h: Harness, store: MachineSaveStore, identity: MachineIdentity, calls: AtomicInteger, fuelPerTick: Long = FUEL, maxHostCallsPerTick: Int = 64): Machine {
         val r = h.machine(fuelPerTick = fuelPerTick, maxHostCallsPerTick = maxHostCallsPerTick)
-        val outcomes = Collections.synchronizedList(ArrayList<RestoreOutcome>())
+        val outcomes = CopyOnWriteArrayList<RestoreOutcome>()
         val listener = RestoreListener { machine, outcome, _ ->
             if (outcome == RestoreOutcome.RESTORED) {
                 machine.devices.attach(address, Dev(calls))
@@ -210,9 +213,9 @@ class LuaCoroutineRestoreTest {
         return output(m, s.output).also { m.close() }
     }
 
-    private fun store(name: String = "machines"): MachineSaveStore = MachineSaveStore(dir.resolve(name), MachineIdIndex(), "test")
+    private fun store(name: String = "machines"): MachineSaveStore = MachineSaveStore(dir.resolve(name), MachineIdIndex(), "test", modules = modules)
 
-    private fun harness(modules: ModuleStore = MemoryModuleStore()): Harness = Harness(execRuntime = EndiveRuntime(), moduleStore = modules)
+    private fun harness(modules: ModuleStore = this.modules): Harness = Harness(execRuntime = EndiveRuntime(), moduleStore = modules)
 
     @Test
     fun `ユーザーのコルーチン・上位値・メタテーブル・弱いテーブル・__gc・乱数の状態が、保存しなかった実行と同じに続く`() = timeout(limit) {
@@ -528,8 +531,8 @@ class LuaCoroutineRestoreTest {
 
     /** ワールドのフォルダーを開いたもの（本番と同じ作り。開き直すと、メモリ上の状態は新しくなる） */
     private inner class World : AutoCloseable {
-        val store = MachineSaveStore(dir.resolve("world-machines"), MachineIdIndex(), "test")
         val modules: ModuleStore = FileModuleStore(dir.resolve("world-modules"))
+        val store = MachineSaveStore(dir.resolve("world-machines"), MachineIdIndex(), "test", modules = modules)
 
         override fun close() = Unit
     }

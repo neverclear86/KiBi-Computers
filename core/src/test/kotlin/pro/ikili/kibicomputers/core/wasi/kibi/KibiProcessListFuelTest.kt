@@ -16,10 +16,10 @@ import java.time.Duration
 import java.util.concurrent.atomic.AtomicReference
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
-/** `list-processes` の件数ごとの燃料（[KibiProcess.list]。#452、ADR 0452）。表にあるプロセスの数に比例して引く */
+/** `list-processes` の件数ごとの燃料（[KibiProcess.list]。#452、ADR 0452）。表にあるプロセスの数に比例して足す */
 class KibiProcessListFuelTest {
     @Test
-    fun `list-processesは表のプロセス1つにつきPROCESS_LIST_FUEL_PER_ENTRYの燃料を引く`() = timeout(Duration.ofSeconds(30)) {
+    fun `list-processesは表のプロセス1つにつきPROCESS_LIST_FUEL_PER_ENTRYの燃料を足す`() = timeout(Duration.ofSeconds(30)) {
         val module = FakeModule.builder().fuelMetered().memory(1).build()
         Harness().use { h ->
             val m = h.machine(fuelPerTick = 1_000_000)
@@ -32,14 +32,9 @@ class KibiProcessListFuelTest {
             }
             val driver = TestDriver(ProcessKind.BLOCKING) { ctx ->
                 try {
-                    fun cost(): Pair<Long, Int> {
-                        val before = ctx.fuelHolder.fuel
-                        val n = KibiProcess.list(ctx).size
-                        return (before - ctx.fuelHolder.fuel) to n
-                    }
-                    val (fuel, n) = cost()
+                    val n = KibiProcess.list(ctx).size
                     assertEquals(1 + others, n)
-                    assertEquals(n * KibiProcess.PROCESS_LIST_FUEL_PER_ENTRY, fuel, "件数 $n に比例して引く")
+                    assertEquals(n * KibiProcess.PROCESS_LIST_FUEL_PER_ENTRY, ctx.hostWork.take(), "件数 $n に比例して足す")
                     gate.open()
                 } catch (t: Throwable) {
                     error.set(t)

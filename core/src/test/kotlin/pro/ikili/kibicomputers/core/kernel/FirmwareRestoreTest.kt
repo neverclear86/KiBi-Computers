@@ -21,7 +21,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
@@ -31,6 +31,9 @@ import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 class FirmwareRestoreTest {
     @TempDir
     lateinit var dir: Path
+
+    /** スケジューラと保存の置き場で共有する、モジュールの置き場（#1285） */
+    private val modules = MemoryModuleStore()
 
     private val limit = Duration.ofSeconds(120)
     private val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
@@ -68,7 +71,7 @@ class FirmwareRestoreTest {
 
     private fun restore(h: Harness, saved: MachineIdentity, store: MachineSaveStore, config: BootConfig, host: MachineHost): Pair<Machine, Pair<RestoreOutcome, ColdBootCause?>> {
         val m = h.machine(fuelPerTick = 10_000_000, host = host)
-        val outcomes = Collections.synchronizedList(ArrayList<Pair<RestoreOutcome, ColdBootCause?>>())
+        val outcomes = CopyOnWriteArrayList<Pair<RestoreOutcome, ColdBootCause?>>()
         val listener = RestoreListener { _, outcome, cause -> outcomes += outcome to cause }
         assertTrue(m.restore(RestoreRequest(RestoreSource(store, saved.id, saved.generation), config, listener)))
         eventually(60_000, "復元が終わらない") {
@@ -80,9 +83,9 @@ class FirmwareRestoreTest {
 
     @Test
     fun `プログラムだけで起動した台を戻すと、根を今の設定のプログラムで作り直して続きの入力に答える`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         val config = BootConfig.builder().firmwareProgram(program).build()
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val saved = saveWaiting(h, store, config)
             val host = Console()
             val (m, result) = restore(h, saved, store, config, host)
@@ -100,10 +103,10 @@ class FirmwareRestoreTest {
 
     @Test
     fun `保存したときと違うプログラムで復元すると、根は今のプログラムになり、動いていたプロセスは保存したときのモジュールで続く`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         val other = requireNotNull(javaClass.getResourceAsStream("/kibicomputers/wasm/hello-wasi.wasm")) { "hello-wasi.wasm がリソースにない" }.use { it.readBytes() }
         assertTrue(!other.contentEquals(program))
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val saved = saveWaiting(h, store, BootConfig.builder().firmwareProgram(program).build())
             val host = Console()
             val (m, result) = restore(h, saved, store, BootConfig.builder().firmwareProgram(other).build(), host)
@@ -128,8 +131,8 @@ class FirmwareRestoreTest {
 
     @Test
     fun `今の設定にプログラムがなければ冷えた起動`() = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
-        Harness(execRuntime = EndiveRuntime(), moduleStore = MemoryModuleStore()).use { h ->
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
             val saved = saveWaiting(h, store, BootConfig.builder().firmwareProgram(program).build())
             val (m, result) = restore(h, saved, store, BootConfig.builder().addBootDisk("none").build(), Console())
             assertEquals(RestoreOutcome.COLD_BOOT to ColdBootCause.MOUNT, result)

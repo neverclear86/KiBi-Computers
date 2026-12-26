@@ -23,6 +23,12 @@ internal class VfsPath private constructor(
     /** 名前の数 */
     val depth: Int get() = segments.size
 
+    /**
+     * ホストのヒープでの重さの見積もり（バイト。#1396）。名前ごとの `String` とその配列（1 文字 2 バイトとして数える）と、並びの中の場所の合計。
+     * 名前の数に比例する手間がかかる
+     */
+    val heapBytes: Long get() = segments.sumOf { NAME_BYTES + (it.length * 2L + 7) / 8 * 8 }
+
     /** 子の [name]。名前を確かめる（`/` や `..` は不可） */
     fun child(name: String): VfsPath {
         checkName(name)
@@ -67,6 +73,12 @@ internal class VfsPath private constructor(
 
         /** パス全体の長さの上限（UTF-8 のバイト数。Linux の PATH_MAX と同じ） */
         const val MAX_PATH_BYTES: Int = 4096
+
+        /** 名前 1 つの固定の分（`String` と配列のヘッダー、並びの中の場所）の見積もり（バイト） */
+        private const val NAME_BYTES: Long = 48
+
+        /** [heapBytes] の最大。1 文字の名前が並ぶときがいちばん重い（名前と `/` で 2 バイトにつき、[NAME_BYTES] と文字の 8 バイト） */
+        const val MAX_HEAP_BYTES: Long = MAX_PATH_BYTES / 2 * (NAME_BYTES + 8)
 
         /** 根 */
         val ROOT: VfsPath = VfsPath(emptyList())

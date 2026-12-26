@@ -11,17 +11,17 @@ class DisplayBufferJavaTest {
     @Test
     void textBufferFromJava() {
         TextBuffer b = new TextBuffer(4, 2);
-        int next = b.write(0, 0, "hi", TextBuffer.DEFAULT_FOREGROUND, TextBuffer.DEFAULT_BACKGROUND);
-        assertEquals(2, next);
-        b.set(3, 1, 'x', 0xFF0000, 0x000000);
-        b.fill(0, 1, 2, 1, TextBuffer.BLANK, 0, 0);
+        int written = b.write(0, 0, "hi", CellColor.DEFAULT, CellColor.indexed(1));
+        assertEquals(2, written);
+        b.set(3, 1, 'x', CellColor.rgb(0xFF0000), CellColor.DEFAULT);
+        b.fill(0, 1, 2, 1, TextBuffer.BLANK, CellColor.DEFAULT, CellColor.DEFAULT);
         b.copy(0, 0, 4, 1, 0, 1);
         b.clear();
-        b.clear(0xFFFFFF, 0x0000FF);
+        b.clear(CellColor.DEFAULT, CellColor.rgb(0x0000FF));
         b.resize(8, 3);
         assertEquals(8, b.getWidth());
         assertEquals(3, b.getHeight());
-        assertEquals(0x0000FF, b.getBackground(0, 0));
+        assertEquals(CellColor.rgb(0x0000FF), b.getBackground(0, 0));
         assertEquals(TextBuffer.BLANK, b.copyOf().getCodePoint(0, 0));
         b.setCursor(2, 1, true);
         assertEquals(2, b.getCursorX());

@@ -54,6 +54,26 @@ class RetainedCodeBudgetTest {
     }
 
     @Test
+    fun `断らない口は、上限を超えても数え、ほかのものは断られたままで、返せば戻る`() {
+        val budget = RetainedCodeBudget(limit = { 100 }, ownerLimit = { 50 })
+        val a = Any()
+        val owner = Any()
+        assertTrue(budget.tryAcquire(a, 100))
+        val b = Any()
+        val c = Any()
+        assertNull(budget.acquire(b, 40, owner, refusable = false))
+        assertNull(budget.acquire(c, 40, owner, refusable = false))
+        assertEquals(180L, budget.bytesNow)
+        assertEquals(80L, budget.bytesOf(owner))
+        assertEquals(0L, budget.refusalCount)
+        assertFalse(budget.tryAcquire(Any(), 1))
+        budget.release(b, owner)
+        budget.release(c, owner)
+        assertEquals(100L, budget.bytesNow)
+        assertEquals(0L, budget.bytesOf(owner))
+    }
+
+    @Test
     // 名前を短くしているのは、ラムダのクラスのファイル名が長すぎて書き込めなくなるのを避けるため。
     // 持ち主ごとの上限を超えるものは、ほかの持ち主が数えていても断る。使っているものをもう1つ使うだけなら断らない。
     // 何も使っていない持ち主は、大きいものも1つ使える。
