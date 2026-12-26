@@ -24,6 +24,8 @@ class WaitSetTest {
     private val objects = ObjectTable()
     private val registry = WaitRegistry()
 
+    private fun WaitSet.ready(): List<WaitKey> = readyKeys(objects) { _, _ -> false }
+
     private fun stream(): ByteStream = ByteStream(16).also { objects.add(it) }
 
     private fun readable(s: ByteStream) = WaitKey(s.id, WaitCondition.READABLE)
@@ -36,10 +38,10 @@ class WaitSetTest {
         val b = stream()
         val waiter = CountingWaiter()
         val ws = WaitSet.register(registry, objects, listOf(readable(a), readable(b)), waiter)
-        assertTrue(ws.readyKeys(objects).isEmpty())
+        assertTrue(ws.ready().isEmpty())
         b.write(byteArrayOf(1), 0, 1, registry)
         assertEquals(1, waiter.wakes)
-        assertEquals(listOf(readable(b)), ws.readyKeys(objects))
+        assertEquals(listOf(readable(b)), ws.ready())
         ws.unregister(registry)
         assertEquals(0, registry.size)
     }
@@ -48,7 +50,7 @@ class WaitSetTest {
     fun `最初からそろっていればすぐ返る`() {
         val a = stream()
         val ws = WaitSet.register(registry, objects, listOf(writable(a)), CountingWaiter())
-        assertEquals(listOf(writable(a)), ws.readyKeys(objects))
+        assertEquals(listOf(writable(a)), ws.ready())
     }
 
     @Test
@@ -72,7 +74,7 @@ class WaitSetTest {
         val ws = WaitSet.register(fresh, objects, saved, waiter)
         a.write(byteArrayOf(1), 0, 1, fresh)
         assertEquals(1, waiter.wakes)
-        assertEquals(saved, ws.readyKeys(objects))
+        assertEquals(saved, ws.ready())
     }
 
     @Test
@@ -82,9 +84,17 @@ class WaitSetTest {
         val ws = WaitSet.register(registry, objects, listOf(readable(a)), waiter)
         objects.release(a.id, registry)
         assertEquals(1, waiter.wakes)
-        assertEquals(listOf(readable(a)), ws.readyKeys(objects))
+        assertEquals(listOf(readable(a)), ws.ready())
         val missing = WaitSet.register(registry, objects, listOf(WaitKey(9999, WaitCondition.READABLE)), CountingWaiter())
-        assertEquals(1, missing.readyKeys(objects).size)
+        assertEquals(1, missing.ready().size)
+    }
+
+    @Test
+    fun `待っても断られるkeyは、そろっていなくてもそろった扱い`() {
+        val a = stream()
+        val b = stream()
+        val ws = WaitSet.register(registry, objects, listOf(readable(a), readable(b)), CountingWaiter())
+        assertEquals(listOf(readable(b)), ws.readyKeys(objects) { key, obj -> key.condition == WaitCondition.READABLE && obj === b })
     }
 
     @Test
@@ -101,13 +111,13 @@ class WaitSetTest {
         // p が読み切る
         a.read(ByteArray(2), 0, 2, registry)
         wp.unregister(registry)
-        assertTrue(wq.readyKeys(objects).isEmpty())
+        assertTrue(wq.ready().isEmpty())
         wq.rearm()
         assertFalse(q.woken)
         assertEquals(1, registry.size, "登録は残っている")
         a.write(byteArrayOf(3), 0, 1, registry)
         assertEquals(2, q.wakes)
-        assertEquals(listOf(readable(a)), wq.readyKeys(objects))
+        assertEquals(listOf(readable(a)), wq.ready())
     }
 
     @Test

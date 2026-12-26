@@ -1,11 +1,17 @@
 package kibi:process@0.1.0;
 
-/// プロセスの生成・待機・強制終了と作業ディレクトリ（#74。ADR 0074）。p1・p2・p3 で共通。
+/// プロセスの生成・待機・強制終了と作業ディレクトリ（#74。ADR 0074）、プロセスグループ（ADR 1276）。p1・p2・p3 で共通。
 /// p1 では、process のハンドルはカーネルの fd 番号。poll_oneoff の FD_READ で、終わるまで待てる。
+///
+/// どのプロセスも、ちょうど 1 つのグループに入る。グループの番号は、先頭のプロセスの pid（先頭が終わっても変わらない）。
+/// 刈り取られていないプロセス（ゾンビを含む）が 1 つでも入っている間、その番号は新しい pid に使わない。
+/// 端末は前景グループのもの（`kibi:io/tty`）。セッションはない。
 interface process {
     use kibi:kernel/types@0.1.0.{error-code};
 
-    /// シグナル（カーネルの KillSignal。ハンドラーはなく、効き方は「無視」か「止める」だけ）
+    /// シグナル（カーネルの KillSignal。ハンドラーはなく、効き方は「無視」か「止める」だけ）。
+    /// hangup から後は番号だけ取ってある。送る（process.kill・kill-pid・kill-group）と、相手によらず not-supported。
+    /// set-signal-ignored に渡しても not-supported
     enum signal {
         /// Ctrl+C
         interrupt,
@@ -15,6 +21,16 @@ interface process {
         terminate,
         /// 無視できない
         kill,
+        /// 端末が切れた（今は not-supported）
+        hangup,
+        /// 一時停止（今は not-supported）
+        stop,
+        /// 再開（今は not-supported）
+        continue,
+        /// プログラムが決める用途 1（今は not-supported）
+        user1,
+        /// プログラムが決める用途 2（今は not-supported）
+        user2,
     }
 
     /// 終わり方（カーネルの ExitStatus）
@@ -37,6 +53,8 @@ interface process {
         waiting,
         /// 終わったが、まだ刈り取られていない（ゾンビ）。終わり方を持つ
         finished(exit-status),
+        /// 一時停止している。番号だけ取ってあり、今は返らない
+        stopped,
     }
 
     /// 一覧に出すプロセス1つの情報（#452、ADR 0452）
@@ -48,6 +66,8 @@ interface process {
         /// argv の先頭から。個数は 16 まで、UTF-8 のバイト数の合計は 255 まで（仮の値。確定は #251）。
         /// 収まらない要素は UTF-8 の文字の境目で切って入れ、そこで止める（切って空になるなら入れない）。切ったことの印はない
         args: list<string>,
+        /// グループの番号
+        group: u32,
     }
 
     /// 子の fd に何を割り当てるか
@@ -64,7 +84,20 @@ interface process {
         source: fd-source,
     }
 
-    /// 子の作り方
+    /// 子を入れるグループ。どの失敗でも、子を作らない
+    variant spawn-group {
+        /// 親と同じグループ
+        inherit,
+        /// 子を先頭とする新しいグループ。前景は変えない
+        new-group,
+        /// 子を先頭とする新しいグループを作り、親の fd（TTY）の端末の前景にする。子が動き出す前に前景が移る。
+        /// 開いていない fd は bad-descriptor、TTY でなければ no-tty
+        new-foreground(u32),
+        /// この番号のグループ。刈り取られていないプロセス（ゾンビを含む）が 1 つも入っていなければ no-such-process
+        join(u32),
+    }
+
+    /// 子の作り方。欄はもう足さない。後から増える設定は、設定を足していく resource の関数で出す（ADR 1276）
     record spawn-options {
         /// argv（最初の要素がプログラムの名前）。空なら path の文字列1つ
         args: list<string>,
@@ -74,6 +107,8 @@ interface process {
         cwd: option<string>,
         /// fd 0/1/2 は書かなければ親から引き継ぐ。fd 3 以降は書いたものだけ（ADR 0045。preopen も明示して渡す）
         fds: list<fd-assign>,
+        /// 子を入れるグループ（ふつうは inherit）
+        group: spawn-group,
     }
 
     /// 子のプロセス。作った親がハンドルを閉じたら、子は親なしになる（終わっていれば刈り取られる）
@@ -90,13 +125,19 @@ interface process {
 
     /// pid を指定してシグナルを送る（kill コマンド用。ハンドルを持たない相手にも送れる）
     kill-pid: func(pid: u32, sig: signal) -> result<_, error-code>;
+    /// グループ group の全員に、1 回でまとめてシグナルを送る。全員が無視していても、ゾンビしかいなくても成功。
+    /// 0・2^31 以上・誰も入っていない番号は no-such-process。init は飛ばしてほかに送り、init しかいなければ not-permitted
+    kill-group: func(group: u32, sig: signal) -> result<_, error-code>;
+    /// 自分を先頭とする新しいグループに移り、その番号（自分の pid）を返す。もう先頭なら何も変えない。
+    /// 端末の前景は変えない（前景にするには `kibi:io/tty` の set-foreground）
+    new-group: func() -> u32;
     /// マシンの全プロセス（自分、終わって刈り取られていないもの・親なしのゾンビも含む）を pid の昇順で返す（ps 用。#452）。待たない
     list-processes: func() -> list<process-info>;
     /// 自分の pid
     self-pid: func() -> u32;
     /// 親の pid（親がなければ 0）
     parent-pid: func() -> u32;
-    /// 自分がシグナルを無視するか決める（子に引き継がない）。kill は invalid
+    /// 自分がシグナルを無視するか決める（子に引き継がない）。kill は invalid、番号だけ取ってあるシグナルは not-supported
     set-signal-ignored: func(sig: signal, ignored: bool) -> result<_, error-code>;
     /// カーネルの cwd
     get-cwd: func() -> string;

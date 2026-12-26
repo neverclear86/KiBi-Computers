@@ -56,6 +56,7 @@ import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.kernel.process.ProgramLoadBusyException
 import pro.ikili.kibicomputers.core.kernel.process.Shebang
+import pro.ikili.kibicomputers.core.kernel.process.SpawnGroup
 import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
 import pro.ikili.kibicomputers.core.kernel.sched.FairShareGroup
 import pro.ikili.kibicomputers.core.kernel.sched.ThreadHoldQuota
@@ -1770,7 +1771,7 @@ public class Machine private constructor(
                     val keys = process.wait.orEmpty()
                     if (keys.isNotEmpty()) registerRestoredWaitLocked(rt, keys)
                     if (wake || keys.isEmpty()) rt.restoreWake = true
-                    val ready = rt.waitSet?.readyKeys(kernel.objects).orEmpty()
+                    val ready = rt.waitSet?.let { kernel.readyKeys(it, rt.pid) }.orEmpty()
                     if (rt.restoreWake || ready.isNotEmpty()) scheduleThreadlessLocked(rt)
                 }
                 ProcessState.RUNNABLE -> {
@@ -1927,7 +1928,8 @@ public class Machine private constructor(
      * @throws IllegalArgumentException 燃料を計測しないモジュールで `allowUnmetered` が `false`、または親がない・終わっている
      * @throws FsException 引数・環境変数が正しくない（`INVAL`）・大きすぎる（`TOOBIG`）、作業ディレクトリがない（`NOENT`）・
      *   ディレクトリでない（`NOTDIR`）、渡す fd が開いていない・範囲外（`BADF`）、preopen（[StdioSource.Directory]）の
-     *   ディレクトリがない（`NOENT`）・ディレクトリでない（`NOTDIR`）
+     *   ディレクトリがない（`NOENT`）・ディレクトリでない（`NOTDIR`）、前景を渡す fd（[SpawnGroup.NewForeground]）が開いていない（`BADF`）・
+     *   TTY でない（`NOTTY`）、入るグループ（[SpawnGroup.Join]）に誰もいない（`SRCH`）
      * @throws ResourceLimitException プロセスの上限・ブロッキング型の上限を超えた
      * @throws IllegalStateException マシンが STOPPING・CRASHED、またはスケジューラが閉じている
      */
@@ -1987,6 +1989,8 @@ public class Machine private constructor(
             if (paths != null && (parent?.cwd ?: VfsPath.ROOT) != paths.base) fsError(Errno.AGAIN, "親の作業ディレクトリが変わった")
             val cwd = paths?.cwd ?: (parent?.cwd ?: VfsPath.ROOT)
             val fdEntries = resolveFdsLocked(options, parent, paths)
+            val foregroundTty = (options.group as? SpawnGroup.NewForeground)?.let { foregroundTtyLocked(parent, it.fd) }
+            checkJoinLocked(options.group)
             // 親に返すハンドルの空きは、表を変える前に確かめる（子を作ってから MFILE で断らない）
             val handlePlace = if (withHandle) place ?: FdPlacement(checkNotNull(parent), kernel.objects, wakeSink) else null
             handlePlace?.checkRoomLocked()
@@ -2010,8 +2014,15 @@ public class Machine private constructor(
             var enqueued = false
             try {
                 reapOrphanZombiesLocked()
+                // 入るグループの最後の者が、今刈り取った親のないゾンビだったかもしれない
+                checkJoinLocked(options.group)
                 val pid = kernel.processes.allocatePid()
-                val p = Process(pid, parentPid, kind, program.hash, !metered, ArrayList(options.args), LinkedHashMap(env), cwd)
+                val groupId = when (val g = options.group) {
+                    SpawnGroup.Inherit -> parent?.groupId ?: pid
+                    SpawnGroup.NewGroup, is SpawnGroup.NewForeground -> pid
+                    is SpawnGroup.Join -> g.group
+                }
+                val p = Process(pid, parentPid, kind, program.hash, !metered, ArrayList(options.args), LinkedHashMap(env), cwd, groupId)
                 kernel.processes.add(p)
                 process = p
                 spawnStage(SpawnStage.TABLE)
@@ -2059,7 +2070,11 @@ public class Machine private constructor(
             }
             // ここからは投げない処理だけ（巻き戻せないので）
             // 断った spawn（上限・MFILE など）は数えない（#931）
-            noteProcessProgramLocked(program, checkNotNull(process).pid, restored = false)
+            val spawned = checkNotNull(process)
+            noteProcessProgramLocked(program, spawned.pid, restored = false)
+            // 子はこのロックを放すまで動かないので、子の最初の set-mode・読みは前景の者として通る（#1277）
+            if (foregroundTty != null) kernel.setForeground(foregroundTty, spawned.groupId, wakeSink)
+            if (spawned.groupId == spawned.pid) kernel.wakeForegroundReaders(spawned.groupId, wakeSink)
             if (stateValue == MachineState.STOPPED) setStateLocked(MachineState.RUNNING, null)
             if (asInit) {
                 initStartTick = scheduler.now
@@ -2073,10 +2088,23 @@ public class Machine private constructor(
                 // 起動の途中に挿して、起動の手順が扱わなかったディスクをマウントする（#56）
                 scheduleAutoMount()
             }
-            return ProcessHandle(checkNotNull(process).pid, handleFd)
+            return ProcessHandle(spawned.pid, handleFd)
         } finally {
             lock.unlock()
         }
+    }
+
+    /** 親 [parent] の fd [fd] が指す TTY（[SpawnGroup.NewForeground]）。開いていない・親がなければ `BADF`、TTY でなければ `NOTTY` */
+    @Throws(FsException::class)
+    private fun foregroundTtyLocked(parent: Process?, fd: Int): Tty {
+        if (parent == null) fsError(Errno.BADF, "親のないプロセスは fd を指せない")
+        return FdTable(parent, kernel.objects, wakeSink).objectOf(fd) as? Tty ?: fsError(Errno.NOTTY, "fd $fd は TTY ではない")
+    }
+
+    /** [SpawnGroup.Join] の相手のグループに誰もいなければ `SRCH` */
+    @Throws(FsException::class)
+    private fun checkJoinLocked(group: SpawnGroup) {
+        if (group is SpawnGroup.Join && !kernel.processes.hasGroup(group.group)) fsError(Errno.SRCH, "グループ ${group.group} には誰もいない")
     }
 
     /**
@@ -2643,7 +2671,8 @@ public class Machine private constructor(
      * コンソールの TTY にキー入力 [bytes] を渡す（キーボードから）。どのスレッドから呼んでもよい。
      * TTY がモードに従って全部処理し（行編集、エコー、Ctrl+C）、受け付けたバイト数（あふれて捨てた分を除く。TTY の待ちの列に
      * 積んだ分は受け付けたものとして数える。#609）を返す。
-     * Ctrl+C などのシグナルは、カーネルロックの中で、起きた順に [ttySignalHandler] に渡す。
+     * Ctrl+C などのシグナルは、カーネルロックの中で、起きた順に [ttySignalHandler] に渡す。1 回の入力の中の同じシグナルは 1 回にまとめる
+     * （同じロックの中で 2 回送っても結果は同じで、貼り付けに並んだ Ctrl+C の数だけプロセス表を走査させない。#1277）。
      *
      * @param splittable 文字の境目で分けて入れてよい入力（貼り付けと文字の入力）。入りきらない分は TTY の待ちの列に積み、
      *   プロセスが読んで空いたら続きを入れる（#609）。キーのバイト列（エスケープシーケンス）や画面の応答は `false`（分けない）
@@ -2656,7 +2685,7 @@ public class Machine private constructor(
         val r = tty.input(bytes, offset, length, wakeSink, splittable)
         if (r.signals.isNotEmpty()) {
             val handler = ttySignalHandler
-            for (s in r.signals) handler.onSignal(this, s, tty.foregroundPid)
+            for (s in r.signals.distinct()) handler.onSignal(this, s, tty.foregroundGroup)
         }
         length - r.dropped
     }
@@ -4075,7 +4104,7 @@ public class Machine private constructor(
         kernel.events.sweep(kernel.objects)
         kernel.initPid = 0
         unmountAllLocked()
-        if (kernel.consoleTtyId != 0) consoleTtyLocked().foregroundPid = 0
+        if (kernel.consoleTtyId != 0) consoleTtyLocked().foregroundGroup = 0
         true
     }
 
@@ -4752,15 +4781,13 @@ public class Machine private constructor(
         /** 親のないゾンビを刈り取り始める、表の大きさの `maxProcesses` に対する倍率（仮の値。確定は #251） */
         private const val ORPHAN_ZOMBIE_TABLE_FACTOR: Int = 2
 
-        /** 既定の TTY のシグナルの受け口: 前のプロセスに送る（結果は捨てる） */
-        private val DEFAULT_TTY_SIGNAL_HANDLER = TtySignalHandler { machine, signal, foregroundPid ->
-            if (foregroundPid != 0) {
-                val kill = when (signal) {
-                    TtySignal.INTERRUPT -> KillSignal.INTERRUPT
-                    TtySignal.QUIT -> KillSignal.QUIT
-                }
-                machine.killLocked(foregroundPid, kill)
+        /** 既定の TTY のシグナルの受け口: 前景グループの全員に送る（結果は捨てる。空なら誰にも届かない） */
+        private val DEFAULT_TTY_SIGNAL_HANDLER = TtySignalHandler { machine, signal, foregroundGroup ->
+            val kill = when (signal) {
+                TtySignal.INTERRUPT -> KillSignal.INTERRUPT
+                TtySignal.QUIT -> KillSignal.QUIT
             }
+            machine.lifecycle.killGroupLocked(foregroundGroup, kill, payer = null)
         }
 
         /** 起動の始めに、前のスレッドを待つときの見直しの間隔 */
@@ -4904,8 +4931,8 @@ internal object MachineLimits {
  * カーネルロックの中で、キー入力を渡したスレッドから呼ばれる
  */
 internal fun interface TtySignalHandler {
-    /** [signal] が起きた。[foregroundPid] は TTY の前にいるプロセス（0 = なし。終わっていることもある） */
-    fun onSignal(machine: Machine, signal: TtySignal, foregroundPid: Int)
+    /** [signal] が起きた。[foregroundGroup] は TTY に入れてある前景グループの番号（0 = 空。もう誰もいないこともある） */
+    fun onSignal(machine: Machine, signal: TtySignal, foregroundGroup: Int)
 }
 
 /** メインスレッドで実行する処理（ワールド操作、デバイスの呼び出しなど）。[Machine.submitHostCall] に渡す */

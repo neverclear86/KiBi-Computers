@@ -3,12 +3,14 @@ package pro.ikili.kibicomputers.core.kernel.process
 import pro.ikili.kibicomputers.core.kernel.Machine
 import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
+import pro.ikili.kibicomputers.core.runtime.HostWork
 
 /**
  * プロセス1つの写し（`ProcessContext.listProcesses`。#452、ADR 0452）。カーネルロックの中で作り、外では変わらない。
  *
  * @property exit 終わり方（終わっていれば。[state] が終わりの状態のときだけ `null` でない）
  * @property args argv（[Process.args] と同じ不変のリスト。切り詰めは ABI に依らない層 `KibiProcess.list` が行う）
+ * @property groupId プロセスグループの番号（#1277）
  */
 internal data class ProcessListing(
     val pid: Int,
@@ -16,6 +18,7 @@ internal data class ProcessListing(
     val state: ProcessState,
     val exit: ExitStatus?,
     val args: List<String>,
+    val groupId: Int,
 )
 
 /**
@@ -80,6 +83,7 @@ internal class ProcessLifecycle(private val machine: Machine) {
             state = p.state,
             exit = if (p.state.isTerminal) objectOf(p)?.status ?: statusOf(p) else null,
             args = p.args,
+            groupId = p.groupId,
         )
     }
 
@@ -157,5 +161,49 @@ internal class ProcessLifecycle(private val machine: Machine) {
         val rt = machine.runtimes[pid] ?: return KillResult.NOT_FOUND
         machine.killRuntimeLocked(rt, signal)
         return KillResult.DELIVERED
+    }
+
+    // ---- プロセスグループ（#1277） ----
+
+    /**
+     * グループ [group] の全員に [signal] を送る（待たない。`kill-group` と、端末の Ctrl+C・Ctrl+\）。init は飛ばす。
+     *
+     * - 誰も入っていない番号は [KillResult.NOT_FOUND]、init しかいなければ [KillResult.NOT_PERMITTED]
+     * - 1 人でも止めれば [KillResult.DELIVERED]。全員が無視・ゾンビなら [KillResult.IGNORED]（どちらも成功）
+     *
+     * 呼び手は 1 回のカーネルロックで呼ぶ（途中で放すと、子の終わりで起きた親が次の子を起こす）。スレッドのない待機点型はその場で終わり、
+     * 子の刈り取りで表が変わるので、先に写した一覧へ送る。
+     *
+     * [payer] があれば、見る前に燃料を足す: 一覧を作る分（表の件数）と、止める 1 人ごとの後始末が表を全部見る分
+     * （[ProcessTable.childrenOf] と [ProcessTable.liveCount]）。端末からのシグナルはプレイヤーの操作なので、払う者はいない
+     */
+    fun killGroupLocked(group: Int, signal: KillSignal, payer: HostWork?): KillResult {
+        val table = kernel.processes
+        if (!table.hasGroup(group)) return KillResult.NOT_FOUND
+        val scan = table.size * ProcessTable.VISIT_FUEL
+        payer?.add(scan)
+        val members = table.membersOf(group)
+        if (members.all(machine::isInitLocked)) return KillResult.NOT_PERMITTED
+        val targets = members.filter { pid ->
+            val p = table[pid]
+            p != null && !p.state.isTerminal && !machine.isInitLocked(pid) && !(signal.ignorable && signal in p.ignoredSignals)
+        }
+        payer?.add(targets.size * SCANS_PER_KILL * scan)
+        for (pid in targets) killLocked(pid, signal)
+        return if (targets.isEmpty()) KillResult.IGNORED else KillResult.DELIVERED
+    }
+
+    /** [process] を、自分を先頭とする新しいグループに移す。もう先頭なら何も変えない。グループの番号を返す */
+    fun newGroupLocked(process: Process): Int {
+        if (process.groupId != process.pid) {
+            kernel.processes.changeGroup(process, process.pid)
+            kernel.wakeForegroundReaders(process.pid, machine.wakeSink)
+        }
+        return process.groupId
+    }
+
+    private companion object {
+        /** プロセス 1 つを止める後始末が、表を全部見る回数 */
+        const val SCANS_PER_KILL: Long = 2
     }
 }

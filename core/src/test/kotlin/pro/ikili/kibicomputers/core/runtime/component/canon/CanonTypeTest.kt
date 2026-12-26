@@ -47,10 +47,10 @@ class CanonTypeTest {
         assertEquals(P1Canonical.BATCH_RESULT_SIZE to P1Canonical.BATCH_RESULT_ALIGN, batch.size to batch.align)
 
         val exitStatus = variant(U32, Option(U8), null)
-        val processState = variant(null, null, null, exitStatus)
-        val processInfo = record(U32, U32, processState, ListOf(Str))
+        val processState = variant(null, null, null, exitStatus, null)
+        val processInfo = record(U32, U32, processState, ListOf(Str), U32)
         assertEquals(P1Canonical.PROCESS_INFO_SIZE to P1Canonical.PROCESS_INFO_ALIGN, processInfo.size to processInfo.align)
-        assertEquals(listOf(0, 4, 8, 20), processInfo.offsets.toList())
+        assertEquals(listOf(0, 4, 8, 20, 28), processInfo.offsets.toList())
         val status = Result(Option(exitStatus), errorCode)
         assertEquals(P1Canonical.STATUS_RESULT_SIZE to P1Canonical.STATUS_RESULT_ALIGN, status.size to status.align)
 

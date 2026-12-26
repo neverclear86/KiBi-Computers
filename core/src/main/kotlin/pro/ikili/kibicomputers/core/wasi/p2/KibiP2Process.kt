@@ -27,7 +27,7 @@ import pro.ikili.kibicomputers.core.wasi.p2.P2.body
  * `kibi:process/process`・`kibi:process/process-poll` の p2 の実装（#685。ADR 0685）。意味は p1 と同じ（[KibiProcess]）。
  *
  * - `spawn` の引数は、Canonical ABI が全引数を lift してから（align・範囲・UTF-8・判別子の誤りはそこでトラップ）この本体を呼ぶ（#616。ADR 0616）。
- *   本体の検査は、`request()` が path → args・env（個数と合計バイト数）→ cwd → fds（個数と `parent(n)`）の順に確かめ、その後に `KibiProcess.options`
+ *   本体の検査は、`request()` が path → args・env（個数と合計バイト数）→ cwd → fds（個数と `parent(n)`）→ group の順に確かめ、その後に `KibiProcess.options`
  *   （fd の範囲・fd の重複・args と env の NUL・env の名前の誤り。args・env の一部の検査はここなので fds より後）、最後に `handles` の個数。上限とコードは p1 と同じ。p2 のゲストが番号で知っている fd は 0/1/2 だけなので
  *   `fds` の `parent(n)` は n が 0..2 のときだけ（それ以外は `bad-descriptor`。process.wit の `fd-source.parent` のとおり）
  * - `spawn`・`spawn-with-handles` は待ちうる関数（[WasiP2Io.waiting]。#800）。待機点型では p1 の UNWIND と同じく巻き戻して読み込みを待ち、
@@ -57,8 +57,8 @@ internal object KibiP2Process {
             },
             "[method]process.kill" to body(HostCost.CALL) { ctx, a ->
                 KibiP2.result {
-                    val h = KibiP2.handle(ctx, a[0], LABEL)
                     val sig = KibiProcess.signalOf((a[1] as CanonValue.Case).index)
+                    val h = KibiP2.handle(ctx, a[0], LABEL)
                     KibiProcess.killError(ctx.killProcessHandle(h, sig))?.let { fsError(it, "シグナルを送れない") }
                     null
                 }
@@ -69,6 +69,13 @@ internal object KibiP2Process {
                     null
                 }
             },
+            "kill-group" to body(HostCost.CALL) { ctx, a ->
+                KibiP2.result {
+                    KibiProcess.killGroup(ctx, KibiP2.u32(a[0]), KibiProcess.signalOf((a[1] as CanonValue.Case).index))
+                    null
+                }
+            },
+            "new-group" to body(HostCost.CALL) { ctx, _ -> CanonValue.I32(ctx.newGroup()) },
             "list-processes" to body(HostCost.CALL) { ctx, _ -> CanonValue.Items(KibiProcess.list(ctx).map(::processInfo)) },
             "self-pid" to body(HostCost.CALL) { ctx, _ -> CanonValue.I32(ctx.pid) },
             "parent-pid" to body(HostCost.CALL) { ctx, _ -> CanonValue.I32(ctx.parentPid) },
@@ -155,7 +162,7 @@ internal object KibiP2Process {
      * `spawn` の引数を確かめ、`handles` を当てて、実行ファイルのパスと [SpawnOptions] にする。
      *
      * 引数はすべて lift 済み（Component Model の順。#616）なので、ここで確かめるのはホストの検査だけ。順は [request]（`path` → `args`・`env` の個数と合計 →
-     * `cwd` → `fds` の個数と `parent(n)`）→ [KibiProcess.options]（fd の範囲・重複、NUL、env の名前）→ `handles` の個数（`spawn-with-handles` だけ）。
+     * `cwd` → `fds` の個数と `parent(n)` → `group`）→ [KibiProcess.options]（fd の範囲・重複、NUL、env の名前）→ `handles` の個数（`spawn-with-handles` だけ）。
      * `handles` の個数は `KibiProcess.options` の後に確かめる
      */
     @Throws(FsException::class)
@@ -203,7 +210,8 @@ internal object KibiP2Process {
             if (parent != null && parent > STDERR) fsError(Errno.BADF, "p2 の fds の parent は 0..2（$parent）")
             KibiProcess.FdAssign(KibiP2.u32(fd), parent)
         }
-        return KibiProcess.Request(path, args, env, cwd, fds)
+        val group = (o[4] as CanonValue.Case).let { KibiProcess.groupOf(it.index, it.payload?.let(KibiP2::u32) ?: 0) }
+        return KibiProcess.Request(path, args, env, cwd, fds, group)
     }
 
     /** `handles` を [options] に当てる（`fds` の後。[used] は `fds` で書いた fd） */
@@ -278,6 +286,7 @@ internal object KibiP2Process {
                 CanonValue.I32(e.parentPid),
                 state,
                 CanonValue.Items(e.args.map { CanonValue.str(String(it, Charsets.UTF_8)) }),
+                CanonValue.I32(e.group),
             ),
         )
     }

@@ -219,6 +219,7 @@ class KernelStateRoundTripTest {
         val p = Process(
             3, 0, ProcessKind.BLOCKING, ModuleHash.of(byteArrayOf(1)), unmetered = true,
             args = listOf("prog", "-x"), env = linkedMapOf("PATH" to "/bin", "HOME" to "/home"), cwd = VfsPath.parse("/home/user"),
+            groupId = 2, // 先頭（pid 2）はもう表にいない
         )
         p.objectId = kernel.objects.add(ProcessObject(3).also { it.pendingChildExits = 2 })
         p.state = ProcessState.WAITING_EVENT
@@ -233,17 +234,17 @@ class KernelStateRoundTripTest {
 
     /** [parent] の終わった子 1 つと、親のないゾンビ 2 つ（終わった順は pid の順と逆） */
     private fun addZombies(kernel: KernelState, parent: Int) {
-        fun zombie(pid: Int, parentPid: Int, state: ProcessState, code: Int?, signal: KillSignal?, reason: ExitReason) {
-            val p = Process(pid, parentPid, ProcessKind.WAIT_POINT, ModuleHash.of(byteArrayOf(pid.toByte())), unmetered = false)
+        fun zombie(pid: Int, parentPid: Int, groupId: Int, state: ProcessState, code: Int?, signal: KillSignal?, reason: ExitReason) {
+            val p = Process(pid, parentPid, ProcessKind.WAIT_POINT, ModuleHash.of(byteArrayOf(pid.toByte())), unmetered = false, groupId = groupId)
             p.objectId = kernel.objects.add(ProcessObject(pid).also { it.status = ExitStatus(pid, reason, code ?: 0, signal) })
             p.state = state
             p.exitCode = code
             p.termSignal = signal
             kernel.processes.add(p)
         }
-        zombie(20, parent, ProcessState.EXITED, 3, null, ExitReason.EXITED)
-        zombie(21, 0, ProcessState.KILLED, null, KillSignal.TERMINATE, ExitReason.KILLED)
-        zombie(22, 0, ProcessState.CRASHED, null, null, ExitReason.CRASHED)
+        zombie(20, parent, parent, ProcessState.EXITED, 3, null, ExitReason.EXITED)
+        zombie(21, 0, 21, ProcessState.KILLED, null, KillSignal.TERMINATE, ExitReason.KILLED)
+        zombie(22, 0, 21, ProcessState.CRASHED, null, null, ExitReason.CRASHED)
         kernel.processes.addOrphanZombie(22)
         kernel.processes.addOrphanZombie(21)
     }
@@ -313,7 +314,7 @@ class KernelStateRoundTripTest {
         cooked.print("$ ".toByteArray())
         cooked.type("draft\u001b[A\u001b[1;")
         cooked.print("あ".toByteArray().copyOf(2))
-        cooked.foregroundPid = 3
+        cooked.foregroundGroup = 3
         cooked.resize(TtySize(132, 50))
         // 入力とエコーがあふれた、行編集をしない端末
         val raw = Tty(4096, 8)

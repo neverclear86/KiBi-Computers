@@ -63,7 +63,7 @@ import pro.ikili.kibicomputers.core.wasi.kibi.KibiTty
  * | [IO_TTY] | `set-mode` | `(fd, mode, ret_ptr: i32) -> ()` |
  * | [IO_TTY] | `get-size` | `(fd, ret_ptr: i32) -> ()` |
  * | [IO_TTY] | `get-foreground` | `(fd, ret_ptr: i32) -> ()` |
- * | [IO_TTY] | `set-foreground` | `(fd, pid, ret_ptr: i32) -> ()` |
+ * | [IO_TTY] | `set-foreground` | `(fd, group, ret_ptr: i32) -> ()` |
  * | [FS_MOUNTS] | `mount` | `(src_ptr, src_len, pt_ptr, pt_len, ro, ret_ptr: i32) -> ()`（#56） |
  * | [FS_MOUNTS] | `unmount` | `(pt_ptr, pt_len, ret_ptr: i32) -> ()` |
  * | [FS_MOUNTS] | `list-mounts` | `(ret_ptr: i32) -> ()`（`cabi_realloc` が要る。#453） |
@@ -354,13 +354,13 @@ internal object WasiP1Kibi {
         },
         Fn(IO_TTY, "get-foreground", WasmFunctionType.of(listOf(I32, I32), emptyList()), HostCost.CALL, false) { ctx, caller, a ->
             val memory = memoryOf(caller)
-            val pid = try {
+            val group = try {
                 KibiTty.foreground(ctx, a[0].u32())
             } catch (e: FsException) {
                 P1Canonical.lowerHandleResult(memory, a[1].i(), null, KibiErrors.code(e))
                 return@Fn NONE
             }
-            P1Canonical.lowerHandleResult(memory, a[1].i(), pid, 0)
+            P1Canonical.lowerHandleResult(memory, a[1].i(), group, 0)
             NONE
         },
         Fn(IO_TTY, "set-foreground", WasmFunctionType.of(listOf(I32, I32, I32), emptyList()), HostCost.CALL, false) { ctx, caller, a ->

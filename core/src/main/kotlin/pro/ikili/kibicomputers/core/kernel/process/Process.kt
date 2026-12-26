@@ -87,9 +87,17 @@ internal class Process(
     val env: Map<String, String> = emptyMap(),
     /** 作業ディレクトリ（VFS の絶対パス。#45） */
     cwd: VfsPath = VfsPath.ROOT,
+    /** プロセスグループの番号（先頭のプロセスの pid。既定は自分が先頭。#1277） */
+    groupId: Int = pid,
 ) {
     /** 親の pid（親なしは 0）。親が先に終わったら 0 に付け替える（#46） */
     var parentPid: Int = parentPid
+
+    /**
+     * プロセスグループの番号（#1277。`docs/design/kibi-abi.md`）。先頭が先に終わっても、親なしになっても変わらない。
+     * 表に入れた後に変えるのは [ProcessTable.changeGroup] だけ（人数の索引と合わせるため）
+     */
+    var groupId: Int = groupId
 
     /** このプロセスの `ProcessObject` のオブジェクトID（表に入れる前・テストで直接作ったものは 0。#46） */
     var objectId: Int = 0
@@ -145,7 +153,7 @@ internal class Process(
      * 不変のもの（`wait` のリスト、`asyncWait`、引数・環境変数）は共有する。元を変えても写しは変わらない
      */
     fun copyForSnapshot(): Process {
-        val copy = Process(pid, parentPid, kind, moduleHash, unmetered, args, env, cwd)
+        val copy = Process(pid, parentPid, kind, moduleHash, unmetered, args, env, cwd, groupId)
         copy.objectId = objectId
         copy.state = state
         copy.exitCode = exitCode

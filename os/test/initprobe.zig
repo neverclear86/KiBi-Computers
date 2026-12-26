@@ -40,15 +40,8 @@ pub fn main() u8 {
         }
     }
 
-    // init は子を作ってから前景にするので、標準入力が TTY なら前景になるまで少し（最大 1 秒）待つ
-    var fg = tty.getForeground(io.STDOUT) catch 0;
-    if (tty.isTty(io.STDIN)) {
-        var tries: u32 = 0;
-        while (fg != process.selfPid() and tries < 100) : (tries += 1) {
-            kibi.time.sleep(10_000_000) catch {};
-            fg = tty.getForeground(io.STDOUT) catch 0;
-        }
-    }
+    // init は、起こすのと同時に自分のグループを前景にする（#1277。待たなくても、もう前景）
+    const fg = tty.getForeground(io.STDOUT) catch 0;
 
     io.out(name);
     // 前景かは、標準出力（コンソール）の TTY で見る（後ろの子は標準入力を持たない）

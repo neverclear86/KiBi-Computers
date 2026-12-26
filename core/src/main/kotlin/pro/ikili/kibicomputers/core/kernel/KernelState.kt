@@ -6,7 +6,12 @@ import pro.ikili.kibicomputers.core.kernel.obj.ObjectTable
 import pro.ikili.kibicomputers.core.kernel.process.KernelStateView
 import pro.ikili.kibicomputers.core.kernel.process.ProcessTable
 import pro.ikili.kibicomputers.core.kernel.time.KernelClocks
+import pro.ikili.kibicomputers.core.kernel.tty.Tty
 import pro.ikili.kibicomputers.core.kernel.vfs.MountTable
+import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
+import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
+import pro.ikili.kibicomputers.core.kernel.wait.WaitSet
+import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
 
 /**
  * マシン（コンピューター1台）のカーネルの状態。保存の対象（書き出す形は #82）。
@@ -55,4 +60,41 @@ internal class KernelState(
      * タイマーそのものはオブジェクト表の `Timer`。乱数は環境（`EntropySource`）から取るだけで、状態を持たない（#69）
      */
     val clocks: KernelClocks = KernelClocks()
+
+    // ---- 端末は前景グループのもの（#1277。決まりは `docs/design/kibi-abi.md`） ----
+
+    /**
+     * プロセス [pid] が端末 [tty] から読む・モードを変えてよいか: 前景グループの者か、前景が空のとき。**この条件はここだけに書く。**
+     * 前景のグループに表にいる者（ゾンビを含む）がいなければ空とみなす（終わるたびに TTY を書き換えない）。
+     * 索引を引くだけで、表は走査しない（待たない `poll` を繰り返せるため）
+     */
+    fun mayUseTerminal(pid: Int, tty: Tty): Boolean {
+        val group = tty.foregroundGroup
+        return group == 0 || processes[pid]?.groupId == group || !processes.hasGroup(group)
+    }
+
+    /** 端末 [tty] の前景グループの番号（空なら 0。入れてあるグループに誰もいないときも 0） */
+    fun foregroundOf(tty: Tty): Int = tty.foregroundGroup.let { if (it != 0 && processes.hasGroup(it)) it else 0 }
+
+    /** 端末 [tty] の前景をグループ [group] にする（0 = 空にする）。変わったら、読み待ちを起こして判定し直させる */
+    fun setForeground(tty: Tty, group: Int, sink: WakeSink) {
+        if (tty.foregroundGroup == group) return
+        tty.foregroundGroup = group
+        // 空にするのは、読める者が増えるだけなので起こさない
+        if (group != 0) sink.wake(WaitKey(tty.id, WaitCondition.READABLE))
+    }
+
+    /** 空だったグループ [group] に人が入った。その番号が前もって前景に入れてあれば、前景が空でなくなるので、読み待ちを起こして判定し直させる */
+    fun wakeForegroundReaders(group: Int, sink: WakeSink) {
+        val tty = objects[consoleTtyId] as? Tty ?: return
+        if (tty.foregroundGroup == group) sink.wake(WaitKey(tty.id, WaitCondition.READABLE))
+    }
+
+    /**
+     * プロセス [pid] の待ち [ws] の、そろっている key。前景を外れて端末を読めなくなったものも、そろったとする（続く読みが `IO` で返る）。
+     * 状態で見るので、登録の直前に前景が変わっても、保存から戻した待ちでも取りこぼさない
+     */
+    fun readyKeys(ws: WaitSet, pid: Int): List<WaitKey> = ws.readyKeys(objects) { key, obj ->
+        key.condition == WaitCondition.READABLE && obj is Tty && !mayUseTerminal(pid, obj)
+    }
 }

@@ -227,7 +227,7 @@ class KibiWitTableTest {
         val wit = derived()
         val expected = setOf(
             "[static]process.spawn", "[method]process.pid", "[method]process.status", "[method]process.kill", "[resource-drop]process",
-            "kill-pid", "list-processes", "self-pid", "parent-pid", "set-signal-ignored", "get-cwd", "set-cwd",
+            "kill-pid", "kill-group", "new-group", "list-processes", "self-pid", "parent-pid", "set-signal-ignored", "get-cwd", "set-cwd",
         ).map { WasiP1Kibi.PROCESS to it }.toSet()
         assertEquals(expected, wit.filter { it.first == WasiP1Kibi.PROCESS }.toSet())
         for (fn in expected) assertTrue(fn in WasiP1Kibi.functions, "$fn を p1 に出していない")

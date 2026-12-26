@@ -1,6 +1,6 @@
 ---
 title: kibi:io
-description: Duplicating file descriptors (dup, dup2), pipes, and the TTY mode, size, and foreground process.
+description: Duplicating file descriptors (dup, dup2), pipes, and the TTY mode, size, and foreground group.
 ---
 
 `kibi:io@0.1.0` holds fd operations that WASI p1 lacks. `fd` and `pipe` are for p1 only; p2 uses `pipe-streams`, and p3 is planned to use another (provisional) interface. `tty` is planned to have the same shape in p1, p2, and p3.
@@ -70,7 +70,7 @@ interface tty {
     set-mode: func(fd: u32, mode: mode) -> result<_, error-code>;
     get-size: func(fd: u32) -> result<size, error-code>;
     get-foreground: func(fd: u32) -> result<u32, error-code>;
-    set-foreground: func(fd: u32, pid: u32) -> result<_, error-code>;
+    set-foreground: func(fd: u32, group: u32) -> result<_, error-code>;
 }
 ```
 
@@ -78,7 +78,11 @@ interface tty {
 - The `mode` bits act independently. All on (0x1f) is the default, cooked; all off (0) is raw (like `cfmakeraw`). `set-mode` ignores undefined high bits
 - Leaving `canonical` turns the line being edited into input that can be read as is
 - `get-size` returns the size and the generation as a pair from the same moment. When the screen size changes, a `tty-resize` event arrives ([kibi:kernel](./kibi-kernel.md#event-kinds)). Missed changes show up in the generation
-- If `pid` of `set-foreground` is 2^31 or more, `invalid`, checked before the fd. Whether the process is alive is not checked. Any process can change it
+- The terminal belongs to the foreground [process group](./kibi-process.md#process-groups). Ctrl+C and Ctrl+\ reach everyone in the foreground group
+- Only a member of the foreground group can read from the terminal or call `set-mode`, unless the foreground is empty. For others, reading returns `io` (`FD_READ` in `poll_oneoff` also gives an error event), and `set-mode` returns `not-permitted` after the fd checks. If you leave the foreground while waiting to read, that read ends with `io`. Buffered input is not consumed
+- Anyone can write output and call `get-mode`, `get-size`, `get-foreground`, and `set-foreground`
+- `get-foreground` returns the foreground group's number (0 means empty). When no unreaped process (including zombies) is left in the foreground group, the foreground counts as empty and 0 is returned
+- `group` of `set-foreground` empties the foreground if it is 0. If it is 2^31 or more, `invalid`, checked before the fd. Whether anyone is in that group is not checked
 
 ## p1 imports
 
@@ -109,7 +113,7 @@ Module: `kibi:io/tty@0.1.0`
 | `set-mode` | `(fd: i32, mode: i32, ret_ptr: i32) -> ()` | — | — |
 | `get-size` | `(fd: i32, ret_ptr: i32) -> ()` | — | — |
 | `get-foreground` | `(fd: i32, ret_ptr: i32) -> ()` | — | — |
-| `set-foreground` | `(fd: i32, pid: i32, ret_ptr: i32) -> ()` | — | — |
+| `set-foreground` | `(fd: i32, group: i32, ret_ptr: i32) -> ()` | — | — |
 <!-- /check -->
 
 ## Memory layout

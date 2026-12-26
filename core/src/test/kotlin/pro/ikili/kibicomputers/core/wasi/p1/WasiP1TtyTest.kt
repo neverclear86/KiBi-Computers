@@ -22,7 +22,12 @@ import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
 import pro.ikili.kibicomputers.core.kernel.rt
+import pro.ikili.kibicomputers.core.kernel.Gate
+import pro.ikili.kibicomputers.core.kernel.emptyModule
+import pro.ikili.kibicomputers.core.kernel.gated
+import pro.ikili.kibicomputers.core.kernel.spawnTest
 import pro.ikili.kibicomputers.core.kernel.stateOf
+import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.tty.TtySignal
 import pro.ikili.kibicomputers.core.kernel.withLockValue
 import java.time.Duration
@@ -151,6 +156,30 @@ class WasiP1TtyTest {
         assertLine("got 2 61 0a", finish())
     }
 
+    /** 端末を待つ間に、前景をほかのグループに移す */
+    private fun Run.loseForeground() {
+        val other = m.spawnTest(h.program(emptyModule()), gated(Gate(m), kind = ProcessKind.WAIT_POINT))
+        m.lock.withLockValue { m.kernel.setForeground(m.consoleTtyLocked(), pid, m.wakeSink) }
+        awaitWaiting()
+        m.lock.withLockValue { m.kernel.setForeground(m.consoleTtyLocked(), other, m.wakeSink) }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Mode::class)
+    fun `待っている間に前景を失うと、poll_oneoffはioのエラーのイベント、fd_readはio、set-modeはnot-permitted`(mode: Mode) {
+        run(mode, "denied") {
+            loseForeground()
+            val out = finish()
+            assertLine("poll 0 1 error ${Errno.IO.code}", out)
+            assertLine("read -1 errno ${Errno.IO.code}", out)
+            assertLine("set-mode ${-Errno.PERM.code} mode 31", out)
+        }
+        run(mode, "denied-read") {
+            loseForeground()
+            assertLine("read -1 errno ${Errno.IO.code}", finish())
+        }
+    }
+
     @ParameterizedTest
     @EnumSource(Mode::class)
     fun `値の読み出しと設定`(mode: Mode) = run(mode, "values", setup = { it.resizeConsole(100, 30) }) {
@@ -160,14 +189,16 @@ class WasiP1TtyTest {
         assertLine("set 0 29 29", out)
         assertLine("restore 0 31", out)
         assertLine("size 100 30 1 1", out)
-        assertLine("fg 0 0 5", out)
-        assertLine("fg max 0 2147483647", out)
+        // 誰もいないグループを入れた前景は、空（0）とみなす
+        assertLine("fg 0 0 0", out)
+        assertLine("fg max 0 0", out)
+        assertLine("fg self 0 1", out)
         assertLine("fg none 0 0", out)
     }
 
     @ParameterizedTest
     @EnumSource(Mode::class)
-    fun `不正なfdはbad-descriptor、TTYでないfdはno-tty、2の31乗以上のpidはinvalid、modeの上位ビットは読まない`(mode: Mode) = run(mode, "errors") {
+    fun `不正なfdはbad-descriptor、TTYでないfdはno-tty、2の31乗以上のグループはinvalid、modeの上位ビットは読まない`(mode: Mode) = run(mode, "errors") {
         val out = finish()
         // bad-descriptor は -8、invalid は -28、no-tty は -59（-1 - 判別子）
         assertLine("badf -8 -8 -8 -8 -8", out)

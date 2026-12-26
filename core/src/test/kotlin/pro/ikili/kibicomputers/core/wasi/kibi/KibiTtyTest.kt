@@ -114,20 +114,24 @@ class KibiTtyTest {
     @Test
     fun `set-foregroundは0と正の値を受け、2の31乗以上はinvalid`() = inProcess { ctx, _ ->
         assertEquals(0, KibiTty.foreground(ctx, 0))
-        KibiTty.setForeground(ctx, 0, 5)
-        assertEquals(5, KibiTty.foreground(ctx, 1))
-        KibiTty.setForeground(ctx, 2, Int.MAX_VALUE.toLong())
-        assertEquals(Int.MAX_VALUE, KibiTty.foreground(ctx, 0))
-        for (pid in listOf(0x8000_0000L, 0xffff_ffffL)) assertErrno(Errno.INVAL) { KibiTty.setForeground(ctx, 0, pid) }
-        // pid を先に確かめる
+        KibiTty.setForeground(ctx, 2, ctx.pid.toLong())
+        assertEquals(ctx.pid, KibiTty.foreground(ctx, 1))
+        // 誰もいないグループも入れられるが、前景は空とみなす
+        for (group in listOf(5L, Int.MAX_VALUE.toLong())) {
+            KibiTty.setForeground(ctx, 0, group)
+            assertEquals(0, KibiTty.foreground(ctx, 1))
+        }
+        KibiTty.setForeground(ctx, 0, ctx.pid.toLong())
+        for (group in listOf(0x8000_0000L, 0xffff_ffffL)) assertErrno(Errno.INVAL) { KibiTty.setForeground(ctx, 0, group) }
+        // グループの番号を先に確かめる
         assertErrno(Errno.INVAL) { KibiTty.setForeground(ctx, 200, 0x8000_0000L) }
-        assertEquals(Int.MAX_VALUE, KibiTty.foreground(ctx, 0))
+        assertEquals(ctx.pid, KibiTty.foreground(ctx, 0))
         KibiTty.setForeground(ctx, 0, 0)
         assertEquals(0, KibiTty.foreground(ctx, 0))
     }
 
     @Test
-    fun `Ctrl+Cはset-foregroundで決めたpidに届く`() {
+    fun `Ctrl+Cの受け口は、set-foregroundで決めたグループの番号を受ける`() {
         val received = CopyOnWriteArrayList<Pair<TtySignal, Int>>()
         inProcess(setup = { m -> m.ttySignalHandler = TtySignalHandler { _, s, fg -> received += s to fg } }) { ctx, m ->
             KibiTty.setForeground(ctx, 0, 42)

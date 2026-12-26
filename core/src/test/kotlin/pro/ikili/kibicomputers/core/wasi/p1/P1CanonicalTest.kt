@@ -582,10 +582,10 @@ class P1CanonicalTest {
     // ---- list<process-info>（#452、ADR 0452） ----
 
     private fun entry(pid: Int, parent: Int, state: KibiProcess.ListState, exit: ExitStatus?, vararg args: String) =
-        KibiProcess.Entry(pid, parent, state, exit, args.map { it.toByteArray(Charsets.UTF_8) })
+        KibiProcess.Entry(pid, parent, state, exit, args.map { it.toByteArray(Charsets.UTF_8) }, group = pid + 100)
 
     @Test
-    fun `list_process-infoは28バイトの要素を配置どおりに書き、詰め物を0にする`() {
+    fun `list_process-infoは32バイトの要素を配置どおりに書き、詰め物を0にする`() {
         val m = FakeMemory(1)
         // 前の中身を残さないことを確かめるため、場所を取る範囲を 0x55 で埋めておく
         m.write(0x8000, ByteArray(0x200) { 0x55 })
@@ -620,12 +620,14 @@ class P1CanonicalTest {
             return (0 until m.readI32(at + 24)).map { j -> String(m.read(m.readI32(p + j * 8), m.readI32(p + j * 8 + 4)), Charsets.UTF_8) }
         }
         assertEquals(listOf("kp", "ps"), args(0))
+        // group
+        assertEquals(entries.map { it.group }, entries.indices.map { m.readI32(listPtr + it * P1Canonical.PROCESS_INFO_SIZE + 28) })
         assertEquals(emptyList<String>(), args(1))
         assertEquals(listOf(""), args(2))
         // cabi_realloc の順: 外側の配列 → 要素ごとに args の配列 → 各文字列（0 件・0 バイトでも呼ぶ）
         assertEquals(
             listOf(
-                4 to 28 * 7,
+                4 to 32 * 7,
                 4 to 16, 1 to 2, 1 to 2,
                 4 to 0,
                 4 to 8, 1 to 0,

@@ -347,7 +347,7 @@ internal object WasiP2Io {
                 e.allowance = P2.FILE_WRITE_ALLOWANCE
                 return@withKernelLock CheckWrite.Allowed(e.allowance)
             }
-            when (val r = FdIo.pollEntryLocked(ctx.kernel, ctx.vfs, handle, WaitCondition.WRITABLE)) {
+            when (val r = FdIo.pollEntryLocked(ctx.kernel, ctx.vfs, ctx.pid, handle, WaitCondition.WRITABLE)) {
                 is FdReadiness.Ready -> if (r.hangup) {
                     e.closed = true
                     CheckWrite.Closed
@@ -516,7 +516,7 @@ internal object WasiP2Io {
                             ready += i
                             continue
                         }
-                        when (val r = FdIo.pollEntryLocked(ctx.kernel, ctx.vfs, handle, p.condition)) {
+                        when (val r = FdIo.pollEntryLocked(ctx.kernel, ctx.vfs, ctx.pid, handle, p.condition)) {
                             is FdReadiness.Ready, is FdReadiness.Error -> ready += i
                             is FdReadiness.Pending -> keys += r.key
                         }

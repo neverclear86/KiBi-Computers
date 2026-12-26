@@ -122,12 +122,12 @@ void kibi_io_tty_set_mode(uint32_t fd, int32_t mode, kibi_result_unit_t *ret);
 __attribute__((import_module("kibi:io/tty@0.1.0"), import_name("get-size")))
 void kibi_io_tty_get_size(uint32_t fd, kibi_result_tty_size_t *ret);
 
-// kibi:io/tty.get-foreground(fd: u32) -> result<u32, error-code>（0 = なし）
+// kibi:io/tty.get-foreground(fd: u32) -> result<u32, error-code>（前景グループの番号。0 = 空）
 __attribute__((import_module("kibi:io/tty@0.1.0"), import_name("get-foreground")))
 void kibi_io_tty_get_foreground(uint32_t fd, kibi_result_u32_t *ret);
 
-// kibi:io/tty.set-foreground(fd: u32, pid: u32) -> result<_, error-code>（0 = なし。2^31 以上は invalid）
+// kibi:io/tty.set-foreground(fd: u32, group: u32) -> result<_, error-code>（0 = 空にする。2^31 以上は invalid）
 __attribute__((import_module("kibi:io/tty@0.1.0"), import_name("set-foreground")))
-void kibi_io_tty_set_foreground(uint32_t fd, uint32_t pid, kibi_result_unit_t *ret);
+void kibi_io_tty_set_foreground(uint32_t fd, uint32_t group, kibi_result_unit_t *ret);
 
 #endif

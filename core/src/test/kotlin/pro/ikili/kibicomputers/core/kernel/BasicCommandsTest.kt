@@ -15,6 +15,7 @@ import pro.ikili.kibicomputers.core.access.AccessRules
 import pro.ikili.kibicomputers.core.access.AccessView
 import pro.ikili.kibicomputers.core.access.PlayerAccess
 import pro.ikili.kibicomputers.core.access.PlayerRef
+import pro.ikili.kibicomputers.core.kernel.ShellFixture.foregroundProcesses
 import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
@@ -1490,11 +1491,9 @@ class BasicCommandsTest {
             step({ "プロンプトが出ない: ${host.text()}" }) { host.text().endsWith("$ ") }
             var seen = host.text().length
             m.offerConsoleInput("seq 3 | xargs sleep 100\n".toByteArray())
-            // #492: Ctrl+C は sleep が前景になってから1回だけ送る。プロンプトでの Ctrl+C も $? を 130 にするので、
+            // #492: Ctrl+C は sleep が前景グループに入ってから1回だけ送る。プロンプトでの Ctrl+C も $? を 130 にするので、
             // 余分に送ると status 130 の検査が退行を捕まえられない
-            fun foreground() = m.lock.withLockValue { m.consoleTtyLocked().foregroundPid }
-            fun sleepPid() = live().firstOrNull { it.second.firstOrNull() == "sleep" }?.first
-            step({ "sleep が前景にならない: ${live()} / ${foreground()}" }) { sleepPid().let { it != null && it == foreground() } }
+            step({ "sleep が前景にならない: ${live()} / ${m.foregroundProcesses().map { it.pid }}" }) { m.foregroundProcesses().any { it.args.first() == "sleep" } }
             m.offerConsoleInput(byteArrayOf(3))
             step({ "プロンプトに戻らない: ${host.text()}" }) { host.text().let { it.length > seen && it.endsWith("$ ") } }
             // xargs だけでなく、走っていた sleep も止まる
