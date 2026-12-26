@@ -14,6 +14,7 @@ import net.minecraft.network.chat.Style
 import net.minecraft.resources.ResourceLocation
 import net.minecraft.util.FormattedCharSequence
 import net.minecraft.world.phys.Vec3
+import net.neoforged.neoforge.network.PacketDistributor
 import org.joml.Matrix4f
 import pro.ikili.kibicomputers.core.KiBiComputers
 import pro.ikili.kibicomputers.core.display.Palette
@@ -24,6 +25,7 @@ import pro.ikili.kibicomputers.core.display.ScreenLayout
 import pro.ikili.kibicomputers.core.display.TextBuffer
 import pro.ikili.kibicomputers.neoforge.display.ScreenBlock
 import pro.ikili.kibicomputers.neoforge.display.ScreenBlockEntity
+import pro.ikili.kibicomputers.neoforge.display.ScreenResyncPayload
 
 /**
  * 画面ブロックの正面に、画面バッファの中身を描く（#139）。
@@ -51,6 +53,7 @@ class ScreenRenderer(context: BlockEntityRendererProvider.Context) : BlockEntity
         val camera = Minecraft.getInstance().gameRenderer.mainCamera.position
         val detail = ScreenDetail.forDistance(Vec3.atCenterOf(be.blockPos).distanceToSqr(camera))
         if (detail == ScreenDetail.NONE) return
+        requestKeyframeIfMissing(be)
         val text = be.text
         val palette = be.display.palette
         val layout = ScreenLayout.fit(text.width, text.height)
@@ -144,6 +147,14 @@ class ScreenRenderer(context: BlockEntityRendererProvider.Context) : BlockEntity
         /** 画面に使うフォント（`assets/kibicomputers/font/terminal.json`）。入力 GUI（[KeyboardInputScreen]）も使う。 */
         val FONT: ResourceLocation = ResourceLocation.fromNamespaceAndPath(KiBiComputers.MOD_ID, "terminal")
         val STYLE: Style = Style.EMPTY.withFont(FONT)
+
+        /** 画面を描こうとするたびに呼ぶ。サーバーから中身が届いていない画面は、送り直しをお願いする（#1300）。 */
+        fun requestKeyframeIfMissing(be: ScreenBlockEntity) {
+            if (!be.takeResyncRequestOnDraw()) return
+            val connection = Minecraft.getInstance().connection ?: return
+            val payload = ScreenResyncPayload(be.blockPos)
+            if (connection.hasChannel(payload)) PacketDistributor.sendToServer(payload)
+        }
 
         private const val OPAQUE = 0xFF000000.toInt()
 

@@ -224,19 +224,72 @@ class ScreenSyncTest {
 
     @Test
     fun `malformed data throws and drops pending fragments`() {
-        val client = Client(10, 3)
-        assertThrows<IllegalArgumentException> { client.receiver.receive(byteArrayOf(), client.screen) }
-        assertThrows<IllegalArgumentException> { client.receiver.receive(byteArrayOf(1, 9), client.screen) }
-        assertThrows<IllegalArgumentException> {
-            client.receiver.receive(byteArrayOf(1, 0, SyncOps.TEXT_SET.toByte(), 1), client.screen)
+        // 描画命令はキーフレームを受けた画面にだけ当てるので、壊れたデータのたびに作り直す
+        val keyframe = ScreenSyncSender(TextBuffer(10, 3)).flush(false, true).forNewWatchers
+        fun assertMalformed(vararg bytes: Byte) {
+            val client = Client(10, 3)
+            client.receive(keyframe)
+            assertThrows<IllegalArgumentException> { client.receiver.receive(bytes, client.screen) }
         }
+        assertMalformed()
+        assertMalformed(1, 9)
+        assertMalformed(1, 0, SyncOps.TEXT_SET.toByte(), 1)
         // ピクセルのない画面にピクセルの命令
-        assertThrows<IllegalArgumentException> {
-            client.receiver.receive(byteArrayOf(1, 0, SyncOps.PIXEL_CLEAR.toByte(), 0, 0, 0), client.screen)
+        assertMalformed(1, 0, SyncOps.PIXEL_CLEAR.toByte(), 0, 0, 0)
+        assertMalformed(1, 1, 100, 100)
+    }
+
+    @Test
+    fun `commands before a keyframe are dropped and ask for a resync once`() {
+        val server = Screen(10, 3)
+        val sender = ScreenSyncSender(server.text)
+        sender.flush(false, true)
+        fun commands(line: String): List<ByteArray> {
+            server.text.write(0, 0, line, CellColor.rgb(0xFFFFFF), CellColor.DEFAULT)
+            return sender.flush(hasWatchers = true, hasNewWatchers = false).forWatchers
         }
-        assertThrows<IllegalArgumentException> {
-            client.receiver.receive(byteArrayOf(1, 1, 100, 100), client.screen)
-        }
+        // 作り直されて空になった画面
+        val client = Client(10, 3)
+        assertFalse(client.receiver.takeResyncRequest())
+        client.receive(commands("one"))
+        assertEquals(0, client.messages)
+        assertEquals(TextBuffer.BLANK, client.screen.text.getCodePoint(0, 0))
+        assertTrue(client.receiver.takeResyncRequest())
+        client.receive(commands("two"))
+        assertFalse(client.receiver.takeResyncRequest(), "asked already")
+        assertFalse(client.receiver.takeResyncRequestOnDraw(0))
+        assertFalse(client.receiver.takeResyncRequestOnDraw(1000), "asked already")
+
+        // キーフレームが届いたら、その後の命令は当てる
+        client.receive(sender.flush(false, true).forNewWatchers)
+        client.receive(commands("three"))
+        assertSame(server, client)
+
+        // 壊れたデータの後は、次のキーフレームまで命令を捨てる（送り直しは呼んだ側が頼むので、ここでは頼まない）
+        assertThrows<IllegalArgumentException> { client.receiver.receive(byteArrayOf(1, 9), client.screen) }
+        val before = client.messages
+        client.receive(commands("four"))
+        assertEquals(before, client.messages)
+        assertFalse(client.receiver.takeResyncRequest())
+    }
+
+    @Test
+    fun `a drawn screen without a keyframe asks for a resync once`() {
+        val client = Client(10, 3)
+        val wait = ScreenSyncReceiver.KEYFRAME_WAIT_TICKS.toLong()
+        assertFalse(client.receiver.takeResyncRequestOnDraw(100))
+        assertFalse(client.receiver.takeResyncRequestOnDraw(100 + wait - 1))
+        // クライアントの時計が戻ったら、数え直す
+        assertFalse(client.receiver.takeResyncRequestOnDraw(90))
+        assertFalse(client.receiver.takeResyncRequestOnDraw(90 + wait - 1))
+        assertTrue(client.receiver.takeResyncRequestOnDraw(90 + wait))
+        assertFalse(client.receiver.takeResyncRequestOnDraw(90 + wait * 3))
+
+        val server = TextBuffer(10, 3)
+        val received = Client(10, 3)
+        received.receive(ScreenSyncSender(server).flush(false, true).forNewWatchers)
+        assertFalse(received.receiver.takeResyncRequestOnDraw(0))
+        assertFalse(received.receiver.takeResyncRequestOnDraw(wait * 3), "the screen has a keyframe")
     }
 
     @Test
