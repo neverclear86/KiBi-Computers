@@ -17,7 +17,11 @@ import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelInjector
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
-import run.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.asm.ClassTooLargeException
+import pro.ikili.kibicomputers.engine.asm.MethodTooLargeException
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.WasmEngineException
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ExternalType
 
 /** ランタイムコンパイラで動かす（#37。ADR 0029 の B） */
 class EndiveCompilerTest {
@@ -359,7 +363,7 @@ class EndiveCompilerTest {
         }
         val injected = FuelInjector.inject(original)
         val parsed = Parser.parse(injected.bytes)
-        val imported = parsed.importSection().count(run.endive.wasm.types.ExternalType.FUNCTION)
+        val imported = parsed.importSection().count(ExternalType.FUNCTION)
         assertTrue(imported > 0, "燃料の計測コードの挿入が関数の import を足していない")
         // 時計は止めておく（時間の上限に掛からないように）
         val module = EndiveRuntime(true) { 0L }.load(injected.bytes)
@@ -466,7 +470,7 @@ class EndiveCompilerTest {
         assertEquals(null, EndiveRuntime.tooLargeFunction(tooLarge("func_3x"), defined))
         assertEquals(null, EndiveRuntime.tooLargeFunction(IllegalStateException("func_3"), defined))
         // 包まれていてもたどる
-        assertEquals(4, EndiveRuntime.tooLargeFunction(RuntimeException(RuntimeException(org.objectweb.asm.MethodTooLargeException("C", "func_4", "()I", 70000))), defined))
+        assertEquals(4, EndiveRuntime.tooLargeFunction(RuntimeException(RuntimeException(MethodTooLargeException("C", "func_4", "()I", 70000))), defined))
     }
 
     @Test
@@ -817,12 +821,12 @@ class EndiveCompilerTest {
             emptySet(), true, 0..9, { listOf(3, 4, 5) }, clock = { 0L }, compileCost = { costCalls++; 1L },
         ) {
             calls++
-            throw run.endive.wasm.WasmEngineException("too large", org.objectweb.asm.ClassTooLargeException("Machine", 70_000))
+            throw WasmEngineException("too large", ClassTooLargeException("Machine", 70_000))
         }
         assertEquals(null, result)
         assertEquals(1, calls)
         assertEquals(0, costCalls)
-        assertTrue(EndiveRuntime.classTooLarge(org.objectweb.asm.ClassTooLargeException("Machine", 70_000)))
+        assertTrue(EndiveRuntime.classTooLarge(ClassTooLargeException("Machine", 70_000)))
         assertFalse(EndiveRuntime.classTooLarge(tooLarge("func_3")))
     }
 
@@ -870,7 +874,7 @@ class EndiveCompilerTest {
 
     /** Endive の FAIL の分岐と同じ形（ASM の例外を原因に持つ） */
     private fun tooLarge(method: String): RuntimeException =
-        run.endive.wasm.WasmEngineException("too large", org.objectweb.asm.MethodTooLargeException("Machine", method, "()I", 70_000))
+        WasmEngineException("too large", MethodTooLargeException("Machine", method, "()I", 70_000))
 
     /** export された関数の番号（import を含めた番号） */
     private fun exportIndex(bytes: ByteArray, name: String): Int {

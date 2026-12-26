@@ -20,6 +20,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmValueType
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelInjector
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
 
 /** 読み込み時の待機点への変換（#329）と、変換したモジュールを Endive で動かす境界 */
 class AsyncifyTest {
@@ -330,7 +331,7 @@ class AsyncifyTest {
         val r = Asyncify.transform(b.build(), setOf("w.wait"))
         assertEquals(1, r.instrumented)
         // 状態のグローバルは、import した1つと定義した1つの後（番号 2）
-        val parsed = run.endive.wasm.Parser.parse(r.bytes).exportSection()
+        val parsed = Parser.parse(r.bytes).exportSection()
         val state = (0 until parsed.exportCount()).map(parsed::getExport).single { it.name() == WasmAsync.STATE_EXPORT }
         assertEquals(2, state.index())
         // 検証が通る（変換したコードのグローバルの型も合っている）
@@ -417,7 +418,7 @@ class AsyncifyTest {
                 val r = Asyncify.transform(typedRefModule(where, import, callWait = false), setOf("w.wait"))
                 assertEquals(0, r.instrumented, where)
                 assertEquals(r.codeBefore, r.codeAfter, where)
-                run.endive.wasm.Parser.parse(r.bytes)
+                Parser.parse(r.bytes)
             }
             // 止まりうる関数がある: 型の番号の参照も型を追える（#1059。前は断った）。出力は検証に通り、読み込める
             val r = Asyncify.transform(typedRefModule(where, import = true, callWait = true), setOf("w.wait"))

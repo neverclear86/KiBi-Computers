@@ -17,8 +17,9 @@ import pro.ikili.kibicomputers.core.kernel.MachineConfig
 import pro.ikili.kibicomputers.core.kernel.MachineHost
 import pro.ikili.kibicomputers.core.kernel.MachineScheduler
 import pro.ikili.kibicomputers.core.kernel.MachineState
-import pro.ikili.kibicomputers.core.log.CoreLogRouting
 import pro.ikili.kibicomputers.core.runtime.RuntimeSelfCheck
+import pro.ikili.kibicomputers.engine.endive.log.Logger
+import pro.ikili.kibicomputers.engine.endive.log.SystemLogger
 import pro.ikili.kibicomputers.forge.CoreLogBridge
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
@@ -72,14 +73,14 @@ object CoreLogGameTests {
     }
 
     /**
-     * Endive の `System.Logger`（名前 `endive`）の WARNING も、log4j の root まで1回だけ WARN で届く（#680）。
-     * JUL 側の `endive` のレベルは log4j の設定を写すので、TRACE の判定も log4j と一致する（Endive の `WasiPreview1` の
+     * 同梱の Endive の `System.Logger`（名前 `kibicomputers.endive`。#1302）の WARNING も、log4j の root まで1回だけ WARN で届く（#680）。
+     * JUL 側のこの名前のレベルは log4j の設定を写すので、TRACE の判定も log4j と一致する（Endive の `WasiPreview1` の
      * TRACE の行の書式を、出さないのに作らない）。
      */
     @JvmStatic
     @GameTest(template = SmokeGameTests.EMPTY)
     fun endiveSystemLoggerReachesLog4j(helper: GameTestHelper) {
-        val name = CoreLogRouting.ENDIVE_ROOT
+        val name = "kibicomputers.endive"
         val mark = UUID.randomUUID().toString()
         val events = CopyOnWriteArrayList<Pair<Log4jLevel, String>>()
         @Suppress("DEPRECATION")
@@ -94,7 +95,8 @@ object CoreLogGameTests {
         rootConfig.addAppender(appender, null, null)
         val log = System.getLogger(name)
         try {
-            log.log(System.Logger.Level.WARNING, "CoreLogGameTests endive test line (not a bug) $mark")
+            // 名前の移し忘れも見つかるよう、Endive のロガーのクラスを通して出す
+            SystemLogger().log(Logger.Level.WARNING, "CoreLogGameTests endive test line (not a bug) $mark", null)
         } finally {
             rootConfig.removeAppender(appender.name)
             appender.stop()

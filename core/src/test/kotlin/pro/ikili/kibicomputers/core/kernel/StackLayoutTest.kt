@@ -5,10 +5,10 @@ import org.junit.jupiter.api.Test
 import pro.ikili.kibicomputers.core.kernel.vfs.FileType
 import pro.ikili.kibicomputers.core.kernel.vfs.ImageFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
-import run.endive.wasm.Parser
-import run.endive.wasm.types.ActiveDataSegment
-import run.endive.wasm.types.MutabilityType
-import run.endive.wasm.types.OpCode
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ActiveDataSegment
+import pro.ikili.kibicomputers.engine.endive.wasm.types.MutabilityType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.OpCode
 
 /**
  * 同梱のプログラムが、スタックを線形メモリの頭に置いているか（#514）。

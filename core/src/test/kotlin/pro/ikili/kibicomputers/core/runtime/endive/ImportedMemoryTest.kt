@@ -14,9 +14,9 @@ import pro.ikili.kibicomputers.core.runtime.WasmMemoryBudget
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
-import run.endive.runtime.ByteBufferMemory
-import run.endive.runtime.Memory
-import run.endive.wasm.types.MemoryLimits
+import pro.ikili.kibicomputers.engine.endive.runtime.ByteBufferMemory
+import pro.ikili.kibicomputers.engine.endive.runtime.Memory
+import pro.ikili.kibicomputers.engine.endive.wasm.types.MemoryLimits
 import java.lang.reflect.Method
 
 /**

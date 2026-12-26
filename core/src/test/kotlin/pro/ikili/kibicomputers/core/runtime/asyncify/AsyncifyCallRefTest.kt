@@ -16,6 +16,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmValueType
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
 
 /**
  * 止まりうる `call_ref` の変換と、関数の参照の退避（#1090。ADR 0329 の「追記（#1090）」）。
@@ -28,7 +29,7 @@ class AsyncifyCallRefTest {
     private fun wat(text: String): ByteArray = WitTool.wat(text.trimIndent().replace('%', '$'))
 
     private fun importNames(bytes: ByteArray): List<String> {
-        val parsed = run.endive.wasm.Parser.parse(bytes)
+        val parsed = Parser.parse(bytes)
         return (0 until parsed.importSection().importCount()).map { parsed.importSection().getImport(it).name() }
     }
 

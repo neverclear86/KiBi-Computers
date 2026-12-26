@@ -12,7 +12,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmInstance
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmLinkException
 import pro.ikili.kibicomputers.core.runtime.WasmTableBudget
-import run.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
 import java.lang.management.ManagementFactory
 import java.util.concurrent.atomic.AtomicLong
 

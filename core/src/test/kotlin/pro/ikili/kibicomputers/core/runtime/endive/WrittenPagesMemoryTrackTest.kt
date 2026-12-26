@@ -6,7 +6,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import pro.ikili.kibicomputers.core.runtime.WasmMemory
 import pro.ikili.kibicomputers.core.runtime.WasmTableBudget
-import run.endive.wasm.types.MemoryLimits
+import pro.ikili.kibicomputers.engine.endive.wasm.types.MemoryLimits
 
 /** 変わった区画の追跡（#83、ADR 0083。[WrittenPagesMemory.parkWritten]） */
 class WrittenPagesMemoryTrackTest {

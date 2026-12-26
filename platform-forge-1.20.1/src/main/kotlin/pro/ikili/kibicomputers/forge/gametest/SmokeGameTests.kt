@@ -38,7 +38,7 @@ object SmokeGameTests {
     }
 
     /**
-     * 大きいモジュール（燃料の計測コードを挿入した lua.wasm）を、ローダーが同梱する ASM でランタイムコンパイラにかけられる（#344）。
+     * 大きいモジュール（燃料の計測コードを挿入した lua.wasm）を、同梱の ASM（#1302）でランタイムコンパイラにかけられる（#344）。
      * 失敗すると黙ってインタプリタに切り替わり、遅くなるだけで気付けないため、ここで確かめる。
      */
     @JvmStatic
@@ -49,7 +49,7 @@ object SmokeGameTests {
     }
 
     /**
-     * コンパイルの失敗の例外から大きすぎる関数の番号を読む処理（#446）が使う ASM のクラスを、ゲームの実行環境（ローダーの ASM）から解決できる。
+     * コンパイルの失敗の例外から大きすぎる関数の番号を読む処理（#446）が使う ASM のクラスを、ゲームの実行環境から解決できる。
      * この参照は SIMD を使うモジュールのコンパイルが失敗したときにしか解決されないので、ここで確かめる。
      */
     @JvmStatic
@@ -61,7 +61,7 @@ object SmokeGameTests {
 
     /**
      * コンポーネントの検証器（wasm-tools を WASM にしたもの）を、ゲームの実行環境で読み込んで動かせる（#262）。
-     * 検証器の jar（`run.endive:wasi`・`wasm-tools`）の同梱と実行時クラスパスの配線が合っているかを確かめる。
+     * 検証器のクラス（同梱の jar の Endive の WASI・wasm-tools）の同梱と実行時クラスパスの配線が合っているかを確かめる。
      */
     @JvmStatic
     @GameTest(template = EMPTY)
@@ -96,7 +96,7 @@ object SmokeGameTests {
     }
 
     /**
-     * 製品の jar（Jar-in-Jar で Endive を同梱したもの）から読んだときに、Endive のクラス（ランタイム・コンパイラ・WASI・wasm-tools）が
+     * 製品の jar（Jar-in-Jar で Endive を同梱したもの）から読んだときに、Endive と ASM のクラス（専用の名前に移したもの。#1302）が
      * 開発環境のクラスパスではなく、jar に同梱したもの（FML がモジュールとして読む）から来ている（#775）。
      *
      * `runJarGameTestServer`（`kibicomputers.jarTest=true`）でだけ確かめる。開発環境の run では Endive を実行時クラスパスから読むので、
@@ -110,19 +110,19 @@ object SmokeGameTests {
             helper.succeed()
             return
         }
-        // wasm-tools の jar は module-info を持たない（自動モジュール。名前は FML が付ける）ので、名前は見ない
-        val classes = listOf<Pair<String, String?>>(
-            "run.endive.runtime.Instance" to "run.endive.runtime",
-            "run.endive.compiler.MachineFactoryCompiler" to "run.endive.compiler",
-            "run.endive.wasi.WasiPreview1" to "run.endive.wasi",
-            "run.endive.tools.wasm.WasmToolsModule" to null,
+        val classes = listOf(
+            "$ENGINE.endive.runtime.Instance",
+            "$ENGINE.endive.compiler.MachineFactoryCompiler",
+            "$ENGINE.endive.wasi.WasiPreview1",
+            "$ENGINE.endive.tools.wasm.WasmToolsModule",
+            "$ENGINE.asm.ClassWriter",
         )
-        for ((name, module) in classes) {
+        for (name in classes) {
             val c = Class.forName(name, false, SmokeGameTests::class.java.classLoader)
             val where = "${c.module.name} ${c.classLoader} ${c.protectionDomain?.codeSource?.location}"
             org.slf4j.LoggerFactory.getLogger("kibicomputers.jarTest").info("{}: {}", name, where)
             // クラスパス（無名モジュール・アプリケーションのクラスローダー）ではなく、MOD の jar の META-INF/jarjar/ から読んだ名前付きモジュール
-            helper.assertTrue(c.module.isNamed && (module == null || c.module.name == module), "$name should be in a named module ${module ?: ""}: $where")
+            helper.assertTrue(c.module.name == ENGINE, "$name should be in the module $ENGINE: $where")
             val location = c.protectionDomain?.codeSource?.location?.toString().orEmpty()
             helper.assertTrue("/META-INF/jarjar/" in location, "$name should be loaded from a jar bundled with Jar-in-Jar: $where")
             helper.assertTrue(c.classLoader !== ClassLoader.getSystemClassLoader(), "$name should not come from the class path: $where")
@@ -132,4 +132,7 @@ object SmokeGameTests {
     }
 
     const val EMPTY: String = "empty"
+
+    /** 同梱の Endive と ASM のパッケージで、jar のモジュールの名前（`Automatic-Module-Name`）でもある（#1302） */
+    private const val ENGINE: String = "pro.ikili.kibicomputers.engine"
 }

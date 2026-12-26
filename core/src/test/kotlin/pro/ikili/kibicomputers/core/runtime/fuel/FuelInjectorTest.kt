@@ -18,8 +18,8 @@ import pro.ikili.kibicomputers.core.runtime.WasmModule
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
-import run.endive.wasm.Parser
-import run.endive.wasm.types.OpCode
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.types.OpCode
 
 /** 燃料の計測コードの挿入（#38、ADR 0028）を、実際の Endive で確かめる */
 class FuelInjectorTest {

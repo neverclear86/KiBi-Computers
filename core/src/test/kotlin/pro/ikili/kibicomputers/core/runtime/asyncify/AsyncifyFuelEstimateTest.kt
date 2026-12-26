@@ -21,8 +21,8 @@ import pro.ikili.kibicomputers.core.runtime.fuel.FuelCosts
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelInjector
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelSites
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
-import run.endive.wasm.Parser
-import run.endive.wasm.types.OpCode
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.types.OpCode
 
 /** 変換が足すコードの分を、止まりうる関数の課金に見込む（#389。ADR 0329 の「#389: 変換が足すコードの見込み」） */
 class AsyncifyFuelEstimateTest {

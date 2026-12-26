@@ -18,7 +18,7 @@ import pro.ikili.kibicomputers.core.runtime.fuel.typeCompareFuel
 import pro.ikili.kibicomputers.core.runtime.validation.TypeCosts
 import pro.ikili.kibicomputers.core.runtime.validation.TypeShape
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
-import run.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
 import java.io.ByteArrayInputStream
 
 /**

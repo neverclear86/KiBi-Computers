@@ -24,8 +24,8 @@ import pro.ikili.kibicomputers.core.runtime.asyncify.callRewinding
 import pro.ikili.kibicomputers.core.runtime.asyncify.waitImport
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
-import run.endive.wasm.Parser
-import run.endive.wasm.types.OpCode
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.types.OpCode
 
 /**
  * GC のオブジェクト（struct・array）の確保を RAM と燃料に数える（#939。ADR 0048 の「GC のオブジェクト」、ADR 0028）。

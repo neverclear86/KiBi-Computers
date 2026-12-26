@@ -1,4 +1,5 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import pro.ikili.kibicomputers.buildlogic.CheckBundledEngine
 
 // Minecraft 1.21.1 / NeoForge の接続層
 plugins {
@@ -87,7 +88,7 @@ val crashTestCrashMarker = file("run/$crashTestWorld/kibi-crashed.txt")
 val crashTestRestartMarker = file("run/$crashTestWorld/kibi-restarted.txt")
 // Endive は全 run 共通の additionalRuntimeClasspath（レガシーのクラスパス）に載っている。jar の run ではそこから外し、jar に同梱したものだけを読ませる
 configurations.matching { it.name == "jarGameTestServerLegacyClasspath" }.configureEach {
-    exclude(group = "run.endive")
+    exclude(group = project.group.toString(), module = "engine")
 }
 
 neoForge {
@@ -297,40 +298,22 @@ dependencies {
     implementation("thedarkcolour:kotlinforforge-neoforge:${prop("kff_version")}")
     "jarRunRuntimeOnly"("thedarkcolour:kotlinforforge-neoforge:${prop("kff_version")}")
 
-    // MOD ではない外部ライブラリは Jar-in-Jar で同梱する
-    for (lib in listOf(libs.endive.runtime, libs.endive.wasm)) {
-        jarJar(lib)
-        implementation(lib)
-        // 開発環境の実行時クラスパスにも載せる（Kotlin DSL では型安全アクセサが生成されないので文字列で指定）
-        "additionalRuntimeClasspath"(lib)
-    }
-    // ランタイムコンパイラ（#37）。使う ASM は、ローダーがすでに持っているもの（ゲームのレイヤーに見える）を使うので同梱しない
-    jarJar(libs.endive.compiler) { isTransitive = false }
-    implementation(libs.endive.compiler) { exclude(group = "org.ow2.asm") }
-    "additionalRuntimeClasspath"(libs.endive.compiler) { isTransitive = false }
-    // コンポーネントの検証（#262）: Endive の WASI p1 と wasm-tools（WASM にしたもの）、その両方が依存するログ（run.endive:log）。
-    // jarJar は推移的な依存を同梱しないので、log も明示する。仮想 FS の zerofs は使わないので入れない
-    for (lib in listOf(libs.endive.wasi, libs.endive.wasm.tools, libs.endive.log)) {
-        jarJar(lib) { exclude(group = "io.roastedroot") }
-        implementation(lib) { exclude(group = "io.roastedroot") }
-        "additionalRuntimeClasspath"(lib) { exclude(group = "io.roastedroot") }
-    }
+    // 同梱する WASM ランタイム（Endive と ASM を専用の名前に移した 1 つの jar。#1302）。MOD ではないので Jar-in-Jar で入れる
+    jarJar(project(":engine"))
+    implementation(project(":engine"))
+    // 開発環境の実行時クラスパスにも載せる（Kotlin DSL では型安全アクセサが生成されないので文字列で指定）
+    "additionalRuntimeClasspath"(project(":engine"))
 }
 
-// 同梱漏れの確認（#262）: 実行時に要る Endive のライブラリ（run.endive）が、すべて Jar-in-Jar に入っていること。
-// jarJar は推移的な依存を入れず、開発環境では additionalRuntimeClasspath が推移的に載せるので、漏れても GameTest では気づけない
-val checkBundledLibraries = tasks.register("checkBundledLibraries") {
+// 同梱の確認（#262・#1302）: 配る jar に engine がちょうど 1 つ入り、公式の Endive と ASM の名前の参照が残っていないこと。
+// 移し忘れた参照は、公式の Endive を同梱した別の MOD と並ぶと通ってしまうので、GameTest だけでは気づけない
+val checkBundledLibraries = tasks.register<CheckBundledEngine>("checkBundledLibraries") {
     group = "verification"
-    description = "Checks that every run.endive runtime library is bundled with Jar-in-Jar"
-    fun endiveModules(name: String) = configurations.named(name).map { c ->
-        c.incoming.resolutionResult.allComponents.mapNotNull { (it.id as? ModuleComponentIdentifier)?.takeIf { id -> id.group == "run.endive" }?.module }.toSortedSet()
-    }
-    val needed = endiveModules("runtimeClasspath")
-    val bundled = endiveModules("jarJar")
-    doLast {
-        val missing = needed.get() - bundled.get()
-        if (missing.isNotEmpty()) throw GradleException("Jar-in-Jar に入っていない run.endive のライブラリ: $missing")
-    }
+    description = "Checks that the mod jar bundles the relocated engine and nothing refers to the original Endive or ASM names."
+    modJar = tasks.jar.flatMap { it.archiveFile }
+    engineJar.from(configurations.named("jarJar"))
+    // Mixin のクラスのアクセスフラグを、ローダーの ASM で読む（SaveCleanups.kt）
+    loaderAsmUsers.add("pro/ikili/kibicomputers/neoforge/machine/ChunkReferenceProbe")
 }
 tasks.check { dependsOn(checkBundledLibraries) }
 

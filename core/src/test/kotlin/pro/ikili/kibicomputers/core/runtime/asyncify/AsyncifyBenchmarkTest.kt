@@ -12,7 +12,7 @@ import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.runtime.endive.isCompiled
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelInjector
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
-import run.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
 
 /**
  * 待機点への変換の速さを測る（#338。ADR 0329 の「#338 での改善」）。ふつうの `:core:test` では動かさない

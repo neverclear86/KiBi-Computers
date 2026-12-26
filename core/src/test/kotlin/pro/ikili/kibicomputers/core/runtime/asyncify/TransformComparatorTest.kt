@@ -14,9 +14,9 @@ import pro.ikili.kibicomputers.core.runtime.endive.interpretedFunctions
 import pro.ikili.kibicomputers.core.runtime.endive.isCompiled
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelInjector
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
-import run.endive.wasm.Parser
-import run.endive.wasm.types.AnnotatedInstruction
-import run.endive.wasm.types.OpCode
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.types.AnnotatedInstruction
+import pro.ikili.kibicomputers.engine.endive.wasm.types.OpCode
 
 /** 変換の比較器（[TransformComparator]。#1262）そのもののテスト: わざと壊した変換を見つけること、多値の分岐、起点を足す口 */
 class TransformComparatorTest {

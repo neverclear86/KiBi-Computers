@@ -23,6 +23,7 @@ import pro.ikili.kibicomputers.core.runtime.endive.isCompiled
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelInjector
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
 
 /**
  * 生きているローカルだけを退避する変換（#338）。退避しないローカルにごみを入れる形（[AsyncifyDebug.POISON_UNSAVED]）でも、
@@ -593,7 +594,7 @@ class AsyncifyLivenessTest {
     }
 
     private fun importNames(wasm: ByteArray): List<String> {
-        val parsed = run.endive.wasm.Parser.parse(wasm)
+        val parsed = Parser.parse(wasm)
         return (0 until parsed.importSection().importCount()).map { parsed.importSection().getImport(it).name() }
     }
 

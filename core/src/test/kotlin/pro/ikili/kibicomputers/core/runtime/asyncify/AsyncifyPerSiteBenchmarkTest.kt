@@ -5,11 +5,11 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty
 import pro.ikili.kibicomputers.core.runtime.fuel.FuelInjector
-import run.endive.compiler.Cache
-import run.endive.compiler.InterpreterFallback
-import run.endive.compiler.MachineFactoryCompiler
-import run.endive.wasm.Parser
-import run.endive.wasm.types.ExternalType
+import pro.ikili.kibicomputers.engine.endive.compiler.Cache
+import pro.ikili.kibicomputers.engine.endive.compiler.InterpreterFallback
+import pro.ikili.kibicomputers.engine.endive.compiler.MachineFactoryCompiler
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ExternalType
 
 /**
  * 待ち点ごとに退避する集合を分けるかを測る（#338。ADR 0329 の「待ち点ごとに退避する集合を分けるか」の表の元）。ふつうの `:core:test` では

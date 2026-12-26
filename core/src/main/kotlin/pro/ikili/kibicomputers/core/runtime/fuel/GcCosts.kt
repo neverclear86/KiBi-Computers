@@ -1,13 +1,13 @@
 package pro.ikili.kibicomputers.core.runtime.fuel
 
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
-import run.endive.wasm.types.ActiveElement
-import run.endive.wasm.types.ExternalType
-import run.endive.wasm.types.Instruction
-import run.endive.wasm.types.OpCode
-import run.endive.wasm.types.TypeSection
-import run.endive.wasm.types.ValType
-import run.endive.wasm.WasmModule as EndiveModule
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ActiveElement
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ExternalType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.Instruction
+import pro.ikili.kibicomputers.engine.endive.wasm.types.OpCode
+import pro.ikili.kibicomputers.engine.endive.wasm.types.TypeSection
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ValType
+import pro.ikili.kibicomputers.engine.endive.wasm.WasmModule as EndiveModule
 
 /**
  * GC のオブジェクト（struct・array）が使う JVM のメモリの見積もり（#939。ADR 0048 の「GC のオブジェクト」）。

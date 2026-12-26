@@ -6,16 +6,16 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
-import run.endive.runtime.HostFunction
-import run.endive.runtime.ImportValues
-import run.endive.runtime.Instance
-import run.endive.wasi.WasiExitException
-import run.endive.wasi.WasiOptions
-import run.endive.wasi.WasiPreview1
-import run.endive.wasm.Parser
-import run.endive.wasm.WasmModule
-import run.endive.wasm.types.FunctionType
-import run.endive.wasm.types.ValType
+import pro.ikili.kibicomputers.engine.endive.runtime.HostFunction
+import pro.ikili.kibicomputers.engine.endive.runtime.ImportValues
+import pro.ikili.kibicomputers.engine.endive.runtime.Instance
+import pro.ikili.kibicomputers.engine.endive.wasi.WasiExitException
+import pro.ikili.kibicomputers.engine.endive.wasi.WasiOptions
+import pro.ikili.kibicomputers.engine.endive.wasi.WasiPreview1
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.WasmModule
+import pro.ikili.kibicomputers.engine.endive.wasm.types.FunctionType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ValType
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 

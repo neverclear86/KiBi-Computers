@@ -15,13 +15,13 @@ import pro.ikili.kibicomputers.core.runtime.validation.ModuleLimits
 import pro.ikili.kibicomputers.core.runtime.validation.TypeCosts
 import pro.ikili.kibicomputers.core.runtime.validation.TypeShape
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
-import run.endive.wasm.Parser
-import run.endive.wasm.types.CompType
-import run.endive.wasm.types.OpCode
-import run.endive.wasm.types.RecType
-import run.endive.wasm.types.StructType
-import run.endive.wasm.types.SubType
-import run.endive.wasm.types.TypeSection
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.types.CompType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.OpCode
+import pro.ikili.kibicomputers.engine.endive.wasm.types.RecType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.StructType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.SubType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.TypeSection
 import java.io.ByteArrayInputStream
 import java.util.zip.ZipInputStream
 

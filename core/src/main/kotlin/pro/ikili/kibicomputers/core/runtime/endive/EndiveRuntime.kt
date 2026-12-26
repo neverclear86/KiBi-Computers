@@ -1,8 +1,6 @@
 package pro.ikili.kibicomputers.core.runtime.endive
 
 import org.jetbrains.annotations.ApiStatus
-import org.objectweb.asm.ClassTooLargeException
-import org.objectweb.asm.MethodTooLargeException
 import pro.ikili.kibicomputers.core.runtime.InterpreterReason
 import pro.ikili.kibicomputers.core.runtime.InterpreterUse
 import pro.ikili.kibicomputers.core.runtime.MemoryChunkCounts
@@ -37,53 +35,55 @@ import pro.ikili.kibicomputers.core.runtime.fuel.GcCosts
 import pro.ikili.kibicomputers.core.runtime.validation.CompileWork
 import pro.ikili.kibicomputers.core.runtime.validation.LoadDeadline
 import pro.ikili.kibicomputers.core.runtime.validation.LoadFailureMessages
-import run.endive.compiler.InterpreterFallback
-import run.endive.compiler.MachineFactoryCompiler
-import run.endive.compiler.MethodPrefixer
-import run.endive.runtime.ByteBufferMemory
-import run.endive.runtime.CallResult
-import run.endive.runtime.CompiledModule
-import run.endive.runtime.ExportFunction
-import run.endive.runtime.GlobalFactory
-import run.endive.runtime.GlobalInstance
-import run.endive.runtime.HostFunction
-import run.endive.runtime.ImportFunction
-import run.endive.runtime.ImportGlobal
-import run.endive.runtime.ImportMemory
-import run.endive.runtime.ImportTable
-import run.endive.runtime.ImportTag
-import run.endive.runtime.ImportValues
-import run.endive.runtime.Instance
-import run.endive.runtime.TableInstance
-import run.endive.runtime.TrapException
-import run.endive.runtime.WasmFunctionHandle
-import run.endive.runtime.WasmInterruptedException
-import run.endive.wasm.InvalidException
-import run.endive.wasm.MalformedException
-import run.endive.wasm.Parser
-import run.endive.wasm.UninstantiableException
-import run.endive.wasm.UnlinkableException
-import run.endive.wasm.WasmEngineException
-import run.endive.wasm.types.ActiveDataSegment
-import run.endive.wasm.types.ActiveElement
-import run.endive.wasm.types.DataSegment
-import run.endive.wasm.types.ExternalType
-import run.endive.wasm.types.FunctionImport
-import run.endive.wasm.types.FunctionType
-import run.endive.wasm.types.GlobalImport
-import run.endive.wasm.types.Instruction
-import run.endive.wasm.types.OpCode
-import run.endive.wasm.types.PassiveElement
-import run.endive.wasm.types.MemoryLimits
-import run.endive.wasm.types.MutabilityType
-import run.endive.wasm.types.StorageType
-import run.endive.wasm.types.Table
-import run.endive.wasm.types.TableLimits
-import run.endive.wasm.types.TypeSection
-import run.endive.wasm.types.ValType
-import run.endive.runtime.Memory as EndiveMemory
-import run.endive.runtime.WasmException as EndiveWasmException
-import run.endive.wasm.WasmModule as EndiveModule
+import pro.ikili.kibicomputers.engine.asm.ClassTooLargeException
+import pro.ikili.kibicomputers.engine.asm.MethodTooLargeException
+import pro.ikili.kibicomputers.engine.endive.compiler.InterpreterFallback
+import pro.ikili.kibicomputers.engine.endive.compiler.MachineFactoryCompiler
+import pro.ikili.kibicomputers.engine.endive.compiler.MethodPrefixer
+import pro.ikili.kibicomputers.engine.endive.runtime.ByteBufferMemory
+import pro.ikili.kibicomputers.engine.endive.runtime.CallResult
+import pro.ikili.kibicomputers.engine.endive.runtime.CompiledModule
+import pro.ikili.kibicomputers.engine.endive.runtime.ExportFunction
+import pro.ikili.kibicomputers.engine.endive.runtime.GlobalFactory
+import pro.ikili.kibicomputers.engine.endive.runtime.GlobalInstance
+import pro.ikili.kibicomputers.engine.endive.runtime.HostFunction
+import pro.ikili.kibicomputers.engine.endive.runtime.ImportFunction
+import pro.ikili.kibicomputers.engine.endive.runtime.ImportGlobal
+import pro.ikili.kibicomputers.engine.endive.runtime.ImportMemory
+import pro.ikili.kibicomputers.engine.endive.runtime.ImportTable
+import pro.ikili.kibicomputers.engine.endive.runtime.ImportTag
+import pro.ikili.kibicomputers.engine.endive.runtime.ImportValues
+import pro.ikili.kibicomputers.engine.endive.runtime.Instance
+import pro.ikili.kibicomputers.engine.endive.runtime.TableInstance
+import pro.ikili.kibicomputers.engine.endive.runtime.TrapException
+import pro.ikili.kibicomputers.engine.endive.runtime.WasmFunctionHandle
+import pro.ikili.kibicomputers.engine.endive.runtime.WasmInterruptedException
+import pro.ikili.kibicomputers.engine.endive.wasm.InvalidException
+import pro.ikili.kibicomputers.engine.endive.wasm.MalformedException
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.UninstantiableException
+import pro.ikili.kibicomputers.engine.endive.wasm.UnlinkableException
+import pro.ikili.kibicomputers.engine.endive.wasm.WasmEngineException
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ActiveDataSegment
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ActiveElement
+import pro.ikili.kibicomputers.engine.endive.wasm.types.DataSegment
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ExternalType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.FunctionImport
+import pro.ikili.kibicomputers.engine.endive.wasm.types.FunctionType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.GlobalImport
+import pro.ikili.kibicomputers.engine.endive.wasm.types.Instruction
+import pro.ikili.kibicomputers.engine.endive.wasm.types.OpCode
+import pro.ikili.kibicomputers.engine.endive.wasm.types.PassiveElement
+import pro.ikili.kibicomputers.engine.endive.wasm.types.MemoryLimits
+import pro.ikili.kibicomputers.engine.endive.wasm.types.MutabilityType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.StorageType
+import pro.ikili.kibicomputers.engine.endive.wasm.types.Table
+import pro.ikili.kibicomputers.engine.endive.wasm.types.TableLimits
+import pro.ikili.kibicomputers.engine.endive.wasm.types.TypeSection
+import pro.ikili.kibicomputers.engine.endive.wasm.types.ValType
+import pro.ikili.kibicomputers.engine.endive.runtime.Memory as EndiveMemory
+import pro.ikili.kibicomputers.engine.endive.runtime.WasmException as EndiveWasmException
+import pro.ikili.kibicomputers.engine.endive.wasm.WasmModule as EndiveModule
 
 /**
  * Endive による [WasmRuntime]。
@@ -619,7 +619,7 @@ public class EndiveRuntime internal constructor(
          * 原因の連鎖に ASM の [MethodTooLargeException] があり、そのメソッドが関数の本体（`func_<番号>`）のときだけ読む
          * （`call_<番号>` などの橋渡しや `call_indirect_<型の番号>` は関数の本体ではない）。例外のメッセージは読まない。
          *
-         * core が ASM のクラスを直接参照するのはここと [classTooLarge] だけで、参照は失敗の例外を調べるときに初めて解決される（実行時の ASM は、MC ではローダーのもの）。
+         * core が ASM のクラスを直接参照するのはここと [classTooLarge] だけで、参照は失敗の例外を調べるときに初めて解決される（ASM は、専用の名前に移して同梱したもの。#1302）。
          * 解決できなければ特定できなかったものとして扱う。実行環境で解決できることは [pro.ikili.kibicomputers.core.runtime.RuntimeSelfCheck.readsTooLargeFunction]
          * （GameTest）で確かめる。
          */

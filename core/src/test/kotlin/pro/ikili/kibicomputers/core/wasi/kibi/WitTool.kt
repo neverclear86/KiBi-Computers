@@ -2,15 +2,15 @@ package pro.ikili.kibicomputers.core.wasi.kibi
 
 import io.roastedroot.zerofs.Configuration
 import io.roastedroot.zerofs.ZeroFs
-import run.endive.log.Logger
-import run.endive.log.SystemLogger
-import run.endive.runtime.ByteArrayMemory
-import run.endive.runtime.ImportValues
-import run.endive.runtime.Instance
-import run.endive.tools.wasm.WasmToolsModule
-import run.endive.wasi.WasiExitException
-import run.endive.wasi.WasiOptions
-import run.endive.wasi.WasiPreview1
+import pro.ikili.kibicomputers.engine.endive.log.Logger
+import pro.ikili.kibicomputers.engine.endive.log.SystemLogger
+import pro.ikili.kibicomputers.engine.endive.runtime.ByteArrayMemory
+import pro.ikili.kibicomputers.engine.endive.runtime.ImportValues
+import pro.ikili.kibicomputers.engine.endive.runtime.Instance
+import pro.ikili.kibicomputers.engine.endive.tools.wasm.WasmToolsModule
+import pro.ikili.kibicomputers.engine.endive.wasi.WasiExitException
+import pro.ikili.kibicomputers.engine.endive.wasi.WasiOptions
+import pro.ikili.kibicomputers.engine.endive.wasi.WasiPreview1
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.nio.file.Files

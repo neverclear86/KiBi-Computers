@@ -9,8 +9,8 @@ import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
-import run.endive.wasm.InvalidException
-import run.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.wasm.InvalidException
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
 
 /**
  * パッシブ・宣言の要素セグメントの項目の式を、読み込みで確かめる（#893）。

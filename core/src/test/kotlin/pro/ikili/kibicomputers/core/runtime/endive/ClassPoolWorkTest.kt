@@ -11,10 +11,10 @@ import pro.ikili.kibicomputers.core.runtime.WasmBinary
 import pro.ikili.kibicomputers.core.runtime.validation.CompileWork
 import pro.ikili.kibicomputers.core.runtime.validation.ModuleLimits
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
-import run.endive.compiler.InterpreterFallback
-import run.endive.compiler.internal.ByteClassCollector
-import run.endive.compiler.internal.Compiler
-import run.endive.wasm.Parser
+import pro.ikili.kibicomputers.engine.endive.compiler.InterpreterFallback
+import pro.ikili.kibicomputers.engine.endive.compiler.internal.ByteClassCollector
+import pro.ikili.kibicomputers.engine.endive.compiler.internal.Compiler
+import pro.ikili.kibicomputers.engine.endive.wasm.Parser
 
 /**
  * Endive のクラスの定数プールの見積もり（#1136。[ClassPoolWork]）。
