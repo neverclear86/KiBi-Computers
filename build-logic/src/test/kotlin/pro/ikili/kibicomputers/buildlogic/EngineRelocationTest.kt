@@ -53,7 +53,7 @@ class EngineRelocationTest {
         }
     }
 
-    private fun relocate(out: String, strings: Int, vararg jars: File): File {
+    private fun relocate(out: String, strings: Int, vararg jars: File, requiredAsm: Set<String> = emptySet()): File {
         val licenses = File(dir, "licenses/endive").apply { mkdirs() }.also { File(it, "NOTICE").writeText("notice") }.parentFile
         val task = ProjectBuilder.builder().withProjectDir(File(dir, "project").apply { mkdirs() }).build()
             .tasks.register("relocate$out", RelocateEngineJar::class.java).get()
@@ -61,6 +61,7 @@ class EngineRelocationTest {
         task.licenses.set(licenses)
         task.upstreamVersion.set("test")
         task.expectedStrings.set(strings)
+        task.requiredAsm.set(requiredAsm)
         task.outputJar.set(File(dir, "$out.jar"))
         task.relocate()
         return File(dir, "$out.jar")
@@ -151,6 +152,22 @@ class EngineRelocationTest {
         fails("残っている", 0, jar("c-1.0.jar", "run/endive/c.txt" to "run.endive.C".toByteArray()))
         fails("0 個（期待は 2 個）", 2, a)
         fails("扱いを決めていない", 0, jar("d-1.0.jar", "META-INF/services/x" to byteArrayOf()))
+    }
+
+    @Test
+    fun `同梱する ASM の部品か版が、Endive の compiler の求めるものと違えば落ちる`() {
+        val jars = arrayOf(jar("asm-9.11.1.jar"), jar("asm-commons-9.11.1.jar"), jar("log-1.0.jar"))
+        val bundled = setOf("asm-9.11.1.jar", "asm-commons-9.11.1.jar")
+        relocate("same", 0, *jars, requiredAsm = bundled)
+        for (required in listOf(
+            setOf("asm-9.12.jar", "asm-commons-9.12.jar"),
+            bundled + "asm-util-9.11.1.jar",
+            setOf("asm-9.11.1.jar"),
+            emptySet(),
+        )) {
+            val e = assertThrows(GradleException::class.java) { relocate("bad", 0, *jars, requiredAsm = required) }
+            assertTrue("ASM" in e.message!!) { e.message }
+        }
     }
 
     @Test

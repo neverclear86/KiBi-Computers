@@ -6,7 +6,7 @@ moddev = "2.0.148"
 
 endive = "1.3.1"
 # Endive のコンパイラが使う ASM。Endive と一緒に専用の名前に移して同梱する（#1302）。build-logic の変換にも使う。
-# Endive の compiler の pom.xml が指す版にそろえる
+# Endive の compiler の pom.xml が指す版にそろえる（違えば :engine:relocateEngine が落ちる）
 asm = "9.11.1"
 junit = "6.1.3"
 # `api` 以外の public に付ける「内部」の印（`@ApiStatus.Internal`、#366）。実行時には要らない

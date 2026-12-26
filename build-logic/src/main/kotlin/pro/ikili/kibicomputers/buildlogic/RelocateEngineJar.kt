@@ -6,6 +6,7 @@ import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.Property
+import org.gradle.api.provider.SetProperty
 import org.gradle.api.tasks.CacheableTask
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputDirectory
@@ -26,7 +27,8 @@ import java.util.zip.ZipOutputStream
  * 公式の Endive と ASM の jar を、KiBi 専用の名前（[EngineRelocation]）に移して 1 つの jar にまとめるタスク（#1302。ADR 1302）。
  *
  * 同じ入力からは同じバイト列ができる（エントリの順と時刻を固定する）。次のどれかなら失敗する: 違う jar のエントリが重なる、
- * 知らない `META-INF/` のエントリがある、元の名前が残る、書き換えた文字列の数が [expectedStrings] と違う。
+ * 知らない `META-INF/` のエントリがある、元の名前が残る、書き換えた文字列の数が [expectedStrings] と違う、
+ * 同梱する ASM が [requiredAsm] と違う。
  */
 @CacheableTask
 abstract class RelocateEngineJar : DefaultTask() {
@@ -48,11 +50,26 @@ abstract class RelocateEngineJar : DefaultTask() {
     @get:Input
     abstract val expectedStrings: Property<Int>
 
+    /**
+     * Endive の compiler の pom が求める ASM の jar の名前（`<部品>-<版>.jar`）。[upstream] の ASM の jar と部品も版も
+     * 同じであること。同梱する版は `libs.versions.toml` に手で書くので、Endive を上げたときの上げ忘れをここで止める
+     */
+    @get:Input
+    abstract val requiredAsm: SetProperty<String>
+
     @get:OutputFile
     abstract val outputJar: RegularFileProperty
 
     @TaskAction
     fun relocate() {
+        val bundledAsm = upstream.files.map { it.name }.filter(ASM_JAR::matches).toSortedSet()
+        val required = requiredAsm.get().toSortedSet()
+        if (bundledAsm != required) {
+            throw GradleException(
+                "同梱する ASM が、Endive の compiler の求めるものと違う（同梱: $bundledAsm、求めるもの: $required）。" +
+                    "gradle/libs.versions.toml の asm と engine の部品の一覧を、compiler の pom にそろえる",
+            )
+        }
         val relocation = EngineRelocation()
         val entries = TreeMap<String, ByteArray>()
         fun put(name: String, bytes: ByteArray) {
@@ -118,5 +135,7 @@ abstract class RelocateEngineJar : DefaultTask() {
     private companion object {
         /** Gradle の再現できるアーカイブと同じ、zip で表せる固定の時刻 */
         val ENTRY_TIME: LocalDateTime = LocalDateTime.of(1980, 2, 1, 0, 0)
+
+        val ASM_JAR = Regex("""asm(-[a-z]+)?-\d.*\.jar""")
     }
 }

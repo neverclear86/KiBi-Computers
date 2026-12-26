@@ -343,7 +343,7 @@ KiBi のコンピューターは、Minecraft の中のブロック（ケース�
   - `pro.ikili.kibicomputers.engine` の下に、KiBi のクラスを置かない（モジュールのパッケージが割れて、起動できない）。
   - Endive のロガーの名前は `kibicomputers.endive`。
   - Endive が読むシステムプロパティの鍵も移す（`endive.*` → `kibicomputers.endive.*`。`wasm.Parser.DIGEST_ALGORITHM` はパッケージ名と一緒に移る）。公式の名前の設定（別の MOD やその起動引数のもの）は、KiBi の engine に効かない。`kibicomputers.endive.hugeMethodLimit` は設定しない（`CompileWork`・`ClassPoolWork` の定数は、既定の 8,000 が前提）。
-  - Endive を上げるときは、`gradle/libs.versions.toml` の `asm` を Endive の compiler の pom の版にそろえ、`engine/licenses/`（wasm-tools の Rust の部品も）を見直す。`relocateEngine` が文字列の数の違いで落ちたら、名前を文字列で持つ箇所を確かめてから `expectedStrings` を直す。
+  - Endive を上げるときは、`gradle/libs.versions.toml` の `asm` を Endive の compiler の pom の版にそろえ、`engine/licenses/`（wasm-tools の Rust の部品も）を見直す。`relocateEngine` は、同梱する ASM の部品か版が compiler の pom の求めるものと違うと落ちる。文字列の数の違いで落ちたら、名前を文字列で持つ箇所を確かめてから `expectedStrings` を直す。
 - コンパイルに回すもの・回さないもの:
   - 引数や戻り値の多い関数の型は、避けずに全部コンパイルする。1.2.0 向けの回避（`InterpreterReason.MANY_PARAMETERS`。#1139）はない。
   - 定数式の型の合否は、Endive の `ValType.matches` で決める。1.2.0 向けの `EndiveRuntime.valTypeMatches`（#942）はない。

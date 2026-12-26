@@ -5,6 +5,9 @@ Changes from the original jars:
 - The packages were renamed: run.endive -> pro.ikili.kibicomputers.engine.endive and
   org.objectweb.asm -> pro.ikili.kibicomputers.engine.asm (also in strings and resource paths).
 - The logger name "endive" was changed to "kibicomputers.endive".
+- The system properties that Endive reads were renamed: endive.* -> kibicomputers.endive.*
+  (keys that start with run.endive follow the package rename). Properties set for the original
+  Endive have no effect on this copy.
 - The jars were merged into one. module-info.class and the original manifests were dropped.
 
 Contents:

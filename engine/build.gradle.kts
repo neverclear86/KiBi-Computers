@@ -27,6 +27,14 @@ dependencies {
     }
 }
 
+// Endive の compiler の pom が指す ASM（推移的に解く）。上の手で書いた版と違えば relocateEngine が落ちる
+val endiveCompiler = configurations.dependencyScope("endiveCompiler")
+val endiveCompilerJars = configurations.resolvable("endiveCompilerJars") {
+    extendsFrom(endiveCompiler.get())
+    attributes { attribute(Usage.USAGE_ATTRIBUTE, objects.named(Usage.JAVA_RUNTIME)) }
+}
+dependencies { endiveCompiler(libs.endive.compiler) }
+
 val relocateEngine = tasks.register<RelocateEngineJar>("relocateEngine") {
     group = "build"
     description = "Moves the Endive and ASM classes to the KiBi package and merges them into one jar."
@@ -36,6 +44,11 @@ val relocateEngine = tasks.register<RelocateEngineJar>("relocateEngine") {
     // 名前を持つ文字列が 22 個、ロガーの名前（log の BasicLogger・SystemLogger）が 2 個、システムプロパティの鍵（`endive.*`）が
     // 4 個（Endive 1.3.1・ASM 9.11.1）
     expectedStrings = 28
+    requiredAsm.set(
+        endiveCompilerJars.flatMap { it.incoming.artifacts.resolvedArtifacts }.map { artifacts ->
+            artifacts.filter { (it.id.componentIdentifier as? ModuleComponentIdentifier)?.group == "org.ow2.asm" }.map { it.file.name }
+        },
+    )
     outputJar = layout.buildDirectory.file("libs/engine.jar")
 }
 tasks.assemble { dependsOn(relocateEngine) }
