@@ -1210,8 +1210,8 @@ class AsyncFuelTest {
 
     @Test
     fun `#1198 復元した段2のプログラムも、段1を断った理由をログに出す`(@TempDir dir: Path) = timeout(limit) {
-        val store = MachineSaveStore(dir, MachineIdIndex(), "test")
         val modules = MemoryModuleStore()
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         val owner = MachineOwner("minecraft:overworld", 0, 64, 0)
         fun open(h: Harness) {
             h.scheduler.hooks.bootVolumes = BootVolumeOpener { id -> if (id == "root") BootVolume(TestMemoryFileSystem(), readOnly = false) else null }

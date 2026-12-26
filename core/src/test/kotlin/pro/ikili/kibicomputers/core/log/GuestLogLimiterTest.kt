@@ -149,7 +149,7 @@ class GuestLogLimiterTest {
         repeat(3) { limiter.report(a, Kind.AUTO_MOUNT, now = 0) { "x" } }
         limiter.tick(100)
         limiter.report(a, Kind.LOCK_LEAK, now = 0) { throw IllegalStateException("本文を作れない") }
-        assertThrows<OutOfMemoryError> { limiter.report(a, Kind.AUTO_MOUNT, now = 0) { throw OutOfMemoryError("テスト") } }
+        assertThrows<OutOfMemoryError> { limiter.report(a, Kind.UNSAVEABLE_PROCESS, now = 0) { throw OutOfMemoryError("テスト") } }
     }
 
     @Test
