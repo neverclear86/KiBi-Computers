@@ -1571,7 +1571,7 @@ public class Machine private constructor(
             // 後段に入った後の失敗は、前段の失敗（restoreFellBack。表が空のはず）に流さない: 先に印を下ろす
             restoringValue = false
             val fatal = t is VirtualMachineError && t !is StackOverflowError
-            if (!fatal) LOG.log(System.Logger.Level.ERROR, "マシン $id を表に戻す途中で失敗した: $t")
+            if (!fatal) LOG.log(System.Logger.Level.ERROR, GuestLogLimiter.oneLine("マシン $id を表に戻す途中で失敗した: $t"))
             // runtimes に入れる前の表のプロセスは stopLocked が止めないので、stopLocked が runtimes のプロセスを終えた後に終わった状態にする（#671）
             endUnadoptedOnStop = true
             try {

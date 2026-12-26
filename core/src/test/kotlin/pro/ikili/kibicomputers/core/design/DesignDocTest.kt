@@ -14,6 +14,7 @@ import pro.ikili.kibicomputers.core.kernel.pendingCallsWorstBytes
 import pro.ikili.kibicomputers.core.kernel.process.DEFAULT_HANDLE_LIMIT
 import pro.ikili.kibicomputers.core.kernel.tty.Tty
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
+import pro.ikili.kibicomputers.core.log.GuestLogLimiter
 import pro.ikili.kibicomputers.core.persist.ColdBootCause
 import java.io.File
 import java.util.zip.ZipInputStream
@@ -100,6 +101,12 @@ class DesignDocTest {
             "kibi-wit-packages" to n(packages.map { it.first }.toSet().size),
             "kibi-wit-package-names" to packages.map { it.first }.toSet(),
             "kibi-wit-version" to packages.map { it.second }.toSet(),
+            "guest-log-fuel-yield-programs" to n(GuestLogLimiter.FUEL_YIELD_PROGRAMS),
+            "guest-log-window-ticks" to n(GuestLogLimiter.WINDOW_TICKS.toInt()),
+            "guest-log-detail-limit" to n(GuestLogLimiter.DETAIL_LIMIT),
+            "guest-log-max-message-chars" to n(GuestLogLimiter.MAX_MESSAGE_CHARS),
+            "guest-log-max-stack-frames" to n(GuestLogLimiter.MAX_STACK_FRAMES),
+            "guest-log-top-machines" to n(GuestLogLimiter.TOP_MACHINES),
             "fd-limit" to n(DEFAULT_HANDLE_LIMIT),
             "event-queue-capacity-max" to n(EventLimits.MAX_CAPACITY),
             "tty-history-lines" to n(Tty.HISTORY_MAX_ENTRIES),

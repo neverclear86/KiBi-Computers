@@ -66,6 +66,18 @@ class GuestLogLimiterTest {
     }
 
     @Test
+    fun `サーバー全体の詳しい行の枠は種類ごとで、INFOが使い切っても不具合の手がかりは出る`() {
+        val limiter = GuestLogLimiter(windowTicks = 100, detailLimit = 8, log = rec.logger)
+        for (id in 0L until 100) limiter.report(Source(id), Kind.FUEL_YIELD_REJECTED, now = 0) { "段2" }
+        assertEquals(8, rec.records().size)
+        val boom = IllegalStateException("x")
+        assertTrue(limiter.report(Source(100), Kind.LOCK_LEAK, now = 1, thrown = boom) { "漏れ" })
+        assertTrue(limiter.report(Source(101), Kind.CAPTURE_FAILED, now = 1, thrown = boom) { "取り出せない" })
+        assertEquals(listOf(Level.SEVERE, Level.WARNING), rec.records().drop(8).map { it.level })
+        assertTrue(rec.records().drop(8).all { it.thrown != null })
+    }
+
+    @Test
     fun `閉じるときに残りを出し、INFOの種類だけなら要約もINFO、混ざればWARNING`() {
         val limiter = GuestLogLimiter(log = rec.logger)
         limiter.flushPending()

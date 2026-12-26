@@ -7,8 +7,8 @@ import java.util.EnumMap
  * ゲスト（WASM のプロセス）の操作がきっかけで出るサーバーのログを間引く（#1198、ADR 1198。形は `DeviceFailureLog` にそろえる）。
  * スケジューラに1つ。
  *
- * - 詳しい行は、1台（[Source]）・1種類（[Kind]）につき [Kind.perSource] 回まで（ほとんどは1回）。サーバー全体でも [windowTicks] tick の間に
- *   [detailLimit] 行まで
+ * - 詳しい行は、1台（[Source]）・1種類（[Kind]）につき [Kind.perSource] 回まで（ほとんどは1回）。サーバー全体でも、種類ごとに [windowTicks]
+ *   tick の間に [detailLimit] 行まで（枠を種類で分けないと、ゲストが作りだけで出せる INFO が使い切った間は、不具合の手がかりの ERROR が出ない）
  * - それを超えた分は数えるだけにし、最初に数えてから [windowTicks] tick が過ぎたら、サーバー全体で1行の要約に出して数え直す（[tick]）。
  *   スケジューラを閉じるときは、間を待たずに残りを出す（[flushPending]）
  * - サーバー全体の上限で詳しい行を出せなかった台は、次に同じことが起きたときに出せる
@@ -54,9 +54,9 @@ internal class GuestLogLimiter(
     /** 下の数を守る。末端のロックで、中ではログを出さず、ほかのロックも取らない */
     private val monitor = Any()
 
-    /** 今の間の始まりの tick（[NONE] = まだない）と、その間に出した詳しい行の数 */
+    /** 今の間の始まりの tick（[NONE] = まだない）と、その間に出した詳しい行の数（[Kind] の ordinal ごと） */
     private var windowStart = NONE
-    private var details = 0
+    private val details = IntArray(Kind.entries.size)
 
     /** 前の要約から数えた、出さなかった数（種類ごと・台ごと） */
     private var omittedByKind = EnumMap<Kind, Long>(Kind::class.java)
@@ -86,10 +86,10 @@ internal class GuestLogLimiter(
         if (source.detailed[kind.ordinal] < kind.perSource) {
             if (windowStart == NONE || now - windowStart >= windowTicks) {
                 windowStart = now
-                details = 0
+                details.fill(0)
             }
-            if (details < detailLimit) {
-                details++
+            if (details[kind.ordinal] < detailLimit) {
+                details[kind.ordinal]++
                 return@synchronized kind.perSource - ++source.detailed[kind.ordinal]
             }
         }
@@ -150,7 +150,7 @@ internal class GuestLogLimiter(
         /** 詳しい行の上限を数える間と、要約の間（1分 = 1,200 tick。運用の値。`DeviceFailureLog` と同じ） */
         const val WINDOW_TICKS: Long = 1200
 
-        /** 1つの間にサーバー全体で出す詳しい行の数（運用の値） */
+        /** 1つの間にサーバー全体で出す、1種類の詳しい行の数（運用の値） */
         const val DETAIL_LIMIT: Int = 64
 
         /** 詳しい行の本文の長さの上限（文字） */
