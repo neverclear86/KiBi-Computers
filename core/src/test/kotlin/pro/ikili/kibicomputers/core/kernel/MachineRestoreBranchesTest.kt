@@ -34,6 +34,8 @@ import pro.ikili.kibicomputers.core.kernel.vfs.OpenFile
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
+import pro.ikili.kibicomputers.core.log.GuestLogLimiter
+import pro.ikili.kibicomputers.core.log.LogRecorder
 import pro.ikili.kibicomputers.core.persist.CapturePolicy
 import pro.ikili.kibicomputers.core.persist.ColdBootCause
 import pro.ikili.kibicomputers.core.persist.ColdBootReason
@@ -1153,6 +1155,42 @@ class MachineRestoreBranchesTest {
             assertEquals(0, m.diskClaimCount, "予約は残らない")
             assertEquals(0, root.retired.get(), "戻した根は閉じない")
             m.close()
+        }
+    }
+
+    @Test
+    fun `#1198 復元のWARNINGは、ゲストが決めたマウント位置に改行や長い名前があっても1行で500文字まで`() = timeout(limit) {
+        val store = newStore()
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
+            // 位置はゲストが mount で決める。名前に改行を使え、全体は数千バイトになれる
+            fun mountDeep(m: Machine, top: String, source: String) {
+                var path = ""
+                for (name in listOf("$top\nforged", "x".repeat(200), "y".repeat(200), "z".repeat(200))) {
+                    path = "$path/$name"
+                    m.vfs.createDirectory(VfsPath.parse(path))
+                }
+                m.vfs.mount(VfsPath.parse(path), TestMemoryFileSystem(), readOnly = false, source = source)
+            }
+            val identity = savePrompt(h, store) { m ->
+                mountDeep(m, "data", "disk:data")
+                mountDeep(m, "weird", "weird")
+            }
+            // data は開けない（落とす）。その後の weird（知らないマウント）で冷えた起動になる
+            h.scheduler.hooks.bootVolumes = BootVolumeOpener { id -> if (id == "root") BootVolume(TestMemoryFileSystem(), readOnly = false) else null }
+            LogRecorder.capture("kibicomputers.restore").use { log ->
+                val finished = Finished()
+                val m = restore(h, store, identity, finished)
+                assertColdBoot(m, finished, ColdBootCause.MOUNT)
+                val lines = log.messages().filter { identity.id.toString() in it }
+                assertEquals(2, lines.size, "$lines")
+                for (line in lines) {
+                    assertFalse('\n' in line, line)
+                    assertEquals(GuestLogLimiter.MAX_MESSAGE_CHARS, line.length, line)
+                }
+                assertTrue(lines[0].contains("ディスク data を開けないので、マウントを落とす"), lines[0])
+                assertTrue(lines[1].contains("戻せないので冷えた起動にする"), lines[1])
+                m.close()
+            }
         }
     }
 

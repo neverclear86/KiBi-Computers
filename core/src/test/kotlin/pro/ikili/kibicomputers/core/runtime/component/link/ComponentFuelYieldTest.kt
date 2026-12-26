@@ -146,7 +146,7 @@ class ComponentFuelYieldTest {
     }
 
     @Test
-    fun `段1を断られたモジュールだけ段2で変換し、待機点型のまま動き、理由は1回だけログに出す`() {
+    fun `段1を断られたモジュールだけ段2で変換し、待機点型のまま動き、理由を残す`() {
         val p = load(shape(simd = true), getHost, metered = true)
         assertTrue(p.waitPoints, "待機点への変換までやめた: ${p.waitPointRejection}")
         // aux は段1で変換できる
@@ -155,9 +155,8 @@ class ComponentFuelYieldTest {
         val reason = p.fuelYieldRejection!!
         assertTrue(reason.contains("core モジュール"), reason)
         assertTrue(reason.contains("SIMD"), reason)
-        assertFalse(FuelYieldRejectionLog.report(p.sha256, reason), "読み込みで理由を出していない")
-        // 待機点に変換できなかった理由のログ（BLOCKING に落ちた理由）とは別に覚える
-        assertTrue(WaitPointRejectionLog.report(p.sha256, "テストから"), "待機点の理由のログと分けていない")
+        // 待機点に変換できなかった理由のログ（BLOCKING に落ちた理由）には出さない
+        assertTrue(WaitPointRejectionLog.report(p.sha256, "テストから"), "待機点の理由のログに出した")
         val (value, env) = runToEnd(p)
         assertEquals(expected(), value)
         // main（段2）の燃料切れはその場で足し、aux（段1）の燃料切れは巻き戻す

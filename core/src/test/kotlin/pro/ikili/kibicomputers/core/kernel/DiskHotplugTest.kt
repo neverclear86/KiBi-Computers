@@ -27,6 +27,9 @@ import pro.ikili.kibicomputers.core.wasi.p1.WasiP1Driver
 import pro.ikili.kibicomputers.core.kernel.vfs.DiskFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.DiskQuota
 import pro.ikili.kibicomputers.core.kernel.vfs.Errno
+import pro.ikili.kibicomputers.core.kernel.vfs.FileStat
+import pro.ikili.kibicomputers.core.log.GuestLogLimiter
+import pro.ikili.kibicomputers.core.log.LogRecorder
 import pro.ikili.kibicomputers.core.kernel.vfs.FileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.kernel.vfs.FsUsage
@@ -40,6 +43,7 @@ import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
@@ -461,6 +465,40 @@ class DiskHotplugTest {
             assertFalse(m.disksChanged(DiskSnapshot.EMPTY))
             assertEquals(listOf(Triple("disk-inserted", "d1", ""), Triple("disk-removed", "d1", "")), m.diskEvents(q))
             m.close()
+        }
+    }
+
+    @Test
+    fun `#1198 自動マウントの失敗が同じ台で繰り返しても、ログは1行で、残りは要約に数える`() = timeout(limit) {
+        val broken = AtomicBoolean()
+        val inner = rootFs()
+        // 根の /mnt の下を調べると投げる（位置の確かめの FsException でない失敗が、自動マウントの外まで届く）
+        val root = object : FileSystem by inner {
+            override fun stat(path: VfsPath): FileStat {
+                check(!broken.get() || !path.toString().startsWith("/mnt/")) { "壊れた根" }
+                return inner.stat(path)
+            }
+        }
+        LogRecorder.capture("kibicomputers.guest").use { log ->
+            Harness(execRuntime = EndiveRuntime()).use { h ->
+                val b = boot(h, "root", disks = Disks(root))
+                val m = b.m
+                val q = m.subscribeAll()
+                broken.set(true)
+                val ids = listOf("root", "d1", "d2", "d3")
+                for (n in 2..ids.size) {
+                    assertFalse(m.disksChanged(snapshot(*ids.take(n).toTypedArray())))
+                    eventually(10_000, "disk-inserted が来ない") { m.diskEvents(q).size >= n - 1 }
+                }
+                val line = log.messages().single()
+                assertTrue(line.startsWith("マシン ${m.id} のディスク d1 を自動マウントできない"), line)
+                assertTrue(line.contains("壊れた根"), line)
+                h.scheduler.guestLogs.flushPending()
+                val summary = log.messages().drop(1).single()
+                assertTrue(summary.contains("${GuestLogLimiter.Kind.AUTO_MOUNT.label} 2 回"), summary)
+                broken.set(false)
+                m.close()
+            }
         }
     }
 

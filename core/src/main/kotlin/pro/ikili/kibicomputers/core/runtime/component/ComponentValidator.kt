@@ -68,8 +68,6 @@ internal object ComponentValidator {
     /** 標準エラー出力・標準出力から取っておくバイト数 */
     private const val MAX_OUTPUT_BYTES = 4096
 
-    private val LOG: System.Logger = System.getLogger("kibicomputers.component")
-
     /**
      * Endive の WASI のログを黙らせるもの。初めて使うときに作る（Endive のクラスが見えないときに、このオブジェクトの
      * 初期化ではなく、[validate] の中の [LinkageError] として失敗させ、[WasmLoadException] に包むため）
@@ -90,7 +88,7 @@ internal object ComponentValidator {
     @Throws(WasmLoadException::class)
     fun warmUp() {
         if (warm) return
-        guarded("初期化") { module }
+        guarded(ValidatorFailureLog.Phase.INITIALIZATION) { module }
         // 初めての実行では、wasm-tools の巨大なクラスの読み込みと初期化が走る。空のコンポーネントを1回検証して済ませる
         validate(EMPTY_COMPONENT)
         warm = true
@@ -119,7 +117,7 @@ internal object ComponentValidator {
      */
     @Throws(WasmLoadException::class, WasmTrapException::class)
     fun validate(bytes: ByteArray, maxMemoryPages: Int = MAX_MEMORY_PAGES, mapMessage: (String) -> String = { it }) {
-        val m = guarded("初期化") { module }
+        val m = guarded(ValidatorFailureLog.Phase.INITIALIZATION) { module }
         val stderr = BoundedOutput(MAX_OUTPUT_BYTES)
         val exit = try {
             run(m, bytes, stderr, maxMemoryPages)
@@ -214,7 +212,7 @@ internal object ComponentValidator {
     }
 
     /** 検証器そのものの準備（内容ではない失敗は、内部の失敗と分かるメッセージにしてログに出す） */
-    private inline fun <T> guarded(phase: String, block: () -> T): T = try {
+    private inline fun <T> guarded(phase: ValidatorFailureLog.Phase, block: () -> T): T = try {
         block()
     } catch (e: LinkageError) {
         throw internalFailure(e, phase)
@@ -222,9 +220,9 @@ internal object ComponentValidator {
         throw internalFailure(e, phase)
     }
 
-    private fun internalFailure(e: Throwable, phase: String = "実行"): WasmLoadException {
-        LOG.log(System.Logger.Level.ERROR, "コンポーネントの検証器（wasm-tools）を動かせない（$phase）", e)
-        return WasmLoadException("コンポーネントの検証器を動かせない（内部の失敗。$phase）: $e", e)
+    private fun internalFailure(e: Throwable, phase: ValidatorFailureLog.Phase = ValidatorFailureLog.Phase.EXECUTION): WasmLoadException {
+        ValidatorFailureLog.SHARED.report(phase, e)
+        return WasmLoadException("コンポーネントの検証器を動かせない（内部の失敗。${phase.label}）: $e", e)
     }
 
     /** 先頭の [max] バイトだけ取っておく出力 */

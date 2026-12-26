@@ -244,8 +244,8 @@ object CoreLogGameTests {
      * 接続層の通知が投げた例外を `Machine.safely` が捨てるとき、`kibicomputers.machine` の WARNING が log4j の root
      * （`latest.log` の出口）まで届く（#674・#673）。捨てた後も、マシンは次の起動を受け付け、その失敗の通知もまた配られる（同じ例外の2回目は DEBUG なので WARNING は1件のまま）。
      *
-     * 1.21.1 の接続層（`ServerMachines`）を通すと、`ManagedHost` が接続層の例外を先に捕まえて ERROR に出すので、
-     * `Machine.safely` まで届かない。ここでは自前のスケジューラでマシンを作り、包まない [MachineHost] を直に渡す。
+     * `MachineManager` を通す道（1.21.1 の `ServerMachines`）でも、包み（`ManagedHost`）は接続層の例外を捕まえずに投げるので、同じ `Machine.safely` に届く（#1198）。
+     * ここでは、必ず投げる [MachineHost] を渡すために、自前のスケジューラでマシンを直に作る。
      * スケジューラを分けるので、スタックトレースを付けた場所の記録（`claimHostFailureTrace`）もほかのテストと共有しない。
      */
     @JvmStatic

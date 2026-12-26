@@ -1,0 +1,57 @@
+package kibi:device@0.1.0;
+
+/// デバイス（#65。ADR 0065）の呼び出しで使う型。
+/// p1 の import として出す形は #77（ADR 0077）。
+interface types {
+    /// 引数・結果の値は、イベントと同じ `kibi:kernel/types` の value。引数と結果のそれぞれで、array・table の見出しも含めて
+    /// 1,024 個まで、入れ子は 8 段まで、text（UTF-8）と bytes の中身の合計は 64 KiB まで（数と段は仮の値。確定は #251）
+    use kibi:kernel/types@0.1.0.{error-code, value};
+
+    /// つないでいるデバイス1つ
+    record device-info {
+        /// 小文字の UUID（36 文字）
+        address: string,
+        /// `<名前空間>:<名前>`（例: `kibicomputers:screen`）
+        kind: string,
+        /// 属性（キー、値）。同じキーが複数回出ることがある。知らないキーは無視する（後から増える）。
+        /// 今のキーは "side" だけ: ケースの隣にあるデバイスにだけ付き、値はケースのどの面の隣かを表す絶対方位（"north"・"south"・"east"・"west"・"up"・"down"）。
+        /// "interface" は、標準の型の名前のために予約してある（今は出ない）
+        attributes: list<tuple<string, string>>,
+    }
+
+    /// もう一度実行してよいか。書いていないメソッドは non-idempotent になる
+    enum method-effect {
+        /// 読むだけ。何も変えない
+        read-only,
+        /// 変えるが、同じ引数で何度実行しても、1 回実行したのと同じ
+        idempotent,
+        /// 実行するたびに変わる（か、分からない）。結果が分からないまま繰り返してはいけない
+        non-idempotent,
+    }
+
+    /// メソッド1つ
+    record method-info {
+        name: string,
+        /// メインスレッドで実行する（次の tick の中で実行するので、結果まで時間がかかる）
+        main-thread: bool,
+        effect: method-effect,
+    }
+
+    /// 呼び出しの失敗。kernel・detached・no-such-method は、メソッドを実行していない。
+    /// bad-arguments・failed・interrupted は、実行したかもしれない（もう一度呼んでよいかは method-info の effect で決める）。
+    /// 文は人が読むためのもので、中身は約束しない
+    variant call-error {
+        /// カーネルの失敗。引数の並びの誤りは invalid、引数が上限を超えたら too-big
+        kernel(error-code),
+        /// デバイスが外れている（ハンドルは残る）
+        detached,
+        /// そのメソッドがない
+        no-such-method,
+        /// 引数の数や型が、メソッドの求めるものと違う
+        bad-arguments(string),
+        /// デバイスが返した失敗。結果が上限を超えたときもこれ
+        failed(string),
+        /// 結果が分かる前に途切れた（マシンの停止、保存と復元など）
+        interrupted,
+    }
+}

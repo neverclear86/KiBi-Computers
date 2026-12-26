@@ -1,6 +1,7 @@
 # 0452: プロセスの一覧（kibi:process の list-processes）
 
 - 状態: 採用
+- 注記（#1276）: ADR 1276 で改めた。今の決まりは [`docs/design/kibi-abi.md`](../design/kibi-abi.md)
 - Issue: #452（task。`ps` のためのシステムコール。#103 から分けた）。前提: ADR 0073（`kibi:*` の WIT と p1 の import の導き方）、0074（`kibi:process`。Q6-A で一覧を先送りした）、0046（終了待ち・親なしのゾンビ）
 - 後続: #454（`ps` コマンド）、#251（仮の値の確定）、#262〜#268（p2・p3 の層）
 - ABI の選択（Q1〜Q5）は、#452 のプランへのオーナーの回答（Q3 は D、ほかは A）で決めた
