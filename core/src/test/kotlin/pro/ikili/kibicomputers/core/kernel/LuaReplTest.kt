@@ -64,6 +64,16 @@ class LuaReplTest {
     private fun Harness.awaitOutput(host: ConsoleHost, expected: String) =
         tickUntil("出力が「$expected」で終わらない") { host.text().endsWith(expected) }
 
+    /** [input] を打ち、その後に増えた出力が [expected] で終わるまで tick を進める。打つ前の出力が [expected] で終わっていても抜けない */
+    private fun Harness.typeAndAwait(m: Machine, host: ConsoleHost, input: String, expected: String) {
+        val mark = host.text().length
+        eventuallyAfter(
+            describe = { "「$input」の後の出力が「$expected」で終わらない: ${host.text().substring(mark)}" },
+            cause = { m.offerConsoleInput(input.toByteArray()) },
+            step = { scheduler.tick() },
+        ) { host.text().substring(mark).endsWith(expected) }
+    }
+
     @Test
     fun `式の評価・複数行の入力・履歴の呼び戻しができ、Ctrl+Dで終わる`() = timeout(limit) {
         Harness(execRuntime = EndiveRuntime()).use { h ->
@@ -76,30 +86,25 @@ class LuaReplTest {
 
             // 式はそのまま値が出る
             var mark = host.text().length
-            m.offerConsoleInput("1+1\r".toByteArray())
-            h.awaitOutput(host, "2\r\n> ")
+            h.typeAndAwait(m, host, "1+1\r", "2\r\n> ")
             assertEquals("1+1\r\n2\r\n> ", host.text().substring(mark))
 
             // 終わっていない文は続きの行（>> ）を待つ
             mark = host.text().length
-            m.offerConsoleInput("for i = 1, 2 do\r".toByteArray())
-            h.awaitOutput(host, ">> ")
-            m.offerConsoleInput("print(i * 10)\r".toByteArray())
-            h.awaitOutput(host, ">> ")
-            m.offerConsoleInput("end\r".toByteArray())
-            h.awaitOutput(host, "20\r\n> ")
+            h.typeAndAwait(m, host, "for i = 1, 2 do\r", ">> ")
+            h.typeAndAwait(m, host, "print(i * 10)\r", ">> ")
+            h.typeAndAwait(m, host, "end\r", "20\r\n> ")
             assertEquals("for i = 1, 2 do\r\n>> print(i * 10)\r\n>> end\r\n10\r\n20\r\n> ", host.text().substring(mark))
 
             // 上の矢印で前の行（end、print、for、1+1 の順）を呼び戻す。4つ前が 1+1
             mark = host.text().length
-            m.offerConsoleInput("\u001b[A\u001b[A\u001b[A\u001b[A\r".toByteArray())
-            h.awaitOutput(host, "2\r\n> ")
+            h.typeAndAwait(m, host, "\u001b[A\u001b[A\u001b[A\u001b[A\r", "2\r\n> ")
             assertTrue(host.text().substring(mark).endsWith("1+1\r\n2\r\n> "), host.text().substring(mark))
 
-            // エラーは表示して REPL を続ける
-            m.offerConsoleInput("error('boom')\r".toByteArray())
-            h.awaitOutput(host, "> ")
-            h.tickUntil("エラーが出ない") { host.text().contains("boom") }
+            // エラーは表示して REPL を続ける（打った行のエコーにも boom があるので、エラーの文の形で見る）
+            mark = host.text().length
+            h.typeAndAwait(m, host, "error('boom')\r", "\r\n> ")
+            assertTrue(": boom" in host.text().substring(mark), host.text().substring(mark))
 
             // 空の行で Ctrl+D を押すと終わる
             m.offerConsoleInput(byteArrayOf(0x04))

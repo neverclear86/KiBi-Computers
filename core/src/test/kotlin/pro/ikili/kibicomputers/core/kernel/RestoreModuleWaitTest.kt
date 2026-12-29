@@ -240,8 +240,16 @@ class RestoreModuleWaitTest {
     private fun Harness.ranOnce(m: Machine): Boolean = events.any { it.first == m.id && it.second == MachineState.RUNNING }
 
     /** 復元がすべてモジュールの読み込みを待っていて、起動用のスレッドを1本も使っていない */
-    private fun Harness.restoresParked(loading: Int): Boolean =
-        scheduler.programs.loadingCount == loading && scheduler.bootExecutor.activeCount == 0 && scheduler.bootExecutor.queue.isEmpty()
+    private fun Harness.restoresParked(loading: Int): Boolean = scheduler.programs.loadingCount == loading && bootThreadsIdle()
+
+    private fun Harness.bootThreadsIdle(): Boolean = scheduler.bootExecutor.activeCount == 0 && scheduler.bootExecutor.queue.isEmpty()
+
+    /**
+     * 起動用のスレッドが、[since]（仕事を渡す前に取った完了の数）より後に [tasks] 個以上の仕事を終えて、空いた。
+     * 空きだけを見ると、渡した仕事が走り出す前にも成り立つ
+     */
+    private fun Harness.bootThreadsFinished(since: Long, tasks: Int = 1): Boolean =
+        scheduler.bootExecutor.completedTaskCount >= since + tasks && bootThreadsIdle()
 
     @Test
     fun `復元のモジュールの読み込みも、JVMの中の共有の表を通る（#991）`() = timeout(limit) {
@@ -333,11 +341,12 @@ class RestoreModuleWaitTest {
                 assertEquals(max, programs.pendingOf(m.id))
 
                 val finished = Finished()
-                assertTrue(m.restore(request(saved, store, finished)))
+                val tasksBefore = h.scheduler.bootExecutor.completedTaskCount
                 // やり直しの合間は、起動用のスレッドを持たない
-                eventually(10_000, "やり直しの合間に起動用のスレッドが空かない") {
-                    h.scheduler.bootExecutor.activeCount == 0 && h.scheduler.bootExecutor.queue.isEmpty()
-                }
+                eventuallyAfter(
+                    describe = { "やり直しの合間に起動用のスレッドが空かない" },
+                    cause = { assertTrue(m.restore(request(saved, store, finished))) },
+                ) { h.bootThreadsFinished(tasksBefore) }
                 Thread.sleep(200)
                 h.scheduler.tick()
                 assertTrue(m.isRestoring, "混んでいる間は冷えた起動に落とさない")
@@ -435,7 +444,7 @@ class RestoreModuleWaitTest {
                 assertEquals(1, h.scheduler.programs.loadingCount)
 
                 gate.countDown()
-                eventually(10_000) { h.scheduler.programs.loadingCount == 0 && h.scheduler.bootExecutor.activeCount == 0 }
+                eventually(10_000) { h.scheduler.programs.loadingCount == 0 && h.bootThreadsIdle() }
                 repeat(5) { h.scheduler.tick() }
                 val (machine, outcome, cause) = finished.outcomes.single()
                 assertTrue(machine === m)
@@ -587,10 +596,11 @@ class RestoreModuleWaitTest {
                 started.awaitOrFail()
 
                 val finished = Finished()
-                assertTrue(m.restore(request(saved, store, finished)))
-                eventually(10_000, "やり直しの合間に起動用のスレッドが空かない") {
-                    h.scheduler.bootExecutor.activeCount == 0 && h.scheduler.bootExecutor.queue.isEmpty()
-                }
+                val tasksBefore = h.scheduler.bootExecutor.completedTaskCount
+                eventuallyAfter(
+                    describe = { "やり直しの合間に起動用のスレッドが空かない" },
+                    cause = { assertTrue(m.restore(request(saved, store, finished))) },
+                ) { h.bootThreadsFinished(tasksBefore) }
                 Thread.sleep(100)
                 assertTrue(m.isRestoring)
 
@@ -608,10 +618,10 @@ class RestoreModuleWaitTest {
                     eventually(10_000, "やり直しの続きが待ち行列に溜まらない") { h.scheduler.bootExecutor.queue.isNotEmpty() }
                     m.stop()
                     val getsAfterCancel = modules.gets.get()
-                    // 溜まった続きを動かす（取り消し済みなので、読み込みを頼まない）
-                    blocker.countDown()
-                    eventually(10_000, "溜まった続きが動かない") {
-                        h.scheduler.bootExecutor.activeCount == 0 && h.scheduler.bootExecutor.queue.isEmpty()
+                    // 溜まった続きを動かす（取り消し済みなので、読み込みを頼まない）。塞いだ仕事と続きの 2 つが終わるまで待つ
+                    val tasksBeforeRelease = h.scheduler.bootExecutor.completedTaskCount
+                    eventuallyAfter(describe = { "溜まった続きが動かない" }, cause = { blocker.countDown() }) {
+                        h.bootThreadsFinished(tasksBeforeRelease, tasks = 2)
                     }
                     // タイマーが残っていても、頼まず、積まない
                     Thread.sleep(200)

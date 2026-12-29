@@ -396,6 +396,19 @@ internal fun eventuallyLocked(m: Machine, describe: () -> String, step: () -> Un
 internal fun <T> eventuallyEquals(expected: T, message: String = "値がそろわない", actual: () -> T) =
     eventuallyDescribe(5_000, { "$message: $expected を待っているが ${actual()}" }) { actual() == expected }
 
+/**
+ * [cause] で起こす出来事の後を待つ（`docs/design/verification.md` の形 G）。[happened] が [cause] の前からもう真なら、出来事の前と後を
+ * 見分けていないので落とす（前からあるプロンプトや READY を選んだとき）。[step]（`tick` など）は、真になるまで回す。
+ *
+ * 見分けるのは起こす前だけなので、起こした後の途中の状態（打った行のエコーや、まだ一度も走っていないプロセス）は [happened] で除く。
+ * もう起きていてよい待ち（後始末で返るものなど）は [eventually] のままでよい
+ */
+internal fun eventuallyAfter(describe: () -> String, cause: () -> Unit, step: () -> Unit = {}, happened: () -> Boolean) {
+    assertTrue(!happened()) { "出来事の前から成り立っている: ${describe()}" }
+    cause()
+    eventuallyDescribe(60_000, describe) { happened().also { if (!it) step() } }
+}
+
 /** 待ちが遅れたことを報告する行の頭（#916）。core の `test` タスクが、この頭の行を Gradle のコンソール（CI のログ）に写す */
 internal const val SLOW_WAIT_MARKER = "#916 遅れ"
 

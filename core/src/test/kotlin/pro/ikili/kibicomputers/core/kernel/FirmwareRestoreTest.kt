@@ -81,6 +81,13 @@ class FirmwareRestoreTest {
         return m to outcomes.single()
     }
 
+    /** 戻した prompt に続きの入力を打ち、答えの行（行番号・打った行・ハッシュ）を待つ。打った行だけなら、答える前のエコーでも出る */
+    private fun assertAnswers(h: Harness, m: Machine, host: Console) = eventuallyAfter(
+        describe = { "戻したプロセスが答えない: ${host.text}" },
+        cause = { m.offerConsoleInput("hello\n".toByteArray()) },
+        step = { h.scheduler.tick() },
+    ) { "1 hello " in host.text }
+
     @Test
     fun `プログラムだけで起動した台を戻すと、根を今の設定のプログラムで作り直して続きの入力に答える`() = timeout(limit) {
         val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
@@ -91,12 +98,7 @@ class FirmwareRestoreTest {
             val (m, result) = restore(h, saved, store, config, host)
             assertEquals(RestoreOutcome.RESTORED to null, result)
             assertEquals(listOf("/" to "firmware", "/tmp" to "tmp", "/dev" to "dev"), mounts(m))
-            m.offerConsoleInput("hello\n".toByteArray())
-            eventually(60_000, "戻したプロセスが答えない") {
-                h.scheduler.tick()
-                Thread.sleep(1)
-                host.text.contains("hello")
-            }
+            assertAnswers(h, m, host)
             m.close()
         }
     }
@@ -119,12 +121,7 @@ class FirmwareRestoreTest {
             m.vfs.close(file)
             assertArrayEquals(other, bytes.copyOf(n))
             // 動いていたプロセスは、保存したときのモジュール（prompt）がハッシュで戻って、続きの入力に答える
-            m.offerConsoleInput("hello\n".toByteArray())
-            eventually(60_000, "戻したプロセスが答えない") {
-                h.scheduler.tick()
-                Thread.sleep(1)
-                host.text.contains("hello")
-            }
+            assertAnswers(h, m, host)
             m.close()
         }
     }

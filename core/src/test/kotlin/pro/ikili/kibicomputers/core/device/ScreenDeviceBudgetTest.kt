@@ -16,6 +16,7 @@ import pro.ikili.kibicomputers.core.kernel.MachineConfig
 import pro.ikili.kibicomputers.core.kernel.MachineHost
 import pro.ikili.kibicomputers.core.kernel.MachineState
 import pro.ikili.kibicomputers.core.kernel.awaitOrFail
+import pro.ikili.kibicomputers.core.kernel.eventuallyAfter
 import pro.ikili.kibicomputers.core.kernel.eventuallyDescribe
 import pro.ikili.kibicomputers.core.kernel.joinOrFail
 import pro.ikili.kibicomputers.core.kernel.shutdownInCleanup
@@ -73,6 +74,23 @@ class ScreenDeviceBudgetTest {
             condition()
         }
 
+    /** [input] を貼り付け、[shown] が真になるまで tick を回す。[shown] は、貼り付ける前の画面と打った行のエコーでは成り立たない形にする */
+    private fun Booted.pasteAndTickUntil(input: String, describe: () -> String, shown: () -> Boolean) =
+        eventuallyAfter(describe, cause = { keyboard.input(KeyboardEvent.Paste(input)) }, step = { tick() }, happened = shown)
+
+    /** 画面の空でない行。書いている途中を読まないように、表示デバイスのロックを取る */
+    private fun Booted.shownLines(): List<String> {
+        console.display.lock.lock()
+        try {
+            return lines(console.screen).filter { it.isNotEmpty() }
+        } finally {
+            console.display.lock.unlock()
+        }
+    }
+
+    /** 起動の表示と打った行のエコーが流れて消え、画面が空白と `x` だけになった */
+    private fun Booted.showsOnlyFloodOutput(): Boolean = shownLines().all { line -> line.all { it == 'x' || it == ' ' } }
+
     // 1 tick 進め、使ったセルの数が上限（と1回の操作の分）に収まることを確かめる
     private fun Booted.tick() {
         manager.tick()
@@ -85,16 +103,11 @@ class ScreenDeviceBudgetTest {
         val screen = TextBuffer(40, 10)
         // 3,000 行の出力は、メインスレッドで書くなら何十 tick もかかる上限
         boot(screen, 2_000) { b ->
-            b.keyboard.input(KeyboardEvent.Paste("for i=1,3000 do print(i) end\n"))
             var held = false
-            b.tickUntil({ "最後まで出ない: ${lines(screen)}" }) {
+            // 最後の行がプロンプトなのは、貼り付ける前から成り立つ。最後の出力の行とその後のプロンプトを待つ（#1415）
+            b.pasteAndTickUntil("for i=1,3000 do print(i) end\n", { "最後まで出ない: ${lines(screen)}" }) {
                 held = held || b.machine.consoleOutputHeld
-                b.console.display.lock.lock()
-                try {
-                    lines(screen).lastOrNull { it.isNotEmpty() } == ">"
-                } finally {
-                    b.console.display.lock.unlock()
-                }
+                b.shownLines().takeLast(2) == listOf("3000", ">")
             }
             assertFalse(held, "メインスレッドで出力を止めない（#355）")
             val shown = lines(screen).filter { it.isNotEmpty() }
@@ -130,8 +143,8 @@ class ScreenDeviceBudgetTest {
                     go.await()
                 }
             }
-            b.keyboard.input(KeyboardEvent.Paste("while true do io.write((\"\\27[Sx\"):rep(5000)) end\n"))
-            b.tickUntil({ "出力が出ない: ${lines(screen)}" }) { lines(screen).none { it.startsWith("> while") } }
+            // 打った行がないことは、エコーが出る前にも成り立つ。書き手がエコーの書き出しで止まると、狙った状態にならない
+            b.pasteAndTickUntil("while true do io.write((\"\\27[Sx\"):rep(5000)) end\n", { "出力が出ない: ${lines(screen)}" }) { b.showsOnlyFloodOutput() }
             armed.set(true)
             b.tickUntil({ "書き手が止まらない" }) { reached.count == 0L }
             try {
@@ -158,8 +171,10 @@ class ScreenDeviceBudgetTest {
         // 出力し続ける台ごとに、メインスレッドが表示デバイスのロックを待つと、その台数に比例して tick が重くなる（#351）
         val screen = TextBuffer(40, 10)
         boot(screen, ScreenDevice.DEFAULT_CELLS_PER_TICK) { b ->
-            b.keyboard.input(KeyboardEvent.Paste("local i = 0 while true do i = i + 1 print(i) end\n"))
-            b.tickUntil({ "出力が出ない: ${lines(screen)}" }) { lines(screen).none { it.startsWith("> local") } }
+            // 起動の表示と打った行が流れて消え、数の行だけになるまで待つ
+            b.pasteAndTickUntil("local i = 0 while true do i = i + 1 print(i) end\n", { "出力が出ない: ${lines(screen)}" }) {
+                b.shownLines().let { shown -> shown.isNotEmpty() && shown.all { line -> line.all(Char::isDigit) } }
+            }
             // 書き手が表示デバイスに書いている最中（ロックを持ったまま）を、別のスレッドでロックを持って作る
             val holding = CountDownLatch(1)
             val release = CountDownLatch(1)
@@ -173,8 +188,11 @@ class ScreenDeviceBudgetTest {
                 }
             }
             holder.start()
+            val before: List<String>
             try {
                 holding.awaitOrFail("表示デバイスのロックを持てない")
+                // ロックを持っている間は書き手が書けないので、空ける前の画面
+                before = lines(screen)
                 // その間も、Lua は TTY に書き、TTY の印を積む（表示デバイスに書けずに待つ）
                 repeat(20) {
                     val start = System.nanoTime()
@@ -188,7 +206,6 @@ class ScreenDeviceBudgetTest {
                 holder.joinOrFail("表示デバイスのロックを持つスレッドが終わらない") // 割り込まれた後も、期限つきで待って元の失敗を残す（#916）
             }
             // ロックが空けば、書き手が続きを書き、出力は止まらない
-            val before = lines(screen)
             b.tickUntil({ "出力が続かない: ${lines(screen)}" }) { lines(screen) != before }
             assertFalse(b.machine.consoleOutputHeld)
             assertEquals(MachineState.RUNNING, b.machine.state)
@@ -198,9 +215,8 @@ class ScreenDeviceBudgetTest {
     private fun flood(unit: String) {
         val screen = TextBuffer(160, 50)
         boot(screen, ScreenDevice.DEFAULT_CELLS_PER_TICK) { b ->
-            b.keyboard.input(KeyboardEvent.Paste("while true do io.write((\"$unit\"):rep(5000)) end\n"))
-            // 打った行が流れて消えるまで待つ（Lua が動きだした）
-            b.tickUntil({ "出力が出ない: ${lines(screen)}" }) { lines(screen).none { it.startsWith("> while") } }
+            // 打った行が流れて消え、出力だけになるまで待つ（Lua が動きだした）
+            b.pasteAndTickUntil("while true do io.write((\"$unit\"):rep(5000)) end\n", { "出力が出ない: ${lines(screen)}" }) { b.showsOnlyFloodOutput() }
             var held = 0
             var totalNanos = 0L
             repeat(300) { i ->

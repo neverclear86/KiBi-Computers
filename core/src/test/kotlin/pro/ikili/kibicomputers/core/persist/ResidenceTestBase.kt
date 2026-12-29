@@ -18,8 +18,11 @@ import pro.ikili.kibicomputers.core.kernel.ResolvedDisk
 import pro.ikili.kibicomputers.core.kernel.SchedulerConfig
 import pro.ikili.kibicomputers.core.kernel.boot.BootVolume
 import pro.ikili.kibicomputers.core.kernel.boot.BootVolumeOpener
+import pro.ikili.kibicomputers.core.kernel.eventuallyAfter
 import pro.ikili.kibicomputers.core.kernel.failOnInterrupt
+import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.kernel.shutdownInCleanup
+import pro.ikili.kibicomputers.core.kernel.time.ManualClock
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.machine.MachineErrorListener
@@ -134,16 +137,19 @@ abstract class ResidenceTestBase {
             residence.load(SavedReference(id, generation, epoch))
         }
 
-        /** 電源を入れて、init が待機点で眠るまで待つ */
+        /** 電源を入れて、init が眠る（待ちに入る）まで待つ */
         fun powerOn(): Machine {
             assertEquals(ComputerStatus.RUNNING, case.turnOn(manager, at, ALL_PARTS, true, MachineConfig.DEFAULT, environment))
             val machine = case.machine!!
-            assertTrue(machine.boot(boot))
-            awaitReady()
+            // READY だけでは足りない: 起動する前も、init が一度も走っていなくても（CREATED・スレッドのない RUNNABLE）真になり、
+            // その後の保存の間に走り出した init が、写しの中で殺される（#1413）
+            eventuallyAfter(
+                describe = { "init が眠らない: ${case.saveReadiness()} ${machine.describeProcesses()}" },
+                cause = { assertTrue(machine.boot(boot)) },
+                step = ::advance,
+            ) { !machine.isBooting && machine.processState(1) == ProcessState.WAITING_EVENT && case.saveReadiness() == SaveReadiness.READY }
             return machine
         }
-
-        fun awaitReady() = tickUntil("待機点に来ない: ${case.saveReadiness()}") { !case.machine!!.isBooting && case.saveReadiness() == SaveReadiness.READY }
 
         fun save(): PendingSave = residence.captureAndSubmitAttempt(CapturePolicy.KILL_TRANSIENT).valueOrNull!!
 
@@ -165,8 +171,10 @@ abstract class ResidenceTestBase {
     }
 
     protected val boot = BootConfig.builder().addBootDisk(DISK).build()
+
+    /** 時計は進めないので、眠った init は起きない（起きると、保存の写しの中で走っていることがある） */
     protected val environment by lazy {
-        MachineEnvironment.builder().disks(DiskSnapshot.of(mapOf(DISK to ResolvedDisk(dir.resolve(DISK), 1L shl 20, 64)))).build()
+        MachineEnvironment.builder().disks(DiskSnapshot.of(mapOf(DISK to ResolvedDisk(dir.resolve(DISK), 1L shl 20, 64)))).clock(ManualClock()).build()
     }
 
     private fun newManager(): MachineManager<MachineOwner> {
@@ -186,11 +194,16 @@ abstract class ResidenceTestBase {
         return manager
     }
 
-    /** 書き込みの仕事を進めながら tick して [condition] を待つ（期限なし。止まったときはクラスの @Timeout が割り込む） */
+    /** 書き込みの仕事を進めて 1 tick 進める */
+    private fun advance() {
+        jobs.runAll()
+        manager.tick()
+    }
+
+    /** [advance] を回して [condition] を待つ（期限なし。止まったときはクラスの @Timeout が割り込む） */
     protected fun tickUntil(message: String, condition: () -> Boolean) {
         while (!condition()) {
-            jobs.runAll()
-            manager.tick()
+            advance()
             failOnInterrupt({ message }) { Thread.sleep(1) }
         }
     }
