@@ -1356,6 +1356,7 @@ class ShellTest {
             val pid = m.exec("/bin/sh", KernelDrivers.DEFAULT, SpawnOptions(args = listOf("sh"), env = mapOf("PATH" to "/bin"), fds = SpawnOptions.ROOT_PREOPEN))
             // (打つ行, Ctrl+C を送る相手の名前)。#473: Ctrl+C は、前景グループの生きているプロセスがちょうどその並びになったのを
             // カーネルで確かめてから1回だけ送る。出力や時間で待つと、遅いときに先に終わるはずの子（nap）へも届いてしまう。
+            // nap のある行は、nap が書き終えたことも確かめる。hang を起こしてから nap を起こすまでの間も、前景は hang だけなので。
             // 余分に送ると、行の編集中に入って $? を 130 にし、検査が偽の成功にも偽の失敗にもなりうる
             val steps = listOf<Pair<String, List<String>?>>(
                 "x=a; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do x=${'$'}x${'$'}x; done" to null,
@@ -1398,7 +1399,8 @@ class ShellTest {
                     }
                     target != null && !sent -> m.lock.withLockValue {
                         // 確かめてから送るまでを同じロックの中で行う（hang と cat は自分では終わらないので、並びは変わらない）
-                        if (m.foregroundProcesses().map { it.args.first() } == target) {
+                        val napDone = !steps[next - 1].first.endsWith("| nap") || host.text().indexOf("napped\n", seen) >= 0
+                        if (napDone && m.foregroundProcesses().map { it.args.first() } == target) {
                             m.offerConsoleInput(byteArrayOf(3))
                             sent = true
                         }
