@@ -1661,7 +1661,7 @@ public class Machine private constructor(
     private fun endUnadoptedRestoredProcessesLocked() {
         for (process in kernel.processes.all()) {
             if (process.state.isTerminal || runtimes.containsKey(process.pid)) continue
-            process.state = ProcessState.KILLED
+            kernel.processes.finish(process, ProcessState.KILLED)
             process.wait = null
         }
     }
@@ -3101,8 +3101,8 @@ public class Machine private constructor(
         }
     }
 
-    /** [pid] にシグナルを送る（[ProcessLifecycle.killLocked]）。カーネルロックの中で呼ぶ */
-    internal fun killLocked(pid: Int, signal: KillSignal): KillResult = lifecycle.killLocked(pid, signal)
+    /** [pid] にシグナルを送る（[ProcessLifecycle.killLocked]）。カーネルロックの中で呼ぶ。ゲストが頼んだものなら [payer] が払う */
+    internal fun killLocked(pid: Int, signal: KillSignal, payer: HostWork? = null): KillResult = lifecycle.killLocked(pid, signal, payer)
 
     /** [pid] が今の起動の init か（カーネルロックの中） */
     internal fun isInitLocked(pid: Int): Boolean = kernel.initPid != 0 && pid == kernel.initPid

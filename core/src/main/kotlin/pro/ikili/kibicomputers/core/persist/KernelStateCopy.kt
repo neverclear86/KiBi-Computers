@@ -145,7 +145,7 @@ internal class KernelStateCopy private constructor(
     fun killInCopy(pid: Int) {
         val process = processes[pid] ?: return
         if (process.state.isTerminal) return
-        process.state = ProcessState.KILLED
+        processes.finish(process, ProcessState.KILLED)
         process.termSignal = KillSignal.KILL
         process.exitCode = null
         process.wait = null

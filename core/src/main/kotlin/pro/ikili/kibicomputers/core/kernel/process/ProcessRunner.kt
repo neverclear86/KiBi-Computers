@@ -1715,7 +1715,7 @@ internal class ProcessRunner(private val machine: Machine) {
         machine.releaseConsolePumpLocked(rt)
         val process = rt.process
         if (process.state.isTerminal) return
-        process.state = state
+        machine.kernel.processes.finish(process, state)
         process.exitCode = exitCode
         process.wait = null
         rt.waitSet?.unregister(machine.registry)
@@ -1946,7 +1946,7 @@ internal class ProcessRunner(private val machine: Machine) {
         override fun killProcessHandle(fd: Int, signal: KillSignal): KillResult {
             val (target, result) = lock.withLockValue {
                 val obj = processObjectLocked(fd)
-                obj.pid to machine.lifecycle.killProcessHandleLocked(obj, signal)
+                obj.pid to machine.lifecycle.killProcessHandleLocked(obj, signal, hostWork)
             }
             if (target == rt.pid && result == KillResult.DELIVERED) throw ProcessKilledException()
             return result
@@ -1965,7 +1965,7 @@ internal class ProcessRunner(private val machine: Machine) {
         override fun killProcessHandle(handle: HandleEntry, signal: KillSignal): KillResult {
             val (target, result) = lock.withLockValue {
                 val obj = processObjectOfLocked(handle)
-                obj.pid to machine.lifecycle.killProcessHandleLocked(obj, signal)
+                obj.pid to machine.lifecycle.killProcessHandleLocked(obj, signal, hostWork)
             }
             if (target == rt.pid && result == KillResult.DELIVERED) throw ProcessKilledException()
             return result
@@ -2003,7 +2003,7 @@ internal class ProcessRunner(private val machine: Machine) {
         }
 
         override fun kill(pid: Int, signal: KillSignal): KillResult {
-            val result = lock.withLockValue { machine.killLocked(pid, signal) }
+            val result = lock.withLockValue { machine.killLocked(pid, signal, hostWork) }
             if (pid == rt.pid && result == KillResult.DELIVERED) throw ProcessKilledException()
             return result
         }

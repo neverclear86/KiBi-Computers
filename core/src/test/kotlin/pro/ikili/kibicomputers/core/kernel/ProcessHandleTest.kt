@@ -124,10 +124,10 @@ class ProcessHandleTest {
     fun `killはハンドルの子に届き、終わった子にはalready-exited`() = env {
         val (pid, fd) = spawnChild(gated(Gate(m)))
         val obj = objOf(fd)
-        assertEquals(KillResult.DELIVERED, m.lock.withLockValue { m.lifecycle.killProcessHandleLocked(obj, KillSignal.TERMINATE) })
+        assertEquals(KillResult.DELIVERED, m.lock.withLockValue { m.lifecycle.killProcessHandleLocked(obj, KillSignal.TERMINATE, payer = null) })
         waitTerminal(pid)
         assertEquals(ExitStatus(pid, ExitReason.KILLED, 0, KillSignal.TERMINATE), status(fd))
-        assertEquals(KillResult.ALREADY_EXITED, m.lock.withLockValue { m.lifecycle.killProcessHandleLocked(obj, KillSignal.KILL) })
+        assertEquals(KillResult.ALREADY_EXITED, m.lock.withLockValue { m.lifecycle.killProcessHandleLocked(obj, KillSignal.KILL, payer = null) })
     }
 
     /** 子 A を刈り取ってから、同じ pid の子 B を作る。A のハンドルの fd と B の pid を返す */
@@ -152,7 +152,7 @@ class ProcessHandleTest {
     @Test
     fun `pidを使い回しても、古いハンドルのkillは新しい子に届かない`() = env {
         val (fd, b) = reusedPid()
-        assertEquals(KillResult.ALREADY_EXITED, m.lock.withLockValue { m.lifecycle.killProcessHandleLocked(objOf(fd), KillSignal.KILL) })
+        assertEquals(KillResult.ALREADY_EXITED, m.lock.withLockValue { m.lifecycle.killProcessHandleLocked(objOf(fd), KillSignal.KILL, payer = null) })
         repeat(20) { h.scheduler.tick() }
         assertTrue(!m.stateOf(b).isTerminal)
     }
