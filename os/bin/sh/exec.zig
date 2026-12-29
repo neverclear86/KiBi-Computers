@@ -1420,8 +1420,8 @@ fn pumpWrite(p: *Pending, ev: wasi.Event) void {
 const Stream = struct {
     buf: *Buffer,
     fd: io.Fd,
-    /// パイプラインの子の終わり（空きを待つ間も見て、Ctrl+C で止まった子があれば書くのをやめる）
-    watch: Watch,
+    /// パイプラインの子の終わり（空きを待つ間も見て、Ctrl+C で止まった子があれば書くのをやめる）。パイプラインで 1 つを使い続ける
+    watch: *Watch,
     /// 読む側が閉じた・書けない・子が Ctrl+C で止まった（それより後の出力は捨てる）
     broken: bool = false,
 };
@@ -1496,7 +1496,8 @@ fn pumpOut(st: *Stream, data: []const u8) bool {
     return true;
 }
 
-/// パイプラインなどの子の終わりを見る（子を待つ間と、途中の段の出力の空きを待つ間）
+/// パイプラインなどの子の終わりを見る（子を待つ間と、途中の段の出力の空きを待つ間）。同じ子には 1 つだけ作って使い続ける:
+/// 刈り取った後のハンドルも同じ終わり方を返すので、作り直すと [front_children] から 2 回引き、前面の段が動いているのに前景を取り戻す
 const Watch = struct {
     /// 子（段の位置ごと。シェルの中で動かす段は null）
     children: []const ?process.Child,
@@ -1557,12 +1558,13 @@ const MAX_SUBS = MAX_STAGES + MAX_PENDING + 1;
 /// 待つ間に、積んであるヒアドキュメントなどを少しずつ書き、[from] から後に積んだものは最後に片付ける。
 /// 会話的なシェルでは、どれかが Ctrl+C で止まったら、全部を待って片付けてから `$?` を入れて `Interrupted`
 pub fn waitChildren(children: []?process.Child, from: usize) Error!u8 {
-    return waitIo(children, from, null);
+    var w = Watch{ .children = children };
+    return waitIo(&w, from, null);
 }
 
-/// [waitChildren] に加えて、[sink] を書く側が閉じるまで読む。読んだものを置けなければ、子を止めて `OutOfMemory`
-fn waitIo(children: []?process.Child, from: usize, sink: ?*Sink) Error!u8 {
-    var w = Watch{ .children = children };
+/// [waitChildren] と同じだが、途中まで見た [w] の続きから待つ。[sink] があれば、書く側が閉じるまで読む。
+/// 読んだものを置けなければ、子を止めて `OutOfMemory`
+fn waitIo(w: *Watch, from: usize, sink: ?*Sink) Error!u8 {
     var failure: ?Error = null;
     var subs: [MAX_SUBS]wasi.Subscription = undefined;
     var events: [MAX_SUBS]wasi.Event = undefined;
@@ -1599,11 +1601,11 @@ fn waitIo(children: []?process.Child, from: usize, sink: ?*Sink) Error!u8 {
         }
     }
     if (failure != null) {
-        for (children, 0..) |maybe, i| {
+        for (w.children, 0..) |maybe, i| {
             if (!w.done[i]) if (maybe) |c| c.kill(.terminate) catch {};
         }
     }
-    for (children, 0..) |maybe, i| if (maybe) |c| {
+    for (w.children, 0..) |maybe, i| if (maybe) |c| {
         // 終わりを読まずに閉じる（上の失敗の道）と、終わっていた子はここで刈り取られる
         if (!w.done[i]) leaveFront(1);
         c.release();
@@ -1678,9 +1680,9 @@ fn runPipeline(first: *Node, count: usize) Error!void {
                 }
                 closeDeferred(&deferred_out);
                 // 語の展開のコマンド置換が Ctrl+C で止まったなら、打った行の残りをやめる
-                const started = children[0..@max(i, 1)];
-                if (e == error.Interrupted) return abandonStages(started, pm);
-                _ = try waitChildren(started, pm);
+                var started = Watch{ .children = children[0..@max(i, 1)] };
+                if (e == error.Interrupted) return abandonStages(&started, pm);
+                _ = try waitIo(&started, pm, null);
                 return e;
             };
             if (prev_read) |r| io.close(r) catch {};
@@ -1689,6 +1691,7 @@ fn runPipeline(first: *Node, count: usize) Error!void {
         prev_read = if (p) |pp| pp.read else null;
     }
     if (prev_read) |r| io.close(r) catch {};
+    var watch = Watch{ .children = children[0..@max(i, 1)] };
     var last_pure_status: ?u8 = null;
     // シェルの中で動かす段が Ctrl+C を受けた（展開の途中か、出力の空きを待つ間）
     var interrupted = false;
@@ -1699,7 +1702,7 @@ fn runPipeline(first: *Node, count: usize) Error!void {
             // 大きい出力は、ためすぎないよう、空きを待って書く
             deferred_out[k] = null;
             var buf = Buffer{};
-            var st = Stream{ .buf = &buf, .fd = t, .watch = .{ .children = children[0..i] } };
+            var st = Stream{ .buf = &buf, .fd = t, .watch = &watch };
             const prev = capture_buf;
             const prev_stream = stream;
             capture_buf = &buf;
@@ -1708,8 +1711,8 @@ fn runPipeline(first: *Node, count: usize) Error!void {
             capture_buf = prev;
             stream = prev_stream;
             // 読む子が Ctrl+C で止まると、空きを待つ側には、子の終わりより先にパイプの閉じが届くことがある。もう一度見る
-            if (st.broken) st.watch.poll();
-            if (st.watch.interrupted) |code| if (term != null) {
+            if (st.broken) watch.poll();
+            if (watch.interrupted) |code| if (term != null) {
                 state.status = code;
                 interrupted = true;
             };
@@ -1724,14 +1727,14 @@ fn runPipeline(first: *Node, count: usize) Error!void {
     }
     if (interrupted) {
         closeDeferred(&deferred_out);
-        return abandonStages(children[0..i], pm);
+        return abandonStages(&watch, pm);
     }
     if (failed) {
-        _ = try waitChildren(children[0..@max(i, 1)], pm);
+        _ = try waitIo(&watch, pm, null);
         state.status = 2;
         return;
     }
-    const st = try waitChildren(children[0..count], pm);
+    const st = try waitIo(&watch, pm, null);
     state.status = last_pure_status orelse st;
 }
 
@@ -1748,9 +1751,9 @@ fn runStage(node: *Node) bool {
 
 /// 打った行の残りをやめる: 起こした段を待って片付け、呼んだときの `$?`（130・131）を残して `Interrupted` を返す。
 /// 端末の Ctrl+C・Ctrl+\ は前景グループの全員にもう届いているので、シェルからは止めない
-fn abandonStages(children: []?process.Child, from: usize) Error {
+fn abandonStages(w: *Watch, from: usize) Error {
     const status = state.status;
-    _ = waitChildren(children, from) catch {};
+    _ = waitIo(w, from, null) catch {};
     state.status = status;
     return error.Interrupted;
 }
@@ -2085,7 +2088,8 @@ pub fn capture(cmd: []const u8) Error![]u8 {
     // 出力を読みながら、ヒアドキュメントを書く（`$(cat <<EOF ...)` で、互いに待ち合わないよう）
     var sink = Sink{ .fd = pipe.read, .buf = &buf };
     var list = [_]?process.Child{child};
-    const st = waitIo(&list, pm, &sink) catch |e| {
+    var watch = Watch{ .children = &list };
+    const st = waitIo(&watch, pm, &sink) catch |e| {
         io.close(pipe.read) catch {};
         mem.heapFree(buf.take());
         return e;

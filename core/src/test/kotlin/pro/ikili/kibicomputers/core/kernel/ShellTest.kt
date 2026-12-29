@@ -478,19 +478,24 @@ class ShellTest {
                 return host.text().substring(seen)
             }
 
-            /** 前景グループに [target]（引数を空白でつないだもの）がいるのを確かめてから、[key] を 1 回だけ送る */
-            fun press(line: String, target: String, key: Byte) = step({ "$target が前面にならない: $line / ${live()}\n${host.text()}" }) {
+            /**
+             * 前景グループに [target]（引数を空白でつないだもの）がいるのを確かめてから、[key] を 1 回だけ送る。
+             * [reaped] があれば、それが刈り取られて、シェルが残りの子を待つのを先に待つ
+             */
+            fun press(line: String, target: String, key: Byte, reaped: String? = null) = step({ "$target が前面にならない: $line / ${live()}\n${host.text()}" }) {
                 m.lock.withLockValue {
-                    val ready = m.foregroundProcesses().any { it.args.joinToString(" ") == target }
+                    val settled = reaped == null ||
+                        m.kernel.processes.all().none { it.args.joinToString(" ") == reaped } && m.stateOf(pid) == ProcessState.WAITING_EVENT
+                    val ready = settled && m.foregroundProcesses().any { it.args.joinToString(" ") == target }
                     if (ready) m.offerConsoleInput(byteArrayOf(key))
                     ready
                 }
             }
 
-            fun interrupt(line: String, target: String, status: Int = 130, key: Byte = 3) {
+            fun interrupt(line: String, target: String, status: Int = 130, key: Byte = 3, reaped: String? = null) {
                 val seen = host.text().length
                 send(line)
-                press(line, target, key)
+                press(line, target, key, reaped)
                 awaitPrompt(seen, line)
                 assertEquals(listOf(pid), live().map { it.first }, "$line: ${live()}")
                 val out = type("echo st=$d?")
@@ -526,6 +531,24 @@ class ShellTest {
             interrupt("echo \"${d}y\" | hang | $rest", "hang")
             // 空きを待つ間に子へ渡した前景は、後の段の展開の子へ渡し直せる（渡せないと Ctrl+C が届かない）
             interrupt("echo \"${d}y\" | grep zzz | echo $d(sleep 1000); $rest", "sleep 1000")
+            // 空きを待つ間に先の子を刈り取っても、後の子が動いている間は前景を取り戻さない（同じ子を 2 回数えない）
+            interrupt("echo \"${d}y\" | head -c 1 | sleep 1000; $rest", "sleep 1000", reaped = "head -c 1")
+            // nap は、hang がパイプを開いたままなので、必ず空きを待つ間に刈り取られる。その後に hang を止めて、空きを待つのを終わらせる
+            val seen = host.text().length
+            val line = "echo \"${d}y\" | hang | nap | sleep 1000; $rest"
+            send(line)
+            step({ "nap が刈り取られない: ${live()}\n${host.text()}" }) {
+                m.lock.withLockValue {
+                    val all = m.kernel.processes.all()
+                    val ready = all.any { it.args == listOf("sleep", "1000") } && all.none { it.args == listOf("nap") }
+                    if (ready) m.killLocked(all.single { it.args == listOf("hang") }.pid, KillSignal.TERMINATE)
+                    ready
+                }
+            }
+            press(line, "sleep 1000", 3, reaped = "hang")
+            awaitPrompt(seen, line)
+            assertEquals(listOf(pid), live().map { it.first }, "$line: ${live()}")
+            assertTrue(type("echo st=$d?").contains("st=130\n"), host.text())
             // スクリプトは今までどおり丸ごと止まり、呼んだ行の残りも捨てる
             interrupt("sh -c 'while true; do sleep 1000; done; $rest'; $rest", "sleep 1000")
             // Ctrl+\ は 131
