@@ -92,7 +92,8 @@ const statusOf = kibi.cli.exitCode;
 //
 // 会話的なシェルは、前面のコマンド（パイプラインの全段）を 1 つのプロセスグループにして、端末の前景にする。最初の子を
 // 新しい前景グループの先頭として起こし、続きをそこに入れる。Ctrl+C・Ctrl+\ は、孫まで含めて全員に届くので、シェルは
-// 残りの段を自分で止めない。会話的でないシェル（スクリプト・`-c`・サブシェル）の子は、同じグループのまま（前景は動かさない）。
+// 残りの段を自分で止めない。例外は、段を起こしている途中に届いたもので、後から入る段には届かないので、番（[StartGuard]）で
+// 気付いて送り直す。会話的でないシェル（スクリプト・`-c`・サブシェル）の子は、同じグループのまま（前景は動かさない）。
 // 端末を戻す順は [Front]。
 
 /// 会話的なシェルの端末（標準入力の写し）。会話的でない・端末がなければ null。
@@ -163,8 +164,16 @@ const Front = struct {
     }
 };
 
-/// 子を起こす。[background]（後ろのジョブ）なら新しいグループ、前面なら [Front] の決まりのグループに入れる
+/// 子を起こす。[background]（後ろのジョブ）なら新しいグループ、前面なら [Front] の決まりのグループに入れる。
+/// 番（[StartGuard]）の分で上限に当たったら、番を片付けて 1 回だけ起こし直す（[giveBackGuard]）
 fn spawnChild(path: []const u8, argv: []const []const u8, env: []const process.EnvEntry, fds: []const process.FdAssign, background: bool) process.Error!process.Child {
+    return spawnInGroup(path, argv, env, fds, background) catch |e| {
+        if (!giveBackGuard(e)) return e;
+        return spawnInGroup(path, argv, env, fds, background);
+    };
+}
+
+fn spawnInGroup(path: []const u8, argv: []const []const u8, env: []const process.EnvEntry, fds: []const process.FdAssign, background: bool) process.Error!process.Child {
     var options = process.SpawnOptions{ .env = env, .fds = fds };
     if (background) {
         options.group = .new_group;
@@ -223,6 +232,96 @@ fn hasExited(c: process.Child) bool {
     kibi.errno.check(wasi.poll_oneoff(&subs, &events, subs.len, &got)) catch return false;
     for (events[0..got]) |ev| if (ev.userdata == 0) return true;
     return false;
+}
+
+// ---- 段を起こす間の番（#1430） ----
+//
+// 段を起こしている途中（読み込みの待ち・コマンド置換）の Ctrl+C・Ctrl+\ は、その時点でグループにいる子にだけ届き、後から
+// 入る子には届かない。そこで、パイプラインの段より先に、何もせずに待つ子（番）を前面のグループに 1 つ置く。番は自分からは
+// 終わらず、段が自分に送るシグナルや `kill <段の pid>` も届かないので、番が INT・QUIT で止まったら、グループ全体に届いたと
+// 分かる。そのときだけ、後から入った段にも同じシグナルを送り、残りは起こさない（1 つの段だけが止まっても、ほかは止めない。
+// #1278）。番は、最後に子を起こしうる所の後で片付ける。
+//
+// 番より後に起こす子は、`join` の前に届いたシグナルなら番が覚えていて（終わり方は最初のシグナルのまま）、後に届いたものは
+// カーネルが直接届けるので、取りこぼさない。
+
+/// 段を起こす間、前面のグループに置く番。会話的なシェルのパイプライン 1 つに、多くて 1 つ
+/// （[hold] は番の標準入力の書く端。持っている間、番は読んで待つ。シェルが終われば EOF で番も終わる）
+const StartGuard = struct { child: process.Child, hold: io.Fd };
+var guard: ?StartGuard = null;
+/// 番が Ctrl+C・Ctrl+\ で止まっていたら、その `$?`（130・131）。パイプラインの終わりまで残す
+var guard_hit: ?u8 = null;
+
+/// 番を起こす。起こせなければ、番なしで続ける
+fn startGuard() void {
+    const p = io.pipe() catch return;
+    const fds = [_]process.FdAssign{ process.FdAssign.inherit(0, p.read), process.FdAssign.closed(1), process.FdAssign.closed(2) };
+    const child: ?process.Child = spawnChild(self_path, &.{ "sh", "-c", "read x" }, &.{}, &fds, false) catch null;
+    io.close(p.read) catch {};
+    if (child) |c| {
+        guard = .{ .child = c, .hold = p.write };
+    } else io.close(p.write) catch {};
+}
+
+/// 番の終わりを待たずに見る。INT・QUIT で止まっていれば [guard_hit] を立て、後から入った段にも送る。[guard_hit] を返す
+fn pollGuard() ?u8 {
+    const g = guard orelse return guard_hit;
+    // 終わりを読めない番は、待ちに残すと起き続けるので片付ける
+    const status = frontStatus(g.child) catch return settleGuard();
+    if (status) |s| dropGuard(g, s);
+    return guard_hit;
+}
+
+/// 番を KILL で片付け、終わり方を読み切る（KILL より先に届いた Ctrl+C なら、終わり方はそちら）。
+/// 結果は [pollGuard] と同じ。番がなければ [guard_hit] を返すだけ
+fn settleGuard() ?u8 {
+    const g = guard orelse return guard_hit;
+    g.child.kill(.kill) catch {};
+    // 番が最後の前面の子なら、刈り取る（終わりを読む）前に前景を取り戻す（#1257）
+    leaveFront(1);
+    dropGuard(g, g.child.wait() catch null);
+    return guard_hit;
+}
+
+/// 終わった番 [g] を手放す（[status] は終わり方。読めなかったなら null）。Ctrl+C・Ctrl+\ で止まっていたら [guard_hit] を立て、
+/// グループの段にも同じシグナルを送る
+fn dropGuard(g: StartGuard, status: ?process.ExitStatus) void {
+    guard = null;
+    g.child.release();
+    io.close(g.hold) catch {};
+    const s = status orelse return;
+    if (s != .killed) return;
+    const sig = s.killed orelse return;
+    if (sig != .interrupt and sig != .quit) return;
+    guard_hit = statusOf(s);
+    // 刈り取っていない前面の子がほかになければ、グループは空なので送らない
+    if (front_children != 0) process.killGroup(front_group, sig) catch {};
+}
+
+/// 上限の失敗 [e] で、番がいれば片付けて、やり直してよいなら true（番は 1 つだけなので、これで番の分は全部空く）。
+/// 片付けた番が Ctrl+C・Ctrl+\ を受けていたら false（やり直さない。呼び手は [guard_hit] を見て、失敗を知らせない）
+fn giveBackGuard(e: process.Error) bool {
+    if (guard == null) return false;
+    switch (e) {
+        error.NFILE, error.MFILE, error.AGAIN => {},
+        else => return false,
+    }
+    return settleGuard() == null;
+}
+
+/// [io.pipe] と同じだが、番の分で上限に当たったら、番を片付けて 1 回だけ作り直す
+fn makePipe() process.Error!io.Pipe {
+    return io.pipe() catch |e| {
+        if (!giveBackGuard(e)) return e;
+        return io.pipe();
+    };
+}
+
+/// 番の終わりも待ちに足す（起きたら、次の [Watch.check] が見る）。足した数を返す
+fn watchGuard(subs: []wasi.Subscription) usize {
+    const g = guard orelse return 0;
+    subs[0] = .{ .userdata = GUARD_TAG, .tag = wasi.EVENTTYPE_FD_READ, .u = .{ .fd = .{ .fd = g.child.handle } } };
+    return 1;
 }
 
 /// 会話的なシェルで、前景の子が異常に終わったことを 1 行で知らせる（`sh: killed by SIGKILL (exit 137)`。#1196）。
@@ -841,8 +940,8 @@ const FdMap = struct {
                 },
                 .heredoc, .heredoc_strip => {
                     const body = try heredocBody(x);
-                    const p = io.pipe() catch |e| {
-                        util.complain(&.{ "cannot make a pipe: ", kibi.errno.describe(e) });
+                    const p = makePipe() catch |e| {
+                        if (guard_hit == null) util.complain(&.{ "cannot make a pipe: ", kibi.errno.describe(e) });
                         return false;
                     };
                     self.temp(p.read);
@@ -988,6 +1087,8 @@ fn spawnProgram(argv: []const []const u8, env: []const process.EnvEntry, map: *F
     var fa: [16]process.FdAssign = undefined;
     const fds = map.assigns(&fa);
     const child = spawnChild(path, argv, env, fds, map.background) catch |e| {
+        // 番が Ctrl+C を受けていた（起こさずに、黙って打った行の残りをやめる。[giveBackGuard]）
+        if (guard_hit != null) return null;
         if (e == error.NOEXEC) return spawnScript(path, argv, env, fds, map.background);
         util.complain(&.{ argv[0], ": ", kibi.errno.describe(e) });
         state.status = if (e == error.NOENT) 127 else 126;
@@ -1013,6 +1114,7 @@ fn spawnScript(path: []const u8, argv: []const []const u8, env: []const process.
     list.append(path) catch return null;
     if (argv.len > 1) list.appendSlice(argv[1..]) catch return null;
     const child = spawnChild(interp.path, list.items, env, fds, background) catch |e| {
+        if (guard_hit != null) return null;
         util.complain(&.{ argv[0], ": ", interp.path, ": ", kibi.errno.describe(e) });
         state.status = if (e == error.NOENT) 127 else 126;
         return null;
@@ -1254,6 +1356,7 @@ fn startSubshell(text: []const u8, map: *FdMap) ?process.Child {
     var fa: [16]process.FdAssign = undefined;
     const fds = map.assigns(&fa);
     const child = spawnChild(self_path, argv.items, env, fds, map.background) catch |e| {
+        if (guard_hit != null) return null;
         util.complain(&.{ "cannot start a subshell: ", kibi.errno.describe(e) });
         state.status = 2;
         return null;
@@ -1464,6 +1567,7 @@ fn pumpOut(st: *Stream, data: []const u8) bool {
             st.broken = true;
             return false;
         }
+        n += watchGuard(subs[n..]);
         for (pending[0..npending], 0..) |p, k| {
             if (!p.open) continue;
             subs[n] = .{ .userdata = PENDING_TAG + k, .tag = wasi.EVENTTYPE_FD_WRITE, .u = .{ .fd = .{ .fd = p.fd } } };
@@ -1509,14 +1613,16 @@ const Watch = struct {
     /// 知らせる異常な終わり方（最後の段のもの。最後の段が異常でなければ、最初に異常で終わった段のもの。#1196）
     abnormal: ?process.ExitStatus = null,
 
-    /// [check] を、待たずに 1 回だけ呼ぶ
+    /// [check] を、待たずに 1 回だけ呼ぶ（番も見る）
     fn poll(self: *Watch) void {
         var subs: [MAX_STAGES]wasi.Subscription = undefined;
         _ = self.check(&subs);
     }
 
-    /// 終わった子を印し、動いている子を [subs] に（userdata は段の位置で FD_READ）足して、足した数を返す
+    /// 終わった子を印し、動いている子を [subs] に（userdata は段の位置で FD_READ）足して、足した数を返す。
+    /// 番が Ctrl+C・Ctrl+\ を受けていたら（[pollGuard]）、子がそれで止まったのと同じに扱う
     fn check(self: *Watch, subs: []wasi.Subscription) usize {
+        if (pollGuard()) |code| self.interrupted = @max(code, self.interrupted orelse code);
         const last_idx = self.children.len - 1;
         for (self.children, 0..) |maybe, i| {
             const c = maybe orelse continue;
@@ -1552,7 +1658,10 @@ const Sink = struct { fd: io.Fd, buf: *Buffer, done: bool = false };
 
 const SINK_TAG: u64 = 1 << 32;
 const PENDING_TAG: u64 = 2 << 32;
-const MAX_SUBS = MAX_STAGES + MAX_PENDING + 1;
+/// 番の終わり。子の段の位置（0〜[MAX_STAGES]-1）とも、ほかの印ともぶつからない（起きた後は次の [Watch.check] が見るので、分岐は要らない）
+const GUARD_TAG: u64 = MAX_STAGES;
+/// 子・読むもの・番・積んだ書くもの
+const MAX_SUBS = MAX_STAGES + MAX_PENDING + 2;
 
 /// 子がすべて終わるまで待ち、最後の子の終了コードを返す（ハンドルを閉じる）。
 /// 待つ間に、積んであるヒアドキュメントなどを少しずつ書き、[from] から後に積んだものは最後に片付ける。
@@ -1577,8 +1686,9 @@ fn waitIo(w: *Watch, from: usize, sink: ?*Sink) Error!u8 {
                 n += 1;
             }
         }
-        // 書くものだけが残ったら終わる（読む側は子なので、子が終われば書けない）
+        // 書くものだけが残ったら終わる（読む側は子なので、子が終われば書けない）。番は数えない
         if (n == 0) break;
+        n += watchGuard(subs[n..]);
         for (pending[0..npending], 0..) |p, k| {
             if (!p.open) continue;
             subs[n] = .{ .userdata = PENDING_TAG + k, .tag = wasi.EVENTTYPE_FD_WRITE, .u = .{ .fd = .{ .fd = p.fd } } };
@@ -1641,9 +1751,21 @@ fn runPipeline(first: *Node, count: usize) Error!void {
         state.status = 2;
         return;
     }
+    // 子として起こす段の数と、シェルの中で動かす段が子（コマンド置換）を起こしうるか
+    var spawned: usize = 0;
+    var expands = false;
+    var stage: ?*Node = first;
+    while (stage) |n| : (stage = n.next) {
+        if (!isPureStage(n)) {
+            spawned += 1;
+        } else if (wordsMayChange(n.kind.simple.words)) expands = true;
+    }
     const pm = pendingMark();
     const front = Front.begin();
     defer front.end();
+    // 先に起こした子が前面にいる間に、次の子を起こすことがあれば、番を置く（#1430）
+    defer guard_hit = null;
+    if (term != null and (spawned >= 2 or (spawned == 1 and expands))) startGuard();
     var children: [MAX_STAGES]?process.Child = @splat(null);
     // シェルの中で動かす段（後で動かす。途中の段の出力は集めて、子を待つ間に書く）
     var deferred: [MAX_STAGES]?*Node = @splat(null);
@@ -1656,11 +1778,15 @@ fn runPipeline(first: *Node, count: usize) Error!void {
         node = n.next;
         i += 1;
     }) {
+        // 番が Ctrl+C・Ctrl+\ を受けていたら、残りの段は起こさない
+        if (pollGuard() != null) break;
         var p: ?io.Pipe = null;
         if (n.next != null) {
-            p = io.pipe() catch |e| {
-                util.complain(&.{ "cannot make a pipe: ", kibi.errno.describe(e) });
-                failed = true;
+            p = makePipe() catch |e| {
+                if (guard_hit == null) {
+                    util.complain(&.{ "cannot make a pipe: ", kibi.errno.describe(e) });
+                    failed = true;
+                }
                 break;
             };
         }
@@ -1679,8 +1805,12 @@ fn runPipeline(first: *Node, count: usize) Error!void {
                     io.close(pp.read) catch {};
                 }
                 closeDeferred(&deferred_out);
-                // 語の展開のコマンド置換が Ctrl+C で止まったなら、打った行の残りをやめる
+                // 語の展開のコマンド置換が Ctrl+C で止まった（か、番が受けていた）なら、打った行の残りをやめる
                 var started = Watch{ .children = children[0..@max(i, 1)] };
+                if (settleGuard()) |code| {
+                    state.status = code;
+                    return abandonStages(&started, pm);
+                }
                 if (e == error.Interrupted) return abandonStages(&started, pm);
                 _ = try waitIo(&started, pm, null);
                 return e;
@@ -1691,12 +1821,15 @@ fn runPipeline(first: *Node, count: usize) Error!void {
         prev_read = if (p) |pp| pp.read else null;
     }
     if (prev_read) |r| io.close(r) catch {};
+    // シェルの中で動かす段が子を起こさないなら、もう後から入る子はない
+    if (!expands) _ = settleGuard();
     var watch = Watch{ .children = children[0..@max(i, 1)] };
     var last_pure_status: ?u8 = null;
     // シェルの中で動かす段が Ctrl+C を受けた（展開の途中か、出力の空きを待つ間）
     var interrupted = false;
     for (deferred[0..i], 0..) |d, k| {
         const dn = d orelse continue;
+        if (pollGuard() != null) break;
         if (deferred_out[k]) |t| {
             // 途中の段: 小さい出力は集めて、子を待つ間に少しずつ書く（パイプが埋まってもシェルが止まらない）。
             // 大きい出力は、ためすぎないよう、空きを待って書く
@@ -1724,6 +1857,11 @@ fn runPipeline(first: *Node, count: usize) Error!void {
         }
         if (interrupted) break;
         if (k == count - 1) last_pure_status = state.status;
+    }
+    // ここから後は子を起こさないので、残りの子を待つ前に番を片付ける
+    if (settleGuard()) |code| {
+        state.status = code;
+        interrupted = true;
     }
     if (interrupted) {
         closeDeferred(&deferred_out);
@@ -2063,7 +2201,16 @@ pub fn capture(cmd: []const u8) Error![]u8 {
         subst_status = state.status;
         return buf.take();
     }
-    const pipe = io.pipe() catch |e| {
+    // パイプラインの途中の置換で、番が Ctrl+C・Ctrl+\ を受けていたら、子は起こさない
+    if (pollGuard()) |code| {
+        state.status = code;
+        return error.Interrupted;
+    }
+    const pipe = makePipe() catch |e| {
+        if (guard_hit) |code| {
+            state.status = code;
+            return error.Interrupted;
+        }
         util.complain(&.{ "cannot make a pipe: ", kibi.errno.describe(e) });
         state.status = 2;
         return buf.take();
