@@ -81,8 +81,8 @@ object Stage1AcceptanceGameTests {
         val sequence = helper.startSequence()
         private var commands = 0
 
-        /** ケースの HDD（`/home`）の、ワールドの中のディレクトリ */
-        val home: Path by lazy { StandardOsGameTests.homeDirectory(helper, rig.case) }
+        /** 今の [case] の HDD（`/home`）の、ワールドの中のディレクトリ。置き直した元のケースには、もうディスクがない */
+        val home: Path get() = StandardOsGameTests.homeDirectory(helper, case)
 
         fun screen(): List<String> {
             val screen = case.wiring.connectedScreen
