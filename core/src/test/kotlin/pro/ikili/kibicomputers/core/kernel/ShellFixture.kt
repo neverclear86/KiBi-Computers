@@ -7,6 +7,7 @@ import pro.ikili.kibicomputers.core.display.terminal.AnsiTerminal
 import pro.ikili.kibicomputers.core.kernel.boot.BootVolume
 import pro.ikili.kibicomputers.core.kernel.boot.BootVolumeOpener
 import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
+import pro.ikili.kibicomputers.core.kernel.process.Process
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.ImageFileSystem
@@ -66,7 +67,7 @@ internal object ShellFixture {
     }
 
     /**
-     * 会話的なシェルに打つもの。シェル（[foreground] があれば、引数を空白でつないだものがそれに等しい前景のプロセス）が入力や時計を待っていて、
+     * 会話的なシェルに打つもの。シェル（[foreground] があれば、引数を空白でつないだものがそれに等しい、前景グループのプロセス）が入力や時計を待っていて、
      * カーソルのある行が [line] になったら [text] を送る。[swap] なら、送る前に台を止め、送った直後（起こされたプロセスが 1 歩も進まないうち）に入れ替える
      */
     class Typed(val text: String, val line: String = "$ ", val foreground: String? = null, val swap: Boolean = false)
@@ -111,6 +112,12 @@ internal object ShellFixture {
     private fun resource(name: String): ByteArray =
         requireNotNull(ShellFixture::class.java.getResourceAsStream("/kibicomputers/wasm/$name")) { "$name がリソースにない" }.use { it.readBytes() }
 
+    /** 端末の前景グループの、終わっていないプロセス（カーネルロックを自分で取る） */
+    fun Machine.foregroundProcesses(): List<Process> = lock.withLockValue {
+        val group = consoleTtyLocked().foregroundGroup
+        kernel.processes.all().filter { it.groupId == group && !it.state.isTerminal }
+    }
+
     fun imageStat(path: String) = image.stat(VfsPath.parse(path))
 
     fun imageFile(path: String): ByteArray {
@@ -138,7 +145,7 @@ internal object ShellFixture {
         for (d in listOf("/bin", "/tmp", "/home", "/home/sub")) m.vfs.createDirectory(VfsPath.parse(d))
         if (tmpfs) assertEquals(null, m.mountTmp())
         for (name in listOf("sh", "echo", "true", "false", "kill", "env", "xargs") + commands) m.put("/bin/$name", imageFile("/bin/$name"))
-        for (name in listOf("cat", "args", "envget", "exitwith", "errout", "hang", "nap", "rawdie", "rawexit", "ttymode", "fgother", "fgraw")) m.put("/bin/$name", probe)
+        for (name in listOf("cat", "args", "envget", "exitwith", "errout", "hang", "nap", "rawdie", "rawexit", "ttymode", "fgraw")) m.put("/bin/$name", probe)
         m.put("/bin/oom", oom)
         for ((path, text) in files) m.put(path, text.toByteArray())
     }
@@ -210,10 +217,13 @@ internal object ShellFixture {
     /** [typed] を打ってよければ打つ。打てたら `true`（見るのと打つのは、同じカーネルロックの区間） */
     private fun type(m: Machine, shell: Int, host: ConsoleHost, typed: Typed, swapper: MachineSwapper?): Boolean = m.lock.withLockValue {
         val tty = m.consoleTtyLocked()
-        val foreground = tty.foregroundPid
-        val target = m.kernel.processes[if (typed.foreground == null) shell else foreground]
-        val waiting = !m.isQuiesced && target != null && target.state == ProcessState.WAITING_EVENT &&
-            (if (typed.foreground == null) foreground == 0 || foreground == shell else target.args.joinToString(" ") == typed.foreground)
+        val foreground = tty.foregroundGroup
+        val target = if (typed.foreground == null) {
+            m.kernel.processes[shell]?.takeIf { foreground == 0 || foreground == shell }
+        } else {
+            m.foregroundProcesses().firstOrNull { it.args.joinToString(" ") == typed.foreground }
+        }
+        val waiting = !m.isQuiesced && target != null && target.state == ProcessState.WAITING_EVENT
         // 復元の後の描き直しも済んでいる（描き直す間のシェルは WAITING_EVENT でない）
         val typing = waiting && tty.inputAvailable == 0 && tty.outputAvailable == 0 && Screen(host.rawText()).line == typed.line
         if (typing) {

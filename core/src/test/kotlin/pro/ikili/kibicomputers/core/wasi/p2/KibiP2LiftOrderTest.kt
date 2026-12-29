@@ -96,7 +96,7 @@ class KibiP2LiftOrderTest {
         )
         val wat = """
             (module
-              (import "kibi:process/process@0.1.0" "[static]process.spawn" (func ${s}spawn (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+              (import "kibi:process/process@0.1.0" "[static]process.spawn" (func ${s}spawn (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
               $realloc
               (data (i32.const 32) "/bin/ok")
               ;; fds = [{ fd: 0, source: 判別子 9 }]（record fd-assign: fd +0、variant の判別子 +4、中身 +8）
@@ -109,7 +109,7 @@ class KibiP2LiftOrderTest {
                 (call ${s}spawn
                   (local.get ${s}pp) (local.get ${s}pl) (local.get ${s}ap) (local.get ${s}al)
                   (local.get ${s}ed) (local.get ${s}ep) (local.get ${s}el) (local.get ${s}cd) (local.get ${s}cp) (local.get ${s}cl)
-                  (local.get ${s}fp) (local.get ${s}fl) (i32.const 96))
+                  (local.get ${s}fp) (local.get ${s}fl) (i32.const 0) (i32.const 0) (i32.const 96))
                 (if (result i32) (i32.load8_u (i32.const 96)) (then (i32.load8_u (i32.const 100))) (else (i32.const -1))))
               ${exports.joinToString("\n")})
         """.trimIndent()
@@ -218,7 +218,7 @@ class KibiP2LiftOrderTest {
         )
         val wat = """
             (module
-              (import "kibi:process/process-poll@0.1.0" "spawn-with-handles" (func ${s}spawnh (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+              (import "kibi:process/process-poll@0.1.0" "spawn-with-handles" (func ${s}spawnh (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
               (import "wasi:cli/stdin@0.2.12" "get-stdin" (func ${s}stdin (result i32)))
               (import "wasi:io/streams@0.2.12" "[resource-drop]input-stream" (func ${s}idrop (param i32)))
               $realloc
@@ -242,6 +242,7 @@ class KibiP2LiftOrderTest {
                   (i32.const 0) (i32.const 0) (i32.const 0)
                   (local.get ${s}cd) (local.get ${s}cp) (local.get ${s}cl)
                   (local.get ${s}fp) (local.get ${s}fl)
+                  (i32.const 0) (i32.const 0)
                   (i32.const 16384) (i32.const 257)
                   (i32.const 96))
                 (local.set ${s}r (if (result i32) (i32.load8_u (i32.const 96)) (then (i32.load8_u (i32.const 100))) (else (i32.const -1))))

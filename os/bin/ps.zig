@@ -47,6 +47,7 @@ pub fn main() u8 {
             .running => "R",
             .waiting => "S",
             .finished => "Z",
+            .stopped => "T",
             _ => "?",
         });
         out.write("    ");

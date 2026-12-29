@@ -37,7 +37,7 @@ const raw = struct {
     extern "kibi:io/tty@0.1.0" fn @"set-mode"(fd: u32, mode: i32, ret: *io.ResultUnit) void;
     extern "kibi:io/tty@0.1.0" fn @"get-size"(fd: u32, ret: *ResultSize) void;
     extern "kibi:io/tty@0.1.0" fn @"get-foreground"(fd: u32, ret: *ResultU32) void;
-    extern "kibi:io/tty@0.1.0" fn @"set-foreground"(fd: u32, pid: u32, ret: *io.ResultUnit) void;
+    extern "kibi:io/tty@0.1.0" fn @"set-foreground"(fd: u32, group: u32, ret: *io.ResultUnit) void;
 };
 
 /// [fd] が TTY か
@@ -65,7 +65,7 @@ pub fn getSize(fd: io.Fd) Error!Size {
     return .{ .columns = r.columns, .rows = r.rows, .generation = r.generation };
 }
 
-/// 前景のプロセスの pid（0 = なし）
+/// 前景のプロセスグループの番号（0 = 空。グループに誰もいなくなったときも 0。#1277）
 pub fn getForeground(fd: io.Fd) Error!u32 {
     var r: ResultU32 = undefined;
     raw.@"get-foreground"(fd, &r);
@@ -73,10 +73,10 @@ pub fn getForeground(fd: io.Fd) Error!u32 {
     return r.val;
 }
 
-/// 前景のプロセスを [pid] にする（0 = なし）
-pub fn setForeground(fd: io.Fd, pid: u32) Error!void {
+/// 前景をグループ [group] にする（0 = 空にする）。前景でない者も呼べる
+pub fn setForeground(fd: io.Fd, group: u32) Error!void {
     var r: io.ResultUnit = undefined;
-    raw.@"set-foreground"(fd, pid, &r);
+    raw.@"set-foreground"(fd, group, &r);
     try io.checkUnit(r);
 }
 

@@ -227,9 +227,9 @@ class KibiP2ComponentTest {
         val wat = """
             (module
               (import "kibi:io/pipe-streams@0.1.0" "create" (func ${s}pipe (param i32)))
-              (import "kibi:process/process-poll@0.1.0" "spawn-with-handles" (func ${s}spawnh (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+              (import "kibi:process/process-poll@0.1.0" "spawn-with-handles" (func ${s}spawnh (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
               (import "kibi:process/process-poll@0.1.0" "subscribe" (func ${s}psub (param i32) (result i32)))
-              (import "kibi:process/process@0.1.0" "[static]process.spawn" (func ${s}spawn (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+              (import "kibi:process/process@0.1.0" "[static]process.spawn" (func ${s}spawn (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
               (import "kibi:process/process@0.1.0" "[method]process.status" (func ${s}status (param i32 i32)))
               (import "kibi:process/process@0.1.0" "[resource-drop]process" (func ${s}procdrop (param i32)))
               (import "wasi:io/poll@0.2.12" "poll" (func ${s}poll (param i32 i32 i32)))
@@ -256,6 +256,7 @@ class KibiP2ComponentTest {
                   (i32.const 0) (i32.const 0)
                   (i32.const 0) (i32.const 0) (i32.const 0)
                   (i32.const 0) (i32.const 0) (i32.const 0)
+                  (i32.const 0) (i32.const 0)
                   (i32.const 0) (i32.const 0)
                   (i32.const 48) (i32.const 1)
                   (i32.const 96))
@@ -290,6 +291,7 @@ class KibiP2ComponentTest {
                   (i32.const 0) (i32.const 0)
                   (i32.const 0) (i32.const 0) (i32.const 0)
                   (i32.const 0) (i32.const 0) (i32.const 0)
+                  (i32.const 0) (i32.const 0)
                   (i32.const 0) (i32.const 0)
                   (i32.const 96))
                 (if (i32.load8_u (i32.const 96)) (then (return (i32.const 9))))
@@ -342,7 +344,7 @@ class KibiP2ComponentTest {
               (import "kibi:process/process@0.1.0" "[method]process.kill" (func ${s}kill (param i32 i32 i32)))
               (import "kibi:process/process@0.1.0" "[method]process.status" (func ${s}status (param i32 i32)))
               (import "kibi:process/process@0.1.0" "[resource-drop]process" (func ${s}procdrop (param i32)))
-              (import "kibi:process/process-poll@0.1.0" "spawn-with-handles" (func ${s}spawnh (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+              (import "kibi:process/process-poll@0.1.0" "spawn-with-handles" (func ${s}spawnh (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
               (import "kibi:process/process-poll@0.1.0" "subscribe" (func ${s}psub (param i32) (result i32)))
               (import "wasi:io/poll@0.2.12" "poll" (func ${s}poll (param i32 i32 i32)))
               (import "wasi:io/poll@0.2.12" "[resource-drop]pollable" (func ${s}pdrop (param i32)))
@@ -404,6 +406,7 @@ class KibiP2ComponentTest {
                   (i32.const 0) (i32.const 0) (i32.const 0)
                   (i32.const 0) (i32.const 0) (i32.const 0)
                   (i32.const 0) (i32.const 0)
+                  (i32.const 0) (i32.const 0)
                   (i32.const 48) (i32.const 1)
                   (i32.const 128))
                 (if (i32.load8_u (i32.const 128)) (then (return (i32.const 18))))
@@ -427,9 +430,9 @@ class KibiP2ComponentTest {
                 (call ${s}idrop (local.get ${s}in))
                 (call ${s}odrop (local.get ${s}out))
                 (i32.const 0))
-              ;; 範囲の外の signal（4）は lift の時点でトラップになる（p1 は invalid を返す。ADR 0685 の既知の違い）
+              ;; 範囲の外の signal（9）は lift の時点でトラップになる（p1 は invalid を返す。ADR 0685 の既知の違い）
               (func (export "bad-signal") (result i32)
-                (call ${s}killpid (call ${s}self) (i32.const 4) (i32.const 64))
+                (call ${s}killpid (call ${s}self) (i32.const 9) (i32.const 64))
                 (i32.const 0)))
         """.trimIndent()
         val bytes = KibiP2WitTool.component(

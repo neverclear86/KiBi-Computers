@@ -11,6 +11,7 @@ import pro.ikili.kibicomputers.core.kernel.fd.FdTable
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSource
 import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
 import pro.ikili.kibicomputers.core.kernel.process.ProcessObject
+import pro.ikili.kibicomputers.core.kernel.process.SpawnGroup
 import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
 import pro.ikili.kibicomputers.core.kernel.sched.PermitPool
 import pro.ikili.kibicomputers.core.kernel.sched.WorkerPool
@@ -34,6 +35,9 @@ internal class SpawnRollbackTest {
         val blocking: Int,
         val dedicatedThreads: Int,
         val runtimes: Set<Int>,
+        /** プロセスグループ（pid → グループ）・グループがあるか・前景（#1277） */
+        val groups: Map<Int, Int>,
+        val foreground: Int,
     )
 
     /** [execute] を失敗させられるワーカーの置き場（`unable to create native thread` を再現する） */
@@ -61,6 +65,10 @@ internal class SpawnRollbackTest {
             blocking = m.scheduler.blockingProcesses,
             dedicatedThreads = m.scheduler.dedicatedThreads.size,
             runtimes = m.runtimes.keys.toSet(),
+            groups = m.kernel.processes.all().associate { it.pid to it.groupId }.also { groups ->
+                for (pid in 1 until m.kernel.processes.nextPid) assertEquals(pid in groups.values, m.kernel.processes.hasGroup(pid), "グループ $pid")
+            },
+            foreground = m.consoleTtyLocked().foregroundGroup,
         )
     }
 
@@ -76,7 +84,7 @@ internal class SpawnRollbackTest {
                 try {
                     // 子に渡す fd（パイプの両端）。巻き戻すと参照の数が元に戻る
                     m.lock.withLockValue { FdTable(m.kernel.processes[parent]!!, m.kernel.objects, m.wakeSink).pipe() }
-                    val options = SpawnOptions(fds = mapOf(3 to StdioSource.Inherit, 4 to StdioSource.Inherit))
+                    val options = SpawnOptions(fds = mapOf(3 to StdioSource.Inherit, 4 to StdioSource.Inherit), group = SpawnGroup.NewForeground(1))
                     // Gate はオブジェクトを1つ足すので、写しを取る前に作る
                     val driver = gated(Gate(m), kind = kind)
                     val before = snapshot(m, parent)
@@ -141,7 +149,7 @@ internal class SpawnRollbackTest {
             val parent = m.spawnTest(program, gated(parentGate))
             try {
                 m.lock.withLockValue { FdTable(m.kernel.processes[parent]!!, m.kernel.objects, m.wakeSink).pipe() }
-                val options = SpawnOptions(fds = mapOf(3 to StdioSource.Inherit, 4 to StdioSource.Inherit))
+                val options = SpawnOptions(fds = mapOf(3 to StdioSource.Inherit, 4 to StdioSource.Inherit), group = SpawnGroup.NewForeground(1))
                 val driver = gated(Gate(m), kind = kind)
                 // fd は、2つ目を入れた後で失敗する場合（途中まで入った状態）も確かめる
                 val cases = SpawnStage.entries.map { it to 1 } + (SpawnStage.FD to 3)

@@ -150,6 +150,7 @@ internal object KernelSectionCodec {
     private fun writeProcess(out: SnapshotWriter, p: Process, wakeOnRestore: Boolean) {
         out.i32(p.pid)
         out.i32(p.parentPid)
+        out.i32(p.groupId)
         out.i32(p.objectId)
         out.u8(kindCode(p.kind))
         out.u8(stateCode(p.state))
@@ -307,8 +308,11 @@ internal object KernelSectionCodec {
     private fun readProcess(input: SnapshotReader, limits: KernelLimits): Pair<Process, Boolean> {
         val pid = input.i32()
         val parentPid = input.i32()
+        val groupId = input.i32()
         val objectId = input.i32()
         if (pid < 1 || parentPid < 0) throw SnapshotFormatException("pid が不正（$pid, 親 $parentPid）")
+        // 先頭が先に終わったグループは普通の状態なので、先頭が表にいることは求めない（#1277）
+        if (groupId < 1) throw SnapshotFormatException("グループの番号が不正（$groupId）")
         val kind = kindOf(input.u8())
         val state = stateOf(input.u8())
         val unmetered = input.bool()
@@ -322,7 +326,7 @@ internal object KernelSectionCodec {
         val exitCode = if (input.bool()) input.i32() else null
         val termSignal = KernelObjectCodec.signalOf(input.u8())
         val ignoredBits = input.i32()
-        val p = Process(pid, parentPid, kind, hash, unmetered, args, env, cwd)
+        val p = Process(pid, parentPid, kind, hash, unmetered, args, env, cwd, groupId)
         p.objectId = objectId
         p.state = state
         p.exitCode = exitCode

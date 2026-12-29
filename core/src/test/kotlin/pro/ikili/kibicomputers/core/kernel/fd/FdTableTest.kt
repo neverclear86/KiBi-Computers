@@ -333,11 +333,11 @@ class FdTableTest {
         val vfs = deviceVfs(devices)
         val file = vfs.open(VfsPath.parse("/dev/device/$address"), OpenOptions(read = true, write = true))
         val fd = fds.openFile(file, vfs, 0, HandleRights.READ or HandleRights.WRITE)
-        assertEquals(FdReadiness.Error(Errno.INVAL), FdIo.pollEntryLocked(kernel, vfs, fds.entry(fd), WaitCondition.READABLE))
-        assertEquals(FdReadiness.Error(Errno.INVAL), FdIo.pollEntryLocked(kernel, vfs, fds.entry(fd), WaitCondition.WRITABLE))
+        assertEquals(FdReadiness.Error(Errno.INVAL), FdIo.pollEntryLocked(kernel, vfs, 1, fds.entry(fd), WaitCondition.READABLE))
+        assertEquals(FdReadiness.Error(Errno.INVAL), FdIo.pollEntryLocked(kernel, vfs, 1, fds.entry(fd), WaitCondition.WRITABLE))
         // 権利のない向きは、種類の前に BADF
         val readOnly = fds.openFile(vfs.open(VfsPath.parse("/dev/device/$address"), OpenOptions(read = true)), vfs, 0, HandleRights.READ)
-        assertEquals(FdReadiness.Error(Errno.BADF), FdIo.pollEntryLocked(kernel, vfs, fds.entry(readOnly), WaitCondition.WRITABLE))
+        assertEquals(FdReadiness.Error(Errno.BADF), FdIo.pollEntryLocked(kernel, vfs, 1, fds.entry(readOnly), WaitCondition.WRITABLE))
     }
 
     @Test

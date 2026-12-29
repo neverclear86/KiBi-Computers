@@ -117,12 +117,10 @@ pub fn main() u8 {
     setParams(argv[i..]);
     state.interactive = force_interactive or (kibi.tty.isTty(io.STDIN) and kibi.tty.isTty(io.STDERR));
     if (state.interactive) {
-        // Ctrl+C・Ctrl+\ は前景の子に届く。シェル自身は止まらない
+        // Ctrl+C・Ctrl+\ は前景のグループに届く。プロンプトではシェル自身が前景だが、止まらない
         process.setSignalIgnored(.interrupt, true) catch {};
         process.setSignalIgnored(.quit, true) catch {};
-        // 前景がなければ（init を通さずに起こされた）自分が持つ
-        const fg = kibi.tty.getForeground(io.STDIN) catch 0;
-        if (fg == 0) kibi.tty.setForeground(io.STDIN, process.selfPid()) catch {};
+        exec.takeTerminal();
     }
     // 会話的なら、`$HOME/.profile` を読む（#1186）。履歴のファイルの場所（`HISTFILE`）を変えられるよう、履歴を読む前に
     if (state.interactive) builtins.runProfile();
@@ -132,7 +130,7 @@ pub fn main() u8 {
     var r = exec.Reader{ .fd = io.STDIN, .buf = &input_buf, .prompt = state.interactive, .edit = edit, .name = "" };
     r.runAll() catch |e| exec.handleTopError(e);
     if (state.interactive) io.err("\n");
-    return state.status;
+    exec.leave(state.status);
 }
 
 /// 環境変数を、export された変数にする。`PWD` は今の cwd にそろえる

@@ -1,6 +1,6 @@
 ---
 title: kibi:process
-description: Spawning, waiting for, and signalling processes; the kernel working directory; the process list.
+description: Spawning, waiting for, and signalling processes; process groups; the kernel working directory; the process list.
 ---
 
 The `process` interface of `kibi:process@0.1.0` creates, waits for, and stops child processes, and handles the kernel working directory (cwd) and the list of the machine's processes. There is no fork. A child is created from an executable in the VFS, and its arguments, environment, cwd, and fds are decided once, at creation.
@@ -15,6 +15,11 @@ interface process {
         quit,
         terminate,
         kill,
+        hangup,
+        stop,
+        continue,
+        user1,
+        user2,
     }
     variant exit-status {
         exited(u32),
@@ -26,12 +31,14 @@ interface process {
         running,
         waiting,
         finished(exit-status),
+        stopped,
     }
     record process-info {
         pid: u32,
         parent-pid: u32,
         state: process-state,
         args: list<string>,
+        group: u32,
     }
     variant fd-source {
         parent(u32),
@@ -41,11 +48,18 @@ interface process {
         fd: u32,
         source: fd-source,
     }
+    variant spawn-group {
+        inherit,
+        new-group,
+        new-foreground(u32),
+        join(u32),
+    }
     record spawn-options {
         args: list<string>,
         env: option<list<tuple<string, string>>>,
         cwd: option<string>,
         fds: list<fd-assign>,
+        group: spawn-group,
     }
     resource process {
         spawn: static func(path: string, options: spawn-options) -> result<process, error-code>;
@@ -54,6 +68,8 @@ interface process {
         kill: func(sig: signal) -> result<_, error-code>;
     }
     kill-pid: func(pid: u32, sig: signal) -> result<_, error-code>;
+    kill-group: func(group: u32, sig: signal) -> result<_, error-code>;
+    new-group: func() -> u32;
     list-processes: func() -> list<process-info>;
     self-pid: func() -> u32;
     parent-pid: func() -> u32;
@@ -75,6 +91,7 @@ interface process {
 - If `env` is `none`, the parent's environment is used; if `some`, exactly that list is used, in order
 - If `cwd` is `none`, the parent's kernel cwd is used (not the value after libc's `chdir`)
 - `fds`: fds 0, 1, and 2 are inherited from the parent's same fds unless listed. Fds 3 and up are passed only if listed. Preopen directories must be listed explicitly too (the child's preopens should be contiguous from fd 3). `closed` leaves the fd unassigned
+- `group`: the [process group](#process-groups) the child is put in. Normally pass `inherit` (the same as the parent)
 
 ### status and waiting
 
@@ -110,6 +127,21 @@ When an `exit-status` is turned into a single integer from 0 to 255 (the shell's
 - Delivered, ignored, and already ended all count as success. A missing target returns `no-such-process`; init returns `not-permitted`
 - `kill` on a handle succeeds without sending anything if the handle's child is gone (its pid was reused by another process)
 - `set-signal-ignored` is not inherited by children
+- `hangup`, `stop`, `continue`, `user1`, and `user2` are reserved numbers only. Sending them (to any target) or passing them to `set-signal-ignored` returns `not-supported`
+
+### Process groups
+
+A process group is a set of programs started together. Every process is in exactly one group. The terminal (`tty` in [kibi:io](./kibi-io.md)) belongs to the foreground group, and Ctrl+C and Ctrl+\ reach everyone in it. There are no sessions.
+
+- A group's number is the pid of its leader. It does not change when the leader ends first or when a member loses its parent. While at least one unreaped process (including zombies) is in the group, its number is not used for a new pid
+- `spawn-options.group` decides which group the child is put in
+  - `inherit`: the parent's group
+  - `new-group`: a new group led by the child. The foreground does not change
+  - `new-foreground(fd)`: a new group led by the child, which becomes the foreground of the terminal at the parent's fd. The foreground moves before the child starts running, so the child's first `set-mode` is not refused
+  - `join(group)`: the group with that number
+- `new-group` moves the caller to a new group that it leads and returns the number (its own pid). If it already leads a group, nothing changes. The foreground does not change
+- `kill-group` sends a signal to everyone in the group at once. It succeeds even if everyone ignores the signal or only zombies are left. 0, 2^31 or more, and a number nobody is in return `no-such-process`. init is skipped; if only init is in the group, `not-permitted`
+- `kill-group` costs fuel for the processes it looks at (provisional) on top of the base fuel. It grows with the number of processes on the machine and the number it stops
 
 ### Working directory
 
@@ -119,7 +151,8 @@ When an `exit-status` is turned into a single integer from 0 to 255 (the shell's
 ### list-processes
 
 - Returns every process on the machine (yourself, ended processes not yet reaped, orphaned zombies) in ascending pid order. It does not wait and can be called inside `cabi_realloc`. The result is a snapshot at the time of the call
-- `process-state`: `starting` while loading, `running` when runnable or running (including waiting for fuel), `waiting` when waiting for events and so on, `finished` when ended and not yet reaped
+- `process-state`: `starting` while loading, `running` when runnable or running (including waiting for fuel), `waiting` when waiting for events and so on, `finished` when ended and not yet reaped. `stopped` is a reserved number and is not returned yet
+- `group` is the process group number
 - `args` holds argv from the start, up to 16 entries and 255 bytes of UTF-8 in total (provisional). An entry that does not fit is cut at a UTF-8 character boundary, put in, and the list stops there. An entry that would become empty is not put in. There is no mark that something was cut
 
 ## p1 imports
@@ -129,12 +162,14 @@ Module: `kibi:process/process@0.1.0`
 <!-- check:imports kibi:process/process@0.1.0 -->
 | Function | Core type | cabi_realloc | Blocks |
 | --- | --- | --- | --- |
-| `[static]process.spawn` | `(path_ptr: i32, path_len: i32, args_ptr: i32, args_len: i32, env_is_some: i32, env_ptr: i32, env_len: i32, cwd_is_some: i32, cwd_ptr: i32, cwd_len: i32, fds_ptr: i32, fds_len: i32, ret_ptr: i32) -> ()` | — | may block |
+| `[static]process.spawn` | `(path_ptr: i32, path_len: i32, args_ptr: i32, args_len: i32, env_is_some: i32, env_ptr: i32, env_len: i32, cwd_is_some: i32, cwd_ptr: i32, cwd_len: i32, fds_ptr: i32, fds_len: i32, group_disc: i32, group_val: i32, ret_ptr: i32) -> ()` | — | may block |
 | `[method]process.pid` | `(self: i32) -> i32` | — | — |
 | `[method]process.status` | `(self: i32, ret_ptr: i32) -> ()` | — | — |
 | `[method]process.kill` | `(self: i32, sig: i32, ret_ptr: i32) -> ()` | — | — |
 | `[resource-drop]process` | `(self: i32) -> ()` | — | — |
 | `kill-pid` | `(pid: i32, sig: i32, ret_ptr: i32) -> ()` | — | — |
+| `kill-group` | `(group: i32, sig: i32, ret_ptr: i32) -> ()` | — | — |
+| `new-group` | `() -> i32` | — | — |
 | `list-processes` | `(ret_ptr: i32) -> ()` | required | — |
 | `self-pid` | `() -> i32` | — | — |
 | `parent-pid` | `() -> i32` | — | — |
@@ -143,7 +178,7 @@ Module: `kibi:process/process@0.1.0`
 | `set-cwd` | `(path_ptr: i32, path_len: i32, ret_ptr: i32) -> ()` | — | — |
 <!-- /check -->
 
-Passing an invalid handle to `[method]process.pid` or `[resource-drop]process` traps. `status` and `kill` return `bad-descriptor`. `kill` checks `sig` first, so if both the `sig` discriminant and the handle are invalid, it returns `invalid`.
+Passing an invalid handle to `[method]process.pid` or `[resource-drop]process` traps. `status` and `kill` return `bad-descriptor`. `kill` checks `sig` first, so if both the `sig` discriminant and the handle are invalid, it returns `invalid`. `kill-pid` and `kill-group` also check `sig` first.
 
 ## Memory layout
 
@@ -156,14 +191,14 @@ Passing an invalid handle to `[method]process.pid` or `[resource-drop]process` t
 | `result<_, error-code>` | Discriminant `u8 @0`; if err, `u8 @1` | 2 / 1 |
 | `exit-status` | Discriminant `u8 @0` (`exited` = 0, `killed` = 1, `crashed` = 2); for `exited`, `u32 @4`; for `killed`, the `option` discriminant `u8 @4` and the `signal` `u8 @5` | 8 / 4 |
 | `result<option<exit-status>, error-code>` | Discriminant `u8 @0`. If ok, the `option` discriminant `u8 @4` and `exit-status @8`; if err, `u8 @4` | 16 / 4 |
-| `process-state` | Discriminant `u8 @0` (`starting` = 0, `running` = 1, `waiting` = 2, `finished` = 3); for `finished`, `exit-status @4` | 12 / 4 |
-| `process-info` | `pid @0`, `parent-pid @4`, `state @8`, `args @20` | 28 / 4 |
+| `process-state` | Discriminant `u8 @0` (`starting` = 0, `running` = 1, `waiting` = 2, `finished` = 3, `stopped` = 4); for `finished`, `exit-status @4` | 12 / 4 |
+| `process-info` | `pid @0`, `parent-pid @4`, `state @8`, `args @20`, `group @28` | 32 / 4 |
 
-The `signal` discriminants are `interrupt` = 0, `quit` = 1, `terminate` = 2, `kill` = 3.
+The `signal` discriminants are `interrupt` = 0, `quit` = 1, `terminate` = 2, `kill` = 3, `hangup` = 4, `stop` = 5, `continue` = 6, `user1` = 7, `user2` = 8. The `spawn-group` discriminants are `inherit` = 0, `new-group` = 1, `new-foreground` = 2, `join` = 3, passed in `group_disc` of `spawn`. `group_val` is the fd of `new-foreground` or the number of `join` (not read otherwise).
 
 ## spawn argument checks
 
-Checked in parameter order (`path` → `args` → `env` → `cwd` → `fds`); the first match is returned.
+Checked in parameter order (`path` → `args` → `env` → `cwd` → `fds` → `group`); the first match is returned.
 
 | Condition | Result |
 | --- | --- |
@@ -174,6 +209,9 @@ Checked in parameter order (`path` → `args` → `env` → `cwd` → `fds`); th
 | Over 256 `fds` (provisional) | `invalid` |
 | A string that is not UTF-8, an invalid `option` or `fd-source` discriminant, a duplicate fd in `fds` | `invalid` |
 | An argument location outside the linear memory | `fault` |
+| An invalid `group` discriminant | `invalid` |
+| The fd of `new-foreground` is 2^31 or more | `bad-descriptor` |
+| The number of `join` is 0 or 2^31 or more | `no-such-process` |
 | A NUL in an `args` or `env` string, or an `env` name that is empty or contains `=` | `invalid` |
 | An `fd` or a `parent` fd in `fds` of 2^31 or more | `bad-descriptor` |
 | The executable is missing, not a regular file, or not in a runnable form, or a shebang was followed more than 4 times | `no-entry`, `access`, `no-exec`, `loop`, and so on |
@@ -183,9 +221,11 @@ Checked in parameter order (`path` → `args` → `env` → `cwd` → `fds`); th
 | `cwd` missing or not a directory | `no-entry`, `not-directory` |
 | The parent's working directory changed while the executable was loading (when `cwd` or a preopen in `fds` is given) | `again` |
 | An `fd` in `fds` of 256 or more (only 0 to 2 and 3 to 255 can be given), or a `parent` fd that is not open | `bad-descriptor` |
+| The fd of `new-foreground` is not open or not a TTY (checked after loading) | `bad-descriptor`, `no-tty` |
+| Nobody is in the group of `join` (checked after loading) | `no-such-process` |
 
 `again` is a temporary failure. Wait a little and retry the same `spawn`.
 
-A `signal` discriminant outside 0 to 3 returns `invalid`, and passing `kill` to `set-signal-ignored` returns `invalid`. `set-cwd` returns `no-entry` for a missing path and `not-directory` for something that is not a directory.
+A `signal` discriminant from 4 to 8 returns `not-supported`, one outside 0 to 8 returns `invalid`, and passing `kill` to `set-signal-ignored` returns `invalid`. `set-cwd` returns `no-entry` for a missing path and `not-directory` for something that is not a directory.
 
 This order may differ in the Component Model layer ([Common rules](./kibi-abi.md#errors)).

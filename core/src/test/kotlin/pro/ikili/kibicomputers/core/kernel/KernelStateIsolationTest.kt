@@ -63,7 +63,7 @@ class KernelStateIsolationTest {
         tty.input("done\npart".toByteArray(), 0, 9, WakeSink.NONE)
         tty.write("out\n".toByteArray(), 0, 4, WakeSink.NONE)
         tty.resize(TtySize(40, 12))
-        tty.foregroundPid = 1
+        tty.foregroundGroup = 1
         process.handles.insert(HandleEntry(tty.id))
         // イベント: 中身の入ったキュー、あふれた分、索引（#63）
         val queue = EventQueue(EventFilter(setOf("key", "timer")), 4)

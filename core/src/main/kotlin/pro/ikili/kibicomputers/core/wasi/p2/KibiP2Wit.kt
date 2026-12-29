@@ -179,7 +179,7 @@ package kibi:io@0.1.0 {
 
     get-foreground: func(fd: u32) -> result<u32, error-code>;
 
-    set-foreground: func(fd: u32, pid: u32) -> result<_, error-code>;
+    set-foreground: func(fd: u32, group: u32) -> result<_, error-code>;
   }
 }
 
@@ -204,11 +204,19 @@ package kibi:process@0.1.0 {
       source: fd-source,
     }
 
+    variant spawn-group {
+      inherit,
+      new-group,
+      new-foreground(u32),
+      join(u32),
+    }
+
     record spawn-options {
       args: list<string>,
       env: option<list<tuple<string, string>>>,
       cwd: option<string>,
       fds: list<fd-assign>,
+      group: spawn-group,
     }
 
     enum signal {
@@ -216,6 +224,11 @@ package kibi:process@0.1.0 {
       quit,
       terminate,
       kill,
+      hangup,
+      stop,
+      continue,
+      user1,
+      user2,
     }
 
     variant exit-status {
@@ -229,6 +242,7 @@ package kibi:process@0.1.0 {
       running,
       waiting,
       finished(exit-status),
+      stopped,
     }
 
     record process-info {
@@ -236,9 +250,14 @@ package kibi:process@0.1.0 {
       parent-pid: u32,
       state: process-state,
       args: list<string>,
+      group: u32,
     }
 
     kill-pid: func(pid: u32, sig: signal) -> result<_, error-code>;
+
+    kill-group: func(group: u32, sig: signal) -> result<_, error-code>;
+
+    new-group: func() -> u32;
 
     list-processes: func() -> list<process-info>;
 

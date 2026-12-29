@@ -29,6 +29,12 @@ typedef uint8_t kibi_process_signal_t;
 #define KIBI_PROCESS_SIGNAL_QUIT ((kibi_process_signal_t)1)      // Ctrl+\ (backslash)
 #define KIBI_PROCESS_SIGNAL_TERMINATE ((kibi_process_signal_t)2) // 普通の終了の求め
 #define KIBI_PROCESS_SIGNAL_KILL ((kibi_process_signal_t)3)      // 無視できない
+// ここから後は番号だけ取ってある（送っても set-signal-ignored に渡しても not-supported）
+#define KIBI_PROCESS_SIGNAL_HANGUP ((kibi_process_signal_t)4)
+#define KIBI_PROCESS_SIGNAL_STOP ((kibi_process_signal_t)5)
+#define KIBI_PROCESS_SIGNAL_CONTINUE ((kibi_process_signal_t)6)
+#define KIBI_PROCESS_SIGNAL_USER1 ((kibi_process_signal_t)7)
+#define KIBI_PROCESS_SIGNAL_USER2 ((kibi_process_signal_t)8)
 
 // string（8 バイト、align 4）。引数の list<string> の要素、get-cwd の結果
 typedef struct {
@@ -54,6 +60,12 @@ typedef struct {
         uint32_t parent; // tag が KIBI_PROCESS_FD_SOURCE_PARENT のときだけ読む
     } source;
 } kibi_process_fd_assign_t;
+
+// variant spawn-group（判別子。引数に平らに渡す）
+#define KIBI_PROCESS_GROUP_INHERIT 0        // 親と同じグループ（値は見ない）
+#define KIBI_PROCESS_GROUP_NEW 1            // 子を先頭とする新しいグループ（値は見ない）
+#define KIBI_PROCESS_GROUP_NEW_FOREGROUND 2 // 新しいグループを作り、値の fd（TTY）の前景にする
+#define KIBI_PROCESS_GROUP_JOIN 3           // 値の番号のグループに入る
 
 // result<process, error-code>（8 バイト、align 4）。is_err が 0 なら val.ok がハンドル（fd）
 typedef struct {
@@ -107,6 +119,7 @@ typedef struct {
 #define KIBI_PROCESS_STATE_RUNNING 1  // 動ける・動いている
 #define KIBI_PROCESS_STATE_WAITING 2  // イベントや接続層の処理を待っている
 #define KIBI_PROCESS_STATE_FINISHED 3 // 終わって刈り取られていない。val.finished が終わり方
+#define KIBI_PROCESS_STATE_STOPPED 4  // 一時停止している（番号だけ。今は返らない）
 
 // variant process-state（12 バイト、align 4）
 typedef struct {
@@ -116,13 +129,14 @@ typedef struct {
     } val;
 } kibi_process_state_t;
 
-// record process-info（28 バイト、align 4）
+// record process-info（32 バイト、align 4）
 typedef struct {
     uint32_t pid;
     uint32_t parent_pid; // 親がなければ 0
     kibi_process_state_t state;
     // argv の先頭から最大 16 個・合計 255 バイト（UTF-8）まで。最後の1つは文字の境目で切ってあることがある
     kibi_process_list_string_t args;
+    uint32_t group; // プロセスグループの番号
 } kibi_process_info_t;
 
 // list<process-info>（8 バイト、align 4）。list-processes の結果
@@ -147,17 +161,18 @@ _Static_assert(offsetof(kibi_result_option_exit_status_t, val.ok.val.val.killed.
 _Static_assert(offsetof(kibi_result_option_exit_status_t, val.err) == 4, "result err");
 _Static_assert(sizeof(kibi_process_list_string_t) == 8 && _Alignof(kibi_process_list_string_t) == 4, "list<string>");
 _Static_assert(sizeof(kibi_process_state_t) == 12 && offsetof(kibi_process_state_t, val.finished) == 4, "process-state");
-_Static_assert(sizeof(kibi_process_info_t) == 28 && _Alignof(kibi_process_info_t) == 4, "process-info");
+_Static_assert(sizeof(kibi_process_info_t) == 32 && _Alignof(kibi_process_info_t) == 4, "process-info");
 _Static_assert(offsetof(kibi_process_info_t, parent_pid) == 4, "process-info.parent-pid");
 _Static_assert(offsetof(kibi_process_info_t, state) == 8, "process-info.state");
 _Static_assert(offsetof(kibi_process_info_t, state.val.finished) == 12, "process-info.state.finished");
 _Static_assert(offsetof(kibi_process_info_t, state.val.finished.val.exited) == 16, "process-info.state.finished.exited");
 _Static_assert(offsetof(kibi_process_info_t, args) == 20, "process-info.args");
+_Static_assert(offsetof(kibi_process_info_t, group) == 28, "process-info.group");
 _Static_assert(sizeof(kibi_process_list_process_info_t) == 8 && _Alignof(kibi_process_list_process_info_t) == 4, "list<process-info>");
 
 #define KIBI_PROCESS_MODULE "kibi:process/process@0.1.0"
 
-// [static]process.spawn(path: string, options: spawn-options) -> result<process, error-code>（平らにした 12 個の引数と書き先）
+// [static]process.spawn(path: string, options: spawn-options) -> result<process, error-code>（平らにした 14 個の引数と書き先）
 __attribute__((import_module(KIBI_PROCESS_MODULE), import_name("[static]process.spawn")))
 void kibi_process_spawn(
     const char *path_ptr, size_t path_len,
@@ -165,6 +180,7 @@ void kibi_process_spawn(
     int32_t env_is_some, const kibi_process_env_t *env_ptr, size_t env_len,
     int32_t cwd_is_some, const char *cwd_ptr, size_t cwd_len,
     const kibi_process_fd_assign_t *fds_ptr, size_t fds_len,
+    int32_t group, uint32_t group_val,
     kibi_result_process_t *ret);
 
 // [method]process.pid() -> u32（不正なハンドルはトラップ）
@@ -187,6 +203,14 @@ void kibi_process_drop(uint32_t self);
 __attribute__((import_module(KIBI_PROCESS_MODULE), import_name("kill-pid")))
 void kibi_process_kill_pid(uint32_t pid, int32_t sig, kibi_result_unit_t *ret);
 
+// kill-group(group: u32, sig: signal) -> result<_, error-code>（グループの全員に 1 回で送る。誰もいなければ no-such-process）
+__attribute__((import_module(KIBI_PROCESS_MODULE), import_name("kill-group")))
+void kibi_process_kill_group(uint32_t group, int32_t sig, kibi_result_unit_t *ret);
+
+// new-group() -> u32（自分を先頭とする新しいグループに移り、その番号を返す。前景は変えない）
+__attribute__((import_module(KIBI_PROCESS_MODULE), import_name("new-group")))
+uint32_t kibi_process_new_group(void);
+
 // list-processes() -> list<process-info>（マシンの全プロセスを pid の昇順。ゾンビも含む。待たない。#452）。
 // 配列・args の配列・各文字列の場所は cabi_realloc で取る（文字列に NUL は付かない）
 __attribute__((import_module(KIBI_PROCESS_MODULE), import_name("list-processes")))
@@ -200,7 +224,7 @@ uint32_t kibi_process_self_pid(void);
 __attribute__((import_module(KIBI_PROCESS_MODULE), import_name("parent-pid")))
 uint32_t kibi_process_parent_pid(void);
 
-// set-signal-ignored(sig: signal, ignored: bool) -> result<_, error-code>（kill は invalid）
+// set-signal-ignored(sig: signal, ignored: bool) -> result<_, error-code>（kill は invalid、番号だけのシグナルは not-supported）
 __attribute__((import_module(KIBI_PROCESS_MODULE), import_name("set-signal-ignored")))
 void kibi_process_set_signal_ignored(int32_t sig, int32_t ignored, kibi_result_unit_t *ret);
 

@@ -26,9 +26,12 @@ internal object TtyControl {
     @Throws(FsException::class)
     fun mode(ctx: ProcessContext, fd: Int): TtyMode = withTty(ctx, fd) { it.mode }
 
-    /** モードを変える */
+    /** モードを変える。前景グループの者でなく、前景が空でもなければ `PERM`（#1277） */
     @Throws(FsException::class)
-    fun setMode(ctx: ProcessContext, fd: Int, mode: TtyMode): Unit = withTty(ctx, fd) { it.setMode(mode, ctx.wakeSink) }
+    fun setMode(ctx: ProcessContext, fd: Int, mode: TtyMode): Unit = withTty(ctx, fd) {
+        if (!ctx.kernel.mayUseTerminal(ctx.pid, it)) fsError(Errno.PERM, "前景グループでない")
+        it.setMode(mode, ctx.wakeSink)
+    }
 
     /** 画面の大きさ */
     @Throws(FsException::class)
@@ -42,16 +45,16 @@ internal object TtyControl {
     @Throws(FsException::class)
     fun sizeInfo(ctx: ProcessContext, fd: Int): TtySizeInfo = withTty(ctx, fd) { TtySizeInfo(it.size, it.sizeGeneration) }
 
-    /** Ctrl+C を送る相手を [pid] にする（0 = なし。負は `INVAL`） */
+    /** 前景をグループ [group] にする（0 = 空にする。負は `INVAL`）。前景でない者も呼べ、グループに誰かいるかは確かめない */
     @Throws(FsException::class)
-    fun setForeground(ctx: ProcessContext, fd: Int, pid: Int) {
-        if (pid < 0) fsError(Errno.INVAL, "pid は 0 以上")
-        withTty(ctx, fd) { it.foregroundPid = pid }
+    fun setForeground(ctx: ProcessContext, fd: Int, group: Int) {
+        if (group < 0) fsError(Errno.INVAL, "グループの番号は 0 以上")
+        withTty(ctx, fd) { ctx.kernel.setForeground(it, group, ctx.wakeSink) }
     }
 
-    /** Ctrl+C を送る相手（0 = なし） */
+    /** 前景グループの番号（0 = 空。入れてあるグループに誰もいないときも 0） */
     @Throws(FsException::class)
-    fun foreground(ctx: ProcessContext, fd: Int): Int = withTty(ctx, fd) { it.foregroundPid }
+    fun foreground(ctx: ProcessContext, fd: Int): Int = withTty(ctx, fd) { ctx.kernel.foregroundOf(it) }
 
     private fun table(ctx: ProcessContext): FdTable {
         val process = checkNotNull(ctx.kernel.processes[ctx.pid]) { "プロセス ${ctx.pid} がない" }

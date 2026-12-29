@@ -524,11 +524,11 @@ fn exit(args: []const []const u8) Error!u8 {
     if (args.len > 0) {
         const v = util.parseSigned(args[0]) orelse {
             util.complain(&.{ "exit: ", args[0], ": numeric argument required" });
-            process.exit(2);
+            exec.leave(2);
         };
         code = @truncate(@as(u64, @bitCast(v)));
     }
-    process.exit(code);
+    exec.leave(code);
 }
 
 fn returnBuiltin(args: []const []const u8) Error!u8 {

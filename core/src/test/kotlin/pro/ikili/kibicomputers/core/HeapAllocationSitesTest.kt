@@ -399,7 +399,7 @@ class HeapAllocationSitesTest {
             site(
                 "C: 1 回の呼び出し × 引数・環境変数の合計（ProcessArgs の上限）か、fd の指定の数",
                 """
-                kernel/Machine.kt: val p = Process(pid, parentPid, kind, program.hash, !metered, ArrayList(options.args), LinkedHashMap(env), cwd)
+                kernel/Machine.kt: val p = Process(pid, parentPid, kind, program.hash, !metered, ArrayList(options.args), LinkedHashMap(env), cwd, groupId)
                 wasi/kibi/KibiProcess.kt: val out = ArrayList<ByteArray>(minOf(args.size, MAX_LIST_ARGS))
                 wasi/p1/WasiP1Basic.kt: val out = ArrayList<Pair<String, String>>(env.size + 1)
                 wasi/p2/KibiP2Process.kt: val seen = HashSet(used)

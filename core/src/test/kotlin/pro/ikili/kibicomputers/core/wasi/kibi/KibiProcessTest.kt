@@ -14,6 +14,7 @@ import pro.ikili.kibicomputers.core.kernel.process.KillResult
 import pro.ikili.kibicomputers.core.kernel.process.KillSignal
 import pro.ikili.kibicomputers.core.kernel.process.ProcessListing
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
+import pro.ikili.kibicomputers.core.kernel.process.SpawnGroup
 import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.wasi.kibi.KibiProcess.ListState
@@ -75,11 +76,26 @@ class KibiProcessTest {
     @Test
     fun `signalの判別子とexit-statusの判別子`() {
         assertEquals(listOf(KillSignal.INTERRUPT, KillSignal.QUIT, KillSignal.TERMINATE, KillSignal.KILL), (0..3).map { KibiProcess.signalOf(it) })
-        assertEquals(Errno.INVAL, errno { KibiProcess.signalOf(4) })
+        // 番号だけ取ってあるもの（hangup・stop・continue・user1・user2）
+        for (disc in 4..8) assertEquals(Errno.NOTSUP, errno { KibiProcess.signalOf(disc) }, "$disc")
+        assertEquals(Errno.INVAL, errno { KibiProcess.signalOf(9) })
         assertEquals(Errno.INVAL, errno { KibiProcess.signalOf(-1) })
         assertEquals(0, KibiProcess.statusTag(ExitStatus(1, ExitReason.EXITED, 3, null)))
         assertEquals(1, KibiProcess.statusTag(ExitStatus(1, ExitReason.KILLED, 0, KillSignal.KILL)))
         assertEquals(2, KibiProcess.statusTag(ExitStatus(1, ExitReason.CRASHED, 0, null)))
+    }
+
+    @Test
+    fun `spawn-groupの判別子と中身の範囲`() {
+        assertEquals(SpawnGroup.Inherit, KibiProcess.groupOf(0, 0xffff_ffffL))
+        assertEquals(SpawnGroup.NewGroup, KibiProcess.groupOf(1, 0xffff_ffffL))
+        assertEquals(SpawnGroup.NewForeground(2), KibiProcess.groupOf(2, 2))
+        assertEquals(SpawnGroup.Join(7), KibiProcess.groupOf(3, 7))
+        assertEquals(Errno.BADF, errno { KibiProcess.groupOf(2, 1L shl 31) })
+        for (group in listOf(0L, 1L shl 31, 0xffff_ffffL)) assertEquals(Errno.SRCH, errno { KibiProcess.groupOf(3, group) }, "$group")
+        for (disc in listOf(4, -1)) assertEquals(Errno.INVAL, errno { KibiProcess.groupOf(disc, 1) }, "$disc")
+        assertEquals(SpawnGroup.Inherit, KibiProcess.options(request()).group)
+        assertEquals(SpawnGroup.Join(7), KibiProcess.options(request().copy(group = SpawnGroup.Join(7))).group)
     }
 
     @Test
@@ -109,8 +125,8 @@ class KibiProcessTest {
         )
         assertEquals(ProcessState.entries.toSet(), expected.keys)
         for (state in ProcessState.entries) assertEquals(expected[state], KibiProcess.stateOf(state), "$state")
-        // 判別子の順（starting 0・running 1・waiting 2・finished 3）
-        assertEquals(listOf(ListState.STARTING, ListState.RUNNING, ListState.WAITING, ListState.FINISHED), ListState.entries)
+        // 判別子の順（starting 0・running 1・waiting 2・finished 3・stopped 4）。stopped は番号だけで、どの状態からも写らない
+        assertEquals(listOf(ListState.STARTING, ListState.RUNNING, ListState.WAITING, ListState.FINISHED, ListState.STOPPED), ListState.entries)
     }
 
     @Test
@@ -119,17 +135,17 @@ class KibiProcessTest {
         val exited = ExitStatus(Int.MAX_VALUE, ExitReason.EXITED, -1, null)
         // 表は割り当ての順（pid が Int.MAX_VALUE から 1 に戻った後）
         val listed = listOf(
-            ProcessListing(Int.MAX_VALUE, 0, ProcessState.EXITED, exited, listOf("a")),
-            ProcessListing(7, 1, ProcessState.KILLED, killedNone, emptyList()),
-            ProcessListing(1, 0, ProcessState.RUNNING, null, listOf("init")),
-            ProcessListing(3, 1, ProcessState.WAITING_EVENT, null, listOf("sh", "-c")),
+            ProcessListing(Int.MAX_VALUE, 0, ProcessState.EXITED, exited, listOf("a"), 9),
+            ProcessListing(7, 1, ProcessState.KILLED, killedNone, emptyList(), 3),
+            ProcessListing(1, 0, ProcessState.RUNNING, null, listOf("init"), 1),
+            ProcessListing(3, 1, ProcessState.WAITING_EVENT, null, listOf("sh", "-c"), 3),
         )
         assertEquals(
             listOf(
-                KibiProcess.Entry(1, 0, ListState.RUNNING, null, utf8s("init")),
-                KibiProcess.Entry(3, 1, ListState.WAITING, null, utf8s("sh", "-c")),
-                KibiProcess.Entry(7, 1, ListState.FINISHED, killedNone, utf8s()),
-                KibiProcess.Entry(Int.MAX_VALUE, 0, ListState.FINISHED, exited, utf8s("a")),
+                KibiProcess.Entry(1, 0, ListState.RUNNING, null, utf8s("init"), 1),
+                KibiProcess.Entry(3, 1, ListState.WAITING, null, utf8s("sh", "-c"), 3),
+                KibiProcess.Entry(7, 1, ListState.FINISHED, killedNone, utf8s(), 3),
+                KibiProcess.Entry(Int.MAX_VALUE, 0, ListState.FINISHED, exited, utf8s("a"), 9),
             ),
             KibiProcess.entries(listed),
         )

@@ -97,6 +97,8 @@ internal class SavedStateRules(
                 "ObjectTable.pathBytes" to "中身から数え直す（ObjectTable.recount。#1396）",
                 "ObjectTable.visited" to "テスト用の数え口（#1290）",
                 "ProcessTable.limit" to "戻す側の設定から来る（MachineConfig.maxProcesses）",
+                "ProcessTable.groupSizes" to "中身から数え直す（ProcessTable.restore。#1277。合うことは ProcessGroupTest が確かめる）",
+                "ProcessTable.visited" to "テスト用の数え口（#1277）",
                 "EventHub.maxQueues" to "戻す側の設定から来る（#719）",
                 "EventHub.maxPendingBytes" to "戻す側の設定から来る（#719）",
                 "Process.hostResources" to "p2 のホストの resource。#269 まで保存できず、写しの中で必ず殺す（ADR 0267）",

@@ -63,10 +63,14 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
     var sizeGeneration: Long = 0
         private set
 
-    /** Ctrl+C を送る相手の pid（0 = なし）。プロセスが終わっても TTY は書き換えない */
-    var foregroundPid: Int = 0
+    /**
+     * 前景のプロセスグループの番号（0 = 空。#1277）。Ctrl+C・Ctrl+\ の相手で、読みとモードの変更はこのグループだけができる。
+     * グループの者が終わっても TTY は書き換えない（空かどうかは `KernelState.mayUseTerminal`・`foregroundOf` が判定のたびに見る）。
+     * 動いているマシンで変えるときは `KernelState.setForeground`（読み待ちを起こす）を使う
+     */
+    var foregroundGroup: Int = 0
         set(value) {
-            require(value >= 0) { "pid は 0 以上" }
+            require(value >= 0) { "グループの番号は 0 以上" }
             field = value
         }
 
@@ -349,7 +353,7 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
         out.i32(columns)
         out.i32(rows)
         out.i64(sizeGeneration)
-        out.i32(foregroundPid)
+        out.i32(foregroundGroup)
         out.blob(input.toByteArray())
         val lineLengths = lines.toIntArray()
         out.count(lineLengths.size)
@@ -955,8 +959,8 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
             tty.rows = rows
             tty.sizeGeneration = input.i64()
             val fg = input.i32()
-            if (fg < 0) throw SnapshotFormatException("TTY の前面の pid が負")
-            tty.foregroundPid = fg
+            if (fg < 0) throw SnapshotFormatException("TTY の前景のグループが負")
+            tty.foregroundGroup = fg
             val inBytes = input.blob(inCap)
             val lineCount = input.count(inCap + 1, 4)
             val lineLengths = IntArray(lineCount) { input.i32() }

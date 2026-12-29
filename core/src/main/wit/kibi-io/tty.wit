@@ -1,8 +1,12 @@
 package kibi:io@0.1.0;
 
-/// TTY の操作（#60・#427。ADR 0060・0427）。p1・p2・p3 で共通（p2 は #685 で実装、p3 は仮置き。ADR 0427・0685）。p2 でも fd はカーネルの fd 表の番号。
+/// TTY の操作（#60・#427。ADR 0060・0427・1276）。p1・p2・p3 で共通（p2 は #685 で実装、p3 は仮置き。ADR 0427・0685）。p2 でも fd はカーネルの fd 表の番号。
 /// fd はそのプロセスのカーネルの fd 番号（p1 の fd と同じ。p2/p3 でも開いている fd ならどれでも受ける。p2 のゲストが番号で知っているのは 0/1/2）。
 /// fd が開いていなければ bad-descriptor、TTY でなければ no-tty。fd の権利（読み・書き）は問わない（termios と同じ）。
+/// 端末は前景グループ（`kibi:process` のプロセスグループ）のもの。端末から読む・モードを変えるのは、前景グループの者か、前景が空のときだけ。
+/// 前景でない者が読むと io、set-mode は not-permitted。出力・get-mode・get-size・get-foreground・set-foreground は誰でもできる。
+/// 前景のグループに、刈り取られていないプロセス（ゾンビを含む）が 1 つもいなくなったら、前景は空とみなす。
+/// 読んで待っている間に前景が変わったら、判定し直す（前景でなくなった者の読みは io で終わる）。
 /// 画面の大きさが変わると、kibi:kernel/events のキューに種類 "tty-resize" のイベントが届く（ADR 0427）。
 interface tty {
     use kibi:kernel/types@0.1.0.{error-code};
@@ -34,15 +38,17 @@ interface tty {
     /// モード
     get-mode: func(fd: u32) -> result<mode, error-code>;
 
-    /// モードを変える。canonical から外すと、編集中の行はそのまま読める入力になる（ADR 0060）
+    /// モードを変える。canonical から外すと、編集中の行はそのまま読める入力になる（ADR 0060）。
+    /// 自分のグループが前景でなく、前景が空でもなければ not-permitted
     set-mode: func(fd: u32, mode: mode) -> result<_, error-code>;
 
     /// 大きさと世代（同じ瞬間の組）
     get-size: func(fd: u32) -> result<size, error-code>;
 
-    /// Ctrl+C・Ctrl+\ を送る相手の pid（0 = なし）
+    /// 前景グループの番号（0 = 空）。Ctrl+C・Ctrl+\ は、このグループの全員に届く
     get-foreground: func(fd: u32) -> result<u32, error-code>;
 
-    /// Ctrl+C・Ctrl+\ を送る相手を pid にする（0 = なし）。pid が 2^31 以上なら invalid。生きているかは確かめない（ADR 0060・0046）
-    set-foreground: func(fd: u32, pid: u32) -> result<_, error-code>;
+    /// 前景をグループ group にする（0 = 空にする）。group が 2^31 以上なら invalid。そのグループに誰かいるかは確かめない。
+    /// 前景でない者も呼べる（シェルが、終わった子から前景を取り戻すため。マシンの中では権限を分けない）
+    set-foreground: func(fd: u32, group: u32) -> result<_, error-code>;
 }

@@ -23,6 +23,7 @@ import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
 import pro.ikili.kibicomputers.core.kernel.process.ProcessObject
 import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
+import pro.ikili.kibicomputers.core.kernel.process.SpawnGroup
 import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
 import pro.ikili.kibicomputers.core.kernel.process.StepResult
 import pro.ikili.kibicomputers.core.kernel.tty.TtySize
@@ -191,6 +192,50 @@ class MachineRestoreTest {
         val written = store.write(identity, owner, m.captureSnapshot(CapturePolicy.SKIP_IF_TRANSIENT)!!).identity
         m.close()
         return Saved(written, input, output, pid) to childPid
+    }
+
+    @Test
+    fun `端末の読み待ちは、グループと前景ごと戻り、前景が移るとioで終わる`() = timeout(limit) {
+        // #1277: 子は自分のグループ（前景）で端末を読んで待つ。init のグループ（99）は、先頭がもういない
+        val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
+            val child = AtomicInteger()
+            val saved = saveWaitingPrompt(h, store, TestMemoryFileSystem()) { m ->
+                val pid = m.lock.withLockValue { m.kernel.initPid }
+                val stdio = StdioSpec(StdioSource.Console, StdioSource.Closed, StdioSource.Closed)
+                child.set(m.exec("/bin/prompt", KernelDrivers.DEFAULT, SpawnOptions(args = listOf("prompt"), stdio = stdio, group = SpawnGroup.NewGroup), pid))
+                m.lock.withLockValue {
+                    m.kernel.processes.changeGroup(m.kernel.processes[pid]!!, 99)
+                    m.kernel.setForeground(m.consoleTtyLocked(), child.get(), m.wakeSink)
+                }
+                eventually(60_000, "子が端末を待たない") {
+                    h.scheduler.tick()
+                    m.stateOf(child.get()) == ProcessState.WAITING_EVENT && m.isAtWaitPoint
+                }
+            }
+            val r = h.machine(fuelPerTick = 10_000_000)
+            val finished = Finished()
+            assertTrue(r.restore(RestoreRequest(RestoreSource(store, saved.identity.id, saved.identity.generation), bootConfig(), finished.listener)))
+            eventually(60_000, "復元が終わらない") {
+                h.scheduler.tick()
+                finished.outcomes.isNotEmpty()
+            }
+            assertEquals(RestoreOutcome.RESTORED, finished.outcomes.single().second)
+            r.lock.withLockValue {
+                assertEquals(listOf(99, child.get()), listOf(saved.pid, child.get()).map { r.kernel.processes[it]!!.groupId })
+                assertTrue(r.kernel.processes.hasGroup(99))
+                assertEquals(child.get(), r.kernel.foregroundOf(r.consoleTtyLocked()))
+            }
+            repeat(20) { h.scheduler.tick() }
+            assertEquals(ProcessState.WAITING_EVENT, r.stateOf(child.get()), "前景のままなら待ち続ける")
+            r.lock.withLockValue { r.kernel.setForeground(r.consoleTtyLocked(), 99, r.wakeSink) }
+            eventually(60_000, "読み待ちが終わらない") {
+                h.scheduler.tick()
+                r.stateOf(child.get()).isTerminal
+            }
+            r.stop()
+            r.awaitTerminationOrFail()
+        }
     }
 
     private fun output(m: Machine, id: Int): String = m.lock.withLockValue {

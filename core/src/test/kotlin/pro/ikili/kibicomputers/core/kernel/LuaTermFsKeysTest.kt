@@ -1085,7 +1085,7 @@ class LuaTermFsKeysTest {
             step({ "キー待ちに入らない: ${host.text()} / ${m.consoleMode()}" }) { host.text().contains("ready") && luaPid() != null && m.consoleMode() == KEYS_MODE }
             val lua = luaPid()!!
             // 前景が lua になってから止める
-            step({ "lua が前景にならない" }) { m.lock.withLockValue { m.consoleTtyLocked().foregroundPid } == lua }
+            step({ "lua が前景にならない" }) { m.lock.withLockValue { m.consoleTtyLocked().foregroundGroup } == lua }
             val seen = host.text().length
             stop(m, lua)
             step({ "プロンプトに戻らない: ${host.text()}" }) { host.text().length > seen && host.text().endsWith("$ ") }

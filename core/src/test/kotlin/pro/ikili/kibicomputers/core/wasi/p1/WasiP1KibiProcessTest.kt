@@ -364,6 +364,26 @@ class WasiP1KibiProcessTest {
         assertTrue("p $pd $pid finished killed:3 4 /bin/kp|hang|/bin/hang.sh|x" in second, out)
     }
 
+    @ParameterizedTest
+    @EnumSource(Mode::class, names = ["UNWIND", "BLOCK"])
+    fun `spawnのgroupの4通り・new-group・kill-groupと、その誤り`(mode: Mode) = run(mode, "group") {
+        val out = finish(ProcessState.KILLED)
+        assertLine("new-group 1", out)
+        assertLine("groups 1 1 1 1", out)
+        val srch = err(Errno.SRCH)
+        assertLine("join $srch $srch $srch", out)
+        assertLine("new-foreground ${err(Errno.BADF)} ${err(Errno.BADF)} ${err(Errno.NOTTY)}", out)
+        assertLine("bad-group ${err(Errno.INVAL)}", out)
+        // シグナルの判別子は、相手より先に確かめる
+        assertLine("kill-group $srch $srch $srch ${err(Errno.INVAL)}", out)
+        val notsup = err(Errno.NOTSUP)
+        assertEquals(5, out.lines().count { it == "reserved $notsup $notsup $notsup $notsup" }, out)
+        assertLine("kill 0", out)
+        assertLine("status none, killed 2, killed 2", out)
+        assertFalse("alive" in out, out)
+        waitUntil("グループの子が残る") { m.lock.withLockValue { m.kernel.processes.all().all { it.state.isTerminal } } }
+    }
+
     @Test
     fun `list-processesは待たない設定でも使える`() = run(Mode.NONE, "ps-realloc") {
         val out = finish()

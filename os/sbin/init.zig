@@ -376,10 +376,13 @@ fn isSpace(c: u8) bool {
 fn spawn(e: *Entry, background: bool) ?process.Child {
     const closed_stdin = [_]process.FdAssign{process.FdAssign.closed(0)};
     const fds: []const process.FdAssign = if (background) &closed_stdin else &.{};
+    // 前景で動かすものは、起こすのと同時に端末の前景にする（最初の set-mode・読みが断られない）。後ろのものは、init のグループに混ぜない（#1277）
+    const group: process.SpawnGroup = if (!background and tty.isTty(io.STDIN)) .{ .new_foreground = io.STDIN } else .new_group;
     const child = process.spawn(e.argv[0], e.argv, .{
         .env = env[0..env_len],
         .cwd = if (e.kind == .shell) homeDir() else "/",
         .fds = fds,
+        .group = group,
     }) catch |err| {
         say3("init: cannot start ", e.argv[0], ": ");
         say2(kibi.errno.name(err), "\n");
@@ -388,22 +391,18 @@ fn spawn(e: *Entry, background: bool) ?process.Child {
     return child;
 }
 
-/// コンソールの TTY を初期化する（前の子が raw のまま終わっても、次の子は cooked で始まる）
+/// コンソールの TTY を初期化する（前の子が raw のまま終わっても、次の子は cooked で始まる）。
+/// 前の子のグループに残った者がいると、前景でない init はモードを変えられないので、先に前景を空にする
 fn resetTty() void {
     if (!tty.isTty(io.STDIN)) return;
-    tty.setMode(io.STDIN, tty.Mode.cooked) catch {};
     tty.setForeground(io.STDIN, 0) catch {};
-}
-
-fn setForeground(pid: u32) void {
-    if (tty.isTty(io.STDIN)) tty.setForeground(io.STDIN, pid) catch {};
+    tty.setMode(io.STDIN, tty.Mode.cooked) catch {};
 }
 
 /// `run` の項目を前景で動かし、終わるまで待つ
 fn runOnce(e: *Entry) void {
     resetTty();
     const child = spawn(e, false) orelse return;
-    setForeground(child.pid());
     const status = child.wait() catch |err| {
         say3("init: cannot wait for ", e.argv[0], ": ");
         say2(kibi.errno.name(err), "\n");
@@ -424,7 +423,6 @@ fn start(e: *Entry) void {
     e.child = child;
     // spawn は子の読み込み（とコンパイル）を待ってから返るので、その後から数える（読み込みが遅くても、すぐ終わる子をすぐとみなす）
     e.started_ns = monotonic();
-    if (e.kind == .shell) setForeground(child.pid());
 }
 
 /// 終わり方が普通（コード 0）でなければコンソールに書く

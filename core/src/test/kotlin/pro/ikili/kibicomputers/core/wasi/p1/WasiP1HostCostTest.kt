@@ -321,8 +321,8 @@ class WasiP1HostCostTest {
         }
         val elements = 2 * HostFuel.LIST_ELEMENT
         val bytes = HostFuel.bytes(17) + HostFuel.bytes(16)
-        // ないパス: (path, args, env なし, cwd なし, fds なし, 結果)
-        val spawned = paid(SPAWN, EVENTS.toLong(), 5, IOVS.toLong(), 2, 0, 0, 0, 0, 0, 0, IOVS.toLong(), 0, RESULT.toLong())
+        // ないパス: (path, args, env なし, cwd なし, fds なし, group は inherit, 結果)
+        val spawned = paid(SPAWN, EVENTS.toLong(), 5, IOVS.toLong(), 2, 0, 0, 0, 0, 0, 0, IOVS.toLong(), 0, 0, 0, RESULT.toLong())
         assertEquals(HostFuel.CALL + HostFuel.bytes(5) + elements + bytes, spawned)
         assertEquals(1, mem.readU8(RESULT), "err でない")
         // 値は text 17 バイトと bytes 16 バイト。ハンドルは不正

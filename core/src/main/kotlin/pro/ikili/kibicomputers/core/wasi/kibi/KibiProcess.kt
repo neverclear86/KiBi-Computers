@@ -15,6 +15,7 @@ import pro.ikili.kibicomputers.core.kernel.process.ProcessArgs
 import pro.ikili.kibicomputers.core.kernel.process.ProcessContext
 import pro.ikili.kibicomputers.core.kernel.process.ProcessListing
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
+import pro.ikili.kibicomputers.core.kernel.process.SpawnGroup
 import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
@@ -28,6 +29,7 @@ import pro.ikili.kibicomputers.core.wasi.WasiUtf8
  *   （待機点型は `beginExec`・`finishExecWithHandle`）で子を作る。待ち方は ABI の層が決める
  * - `[method]process.pid`・`status`・`kill`: [pid]・[status]・[kill]
  * - `kill-pid`・`self-pid`・`parent-pid`・`set-signal-ignored`: [killPid]・`ctx.pid`・`ctx.parentPid`・[setSignalIgnored]
+ * - `kill-group`・`new-group`: [killGroup]・`ctx.newGroup`（プロセスグループ。#1277、ADR 1276）
  * - `get-cwd`・`set-cwd`: `ctx.cwd`・[setCwd]（カーネルの cwd。ADR 0332）
  * - `list-processes`: [list]（#452。ADR 0452）
  *
@@ -55,11 +57,17 @@ internal object KibiProcess {
     /** WIT の `signal` の判別子の順（`interrupt`・`quit`・`terminate`・`kill`）。[KillSignal] の並びと同じ */
     val SIGNALS: List<KillSignal> = listOf(KillSignal.INTERRUPT, KillSignal.QUIT, KillSignal.TERMINATE, KillSignal.KILL)
 
+    /**
+     * [SIGNALS] の後ろに続く、番号だけ取ってある `signal` の数（`hangup`・`stop`・`continue`・`user1`・`user2`。ADR 1276）。
+     * [KillSignal] には足さない（保存の番号に使っているため）
+     */
+    const val RESERVED_SIGNALS: Int = 5
+
     /** `fd-assign` 1つ。[source] は親の fd（`parent(n)`。符号なしで広げた値）、`null` なら `closed` */
     data class FdAssign(val fd: Long, val source: Long?)
 
-    /** WIT の `process-state` の場合。[ordinal] が判別子（`starting` 0・`running` 1・`waiting` 2・`finished` 3） */
-    enum class ListState { STARTING, RUNNING, WAITING, FINISHED }
+    /** WIT の `process-state` の場合。[ordinal] が判別子（`starting` 0・`running` 1・`waiting` 2・`finished` 3・`stopped` 4）。[STOPPED] は番号だけで、まだ返さない */
+    enum class ListState { STARTING, RUNNING, WAITING, FINISHED, STOPPED }
 
     /**
      * `process-info` 1つ（ABI に依らない形）。[exit] は [state] が [ListState.FINISHED] のときだけ `null` でない。
@@ -67,9 +75,16 @@ internal object KibiProcess {
      * ABI の層はこれをそのまま書く（UTF-8 化をもう一度しない。数えたバイト数と書くバイト列を同じものにするため）。
      * `ByteArray` を持つので、[equals]・[hashCode] は中身で比べる
      */
-    class Entry(val pid: Int, val parentPid: Int, val state: ListState, val exit: ExitStatus?, val args: List<ByteArray>) {
+    class Entry(
+        val pid: Int,
+        val parentPid: Int,
+        val state: ListState,
+        val exit: ExitStatus?,
+        val args: List<ByteArray>,
+        val group: Int,
+    ) {
         override fun equals(other: Any?): Boolean = this === other ||
-            other is Entry && pid == other.pid && parentPid == other.parentPid && state == other.state && exit == other.exit &&
+            other is Entry && pid == other.pid && parentPid == other.parentPid && state == other.state && exit == other.exit && group == other.group &&
             args.size == other.args.size && args.indices.all { args[it].contentEquals(other.args[it]) }
 
         override fun hashCode(): Int {
@@ -78,21 +93,37 @@ internal object KibiProcess {
             h = 31 * h + state.hashCode()
             h = 31 * h + (exit?.hashCode() ?: 0)
             for (a in args) h = 31 * h + a.contentHashCode()
+            h = 31 * h + group
             return h
         }
 
         override fun toString(): String =
-            "Entry(pid=$pid, parentPid=$parentPid, state=$state, exit=$exit, args=${args.map { String(it, Charsets.UTF_8) }})"
+            "Entry(pid=$pid, parentPid=$parentPid, state=$state, exit=$exit, args=${args.map { String(it, Charsets.UTF_8) }}, group=$group)"
     }
 
-    /** `spawn` の引数（ABI の層が読んだもの）。[env]・[cwd] の `null` は none */
+    /** `spawn` の引数（ABI の層が読んだもの）。[env]・[cwd] の `null` は none。[group] は [groupOf] で作る */
     data class Request(
         val path: String,
         val args: List<String>,
         val env: List<Pair<String, String>>?,
         val cwd: String?,
         val fds: List<FdAssign>,
+        val group: SpawnGroup = SpawnGroup.Inherit,
     )
+
+    /**
+     * WIT の `spawn-group` の判別子 [disc] と中身 [payload]（符号なしで広げた値。中身のない場合は見ない）の [SpawnGroup]。
+     * `new-foreground` の fd が 2^31 以上なら `BADF`、`join` の番号が 0・2^31 以上なら `SRCH`、判別子が範囲外なら `INVAL`。
+     * fd が TTY か・グループに誰かいるかは、カーネルが子を作るときに確かめる
+     */
+    @Throws(FsException::class)
+    fun groupOf(disc: Int, payload: Long): SpawnGroup = when (disc) {
+        0 -> SpawnGroup.Inherit
+        1 -> SpawnGroup.NewGroup
+        2 -> SpawnGroup.NewForeground(fdOf(payload))
+        3 -> SpawnGroup.Join(idOf(payload) ?: fsError(Errno.SRCH, "グループ $payload には誰もいない"))
+        else -> fsError(Errno.INVAL, "spawn-group の判別子が不正（$disc）")
+    }
 
     /**
      * [request] を確かめて、カーネルの [SpawnOptions] にする（`args` はそのまま。空なら `exec` が path の文字列1つにする）。
@@ -121,6 +152,7 @@ internal object KibiProcess {
             env = env,
             cwd = request.cwd,
             fds = fds,
+            group = request.group,
         )
     }
 
@@ -141,8 +173,18 @@ internal object KibiProcess {
     /** [pid]（符号なしで広げた値）に [signal] を送る。表にない（2^31 以上・0 を含む）なら `SRCH`、init なら `PERM` */
     @Throws(FsException::class, ProcessKilledException::class)
     fun killPid(ctx: ProcessContext, pid: Long, signal: KillSignal) {
-        if (pid !in 1L..Int.MAX_VALUE.toLong()) fsError(Errno.SRCH, "pid $pid のプロセスはない")
-        killError(ctx.kill(pid.toInt(), signal))?.let { fsError(it, "pid $pid にシグナルを送れない") }
+        val target = idOf(pid) ?: fsError(Errno.SRCH, "pid $pid のプロセスはない")
+        killError(ctx.kill(target, signal))?.let { fsError(it, "pid $pid にシグナルを送れない") }
+    }
+
+    /**
+     * グループ [group]（符号なしで広げた値）の全員に [signal] を送る。誰もいない（2^31 以上・0 を含む）なら `SRCH`、init しかいなければ `PERM`。
+     * 全員が無視していても、ゾンビだけでも成功
+     */
+    @Throws(FsException::class, ProcessKilledException::class)
+    fun killGroup(ctx: ProcessContext, group: Long, signal: KillSignal) {
+        val target = idOf(group) ?: fsError(Errno.SRCH, "グループ $group には誰もいない")
+        killError(ctx.killGroup(target, signal))?.let { fsError(it, "グループ $group にシグナルを送れない") }
     }
 
     /** [KillResult] の失敗の errno（成功なら `null`）。送った・無視された・もう終わっていたは成功 */
@@ -165,9 +207,14 @@ internal object KibiProcess {
         ctx.changeDirectory(path)
     }
 
-    /** WIT の `signal` の判別子 [disc] の [KillSignal]。範囲外なら `INVAL` */
+    /** WIT の `signal` の判別子 [disc] の [KillSignal]。番号だけ取ってあるもの（[RESERVED_SIGNALS]）は `NOTSUP`、範囲外なら `INVAL`。相手を見る前に呼ぶ */
     @Throws(FsException::class)
-    fun signalOf(disc: Int): KillSignal = SIGNALS.getOrNull(disc) ?: fsError(Errno.INVAL, "signal の判別子が不正（$disc）")
+    fun signalOf(disc: Int): KillSignal = SIGNALS.getOrNull(disc)
+        ?: if (disc in SIGNALS.size until SIGNALS.size + RESERVED_SIGNALS) {
+            fsError(Errno.NOTSUP, "signal $disc は番号だけで、まだ使えない")
+        } else {
+            fsError(Errno.INVAL, "signal の判別子が不正（$disc）")
+        }
 
     /**
      * マシンの全プロセスの一覧（`list-processes`。待たない）。カーネルロックの中で表を写し（`ctx.listProcesses`）、ロックの外で
@@ -187,7 +234,7 @@ internal object KibiProcess {
     fun entryOf(p: ProcessListing): Entry {
         val state = stateOf(p.state)
         val exit = if (state == ListState.FINISHED) checkNotNull(p.exit) { "終わったプロセス ${p.pid} に終わり方がない" } else null
-        return Entry(p.pid, p.parentPid, state, exit, truncateArgs(p.args))
+        return Entry(p.pid, p.parentPid, state, exit, truncateArgs(p.args), p.groupId)
     }
 
     /** カーネルの状態を `process-state` の場合に写す（ADR 0452。状態が増えたらコンパイルで気づけるよう全列挙で書く） */
@@ -241,6 +288,9 @@ internal object KibiProcess {
     } catch (e: ResourceLimitException) {
         fsError(Errno.NFILE, e.message)
     }
+
+    /** `u32` を符号なしで広げた [id] を、pid・グループの番号にする。ありえない番号（0・2^31 以上）なら `null` */
+    private fun idOf(id: Long): Int? = if (id in 1L..Int.MAX_VALUE.toLong()) id.toInt() else null
 
     /** `u32` を符号なしで広げた [fd] を fd 番号にする。`Int` に入らなければ `BADF` */
     @Throws(FsException::class)

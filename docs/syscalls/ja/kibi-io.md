@@ -1,6 +1,6 @@
 ---
 title: kibi:io
-description: fd の複製（dup・dup2）、パイプ、TTY のモード・大きさ・前のプロセス。
+description: fd の複製（dup・dup2）、パイプ、TTY のモード・大きさ・前景グループ。
 ---
 
 `kibi:io@0.1.0` は、WASI p1 にない fd の操作です。`fd` と `pipe` は p1 だけのもので、p2 では `pipe-streams`、p3 では別の interface（仮置き）を使います。`tty` は p1・p2・p3 で同じ形にする予定です。
@@ -70,7 +70,7 @@ interface tty {
     set-mode: func(fd: u32, mode: mode) -> result<_, error-code>;
     get-size: func(fd: u32) -> result<size, error-code>;
     get-foreground: func(fd: u32) -> result<u32, error-code>;
-    set-foreground: func(fd: u32, pid: u32) -> result<_, error-code>;
+    set-foreground: func(fd: u32, group: u32) -> result<_, error-code>;
 }
 ```
 
@@ -78,7 +78,11 @@ interface tty {
 - `mode` のビットは個別に効きます。全部オン（0x1f）が既定の cooked、全部オフ（0）が raw（`cfmakeraw` 相当）です。`set-mode` は定義外の上位ビットを読みません
 - `canonical` から外すと、編集中の行はそのまま読める入力になります
 - `get-size` は大きさと世代を同じ瞬間の組で返します。画面の大きさが変わると、`tty-resize` のイベントが届きます（[kibi:kernel](./kibi-kernel.md#イベントの種類)）。取りこぼしは世代で分かります
-- `set-foreground` の `pid` が 2^31 以上なら、fd より先に確かめて `invalid` です。生きているかは確かめません。どのプロセスからでも変えられます
+- 端末は、前景の[プロセスグループ](./kibi-process.md#プロセスグループ)のものです。Ctrl+C・Ctrl+\ は前景グループの全員に届きます
+- 端末から読む・`set-mode` は、前景グループの者か、前景が空のときだけできます。ほかの者の読みは `io`（`poll_oneoff` の `FD_READ` もエラーのイベント）、`set-mode` は fd の検査の後に `not-permitted` です。読んで待っている間に前景でなくなったら、その読みは `io` で終わります。たまった入力は減りません
+- 出力・`get-mode`・`get-size`・`get-foreground`・`set-foreground` は誰でもできます
+- `get-foreground` は前景グループの番号を返します（0 は空）。前景のグループに、刈り取られていないプロセス（ゾンビを含む）が 1 つもいなくなったら、前景は空とみなし、0 を返します
+- `set-foreground` の `group` は、0 なら空にします。2^31 以上なら、fd より先に確かめて `invalid` です。そのグループに誰かいるかは確かめません
 
 ## p1 向けの import
 
@@ -109,7 +113,7 @@ interface tty {
 | `set-mode` | `(fd: i32, mode: i32, ret_ptr: i32) -> ()` | — | — |
 | `get-size` | `(fd: i32, ret_ptr: i32) -> ()` | — | — |
 | `get-foreground` | `(fd: i32, ret_ptr: i32) -> ()` | — | — |
-| `set-foreground` | `(fd: i32, pid: i32, ret_ptr: i32) -> ()` | — | — |
+| `set-foreground` | `(fd: i32, group: i32, ret_ptr: i32) -> ()` | — | — |
 <!-- /check -->
 
 ## メモリ上の配置

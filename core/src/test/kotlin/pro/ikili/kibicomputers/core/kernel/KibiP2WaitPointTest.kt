@@ -171,8 +171,8 @@ class KibiP2WaitPointTest {
         val wat = """
             (module
               (import "kibi:io/pipe-streams@0.1.0" "create" (func ${s}pipe (param i32)))
-              (import "kibi:process/process-poll@0.1.0" "spawn-with-handles" (func ${s}spawnh (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
-              (import "kibi:process/process@0.1.0" "[static]process.spawn" (func ${s}spawn (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+              (import "kibi:process/process-poll@0.1.0" "spawn-with-handles" (func ${s}spawnh (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+              (import "kibi:process/process@0.1.0" "[static]process.spawn" (func ${s}spawn (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
               (import "kibi:process/process@0.1.0" "[resource-drop]process" (func ${s}procdrop (param i32)))
               (import "wasi:io/streams@0.2.12" "[method]input-stream.blocking-read" (func ${s}read (param i32 i64 i32)))
               (import "wasi:io/streams@0.2.12" "[resource-drop]input-stream" (func ${s}idrop (param i32)))
@@ -197,6 +197,7 @@ class KibiP2WaitPointTest {
                   (i32.const 0) (i32.const 0) (i32.const 0)
                   (i32.const 0) (i32.const 0) (i32.const 0)
                   (i32.const 0) (i32.const 0)
+                  (i32.const 0) (i32.const 0)
                   (i32.const 48) (i32.const 1)
                   (i32.const 96))
                 (if (i32.load8_u (i32.const 96)) (then (call ${s}fail (i32.add (i32.const 100) (i32.load8_u (i32.const 100))))))
@@ -216,6 +217,7 @@ class KibiP2WaitPointTest {
                   (i32.const 0) (i32.const 0)
                   (i32.const 0) (i32.const 0) (i32.const 0)
                   (i32.const 0) (i32.const 0) (i32.const 0)
+                  (i32.const 0) (i32.const 0)
                   (i32.const 0) (i32.const 0)
                   (i32.const 96))
                 (if (i32.load8_u (i32.const 96)) (then (call ${s}fail (i32.add (i32.const 200) (i32.load8_u (i32.const 100))))))
@@ -308,8 +310,8 @@ class KibiP2WaitPointTest {
         val wat = """
             (module
               (import "kibi:device/bus@0.1.0" "[static]device.open" (func ${s}open (param i32 i32 i32)))
-              (import "kibi:process/process-poll@0.1.0" "spawn-with-handles" (func ${s}spawnh (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
-              (import "kibi:process/process@0.1.0" "[static]process.spawn" (func ${s}spawn (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+              (import "kibi:process/process-poll@0.1.0" "spawn-with-handles" (func ${s}spawnh (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+              (import "kibi:process/process@0.1.0" "[static]process.spawn" (func ${s}spawn (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
               (import "wasi:cli/stdin@0.2.12" "get-stdin" (func ${s}stdin (result i32)))
               (import "wasi:cli/exit@0.2.12" "exit-with-code" (func ${s}exit (param i32)))
               $realloc
@@ -328,6 +330,7 @@ class KibiP2WaitPointTest {
                   (i32.const 0) (i32.const 0) (i32.const 0)
                   (i32.const 0) (i32.const 0) (i32.const 0)
                   (i32.const 0) (i32.const 0)
+                  (i32.const 0) (i32.const 0)
                   (i32.const 96)))
               (func (export "wasi:cli/run@0.2.12#run") (result i32)
                 (local ${s}in i32)
@@ -343,6 +346,7 @@ class KibiP2WaitPointTest {
                   (i32.const 0) (i32.const 0)
                   (i32.const 0) (i32.const 0) (i32.const 0)
                   (i32.const 0) (i32.const 0) (i32.const 0)
+                  (i32.const 0) (i32.const 0)
                   (i32.const 0) (i32.const 0)
                   (i32.const 48) (i32.const 1)
                   (i32.const 96))
@@ -378,7 +382,7 @@ class KibiP2WaitPointTest {
     private val spawnLiftTrapCommand: ByteArray by lazy {
         val wat = """
             (module
-              (import "kibi:process/process@0.1.0" "[static]process.spawn" (func ${s}spawn (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+              (import "kibi:process/process@0.1.0" "[static]process.spawn" (func ${s}spawn (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
               (import "kibi:process/process@0.1.0" "[resource-drop]process" (func ${s}procdrop (param i32)))
               (import "wasi:cli/exit@0.2.12" "exit-with-code" (func ${s}exit (param i32)))
               $realloc
@@ -389,6 +393,7 @@ class KibiP2WaitPointTest {
                   (local.get ${s}ap) (i32.const 0)
                   (i32.const 0) (i32.const 0) (i32.const 0)
                   (i32.const 0) (i32.const 0) (i32.const 0)
+                  (i32.const 0) (i32.const 0)
                   (i32.const 0) (i32.const 0)
                   (i32.const 96)))
               (func (export "wasi:cli/run@0.2.12#run") (result i32)
@@ -474,7 +479,7 @@ class KibiP2WaitPointTest {
         val noent = KibiErrors.code(Errno.NOENT)
         val wat = """
             (module
-              (import "kibi:process/process@0.1.0" "[static]process.spawn" (func ${s}spawn (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+              (import "kibi:process/process@0.1.0" "[static]process.spawn" (func ${s}spawn (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
               (import "kibi:process/process@0.1.0" "[resource-drop]process" (func ${s}procdrop (param i32)))
               (import "wasi:clocks/monotonic-clock@0.2.12" "subscribe-duration" (func ${s}after (param i64) (result i32)))
               (import "wasi:io/poll@0.2.12" "[method]pollable.block" (func ${s}pblock (param i32)))
@@ -489,6 +494,7 @@ class KibiP2WaitPointTest {
                   (i32.const 0) (i32.const 0)
                   (i32.const 0) (i32.const 0) (i32.const 0)
                   (i32.const 0) (i32.const 0) (i32.const 0)
+                  (i32.const 0) (i32.const 0)
                   (i32.const 0) (i32.const 0)
                   (i32.const 96)))
               (func (export "wasi:cli/run@0.2.12#run") (result i32)

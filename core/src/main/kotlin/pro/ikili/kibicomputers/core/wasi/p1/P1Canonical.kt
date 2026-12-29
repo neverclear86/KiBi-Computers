@@ -50,7 +50,7 @@ import java.nio.charset.CodingErrorAction
  *   | err: u8 @4 }`（16 / 4。#74）
  * - `string` の結果（`get-cwd`）: `{ ptr @0, len @4 }`（8 / 4。`cabi_realloc` で場所を取る。#74）
  * - `list<process-info>` の結果（`list-processes`）: `{ ptr @0, len @4 }`（8 / 4）。`process-info` は
- *   `{ pid @0, parent-pid @4, state.tag: u8 @8, state.finished: exit-status @12, args.ptr @20, args.len @24 }`（28 / 4。#452）
+ *   `{ pid @0, parent-pid @4, state.tag: u8 @8, state.finished: exit-status @12, args.ptr @20, args.len @24, group @28 }`（32 / 4。#452・#1277）
  * - `list<mount-info>` の結果（`list-mounts`）: `{ ptr @0, len @4 }`（8 / 4）。`mount-info` は（72 / 8。#453）
  *   `{ point @0/@4, source @8/@12, kind: u8 @16, read-only @17, id @20, usage.tag @24, usage.some: fs-usage @32 }`、
  *   `fs-usage` は `{ total @0, used @8, available @16, total-entries.tag @24, total-entries.some @28, used-entries @32 }`（40 / 8）
@@ -127,7 +127,7 @@ internal object P1Canonical {
     const val LIST_RESULT_ALIGN: Int = 4
 
     /** `process-info`（`kibi:process` の `list-processes` の要素。#452）の大きさ・align */
-    const val PROCESS_INFO_SIZE: Int = 28
+    const val PROCESS_INFO_SIZE: Int = 32
     const val PROCESS_INFO_ALIGN: Int = 4
 
     /** `mount-info`（`kibi:fs/mounts` の `list-mounts` の要素。#453）の大きさ・align（u64 を含むので 8） */
@@ -435,10 +435,10 @@ internal object P1Canonical {
 
     /**
      * `list<process-info>` の結果（`list-processes`。#452、ADR 0452）を [retPtr] に書く。retptr の範囲と align を先に確かめ、
-     * 場所は Canonical ABI の lower の順に [realloc] で取る: 外側の配列（align 4、28 × 件数）→ 要素ごとに `args` の配列
+     * 場所は Canonical ABI の lower の順に [realloc] で取る: 外側の配列（align 4、32 × 件数）→ 要素ごとに `args` の配列
      * （align 4、8 × 個数）→ その各文字列（align 1）。0 件・0 バイトでも呼ぶ。
      * `process-info` の配置: `pid` @0、`parent-pid` @4、`state` の判別子 u8 @8、`finished` の `exit-status` @12（8 バイト）、
-     * `args.ptr` @20、`args.len` @24。詰め物と使わない payload は 0
+     * `args.ptr` @20、`args.len` @24、`group` @28。詰め物と使わない payload は 0
      */
     fun lowerProcessListResult(memory: WasmMemory, realloc: Realloc, retPtr: Int, entries: List<KibiProcess.Entry>) {
         checkStore(memory, retPtr, LIST_RESULT_SIZE, LIST_RESULT_ALIGN)
@@ -458,6 +458,7 @@ internal object P1Canonical {
             }
             memory.writeI32(at + 20, argsPtr)
             memory.writeI32(at + 24, e.args.size)
+            memory.writeI32(at + 28, e.group)
         }
         memory.writeI32(retPtr, listPtr)
         memory.writeI32(retPtr + 4, entries.size)

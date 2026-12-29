@@ -152,7 +152,7 @@ class ProcessKillTest {
             val ran = AtomicBoolean()
             val pid = m.spawnTest(h.program(hostCallModule()), hostCaller(ran))
             eventually { m.stateOf(pid) == ProcessState.WAITING_HOST }
-            m.lock.withLockValue { m.consoleTtyLocked().foregroundPid = pid }
+            m.lock.withLockValue { m.consoleTtyLocked().foregroundGroup = pid }
             m.offerConsoleInput(byteArrayOf(0x03))
             assertEquals(0, m.pendingHostCalls)
             h.tickUntilTrue { m.stateOf(pid).isTerminal }
@@ -255,14 +255,14 @@ class ProcessKillTest {
             for ((byte, signal) in listOf(0x03.toByte() to KillSignal.INTERRUPT, 0x1C.toByte() to KillSignal.QUIT)) {
                 val pid = m.spawnTest(program, gated(Gate(m), kind = ProcessKind.WAIT_POINT))
                 h.tickUntilTrue { m.stateOf(pid) == ProcessState.WAITING_EVENT }
-                m.lock.withLockValue { m.consoleTtyLocked().foregroundPid = pid }
+                m.lock.withLockValue { m.consoleTtyLocked().foregroundGroup = pid }
                 m.offerConsoleInput(byteArrayOf(byte))
                 h.tickUntilTrue { m.stateOf(pid).isTerminal }
                 assertEquals(ExitStatus(pid, ExitReason.KILLED, 0, signal), m.exitStatusOf(pid))
                 // 前のプロセスが終わっていれば何も止めない
                 m.offerConsoleInput(byteArrayOf(byte))
             }
-            m.lock.withLockValue { m.consoleTtyLocked().foregroundPid = 0 }
+            m.lock.withLockValue { m.consoleTtyLocked().foregroundGroup = 0 }
             m.offerConsoleInput(byteArrayOf(0x03))
             h.tickUntilTrue { true }
             assertFalse(m.stateOf(bystander).isTerminal, "前のプロセスでないものは止まらない")

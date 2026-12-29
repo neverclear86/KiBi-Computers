@@ -291,7 +291,7 @@ internal class ProcessRunner(private val machine: Machine) {
                     check(rt.process.asyncStack?.isEmpty == false) { "待ちのない step" }
                     fuelResume = true
                     false
-                } else if (ws.readyKeys(machine.kernel.objects).isEmpty()) {
+                } else if (machine.kernel.readyKeys(ws, rt.pid).isEmpty()) {
                     ws.rearm()
                     rt.process.state = ProcessState.WAITING_EVENT
                     true
@@ -317,7 +317,7 @@ internal class ProcessRunner(private val machine: Machine) {
             val observed = now
             machine.fuelAccount.refill(observed)
             val ws = rt.waitSet
-            if (resumed && !fuelResume) ready = ws?.readyKeys(machine.kernel.objects).orEmpty()
+            if (resumed && !fuelResume) ready = ws?.let { machine.kernel.readyKeys(it, rt.pid) }.orEmpty()
             when {
                 resumed && !fuelResume && !restoreWake && ready.isEmpty() -> {
                     ws!!.rearm()
@@ -425,7 +425,7 @@ internal class ProcessRunner(private val machine: Machine) {
         val rewindCharged = chargeRewindLocked(rt)
         val waiter = ProcessWaiter { machine.scheduleThreadlessLocked(rt) }
         val ws = WaitSet.register(machine.registry, machine.kernel.objects, keys, waiter)
-        val readyNow = ws.readyKeys(machine.kernel.objects)
+        val readyNow = machine.kernel.readyKeys(ws, rt.pid)
         val holder = if (rewindCharged) rt.currentHolder else null
         if (readyNow.isNotEmpty() && holder != null && machine.fuelAccount.afterGiveBack(now, holder.fuel) <= 0) {
             // 巻き直しの借りを払い終えるまで巻き直さない。起こされた印は立てておく（登録は残るので、ほかの key のイベントで
@@ -2008,6 +2008,15 @@ internal class ProcessRunner(private val machine: Machine) {
             return result
         }
 
+        override fun killGroup(group: Int, signal: KillSignal): KillResult = lock.withLockValue {
+            val result = machine.lifecycle.killGroupLocked(group, signal, hostWork)
+            // 自分の番で投げると残りに届かないので、全員に送ってから
+            if (rt.killed) throw ProcessKilledException()
+            result
+        }
+
+        override fun newGroup(): Int = lock.withLockValue { machine.lifecycle.newGroupLocked(rt.process) }
+
         override fun setSignalIgnored(signal: KillSignal, ignored: Boolean) {
             require(signal.ignorable) { "$signal は無視できない" }
             lock.withLockValue {
@@ -2264,7 +2273,7 @@ internal class ProcessRunner(private val machine: Machine) {
                 check(rt.process.kind == ProcessKind.BLOCKING || rt.loading != null) { "待機点型は StepResult.Wait で待つ" }
                 if (rt.killed) throw ProcessKilledException()
                 ws = WaitSet.register(machine.registry, machine.kernel.objects, keys, waiter)
-                val ready = ws.readyKeys(machine.kernel.objects)
+                val ready = machine.kernel.readyKeys(ws, rt.pid)
                 if (ready.isNotEmpty()) {
                     ws.unregister(machine.registry)
                     return ready
@@ -2293,7 +2302,7 @@ internal class ProcessRunner(private val machine: Machine) {
                             if (rt.killed) throw ProcessKilledException()
                             waiter.condition.await()
                         }
-                        if (ws.readyKeys(machine.kernel.objects).isEmpty()) {
+                        if (machine.kernel.readyKeys(ws, rt.pid).isEmpty()) {
                             // 起こされたのに空: CPU・許可を取らずに待ち直す
                             ws.rearm()
                             continue
@@ -2303,7 +2312,7 @@ internal class ProcessRunner(private val machine: Machine) {
                     }
                     var ready: List<WaitKey> = emptyList()
                     val grant = acquireCpu(rt, precheck = {
-                        ready = ws.readyKeys(machine.kernel.objects)
+                        ready = machine.kernel.readyKeys(ws, rt.pid)
                         if (ready.isEmpty()) {
                             ws.rearm()
                             false

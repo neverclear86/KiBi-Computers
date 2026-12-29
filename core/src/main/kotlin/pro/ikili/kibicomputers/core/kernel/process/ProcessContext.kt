@@ -193,6 +193,16 @@ internal interface ProcessContext {
     @Throws(ProcessKilledException::class)
     fun kill(pid: Int, signal: KillSignal): KillResult
 
+    /**
+     * プロセスグループ [group] の全員に、1 回のカーネルロックで [signal] を送る（#1277。[ProcessLifecycle.killGroupLocked]）。待たずに返す。
+     * 見た件数の燃料を [hostWork] に足す。自分も止まるときは、全員に送った後で [ProcessKilledException] を投げる
+     */
+    @Throws(ProcessKilledException::class)
+    fun killGroup(group: Int, signal: KillSignal): KillResult
+
+    /** 自分を先頭とする新しいプロセスグループに移り、その番号（自分の pid）を返す。もう先頭なら何も変えない（#1277） */
+    fun newGroup(): Int
+
     /** 自分が [signal] を無視するか決める。子には引き継がない。[KillSignal.KILL] は [IllegalArgumentException] */
     fun setSignalIgnored(signal: KillSignal, ignored: Boolean)
 
