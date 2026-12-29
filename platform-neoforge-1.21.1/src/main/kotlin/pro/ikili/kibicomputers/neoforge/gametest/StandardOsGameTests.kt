@@ -17,6 +17,7 @@ import pro.ikili.kibicomputers.core.computer.CaseTier
 import pro.ikili.kibicomputers.core.computer.ComputerStatus
 import pro.ikili.kibicomputers.core.computer.PartKind
 import pro.ikili.kibicomputers.core.computer.PartTier
+import pro.ikili.kibicomputers.core.display.CharWidth
 import pro.ikili.kibicomputers.core.display.ScreenTier
 import pro.ikili.kibicomputers.core.display.TextBuffer
 import pro.ikili.kibicomputers.core.input.Key
@@ -47,33 +48,43 @@ object StandardOsGameTests {
     /** 起動を待つ tick 数の上限（[TestComputerGameTests] と同じ理由で長くとる。init とシェルの読み込みを2回待つ） */
     private const val BOOT_TIMEOUT_TICKS = 12_000
 
-    private val CASE = BlockPos(1, 1, 1)
-    private val SCREEN = BlockPos(1, 2, 1)
-    private val KEYBOARD = BlockPos(1, 1, 2)
+    internal val CASE = BlockPos(1, 1, 1)
+    internal val SCREEN = BlockPos(1, 2, 1)
+    internal val KEYBOARD = BlockPos(1, 1, 2)
 
-    /** 画面の各行の文字列（行末の空白を除く） */
-    private fun lines(text: TextBuffer): List<String> = (0 until text.height).map { y ->
+    /** 画面の各行の文字列（行末の空白を除く）。全角の文字の右半分のセルは飛ばす */
+    internal fun lines(text: TextBuffer): List<String> = (0 until text.height).map { y ->
         val sb = StringBuilder()
-        for (x in 0 until text.width) sb.appendCodePoint(text.getCodePoint(x, y))
+        var x = 0
+        while (x < text.width) {
+            val cp = text.getCodePoint(x, y)
+            sb.appendCodePoint(cp)
+            x += if (CharWidth.isWide(cp)) 2 else 1
+        }
         sb.toString().trimEnd()
     }
 
     /** キーボードで1行打つ（Enter まで） */
-    private fun typeLine(helper: GameTestHelper, keyboard: KeyboardBlockEntity, line: String) {
+    internal fun typeLine(helper: GameTestHelper, keyboard: KeyboardBlockEntity, line: String) {
         val events = listOf(KeyboardEvent.Text(line), KeyboardEvent.KeyDown(Key.ENTER, 0, false))
         for (packet in KeyboardEventCodec.encode(events)) {
             helper.assertTrue(keyboard.receive(UUID(0, 1), packet) == 2, "keyboard should accept the input")
         }
     }
 
-    private data class Rig(val case: CaseBlockEntity, val screen: ScreenBlockEntity, val keyboard: KeyboardBlockEntity)
+    internal data class Rig(val case: CaseBlockEntity, val screen: ScreenBlockEntity, val keyboard: KeyboardBlockEntity)
 
-    /** ケース（HDD Tier 1 入り）・画面・キーボードを置き、電源を入れる */
-    private fun placeComputer(helper: GameTestHelper): Rig {
-        helper.setBlock(CASE, KiBiBlocks.CASES.getValue(CaseTier.BASIC).get())
+    /** ケース（HDD Tier 1 入り）・画面・キーボードを置き、電源を入れる。[player] は電源ボタンを押した人（OS の言語を決める） */
+    internal fun placeComputer(
+        helper: GameTestHelper,
+        caseTier: CaseTier = CaseTier.BASIC,
+        screenTier: ScreenTier = ScreenTier.COLOR,
+        player: ServerPlayer? = null,
+    ): Rig {
+        helper.setBlock(CASE, KiBiBlocks.CASES.getValue(caseTier).get())
         helper.setBlock(
             SCREEN,
-            KiBiBlocks.SCREENS.getValue(ScreenTier.COLOR).get().defaultBlockState().setValue(ScreenBlock.FACING, Direction.SOUTH),
+            KiBiBlocks.SCREENS.getValue(screenTier).get().defaultBlockState().setValue(ScreenBlock.FACING, Direction.SOUTH),
         )
         helper.setBlock(KEYBOARD, KiBiBlocks.KEYBOARD.get())
         val case = helper.getBlockEntity<CaseBlockEntity>(CASE)
@@ -83,12 +94,12 @@ object StandardOsGameTests {
             case.parts.setStackInSlot(case.tier.firstSlot(kind), ItemStack(Items.IRON_INGOT))
         }
         case.parts.setStackInSlot(case.tier.firstSlot(PartKind.STORAGE), ItemStack(KiBiBlocks.part(PartTier.TIER_1, PartKind.STORAGE)))
-        helper.assertTrue(case.pressPowerButton() == ComputerStatus.RUNNING, "case should run but was ${case.computer}")
+        helper.assertTrue(case.pressPowerButton(player) == ComputerStatus.RUNNING, "case should run but was ${case.computer}")
         return Rig(case, screen, keyboard)
     }
 
     /** ケースの HDD（`~`）の、ワールドの中のディレクトリ */
-    private fun homeDirectory(helper: GameTestHelper, case: CaseBlockEntity): Path {
+    internal fun homeDirectory(helper: GameTestHelper, case: CaseBlockEntity): Path {
         val store = WorldDisks.current
         helper.assertTrue(store != null, "the server should have a disk store")
         val id = DiskItem.diskIdOf(case.parts.getStackInSlot(case.tier.firstSlot(PartKind.STORAGE)))

@@ -138,7 +138,7 @@ object MachineRestoreGameTests {
     }
 
     /** ケースを外し（`setRemoved`。ディレクトリは残る）、置き直して [tag] を読ませる（次の tick の `onLoad` で復元の順番待ちに入る） */
-    private fun reload(helper: GameTestHelper, tag: CompoundTag): CaseBlockEntity {
+    internal fun reload(helper: GameTestHelper, tag: CompoundTag): CaseBlockEntity {
         helper.setBlock(CASE, Blocks.AIR)
         helper.setBlock(CASE, KiBiBlocks.CASES.getValue(CaseTier.BASIC).get())
         val be = helper.getBlockEntity<CaseBlockEntity>(CASE)
