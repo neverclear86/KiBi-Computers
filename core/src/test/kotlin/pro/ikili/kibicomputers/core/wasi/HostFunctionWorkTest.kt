@@ -2,6 +2,7 @@ package pro.ikili.kibicomputers.core.wasi
 
 import com.sun.management.ThreadMXBean
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -909,6 +910,62 @@ class HostFunctionWorkTest {
             assertEquals(0, w.processes, "$name の spawn: $w")
         }
     }
+
+    @Test
+    fun `子のいる相手を止めないkillは、子の数の燃料を払わない`() = timeout(Duration.ofMinutes(5)) {
+        // #1427: 燃料を足すのは止めるときだけ。終わった相手は子を持たない（終わりの記録で付け替えるか刈り取る）ので、ここでは見ない
+        val max = KernelLimits.MAX_PROCESSES_CEILING
+        val process = WasiP1Kibi.PROCESS
+        var target = 0
+        var initBefore = 0
+        fun Guest.aim(children: Int, init: Boolean): Int = target(children).also {
+            target = it
+            ctx.withKernelLock {
+                initBefore = ctx.kernel.initPid
+                if (init) ctx.kernel.initPid = it else ctx.kernel.processes[it]!!.ignoredSignals += KillSignal.INTERRUPT
+            }
+            fillTable(2 * max, front = false)
+        }
+        val alive: Guest.() -> Unit = {
+            assertFalse(m.stateOf(target).isTerminal, "相手が止まった（検査が空振りしている）")
+            ctx.withKernelLock { ctx.kernel.initPid = initBefore }
+        }
+        fun works(children: Int): Map<String, Work> = mapOf(
+            "p1 の無視" to p1Work("$process.kill-pid", P1Example(false) { longArrayOf(g.aim(children, init = false).toLong(), 0, ret) }, max, alive),
+            "p1 の init" to p1Work("$process.kill-pid", P1Example(false) { longArrayOf(g.aim(children, init = true).toLong(), 0, ret) }, max, alive),
+            "p1 の無視（ハンドル）" to p1Work(
+                "$process.[method]process.kill",
+                P1Example(false) { longArrayOf(fd(g.objectOf(g.aim(children, init = false))), 0, ret) },
+                max,
+                alive,
+            ),
+            "p2 の無視" to p2Work(
+                "kibi:process/process#kill-pid",
+                P2Example(false) { listOf(i32(g.aim(children, init = false)), CanonValue.Case(0, null)) },
+                max,
+                alive,
+            ),
+            "p2 の init" to p2Work(
+                "kibi:process/process#kill-pid",
+                P2Example(false) { listOf(i32(g.aim(children, init = true)), CanonValue.Case(0, null)) },
+                max,
+                alive,
+            ),
+            "p2 の無視（ハンドル）" to p2Work(
+                "kibi:process/process#[method]process.kill",
+                P2Example(false) { listOf(kernel(g.objectOf(g.aim(children, init = false)), "process"), CanonValue.Case(0, null)) },
+                max,
+                alive,
+            ),
+        )
+        val alone = works(0)
+        for ((name, w) in works(1_000)) {
+            assertNull(violation(w), "$name: $w")
+            assertEquals(0, w.processes, "$name: $w")
+            assertEquals(alone.getValue(name).fuel, w.fuel, name)
+        }
+    }
+
     @Test
     fun `まだないソケットのメソッドは、何もせずにトラップする`() = timeout(Duration.ofMinutes(2)) {
         // 実装したら、この検査が落ちる（p2Examples に最大の引数の例を足し、ここの対象から外す）
