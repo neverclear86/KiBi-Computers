@@ -145,7 +145,7 @@ internal object ShellFixture {
         for (d in listOf("/bin", "/tmp", "/home", "/home/sub")) m.vfs.createDirectory(VfsPath.parse(d))
         if (tmpfs) assertEquals(null, m.mountTmp())
         for (name in listOf("sh", "echo", "true", "false", "kill", "env", "xargs") + commands) m.put("/bin/$name", imageFile("/bin/$name"))
-        for (name in listOf("cat", "args", "envget", "exitwith", "errout", "hang", "nap", "rawdie", "rawexit", "ttymode", "fgraw")) m.put("/bin/$name", probe)
+        for (name in listOf("cat", "args", "envget", "exitwith", "errout", "hang", "nap", "rawdie", "rawexit", "noecho", "noechodie", "ttymode", "fgraw")) m.put("/bin/$name", probe)
         m.put("/bin/oom", oom)
         for ((path, text) in files) m.put(path, text.toByteArray())
     }

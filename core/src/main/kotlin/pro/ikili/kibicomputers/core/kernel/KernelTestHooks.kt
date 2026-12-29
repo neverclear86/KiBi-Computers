@@ -1,13 +1,15 @@
 package pro.ikili.kibicomputers.core.kernel
 
 import pro.ikili.kibicomputers.core.kernel.boot.BootVolumeOpener
+import pro.ikili.kibicomputers.core.kernel.process.Process
 import pro.ikili.kibicomputers.core.kernel.process.ProcessRuntime
 
 /**
  * テスト用の内部のフック。競合の順番をテストで作るために、決まった場所で止められる。既定は何もしない。
  *
- * 多くは `(マシン, pid)` を受け取る（[beforeInitExec] などはマシンだけ、[atSpawnStage] は段（[SpawnStage]）だけ）。
- * [afterFinishLocked]・[stopBeforeInterrupt]・[duringRestoreInstall]・[afterRestoreAdopt]・[duringInitSpawn]・[duringSpawn]・[atSpawnStage]・[duringRebootPost]・
+ * 多くは `(マシン, pid)` を受け取る（[beforeInitExec] などはマシンだけ、[atSpawnStage] は段（[SpawnStage]）だけ、[afterReapLocked] は
+ * 刈り取ったプロセスの記録）。
+ * [afterReapLocked]・[afterFinishLocked]・[stopBeforeInterrupt]・[duringRestoreInstall]・[afterRestoreAdopt]・[duringInitSpawn]・[duringSpawn]・[atSpawnStage]・[duringRebootPost]・
  * [duringFuelWake] はカーネルロックの中、ほかはロックの外で呼ぶ（それぞれの KDoc を見る）。ロックの中のフックで、カーネルロックを要る別のスレッドを待つとデッドロックする。
  */
 internal class KernelTestHooks {
@@ -176,6 +178,13 @@ internal class KernelTestHooks {
      */
     @Volatile
     var duringSpawn: ((Machine, Int) -> Unit)? = null
+
+    /**
+     * 終わったプロセスを刈り取った直後（`reapLocked`。カーネルロックの中。表から外した後）。刈り取った瞬間の状態（前景グループが
+     * 空になっていないか、など。#1278）を、時間に頼らずに確かめるのに使う
+     */
+    @Volatile
+    var afterReapLocked: ((Machine, Process) -> Unit)? = null
 
     /**
      * spawn が表に足す各段を終えるたびに呼ぶ（カーネルロックの中。段は [SpawnStage]）。例外を投げると、そこまでに足した分が巻き戻される（#629）。

@@ -149,11 +149,14 @@ class ShellSwapTest {
     @Test
     fun `killの直後`() = check(
         "kills",
+        // 組み込みの kill は起こした直後に届くので、nap で hang が動き出すのを待ってから送る
         """
         for i in 1 2; do
-        hang & h=${d}!; kill ${d}h; wait ${d}h; echo builtin ${d}?
+        hang & h=${d}!; nap; kill ${d}h; wait ${d}h; echo builtin ${d}?
         hang & h=${d}!; /bin/kill -9 ${d}h; wait ${d}h; echo outer ${d}?
-        ( hang ) & h=${d}!; kill ${d}h; wait ${d}h; echo paren ${d}?
+        ( hang ) & h=${d}!; nap; kill ${d}h; wait ${d}h; echo paren ${d}?
+        hang & nap; kill %1; wait ${d}!; echo job ${d}?
+        ( hang; true ) & h=${d}!; nap; kill -- -${d}h; wait ${d}h; echo group ${d}?
         done
         """,
         plan = { SwapPlan(it, 3..7, afterKill = true) },

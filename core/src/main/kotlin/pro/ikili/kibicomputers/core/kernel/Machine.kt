@@ -3125,6 +3125,7 @@ public class Machine private constructor(
         }
         retiredThreads.removeAll { !it.isAlive }
         lifecycle.onReapedLocked(process)
+        scheduler.hooks.afterReapLocked?.invoke(this, process)
     }
 
     /**

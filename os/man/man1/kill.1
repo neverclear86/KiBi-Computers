@@ -6,12 +6,14 @@ kill - send a signal to a process
 
 ## SYNOPSIS
 
-    kill [-s signal | -signal] pid...
+    kill [-s signal | -signal] pid|-pgid...
     kill -l
 
 ## DESCRIPTION
 
 Sends a signal (default `TERM`) to the processes. The kernel has four signals: `INT` (2), `QUIT` (3), `KILL` (9) and `TERM` (15). Names may be written with or without `SIG`, in any case.
+
+`-pgid` sends the signal to every process of the process group `pgid` (the `PGID` column of ps(1)). Put it after `--` or after the signal, as in `kill -- -12`. The `kill` built into sh(1) also accepts `%n`: every process of background job `n` (see `jobs`).
 
 ## OPTIONS
 

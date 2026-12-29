@@ -10,6 +10,8 @@
 //! - `nap`: 標準入力を読まずに少し待ち、`napped` と書いて終わる（前景の子が自分で終わるのを確かめる）
 //! - `rawdie`: 端末を raw（改行を CR LF にしないモード）にして、自分に KILL を送って終わる（#1196）
 //! - `rawexit`: 端末を raw にして、普通（0）に終わる（#1184）
+//! - `noecho`: 端末のエコーだけを切って（ほかは cooked）、普通（0）に終わる（#1278）
+//! - `noechodie`: `noecho` の後、自分に KILL を送って終わる（#1278）
 //! - `ttymode`: 端末のモードを `mode=1f` の形で書く（#1184）
 //! - `fgraw`: 自分のグループを作って端末の前景にし、raw にして、止められるまで待つ。前景がほかのグループにいるときの試し（#1184・#1277）
 const kibi = @import("kibi");
@@ -76,6 +78,14 @@ pub fn main() u8 {
     if (eql(name, "rawexit")) {
         kibi.tty.setMode(term(), kibi.tty.Mode.raw) catch return 104;
         return 0;
+    }
+    if (eql(name, "noecho") or eql(name, "noechodie")) {
+        var mode = kibi.tty.Mode.cooked;
+        mode.echo = false;
+        kibi.tty.setMode(term(), mode) catch return 104;
+        if (eql(name, "noecho")) return 0;
+        process.killPid(process.selfPid(), .kill) catch return 105;
+        return 106;
     }
     if (eql(name, "fgraw")) {
         // 前景のプログラム（nano）が設定したモードの代わり

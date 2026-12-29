@@ -88,11 +88,12 @@ pub fn out(s: []const u8) Error!bool {
 
 const statusOf = kibi.cli.exitCode;
 
-// ---- 端末と前面のグループ（#1277） ----
+// ---- 端末と前面のグループ（#1277・#1278） ----
 //
 // 会話的なシェルは、前面のコマンド（パイプラインの全段）を 1 つのプロセスグループにして、端末の前景にする。最初の子を
-// 新しい前景グループの先頭として起こし、続きをそこに入れる。Ctrl+C・Ctrl+\ は、孫まで含めて全員に届く。
-// 会話的でないシェル（スクリプト・`-c`・サブシェル）の子は、同じグループのまま（前景は動かさない）。
+// 新しい前景グループの先頭として起こし、続きをそこに入れる。Ctrl+C・Ctrl+\ は、孫まで含めて全員に届くので、シェルは
+// 残りの段を自分で止めない。会話的でないシェル（スクリプト・`-c`・サブシェル）の子は、同じグループのまま（前景は動かさない）。
+// 端末を戻す順は [Front]。
 
 /// 会話的なシェルの端末（標準入力の写し）。会話的でない・端末がなければ null。
 /// `while ...; done < file` の中でも前景を渡せるように、標準入力とは別の番号に持つ
@@ -103,6 +104,10 @@ const TERM_FD: u32 = JOB_FD_BASE + MAX_JOBS;
 var start_fg: u32 = 0;
 /// 今動かしている前面のグループの番号（なければ 0）。会話的なシェルだけが使う
 var front_group: u32 = 0;
+/// 前面の子（会話的なシェルが前面のグループに起こしたもの）のうち、まだ刈り取っていない数
+var front_children: u32 = 0;
+/// 今の前面のコマンドの子（途中のコマンド置換の子も含む）に、シグナル・トラップで終わったものがある（[Watch] が立て、[Front.end] が下ろす）
+var child_died: bool = false;
 
 /// 会話的なシェルの始め: 自分のグループを作り、標準入力の端末の前景にする
 pub fn takeTerminal() void {
@@ -122,20 +127,39 @@ pub fn leave(code: u8) noreturn {
     process.exit(code);
 }
 
-/// 前面のコマンド 1 つ（パイプラインなら全段）を動かす区間。終わったら [end] で前景を取り戻す。
-/// 前面のグループがもう動いている中（パイプラインの途中のコマンド置換）なら、そのグループに入るだけで、前景は動かさない
+/// 前面のコマンド 1 つ（パイプラインなら全段）を動かす区間。子を起こす前に [begin] し、待ち終えたら [end] で端末を戻す。
+/// 順は必ず前景が先（端末のモードを変えられるのは前景グループだけ）:
+///
+/// 1. 会話的なシェルは、前景を取り戻す
+/// 2. 端末のモードを、始める前のものに戻す。会話的でないシェル（スクリプト・`-c`・サブシェル）はいつも（#1184）。会話的なシェルは、
+///    子がシグナル・トラップで終わったときだけ（普通に終わった子が設定したモードは残す。ADR 0798）
+///
+/// 後ろのジョブ（`&`）の中のシェルは前景グループでないので、戻そうとしてもカーネルが断る。
+/// 前面のグループがもう動いている中（パイプラインの途中のコマンド置換）なら、そのグループに入るだけで、端末には何もしない
 /// （前景を移して戻すと、先に起こした段がその間に端末を読んで `io` で落ちる）
+///
+/// 前景を取り戻すのは [end] だけではない。子の終わりを読むと刈り取られ、最後の子を刈り取るとグループが空になる。空の前景は
+/// 誰でもモードを変えて読めるので、最後の子は、刈り取る前に前景を取り戻す（[frontStatus]・[leaveFront]。#1257）
 const Front = struct {
     nested: bool,
+    /// 始める前の端末のモード（内側の区間・端末がないときは null）
+    saved: ?kibi.cli.SavedTty,
 
     fn begin() Front {
-        return .{ .nested = front_group != 0 };
+        const nested = front_group != 0;
+        return .{ .nested = nested, .saved = if (nested) null else kibi.cli.saveTtyMode() };
     }
 
     fn end(self: Front) void {
-        if (self.nested or front_group == 0) return;
-        front_group = 0;
-        if (term) |t| tty.setForeground(t, process.selfPid()) catch {};
+        if (self.nested) return;
+        const died = child_died;
+        child_died = false;
+        front_children = 0;
+        if (front_group != 0) {
+            front_group = 0;
+            if (term) |t| tty.setForeground(t, process.selfPid()) catch {};
+        }
+        if (!state.interactive or died) kibi.cli.restoreTtyMode(self.saved);
     }
 };
 
@@ -147,10 +171,13 @@ fn spawnChild(path: []const u8, argv: []const []const u8, env: []const process.E
         return process.spawn(path, argv, options);
     }
     const t = term orelse return process.spawn(path, argv, options);
-    if (front_group != 0) {
+    // 前の子をすべて刈り取った（前景を取り戻した）後は、グループに人が残っていても入れず、新しい前景グループで起こす
+    if (front_group != 0 and front_children != 0) {
         options.group = .{ .join = front_group };
-        // 前の段がすべて終わって刈り取られていれば、新しいグループで起こし直す
-        return process.spawn(path, argv, options) catch |e| if (e == error.SRCH) spawnFront(path, argv, options, t) else e;
+        // 前の段が自分でグループを抜けて誰もいなければ、新しいグループで起こし直す
+        const child = process.spawn(path, argv, options) catch |e| return if (e == error.SRCH) spawnFront(path, argv, options, t) else e;
+        front_children += 1;
+        return child;
     }
     return spawnFront(path, argv, options, t);
 }
@@ -160,7 +187,42 @@ fn spawnFront(path: []const u8, argv: []const []const u8, base: process.SpawnOpt
     options.group = .{ .new_foreground = t };
     const child = try process.spawn(path, argv, options);
     front_group = child.pid();
+    front_children += 1;
     return child;
+}
+
+/// 前面の子を [n] 個手放す（終わりを読む・ハンドルを閉じる。刈り取られうる）。ほかに刈り取っていない前面の子がなければ、
+/// その前に呼んで前景を取り戻す。会話的でないシェルは何もしない
+fn leaveFront(n: u32) void {
+    const t = term orelse return;
+    if (n >= front_children) tty.setForeground(t, process.selfPid()) catch {};
+    front_children -|= n;
+}
+
+/// 前面の子の終わり方（[process.Child.status]。読むと刈り取られる）。刈り取っていない最後の 1 つは、刈り取らずに終わりを
+/// 確かめ、前景を取り戻してから読む
+fn frontStatus(c: process.Child) process.Error!?process.ExitStatus {
+    const last = term != null and front_children == 1;
+    if (last) {
+        if (!hasExited(c)) return null;
+        leaveFront(1);
+    }
+    const st = try c.status();
+    if (!last and st != null) leaveFront(1);
+    return st;
+}
+
+/// 子が終わっているか（刈り取らず、待たない）。`poll_oneoff` で、子のハンドルの FD_READ と相対 0 の時計を 1 回で見る
+fn hasExited(c: process.Child) bool {
+    const subs = [_]wasi.Subscription{
+        .{ .userdata = 0, .tag = wasi.EVENTTYPE_FD_READ, .u = .{ .fd = .{ .fd = c.handle } } },
+        .{ .userdata = 1, .tag = wasi.EVENTTYPE_CLOCK, .u = .{ .clock = .{ .id = wasi.CLOCK_MONOTONIC, .timeout = 0, .precision = 0, .flags = 0 } } },
+    };
+    var events: [subs.len]wasi.Event = undefined;
+    var got: wasi.Size = 0;
+    kibi.errno.check(wasi.poll_oneoff(&subs, &events, subs.len, &got)) catch return false;
+    for (events[0..got]) |ev| if (ev.userdata == 0) return true;
+    return false;
 }
 
 /// 会話的なシェルで、前景の子が異常に終わったことを 1 行で知らせる（`sh: killed by SIGKILL (exit 137)`。#1196）。
@@ -169,7 +231,7 @@ fn reportAbnormal(s: process.ExitStatus) void {
     const text = kibi.cli.abnormalExitText(s) orelse return;
     var b: [4]u8 = undefined;
     // 子（エディターなど）が改行を CR LF にしない端末のモードのまま止まったら、行の頭に戻るよう CR も書く
-    // （モードはプロンプトを出すときに戻る）
+    // （モードは [Front.end] で戻る）
     const crnl = if (tty.getMode(io.STDIN)) |m| m.nl_to_crnl else |_| true;
     util.complain(&.{ text, " (exit ", io.formatUnsigned(&b, statusOf(s)), ")", if (crnl) "" else "\r" });
 }
@@ -268,18 +330,16 @@ noinline fn runSubshell(node: *Node) Error!void {
     const m = mem.mark();
     defer mem.release(m);
     const pm = pendingMark();
-    const saved = saveTty();
-    defer kibi.cli.restoreTtyMode(saved);
-    const front = Front.begin();
-    defer front.end();
-    const child = (try startNode(node, .{})) orelse {
-        // 起こせなかった（コマンドがない・リダイレクトの誤り・括弧の中の展開の誤り）ときも、括弧が失敗したものとして `set -e` を見る
-        finishPending(pm);
-        checkErrexit();
-        return;
-    };
-    var list = [_]?process.Child{child};
-    state.status = try waitChildren(&list, pm);
+    {
+        const front = Front.begin();
+        defer front.end();
+        if (try startNode(node, .{})) |child| {
+            var list = [_]?process.Child{child};
+            state.status = try waitChildren(&list, pm);
+        } else finishPending(pm);
+    }
+    // 起こせなかった（コマンドがない・リダイレクトの誤り・括弧の中の展開の誤り）ときも、括弧が失敗したものとして `set -e` を見る。
+    // ここで終わることがあるので、端末を戻した後に見る
     checkErrexit();
 }
 
@@ -485,8 +545,6 @@ noinline fn runExternal(node: *Node, argv: []const []const u8, assigns: ?*parse.
         return;
     }
     const pm = pendingMark();
-    const saved = saveTty();
-    defer kibi.cli.restoreTtyMode(saved);
     const front = Front.begin();
     defer front.end();
     var list = [_]?process.Child{spawnProgram(argv, env, &map)};
@@ -1362,8 +1420,8 @@ fn pumpWrite(p: *Pending, ev: wasi.Event) void {
 const Stream = struct {
     buf: *Buffer,
     fd: io.Fd,
-    /// パイプラインの子の終わり（空きを待つ間も見て、Ctrl+C で止まった子があれば残りを止める）
-    watch: Watch,
+    /// パイプラインの子の終わり（空きを待つ間も見て、Ctrl+C で止まった子があれば書くのをやめる）。パイプラインで 1 つを使い続ける
+    watch: *Watch,
     /// 読む側が閉じた・書けない・子が Ctrl+C で止まった（それより後の出力は捨てる）
     broken: bool = false,
 };
@@ -1392,7 +1450,7 @@ fn streamOut(st: *Stream, s: []const u8) bool {
 }
 
 /// [data] を全部書くまで、空きを待って書く。待つ間も、積んであるヒアドキュメントなどを書き（子と待ち合わないよう）、
-/// 子の終わりを見る。読む側が閉じた・書けない・子が Ctrl+C で止まった（残りの子も止める）なら false
+/// 子の終わりを見る。読む側が閉じた・書けない・子が Ctrl+C で止まったなら false
 fn pumpOut(st: *Stream, data: []const u8) bool {
     var subs: [MAX_SUBS]wasi.Subscription = undefined;
     var events: [MAX_SUBS]wasi.Event = undefined;
@@ -1400,7 +1458,7 @@ fn pumpOut(st: *Stream, data: []const u8) bool {
     while (off < data.len) {
         subs[0] = .{ .userdata = STREAM_TAG, .tag = wasi.EVENTTYPE_FD_WRITE, .u = .{ .fd = .{ .fd = st.fd } } };
         var n: usize = 1;
-        // 読まない子が途中にいると、最後の子が Ctrl+C で止まっても空きができない。止まったら残りも止めて抜ける
+        // 読まない子が途中にいると（Ctrl+C を無視している）、最後の子が Ctrl+C で止まっても空きができない。止まったら書くのをやめる
         n += st.watch.check(subs[n..]);
         if (st.watch.interrupted != null) {
             st.broken = true;
@@ -1438,12 +1496,13 @@ fn pumpOut(st: *Stream, data: []const u8) bool {
     return true;
 }
 
-/// パイプラインなどの子の終わりを見る（子を待つ間と、途中の段の出力の空きを待つ間）
+/// パイプラインなどの子の終わりを見る（子を待つ間と、途中の段の出力の空きを待つ間）。同じ子には 1 つだけ作って使い続ける:
+/// 刈り取った後のハンドルも同じ終わり方を返すので、作り直すと [front_children] から 2 回引き、前面の段が動いているのに前景を取り戻す
 const Watch = struct {
     /// 子（段の位置ごと。シェルの中で動かす段は null）
     children: []const ?process.Child,
     done: [MAX_STAGES]bool = @splat(false),
-    /// どれかが Ctrl+C・Ctrl+\ で止まったら、その `$?`（130・131）。残りの子はシェルが `INTERRUPT` で止めるので、131 を優先する
+    /// どれかが Ctrl+C・Ctrl+\ で止まったら、その `$?`（130・131。両方なら 131）。打った行の残りをやめるのに使う
     interrupted: ?u8 = null,
     /// 最後の段の終了コード（最後の段が子で、終わったとき）
     last_status: ?u8 = null,
@@ -1456,30 +1515,25 @@ const Watch = struct {
         _ = self.check(&subs);
     }
 
-    /// 終わった子を印し、動いている子を [subs] に（userdata は段の位置で FD_READ）足して、足した数を返す。
-    /// Ctrl+C・Ctrl+\ で止まった子があれば、残りの子も止める
+    /// 終わった子を印し、動いている子を [subs] に（userdata は段の位置で FD_READ）足して、足した数を返す
     fn check(self: *Watch, subs: []wasi.Subscription) usize {
         const last_idx = self.children.len - 1;
         for (self.children, 0..) |maybe, i| {
             const c = maybe orelse continue;
             if (self.done[i]) continue;
-            const st = c.status() catch {
+            const st = frontStatus(c) catch {
                 self.done[i] = true;
                 continue;
             };
             const s = st orelse continue;
             self.done[i] = true;
+            if (s != .exited) child_died = true;
             if (i == last_idx) self.last_status = statusOf(s);
             if (kibi.cli.abnormalExitText(s) != null and (i == last_idx or self.abnormal == null)) self.abnormal = s;
             if (s == .killed) {
                 if (s.killed) |sig| {
                     if (sig == .quit or (sig == .interrupt and self.interrupted == null)) self.interrupted = statusOf(s);
                 }
-            }
-        }
-        if (self.interrupted != null) {
-            for (self.children, 0..) |maybe, i| {
-                if (!self.done[i]) if (maybe) |c| c.kill(.interrupt) catch {};
             }
         }
         var n: usize = 0;
@@ -1500,25 +1554,17 @@ const SINK_TAG: u64 = 1 << 32;
 const PENDING_TAG: u64 = 2 << 32;
 const MAX_SUBS = MAX_STAGES + MAX_PENDING + 1;
 
-/// 前面の子を起こす前の端末のモード（#1184）。会話的でないシェル（スクリプト・`-c`・パイプラインの段・コマンド置換）だけが、
-/// 起こす前に覚え、子を待ち終えたら [kibi.cli.restoreTtyMode] で戻す。raw にしたプログラムが殺されても、次のコマンドは同じモードで読める。
-/// 会話的なシェルは、行を読む前に `edit.zig` が戻すので、ここでは何もしない（ADR 0102）。後ろのジョブ（`&`）は前面の子ではないので戻さない
-/// （後ろのジョブの中の sh は覚えて戻すが、待つ間に前景がほかへ移ったら戻さない。[kibi.cli.restoreTtyMode]）
-fn saveTty() ?kibi.cli.SavedTty {
-    if (state.interactive) return null;
-    return kibi.cli.saveTtyMode();
-}
-
 /// 子がすべて終わるまで待ち、最後の子の終了コードを返す（ハンドルを閉じる）。
 /// 待つ間に、積んであるヒアドキュメントなどを少しずつ書き、[from] から後に積んだものは最後に片付ける。
-/// どれかが Ctrl+C で止まったら残りも止める。会話的なシェルでは、そのとき片付けてから `$?` を入れて `Interrupted`
+/// 会話的なシェルでは、どれかが Ctrl+C で止まったら、全部を待って片付けてから `$?` を入れて `Interrupted`
 pub fn waitChildren(children: []?process.Child, from: usize) Error!u8 {
-    return waitIo(children, from, null);
+    var w = Watch{ .children = children };
+    return waitIo(&w, from, null);
 }
 
-/// [waitChildren] に加えて、[sink] を書く側が閉じるまで読む。読んだものを置けなければ、子を止めて `OutOfMemory`
-fn waitIo(children: []?process.Child, from: usize, sink: ?*Sink) Error!u8 {
-    var w = Watch{ .children = children };
+/// [waitChildren] と同じだが、途中まで見た [w] の続きから待つ。[sink] があれば、書く側が閉じるまで読む。
+/// 読んだものを置けなければ、子を止めて `OutOfMemory`
+fn waitIo(w: *Watch, from: usize, sink: ?*Sink) Error!u8 {
     var failure: ?Error = null;
     var subs: [MAX_SUBS]wasi.Subscription = undefined;
     var events: [MAX_SUBS]wasi.Event = undefined;
@@ -1555,11 +1601,15 @@ fn waitIo(children: []?process.Child, from: usize, sink: ?*Sink) Error!u8 {
         }
     }
     if (failure != null) {
-        for (children, 0..) |maybe, i| {
+        for (w.children, 0..) |maybe, i| {
             if (!w.done[i]) if (maybe) |c| c.kill(.terminate) catch {};
         }
     }
-    for (children) |maybe| if (maybe) |c| c.release();
+    for (w.children, 0..) |maybe, i| if (maybe) |c| {
+        // 終わりを読まずに閉じる（上の失敗の道）と、終わっていた子はここで刈り取られる
+        if (!w.done[i]) leaveFront(1);
+        c.release();
+    };
     finishPending(from);
     if (failure) |e| return e;
     // コマンド置換の子は、前景のコマンドではないので知らせない
@@ -1592,8 +1642,6 @@ fn runPipeline(first: *Node, count: usize) Error!void {
         return;
     }
     const pm = pendingMark();
-    const saved = saveTty();
-    defer kibi.cli.restoreTtyMode(saved);
     const front = Front.begin();
     defer front.end();
     var children: [MAX_STAGES]?process.Child = @splat(null);
@@ -1631,10 +1679,10 @@ fn runPipeline(first: *Node, count: usize) Error!void {
                     io.close(pp.read) catch {};
                 }
                 closeDeferred(&deferred_out);
-                // 語の展開のコマンド置換が Ctrl+C で止まったなら、起こした段も止める
-                const started = children[0..@max(i, 1)];
-                if (e == error.Interrupted) return stopStages(started, pm);
-                _ = try waitChildren(started, pm);
+                // 語の展開のコマンド置換が Ctrl+C で止まったなら、打った行の残りをやめる
+                var started = Watch{ .children = children[0..@max(i, 1)] };
+                if (e == error.Interrupted) return abandonStages(&started, pm);
+                _ = try waitIo(&started, pm, null);
                 return e;
             };
             if (prev_read) |r| io.close(r) catch {};
@@ -1643,6 +1691,7 @@ fn runPipeline(first: *Node, count: usize) Error!void {
         prev_read = if (p) |pp| pp.read else null;
     }
     if (prev_read) |r| io.close(r) catch {};
+    var watch = Watch{ .children = children[0..@max(i, 1)] };
     var last_pure_status: ?u8 = null;
     // シェルの中で動かす段が Ctrl+C を受けた（展開の途中か、出力の空きを待つ間）
     var interrupted = false;
@@ -1653,7 +1702,7 @@ fn runPipeline(first: *Node, count: usize) Error!void {
             // 大きい出力は、ためすぎないよう、空きを待って書く
             deferred_out[k] = null;
             var buf = Buffer{};
-            var st = Stream{ .buf = &buf, .fd = t, .watch = .{ .children = children[0..i] } };
+            var st = Stream{ .buf = &buf, .fd = t, .watch = &watch };
             const prev = capture_buf;
             const prev_stream = stream;
             capture_buf = &buf;
@@ -1662,8 +1711,8 @@ fn runPipeline(first: *Node, count: usize) Error!void {
             capture_buf = prev;
             stream = prev_stream;
             // 読む子が Ctrl+C で止まると、空きを待つ側には、子の終わりより先にパイプの閉じが届くことがある。もう一度見る
-            if (st.broken) st.watch.poll();
-            if (st.watch.interrupted) |code| if (term != null) {
+            if (st.broken) watch.poll();
+            if (watch.interrupted) |code| if (term != null) {
                 state.status = code;
                 interrupted = true;
             };
@@ -1678,14 +1727,14 @@ fn runPipeline(first: *Node, count: usize) Error!void {
     }
     if (interrupted) {
         closeDeferred(&deferred_out);
-        return stopStages(children[0..i], pm);
+        return abandonStages(&watch, pm);
     }
     if (failed) {
-        _ = try waitChildren(children[0..@max(i, 1)], pm);
+        _ = try waitIo(&watch, pm, null);
         state.status = 2;
         return;
     }
-    const st = try waitChildren(children[0..count], pm);
+    const st = try waitIo(&watch, pm, null);
     state.status = last_pure_status orelse st;
 }
 
@@ -1700,11 +1749,11 @@ fn runStage(node: *Node) bool {
     return false;
 }
 
-/// 起こした段を止めて待ち、片付ける。呼んだときの `$?`（130・131）を残して `Interrupted` を返す
-fn stopStages(children: []?process.Child, from: usize) Error {
-    for (children) |maybe| if (maybe) |c| c.kill(.interrupt) catch {};
+/// 打った行の残りをやめる: 起こした段を待って片付け、呼んだときの `$?`（130・131）を残して `Interrupted` を返す。
+/// 端末の Ctrl+C・Ctrl+\ は前景グループの全員にもう届いているので、シェルからは止めない
+fn abandonStages(w: *Watch, from: usize) Error {
     const status = state.status;
-    _ = waitChildren(children, from) catch {};
+    _ = waitIo(w, from, null) catch {};
     state.status = status;
     return error.Interrupted;
 }
@@ -1817,6 +1866,14 @@ fn setJobCommand(j: *Job, src: []const u8) void {
 
 fn isBlank(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\n' or c == '\r';
+}
+
+/// ジョブ番号 [number]（`jobs` の `[n]`）のプロセスグループの番号（`kill %n`。後ろのジョブは、起こした子を先頭とするグループ。#1278）。
+/// その番号のジョブがなければ null
+pub fn jobGroup(number: u64) ?u32 {
+    if (number == 0 or number > MAX_JOBS) return null;
+    const job = jobs[@intCast(number - 1)] orelse return null;
+    return job.pid;
 }
 
 /// `jobs [-l] [-p]`（#486）: 後ろのジョブの番号・状態・コマンドを書く（`-l` は pid も、`-p` は pid だけ）。
@@ -2013,8 +2070,6 @@ pub fn capture(cmd: []const u8) Error![]u8 {
     };
     const base = Base{ .stdout = .{ .fd = pipe.write } };
     const pm = pendingMark();
-    const saved = saveTty();
-    defer kibi.cli.restoreTtyMode(saved);
     const front = Front.begin();
     defer front.end();
     const child = blk: {
@@ -2033,7 +2088,8 @@ pub fn capture(cmd: []const u8) Error![]u8 {
     // 出力を読みながら、ヒアドキュメントを書く（`$(cat <<EOF ...)` で、互いに待ち合わないよう）
     var sink = Sink{ .fd = pipe.read, .buf = &buf };
     var list = [_]?process.Child{child};
-    const st = waitIo(&list, pm, &sink) catch |e| {
+    var watch = Watch{ .children = &list };
+    const st = waitIo(&watch, pm, &sink) catch |e| {
         io.close(pipe.read) catch {};
         mem.heapFree(buf.take());
         return e;
