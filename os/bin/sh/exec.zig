@@ -104,6 +104,8 @@ const TERM_FD: u32 = JOB_FD_BASE + MAX_JOBS;
 var start_fg: u32 = 0;
 /// 今動かしている前面のグループの番号（なければ 0）。会話的なシェルだけが使う
 var front_group: u32 = 0;
+/// 前面の子（会話的なシェルが前面のグループに起こしたもの）のうち、まだ刈り取っていない数
+var front_children: u32 = 0;
 /// 今の前面のコマンドの子（途中のコマンド置換の子も含む）に、シグナル・トラップで終わったものがある（[Watch] が立て、[Front.end] が下ろす）
 var child_died: bool = false;
 
@@ -135,6 +137,9 @@ pub fn leave(code: u8) noreturn {
 /// 後ろのジョブ（`&`）の中のシェルは前景グループでないので、戻そうとしてもカーネルが断る。
 /// 前面のグループがもう動いている中（パイプラインの途中のコマンド置換）なら、そのグループに入るだけで、端末には何もしない
 /// （前景を移して戻すと、先に起こした段がその間に端末を読んで `io` で落ちる）
+///
+/// 前景を取り戻すのは [end] だけではない。子の終わりを読むと刈り取られ、最後の子を刈り取るとグループが空になる。空の前景は
+/// 誰でもモードを変えて読めるので、最後の子は、刈り取る前に前景を取り戻す（[frontStatus]・[leaveFront]。#1257）
 const Front = struct {
     nested: bool,
     /// 始める前の端末のモード（内側の区間・端末がないときは null）
@@ -149,6 +154,7 @@ const Front = struct {
         if (self.nested) return;
         const died = child_died;
         child_died = false;
+        front_children = 0;
         if (front_group != 0) {
             front_group = 0;
             if (term) |t| tty.setForeground(t, process.selfPid()) catch {};
@@ -165,10 +171,13 @@ fn spawnChild(path: []const u8, argv: []const []const u8, env: []const process.E
         return process.spawn(path, argv, options);
     }
     const t = term orelse return process.spawn(path, argv, options);
-    if (front_group != 0) {
+    // 前の子をすべて刈り取った（前景を取り戻した）後は、グループに人が残っていても入れず、新しい前景グループで起こす
+    if (front_group != 0 and front_children != 0) {
         options.group = .{ .join = front_group };
-        // 前の段がすべて終わって刈り取られていれば、新しいグループで起こし直す
-        return process.spawn(path, argv, options) catch |e| if (e == error.SRCH) spawnFront(path, argv, options, t) else e;
+        // 前の段が自分でグループを抜けて誰もいなければ、新しいグループで起こし直す
+        const child = process.spawn(path, argv, options) catch |e| return if (e == error.SRCH) spawnFront(path, argv, options, t) else e;
+        front_children += 1;
+        return child;
     }
     return spawnFront(path, argv, options, t);
 }
@@ -178,7 +187,42 @@ fn spawnFront(path: []const u8, argv: []const []const u8, base: process.SpawnOpt
     options.group = .{ .new_foreground = t };
     const child = try process.spawn(path, argv, options);
     front_group = child.pid();
+    front_children += 1;
     return child;
+}
+
+/// 前面の子を [n] 個手放す（終わりを読む・ハンドルを閉じる。刈り取られうる）。ほかに刈り取っていない前面の子がなければ、
+/// その前に呼んで前景を取り戻す。会話的でないシェルは何もしない
+fn leaveFront(n: u32) void {
+    const t = term orelse return;
+    if (n >= front_children) tty.setForeground(t, process.selfPid()) catch {};
+    front_children -|= n;
+}
+
+/// 前面の子の終わり方（[process.Child.status]。読むと刈り取られる）。刈り取っていない最後の 1 つは、刈り取らずに終わりを
+/// 確かめ、前景を取り戻してから読む
+fn frontStatus(c: process.Child) process.Error!?process.ExitStatus {
+    const last = term != null and front_children == 1;
+    if (last) {
+        if (!hasExited(c)) return null;
+        leaveFront(1);
+    }
+    const st = try c.status();
+    if (!last and st != null) leaveFront(1);
+    return st;
+}
+
+/// 子が終わっているか（刈り取らず、待たない）。`poll_oneoff` で、子のハンドルの FD_READ と相対 0 の時計を 1 回で見る
+fn hasExited(c: process.Child) bool {
+    const subs = [_]wasi.Subscription{
+        .{ .userdata = 0, .tag = wasi.EVENTTYPE_FD_READ, .u = .{ .fd = .{ .fd = c.handle } } },
+        .{ .userdata = 1, .tag = wasi.EVENTTYPE_CLOCK, .u = .{ .clock = .{ .id = wasi.CLOCK_MONOTONIC, .timeout = 0, .precision = 0, .flags = 0 } } },
+    };
+    var events: [subs.len]wasi.Event = undefined;
+    var got: wasi.Size = 0;
+    kibi.errno.check(wasi.poll_oneoff(&subs, &events, subs.len, &got)) catch return false;
+    for (events[0..got]) |ev| if (ev.userdata == 0) return true;
+    return false;
 }
 
 /// 会話的なシェルで、前景の子が異常に終わったことを 1 行で知らせる（`sh: killed by SIGKILL (exit 137)`。#1196）。
@@ -1476,7 +1520,7 @@ const Watch = struct {
         for (self.children, 0..) |maybe, i| {
             const c = maybe orelse continue;
             if (self.done[i]) continue;
-            const st = c.status() catch {
+            const st = frontStatus(c) catch {
                 self.done[i] = true;
                 continue;
             };
@@ -1559,7 +1603,11 @@ fn waitIo(children: []?process.Child, from: usize, sink: ?*Sink) Error!u8 {
             if (!w.done[i]) if (maybe) |c| c.kill(.terminate) catch {};
         }
     }
-    for (children) |maybe| if (maybe) |c| c.release();
+    for (children, 0..) |maybe, i| if (maybe) |c| {
+        // 終わりを読まずに閉じる（上の失敗の道）と、終わっていた子はここで刈り取られる
+        if (!w.done[i]) leaveFront(1);
+        c.release();
+    };
     finishPending(from);
     if (failure) |e| return e;
     // コマンド置換の子は、前景のコマンドではないので知らせない

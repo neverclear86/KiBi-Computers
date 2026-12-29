@@ -837,6 +837,85 @@ class ShellTest {
     }
 
     @Test
+    fun `パイプラインの段を起こしている途中で止まった段があっても、後の段は前面のグループに入り、次のCtrl+Cで止まる`() = timeout(limit) {
+        // #1430（残っている例外）: 起こしている途中の Ctrl+C は、後から入る段に届かない。その形を、2 段目の spawn の途中で
+        // 1 段目にだけ INT を送って作る（時間に頼らない）。後の段は動き続けるが、もう 1 回の Ctrl+C で止まり、残るものはない
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            val host = ConsoleHost()
+            val m = h.machine(fuelPerTick = 10_000_000, host = host, memoryBytes = 32L * 1024 * 1024)
+            root(m, emptyMap())
+            val pid = m.exec("/bin/sh", KernelDrivers.DEFAULT, SpawnOptions(args = listOf("sh"), env = mapOf("PATH" to "/bin"), fds = SpawnOptions.ROOT_PREOPEN))
+            fun live() = m.lock.withLockValue { m.kernel.processes.all().filter { !it.state.isTerminal }.map { it.args.joinToString(" ") } }
+            fun step(what: String, done: () -> Boolean) = eventuallyDescribe(150_000, { "$what / ${live()}\n${host.text()}" }) {
+                h.scheduler.tick()
+                Thread.sleep(1)
+                done()
+            }
+            step("プロンプトが出ない") { host.text().endsWith("$ ") }
+            // カーネルロックの中で呼ばれる
+            h.scheduler.hooks.duringSpawn = { mm, child ->
+                if (mm.kernel.processes[child]?.args == listOf("hang", "2")) {
+                    val first = mm.kernel.processes.all().single { it.args == listOf("hang", "1") }
+                    mm.killLocked(first.pid, KillSignal.INTERRUPT)
+                }
+            }
+            val seen = host.text().length
+            m.offerConsoleInput("hang 1 | hang 2\n".toByteArray())
+            step("後の段が前面で待たない") {
+                m.foregroundProcesses().singleOrNull()?.let { it.args == listOf("hang", "2") && it.state == ProcessState.WAITING_EVENT } == true
+            }
+            m.offerConsoleInput(byteArrayOf(3))
+            step("プロンプトに戻らない") { host.text().let { it.length > seen && it.endsWith("$ ") } }
+            assertEquals(listOf("sh"), live())
+            m.offerConsoleInput("echo st=$?; exit\n".toByteArray())
+            step("終わらない") { m.stateOf(pid).isTerminal && host.text().contains("\nst=130\n") }
+        }
+    }
+
+    @Test
+    fun `会話的なシェルは、前面の子を刈り取る間も前景を空にしない`() {
+        // #1257・#1278: 前面のグループの最後の子を刈り取ると、グループは空になる。空の前景は誰でもモードを変えて読めるので、
+        // 後ろのジョブが割り込めないよう、刈り取る前に前景を取り戻す。刈り取った瞬間を全部見る（時間に頼らない）
+        val d = "${'$'}"
+        val lines = listOf(
+            // 単純なコマンド・パイプライン・括弧・コマンド置換・途中のコマンド置換・殺された子
+            "nap",
+            "nap | cat",
+            "(nap)",
+            "(nap; nap)",
+            "x=$d(nap)",
+            "nap | cat $d(nap)",
+            "noechodie",
+            // 途中の段の大きい出力（128 KiB）の空きを待つ間に刈り取り、その後の段のコマンド置換は新しいグループで動かす
+            "x=a; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do x=$d{x}$d{x}; done",
+            "echo \"${d}x\" | nap",
+            "echo \"${d}x\" | nap | echo $d(nap)",
+            "exit",
+        )
+        var reaps = 0
+        val open = mutableListOf<List<String>>()
+        val r = run(
+            emptyList(),
+            input = lines,
+            ready = { i, m ->
+                if (i == 0) {
+                    // カーネルロックの中で呼ばれる
+                    m.scheduler.hooks.afterReapLocked = { mm, p ->
+                        reaps++
+                        if (mm.kernel.foregroundOf(mm.consoleTtyLocked()) == 0) open += p.args
+                    }
+                }
+                true
+            },
+        )
+        assertEquals(emptyList<List<String>>(), open, r.console)
+        // 上の行が起こす子（置換の中・括弧の中の子のシェルの子を含む）。刈り取りを見ていなければ落とす
+        assertTrue(reaps >= 13, "reaps=$reaps ${r.console}")
+        // 途中の段の後のコマンド置換も動く
+        assertTrue(r.console.contains("\nnapped\n"), r.console)
+    }
+
+    @Test
     fun `killは%番号と-グループ番号で、後ろのジョブを孫まで止める`() {
         // #1278: 後ろのジョブは自分のグループ。スクリプトの中の hang（シェルから見て孫）も一緒に止まる。`/bin/kill` は `%番号` を受けない
         val d = "${'$'}"

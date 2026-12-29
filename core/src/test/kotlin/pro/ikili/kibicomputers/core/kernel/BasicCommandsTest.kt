@@ -742,6 +742,45 @@ class BasicCommandsTest {
         )
     }
 
+    @Test
+    fun `パスで起こすkillのコマンド`() {
+        // 上の `kill` はシェルの組み込みを通るので、`/bin/kill` はパスで起こす。出力・既定のシグナル・使い方の誤りの文と終了コード
+        assertOutput(
+            """
+            INT
+            QUIT
+            KILL
+            TERM
+            143
+            137
+            130
+            kill: 99999: No such process
+            1
+            kill: X: invalid signal
+            2
+            kill: bogus: invalid signal
+            2
+            kill: missing pid
+            usage: kill [-s signal | -signal] pid|-pgid... | kill -l
+            2
+            kill: option requires an argument -- s
+            usage: kill [-s signal | -signal] pid|-pgid... | kill -l
+            2
+            """,
+            """
+            /bin/kill -l
+            sh -c 'while true; do :; done' & /bin/kill ${'$'}!; wait ${'$'}!; echo ${'$'}?
+            sh -c 'while true; do :; done' & /bin/kill -9 ${'$'}!; wait ${'$'}!; echo ${'$'}?
+            sh -c 'while true; do :; done' & /bin/kill -s sigint ${'$'}!; wait ${'$'}!; echo ${'$'}?
+            /bin/kill 99999 2>&1; echo ${'$'}?
+            /bin/kill -X 1 2>&1; echo ${'$'}?
+            /bin/kill -s bogus 1 2>&1; echo ${'$'}?
+            /bin/kill 2>&1; echo ${'$'}?
+            /bin/kill -s 2>&1; echo ${'$'}?
+            """,
+        )
+    }
+
     // ---- #475 ----
 
     @Test
