@@ -16,7 +16,9 @@ A POSIX-style shell: pipelines, lists, `if`, `while`, `for`, `case`, functions, 
 
 When Ctrl+C or Ctrl+\ stops a command in the foreground, an interactive shell does not run the rest of the typed line (the next turn of a loop, what follows `;`, the rest of a function). `$?` is 131 for Ctrl+\ and 130 for Ctrl+C.
 
-Built-in commands: `:` `.` `eval` `exec` `exit` `export` `readonly` `return` `set` `shift` `unset` `break` `continue` `local` `history` `true` `false` `echo` `printf` `cd` `pwd` `read` `test` `[` `wait` `jobs` `command` `type` `source`.
+Ctrl+C and Ctrl+\ reach every process of the foreground command, including the ones its scripts started. Background commands (`&`) do not receive them. When a command is stopped by a signal or crashes, an interactive shell restores the terminal mode it had before the command; a command that exits normally keeps the mode it set.
+
+Built-in commands: `:` `.` `eval` `exec` `exit` `export` `readonly` `return` `set` `shift` `unset` `break` `continue` `local` `history` `true` `false` `echo` `printf` `cd` `pwd` `read` `test` `[` `wait` `jobs` `kill` `command` `type` `source`. The built-in `kill` accepts `%n` for background job `n` (see kill(1)).
 
 ## SCRIPTS
 

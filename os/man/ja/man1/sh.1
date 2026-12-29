@@ -16,7 +16,9 @@ POSIX 風のシェルです。パイプライン、リスト、`if`・`while`・
 
 前面のコマンドが Ctrl+C か Ctrl+\ で止まると、会話的なシェルは打った行の残り（ループの次の周、`;` の後ろ、関数の残り）を動かしません。`$?` は Ctrl+C なら 130、Ctrl+\ なら 131 です。
 
-組み込みのコマンド: `:` `.` `eval` `exec` `exit` `export` `readonly` `return` `set` `shift` `unset` `break` `continue` `local` `history` `true` `false` `echo` `printf` `cd` `pwd` `read` `test` `[` `wait` `jobs` `command` `type` `source`。
+Ctrl+C と Ctrl+\ は、前面のコマンドのすべてのプロセス（スクリプトが起こしたものも含む）に届きます。後ろのコマンド（`&`）には届きません。コマンドがシグナルで止まるか異常終了すると、会話的なシェルは端末のモードをコマンドの前のものに戻します。普通に終わったコマンドが設定したモードは、そのまま残ります。
+
+組み込みのコマンド: `:` `.` `eval` `exec` `exit` `export` `readonly` `return` `set` `shift` `unset` `break` `continue` `local` `history` `true` `false` `echo` `printf` `cd` `pwd` `read` `test` `[` `wait` `jobs` `kill` `command` `type` `source`。組み込みの `kill` は、後ろのジョブ `n` を `%n` で指定できます（kill(1)）。
 
 ## スクリプト
 

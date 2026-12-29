@@ -1614,7 +1614,7 @@ class BasicCommandsTest {
     // ---- #454: ps・df・mount・umount・reboot・shutdown ----
 
     @Test
-    fun `psはpidの昇順にPID・PPID・STAT・CMDを書き、知らないオプションは2`() {
+    fun `psはpidの昇順にPID・PPID・PGID・STAT・CMDを書き、知らないオプションは2`() {
         val out = sh(
             """
             ps
@@ -1624,12 +1624,12 @@ class BasicCommandsTest {
             """,
         )
         val lines = out.lines()
-        assertEquals("PID PPID STAT CMD", lines[0].trim().replace(Regex(" +"), " "), out)
+        assertEquals("PID PPID PGID STAT CMD", lines[0].trim().replace(Regex(" +"), " "), out)
         val rows = lines.drop(1).takeWhile { Regex("""^ *\d+ """).containsMatchIn(it) }
         val pids = rows.map { it.trim().split(Regex(" +"))[0].toInt() }
         assertEquals(pids.sorted(), pids, "pid の昇順: $out")
-        assertTrue(rows.any { Regex("""^ *\d+ +0 S +sh -c """).containsMatchIn(it) }, "sh が待っている: $out")
-        assertTrue(rows.any { Regex("""^ *\d+ +\d+ R +ps$""").matches(it) }, "ps 自身が動いている: $out")
+        assertTrue(rows.any { Regex("""^ *\d+ +0 +\d+ S +sh -c """).containsMatchIn(it) }, "sh が待っている: $out")
+        assertTrue(rows.any { Regex("""^ *\d+ +\d+ +\d+ R +ps$""").matches(it) }, "ps 自身が動いている: $out")
         assertEquals(
             listOf("0", "ps: unknown option -x", "usage: ps [-e|-A]", "2", "ps: extra operand", "usage: ps [-e|-A]", "2"),
             lines.drop(1 + rows.size).filter { it.isNotEmpty() },
@@ -1685,7 +1685,7 @@ class BasicCommandsTest {
             ps | grep -c '<defunct>${'$'}'
             ps -e | grep -c 'Z    .*<defunct>${'$'}'
             ps -A | grep -c 'Z    .*<defunct>${'$'}'
-            ps -e | grep -c ' 0 Z    .*<defunct>${'$'}'
+            ps -e | grep -c ' 0  *[0-9][0-9]* Z    .*<defunct>${'$'}'
             """,
         )
         // `&` の子（サブシェル）は、親の sh -c が先に終わるので親なしのゾンビになる。grep は sh の引数（スクリプト）に合わないよう行末で合わせる

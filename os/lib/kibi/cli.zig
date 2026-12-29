@@ -136,8 +136,13 @@ fn progName() []const u8 {
 
 /// `名前: [対象: ]説明` を標準エラー出力に書く
 pub fn warn(subject: ?[]const u8, message: []const u8) void {
+    warnAs(progName(), subject, message);
+}
+
+/// [warn] の、名前を指定する形
+pub fn warnAs(prog: []const u8, subject: ?[]const u8, message: []const u8) void {
     stdout.flush();
-    io.err(progName());
+    io.err(prog);
     io.err(": ");
     if (subject) |s| {
         io.err(s);
@@ -154,7 +159,12 @@ pub fn warnErr(subject: ?[]const u8, err: Error) void {
 
 /// 使い方の誤りを知らせて [USAGE] を返す
 pub fn usage(message: []const u8, synopsis: []const u8) u8 {
-    warn(null, message);
+    return usageAs(progName(), message, synopsis);
+}
+
+/// [usage] の、名前を指定する形（シェルの組み込みが、同じ名前のコマンドと同じ文を出すのに使う）
+pub fn usageAs(prog: []const u8, message: []const u8, synopsis: []const u8) u8 {
+    warnAs(prog, null, message);
     io.err("usage: ");
     io.err(synopsis);
     io.err("\n");
@@ -541,29 +551,24 @@ fn ttyFd() ?io.Fd {
     return null;
 }
 
-/// 前面の子を起こす前の端末のモード（[saveTtyMode] で取り、子が終わったら [restoreTtyMode] で戻す。#1184、ADR 0798）。
-/// [fg] は覚えた時点の端末の前景（0 は空き）
-pub const SavedTty = struct { fd: io.Fd, mode: tty.Mode, fg: u32 };
+/// 前面の子を起こす前の端末のモード（[saveTtyMode] で取り、子が終わったら [restoreTtyMode] で戻す。#1184、ADR 0798）
+pub const SavedTty = struct { fd: io.Fd, mode: tty.Mode };
 
-/// 子を起こす前に、端末のモードと前景を覚える（標準入力・標準エラー・標準出力のどれも TTY でなければ null）。
-/// 起こしてから覚えると、子がもう変えた後のモードを覚えかねないので、起こす前に呼ぶ。
-/// 前景が自分の pid でなくても覚える。前面のスクリプト（`./s.sh | tee log`）は、先頭の段のグループに入って動くため（#1277）
+/// 子を起こす前に、端末のモードを覚える（標準入力・標準エラー・標準出力のどれも TTY でなければ null）。
+/// 起こしてから覚えると、子がもう変えた後のモードを覚えかねないので、起こす前に呼ぶ
 pub fn saveTtyMode() ?SavedTty {
     const fd = ttyFd() orelse return null;
     const mode = tty.getMode(fd) catch return null;
-    const fg = tty.getForeground(fd) catch return null;
-    return .{ .fd = fd, .mode = mode, .fg = fg };
+    return .{ .fd = fd, .mode = mode };
 }
 
 /// [saved] のモードに戻す（今のモードがもう同じなら何もしない。null なら何もしない）。
-/// 子が raw にしたまま終わった・殺された・落ちたときの後始末で、終わり方は問わない。
+/// 子が raw にしたまま終わった・殺された・落ちたときの後始末。
 /// カーネルは戻さない（ADR 0798。`set-mode` の意味を変えないため）ので、子を起こした側が戻す。
-/// **待つ間に前景がほかのプロセスに移っていたら戻さない**（前景が覚えたときと同じか、自分か、空き（0）のときだけ戻す）。
-/// 後ろのジョブ（`&`）の中の sh・`cli.run` が子を待つ間に、利用者が前景で nano などを動かしたとき、そのモードを壊さないため
+/// 戻してよいかは、ここでは調べない。端末を変えられるのは前景グループだけなので、後ろのジョブ（`&`）の中の sh・`cli.run` が
+/// 戻そうとしても、カーネルが断る（#1277・#1278）
 pub fn restoreTtyMode(saved: ?SavedTty) void {
     const s = saved orelse return;
-    const fg = tty.getForeground(s.fd) catch return;
-    if (fg != s.fg and fg != 0 and fg != process.selfPid()) return;
     const now = tty.getMode(s.fd) catch return;
     if (@as(u8, @bitCast(now)) == @as(u8, @bitCast(s.mode))) return;
     tty.setMode(s.fd, s.mode) catch {};
