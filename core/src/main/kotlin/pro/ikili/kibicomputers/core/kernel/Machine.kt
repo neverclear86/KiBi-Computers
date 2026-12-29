@@ -640,8 +640,8 @@ public class Machine private constructor(
     }
 
     /**
-     * コンソールの TTY のシグナル（Ctrl+C など）の受け口。既定は、TTY の前のプロセスに `INTERRUPT`・`QUIT` を送る
-     * （前のプロセスがない・終わっている・init なら何もしない。#46、ADR 0046）。テストで差し替える
+     * コンソールの TTY のシグナル（Ctrl+C など）の受け口。既定は、前景グループの全員に `INTERRUPT`・`QUIT` を送る
+     * （終わっている者と init は飛ばす。前景が空なら誰にも届かない。#46、ADR 0046、#1277）。テストで差し替える
      */
     @Volatile
     internal var ttySignalHandler: TtySignalHandler = DEFAULT_TTY_SIGNAL_HANDLER
