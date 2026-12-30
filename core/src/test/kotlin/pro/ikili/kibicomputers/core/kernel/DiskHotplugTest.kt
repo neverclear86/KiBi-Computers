@@ -16,12 +16,15 @@ import pro.ikili.kibicomputers.core.kernel.event.EventQueue
 import pro.ikili.kibicomputers.core.kernel.event.EventValue
 import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
 import pro.ikili.kibicomputers.core.kernel.process.KillSignal
+import pro.ikili.kibicomputers.core.kernel.process.ProcessDriverFactory
+import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSource
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSpec
 import pro.ikili.kibicomputers.core.kernel.io.ByteStream
 import pro.ikili.kibicomputers.core.kernel.obj.HandleRights
 import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
+import pro.ikili.kibicomputers.core.kernel.process.StepResult
 import pro.ikili.kibicomputers.core.wasi.kibi.KibiFs
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1Driver
 import pro.ikili.kibicomputers.core.kernel.vfs.DiskFileSystem
@@ -38,6 +41,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
+import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
@@ -45,6 +49,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
@@ -381,6 +386,49 @@ class DiskHotplugTest {
             assertEquals("disk:d1", m.mountAt("/x"))
             assertTrue(m.lock.withLockValue { m.kernel.mounts.at(x)!!.readOnly })
             assertEquals(MachineState.RUNNING, m.state)
+            m.close()
+        }
+    }
+
+    @Test
+    fun `ディスクの中の128段より深いパスは、set-cwd・spawnのpathとcwd・mountのpointでNAMETOOLONG`() = timeout(limit) {
+        val host = dir.resolve("deep")
+        Files.createDirectories(host.resolve(List(DiskFileSystem.MAX_DEPTH) { "d" }.joinToString("/")))
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            val m = boot(h, "root", "d1").m
+            m.vfs.mount(VfsPath.parse("/x"), DiskFileSystem.open(host), readOnly = false, source = "test:deep")
+            // マウントの位置 /x から数えて 128 段と 129 段
+            val deepest = "/x" + "/d".repeat(DiskFileSystem.MAX_DEPTH)
+            val over = "$deepest/d"
+            fun errnoOf(block: () -> Unit): Errno = assertThrows<FsException> { block() }.errno
+            val exits = ProcessDriverFactory { TestDriver(ProcessKind.BLOCKING) { StepResult.Exit(0) } }
+            val failure = AtomicReference<Throwable>()
+            val driver = TestDriver(ProcessKind.BLOCKING) { ctx ->
+                try {
+                    ctx.changeDirectory(deepest)
+                    assertEquals(Errno.NAMETOOLONG, errnoOf { ctx.changeDirectory(over) }, "set-cwd")
+                    // 作業ディレクトリが 128 段なので、相対パスの 1 段で超える
+                    assertEquals(Errno.NAMETOOLONG, errnoOf { ctx.changeDirectory("d") }, "相対の set-cwd")
+                    assertEquals(Errno.ACCES, errnoOf { ctx.exec(deepest, exits) }, "128 段は引ける（ディレクトリは実行できない）")
+                    assertEquals(Errno.NAMETOOLONG, errnoOf { ctx.exec(over, exits) }, "spawn の path")
+                    val options = SpawnOptions(cwd = over)
+                    assertEquals(Errno.NAMETOOLONG, errnoOf { ctx.exec(BootConfig.INIT_PATH, exits, options) }, "spawn の cwd")
+                } catch (t: Throwable) {
+                    failure.set(t)
+                }
+                StepResult.Exit(0)
+            }
+            val pid = m.spawnTest(h.program(emptyModule()), driver)
+            eventually(60_000) {
+                h.scheduler.tick()
+                m.stateOf(pid).isTerminal
+            }
+            failure.get()?.let { throw it }
+            m.unmountAt(VfsPath.parse("/mnt/d1"))
+            assertEquals(Errno.NAMETOOLONG, errnoOf { m.mountDisk("disk:d1", VfsPath.parse(over), false) }, "mount の point")
+            assertEquals(0, m.diskClaimCount)
+            m.mountDisk("disk:d1", VfsPath.parse(deepest), false)
+            assertEquals("disk:d1", m.mountAt(deepest))
             m.close()
         }
     }

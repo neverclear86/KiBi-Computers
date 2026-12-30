@@ -128,6 +128,7 @@ KiBi Computers は WASI p1（モジュール名 `wasi_snapshot_preview1`）を�
 ## パス
 
 - パスは `(ptr, len)` の UTF-8 です（NUL 終端なし）。壊れた UTF-8 は `ILSEQ`、長すぎれば（仮の値 4096 バイト）メモリを読まずに `NAMETOOLONG`
+- コンピューターのディスクの中のパスは、マウントの位置から 128 段までです。超えると `NAMETOOLONG` です（`/tmp` と同梱イメージには掛かりません。開いてある fd の操作は断りません）
 - 基点の fd の下だけを辿れます。**絶対パスと、基点の外へ出る `..` は `NOTCAPABLE`** です
 - 基点の fd が開いていなければ `BADF`、ディレクトリでなければ `NOTDIR`
 - リンクはありません。`lookupflags` の `SYMLINK_FOLLOW` は受け取って無視し、知らないビットは `INVAL` です

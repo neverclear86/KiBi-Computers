@@ -225,7 +225,7 @@ class HeapAllocationSitesTest {
                 """,
             )
             site(
-                "C: 1 回の fd_readdir × ゲストの渡したバッファ（線形メモリに収まる長さ）。列挙の費用は #1280",
+                "C: 1 回の fd_readdir × ゲストの渡したバッファ（線形メモリに収まる長さ）",
                 """
                 wasi/p1/WasiP1Fd.kt: val out = java.io.ByteArrayOutputStream()
                 """,
@@ -428,12 +428,6 @@ class HeapAllocationSitesTest {
                 """
                 kernel/process/TimedWait.kt: val keys = ArrayList<WaitKey>(step.keys.size + 1)
                 wasi/p1/WasiP1Poll.kt: val subs = ArrayList<Subscription>(count)
-                """,
-            )
-            site(
-                "C: 1 回の列挙 × ディスクの 1 つのディレクトリの項目（部品の容量と項目の数）",
-                """
-                kernel/vfs/DiskFileSystem.kt: val children = pickVisible(ArrayList(found.keys)) { name ->
                 """,
             )
             site(

@@ -36,8 +36,10 @@ import pro.ikili.kibicomputers.core.kernel.obj.HandleEntry
 import pro.ikili.kibicomputers.core.kernel.obj.HandleRights
 import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.vfs.FileType
+import pro.ikili.kibicomputers.core.kernel.vfs.HostIoPayer
 import pro.ikili.kibicomputers.core.kernel.vfs.Vfs
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
+import pro.ikili.kibicomputers.core.kernel.vfs.addPath
 import pro.ikili.kibicomputers.core.kernel.vfs.fsError
 import pro.ikili.kibicomputers.core.kernel.wait.ProcessWaiter
 import pro.ikili.kibicomputers.core.kernel.wait.ThreadWaiter
@@ -121,7 +123,7 @@ internal class ProcessRunner(private val machine: Machine) {
     fun runBlocking(rt: ProcessRuntime) {
         val held = HeldLocks.of(this)
         try {
-            runBlockingBody(rt)
+            HostIoPayer.with(rt.hostWork) { runBlockingBody(rt) }
         } finally {
             recoverLeaks(rt, held)
         }
@@ -158,7 +160,7 @@ internal class ProcessRunner(private val machine: Machine) {
     fun runStep(rt: ProcessRuntime) {
         val held = HeldLocks.of(this)
         try {
-            runStepBody(rt)
+            HostIoPayer.with(rt.hostWork) { runStepBody(rt) }
         } finally {
             recoverLeaks(rt, held)
         }
@@ -1751,6 +1753,7 @@ internal class ProcessRunner(private val machine: Machine) {
         FdTable(process, machine.kernel.objects, machine.wakeSink).closeAll()
         // ホストの resource（p2 の stream・descriptor など）の参照を返す（#267。ゲストの表の dtor は呼ばない。ADR 0265）
         process.hostResources.closeAll(machine.kernel.objects, machine.wakeSink)
+        rt.directoryReadAhead = null
         // 一時的なタイマーを閉じる（持ち主は process.waitTimers だけ。待機点型で kill されたときなど。#329）。
         // 後から来た closeWaitTimer は集合にないので何もしない（同じ ID が別のオブジェクトに使い回されていても閉じない）
         process.waitTimers.forEach { machine.kernel.objects.release(it, machine.wakeSink) }
@@ -1869,7 +1872,7 @@ internal class ProcessRunner(private val machine: Machine) {
 
         override fun changeDirectory(path: String) {
             // cwd を変えるのはこのプロセスのスレッドだけ。確かめ（VFS）はロックの外（#52）
-            val target = VfsPath.resolve(lock.withLockValue { rt.process.cwd }, path)
+            val target = resolveFromCwd(path)
             if (machine.vfs.stat(target).type != FileType.DIRECTORY) fsError(Errno.NOTDIR, "$target はディレクトリではない")
             lock.withLockValue { rt.process.cwd = target }
         }
@@ -1878,13 +1881,21 @@ internal class ProcessRunner(private val machine: Machine) {
             // ホスト側の仕事（ディスクを開いて木をたどる・リースを取る）は、ふつうの呼び出しより桁違いに重い。固定分を先に、
             // 木の大きさに比例する分を開いた後に払う（unmount → mount を繰り返してワーカーとホストの I/O を使い続けられない。#56、ADR 0056）
             chargeFuel(MachineLimits.MOUNT_FUEL)
-            val target = VfsPath.resolve(lock.withLockValue { rt.process.cwd }, point)
+            // パスを解く分は、固定分に入っている
+            val target = VfsPath.resolve(cwd, point)
             val entries = machine.mountDisk(source, target, readOnly)
             chargeFuel(entries * MachineLimits.MOUNT_FUEL_PER_ENTRY)
         }
 
         override fun unmount(point: String) {
-            machine.unmountAt(VfsPath.resolve(lock.withLockValue { rt.process.cwd }, point))
+            machine.unmountAt(resolveFromCwd(point))
+        }
+
+        /** 作業ディレクトリから [text] を辿る。段の分の燃料を足す（#1280） */
+        private fun resolveFromCwd(text: String): VfsPath {
+            val base = cwd
+            hostWork.addPath(base, text)
+            return VfsPath.resolve(base, text)
         }
 
         override fun listMounts(): List<MountListing> = machine.listMounts()
@@ -2185,6 +2196,8 @@ internal class ProcessRunner(private val machine: Machine) {
         }
 
         override val hostWork: HostWork get() = rt.hostWork
+
+        override var directoryReadAhead: DirectoryReadAhead? by rt::directoryReadAhead
 
         override fun hostFunction(cost: HostCost, f: KernelHostFunction): WasmHostFunction = object : CostedHostFunction {
             override val cost: HostCost = cost

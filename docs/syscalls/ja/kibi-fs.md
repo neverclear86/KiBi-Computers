@@ -68,7 +68,7 @@ interface mounts {
 | `unmount` の `point` がマウントの位置でない | `invalid` |
 | 文字列が線形メモリの外 | `fault` |
 | `source` が 4096 バイトを超える・UTF-8 でない | `invalid` |
-| `point` が長すぎる（4096 バイト） | `name-too-long` |
+| `point` が長すぎる（4096 バイト）、`mount` の `point` がほかのディスクの中の 128 段より深いところ | `name-too-long` |
 
 ## p1 向けの import
 

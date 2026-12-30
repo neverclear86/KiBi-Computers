@@ -232,31 +232,37 @@ pub const Dir = struct {
         return .{ .fd = fd, .buf = buf };
     }
 
+    /// buf に読んである次の項目。なければ null（読み足さないので、まだ続きがあることもある）
+    pub fn nextBuffered(self: *Dir) ?Entry {
+        while (self.pos + @sizeOf(wasi.Dirent) <= self.used) {
+            const d: *align(1) const wasi.Dirent = @ptrCast(self.buf[self.pos..].ptr);
+            const name_start = self.pos + @sizeOf(wasi.Dirent);
+            // 名前が途中で切れている
+            if (name_start + d.namlen > self.used) return null;
+            self.pos = name_start + d.namlen;
+            self.cookie = d.next;
+            const name = self.buf[name_start..][0..d.namlen];
+            if (isDot(name)) continue;
+            const kind: Kind = switch (d.filetype) {
+                .REGULAR_FILE => .file,
+                .DIRECTORY => .directory,
+                .SYMBOLIC_LINK => .symlink,
+                .CHARACTER_DEVICE, .BLOCK_DEVICE => .device,
+                else => .other,
+            };
+            return .{ .name = name, .kind = kind, .ino = d.ino };
+        }
+        return null;
+    }
+
     /// 次の項目。もうなければ null
     pub fn next(self: *Dir) Error!?Entry {
         // 頭が入らない buf では、いつまでも次へ進めない
         if (self.buf.len < MIN_BUF) return error.INVAL;
         while (true) {
-            if (self.pos + @sizeOf(wasi.Dirent) <= self.used) {
-                const d: *align(1) const wasi.Dirent = @ptrCast(self.buf[self.pos..].ptr);
-                const name_start = self.pos + @sizeOf(wasi.Dirent);
-                if (name_start + d.namlen <= self.used) {
-                    self.pos = name_start + d.namlen;
-                    self.cookie = d.next;
-                    const name = self.buf[name_start..][0..d.namlen];
-                    if (isDot(name)) continue;
-                    const kind: Kind = switch (d.filetype) {
-                        .REGULAR_FILE => .file,
-                        .DIRECTORY => .directory,
-                        .SYMBOLIC_LINK => .symlink,
-                        .CHARACTER_DEVICE, .BLOCK_DEVICE => .device,
-                        else => .other,
-                    };
-                    return .{ .name = name, .kind = kind, .ino = d.ino };
-                }
-                // 名前が途中で切れた。buf が 1 項目より小さければ読めない
-                if (self.pos == 0) return error.NAMETOOLONG;
-            }
+            if (self.nextBuffered()) |entry| return entry;
+            // 先頭の項目の名前が途中で切れた。buf が 1 項目より小さければ読めない
+            if (self.pos == 0 and self.used >= @sizeOf(wasi.Dirent)) return error.NAMETOOLONG;
             if (self.eof) return null;
             var used: wasi.Size = 0;
             try errno.check(wasi.fd_readdir(self.fd, self.buf.ptr, @intCast(self.buf.len), self.cookie, &used));

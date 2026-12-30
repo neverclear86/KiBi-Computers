@@ -332,6 +332,9 @@ internal interface ProcessContext {
     /** 今のホスト関数の仕事の燃料。本体は、ループと確保の前に頼まれた量を足すだけにする（払うのは [hostFunction] の出口。#1268） */
     val hostWork: HostWork
 
+    /** p2 のディレクトリの一覧の先読み（#1280。なければ `null`）。実行時だけのもので、保存しない */
+    var directoryReadAhead: DirectoryReadAhead?
+
     /**
      * start・resume かホスト関数の中で、コアインスタンスを1つ作る。[configurer] でホスト import を登録させ
      * （`builder.fuel` を呼んでいたら `IllegalStateException`）、今の手持ちを initialFuel として渡して元を 0 にし、

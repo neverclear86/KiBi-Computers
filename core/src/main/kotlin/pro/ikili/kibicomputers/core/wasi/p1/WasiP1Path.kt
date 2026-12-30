@@ -21,7 +21,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmMemory
  * - 末尾の `/` は「ディレクトリでなければ `NOTDIR`」
  * - `lookupflags` の `SYMLINK_FOLLOW` は受け取って無視する（シンボリックリンクはない。ADR 0051）。知らないビットは `INVAL`
  * - 基点の fd の解決はカーネルロックの中、VFS の操作はロックの外（#52。ADR 0052）
- * - 失敗は `FsException` の errno（[WasiP1.register] が errno にする）。燃料は基本料金だけ（仮。確定は #251。パスの深さの費用は #1280）
+ * - 失敗は `FsException` の errno（[WasiP1.register] が errno にする）。燃料は基本料金と、パスの段の分（[PathTarget.resolve]）と、ホストのディスクの I/O の分（仮。確定は #251）
  */
 internal class WasiP1Path(private val ctx: ProcessContext) {
     /** `path_create_directory(fd, path, path_len)`。最後の名前が `.`・`..` なら `EXIST` */
@@ -190,7 +190,7 @@ internal class WasiP1Path(private val ctx: ProcessContext) {
     // ---- 中身 ----
 
     /** 基点の fd [fd] から [text] を辿る（カーネルロックの中。辿り方は p2 と共有の [PathTarget.resolve]。#1216） */
-    private fun resolve(fd: Int, text: String): PathTarget = PathTarget.resolve(base(fd).path, text)
+    private fun resolve(fd: Int, text: String): PathTarget = PathTarget.resolve(base(fd).path, text, ctx.hostWork)
 
     /** 基点の fd。開いていなければ `BADF`、ディレクトリの `OpenFile` でなければ `NOTDIR` */
     private fun base(fd: Int): OpenFile {

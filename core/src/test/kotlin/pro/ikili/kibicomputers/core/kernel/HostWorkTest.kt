@@ -234,8 +234,8 @@ class HostWorkTest {
                 m.stateOf(pid).isTerminal
             }
             assertEquals(ProcessState.EXITED, m.stateOf(pid), "${m.rt(pid).lastError}")
-            // 頭（256 バイト）と残りを、別々に切り上げる。2 回目からは共有の読み込みに当たるが、同じだけ払う
-            val expected = HostFuel.bytes(256) + HostFuel.bytes(5_000 - 256)
+            // パスを解く分（基点の根と /x の 2 段）と、読む分。頭（256 バイト）と残りを、別々に切り上げる。2 回目からは共有の読み込みに当たるが、同じだけ払う
+            val expected = 2 * HostFuel.PATH_SEGMENT + HostFuel.bytes(256) + HostFuel.bytes(5_000 - 256)
             assertEquals(List(4) { expected }, seen)
         }
     }

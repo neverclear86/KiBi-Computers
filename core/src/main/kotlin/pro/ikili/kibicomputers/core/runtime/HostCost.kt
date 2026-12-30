@@ -48,6 +48,21 @@ internal object HostFuel {
     /** 乱数 1 バイト */
     const val RANDOM_BYTE: Long = 1
 
+    /** ホストのディスクで、パスを渡したホスト呼び出し 1 回（属性・一覧を開く・作る・消す・移す・開く。#1280） */
+    const val HOST_PATH_CALL: Long = 2_000
+
+    /** ホストのディスクの一覧で見た名前 1 つ */
+    const val HOST_NAME: Long = 300
+
+    /** ホストに渡したパスの段 1 つ */
+    const val HOST_PATH_SEGMENT: Long = 10
+
+    /** 解いた文字列のパスの段 1 つ（基点の段を含む。どのファイルシステムでも） */
+    const val PATH_SEGMENT: Long = 4
+
+    /** 列挙したディレクトリの項目 1 つ（どのファイルシステムでも） */
+    const val DIRECTORY_ENTRY: Long = 4
+
     /** [n] バイトの読み書き・写しの燃料（切り上げ） */
     fun bytes(n: Long): Long = n / BYTES_PER_FUEL + (if (n % BYTES_PER_FUEL > 0) 1 else 0)
 
