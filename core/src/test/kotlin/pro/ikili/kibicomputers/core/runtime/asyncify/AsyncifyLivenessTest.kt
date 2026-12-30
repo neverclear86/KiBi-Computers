@@ -311,10 +311,8 @@ class AsyncifyLivenessTest {
         for (debug in AsyncifyDebug.entries) assertEquals(41L, runWithWait(liveFunc, debug), "$debug")
     }
 
-    // --- call_ref（#923） ---
-
-    /** `w.wait` を import し、型 `$v_i`（`() -> i32`。止まりうる関数の型）と `$v_l`（`() -> i64`。止まりうる関数の型でない）を持つモジュール */
-    private fun callRefModule(funcs: String): ByteArray = WitTool.wat(
+    /** `w.wait` を import し、型 `${'$'}v_l`（`() -> i64`。止まりうる関数の型でない）の `${'$'}seven` と表を持つモジュール */
+    private fun funcRefModule(funcs: String): ByteArray = WitTool.wat(
         """
         (module
           (type ${'$'}v_i (func (result i32)))
@@ -327,24 +325,9 @@ class AsyncifyLivenessTest {
         """.trimIndent(),
     )
 
-
-    @Test
-    fun `止まりうるcall_refは、待ち点にして巻き戻して巻き直す`() {
-        // #923 の Issue の例。#923 では断っていた（参照を退避できなかった）。#1090 から、関数の参照を番号で退避して、同じ関数を呼び直す
-        // （外の型の call_ref と、動かす確かめのほかの形は AsyncifyCallRefTest）
-        val wasm = callRefModule("(func (export \"run\") (result i32) (call_ref ${'$'}v_i (ref.func ${'$'}wait)))")
-        EndiveRuntime().load(wasm)
-        for (debug in AsyncifyDebug.entries) assertEquals(41L, runWithWait(wasm, debug), "$debug")
-        // exec の経路（燃料の計測コードの挿入と燃料切れの待ち点化）も、段1で読み込める
-        val program = Program.loadMetered(EndiveRuntime(), wasm, null, setOf("w.wait"))
-        assertTrue(program.fuelYield, program.fuelYieldRejection)
-        // 止まりうる import がなければ、止まりうる関数がない（#384）
-        assertEquals(0, Asyncify.transform(wasm, emptySet()).instrumented)
-    }
-
     /**
-     * [wasm] をすべてのデバッグの切り替えで変換でき、出力が検証に通る（待ち点をまたぐ関数の参照は、正確な型の一時ローカルに移す。#1059。
-     * 巻き戻しでは関数の番号で退避する。#1090。動かす確かめは AsyncifyGcTest・AsyncifyCallRefTest）
+     * [wasm] をすべてのデバッグの切り替えで変換でき、出力が検証に通る（待ち点をまたぐ関数の参照は、funcref の一時ローカルに移し、
+     * 巻き戻しでは関数の番号で退避する。#1090・#1305。動かす確かめは AsyncifyRefTest）
      */
     private fun assertConverts(wasm: ByteArray) {
         for (debug in AsyncifyDebug.entries) {
@@ -355,193 +338,36 @@ class AsyncifyLivenessTest {
     }
 
     @Test
-    fun `関数の参照を持ったまま待ってからcall_refで呼ぶ形は、止まりうる型でなければ型を保って変換する`() {
-        // ref.func → 待ち点 → call_ref。参照を (ref $t) の一時ローカルに移すので検証に通る（run の型は () -> i32 なので、$v_l は止まりうる型でない。
-        // #1059 の前は funcref の一時ローカルに移して型を失うので断っていた）
-        val crossing = callRefModule(
-            """
-            (func (export "run") (result i32)
-              (ref.func ${'$'}seven)
-              (drop (call ${'$'}wait))
-              (call_ref ${'$'}v_l)
-              i32.wrap_i64)
-            """.trimIndent(),
-        )
-        EndiveRuntime().load(crossing)
-        assertConverts(crossing)
-        // ref.as_non_null を通しても、同じ
-        val asNonNull = callRefModule(
-            """
-            (func (export "run") (result i32)
-              (ref.func ${'$'}seven)
-              (drop (call ${'$'}wait))
-              (ref.as_non_null)
-              (call_ref ${'$'}v_l)
-              i32.wrap_i64)
-            """.trimIndent(),
-        )
-        EndiveRuntime().load(asNonNull)
-        assertConverts(asNonNull)
-    }
-
-    @Test
-    fun `関数の参照を持ったまま待ってからreturn_call_refで呼ぶ形も、止まりうる型でなければ型を保って変換する`() {
-        // i32.const 1; ref.func $id; 待ち点; return_call_ref $i_i。call_ref と同じく、(ref $t) の一時ローカルに移す（#1059）
-        val module = { body: String ->
-            WitTool.wat(
-                """
-                (module
-                  (type ${'$'}v_i (func (result i32)))
-                  (type ${'$'}i_i (func (param i32) (result i32)))
-                  (import "w" "wait" (func ${'$'}wait (type ${'$'}v_i)))
-                  (elem declare func ${'$'}id)
-                  (func ${'$'}id (type ${'$'}i_i) (local.get 0))
-                  $body)
-                """.trimIndent(),
-            )
-        }
-        val crossing = module(
-            """
-            (func (export "run") (result i32)
-              (i32.const 1)
-              (ref.func ${'$'}id)
-              (drop (call ${'$'}wait))
-              (return_call_ref ${'$'}i_i))
-            """.trimIndent(),
-        )
-        EndiveRuntime().load(crossing)
-        assertConverts(crossing)
-        // 待ち点をまたがなければ、今までどおり変換する
-        val direct = module(
-            """
-            (func (export "run") (result i32)
-              (drop (call ${'$'}wait))
-              (i32.const 1)
-              (ref.func ${'$'}id)
-              (return_call_ref ${'$'}i_i))
-            """.trimIndent(),
-        )
-        for (debug in AsyncifyDebug.entries) assertEquals(1, Asyncify.transform(direct, setOf("w.wait"), debug = debug).instrumented, "$debug")
-    }
-
-    @Test
-    fun `到達できないところの止まりうるcall_refも、デバッグの切り替えやローカルの数によらず変換する`() {
-        // return の後ろの call_ref。引数のある形・ない形（保存するローカルの数が 0 だと解析を飛ばす）と、すべての切り替えで同じ結果にする
-        // （#923 では断っていた。#1090 から、ほかの待ち点と同じく変換する）
+    fun `到達できないところの止まりうるcall_indirectも、デバッグの切り替えやローカルの数によらず変換する`() {
+        // return の後ろの call_indirect。引数のある形・ない形（保存するローカルの数が 0 だと解析を飛ばす）と、すべての切り替えで同じ結果にする
         for (params in listOf("", "(param i32)")) {
-            val wasm = callRefModule(
-                """
-                (func (export "run") $params (result i32)
-                  (call ${'$'}wait)
-                  (return)
-                  (call_ref ${'$'}v_i (ref.func ${'$'}wait)))
-                """.trimIndent(),
+            assertConverts(
+                funcRefModule("(func (export \"run\") $params (result i32) (call ${'$'}wait) (return) (call_indirect (type ${'$'}v_i) (i32.const 0)))"),
             )
-            EndiveRuntime().load(wasm)
-            assertConverts(wasm)
         }
-        // 構造の中の unreachable の後ろも同じ
-        val inBlock = callRefModule(
-            """
-            (func (export "run") (result i32)
-              (block (result i32)
-                (call ${'$'}wait)
-                (br 0)
-                (call_ref ${'$'}v_i (ref.func ${'$'}wait))))
-            """.trimIndent(),
+        // 構造の中の分岐の後ろも同じ
+        assertConverts(
+            funcRefModule("(func (export \"run\") (result i32) (block (result i32) (call ${'$'}wait) (br 0) (call_indirect (type ${'$'}v_i) (i32.const 0))))"),
         )
-        EndiveRuntime().load(inBlock)
-        assertConverts(inBlock)
     }
 
     @Test
-    fun `関数の参照を持ったまま待ってから型の番号の型付きselectに渡す形も、型を保って変換する`() {
-        // ref.func ×2; 待ち点; select (result (ref null $v_l)); call_ref。(ref $t) の一時ローカルに移すので、select の入力の型が合う（#1059）
-        val crossing = callRefModule(
-            """
-            (func (export "run") (result i32)
-              (ref.func ${'$'}seven)
-              (ref.func ${'$'}seven)
-              (call ${'$'}wait)
-              (select (result (ref null ${'$'}v_l)))
-              (call_ref ${'$'}v_l)
-              i32.wrap_i64)
-            """.trimIndent(),
-        )
-        EndiveRuntime().load(crossing)
-        assertConverts(crossing)
-        // 待ち点をまたがなければ、今までどおり変換する
-        val direct = callRefModule(
-            """
-            (func (export "run") (result i32)
-              (drop (call ${'$'}wait))
-              (ref.func ${'$'}seven)
-              (ref.func ${'$'}seven)
-              (i32.const 1)
-              (select (result (ref null ${'$'}v_l)))
-              (call_ref ${'$'}v_l)
-              i32.wrap_i64)
-            """.trimIndent(),
-        )
-        for (debug in AsyncifyDebug.entries) assertEquals(1, Asyncify.transform(direct, setOf("w.wait"), debug = debug).instrumented, "$debug")
-        // 結果が funcref の select も、今までどおり変換する（巻き戻せば、関数の参照を番号で退避する。#1090）
-        val funcrefSelect = callRefModule(
-            """
-            (func (export "run") (result i32)
-              (ref.func ${'$'}seven)
-              (ref.func ${'$'}seven)
-              (call ${'$'}wait)
-              (select (result funcref))
-              (drop)
-              (i32.const 1))
-            """.trimIndent(),
-        )
-        assertConverts(funcrefSelect)
-    }
-
-    @Test
-    fun `待ち点をまたがない止まりうる型でないcall_refは、今までどおり変換して巻き戻せる`() {
-        // wait() + i32.wrap(call_ref $v_l (ref.func $seven))。待ち点の後で ref.func を積むので、参照は一時ローカルを通らない
-        val wasm = callRefModule(
+    fun `燃料の確かめを入れたloopをまたいで持った関数の参照を表に入れて呼ぶ形も、段1で読み込み、燃料切れで巻き戻せる`() {
+        // ref.func → 止まらない loop → table.set → call_indirect。燃料の挿入は loop の先頭に燃料の確かめを入れるので、段1では loop が待ち点の構造になり、
+        // 参照がまたぐ
+        val wasm = funcRefModule(
             """
             (func (export "run") (result i32)
               (call ${'$'}wait)
-              (i32.wrap_i64 (call_ref ${'$'}v_l (ref.func ${'$'}seven)))
-              i32.add)
-            """.trimIndent(),
-        )
-        assertTrue(EndiveRuntime().load(Asyncify.transform(wasm, setOf("w.wait")).bytes).isAsyncified)
-        for (debug in AsyncifyDebug.entries) assertEquals(48L, runWithWait(wasm, debug), "$debug")
-        // exec の経路（燃料の計測コードの挿入 → 変換）でも、段1で変換でき、燃料切れで巻き戻しても動く
-        val program = Program.loadMetered(EndiveRuntime(), wasm, null, setOf("w.wait"))
-        assertTrue(program.fuelYield)
-        assertNull(program.fuelYieldRejection)
-        val (result, unwinds) = runMetered(program.module)
-        assertEquals(48L, result)
-        assertTrue(unwinds > 0, "燃料切れで巻き戻していない")
-    }
-
-    @Test
-    fun `燃料の確かめを入れたloopをまたいでcall_refで呼ぶ形も、段1で読み込み、燃料切れで巻き戻せる`() {
-        // ref.func → 止まらない loop → call_ref $v_l。燃料の挿入は loop の先頭に燃料の確かめを入れるので、段1では loop が待ち点の構造になり、参照がまたぐ。
-        // #1059 では段1だけ断られて段2に落ちていた（null を許さない関数の参照を退避できなかった）。#1090 から、関数の参照を番号で退避する
-        val wasm = callRefModule(
-            """
-            (func (export "run") (result i32)
-              (call ${'$'}wait)
+              (i32.const 0)
               (ref.func ${'$'}seven)
               (loop)
-              (call_ref ${'$'}v_l)
-              i32.wrap_i64
+              (table.set 0)
+              (i32.wrap_i64 (call_indirect (type ${'$'}v_l) (i32.const 0)))
               i32.add)
             """.trimIndent(),
         )
-        EndiveRuntime().load(wasm)
-        // 燃料の確かめがなければ、待ち点をまたがないので変換できる
         assertEquals(48L, runWithWait(wasm, AsyncifyDebug.NONE))
-        val metered = FuelInjector.inject(wasm)
-        val out = Asyncify.transform(metered.bytes, setOf("w.wait"), Instrumentation.YIELD_IMPORT, metered::originalFunc, fuelSites = metered.sites)
-        assertNull(WitTool.validate(out.bytes))
         val program = Program.loadMetered(EndiveRuntime(), wasm, null, setOf("w.wait"))
         assertTrue(program.fuelYield, program.fuelYieldRejection)
         assertNull(program.fuelYieldRejection)
@@ -552,10 +378,9 @@ class AsyncifyLivenessTest {
 
     /**
      * `w.wait`（止まりうる import）・タグ `$t`・関数 `$inner`（`w.wait` を呼ぶ止まりうる定義済みの関数）・表（`$inner` を入れる）を持ち、
-     * export `run` の本体を [body] にするモジュール（#1152・#1174）。`$e` は [local] の型のローカル（既定は `(ref exn)`。LLVM の新しい EH が
-     * 出すのは null を許す `exnref`）
+     * export `run` の本体を [body] にするモジュール（#1152・#1174）。`$e` は exnref のローカル
      */
-    private fun exnModule(body: String, local: String = "(ref exn)"): ByteArray = WitTool.wat(
+    private fun exnModule(body: String): ByteArray = WitTool.wat(
         """
         (module
           (type ${'$'}v_i (func (result i32)))
@@ -565,17 +390,16 @@ class AsyncifyLivenessTest {
           (tag ${'$'}t)
           (func ${'$'}inner (type ${'$'}v_i) (call ${'$'}wait))
           (func (export "run") (result i32)
-            (local ${'$'}e $local)
+            (local ${'$'}e exnref)
             $body))
         """.trimIndent(),
     )
 
-    /** catch_all_ref で exnref を作って `(ref exn)` にする命令の並び（オペランドスタックに 1 つ積む） */
+    /** catch_all_ref で exnref を作る命令の並び（オペランドスタックに 1 つ積む） */
     private val makeExn = """
         (block ${'$'}c (result exnref)
           (try_table (catch_all_ref ${'$'}c) (throw ${'$'}t))
           (unreachable))
-        (ref.as_non_null)
     """.trimIndent()
 
     /**
@@ -628,8 +452,8 @@ class AsyncifyLivenessTest {
     }
 
     @Test
-    fun `null を許さない exnref を燃料の確かめを入れたloopをまたいで持つ形も、段1で読み込み、燃料切れで巻き戻せる`() {
-        // catch_all_ref で作った exnref を (ref exn) のローカルに置き、止まらない loop をまたいで投げ直す。燃料の挿入は loop の先頭に燃料の確かめを入れるので、
+    fun `exnref を燃料の確かめを入れたloopをまたいで持つ形も、段1で読み込み、燃料切れで巻き戻せる`() {
+        // catch_all_ref で作った exnref をローカルに置き、止まらない loop をまたいで投げ直す。燃料の挿入は loop の先頭に燃料の確かめを入れるので、
         // 段1では loop が待ち点の構造になり、null でない exnref がまたぐ。#1059・#1152 では段1だけ断って段2に落としていた。#1174 から退避する
         assertStage1Runs(exnModule("(call ${'$'}wait) $makeExn (local.set ${'$'}e) (loop) $rethrowExn (i32.const 7) i32.add"), "loop")
         // 燃料の確かめがなければ、待ち点をまたがないので exnref を退避しない
@@ -655,13 +479,12 @@ class AsyncifyLivenessTest {
     }
 
     @Test
-    fun `exnref が call・call_indirect・call_ref・燃料の確かめ・スタックで待ち点をまたいでも、段1で読み込み、燃料切れで巻き戻せる`() {
-        // 定義済みの止まりうる関数への call・call_indirect・call_ref は、呼ばれた側の中の燃料切れで巻き戻りうる（#1152）。一時ローカル（オペランドスタックの値）も
+    fun `exnref が call・call_indirect・燃料の確かめ・スタックで待ち点をまたいでも、段1で読み込み、燃料切れで巻き戻せる`() {
+        // 定義済みの止まりうる関数への call・call_indirect は、呼ばれた側の中の燃料切れで巻き戻りうる（#1152）。一時ローカル（オペランドスタックの値）も
         // 退避する（#1174。#1152 までは、どれも段1だけ断っていた）
         val shapes = mapOf(
             "call" to "$makeExn (local.set ${'$'}e) (call ${'$'}inner) $rethrowExn (i32.const 7) i32.add",
             "call_indirect" to "$makeExn (local.set ${'$'}e) (call_indirect (type ${'$'}v_i) (i32.const 0)) $rethrowExn (i32.const 7) i32.add",
-            "call_ref" to "$makeExn (local.set ${'$'}e) (call_ref ${'$'}v_i (ref.func ${'$'}inner)) $rethrowExn (i32.const 7) i32.add",
             // 燃料の確かめを畳んだ loop の場所（#338）で exnref が生きている形
             "folded_fuel_check" to "(call ${'$'}wait) $makeExn (local.set ${'$'}e) (loop) $rethrowExn (i32.const 7) i32.add",
             // オペランドスタックの exnref が loop の先頭の燃料の確かめをまたぎ、その後で $e に入れて投げ直す
@@ -695,16 +518,14 @@ class AsyncifyLivenessTest {
             (i32.const 7)
             i32.add
             """.trimIndent(),
-            local = "exnref",
         )
         assertStage1Runs(wasm, "llvm_cleanup")
         for (debug in AsyncifyDebug.entries) assertEquals(48L, runWithWait(wasm, debug), "$debug")
     }
 
     @Test
-    fun `参照が取られうる関数の null を許さない exnref の引数も、段1で読み込み、燃料切れで巻き戻せる`() {
-        // 型を替えていない関数の null を許さない引数は、巻き戻しの出口で null を入れられない。死んでいる待ち点では印のローカルで印 0 を積み（#1151 の方式を
-        // exnref にも当てる。#1174）、生きている待ち点では参照の並びに積む。$f は elem declare で参照が取られうるので、引数の型を替えられない
+    fun `参照が取られうる関数の exnref の引数も、段1で読み込み、燃料切れで巻き戻せる`() {
+        // 1 つ目の loop では生きているので参照の並びに積み、2 つ目では死んでいるので印 0 を積む
         val wasm = WitTool.wat(
             """
             (module
@@ -712,7 +533,7 @@ class AsyncifyLivenessTest {
               (import "w" "wait" (func ${'$'}wait (type ${'$'}v_i)))
               (tag ${'$'}t)
               (elem declare func ${'$'}f)
-              (func ${'$'}f (param ${'$'}e (ref exn)) (result i32)
+              (func ${'$'}f (param ${'$'}e exnref) (result i32)
                 (call ${'$'}wait)
                 (loop)
                 (block ${'$'}h
@@ -734,7 +555,7 @@ class AsyncifyLivenessTest {
         // 待ち点ごとの死んでいる参照の集合（#1092）の大きさの和が DEAD_REFS_LIMIT（2,048）を超えると、巻き戻しの出口で null にしない（deadRefs が null）。
         // その exnref は、死んでいる待ち点でも参照の並びに積む（#1152 までは段1で断っていた）
         val wasm = exnModule(
-            "(local ${(1..2_100).joinToString(" ") { "anyref" }}) " +
+            "(local ${(1..2_100).joinToString(" ") { "externref" }}) " +
                 "$makeExn (local.set ${'$'}e) (call ${'$'}wait) $rethrowExn " +
                 (1..2_100).joinToString(" ") { "(drop (local.get $it))" } +
                 " (loop) (i32.const 7) i32.add",
@@ -755,35 +576,6 @@ class AsyncifyLivenessTest {
             instance.fuel = 1
             val e = assertThrows<IllegalStateException> { instance.call("run") }
             assertTrue(e.message!!.contains("async_pop_exn と合わない"), e.message)
-        }
-    }
-
-    @Test
-    fun `取り出した参照が例外の参照なら、一般の参照の退避のimportでも実行を止める`() {
-        // async_pop_ref（#1059。any・extern の参照）に例外のオブジェクトが届く向き（#1174）。例外のオブジェクトは、exnref を積んだ別のモジュールから取る
-        var exn: Any? = null
-        runUntilRefPushed(exnModule("(call ${'$'}wait) $makeExn (local.set ${'$'}e) (loop) $rethrowExn (i32.const 7) i32.add")) { _, stack -> exn = stack.refs[0] }
-        val anyModule = WitTool.wat(
-            """
-            (module
-              (type ${'$'}v_i (func (result i32)))
-              (type ${'$'}s (struct))
-              (import "w" "wait" (func ${'$'}wait (type ${'$'}v_i)))
-              (func (export "run") (result i32)
-                (local ${'$'}a anyref)
-                (local.set ${'$'}a (struct.new ${'$'}s))
-                (call ${'$'}wait)
-                (loop)
-                (drop (local.get ${'$'}a))
-                (i32.const 7) i32.add))
-            """.trimIndent(),
-        )
-        runUntilRefPushed(anyModule) { instance, stack ->
-            stack.refs[0] = checkNotNull(exn)
-            instance.asyncState = WasmAsyncState.REWINDING
-            instance.fuel = 1
-            val e = assertThrows<IllegalStateException> { instance.call("run") }
-            assertTrue(e.message!!.contains("async_pop_ref と合わない"), e.message)
         }
     }
 
@@ -811,9 +603,9 @@ class AsyncifyLivenessTest {
     }
 
     @Test
-    fun `関数の参照を持ったまま待ってからcall_ref以外に渡す形は、今までどおり変換する`() {
-        // i32.const 0; ref.func; 待ち点; table.set。(ref $t) の一時ローカルのままで検証に通る（巻き戻せば、関数の参照を番号で退避する。#1090）
-        val wasm = callRefModule(
+    fun `関数の参照を持ったまま待ってからtable_setやselectに渡す形も変換する`() {
+        // i32.const 0; ref.func; 待ち点; table.set
+        val wasm = funcRefModule(
             """
             (func (export "run") (result i32)
               (i32.const 0)
@@ -824,6 +616,19 @@ class AsyncifyLivenessTest {
             """.trimIndent(),
         )
         assertConverts(wasm)
+        assertConverts(
+            funcRefModule(
+                """
+                (func (export "run") (result i32)
+                  (ref.func ${'$'}seven)
+                  (ref.func ${'$'}seven)
+                  (call ${'$'}wait)
+                  (select (result funcref))
+                  (drop)
+                  (i32.const 1))
+                """.trimIndent(),
+            ),
+        )
     }
 
     /**
@@ -833,7 +638,6 @@ class AsyncifyLivenessTest {
      * - 引数のある止まりうる import（`w.waitv`。巻き直しで引数を渡してやり直す）
      * - 引数のある定義済みの関数への直接の call（引数は呼ばれた側が戻す）・call_indirect
      * - 外から止まりうるとみなす型（`externalSuspendTypes`。#757）の、export したテーブルへの call_indirect（`w.ext`。この型の止まりうる関数はモジュールの中にない）
-     * - 引数のある止まりうる `call_ref`（#1090。関数の参照も巻き直しで要る引数として退避する）
      */
     private val shapes by lazy {
         WitTool.wat(
@@ -912,13 +716,6 @@ class AsyncifyLivenessTest {
                 i32.add
                 i32.const 1
                 call_indirect (type ${'$'}v_i)
-                i32.add
-                ;; 引数のある call_ref（#1090。関数の参照を引数と一緒に退避して、巻き直しで同じ関数を呼び直す）
-                i32.const 7
-                i32.const 8
-                i32.const 9
-                ref.func ${'$'}mix
-                call_ref ${'$'}iii_i
                 i32.add
                 ;; 外の型の call_indirect
                 i64.const 21
@@ -999,16 +796,6 @@ class AsyncifyLivenessTest {
                 assertTrue(counts.fuelUnwinds > 0, "$debug: 燃料切れで巻き戻していない")
                 assertEquals(0, counts.fuelBlocking, "$debug: 燃料切れでスレッドを持って待った")
             }
-        }
-    }
-
-    @Test
-    fun `GCの分岐のbr_on_nullは、br_ifと同じく分岐の辺にして変換し、ラベルを付け替えて写す`() {
-        // call wait; ref.null func; br_on_null 0; drop（#1059 の前は、追えない分岐として変換を断った）。null なので、wait の結果（41）を持って関数の終わりへ分岐する
-        val wasm = runModule(bytes(0x10, 0x00, 0xD0, 0x70, 0xD5, 0x00, 0x1A))
-        for (debug in AsyncifyDebug.entries) {
-            assertNull(WitTool.validate(Asyncify.transform(wasm, setOf("w.wait"), debug = debug).bytes), "$debug")
-            assertEquals(41L, runWithWait(wasm, debug), "$debug")
         }
     }
 

@@ -95,6 +95,51 @@ class InstrumentationDeterminismTest {
             transformed = "d77c83854494cf03e185c195839d77b5f63c755c0068983b5d4e5487cc509657",
             metered = "a3ec2289475bd71e8631f004b2e4607b2b8c9f6059b20ac7cc29138c663fbf07",
         ),
+        // (module (import "w" "wait" (func $w (result i32))) (type $ft (func (result i32))) (table 1 funcref) (elem declare func $seven)
+        //   (func $seven (result i32) (i32.const 7))
+        //   (func $callee (param funcref i32) (result i32)
+        //     (table.set (i32.const 0) (local.get 0))
+        //     (i32.add (local.get 1) (call_indirect (type $ft) (i32.const 0))))
+        //   (func (export "run") (param $a externref) (param $b externref) (result externref) (local $f funcref) (local $dead funcref)
+        //     (local.set $f (ref.func $seven))
+        //     (local.set $dead (ref.func $seven))
+        //     (drop (ref.is_null (local.get $dead)))
+        //     (i32.const 0) (ref.func $seven) (drop (call $w)) (table.set 0)
+        //     (drop (call $callee (ref.func $seven) (call $w)))
+        //     (drop (call $callee (local.get $f) (i32.const 0)))
+        //     (local.get $b)
+        //     (drop (ref.is_null (local.get $a)))
+        //     (drop (call $w))))
+        Shape(
+            "段1: 待ち点をまたぐ funcref・externref と ref.func の値、死んでいる参照",
+            "0061736d010000000111036000017f6002707f017f60026f6f016f020a010177047761697400000304030001020404017000010707010372756e0003090501030001010a4803040041070b" +
+                "1000410020002600200141001100006a0b30010270d2012102d20121032003d11a4100d20110001a2600d201100010021a2002410010021a20012000d11a10001a0b0038046e616d650116" +
+                "030004776169740105736576656e020663616c6c6565021201030400016101016202016603046465616404050100026674",
+            fuelYield = true,
+            transformed = "e35e9754a2eb925f08eb4b0ae705fb5e893adb5acb0068543775e11317a2c9c0",
+            metered = "fd474115e81e272114a01cdd235306b997d5d8dab77c6341ff35c0ac40b27567",
+        ),
+        // (module (import "w" "wait" (func $w (result i32)))
+        //   (rec (type $t (func (param i32) (result i32))) …同じ型を全部で 40 個)
+        //   (table 1 funcref) (elem (i32.const 0) func $f)
+        //   (func $f (type $t) (i32.add (local.get 0) (call $w)))
+        //   (func (export "run") (param $n i32) (result i32)
+        //     (loop $l
+        //       (drop (call_indirect (type $t) (local.get $n) (i32.const 0)))
+        //       (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+        //     (local.get $n)))
+        // 即値の型の rec グループの段の数（40 × 3 = 120）が FuelCosts.TYPE_COMPARE_SLACK を超えるので、call_indirect の照合の燃料が入る
+        Shape(
+            "段1: 照合の燃料が足される型の call_indirect",
+            "0061736d0100000001d401034e2860017f017f60017f017f60017f017f60017f017f60017f017f60017f017f60017f017f60017f017f60017f017f60017f017f60017f017f60017f017f60" +
+                "017f017f60017f017f60017f017f60017f017f60017f017f60017f017f60017f017f60017f017f60017f017f60017f017f60017f017f60017f017f60017f017f60017f017f60017f017f60" +
+                "017f017f60017f017f60017f017f60017f017f60017f017f60017f017f60017f017f60017f017f60017f017f60017f017f60017f017f60017f017f60017f017f6000017f60017f017f020a" +
+                "0101770477616974002803030200290404017000010707010372756e00020907010041000b01010a22020700200010006a0b18000340200041001100001a200041016b22000d000b20000b" +
+                "0027046e616d65010a02000477616974010166020601020100016e030601020100016c040401000174",
+            fuelYield = true,
+            transformed = "eec8da75f60ddebc5dc731c08c8670cdbeeba1b448ce9be4267a08c86dd31dcc",
+            metered = "17707c3cdd160e4ce12bb3148f354bd4715ba50ca274dc4ff5d9d9b6cb8f995c",
+        ),
         // (module (import "w" "wait" (func $w (result i32)))
         //   (func (export "run") (drop (call $w)) (nop)…3943 個)
         //   (func (drop (call $w)) (nop)…3944 個))
@@ -155,6 +200,6 @@ class InstrumentationDeterminismTest {
 
     private companion object {
         /** [shapes] のハッシュを測ったときの [Instrumentation.VERSION] */
-        const val RECORDED_VERSION = 16
+        const val RECORDED_VERSION = 17
     }
 }

@@ -153,7 +153,6 @@ class HeapAllocationSitesTest {
                 "A: 512 個を超えて伸びる分は、伸ばす前に台の RAM に数える（#1279）。写しは 65,536 個（MAX_VALUES）まで",
                 """
                 kernel/process/AsyncStack.kt: refs = refs.copyOf(capacity)
-                kernel/process/AsyncStack.kt: fun refRoots(): Array<Any?> = synchronized(this) { refs.copyOf(refCount) }
                 kernel/process/AsyncStack.kt: values = values.copyOf(capacity)
                 kernel/process/AsyncStack.kt: fun toLongArray(): LongArray = synchronized(this) { values.copyOf(count) }
                 kernel/process/AsyncStack.kt: if (count > copy.values.size) copy.values = LongArray(count)

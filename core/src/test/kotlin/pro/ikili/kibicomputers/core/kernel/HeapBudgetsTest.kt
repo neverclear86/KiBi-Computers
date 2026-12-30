@@ -18,11 +18,11 @@ class HeapBudgetsTest {
 
     @Test
     fun `既定の設定の枠と合計`() {
-        // 最大ヒープ → 合計（どちらも MiB）: 7/8 + 読み込み 256 + キャッシュ 32 + 書き込み待ち 256
-        for ((heap, total) in mapOf(2_048L to 2_336L, 4_096L to 4_128L, 8_192L to 7_712L, 12_288L to 11_296L)) {
+        // 最大ヒープ → 合計（どちらも MiB）: 3/4 + 読み込み 256 + キャッシュ 32 + 書き込み待ち 256
+        for ((heap, total) in mapOf(2_048L to 2_080L, 4_096L to 3_616L, 8_192L to 6_688L, 12_288L to 9_760L)) {
             val b = budgets(heap)
             assertEquals(heap / 2 * mib, b.guestRamBytes)
-            for (part in listOf(b.pendingLoadBytes, b.retainedCodeBytes, b.gcRecountBytes)) assertEquals(heap / 8 * mib, part)
+            for (part in listOf(b.pendingLoadBytes, b.retainedCodeBytes)) assertEquals(heap / 8 * mib, part)
             assertEquals(256 * mib, b.parseBytes)
             assertEquals(32 * mib, b.programCacheBytes)
             assertEquals(total * mib, b.totalBytes(save), "$heap")
@@ -58,8 +58,8 @@ class HeapBudgetsTest {
     fun `ログは1行で、内訳を全部出し、超えるときだけ対処を書く`() {
         val ok = budgets(8_192).summary(save)
         assertEquals(
-            "Heap limits: 7712 MiB in total of 8192 MiB max heap [MiB: computer RAM 4096, programs in use 1024, programs waiting to load 1024, " +
-                "GC recount 1024, program parsing 256, program cache 32, saves waiting to be written 256 (at startup)]",
+            "Heap limits: 6688 MiB in total of 8192 MiB max heap [MiB: computer RAM 4096, programs in use 1024, programs waiting to load 1024, " +
+                "program parsing 256, program cache 32, saves waiting to be written 256 (at startup)]",
             ok,
         )
         val over = budgets(2_048).summary(save)

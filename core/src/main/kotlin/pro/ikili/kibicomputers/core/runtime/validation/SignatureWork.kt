@@ -22,8 +22,7 @@ import pro.ikili.kibicomputers.engine.endive.wasm.types.ValType
  * - `br`・`return`: ラベルの型を pop。`br_if`・`br_on_null`・`br_on_non_null`・`br_on_cast*`: pop と push。`br_table`: ラベルごとに pop と push、既定のラベルの pop
  * - `try_table` の catch ごとに、タグの引数の push とラベルの型の pop（`popCtrl`）。`throw`: タグの引数を pop
  * - 関数の型を参照の型にするところ（`ref.func`・関数の型を名指しする `ref.null`・`ref.test`・`ref.cast`・`br_on_cast*`、型つき `select`・値の型の
- *   ブロックの `(ref null? 関数の型)`）: `ValType.resolve` が `FunctionType.hashCode` を取るので、引数と戻り値の数（struct の型は
- *   [ModuleLimits.maxGcValidationWork] が数える）
+ *   ブロックの `(ref null? 関数の型)`）: `ValType.resolve` が `FunctionType.hashCode` を取るので、引数と戻り値の数
  * - 期待する型が具体的な型になりうる値 1 つの確かめ（`local.set`・`local.tee`・`global.set`・`table.set`・`table.grow`・`table.fill`、型つき `select`、
  *   struct・array の命令の参照のオペランドとフィールド・要素、`br_on_cast*` の型どうしの照合、定数式の結果、要素の式）は、比べの重みだけ
  *   （値 1 つの分はバイト数に比例するので数えない）。1 命令で値を 2 つ以上比べるもの（`struct.new`・`array.new_fixed`・型つき `select` など）は、

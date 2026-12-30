@@ -9,7 +9,7 @@ import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 /**
  * 引数を持つブロックからの分岐の形（#1262・#1271）。Endive 1.2.0 は、分岐で余分な値を捨てる数を誤った（上流の #349。1.3.1 で直った）。
  * 上流が見ていた 4 つの形（[ALL] の先頭）に、`br_table`・catch からの分岐と、下に別の値が残る形・引数と結果の両方を持つ形、block・if・loop の組で
- * 抜けていた形を足している。同じ数え方（`WasmAnalyzer.unwindStack`）を通る `br_on_null`・`br_on_non_null`・`br_on_cast`・`br_on_cast_fail` も足している。
+ * 抜けていた形を足している。
  *
  * @property expected 仕様から手で求めた `f` の結果
  */
@@ -169,56 +169,6 @@ internal class MultiValueBranch(val name: String, val wasm: ByteArray, val args:
                 (br_table %l %exit (i32.ge_u (local.get %y) (i32.const 3)))))
             i32.add
             """,
-        ) + listOf(0 to 100 + 55, 1 to 100 + 5).map { (isNull, expected) ->
-            // null なら、55・66 を捨てて 5 を運ぶ。null でなければ参照が残り、55 が残る
-            wat(
-                "結果つき block + br_on_null $isNull", listOf(isNull), expected,
-                """
-                i32.const 100 i32.const 5
-                (block %b (param i32) (result i32) local.set %y i32.const 55 i32.const 66 local.get %y
-                  (select (result anyref) (ref.null any) (ref.i31 (i32.const 3)) (local.get 0))
-                  br_on_null %b drop drop drop)
-                i32.add
-                """,
-            )
-        } + listOf(0 to 100 + 5, 1 to 100 + 3).map { (nonNull, expected) ->
-            // null でなければ、55・66 を捨てて参照を運ぶ。null なら落ちて、引数の 5 を参照にする
-            wat(
-                "結果つき block + br_on_non_null $nonNull", listOf(nonNull), expected,
-                """
-                i32.const 100 i32.const 5
-                (block %b (param i32) (result (ref i31)) local.set %y i32.const 55 i32.const 66
-                  (select (result (ref null i31)) (ref.i31 (i32.const 3)) (ref.null i31) (local.get 0))
-                  br_on_non_null %b drop drop (ref.i31 (local.get %y)))
-                i31.get_s i32.add
-                """,
-            )
-        } + listOf(0 to 100 + 5, 1 to 100 + 3).map { (castable, expected) ->
-            // 型の変換に成功すれば、55・66 を捨てて参照を運ぶ
-            wat(
-                "結果つき block + br_on_cast $castable", listOf(castable), expected,
-                """
-                i32.const 100 i32.const 5
-                (block %b (param i32) (result (ref i31)) local.set %y i32.const 55 i32.const 66
-                  (select (result anyref) (ref.i31 (i32.const 3)) (ref.null any) (local.get 0))
-                  br_on_cast %b anyref (ref i31)
-                  drop drop drop (ref.i31 (local.get %y)))
-                i31.get_s i32.add
-                """,
-            )
-        } + listOf(0 to 100 + 5, 1 to 100 + 1).map { (castable, expected) ->
-            // 型の変換に失敗すれば、55・66 を捨てて、5 と参照を運ぶ
-            wat(
-                "結果つき block + br_on_cast_fail $castable", listOf(castable), expected,
-                """
-                i32.const 100 i32.const 5
-                (block %b (param i32) (result i32 anyref) local.set %y i32.const 55 i32.const 66 local.get %y
-                  (select (result anyref) (ref.i31 (i32.const 3)) (ref.null any) (local.get 0))
-                  br_on_cast_fail %b anyref (ref i31)
-                  drop drop drop drop i32.const 1 ref.null any)
-                drop i32.add
-                """,
-            )
-        }
+        )
     }
 }

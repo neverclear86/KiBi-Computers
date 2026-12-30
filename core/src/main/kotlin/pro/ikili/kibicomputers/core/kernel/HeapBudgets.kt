@@ -28,15 +28,12 @@ public class HeapBudgets internal constructor(
     /** 使われている間のプログラムが持ち続けるヒープの上限（#1164・#1267） */
     public val retainedCodeBytes: Long = maxHeapBytes / 8
 
-    /** 数え直しの途中の状態が持つヒープの上限（#1095） */
-    public val gcRecountBytes: Long = maxHeapBytes / 8
-
     /** 読み込みの parse が同時に使うヒープの上限（スレッドの数 × 1 件の上限。#1110） */
     public val parseBytes: Long = compilerThreads * ModuleLimits.DEFAULT_MAX_PARSE_HEAP_BYTES
 
     /** 全部の枠の合計。書き込み待ちの写しの上限 [savePendingBytes] は保存の設定で、動いている間も変わるので、受け取る */
     public fun totalBytes(savePendingBytes: Long): Long =
-        listOf(guestRamBytes, programCacheBytes, pendingLoadBytes, retainedCodeBytes, gcRecountBytes, parseBytes, savePendingBytes)
+        listOf(guestRamBytes, programCacheBytes, pendingLoadBytes, retainedCodeBytes, parseBytes, savePendingBytes)
             .fold(0L) { sum, n -> if (n > Long.MAX_VALUE - sum) Long.MAX_VALUE else sum + n }
 
     /** 全部の枠が同時に埋まると、最大ヒープを超えるか */
@@ -46,7 +43,7 @@ public class HeapBudgets internal constructor(
     public fun summary(savePendingBytes: Long): String {
         val total = totalBytes(savePendingBytes)
         val parts = "computer RAM ${mib(guestRamBytes)}, programs in use ${mib(retainedCodeBytes)}, programs waiting to load ${mib(pendingLoadBytes)}, " +
-            "GC recount ${mib(gcRecountBytes)}, program parsing ${mib(parseBytes)}, program cache ${mib(programCacheBytes)}, " +
+            "program parsing ${mib(parseBytes)}, program cache ${mib(programCacheBytes)}, " +
             "saves waiting to be written ${mib(savePendingBytes)} (at startup)"
         val line = "Heap limits: ${mib(total)} MiB in total of ${mib(maxHeapBytes)} MiB max heap [MiB: $parts]"
         if (!exceedsHeap(savePendingBytes)) return line

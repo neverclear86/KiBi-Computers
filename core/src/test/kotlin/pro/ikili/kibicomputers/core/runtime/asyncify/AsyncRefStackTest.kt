@@ -72,12 +72,11 @@ class AsyncRefStackTest {
         // 値と参照の数が size に入る（巻き戻しの費用と空かどうか）
         assertEquals(3, s.size)
         assertEquals(2, s.heldRefs)
-        assertEquals(listOf<Any?>("a", "b"), s.refRoots().toList())
         // 保存の写しは、参照そのものを写さず（オブジェクトを生かさない）、数だけを写す
         val copy = s.copyForSnapshot()
         assertEquals(2, copy.heldRefs)
         assertEquals(3, copy.size)
-        assertTrue(copy.refRoots().all { it == null })
+        assertThrows<IllegalStateException> { copy.popRef() }
         // 後入れ先出し
         assertEquals("b", s.popRef())
         assertEquals(1, s.heldRefs)
@@ -85,7 +84,6 @@ class AsyncRefStackTest {
         s.clear()
         assertTrue(s.isEmpty)
         assertEquals(0, s.heldRefs)
-        assertEquals(0, s.refRoots().size)
         assertThrows<IllegalStateException> { s.popRef() }
 
         // 上限（値とは別に数える）
@@ -98,7 +96,7 @@ class AsyncRefStackTest {
     }
 
     @Test
-    fun `コンポーネントの退避先を渡されなかったときの内部のスタックも、参照を後入れ先出しで積み、根にする`() {
+    fun `コンポーネントの退避先を渡されなかったときの内部のスタックも、参照を後入れ先出しで積む`() {
         val cls = Class.forName("pro.ikili.kibicomputers.core.runtime.component.link.LinkedComponent\$LocalStack")
         val ctor = cls.getDeclaredConstructor().apply { isAccessible = true }
         val stack = ctor.newInstance() as WasmAsyncStack
@@ -106,10 +104,8 @@ class AsyncRefStackTest {
         val b = Any()
         stack.pushRef(a)
         stack.pushRef(b)
-        assertEquals(2, stack.refRoots().size)
         assertSame(b, stack.popRef())
         assertSame(a, stack.popRef())
-        assertEquals(0, stack.refRoots().size)
         stack.push(7)
         assertEquals(7L, stack.pop())
     }

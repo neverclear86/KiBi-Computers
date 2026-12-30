@@ -25,7 +25,7 @@ import pro.ikili.kibicomputers.engine.endive.wasm.Parser
 import java.io.ByteArrayOutputStream
 
 /**
- * グローバル・要素セグメントの初期値の式（定数式）の `v128.const` と GC の提案の命令を、燃料の計測コードの挿入（`FuelInjector`）と
+ * グローバル・要素セグメントの初期値の式（定数式）の `v128.const` を、燃料の計測コードの挿入（`FuelInjector`）と
  * 待機点への変換（[Asyncify]）がそのまま写すこと（#851）。止まりうる関数の中の v128 は、今までどおり断る（ADR 0316）
  */
 class ConstExprInstrumentationTest {
@@ -344,20 +344,11 @@ class ConstExprInstrumentationTest {
     private val lanes16 = ByteArray(16) { (it + 1).toByte() }
 
     @Test
-    fun `定数式の写しは、v128_constとGCの提案の命令を、バイト列のまま写す`() {
+    fun `定数式の写しは、v128_constを、バイト列のまま写す`() {
         val cases = mapOf(
             "v128.const" to b(0xFD, 0x0C) + lanes16 + b(0x0B),
             "v128.const（正規でない LEB のサブの opcode）" to b(0xFD, 0x8C, 0x00) + lanes16 + b(0x0B),
-            "struct.new" to b(0xFB, 0x00, 0x03, 0x41, 0x01, 0x0B),
-            "struct.new_default" to b(0xFB, 0x01, 0x03, 0x0B),
-            "array.new" to b(0xFB, 0x06, 0x02, 0x41, 0x01, 0x41, 0x03, 0x0B),
-            "array.new_default" to b(0xFB, 0x07, 0x02, 0x41, 0x02, 0x0B),
-            "array.new_fixed" to b(0xFB, 0x08, 0x02, 0x03, 0x41, 0x01, 0x41, 0x02, 0x41, 0x03, 0x0B),
-            "any.convert_extern" to b(0xFB, 0x1A, 0x0B),
-            "extern.convert_any" to b(0xFB, 0x1B, 0x0B),
-            "ref.i31" to b(0xFB, 0x1C, 0x0B),
-            "型の番号が 2 バイトの LEB" to b(0xFB, 0x00, 0x80, 0x01, 0x0B),
-            "続けて書いた命令" to b(0xFD, 0x0C) + lanes16 + b(0xFB, 0x1C, 0x41, 0x05, 0xFB, 0x1C, 0x0B),
+            "続けて書いた命令" to b(0xFD, 0x0C) + lanes16 + b(0x41, 0x05, 0x0B),
         )
         for ((name, bytes) in cases) {
             assertArrayEquals(bytes, asyncifyCopy(bytes), "Asyncify: $name")
@@ -380,10 +371,8 @@ class ConstExprInstrumentationTest {
         assertRejected("0xFD 13", b(0xFD, 0x0D) + lanes16 + b(0x0B), "定数式の命令 0xFD 13 は定数式に使えない")
         // v128.const の即値が 16 バイトに足りない（終わりがちょうど 15 バイト後）
         assertRejected("即値が足りない", b(0xFD, 0x0C) + lanes16.copyOf(15), "セクションの終わりを超えて読んだ")
-        // 0xFB のサブの opcode が定数式のもの以外（struct.get）
-        assertRejected("0xFB 2", b(0xFB, 0x02, 0x00, 0x00, 0x0B), "定数式の命令 0xFB 2 は定数式に使えない")
-        // 0xFB 9（array.new_data）も、この写しは受け付けない（定数式の命令ではない）
-        assertRejected("0xFB 9", b(0xFB, 0x09, 0x00, 0x00, 0x0B), "定数式の命令 0xFB 9 は定数式に使えない")
+        // GC の命令（0xFB。ref.i31）は定数式に使えない（#1305）
+        assertRejected("0xFB", b(0xFB, 0x1C, 0x0B), "定数式の命令 0xFB は定数式に使えない")
         // 最後の else（nop・unreachable・i32.add でない算術など）
         assertRejected("0x01", b(0x01, 0x0B), "定数式の命令 0x01 は定数式に使えない")
         assertRejected("0x00", b(0x00, 0x0B), "定数式の命令 0x00 は定数式に使えない")
@@ -442,156 +431,19 @@ class ConstExprInstrumentationTest {
         )
     }
 
-    /** GC の提案の定数式の命令（0xFB の 8 つ）を、グローバルと要素セグメントの初期値に持つモジュール */
-    private val gcWat = """
-        (module
-          (type ${'$'}s (struct (field i32)))
-          (type ${'$'}a (array i32))
-          (global ${'$'}i (ref i31) (ref.i31 (i32.const 5)))
-          (global ${'$'}st (ref ${'$'}s) (struct.new ${'$'}s (i32.const 1)))
-          (global ${'$'}sd (ref ${'$'}s) (struct.new_default ${'$'}s))
-          (global ${'$'}ar (ref ${'$'}a) (array.new ${'$'}a (i32.const 1) (i32.const 3)))
-          (global ${'$'}ad (ref ${'$'}a) (array.new_default ${'$'}a (i32.const 2)))
-          (global ${'$'}af (ref ${'$'}a) (array.new_fixed ${'$'}a 2 (i32.const 1) (i32.const 2)))
-          (global ${'$'}ex externref (extern.convert_any (ref.null any)))
-          (global ${'$'}an anyref (any.convert_extern (ref.null extern)))
-          (elem ${'$'}e i31ref (item (ref.i31 (i32.const 9))))
-          (func (export "f") (result i32)
-            (i32.add (i31.get_s (global.get ${'$'}i)) (array.len (global.get ${'$'}af)))))
-    """.trimIndent()
-
-    /** 型の定義（struct・array）を持たない GC の定数式（`ref.i31`・`any.convert_extern`・`extern.convert_any`）のモジュール */
-    private val gcLiteWat = """
-        (module
-          (global ${'$'}i (ref i31) (ref.i31 (i32.const 5)))
-          (global ${'$'}ex externref (extern.convert_any (ref.null any)))
-          (global ${'$'}an anyref (any.convert_extern (ref.null extern)))
-          (elem ${'$'}e i31ref (item (ref.i31 (i32.const 9))))
-          (func (export "f") (result i32) (i31.get_s (global.get ${'$'}i))))
-    """.trimIndent()
-
-    /** グローバルのセクションの中身（数の 1 バイトの後） */
-    private fun globals(bytes: ByteArray): ByteArray = section(bytes, 6).let { (gs, ge) -> bytes.copyOfRange(gs + 1, ge) }
-
-    @Test
-    fun `燃料の計測コードの挿入は、GCの提案の定数式の命令もそのまま写す`() {
-        val bytes = WitTool.wat(gcWat)
-        for (shared in listOf(false, true)) {
-            val out = FuelInjector.inject(bytes, sharedGlobal = shared).bytes
-            assertNull(WitTool.validate(out), "shared=$shared")
-            assertTrue(contains(out, globals(bytes)), "shared=$shared")
-        }
-    }
-
-    /**
-     * 止まりうる関数（`run`）と、型を持たない参照（anyref・externref・i31ref）のグローバル・要素セグメントを、GC の提案の定数式で初期化するモジュール。
-     * `(ref i31)` のような型付きの参照型のグローバルは持たない（持つものは下のテスト。#1059 の前は、止まりうる関数があると変換が断っていた）
-     */
-    private val gcSuspendWat = """
-        (module
-          (import "w" "wait" (func ${'$'}wait (result i32)))
-          (global ${'$'}i i31ref (ref.i31 (i32.const 5)))
-          (global ${'$'}ex externref (extern.convert_any (ref.null any)))
-          (global ${'$'}an anyref (any.convert_extern (ref.null extern)))
-          (elem ${'$'}e i31ref (item (ref.i31 (i32.const 9))))
-          (func (export "lanes") (result i32) (i31.get_s (global.get ${'$'}i)))
-          (func (export "run") (result i32)
-            (i32.add (i32.add (call ${'$'}wait) (call ${'$'}wait)) (i32.const 7))))
-    """.trimIndent()
-
-    @Test
-    fun `待機点への変換は、止まりうる関数がなくても、GCの提案の定数式の命令もそのまま写す`() {
-        // struct・array の型の定義を持つもの（gcWat）も、止まりうる関数がなければ断らない（#891）
-        for (wat in listOf(gcLiteWat, gcWat)) {
-            val bytes = WitTool.wat(wat)
-            val transformed = Asyncify.transform(bytes, emptySet()).bytes
-            assertNull(WitTool.validate(transformed))
-            assertTrue(contains(transformed, globals(bytes)))
-            val metered = Instrumentation.apply(bytes, setOf("w.wait"))
-            assertNull(WitTool.validate(metered))
-            assertTrue(contains(metered, globals(bytes)))
-        }
-    }
-
-    @Test
-    fun `struct・arrayの型を持ち止まりうる関数がないモジュールは、計測あり・変換ありで読み込めて、コンパイルありで動く`() {
-        val bytes = WitTool.wat(gcWat)
-        // exec の経路（挿入 → 変換。待つ import は使っていない）
-        val p = Program.loadMetered(runtime, bytes, null, setOf("w.wait"))
-        assertTrue(p.module.isAsyncified)
-        assertTrue(p.module.isFuelMetered)
-        // ref.i31 の 5 + array.new_fixed の長さ 2
-        p.module.instantiate(WasmInstanceConfig.builder().fuel(1L shl 40, null).asyncStack(SaveStack()).build()).use {
-            assertEquals(7L, it.call("f").single())
-        }
-        // 計測も変換もしない、製品の EndiveRuntime（コンパイルあり）の読み込み（simdFunctions が struct・array の型で落ちない）
-        runtime.load(bytes).instantiate(WasmInstanceConfig.builder().build()).use { assertEquals(7L, it.call("f").single()) }
-        // 同じ入力からは同じバイト列
-        assertArrayEquals(Instrumentation.apply(bytes, setOf("w.wait")), Instrumentation.apply(bytes.copyOf(), setOf("w.wait")))
-    }
-
-    /**
-     * 止まりうる関数（`run`）と、struct・array の型、型を持たない参照（structref・anyref・arrayref・eqref）のグローバル・要素セグメントを
-     * `struct.new` などで初期化するモジュール。`lanes` は `ref.i31` の 5、struct のフィールドの 1、array の長さ 2、`struct.new_default` の 0 を足す
-     */
-    private val gcObjectSuspendWat = """
-        (module
-          (type ${'$'}s (struct (field i32)))
-          (type ${'$'}a (array i32))
-          (import "w" "wait" (func ${'$'}wait (result i32)))
-          (global ${'$'}i i31ref (ref.i31 (i32.const 5)))
-          (global ${'$'}st structref (struct.new ${'$'}s (i32.const 1)))
-          (global ${'$'}sd anyref (struct.new_default ${'$'}s))
-          (global ${'$'}ar arrayref (array.new_fixed ${'$'}a 2 (i32.const 1) (i32.const 2)))
-          (global ${'$'}an eqref (array.new ${'$'}a (i32.const 1) (i32.const 3)))
-          (elem ${'$'}e structref (item (struct.new ${'$'}s (i32.const 9))))
-          (func (export "lanes") (result i32)
-            (i32.add
-              (i32.add (i31.get_s (global.get ${'$'}i)) (struct.get ${'$'}s 0 (ref.cast (ref ${'$'}s) (global.get ${'$'}st))))
-              (i32.add (array.len (global.get ${'$'}ar)) (struct.get ${'$'}s 0 (ref.cast (ref ${'$'}s) (global.get ${'$'}sd))))))
-          (func (export "run") (result i32)
-            (i32.add (i32.add (call ${'$'}wait) (call ${'$'}wait)) (i32.const 7))))
-    """.trimIndent()
-
-    @Test
-    fun `止まりうる関数があっても、struct_newなどの定数式と型を持たない参照のグローバルはそのまま写し、巻き戻しと巻き直しで正しく動く`() {
-        val bytes = WitTool.wat(gcObjectSuspendWat)
-        val interpreter = EndiveRuntime(compile = false)
-        val r = Asyncify.transform(bytes, setOf("w.wait"))
-        assertEquals(1, r.instrumented)
-        assertNull(WitTool.validate(r.bytes))
-        assertTrue(contains(r.bytes, globals(bytes)))
-        assertEquals(10L to 8L, drive(runtime.load(r.bytes)), "コンパイルあり")
-        assertEquals(10L to 8L, drive(interpreter.load(r.bytes)), "インタプリタだけ")
-        // 計測あり（挿入 → 変換）
-        val applied = Instrumentation.apply(bytes, setOf("w.wait"))
-        assertNull(WitTool.validate(applied))
-        assertTrue(contains(applied, globals(bytes)))
-        assertEquals(10L to 8L, drive(runtime.load(applied)), "計測あり・コンパイルあり")
-        assertEquals(10L to 8L, drive(interpreter.load(applied)), "計測あり・インタプリタだけ")
-        // 共有の燃料の形（コンポーネントの core モジュール）
-        val shared = Asyncify.transform(FuelInjector.inject(bytes, sharedGlobal = true).bytes, setOf("w.wait")).bytes
-        assertNull(WitTool.validate(shared))
-        assertEquals(10L to 8L, drive(runtime.load(shared), sharedFuel = true))
-        // 変換しないものと同じ答え
-        assertEquals(10L to 8L, plain(runtime.load(bytes)))
-        // 同じ入力からは同じバイト列
-        assertArrayEquals(applied, Instrumentation.apply(bytes.copyOf(), setOf("w.wait")))
-    }
-
     @Test
     fun `recグループの後ろの番号の関数の型を、止まりうる関数が使っても変換できる`() {
-        // 型の番号: $s = 0、$f = 1、$w = 2（rec グループの数は 2、平らにした型の数は 3）
+        // 型の番号: $u = 0、$f = 1、$w = 2（rec グループの数は 2、平らにした型の数は 3）
         val bytes = WitTool.wat(
             """
             (module
-              (rec (type ${'$'}s (struct (field i32))) (type ${'$'}f (func (result i32))))
+              (rec (type ${'$'}u (func (param i64))) (type ${'$'}f (func (result i32))))
               (type ${'$'}w (func (result i32)))
               (import "w" "wait" (func ${'$'}wait (type ${'$'}w)))
               (table 1 funcref)
               (elem (i32.const 0) func ${'$'}g)
               (func ${'$'}g (type ${'$'}f) (call ${'$'}wait))
-              (func (export "lanes") (result i32) (struct.get ${'$'}s 0 (struct.new ${'$'}s (i32.const 3))))
+              (func (export "lanes") (result i32) (i32.const 3))
               (func (export "run") (result i32)
                 (i32.add (i32.add (call_indirect (type ${'$'}f) (i32.const 0)) (call ${'$'}wait)) (i32.const 7))))
             """.trimIndent(),
@@ -605,353 +457,6 @@ class ConstExprInstrumentationTest {
         val applied = Instrumentation.apply(bytes, setOf("w.wait"))
         assertNull(WitTool.validate(applied))
         assertEquals(10L to 3L, drive(runtime.load(applied)))
-    }
-
-    @Test
-    fun `止まりうる関数があって、struct・arrayの型と型付きの参照型のグローバルを持っても変換し、巻き戻しと巻き直しで正しく動く`() {
-        // #1059 の前は型付きの参照型を追えずに断っていた
-        val typed = gcObjectSuspendWat.replace("(global ${'$'}st structref", "(global ${'$'}st (ref ${'$'}s)")
-        check(typed != gcObjectSuspendWat)
-        val bytes = WitTool.wat(typed)
-        val r = Asyncify.transform(bytes, setOf("w.wait"))
-        assertEquals(1, r.instrumented)
-        assertNull(WitTool.validate(r.bytes))
-        assertEquals(10L to 8L, drive(runtime.load(r.bytes)))
-        assertEquals(10L to 8L, drive(EndiveRuntime(compile = false).load(r.bytes)))
-        val applied = Instrumentation.apply(bytes, setOf("w.wait"))
-        assertNull(WitTool.validate(applied))
-        assertEquals(10L to 8L, drive(runtime.load(applied)))
-        // 止まりうる関数がなくても写せる（#384）
-        assertNull(WitTool.validate(Asyncify.transform(bytes, emptySet()).bytes))
-    }
-
-    @Test
-    fun `製品のEndiveRuntimeで、struct・arrayの命令を動かせる`() {
-        val bytes = WitTool.wat(
-            """
-            (module
-              (type ${'$'}s (struct (field (mut i32)) (field i64)))
-              (type ${'$'}a (array (mut i32)))
-              (func (export "f") (result i32)
-                (local ${'$'}x (ref null ${'$'}s))
-                (local ${'$'}y (ref null ${'$'}a))
-                (local.set ${'$'}x (struct.new ${'$'}s (i32.const 4) (i64.const 6)))
-                (struct.set ${'$'}s 0 (local.get ${'$'}x) (i32.add (struct.get ${'$'}s 0 (local.get ${'$'}x)) (i32.const 1)))
-                (local.set ${'$'}y (array.new ${'$'}a (i32.const 2) (i32.const 3)))
-                (array.set ${'$'}a (local.get ${'$'}y) (i32.const 1) (i32.const 10))
-                (i32.add
-                  (i32.add (struct.get ${'$'}s 0 (local.get ${'$'}x)) (i32.wrap_i64 (struct.get ${'$'}s 1 (local.get ${'$'}x))))
-                  (i32.add (array.get ${'$'}a (local.get ${'$'}y) (i32.const 1)) (array.len (local.get ${'$'}y))))))
-            """.trimIndent(),
-        )
-        assertTrue(EndiveRuntime.simdFunctions(Parser.parse(bytes))!!.isEmpty())
-        // 5 + 6 + 10 + 3
-        for (rt in listOf(runtime, EndiveRuntime(compile = false))) {
-            rt.load(bytes).instantiate(WasmInstanceConfig.builder().build()).use { assertEquals(24L, it.call("f").single()) }
-        }
-    }
-
-    @Test
-    fun `v128のフィールド・要素を持つstruct・arrayの型があると、モジュール全体をインタプリタで動かす`() {
-        val struct = WitTool.wat(
-            """
-            (module
-              (type ${'$'}s (struct (field v128) (field i32)))
-              (func (export "f") (result i32)
-                (i32x4.extract_lane 2 (struct.get ${'$'}s 0 (struct.new ${'$'}s (v128.const i32x4 1 2 3 4) (i32.const 0))))))
-            """.trimIndent(),
-        )
-        val array = WitTool.wat(
-            """
-            (module
-              (type ${'$'}a (array (mut v128)))
-              (func (export "f") (result i32)
-                (i32x4.extract_lane 2 (array.get ${'$'}a (array.new ${'$'}a (v128.const i32x4 1 2 3 4) (i32.const 1)) (i32.const 0)))))
-            """.trimIndent(),
-        )
-        for (bytes in listOf(struct, array)) {
-            assertNull(EndiveRuntime.simdFunctions(Parser.parse(bytes)))
-            runtime.load(bytes).instantiate(WasmInstanceConfig.builder().build()).use { assertEquals(3L, it.call("f").single()) }
-        }
-        // v128 のない struct・array の型は、コンパイルの対象から外さない
-        assertTrue(EndiveRuntime.simdFunctions(Parser.parse(WitTool.wat(gcWat)))!!.isEmpty())
-    }
-
-    @Test
-    fun `止まりうる関数があっても、型を持たない参照のグローバルのGCの定数式はそのまま写し、巻き戻しと巻き直しで正しく動く`() {
-        val bytes = WitTool.wat(gcSuspendWat)
-        val r = Asyncify.transform(bytes, setOf("w.wait"))
-        assertEquals(1, r.instrumented)
-        assertNull(WitTool.validate(r.bytes))
-        assertTrue(contains(r.bytes, globals(bytes)))
-        assertEquals(10L to 5L, drive(runtime.load(r.bytes)))
-        // 計測あり（挿入 → 変換）
-        val applied = Instrumentation.apply(bytes, setOf("w.wait"))
-        assertNull(WitTool.validate(applied))
-        assertEquals(10L to 5L, drive(runtime.load(applied)))
-    }
-
-    @Test
-    fun `止まりうる関数があって型付きの参照型（ref i31）のグローバルを持っても変換し、巻き戻しと巻き直しで正しく動く`() {
-        val bytes = WitTool.wat(gcSuspendWat.replace("(global \$i i31ref", "(global \$i (ref i31)"))
-        val r = Asyncify.transform(bytes, setOf("w.wait"))
-        assertNull(WitTool.validate(r.bytes))
-        assertEquals(10L to 5L, drive(runtime.load(r.bytes)))
-        // 止まりうる関数がなければ、そのまま写す（#384）
-        assertNull(WitTool.validate(Asyncify.transform(bytes, emptySet()).bytes))
-    }
-
-    // ---- 止まりうる関数の本体の GC の命令（#891） ----
-
-    /** `run` は止まりうる（`w.wait` を呼ぶ）。[body] は `run` の本体（結果は i32）。`lanes` は 0 */
-    private fun gcSuspendModule(body: String): ByteArray = WitTool.wat(
-        """
-        (module
-          (type ${'$'}s (struct (field i32)))
-          (type ${'$'}a (array i32))
-          (import "w" "wait" (func ${'$'}wait (result i32)))
-          (func ${'$'}use (param structref i32) (result i32) (i32.add (local.get 1) (ref.is_null (local.get 0))))
-          (func (export "lanes") (result i32) (i32.const 0))
-          (func (export "run") (result i32) $body))
-        """.trimIndent(),
-    )
-
-    @Test
-    fun `止まりうる関数の、待ち点を含むブロックの直下のGCの命令も変換し、巻き戻しと巻き直しで正しく動く`() {
-        // #1059 の前は、対応していない命令として断っていた。drive は 2 回巻き戻すので、後ろに待ち点をもう 1 つ（2 を返す）置く
-        for ((inner, expected) in listOf(
-            // 待ち点の後
-            "(drop (call \$wait)) (struct.get \$s 0 (struct.new \$s (i32.const 1)))" to 3L,
-            // 待ち点の前
-            "(drop (struct.new \$s (i32.const 1))) (call \$wait)" to 3L,
-            // array の命令、待ち点を含む if の then の直下
-            "(if (result i32) (i32.const 1) (then (drop (call \$wait)) (array.len (array.new_default \$a (i32.const 2)))) (else (i32.const 0)))" to 4L,
-            // 待ち点をまたいで、null を許さない struct をオペランドスタックに持つ
-            "(struct.get \$s 0 (block (result (ref \$s)) (struct.new \$s (i32.const 4)) (drop (call \$wait))))" to 6L,
-        )) {
-            val body = "(i32.add (block (result i32) $inner) (call \$wait))"
-            val bytes = gcSuspendModule(body)
-            val r = Asyncify.transform(bytes, setOf("w.wait"))
-            assertEquals(1, r.instrumented, body)
-            assertNull(WitTool.validate(r.bytes), body)
-            assertEquals(expected to 0L, drive(runtime.load(r.bytes)), body)
-            assertEquals(expected to 0L, drive(EndiveRuntime(compile = false).load(r.bytes)), body)
-            val applied = Instrumentation.apply(bytes, setOf("w.wait"))
-            assertNull(WitTool.validate(applied), body)
-            assertEquals(expected to 0L, drive(runtime.load(applied)), body)
-            assertEquals(expected to 0L, plain(runtime.load(bytes)), body)
-        }
-    }
-
-    @Test
-    fun `止まりうる関数の、待ち点を含まない入れ子のブロックの中のGCの命令は、そのまま写して巻き戻しと巻き直しで正しく動く`() {
-        val bytes = gcSuspendModule(
-            """
-            (i32.add
-              (i32.add
-                (i32.add (call ${'$'}wait) (block (result i32) (struct.get ${'$'}s 0 (struct.new ${'$'}s (i32.const 3)))))
-                (call ${'$'}wait))
-              (block (result i32) (array.len (array.new ${'$'}a (i32.const 0) (i32.const 4)))))
-            """.trimIndent(),
-        )
-        // 1 + 3 + 2 + 4
-        val r = Asyncify.transform(bytes, setOf("w.wait"))
-        assertEquals(1, r.instrumented)
-        assertNull(WitTool.validate(r.bytes))
-        assertEquals(10L to 0L, drive(runtime.load(r.bytes)), "コンパイルあり")
-        assertEquals(10L to 0L, drive(EndiveRuntime(compile = false).load(r.bytes)), "インタプリタだけ")
-        val applied = Instrumentation.apply(bytes, setOf("w.wait"))
-        assertNull(WitTool.validate(applied))
-        assertEquals(10L to 0L, drive(runtime.load(applied)), "計測あり")
-        assertEquals(10L to 0L, plain(runtime.load(bytes)))
-    }
-
-    @Test
-    fun `structrefのローカルが待ち点をまたぐとき、nullでもnullでなくても巻き戻して巻き直せる`() {
-        fun module(init: String) = gcSuspendModule(
-            """
-            (local ${'$'}x structref)
-            (local.set ${'$'}x $init)
-            (i32.add (i32.add (call ${'$'}wait) (call ${'$'}wait)) (ref.is_null (local.get ${'$'}x)))
-            """.trimIndent(),
-        )
-        // null: 1 + 2 + 1。null でない: 参照の並びに退避して戻す（#1059）。1 + 2 + 0
-        for ((init, expected) in listOf(
-            "(block (result structref) (ref.null struct))" to 4L,
-            "(block (result structref) (struct.new ${'$'}s (i32.const 1)))" to 3L,
-        )) {
-            val r = Asyncify.transform(module(init), setOf("w.wait"))
-            assertNull(WitTool.validate(r.bytes))
-            assertEquals(expected to 0L, drive(runtime.load(r.bytes)), init)
-            assertEquals(expected to 0L, drive(EndiveRuntime(compile = false).load(r.bytes)), init)
-        }
-    }
-
-    @Test
-    fun `structrefの値がオペランドスタックに載ったまま待つときも、nullでもnullでなくても巻き直せる`() {
-        fun module(value: String) = gcSuspendModule("(i32.add (call ${'$'}use $value (call ${'$'}wait)) (call ${'$'}wait))")
-        // use(null, 1) = 1 + 1、+ 2。use(struct, 1) = 1、+ 2
-        for ((value, expected) in listOf(
-            "(block (result structref) (ref.null struct))" to 4L,
-            "(block (result structref) (struct.new ${'$'}s (i32.const 1)))" to 3L,
-        )) {
-            val r = Asyncify.transform(module(value), setOf("w.wait"))
-            assertNull(WitTool.validate(r.bytes))
-            assertEquals(expected to 0L, drive(runtime.load(r.bytes)), value)
-            assertEquals(expected to 0L, drive(EndiveRuntime(compile = false).load(r.bytes)), value)
-        }
-    }
-
-    @Test
-    fun `ref_nullの型の番号（struct・arrayの型）の値が待ち点をまたいでも、正しいモジュールに変換して巻き直せる`() {
-        // 型の番号の ref.null $s は、型の番号つきの参照型（(ref null $s)）の一時ローカルに置く（#1059）。use(null, 1) = 2、+ 2
-        val crossing = gcSuspendModule("(i32.add (call ${'$'}use (ref.null ${'$'}s) (call ${'$'}wait)) (call ${'$'}wait))")
-        val c = Asyncify.transform(crossing, setOf("w.wait"))
-        assertNull(WitTool.validate(c.bytes))
-        assertEquals(4L to 0L, drive(runtime.load(c.bytes)))
-        val applied = Instrumentation.apply(crossing, setOf("w.wait"))
-        assertNull(WitTool.validate(applied))
-        assertEquals(4L to 0L, drive(runtime.load(applied)))
-        // 待ち点をまたがなければ（すぐ捨てる・待ち点の前に使い切る）、そのまま写して動く
-        val dropped = gcSuspendModule("(drop (ref.null ${'$'}s)) (i32.add (call ${'$'}wait) (call ${'$'}wait))")
-        val r = Asyncify.transform(dropped, setOf("w.wait"))
-        assertNull(WitTool.validate(r.bytes))
-        assertEquals(3L to 0L, drive(runtime.load(r.bytes)))
-        val used = gcSuspendModule("(i32.add (call ${'$'}use (ref.null ${'$'}s) (i32.const 5)) (i32.add (call ${'$'}wait) (call ${'$'}wait)))")
-        val u = Asyncify.transform(used, setOf("w.wait"))
-        assertNull(WitTool.validate(u.bytes))
-        // use(null, 5) = 6、+ 1 + 2
-        assertEquals(9L to 0L, drive(runtime.load(u.bytes)))
-    }
-
-    @Test
-    fun `型付きのselectの型の番号・nullを許さない参照の値が待ち点をまたいでも、正しいモジュールに変換する`() {
-        val made = "(ref.as_non_null (block (result structref) (struct.new \$s (i32.const 1))))"
-        // (ref $s) は ref.as_non_null (ref.null $s) で作る（実行すると null でトラップするので、変換の結果の検証だけにする）
-        val nonNullS = "(ref.as_non_null (ref.null \$s))"
-        for ((value, expected) in listOf(
-            // use(null, 1) + 2
-            "(select (result (ref null \$s)) (ref.null \$s) (ref.null \$s) (i32.const 0))" to 4L,
-            "(select (result (ref \$s)) $nonNullS $nonNullS (i32.const 0))" to null,
-            // use(struct, 1) + 2
-            "(select (result (ref struct)) $made $made (i32.const 0))" to 3L,
-            "(struct.new \$s (i32.const 1))" to 3L,
-        )) {
-            val crossing = gcSuspendModule("(i32.add (call \$use $value (call \$wait)) (call \$wait))")
-            val c = Asyncify.transform(crossing, setOf("w.wait"))
-            assertNull(WitTool.validate(c.bytes), value)
-            val applied = Instrumentation.apply(crossing, setOf("w.wait"))
-            assertNull(WitTool.validate(applied), value)
-            if (expected != null) {
-                assertEquals(expected to 0L, drive(runtime.load(c.bytes)), value)
-                assertEquals(expected to 0L, drive(EndiveRuntime(compile = false).load(c.bytes)), value)
-                assertEquals(expected to 0L, drive(runtime.load(applied)), value)
-            }
-        }
-        // 抽象ヒープ型の (ref null struct) は structref と同じ型にして、待ち点をまたいで巻き直せる。use(null, 1) = 2、+ 2
-        val abstract = gcSuspendModule(
-            "(i32.add (call \$use (select (result (ref null struct)) (ref.null struct) (ref.null struct) (i32.const 0)) (call \$wait)) (call \$wait))",
-        )
-        val r = Asyncify.transform(abstract, setOf("w.wait"))
-        assertNull(WitTool.validate(r.bytes))
-        assertEquals(4L to 0L, drive(runtime.load(r.bytes)))
-        assertEquals(4L to 0L, drive(EndiveRuntime(compile = false).load(r.bytes)))
-    }
-
-    /** struct・array の型を持つ core モジュールを中に持つコンポーネントは、検証で断られる（ADR 0757。#891 で読めるようになったのは p1 の core モジュールだけ） */
-    @Test
-    fun `struct・arrayの型を持つcoreモジュールを中に持つコンポーネントは、検証で断られる`() {
-        val component = WitTool.wat("(component (core module" + gcWat.removePrefix("(module").removeSuffix(")") + "))")
-        assertTrue(Program.isComponent(component))
-        val e = assertThrows<WasmLoadException> {
-            Program.loadExecutable(runtime, component, null, true, emptySet(), ComponentHost.NONE)
-        }
-        assertNull(Program.unsuspendableReason(e), "待機点への変換の断りではなく、検証の断りのはず: ${e.message}")
-        // 同じ core モジュールは、p1 としては読める
-        val p1 = Program.loadExecutable(runtime, WitTool.wat(gcWat), null, true, emptySet(), ComponentHost.NONE)
-        assertTrue(p1.module.isFuelMetered)
-    }
-
-    // ---- 保存（captureState） ----
-
-    @Test
-    fun `GCのオブジェクトを初期値に持つグローバル・要素セグメントは、不変でも保存の写しの対象として見つける`() {
-        fun found(wat: String) = EndiveRuntime.gcObjectInitializer(Parser.parse(WitTool.wat(wat)))
-        assertEquals("グローバル 1", found(gcWat))
-        assertEquals(
-            "グローバル 0",
-            found(
-                """
-                (module
-                  (type ${'$'}s (struct (field (mut i32))))
-                  (global ${'$'}g (ref ${'$'}s) (struct.new ${'$'}s (i32.const 1)))
-                  (func (export "f")))
-                """.trimIndent(),
-            ),
-        )
-        assertEquals(
-            "グローバル 0",
-            found(
-                """
-                (module
-                  (type ${'$'}a (array (mut i32)))
-                  (global ${'$'}g (ref ${'$'}a) (array.new_default ${'$'}a (i32.const 2)))
-                  (func (export "f")))
-                """.trimIndent(),
-            ),
-        )
-        assertEquals(
-            "要素セグメント 0",
-            found(
-                """
-                (module
-                  (type ${'$'}s (struct (field (mut i32))))
-                  (elem ${'$'}e (ref null ${'$'}s) (item (struct.new ${'$'}s (i32.const 1))))
-                  (func (export "f")))
-                """.trimIndent(),
-            ),
-        )
-        // オブジェクトを作らない GC の定数式（ref.i31 など）と、v128 のグローバルは数えない
-        assertNull(found(gcLiteWat))
-        assertNull(found(v128Wat))
-    }
-
-    @Test
-    fun `GCのオブジェクトを初期値に持つグローバル・要素セグメントがあると、実際のインスタンスのcaptureStateが断る`() {
-        // 製品の経路（コンパイルあり）と、インタプリタだけのランタイムの両方（#891）
-        for (rt in listOf(runtime, EndiveRuntime(compile = false))) assertGcCaptureRejected(rt)
-    }
-
-    private fun assertGcCaptureRejected(interpreter: EndiveRuntime) {
-        val global = """
-            (module
-              (memory (export "memory") 1)
-              (type ${'$'}s (struct (field (mut i32))))
-              (global ${'$'}g (ref ${'$'}s) (struct.new ${'$'}s (i32.const 1)))
-              (func (export "bump") (result i32)
-                (struct.set ${'$'}s 0 (global.get ${'$'}g) (i32.add (struct.get ${'$'}s 0 (global.get ${'$'}g)) (i32.const 1)))
-                (struct.get ${'$'}s 0 (global.get ${'$'}g))))
-        """.trimIndent()
-        interpreter.load(WitTool.wat(global)).instantiate(WasmInstanceConfig.builder().build()).use {
-            assertEquals(2L, it.call("bump").single())
-            val e = assertThrows<WasmStateException> { it.captureState() }
-            assertEquals("GC のオブジェクトを初期値に持つグローバル 0", e.message)
-        }
-        val element = """
-            (module
-              (type ${'$'}a (array (mut i32)))
-              (elem ${'$'}e (ref null ${'$'}a) (item (array.new_default ${'$'}a (i32.const 2))))
-              (func (export "f")))
-        """.trimIndent()
-        interpreter.load(WitTool.wat(element)).instantiate(WasmInstanceConfig.builder().build()).use {
-            val e = assertThrows<WasmStateException> { it.captureState() }
-            assertEquals("GC のオブジェクトを初期値に持つ要素セグメント 0", e.message)
-        }
-        // オブジェクトを作らない GC の定数式（ref.i31 など）だけなら断らない
-        interpreter.load(WitTool.wat(gcLiteWat)).instantiate(WasmInstanceConfig.builder().build()).use {
-            assertEquals(5L, it.call("f").single())
-            it.captureState()
-        }
     }
 
     @Test

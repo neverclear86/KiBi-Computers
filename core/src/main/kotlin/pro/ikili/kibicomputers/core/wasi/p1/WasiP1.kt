@@ -339,10 +339,10 @@ internal class WasiP1Driver(private val module: WasmModule) : SnapshotCapableDri
     override fun captureAbi(rt: ProcessRuntime, mode: StateCaptureMode): ByteArray? = capturePayload(rt, mode)?.encode()
 
     override fun captureBlocker(rt: ProcessRuntime): String? {
-        // 巻き戻しで GC のオブジェクトなどの参照を退避した（#1059）: 参照は保存できない（GC のオブジェクトは保存をまたがない。ADR 0082）。
-        // 可変の GC 参照のグローバルと同じく、保存の写しの中でこのプロセスを殺す。null の参照だけなら退避先は空で、今までどおり保存できる
+        // 巻き戻しで externref・exnref の参照を退避した（#1059・#1174）: 参照は保存できない（ADR 0082）。
+        // 可変の exnref のグローバルと同じく、保存の写しの中でこのプロセスを殺す。null の参照だけなら退避先は空で、今までどおり保存できる
         val held = rt.process.asyncStack?.heldRefs ?: 0
-        if (held > 0) return "待ち点をまたいで GC のオブジェクトなどの参照を $held 個持っている"
+        if (held > 0) return "待ち点をまたいで externref・exnref の参照を $held 個持っている"
         return rt.instances.firstOrNull()?.captureBlocker()
     }
 

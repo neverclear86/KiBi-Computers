@@ -18,36 +18,6 @@ internal class ModuleLimits(
     val maxBytes: Int = DEFAULT_MAX_BYTES,
     /** 型の数。rec グループの数と、rec グループの中の型を 1 つずつ数えた数の両方に当てる */
     val maxTypes: Int = 100_000,
-    /** struct の型 1 つのフィールドの数（仮の値。確定は #251。V8・Endive の `WasmLimits` と同じ値。#1009） */
-    val maxStructFields: Int = 10_000,
-    /**
-     * 全部の struct の型のフィールドの数の合計（仮の値。確定は #251。#1009）。型の検証・サブタイプの比較は型の大きさに比例するので、
-     * 型の数とは別に抑える
-     */
-    val maxTotalStructFields: Int = 1_000_000,
-    /** `array.new_fixed` 1 つの要素の数（即値。仮の値、確定は #251。V8・Endive の `WasmLimits` と同じ値。#1009） */
-    val maxArrayNewFixed: Int = 10_000,
-    /**
-     * ランタイムの検証の手間のうち、型の大きさ・即値に比例する分の上限（仮の値。確定は #251。#1009）。関数の本体と全部の定数式の、
-     * 具体的な struct の型を使う命令（`struct.new`・`struct.get`・`ref.null`・`ref.cast`、値の型が `(ref null? 具体的な型)` の型つき `select` と
-     * `block`・`loop`・`if`・`try_table` など。スタックの型を作り直す `ref.as_non_null` などは
-     * いちばん大きな struct の型）のフィールドの数と、`array.new_fixed` の要素の数の合計で数える（[ModulePrescan]）。
-     *
-     * Endive 1.2.0 の検証は、正しいモジュールで 1 単位あたり約 0.15 µs（読み込みで最大 4 回走るので、合わせて約 0.6 µs）、
-     * オペランドが足りない正しくないモジュールでは 1 回目で断るが、1 単位あたり約 1.3 µs と約 800 バイトのヒープを使う。
-     * 10^6 で、最悪でも約 1.3 秒（検証の時間の上限 [timeLimitNanos] の中）。手元では、10,000 フィールドの struct の `struct.new_default` を
-     * 100 個（ちょうど 10^6）並べたモジュールの燃料ありの読み込みが、全体で約 0.4 秒だった。正しくないモジュールのヒープは、
-     * Endive の検証が足りないオペランドのたびに例外を積むので 800 MB 近く使いえたが、構造の確認が Endive の検証を最初の失敗まで
-     * なぞって先に断る（#1037）ので、今は積ませない。
-     *
-     * #1071 で測り直すと、温まった JVM の正しいモジュールで、`struct.new` 系の 1 単位が約 66 ns、`ValType.resolve` の分（`struct.get`・`ref.cast` など）が
-     * 約 16 ns だった。実際の GC 言語のモジュール（Kotlin/Wasm の development・production・optimized の出力）は、どれもこの上限の 0.08 以下
-     * （ADR 0048 の「実物での計測（#1071）」）。
-     *
-     * 抑えるのは検証の手間だけで、検証の後のコンパイルに残る同じ形の手間（`drop`・`local.tee` など、ここで数えない命令）は
-     * [maxCompileWork] で抑える（#1079）
-     */
-    val maxGcValidationWork: Long = 1_000_000,
     /** 関数の型 1 つの引数の数（仮の値。確定は #251。V8・Endive の `WasmLimits` と同じ値。#1038） */
     val maxFunctionParams: Int = 1_000,
     /** 関数の型 1 つの戻り値の数（仮の値。確定は #251。V8・Endive の `WasmLimits` と同じ値。#1038） */
@@ -60,9 +30,8 @@ internal class ModuleLimits(
     /**
      * 具体的な型との比べ 1 回の手間の上界（[TypeCosts]。仮の値、確定は #251。#1038）。Endive 1.2.0 の `canonicallyEquivalent` は、同じ大きさの
      * rec グループどうしを構造で比べ、グループの外への参照は結果を覚えずに比べ直すので、型のセクションだけで指数の手間にできる。
-     * 検証のほか、実行時の `ref.test`・`ref.cast`・`call_indirect` の 1 回もこれで抑える。フィールドが上限（[maxStructFields]）の struct を
-     * 1 つずつの rec グループに置いた正しい形（比べ 1 回が約 10^4）を通すよう、その 10 倍にした。
-     * 1 回の手間 × 実行の回数は燃料（`TypeComparePlan`。比べる命令の重みに足す）で、× 命令の数はコンパイルの見積もり（[CompileWork]）で数える（#1114）。
+     * 検証のほか、実行時の `call_indirect` の 1 回もこれで抑える。
+     * 1 回の手間 × 実行の回数は燃料（`CallIndirectFuel`。比べる命令の重みに足す）で、× 命令の数はコンパイルの見積もり（[CompileWork]）で数える（#1114）。
      * どちらもこの値は読まない（燃料はバイト列だけで決まるよう、同じ値の定数 `FuelCosts.TYPE_COMPARE_MAX_STEPS` で止める）
      */
     val maxTypeComparisonWork: Long = 100_000,
@@ -77,7 +46,7 @@ internal class ModuleLimits(
      * ごとに、値の重み（値 1 つで 1、期待する型が具体的な型なら比べの重み [TypeCosts.compareUnits] を足す）の合計のうち
      * [signatureValidationSlack] を超えた分を足し上げる。
      *
-     * 1 単位は値 1 つの確かめで、[maxGcValidationWork] と同じく、オペランドが足りない正しくないモジュールでも約 1.3 µs・約 800 バイトのヒープ
+     * 1 単位は値 1 つの確かめで、オペランドが足りない正しくないモジュールでも約 1.3 µs・約 800 バイトのヒープ
      * （Endive が足りないオペランドのたびに例外を積む）なので、10^6 で最悪 約 1.3 秒・800 MB 弱
      */
     val maxSignatureValidationWork: Long = 1_000_000,
@@ -107,8 +76,7 @@ internal class ModuleLimits(
      * 50 KB のモジュール（10,000 フィールドの struct を 10,000 回指す: 型のセクションの中・ローカルの宣言の組・global のどれでも 2 × 10^9 単位）で
      * parse 1 回が約 1.7 秒、型のセクションの中で全部のフィールドが指す約 3 MB の形（今の型の上限の中で 2 × 10^11 単位）では数分かかった。
      * 読み込み 1 回で parse は 4 回ほど走り、温まっていない JVM では 2〜3 倍遅いので、parse 1 回が 0.1 秒ほど（合わせて読み込みの時間の上限
-     * [timeLimitNanos] の既定の 8 秒の 1〜2 割）に収まるようにした。lua.wasm（燃料の計測コードの挿入・待機点への変換の後も）と標準 OS のコマンドは 0、
-     * 負荷試験の GC のコマンド（`gc-load.wat`）は 4
+     * [timeLimitNanos] の既定の 8 秒の 1〜2 割）に収まるようにした。lua.wasm（燃料の計測コードの挿入・待機点への変換の後も）と標準 OS のコマンドは 0
      */
     val maxTypeResolveWork: Long = 100_000_000,
     /**
@@ -177,7 +145,6 @@ internal class ModuleLimits(
 ) {
     init {
         require(maxBytes > 0) { "maxBytes は正: $maxBytes" }
-        require(maxGcValidationWork >= 0) { "maxGcValidationWork は 0 以上: $maxGcValidationWork" }
         require(maxCompileWork >= 0) { "maxCompileWork は 0 以上: $maxCompileWork" }
         require(maxTypeResolveWork >= 0) { "maxTypeResolveWork は 0 以上: $maxTypeResolveWork" }
         require(maxParseHeapBytes >= 0) { "maxParseHeapBytes は 0 以上: $maxParseHeapBytes" }
