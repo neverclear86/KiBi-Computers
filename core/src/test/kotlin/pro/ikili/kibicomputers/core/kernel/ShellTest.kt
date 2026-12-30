@@ -12,15 +12,26 @@ import pro.ikili.kibicomputers.core.kernel.ShellFixture.imageStat
 import pro.ikili.kibicomputers.core.kernel.ShellFixture.put
 import pro.ikili.kibicomputers.core.kernel.ShellFixture.root
 import pro.ikili.kibicomputers.core.kernel.ShellFixture.run
+import pro.ikili.kibicomputers.core.kernel.event.EventQueue
 import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
 import pro.ikili.kibicomputers.core.kernel.process.KillResult
 import pro.ikili.kibicomputers.core.kernel.process.KillSignal
+import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
+import pro.ikili.kibicomputers.core.kernel.vfs.FileStat
+import pro.ikili.kibicomputers.core.kernel.vfs.FileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.FileType
+import pro.ikili.kibicomputers.core.kernel.obj.ObjectQuota
+import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
+import pro.ikili.kibicomputers.core.runtime.WasmRuntime
+import pro.ikili.kibicomputers.core.runtime.component.link.ComponentHost
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
+import pro.ikili.kibicomputers.core.runtime.validation.ModuleLimits
 import java.time.Duration
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
@@ -29,6 +40,14 @@ import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
  */
 class ShellTest {
     private val limit = ShellFixture.LIMIT
+
+    private companion object {
+        /** パイプラインの段を起こす間の番（#1430）の引数 */
+        val GUARD = listOf("sh", "-c", "read x")
+        const val CTRL_C = 3
+        const val CTRL_D = 4
+        const val CTRL_BACKSLASH = 28
+    }
 
     /**
      * [script] を `sh -c` で動かし、終わるまでに使った燃料を、1 tick [perTick] の何 tick 分かで返す。
@@ -859,10 +878,428 @@ class ShellTest {
         }
     }
 
+    /**
+     * 合図まで実行ファイルの読み込みを止める口（#1430）。子がグループに入る（`join`）前の順を、時間に頼らずに作る。
+     * `hooks.duringSpawn` の時点の子はもうグループにいて直接届くので、そこでは作れない
+     */
+    private class LoadGates : ProgramLoader {
+        class Gate(val bytes: ByteArray) {
+            val reached = CountDownLatch(1)
+            val release = CountDownLatch(1)
+        }
+
+        private val gates = CopyOnWriteArrayList<Gate>()
+
+        fun add(bytes: ByteArray): Gate = Gate(bytes).also { gates += it }
+
+        fun releaseAll() = gates.forEach { it.release.countDown() }
+
+        override fun load(
+            runtime: WasmRuntime,
+            bytes: ByteArray,
+            limits: ModuleLimits?,
+            metered: Boolean,
+            waitImports: Set<String>,
+            host: ComponentHost,
+        ): Program {
+            gates.firstOrNull { it.bytes.contentEquals(bytes) }?.let {
+                it.reached.countDown()
+                // 期限なし（#916）。テストが落ちたときは、Harness の close の前に開ける（releaseOnClose）
+                it.release.await()
+            }
+            return SharedPrograms.executableLoader.load(runtime, bytes, limits, metered, waitImports, host)
+        }
+    }
+
+    /**
+     * 会話的な `/bin/sh` を 1 つ動かす台（#1430）。`/p1/hang`〜`/p3/hang` は中身が互いに違い、読み込みを別々に止められる（[gate]）
+     */
+    private class Starting(private val h: Harness, val m: Machine, private val host: ConsoleHost, private val gates: LoadGates) {
+        private val programs = List(3) { ShellFixture.freshProbe() }
+
+        /** 起こしたプロセスの引数を、起こした順に */
+        val spawned = CopyOnWriteArrayList<String>()
+
+        /** 起こしたプロセスが、新しいグループの先頭か（[spawned] と同じ順） */
+        val leads = CopyOnWriteArrayList<Boolean>()
+
+        /** 次の [duringSpawn] で呼ぶもの（カーネルロックの中） */
+        var duringSpawn: (String) -> Unit = {}
+        private val shell: Int
+        private var baseline = 0 to 0
+
+        init {
+            root(m, emptyMap())
+            m.put("/bin/tee", imageFile("/bin/tee"))
+            for ((i, bytes) in programs.withIndex()) {
+                m.vfs.createDirectory(VfsPath.parse("/p${i + 1}"))
+                m.put("/p${i + 1}/hang", bytes)
+            }
+            shell = m.exec("/bin/sh", KernelDrivers.DEFAULT, SpawnOptions(args = listOf("sh"), env = mapOf("PATH" to "/bin"), fds = SpawnOptions.ROOT_PREOPEN))
+            h.scheduler.hooks.duringSpawn = { mm, child ->
+                val process = mm.kernel.processes[child]!!
+                val args = process.args.joinToString(" ")
+                spawned += args
+                leads += process.groupId == child
+                duringSpawn(args)
+            }
+            step("プロンプトが出ない") { host.text().endsWith("$ ") }
+            baseline = resources()
+        }
+
+        /** `/home/sub` に空のファイル [name] を置いたファイルシステムをマウントし、そのファイルが最初に調べられた（開く前）ときに [action] を呼ぶ */
+        fun onStat(name: String, action: () -> Unit) {
+            val files = TestMemoryFileSystem()
+            files.createFile(VfsPath.parse("/$name"))
+            var called = false
+            val trigger = object : FileSystem by files {
+                override fun stat(path: VfsPath): FileStat {
+                    if (!called && path == VfsPath.parse("/$name")) {
+                        called = true
+                        action()
+                    }
+                    return files.stat(path)
+                }
+            }
+            m.vfs.mount(VfsPath.parse("/home/sub"), trigger, readOnly = false, source = "test:trigger")
+        }
+
+        /** 読み込みを止める（[number] は `/p<number>/hang`） */
+        fun gate(number: Int): LoadGates.Gate = gates.add(programs[number - 1])
+
+        fun live(): List<String> = m.lock.withLockValue { m.kernel.processes.all().filter { !it.state.isTerminal }.map { it.args.joinToString(" ") } }
+
+        /** パイプの数と、シェルの fd の数 */
+        private fun resources(): Pair<Int, Int> = m.lock.withLockValue {
+            m.kernel.objects.count(ObjectQuota.PIPES) to m.kernel.processes[shell]!!.handles.size
+        }
+
+        /**
+         * コマンドを動かす間のシェルの fd の空きが [free] 個になるように、fd 表を標準入力の写しで埋める（大きい番号から。小さい番号は
+         * シェルが使う）。行を読む間だけ開いているイベントキュー（行の編集）は、空きに数える。[back] の数え方も合わせる
+         */
+        fun leaveFds(free: Int) = m.lock.withLockValue {
+            val handles = m.kernel.processes[shell]!!.handles
+            val stdin = handles[0]!!
+            val editing = handles.entries().values.count { m.kernel.objects[it.objectId] is EventQueue }
+            var fd = handles.limit
+            var filled = 0
+            while (handles.limit - handles.size + editing > free) {
+                if (handles[--fd] != null) continue
+                m.kernel.objects.retain(stdin.objectId)
+                handles.insertAt(fd, stdin)
+                filled++
+            }
+            baseline = baseline.first to baseline.second + filled
+        }
+
+        /** 番にだけ [signal] を送る */
+        fun killGuard(signal: KillSignal) = m.lock.withLockValue {
+            m.killLocked(m.kernel.processes.all().single { it.args == GUARD }.pid, signal)
+        }
+
+        fun step(what: String, done: () -> Boolean) = eventuallyDescribe(150_000, { "$what / ${live()} / 起こしたもの $spawned\n${host.text()}" }) {
+            h.scheduler.tick()
+            Thread.sleep(1)
+            done()
+        }
+
+        /** [line] を打つ。返すのは、打つ前の出力の長さ（[back] に渡す） */
+        fun send(line: String): Int = host.text().length.also { m.offerConsoleInput("$line\n".toByteArray()) }
+
+        fun press(key: Int) {
+            m.offerConsoleInput(byteArrayOf(key.toByte()))
+        }
+
+        /** [gate] の読み込みが始まったら [key] を打って、読み込みを通す */
+        fun pressAt(gate: LoadGates.Gate, key: Int = CTRL_C) {
+            step("読み込みが始まらない") { gate.reached.count == 0L }
+            press(key)
+            gate.release.countDown()
+        }
+
+        fun output(seen: Int): String = host.text().substring(seen)
+
+        /** プロンプトに戻り、シェルのほかに何も残っていない（番・ゾンビ・パイプ・fd）ことを確かめる */
+        fun back(seen: Int) {
+            step("プロンプトに戻らない") { host.text().let { it.length > seen && it.endsWith("$ ") } }
+            assertEquals(listOf("sh"), live(), host.text())
+            m.lock.withLockValue {
+                assertEquals(1, m.kernel.processes.limitedCount(), "刈り取っていない子がある: ${host.text()}")
+                assertTrue(m.kernel.processes.all().none { it.args == GUARD }, "番が残っている: ${host.text()}")
+            }
+            assertEquals(baseline, resources(), "パイプか fd が残っている: ${host.text()}")
+        }
+
+        /** [seen] の行が Ctrl+C・Ctrl+\\ でやめられ、`$?` が [status] で、後ろの `echo no"tyet"` が動いていない */
+        fun interrupted(seen: Int, status: Int = 130) {
+            back(seen)
+            assertFalse(output(seen).contains("notyet"), host.text())
+            // シェルの失敗の知らせは出ない（Ctrl+\\ は、止まった段を知らせる 1 行が出る。#1196）
+            if (status == 130) assertFalse(output(seen).contains("sh: "), host.text())
+            val next = send("echo st=$?")
+            back(next)
+            assertTrue(output(next).contains("\nst=$status\n"), host.text())
+        }
+    }
+
+    private fun starting(maxProcesses: Int = 64, block: Starting.() -> Unit) = timeout(limit) {
+        val gates = LoadGates()
+        Harness(execRuntime = EndiveRuntime(), programLoader = gates).use { h ->
+            h.releaseOnClose { gates.releaseAll() }
+            val host = ConsoleHost()
+            val m = h.machine(fuelPerTick = 10_000_000, host = host, memoryBytes = 32L * 1024 * 1024, maxProcesses = maxProcesses)
+            Starting(h, m, host, gates).block()
+        }
+    }
+
     @Test
-    fun `パイプラインの段を起こしている途中で止まった段があっても、後の段は前面のグループに入り、次のCtrl+Cで止まる`() = timeout(limit) {
-        // #1430（残っている例外）: 起こしている途中の Ctrl+C は、後から入る段に届かない。その形を、2 段目の spawn の途中で
-        // 1 段目にだけ INT を送って作る（時間に頼らない）。後の段は動き続けるが、もう 1 回の Ctrl+C で止まり、残るものはない
+    fun `パイプラインの段の読み込み中のCtrl+C 1回で、後から入る段も止まる`() {
+        // #1430: 1 段目の読み込み中は番だけがグループにいる。2 段目・3 段目の読み込み中は、先の段と番がいる
+        val rest = "; echo no\"tyet\""
+        val two = "/p1/hang 1 | /p2/hang 2"
+        val three = "$two | /p3/hang 3"
+        val cases = listOf(
+            Triple(two, 2, CTRL_C),
+            Triple(two, 2, CTRL_BACKSLASH),
+            Triple(two, 1, CTRL_C),
+            Triple(three, 2, CTRL_C),
+            Triple(three, 3, CTRL_C),
+        )
+        for ((line, number, key) in cases) {
+            starting {
+                val gate = gate(number)
+                val seen = send(line + rest)
+                pressAt(gate, key)
+                interrupted(seen, if (key == CTRL_C) 130 else 131)
+                // 止めた段より後の段は起こさない
+                assertEquals(listOf(GUARD.joinToString(" ")) + (1..number).map { "/p$it/hang $it" }, spawned.toList(), line)
+            }
+        }
+    }
+
+    @Test
+    fun `途中の段のコマンド置換を起こしている途中のCtrl+C 1回で、全部の段が止まる`() {
+        // #1430: 置換の子も後から入る子。シェルの中で動かす echo と、子として起こす cat の両方の形で確かめる
+        for (stage in listOf("echo", "cat")) {
+            val line = { substitution: String -> "/p1/hang 1 | $stage $substitution; echo no\"tyet\"" }
+            val d = "${'$'}"
+            // 置換の子の読み込み中
+            starting {
+                val gate = gate(2)
+                val seen = send(line("$d(/p2/hang 2)"))
+                pressAt(gate)
+                interrupted(seen)
+            }
+            // 1 段目が入った直後で、置換が始まる前。起こしている途中の子そのものは、このフックの中では止められない（本番では 1 回の
+            // ロックで起こし終えるので、起きない形）ので、番にだけ INT を送る。1 段目は、気付いたシェルの kill-group で止まる
+            starting {
+                duringSpawn = { if (it == "/p1/hang 1") killGuard(KillSignal.INTERRUPT) }
+                val seen = send(line("$d(/p2/hang 2)"))
+                interrupted(seen)
+                assertFalse(spawned.contains("/p2/hang 2"), spawned.toString())
+            }
+            // 1 つ目の置換の子を刈り取った直後
+            starting {
+                m.lock.withLockValue {
+                    m.scheduler.hooks.afterReapLocked = { _, p -> if (p.args == listOf("nap")) press(CTRL_C) }
+                }
+                val seen = send(line("$d(nap) $d(/p2/hang 2)"))
+                interrupted(seen)
+                assertFalse(spawned.contains("/p2/hang 2"), spawned.toString())
+            }
+            // 2 つ目の置換の子の読み込み中
+            starting {
+                val gate = gate(2)
+                val seen = send(line("$d(nap) $d(/p2/hang 2)"))
+                pressAt(gate)
+                interrupted(seen)
+            }
+            // 置換の中がパイプライン: 置換の子のシェルがグループに入る前（表に足しただけの所。まだ届かない）
+            starting {
+                var armed = false
+                duringSpawn = { if (it == "/p1/hang 1") armed = true }
+                m.scheduler.hooks.atSpawnStage = { at ->
+                    if (armed && at == SpawnStage.TABLE) {
+                        armed = false
+                        press(CTRL_C)
+                    }
+                }
+                val seen = send(line("$d(/p2/hang 2 | /p3/hang 3)"))
+                interrupted(seen)
+            }
+            // 置換の中がパイプライン: 子のシェルが 2 段目を読み込んでいる間
+            starting {
+                val gate = gate(3)
+                val seen = send(line("$d(/p2/hang 2 | /p3/hang 3)"))
+                pressAt(gate)
+                interrupted(seen)
+            }
+        }
+    }
+
+    @Test
+    fun `起こしている途中のCtrl+Cでも、INTERRUPTを無視する段は止めず、まだ起こしていない段は起こさない`() = starting {
+        val gate = gate(2)
+        val seen = send("tee -i /tmp/log | /p2/hang 2 | /p3/hang 3; echo no\"tyet\"")
+        step("読み込みが始まらない") { gate.reached.count == 0L }
+        step("tee が無視を始めない") {
+            m.lock.withLockValue { m.kernel.processes.all().any { it.args.first() == "tee" && KillSignal.INTERRUPT in it.ignoredSignals } }
+        }
+        press(CTRL_C)
+        gate.release.countDown()
+        step("後の段が止まらない") { "/p2/hang 2" in spawned && live() == listOf("sh", "tee -i /tmp/log") }
+        assertFalse(spawned.contains("/p3/hang 3"), spawned.toString())
+        press(CTRL_D)
+        interrupted(seen)
+    }
+
+    @Test
+    fun `番だけがTERMで止まっても、パイプラインは続き、次のCtrl+Cで止まる`() = starting {
+        // #1430: グループ全体に届く INT・QUIT だけを、起こしている途中の Ctrl+C とみなす
+        val gate = gate(2)
+        val seen = send("/p1/hang 1 | /p2/hang 2")
+        step("読み込みが始まらない") { gate.reached.count == 0L }
+        killGuard(KillSignal.TERMINATE)
+        gate.release.countDown()
+        step("2 つの段が動かない") {
+            m.foregroundProcesses().map { it.args.joinToString(" ") }.toSet() == setOf("/p1/hang 1", "/p2/hang 2")
+        }
+        press(CTRL_C)
+        interrupted(seen)
+    }
+
+    @Test
+    fun `番は後から入る子があるパイプラインにだけ置き、終われば何も残さない`() = starting {
+        val d = "${'$'}"
+        val withGuard = listOf("nap | cat", "nap | echo $d(nap)", "echo $d(nap) | cat", "nap | cat $d(nap) | echo last", "nosuch1 | nosuch2")
+        val withoutGuard = listOf("echo a | cat", "nap", "x=$d(nap)", "echo a | echo b")
+        for ((lines, guards) in listOf(withGuard to 1, withoutGuard to 0)) {
+            for (line in lines) {
+                spawned.clear()
+                back(send(line))
+                assertEquals(guards, spawned.count { it == GUARD.joinToString(" ") }, "$line: $spawned")
+            }
+        }
+    }
+
+    @Test
+    fun `番の分でプロセスの上限に当たるパイプラインは、番を片付けて今までどおり動く`() {
+        // #1430: 上限は、番がいなければちょうど足りる数（シェルと子 2 つ）
+        val d = "${'$'}"
+        starting(maxProcesses = 3) {
+            for ((line, expected) in listOf(
+                "nap | cat" to "napped\n",
+                "nap | cat $d(nap)" to "cat: napped: cannot open\n",
+                "nap | echo $d(nap)" to "napped\n",
+            )) {
+                val seen = send(line)
+                back(seen)
+                assertTrue(output(seen).contains(expected), output(seen))
+                assertFalse(output(seen).contains("sh: "), output(seen))
+            }
+        }
+        // 置換の子の読み込み中の Ctrl+C で、その spawn が番の分で上限に当たる: 起こし直さず、失敗も知らせない
+        starting(maxProcesses = 3) {
+            val gate = gate(2)
+            val seen = send("/p1/hang 1 | echo $d(/p2/hang 2); echo no\"tyet\"")
+            pressAt(gate)
+            interrupted(seen)
+            assertFalse(spawned.contains("/p2/hang 2"), spawned.toString())
+        }
+    }
+
+    @Test
+    fun `番の分でfdの上限に当たるパイプラインは、番を片付けて今までどおり動く`() {
+        // #1430: シェルの fd の空きを、番がいると足りない数にする。やり直す所（段のパイプ・子の spawn・コマンド置換のパイプ・
+        // ヒアドキュメントのパイプ）ごとに 1 件。tight の件は、番がいなければちょうど足りる数（1 つ少ないと動かない）
+        class Case(val line: String, val free: Int, val expected: String, val tight: Boolean = true)
+
+        val d = "${'$'}"
+        val cases = listOf(
+            // 段のパイプ
+            Case("nap | cat", 3, "napped\n"),
+            // 子の spawn（段のパイプは通る）
+            Case("nap | cat", 4, "napped\n", tight = false),
+            // コマンド置換のパイプ
+            Case("echo $d(nap) | cat", 5, "napped\n"),
+            // ヒアドキュメントのパイプ（打った行のエコーと区別できるよう、中身は展開させる）
+            Case("nap | cat <<E\n$d((6*7))\nE", 5, "42\n"),
+        )
+        for (case in cases) {
+            starting {
+                leaveFds(case.free)
+                val seen = send(case.line)
+                back(seen)
+                assertTrue(output(seen).contains(case.expected), "${case.line} ${case.free}: ${output(seen)}")
+                assertFalse(output(seen).contains("sh: "), "${case.line} ${case.free}: ${output(seen)}")
+            }
+            if (!case.tight) continue
+            starting {
+                leaveFds(case.free - 1)
+                val seen = send(case.line)
+                back(seen)
+                assertTrue(output(seen).contains("sh: "), "${case.line} ${case.free - 1}: ${output(seen)}")
+            }
+        }
+    }
+
+    @Test
+    fun `番がCtrl+Cを受けた後でfdの上限に当たったら、失敗を知らせずにやめる`() {
+        // #1430: 子の spawn。後の段の読み込み中に fd 表を埋めて Ctrl+C を送る（読み込みの後の spawn が MFILE になる）
+        starting {
+            val gate = gate(2)
+            val seen = send("/p1/hang 1 | /p2/hang 2; echo no\"tyet\"")
+            step("読み込みが始まらない") { gate.reached.count == 0L }
+            leaveFds(0)
+            press(CTRL_C)
+            gate.release.countDown()
+            interrupted(seen)
+        }
+        // シェルが作るパイプ（ヒアドキュメント）。直前のリダイレクトがファイルを開く所を合図に、番にだけ INT を送る（シェルは番を
+        // 見る所を過ぎているので、気付くのはパイプを作れなかった後）
+        starting {
+            onStat("in") { killGuard(KillSignal.INTERRUPT) }
+            leaveFds(6)
+            val seen = send("nap | cat </home/sub/in <<E; echo no\"tyet\"\nbody\nE")
+            interrupted(seen)
+        }
+    }
+
+    @Test
+    fun `番がいなければ、前の子を刈り取った後の子は新しい前景グループで起こす`() = starting {
+        // #1278・#1430: 番がいる間は、途中の段の後のコマンド置換も番のグループに入る。番がいない（起こせない・上限で片付けた・TERM で
+        // 止まった）ときは、前の子をすべて刈り取っていれば（前景は取り戻してある）、人の残るグループには入れず、新しいグループで起こす
+        val d = "${'$'}"
+        val open = CopyOnWriteArrayList<List<String>>()
+        m.lock.withLockValue {
+            m.scheduler.hooks.afterReapLocked = { mm, p -> if (mm.kernel.foregroundOf(mm.consoleTtyLocked()) == 0) open += p.args }
+        }
+        back(send("x=a; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do x=$d{x}$d{x}; done"))
+        // 2 段目は自分を KILL して、hang が親なしで同じグループに残る。その刈り取りは、1 段目の大きい出力（128 KiB）の空きを待つ間。
+        // 番は、2 段目を起こすときに TERM で止める
+        val stage = "hang </bin/cat >/tmp/h | { kill -s KILL $d$d; }"
+        duringSpawn = {
+            if (it == "sh -c $stage") {
+                duringSpawn = {}
+                killGuard(KillSignal.TERMINATE)
+            }
+        }
+        val seen = send("echo \"${d}x\" | sh -c '$stage' | echo $d(nap)")
+        step("プロンプトに戻らない") { output(seen).endsWith("$ ") }
+        assertEquals(listOf("sh", "hang"), live(), output(seen).takeLast(500))
+        assertFalse(leads[spawned.indexOf("sh -c $stage")], "$spawned $leads")
+        assertTrue(leads[spawned.indexOf("nap")], "$spawned $leads")
+        assertTrue(output(seen).contains("\nnapped\n"), output(seen).takeLast(500))
+        assertEquals(emptyList<List<String>>(), open.toList())
+        m.lock.withLockValue { m.killLocked(m.kernel.processes.all().single { it.args == listOf("hang") }.pid, KillSignal.KILL) }
+        back(seen)
+    }
+
+    @Test
+    fun `パイプラインの段を起こしている途中で1つの段だけが止まっても、後の段は止めず、次のCtrl+Cで止まる`() = timeout(limit) {
+        // #1430・#1278: 番（グループ全体に届いたシグナルだけで止まる）があっても、段だけに届いたシグナルではほかの段を止めない。
+        // 2 段目の spawn の途中で 1 段目にだけ INT を送って作る（時間に頼らない）。後の段は動き続けるが、次の Ctrl+C で止まり、残るものはない
         Harness(execRuntime = EndiveRuntime()).use { h ->
             val host = ConsoleHost()
             val m = h.machine(fuelPerTick = 10_000_000, host = host, memoryBytes = 32L * 1024 * 1024)
@@ -909,7 +1346,8 @@ class ShellTest {
             "x=$d(nap)",
             "nap | cat $d(nap)",
             "noechodie",
-            // 途中の段の大きい出力（128 KiB）の空きを待つ間に刈り取り、その後の段のコマンド置換は新しいグループで動かす
+            // 途中の段の大きい出力（128 KiB）の空きを待つ間に刈り取り、その後の段のコマンド置換を動かす（番がいるので、置換の子は
+            // 番のグループに入る。番がいないときに新しいグループで起こす形は `番がいなければ…` のテスト）
             "x=a; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do x=$d{x}$d{x}; done",
             "echo \"${d}x\" | nap",
             "echo \"${d}x\" | nap | echo $d(nap)",

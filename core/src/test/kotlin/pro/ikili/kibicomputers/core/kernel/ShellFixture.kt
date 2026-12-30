@@ -95,7 +95,7 @@ internal object ShellFixture {
     private val freshCount = AtomicInteger()
 
     /** [probe] に、名前だけが違うカスタムセクションを足したもの */
-    private fun freshProbe(): ByteArray {
+    fun freshProbe(): ByteArray {
         val name = "fresh-${freshCount.incrementAndGet()}".toByteArray()
         return probe + byteArrayOf(0, (name.size + 1).toByte(), name.size.toByte()) + name
     }
