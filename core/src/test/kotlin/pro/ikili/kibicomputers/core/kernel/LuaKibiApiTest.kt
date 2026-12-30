@@ -59,6 +59,12 @@ class LuaKibiApiTest {
         const val ADDRESS = "00000000-0000-4000-8000-0000000000a1"
         const val OTHER = "00000000-0000-4000-8000-0000000000a2"
         const val VALUES = "00000000-0000-4000-8000-0000000000a3"
+
+        /**
+         * [ValueDev] の `mixed` が返す文字列の長さ。先頭の 9 個は、確保の区画の大きさ（64 バイト〜16 KiB）がどれも違う長さで、
+         * 残りは 37 バイト。合計は呼び出しの上限（64 KiB）の少し下
+         */
+        val MIXED_SIZES: List<Int> = listOf(16000, 8000, 3900, 1900, 900, 450, 200, 80, 8) + List(920) { 37 }
     }
 
     private val luaBytes: ByteArray by lazy {
@@ -137,10 +143,21 @@ class LuaKibiApiTest {
     private class ValueDev : Device {
         override val kind = "test:values"
 
+        @Volatile
+        private var context: DeviceContext? = null
+
+        override fun onAttached(context: DeviceContext) {
+            this.context = context
+        }
+
         /** `table` を呼んだ回数 */
         val tableCalls = AtomicInteger()
 
-        /** `texts` を呼んだ回数 */
+        /** `mixed` の中で、結果を返す前に呼ぶ */
+        @Volatile
+        var beforeMixed: () -> Unit = {}
+
+        /** `texts`・`mixed` を呼んだ回数 */
         val textCalls = AtomicInteger()
 
         private fun slot(name: String, count: Long): DeviceValue =
@@ -164,6 +181,22 @@ class LuaKibiApiTest {
             .direct("slots") { _, _ ->
                 arrayOf(DeviceValue.of(List(54) { slot("minecraft:item_${it + 1}", it + 1L) }))
             }
+            // 配列・表・none を持つイベントを出す
+            .direct("post") { _, _ ->
+                val nested = DeviceTable.builder()
+                    .put("a", DeviceValue.none())
+                    .put("b", DeviceValue.of(listOf(slot("stone", 64))))
+                    .build()
+                val posted = context!!.postEvent(
+                    "struct",
+                    DeviceValue.of(listOf(DeviceValue.of(1), DeviceValue.none(), DeviceValue.of(3))),
+                    DeviceValue.none(),
+                    DeviceValue.of(nested),
+                    DeviceValue.of("after"),
+                    DeviceValue.none(),
+                )
+                arrayOf(DeviceValue.of(posted))
+            }
             // 引数を表として読み、キー 1 と、キーの数を返す
             .direct("table") { _, args ->
                 tableCalls.incrementAndGet()
@@ -182,6 +215,11 @@ class LuaKibiApiTest {
             .direct("texts") { _, args ->
                 textCalls.incrementAndGet()
                 arrayOf(DeviceValue.of(List(args.getLong(0).toInt()) { DeviceValue.of("%037d".format(it)) }))
+            }
+            .direct("mixed") { _, _ ->
+                textCalls.incrementAndGet()
+                beforeMixed()
+                arrayOf(DeviceValue.of(MIXED_SIZES.map { DeviceValue.of("x".repeat(it)) }))
             }
             .build()
     }
@@ -548,6 +586,25 @@ class LuaKibiApiTest {
     }
 
     @Test
+    fun `イベントの配列と表はテーブルで届き、noneはnilとしてその位置に残る`() = timeout(limit) {
+        val out = runValues(
+            """
+            os.queueEvent("ready")
+            os.pullEvent("ready")
+            print(peripheral.call("$VALUES", "post"))
+            local ev = table.pack(os.pullEvent("struct"))
+            print(ev.n, ev[1], ev[2])
+            local list, none, t, after, last = table.unpack(ev, 3, ev.n)
+            print(list[1], list[2], list[3], none, after, last)
+            local keys = 0
+            for _ in pairs(t) do keys = keys + 1 end
+            print(keys, t.a, #t.b, t.b[1].name, t.b[1].count)
+            """.trimIndent(),
+        )
+        assertEquals("true\n7\tstruct\t$VALUES\n1\tnil\t3\tnil\tafter\tnil\n1\tnil\t1\tstone\t64\n", out)
+    }
+
+    @Test
     fun `渡せない表は、メソッドを動かさずにLuaのエラーになる`() = timeout(limit) {
         Run(
             """
@@ -646,6 +703,88 @@ class LuaKibiApiTest {
                 }
                 400L -> assertEquals("ready\n1000\n", out)
                 else -> assertTrue(out == "ready\n1000\n" || out.endsWith("not enough memory\n"), out)
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = [90, 250, 258, 265, 280, 300, 400, 600])
+    fun `大きさの混じった文字列の結果を、RAMの残りの境目で受けても、CRASHEDにならない`(remainingKib: Long) = timeout(limit) {
+        // ばらばらに取ると、区画の大きさの種類ごとに別のページから切り出し、ページごとの端数と先読みも数える。
+        // 約 256 KiB より多ければばらばらに取り始め、途中で残りが少なくなったら、まだ取っていない分をまとめて取る
+        Run(
+            """
+            print("ready"); io.stdout:flush()
+            os.sleep(2)
+            local ok, r = pcall(peripheral.call, "$VALUES", "mixed")
+            if ok then
+                local bytes = 0
+                for i = 1, #r do bytes = bytes + #r[i] end
+                local n = #r
+                r = nil
+                print(n, bytes)
+            else
+                print(r)
+            end
+            """.trimIndent(),
+            memoryBytes = 1024 * 1024L,
+            manualTime = true,
+            values = ValueDev(),
+        ).use { r ->
+            r.waitFor("ready\n")
+            val held = r.squeeze(remainingKib * 1024)
+            val out = r.finish()
+            r.release(held)
+            val received = "ready\n${MIXED_SIZES.size}\t${MIXED_SIZES.sum()}\n"
+            when (remainingKib) {
+                90L -> {
+                    assertEquals("ready\nnot enough memory\n", out)
+                    assertEquals(0, r.values!!.textCalls.get(), "断るときは、メソッドを動かさない")
+                }
+                600L -> assertEquals(received, out)
+                else -> assertTrue(out == received || out.endsWith("not enough memory\n"), out)
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = [150, 175, 200, 230, 600])
+    fun `呼び出しの前の確かめの後でRAMが減っても、大きさの混じった結果を受けてCRASHEDにならない`(remainingKib: Long) = timeout(limit) {
+        // 呼び出しの前の確かめは通った（1 つずつ取り始める）のに、取っている途中で足りなくなる形を、メソッドの中で残りを絞って作る。
+        // cabi_realloc が、まだ取っていない分をまとめて取る形に切り替える（#1293）
+        val values = ValueDev()
+        Run(
+            """
+            repeat os.sleep(0.05) until peripheral.call("$ADDRESS", "posted")
+            local ok, r = pcall(peripheral.call, "$VALUES", "mixed")
+            if ok then
+                local bytes = 0
+                for i = 1, #r do bytes = bytes + #r[i] end
+                local n = #r
+                r = nil
+                print(n, bytes)
+            else
+                print(r)
+            end
+            """.trimIndent(),
+            memoryBytes = 1024 * 1024L,
+            values = values,
+        ).use { r ->
+            var held = 0L
+            values.beforeMixed = {
+                val account = r.m.memoryAccount
+                val bytes = account.limitBytes - account.usedBytes - remainingKib * 1024
+                if (bytes >= 0 && account.tryReserveBytes(bytes)) held = bytes
+            }
+            r.dev.posted = true
+            val out = r.finish()
+            assertTrue(held > 0, "残りを絞れていない: $out")
+            r.release(held)
+            val received = "${MIXED_SIZES.size}\t${MIXED_SIZES.sum()}\n"
+            if (remainingKib == 600L) {
+                assertEquals(received, out)
+            } else {
+                assertTrue(out == received || out.endsWith("not enough memory\n"), out)
             }
         }
     }

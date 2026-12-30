@@ -364,6 +364,24 @@ class DeviceEventTest {
     }
 
     @Test
+    fun `イベントの種類名の対になっていないサロゲートは疑問符にして運び、数えた量より多く書かせない`() = timeout(limit) {
+        Harness().use { h ->
+            val m = h.machine()
+            val q = m.subscribe()
+            val captured = AtomicReference<DeviceContext>()
+            m.devices.attach(a, object : Plain() {
+                override fun onAttached(context: DeviceContext) = captured.set(context)
+            })
+            val context = captured.get()
+            // ゲストへ書く側は U+FFFD（3 バイト）にするので、残すと 64 バイトの上限の 3 倍まで届く
+            assertTrue(context.postEvent("\uD800".repeat(EventLimits.MAX_TYPE_BYTES)))
+            assertFalse(context.postEvent("\uD800".repeat(EventLimits.MAX_TYPE_BYTES + 1)))
+            val types = m.pending(q).filter { it.source == a }.map { it.type }
+            assertEquals(listOf("?".repeat(EventLimits.MAX_TYPE_BYTES)), types)
+        }
+    }
+
+    @Test
     fun `画面をつなぐと、tty-resizeがdevice-attachedより先に並ぶ`() = timeout(limit) {
         Harness().use { h ->
             val m = h.machine()

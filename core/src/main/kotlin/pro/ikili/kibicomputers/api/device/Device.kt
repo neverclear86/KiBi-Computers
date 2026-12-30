@@ -4,7 +4,7 @@ package pro.ikili.kibicomputers.api.device
  * コンピューターにつなぐデバイス（周辺機器。#65、ADR 0065）。他 MOD の作者が実装し、コンピューターにつなぐ。
  *
  * デバイスは種類（[kind]）とメソッドの表（[methods]）を持つ。プロセスはデバイスの address（つないだ持ち主が決める
- * 小文字の UUID）を指して、メソッドを名前で呼ぶ。引数と結果は [DeviceValue] の並び（入れ子なし）。
+ * 小文字の UUID）を指して、メソッドを名前で呼ぶ。引数と結果は [DeviceValue] の並びで、値には配列と表も持てる（大きさの上限は [DeviceValue]）。
  *
  * ```java
  * public final class Reactor implements Device {

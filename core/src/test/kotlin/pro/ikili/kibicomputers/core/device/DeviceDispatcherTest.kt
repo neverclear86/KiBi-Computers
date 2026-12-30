@@ -20,6 +20,7 @@ import pro.ikili.kibicomputers.core.kernel.eventually
 import pro.ikili.kibicomputers.core.kernel.fillFuel
 import pro.ikili.kibicomputers.core.kernel.hostCallModule
 import pro.ikili.kibicomputers.core.kernel.host
+import pro.ikili.kibicomputers.core.kernel.fd.FdPlacement
 import pro.ikili.kibicomputers.core.kernel.fd.FdTable
 import pro.ikili.kibicomputers.core.kernel.io.ByteStream
 import pro.ikili.kibicomputers.core.kernel.process.KillSignal
@@ -720,5 +721,61 @@ class DeviceDispatcherTest {
         // 文字の途中（サロゲートの対の間）で切らない
         val cut = "y".repeat(DeviceLimits.MAX_ERROR_MESSAGE_BYTES - 2) + "😀"
         assertEquals("y".repeat(DeviceLimits.MAX_ERROR_MESSAGE_BYTES - 2), DeviceLimits.truncateMessage(cut))
+    }
+
+    @Test
+    fun `truncateMessageは対になっていないサロゲートを疑問符にして、数えた量より多く書かせない`() {
+        // ゲストへ書く側は対になっていないサロゲートを U+FFFD（3 バイト）にするので、残すと上限の 3 倍まで書く
+        assertEquals("a?b?", DeviceLimits.truncateMessage("a\uD800b\uDC00"))
+        assertEquals("?".repeat(DeviceLimits.MAX_ERROR_MESSAGE_BYTES), DeviceLimits.truncateMessage("\uD800".repeat(2000)))
+    }
+
+    @Test
+    fun `結果を受け取る4つの道は、どれも中身のバイト数と値の数の燃料を払う`() = timeout(limit) {
+        Harness().use { h ->
+            val m = h.machine(fuelPerTick = 1_000_000)
+            m.fillFuel()
+            // 見出し 2 個と中身 3 個で 5 個、中身は 4 バイト
+            val result = DeviceValue.of(listOf(DeviceValue.of("abcd"), DeviceValue.of(listOf(DeviceValue.of(1), DeviceValue.of(2)))))
+            val received = 4 * DeviceLimits.FUEL_PER_BYTE + 5 * DeviceLimits.FUEL_PER_VALUE
+            m.devices.attach(address, TestDevice(DeviceMethods.builder().direct("d") { _, _ -> arrayOf(result) }.build()))
+            val paid = CopyOnWriteArrayList<Pair<String, Long>>()
+            val pid = m.spawnTest(
+                h.program(hostCallModule()),
+                runDriver(configure = { ctx, b ->
+                    b.host(ctx) { c, _, _ ->
+                        fun <T> measure(name: String, block: () -> T): T {
+                            val before = c.fuelHolder.fuel
+                            val r = block()
+                            paid.add(name to before - c.fuelHolder.fuel)
+                            return r
+                        }
+                        val place = c.withKernelLock { FdPlacement(c.kernel.processes[c.pid]!!, c.kernel.objects, c.wakeSink) }
+                        fun entry(handle: Int) = c.withKernelLock { c.kernel.processes[c.pid]!!.handles[handle]!! }
+                        val fd = c.openDevice(address)
+                        measure("invoke") { c.invokeDevice(address, "d", emptyList()) }
+                        measure("beginDeviceInvoke") { c.beginDeviceInvoke(fd, "d", emptyList(), mayWait = true) }
+                        val byFd = measure("start(fd)") { c.startDeviceCall(fd, "d", emptyList()) }
+                        measure("take(fd)") { c.takeDeviceCall(byFd) }
+                        val byHandle = measure("start(handle)") { c.startDeviceCall(entry(fd), "d", emptyList(), place) }
+                        measure("take(handle)") { c.takeDeviceCall(entry(byHandle)) }
+                        LongArray(0)
+                    }
+                }),
+            )
+            h.tickUntil { m.stateOf(pid) == ProcessState.EXITED }
+            val call = DeviceLimits.CALL_FUEL
+            assertEquals(
+                listOf(
+                    "invoke" to call + received,
+                    "beginDeviceInvoke" to call + received,
+                    "start(fd)" to call,
+                    "take(fd)" to received,
+                    "start(handle)" to call,
+                    "take(handle)" to received,
+                ),
+                paid.toList(),
+            )
+        }
     }
 }

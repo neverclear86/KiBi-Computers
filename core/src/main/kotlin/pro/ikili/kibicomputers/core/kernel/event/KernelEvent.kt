@@ -1,6 +1,7 @@
 package pro.ikili.kibicomputers.core.kernel.event
 
 import pro.ikili.kibicomputers.api.device.DeviceValue
+import pro.ikili.kibicomputers.api.device.wellFormedText
 import pro.ikili.kibicomputers.core.device.DeviceLimits
 
 /**
@@ -13,10 +14,13 @@ import pro.ikili.kibicomputers.core.device.DeviceLimits
  * 超えたら [IllegalArgumentException]。
  */
 internal class KernelEvent(
-    val type: String,
+    type: String,
     val source: String = "",
     values: List<DeviceValue> = emptyList(),
 ) {
+    /** 種類。対になっていないサロゲートは `?` にして持つ（大きさに数えるバイト数と、ゲストへ書くバイト数をそろえる。#1293） */
+    val type: String = wellFormedText(type)
+
     /** 値の並び（作るときに写す） */
     val values: List<DeviceValue> = if (values.isEmpty()) emptyList() else values.toList()
 

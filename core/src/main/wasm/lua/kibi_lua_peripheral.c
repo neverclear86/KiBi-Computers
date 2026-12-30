@@ -40,7 +40,9 @@
  * invoke・take の結果の見積もり（kibi_lua_reserve_result に渡す。#1293）。
  * - まとめて 1 つに取るとき: 値の並び 16 KiB ＋文字列 64 KiB ＋揃えの余り（エラーのときはエラーの文。成功と排他なので余りに含める）
  * - 1 つずつ取るときの最悪: 中身 1 つにつき cabi_realloc の頭 8 と malloc の頭 16・4 の 28 バイトが付き、2 のべき乗に切り上がる（2 倍まで。
- *   kibi_brk.h）。値の並びは 32 KiB。短い文字列が多いときに、中身の合計だけで見積もると足りずにトラップする
+ *   kibi_brk.h）。値の並びは 32 KiB。短い文字列が多いときに、中身の合計だけで見積もると足りずにトラップする。
+ *   区画の大きさの種類ごとのページの端の分は、ここには入れない。取っている途中で残りが少なくなったら、cabi_realloc が
+ *   まだ取っていない分をまとめて取る（kibi_lua_canon.c）
  */
 #define INVOKE_RESULT_PACKED (MAX_VALUES * 16 + MAX_PAYLOAD_BYTES + MAX_ERROR_MESSAGE_BYTES + 1024)
 #define INVOKE_RESULT_SCATTERED (2 * (MAX_PAYLOAD_BYTES + MAX_VALUES * 28) + 2 * MAX_VALUES * 16)

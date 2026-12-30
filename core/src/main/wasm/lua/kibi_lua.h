@@ -53,7 +53,8 @@ int kibi_lua_reserve(size_t need);
 /*
  * kibi_lua_reserve と同じだが、中身の多い結果のために、大きさを 2 つに分ける（#1293）。
  * [scattered] は、cabi_realloc が 1 つずつ取るときの最悪（malloc の頭と切り上げを含む）。残りがこれより多ければ、先に取らない。
- * [packed] は、まとめて 1 つに取る大きさ。残りが少なければこれを先に取る
+ * [packed] は、まとめて 1 つに取る大きさ。残りが少なければこれを先に取る。先に取らなかったときも、cabi_realloc が取っている途中で
+ * 残りが少なくなれば、まだ取っていない分をまとめて取る
  */
 int kibi_lua_reserve_result(size_t scattered, size_t packed);
 

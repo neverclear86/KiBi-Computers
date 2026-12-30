@@ -1,6 +1,7 @@
 package pro.ikili.kibicomputers.core.device
 
 import pro.ikili.kibicomputers.api.device.DeviceValue
+import pro.ikili.kibicomputers.api.device.wellFormedText
 
 /** デバイスの呼び出しの上限と費用（#65。どれも仮の値。確定は #251） */
 internal object DeviceLimits {
@@ -76,10 +77,11 @@ internal object DeviceLimits {
 
     /**
      * [message] を [MAX_ERROR_MESSAGE_BYTES]（UTF-8）以下に収める。超えるときは、文字（サロゲートの対）の途中で切らずに末尾を落とす。
-     * 対になっていないサロゲートは、UTF-8 にすると `?` の 1 バイトになる（[utf8Length] と同じ数え方）
+     * 対になっていないサロゲートは `?` にする。[utf8Length] はそれを 1 バイトと数え、ゲストへ書く側は U+FFFD（3 バイト）にするので、
+     * そろえないと上限より多く書く（#1293）
      */
     fun truncateMessage(message: String): String {
-        if (utf8Length(message) <= MAX_ERROR_MESSAGE_BYTES) return message
+        if (utf8Length(message) <= MAX_ERROR_MESSAGE_BYTES) return wellFormedText(message)
         var bytes = 0L
         var i = 0
         while (i < message.length) {
@@ -96,7 +98,7 @@ internal object DeviceLimits {
             bytes += n
             i += if (pair) 2 else 1
         }
-        return message.substring(0, i)
+        return wellFormedText(message.substring(0, i))
     }
 
     /** UTF-8 にしたときのバイト数（対になっていないサロゲートは 1 バイト） */
