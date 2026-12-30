@@ -63,7 +63,10 @@ class ThreadDumpWatchdogScriptTest {
         assertTrue(text.contains("1/2 回目"), text)
         assertTrue(text.contains("2/2 回目"), text)
         assertEquals(2, Regex("::group::").findAll(text).count(), text)
-        assertFalse(text.contains("4343"), text)
+        // ログには乱数の名前の一時ディレクトリのパスも出るので、数字の部分一致ではなく、pid の出る行の形で読む（#1423）。
+        // 1 回につき見出しの行とダンプの 1 行目の 2 つで、jcmd 自身の pid の行はない
+        val pidLine = Regex("""(?m)^(?:::group::#927 スレッドダンプ \d/2: |# )pid (\d+)""")
+        assertEquals(List(4) { "4242" }, pidLine.findAll(text).map { it.groupValues[1] }.toList(), text)
     }
 
     @Test
@@ -94,7 +97,8 @@ class ThreadDumpWatchdogScriptTest {
             """.trimMargin(),
         )
         jcmd.toFile().setExecutable(true)
-        return Setup(jcmd, dir.resolve("dumps"), dir.resolve("script.log"))
+        // ログには出力先のパスが出る。偽の jcmd 自身の pid（4343）の数字をいつもパスに入れておく（#1423）
+        return Setup(jcmd, dir.resolve("dumps-4343"), dir.resolve("script.log"))
     }
 
     private fun run(jcmd: Path, log: Path, delay: String, out: Path, name: String, vararg rest: String): Int {

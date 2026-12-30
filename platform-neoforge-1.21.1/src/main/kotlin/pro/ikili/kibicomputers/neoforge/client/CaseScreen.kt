@@ -5,12 +5,13 @@ import net.minecraft.client.gui.components.Button
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen
 import net.minecraft.network.chat.Component
 import net.minecraft.network.chat.ComponentUtils
-import net.minecraft.util.FormattedCharSequence
 import net.minecraft.world.entity.player.Inventory
 import pro.ikili.kibicomputers.core.KiBiComputers
 import pro.ikili.kibicomputers.core.computer.ComputerError
 import pro.ikili.kibicomputers.core.computer.ComputerStatus
 import pro.ikili.kibicomputers.core.computer.PartKind
+import pro.ikili.kibicomputers.core.util.FittedText
+import pro.ikili.kibicomputers.core.util.TextFit
 import pro.ikili.kibicomputers.neoforge.computer.CaseMenu
 
 /**
@@ -43,19 +44,9 @@ class CaseScreen(menu: CaseMenu, playerInventory: Inventory, title: Component) :
     }
 
     override fun renderTooltip(graphics: GuiGraphics, x: Int, y: Int) {
-        // 冷えた起動の理由（#1197）・つなげないデバイスの数（#1295）が欄に収まらないときは、指すと全文を出す。
-        // 理由は状態の行と合わせた2行、数はその下の1行を指す
-        val cut = if (x < leftPos + 8 || x >= leftPos + imageWidth - 8) {
-            null
-        } else {
-            when (y - topPos - CaseMenu.STATUS_Y) {
-                in 0 until DEVICES_LINE -> coldBootText()
-                in DEVICES_LINE until DEVICES_LINE + LINE_HEIGHT -> devicesText()
-                else -> null
-            }
-        }
-        if (cut != null && font.width(cut.string) > STATUS_WIDTH) {
-            graphics.renderTooltip(font, font.split(cut, TOOLTIP_WIDTH), x, y)
+        val cut = cutTextAt(x, y)
+        if (cut.isNotEmpty()) {
+            graphics.renderTooltip(font, cut.flatMap { font.split(it, TOOLTIP_WIDTH) }, x, y)
             return
         }
         val slot = hoveredSlot
@@ -90,29 +81,41 @@ class CaseScreen(menu: CaseMenu, playerInventory: Inventory, title: Component) :
 
     override fun renderLabels(graphics: GuiGraphics, mouseX: Int, mouseY: Int) {
         super.renderLabels(graphics, mouseX, mouseY)
-        val color = statusTextColor(menu.status)
-        val cold = coldBootText()
-        if (cold == null) {
-            // 2行まで折り返す
-            font.split(statusText(), STATUS_WIDTH).take(2).forEachIndexed { i, line ->
-                graphics.drawString(font, line, 19, CaseMenu.STATUS_Y + i * LINE_HEIGHT, color, false)
+        for (field in statusFields()) {
+            fit(field).lines.forEachIndexed { i, line ->
+                graphics.drawString(font, line, 19, CaseMenu.STATUS_Y + (field.row + i) * LINE_HEIGHT, field.color, false)
             }
-        } else {
-            // 冷えた起動で動いているときは、1行目に状態、2行目に理由を出す（#1197）。理由が長くて幅に収まらないときは、
-            // 2行目を「…」で切り、全文は状態の欄を指したときの吹き出しに出す（折り返すと理由の行が欄の外に出る）
-            val status = statusText()
-            graphics.drawString(font, font.split(status, STATUS_WIDTH).firstOrNull() ?: FormattedCharSequence.EMPTY, 19, CaseMenu.STATUS_Y, color, false)
-            graphics.drawString(font, fitToWidth(cold), 19, CaseMenu.STATUS_Y + LINE_HEIGHT, color, false)
         }
-        // つなげないデバイスがあれば、その下の1行に数を出す（#1295）
-        devicesText()?.let { graphics.drawString(font, fitToWidth(it), 19, CaseMenu.STATUS_Y + DEVICES_LINE, LABEL, false) }
     }
 
-    /** [text] を幅 [STATUS_WIDTH] に収める。収まらなければ、末尾を「...」に替える */
-    private fun fitToWidth(text: Component): String {
-        val full = text.string
-        if (font.width(full) <= STATUS_WIDTH) return full
-        return font.plainSubstrByWidth(full, STATUS_WIDTH - font.width(ELLIPSIS)) + ELLIPSIS
+    /** 状態の欄の1つの文。欄の [row] 行目から、[rows] 行まで使う */
+    private class StatusField(val text: Component, val row: Int, val rows: Int, val color: Int)
+
+    /**
+     * 状態の欄に出す文。描く側と吹き出しの側（[cutTextAt]）が同じ一覧と [fit] を使うので、欄に足した文も、
+     * 収まらなければ「...」で切れて、指すと全文が出る（#1443）
+     */
+    private fun statusFields(): List<StatusField> {
+        val color = statusTextColor(menu.status)
+        val cold = coldBootText()
+        return listOfNotNull(
+            // 冷えた起動で動いているときは、1行目に状態、2行目に理由を出す（#1197）。そうでなければ、状態の文が2行まで使う
+            StatusField(statusText(), 0, if (cold == null) 2 else 1, color),
+            cold?.let { StatusField(it, 1, 1, color) },
+            // つなげないデバイスがあれば、その下の1行に数を出す（#1295）
+            devicesText()?.let { StatusField(it, DEVICES_ROW, 1, LABEL) },
+        )
+    }
+
+    private fun fit(field: StatusField): FittedText = TextFit.fit(field.text.string, field.rows, STATUS_WIDTH, font::width)
+
+    /** 指した所の、切れている文の全文。上の2行（状態と冷えた起動の理由）はまとめて指し、数の行は別 */
+    private fun cutTextAt(x: Int, y: Int): List<Component> {
+        if (x < leftPos + 8 || x >= leftPos + imageWidth - 8) return emptyList()
+        val offset = y - topPos - CaseMenu.STATUS_Y
+        if (offset !in 0 until (DEVICES_ROW + 1) * LINE_HEIGHT) return emptyList()
+        val onDevices = offset >= DEVICES_ROW * LINE_HEIGHT
+        return statusFields().filter { (it.row == DEVICES_ROW) == onDevices && fit(it).truncated }.map { it.text }
     }
 
     /** 状態の行（エラーの理由・足りない部品を含む） */
@@ -152,11 +155,10 @@ class CaseScreen(menu: CaseMenu, playerInventory: Inventory, title: Component) :
         /** 状態の行の幅（ランプの右から右の余白まで） */
         const val STATUS_WIDTH = CaseMenu.IMAGE_WIDTH - 19 - 8
         const val TOOLTIP_WIDTH = 160
-        const val ELLIPSIS = "..."
 
-        /** 状態の欄の1行の高さと、数の行の位置（状態の欄の上から） */
+        /** 状態の欄の1行の高さと、数の行の番号（状態の欄の上から） */
         const val LINE_HEIGHT = 9
-        const val DEVICES_LINE = LINE_HEIGHT * 2
+        const val DEVICES_ROW = 2
 
         const val POWER_X = 124
         const val POWER_Y = 18
