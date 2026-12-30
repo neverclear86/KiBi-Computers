@@ -39,7 +39,7 @@ import pro.ikili.kibicomputers.neoforge.registry.KiBiBlocks
  * セーブデータに書くのは、画面のデバイスの address（[deviceAddress]。#65）だけ。
  *
  * サーバーで読み込まれたら、デバイスの登録表（[DeviceWiring.registry]。#129）に載り、壊れた・アンロードしたら外れる
- * （つないでいたマシンからは、すぐに外れる。取っておいた出力は捨てる。#397・#381）。画面の前・下・横・後ろのキーボードは、
+ * （つないでいたマシンからは、すぐに外れる。残った出力は書かない。#397）。画面の前・下・横・後ろのキーボードは、
  * この画面をつないだマシンが続けてつなぐ（[relayKeys]）。
  */
 class ScreenBlockEntity(pos: BlockPos, state: BlockState) :
@@ -133,7 +133,7 @@ class ScreenBlockEntity(pos: BlockPos, state: BlockState) :
         mirror((device as ScreenDevice).display)
     }
 
-    // 画面は最後の表示デバイスを映したままにし、中身を残す。外れた（壊れた・アンロードした）なら、書ききれずに取っておいた出力を捨てる（#381・#397）
+    // 画面は最後の表示デバイスを映したままにし、中身を残す。外れた（壊れた・アンロードした）なら、残った出力をこの画面には書かない（#397）
     override fun onDisconnected(device: Device, removed: Boolean) {
         if (removed) (device as ScreenDevice).discardOutput()
     }

@@ -110,7 +110,6 @@ internal class SavedStateRules(
                 "MountTable.foldingIds" to "ファイルシステムをつなぐときに決め直す（#606、ADR 0051）",
                 "MountTable.folds" to "ファイルシステムをつなぐときに作り直す（#606、ADR 0051）",
                 "OpenFile.retained" to "実行時だけの印（#52、ADR 0082）",
-                "Tty.outputWritten" to "取り出す位置の目印。読み込んだ後は 0 から数え直す（#381）",
                 "Tty.pending" to "入りきらなかった入力の待ちの列。実行時だけ（#609）",
                 "Tty.pendingChunks" to "入りきらなかった入力の待ちの列。実行時だけ（#609）",
                 "Tty.columnMarks" to "編集中の行から求め直せる桁の覚え（#1270）",

@@ -21,7 +21,8 @@ import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
  * - 入力: 接続層から来たキー入力（[input]）を、モード（[TtyMode]）のビットに従って処理する。canonical なら行編集をして、
  *   確定した行だけをプロセスが読める（[read]）。そうでなければ、そのまま読める
  * - 出力: プロセスが書いたバイト（[write]）とエコーをためる。`nlToCrNl` なら LF を CR LF にする。たまったことは
- *   [WakeSink.outputPending] で知らせ（待ち手は起こさない）、tick ごとに [drainOutput] で取り出す
+ *   [WakeSink.outputPending] で知らせる（待ち手は起こさない）。カーネルの文言（[writeKernel]）も同じ列に積む。画面に書く側
+ *   （`Console`）は、[peekOutput] で覗いて書き、読んだ分だけ [consumeOutput] で除く（#1296）
  * - Ctrl+C・Ctrl+\ は [TtyInputResult.signals] で返す。画面の大きさ（[size]）とその世代（[sizeGeneration]）も持つ
  * - canonical では、エコーしているときに確定した行を履歴に残し、上下の矢印（`ESC [ A`・`ESC [ B`）で編集中の行に呼び戻す（#96）。
  *   ほかの `ESC [` と `ESC O` のシーケンスは行に入れずに読み捨てる。呼び戻すのは、配っていない出力が空か、消去とエコーが収まる
@@ -34,7 +35,8 @@ import pro.ikili.kibicomputers.core.kernel.wait.WakeSink
  * 状態はどれも番号・真偽・バイト列（保存の対象。書き出す形は #82。待ちの列だけは保存しない）。カーネルロックの中で使う。
  *
  * @param inputCapacity 入力の上限（読める入力＋編集中の行の合計）
- * @param outputCapacity 配っていない出力の上限（エコーはこれを [ECHO_SLACK_BYTES] まで超えて積める）
+ * @param outputCapacity 配っていない出力の上限（エコーはこれを [ECHO_SLACK_BYTES] まで、カーネルの文言はさらに
+ *   [KERNEL_SLACK_BYTES] まで超えて積める）
  */
 internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObject() {
     init {
@@ -46,7 +48,7 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
     override val footprint: HostFootprint
         get() = HostFootprint.counted(
             ObjectQuota.CONSOLE,
-            (4L + 8) * inputCapacity + outputCapacity + ECHO_SLACK_BYTES + HISTORY_MAX_BYTES + (1L + 8) * PENDING_INPUT_BYTES,
+            (4L + 8) * inputCapacity + outputLimit(outputCapacity) + HISTORY_MAX_BYTES + (1L + 8) * PENDING_INPUT_BYTES,
         )
 
     /** モード（既定は [TtyMode.COOKED]。[setMode] で変える） */
@@ -92,14 +94,7 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
     private var columnKnown = 0
 
     /** 配っていない出力 */
-    private val output = TtyBytes(outputCapacity + ECHO_SLACK_BYTES)
-
-    /**
-     * これまでに出力に積んだバイト数（#381。取り出す位置の目印 [drainOutput] に使う）。実行時だけの値で、保存しない
-     * （読み込んだ後は 0 から数え直す）
-     */
-    var outputWritten: Long = 0
-        private set
+    private val output = TtyBytes(outputLimit(outputCapacity))
 
     /** 編集中の行が始まった出力の桁 */
     private var lineStartColumn = 0
@@ -289,19 +284,36 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
     }
 
     /**
-     * たまった出力を、[outputWritten] が [upTo] だった時点までに積んだ分だけ取り出す（既定は全部）。
-     * 書けなかった状態から空いたら `(id, WRITABLE)` を知らせる。取り出すものがなければ `null`
+     * カーネルの文言 [bytes]（改行は CR LF にしてある）を、プロセスの出力と同じ列に積む（#1296）。モードによらずそのまま積む。
+     * 入りきらなければ、行の途中で切れないように、何も積まずに `false`
      */
-    fun drainOutput(sink: WakeSink, upTo: Long = Long.MAX_VALUE): ByteArray? {
-        // まだ残っている分のうち、upTo より後に積んだ分を除く
-        val later = (outputWritten - upTo).coerceIn(0L, output.length.toLong()).toInt()
-        val n = output.length - later
-        if (n <= 0) return null
+    fun writeKernel(bytes: ByteArray, sink: WakeSink): Boolean {
+        if (output.length + bytes.size > outputLimit(outputCapacity)) return false
+        for (b in bytes) put(b.toInt() and 0xFF)
+        if (outputAdded) sink.outputPending(id)
+        outputAdded = false
+        return true
+    }
+
+    /**
+     * TTY ができる前のカーネルの文言 [bytes] を、残っている出力の前に入れる（保存から戻したとき。#1296）。入りきらなければ何もせずに `false`。
+     * 文言は行で終わっているので、今の桁は変えない
+     */
+    fun prependKernel(bytes: ByteArray): Boolean {
+        if (output.length + bytes.size > outputLimit(outputCapacity)) return false
+        output.addFirst(bytes)
+        return true
+    }
+
+    /** たまった出力の先頭の写し（[max] バイトまで。除かない） */
+    fun peekOutput(max: Int): ByteArray = output.peek(max)
+
+    /** たまった出力の先頭から [n] バイトを除く。書けなかった状態から空いたら `(id, WRITABLE)` を知らせる */
+    fun consumeOutput(n: Int, sink: WakeSink) {
+        if (n == 0) return
         val wasBlocked = !isReady(WaitCondition.WRITABLE)
-        val bytes = ByteArray(n)
-        output.take(bytes, 0, n)
+        output.skip(n)
         if (wasBlocked && isReady(WaitCondition.WRITABLE)) sink.wake(WaitKey(id, WaitCondition.WRITABLE))
-        return bytes
     }
 
     /**
@@ -335,7 +347,7 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
         return true
     }
 
-    /** 写し（#82）。[outputWritten] と待ちの列（#609）は実行時だけなので写さない（写しでは 0・空） */
+    /** 写し（#82）。待ちの列（#609）は実行時だけなので写さない（写しでは空） */
     override fun copyForSnapshot(): KernelObject {
         val out = SnapshotWriter(64 + input.length + line.length + output.length + history.totalBytes)
         writeSnapshot(out)
@@ -344,7 +356,7 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
 
     /**
      * 保存する値をすべて書く（#82、ADR 0082。`KERNEL` 節の `Tty`）。private の欄はここと [readSnapshot] でだけ触る。
-     * [outputWritten] と待ちの列（#609）は実行時だけなので書かない
+     * 待ちの列（#609）は実行時だけなので書かない
      */
     fun writeSnapshot(out: SnapshotWriter) {
         out.i32(inputCapacity)
@@ -865,7 +877,6 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
 
     private fun put(b: Int) {
         output.add(b.toByte())
-        outputWritten++
         outputAdded = true
         trackColumn(b)
     }
@@ -904,6 +915,15 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
 
         /** エコーが出力の上限を超えて積める量（バイト。仮の値。確定は #251） */
         const val ECHO_SLACK_BYTES: Int = 1024
+
+        /**
+         * カーネルの文言が、エコーの分も超えて積める量（バイト。#1296。仮の値。確定は #251）。プロセスの出力とエコーは使えないので、
+         * それらがいっぱいでも文言が入る。小さくするときは、前の保存を読めるように [readSnapshot] の上限を今の値のまま残す
+         */
+        const val KERNEL_SLACK_BYTES: Int = 2048
+
+        /** 配っていない出力の、余白を含めた上限（バイト） */
+        private fun outputLimit(capacity: Int): Int = capacity + ECHO_SLACK_BYTES + KERNEL_SLACK_BYTES
 
         /**
          * 入りきらなかった入力の待ちの列の上限（バイト。#609）。入力がいっぱいでも1回の貼り付けを欠けずに受けられるよう、
@@ -969,7 +989,7 @@ internal class Tty(val inputCapacity: Int, val outputCapacity: Int) : KernelObje
             if (lineLengths.any { it < 0 } || (lineCount > 0 && lineLengths.sumOf { it.toLong() } != inBytes.size.toLong())) {
                 throw SnapshotFormatException("TTY の行の区切りが入力と合わない")
             }
-            val outBytes = input.blob(outCap + ECHO_SLACK_BYTES)
+            val outBytes = input.blob(outputLimit(outCap))
             tty.input.replaceWith(inBytes)
             tty.lines.replaceWith(lineLengths)
             tty.line.replaceWith(editing)

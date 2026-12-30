@@ -1712,9 +1712,9 @@ internal class ProcessRunner(private val machine: Machine) {
      * 末尾で呼ぶテスト用のフック（[pro.ikili.kibicomputers.core.kernel.KernelTestHooks.afterFinishLocked]。#1099）も、この決まりに従う
      */
     fun finishLocked(rt: ProcessRuntime, state: ProcessState, exitCode: Int?) {
-        // コンソールの出力の予約を戻す（#890）。予約してから pumpConsole で消すまでの間にスタックが尽きても、ここ（浅いところ）で戻る。
+        // コンソールの出力の予約を戻す（#890）。予約してから Console.pumpFromProcess で消すまでの間にスタックが尽きても、ここ（浅いところ）で戻る。
         // 戻した後に TTY に残った分は、書き手のいない出力としてメインスレッドが配る
-        machine.releaseConsolePumpLocked(rt)
+        machine.console.unreserveLocked(rt)
         val process = rt.process
         if (process.state.isTerminal) return
         machine.kernel.processes.finish(process, state)
@@ -2758,14 +2758,14 @@ internal class ProcessRunner(private val machine: Machine) {
             }
         }
 
-        override fun reserveConsoleFlushLocked() = machine.reserveConsolePumpLocked(rt)
+        override fun reserveConsoleFlushLocked() = machine.console.reserveLocked(rt)
 
         override fun flushConsole() {
             hooks.beforeConsoleFlush?.invoke(machine, rt.pid)
-            val cells = machine.pumpConsole(reservedBy = rt)
-            if (cells <= 0 || rt.process.unmetered) return
-            // 書いた分は、手持ちがあれば払う（手持ちがない呼び出し元では払わない）
-            lock.withLockValue { deductLocked(rt, cells * MachineLimits.CONSOLE_FUEL_PER_CELL) }
+            machine.console.pumpFromProcess(rt) { cells ->
+                // 書いた分は、手持ちがあれば払う（手持ちがない呼び出し元では払わない）
+                if (!rt.process.unmetered) lock.withLockValue { deductLocked(rt, cells * MachineLimits.CONSOLE_FUEL_PER_CELL) }
+            }
         }
     }
 }

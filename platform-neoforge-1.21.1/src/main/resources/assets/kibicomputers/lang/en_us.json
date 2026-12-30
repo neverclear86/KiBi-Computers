@@ -230,8 +230,6 @@
   "kibicomputers.configuration.machine.consoleInputKiB.tooltip": "Console input buffer of one computer (typed and unread input), in KiB. Applies when a computer cold-boots.",
   "kibicomputers.configuration.machine.consoleOutputKiB": "Console output (KiB)",
   "kibicomputers.configuration.machine.consoleOutputKiB.tooltip": "Console output buffer of one computer, in KiB. Programs wait when it is full. Applies when a computer cold-boots.",
-  "kibicomputers.configuration.machine.maxPendingConsoleKiB": "Unshown console output (KiB)",
-  "kibicomputers.configuration.machine.maxPendingConsoleKiB.tooltip": "Maximum console output of one computer waiting to be shown, in KiB. Output beyond this is dropped.",
   "kibicomputers.configuration.cpu.tier1FuelPerTick": "Tier 1 fuel per tick",
   "kibicomputers.configuration.cpu.tier1FuelPerTick.tooltip": "Fuel (WebAssembly instructions, roughly) per tick of a tier 1 CPU.",
   "kibicomputers.configuration.cpu.tier1MaxDevices": "Tier 1 devices",

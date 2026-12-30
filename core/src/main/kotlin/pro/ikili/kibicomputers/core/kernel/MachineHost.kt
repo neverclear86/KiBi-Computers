@@ -22,7 +22,13 @@ public fun interface MachineHost {
     public fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?)
 
     /**
-     * 画面のデバイスがないときのコンソールの出力（起動のログ、カーネルのメッセージ、標準出力など）。
+     * 画面のデバイスがないときのコンソールの出力を、[onConsoleOutput] で受け取るか。`false` なら、カーネルがその場で捨てる
+     * （プロセスは、受け手のない出力のために次の tick を待たない。#1296）。どのスレッドからも呼ぶので、待たずに答える
+     */
+    public fun receivesConsoleOutput(): Boolean = true
+
+    /**
+     * 画面のデバイスがないときのコンソールの出力（起動のログ、カーネルのメッセージ、標準出力など。[receivesConsoleOutput] のときだけ）。
      * 画面のデバイス（`Machine.devices` の `primaryScreen`。#65）をつないでいる間は、そこへ書き、ここには渡さない。
      * 中身はコンソールの TTY を通ったバイト列（#60）。改行はいつも CR LF になっている（TTY の出力も、カーネルのメッセージも）。
      * エスケープシーケンスなど、端末としての解釈は受け取る側が行う（#61）。続けて積まれた出力は、1回にまとめて渡す。

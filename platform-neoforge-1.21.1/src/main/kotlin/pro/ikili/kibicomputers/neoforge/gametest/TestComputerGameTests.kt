@@ -129,7 +129,6 @@ object TestComputerGameTests {
         val (case, screen, keyboard) = build(helper)
         helper.assertTrue(case.pressPowerButton() == ComputerStatus.RUNNING, "case should be running")
         val machine = case.computer.machine!!
-        val console = case.wiring.connectedScreenDevice!!
         // 壊した直後に確かめたこと（succeedWhen は失敗すると次の tick にやり直すので、結果を取っておく）
         var problem: String? = null
         var broken = false
@@ -144,7 +143,6 @@ object TestComputerGameTests {
                     case.wiring.connectedScreen != null -> "breaking the screen should disconnect it at once"
                     case.wiring.connectedScreenDevice != null || machine.devices.primaryScreen != null -> "breaking the screen should detach the screen device"
                     case.wiring.connectedKeyboard != null || keyboard.owner != null -> "breaking the screen should free the keyboard"
-                    console.backlogBytes != 0 -> "nothing should be kept for the removed screen: ${console.backlogBytes}"
                     else -> null
                 }
             }

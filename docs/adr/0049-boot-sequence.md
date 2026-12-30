@@ -4,6 +4,7 @@
 - Issue: #49（task）。前提: ADR 0043（カーネル全体）、0044（MC 層との境界）、0045（プロセスの生成）、0051（VFS）
 - 後続: #99（起動部品の中身と探す順。ADR 0099 で決めた: 優先する起動ディスクを先に試す `BootConfig.preferredBootDisk`、ドローンなど向けのプログラムだけの起動 `BootConfig.firmwareProgram`）、#52・#55（起動ディスクのファイルシステム）、#306（停止・再起動のシステムコール。ABI は #73）、#81（戻したマシンの init）、#121（電源ボタン）
 - 番号は Issue 番号にそろえている
+- コンソールの文言の届け方（CRASHED の理由を含む）の今の決まりは [docs/design/stage1-basic-os.md](../design/stage1-basic-os.md) の 3.4 節の「出力の道」（#1296、ADR 1296）
 
 ## 決めたこと（要約）
 

@@ -230,8 +230,6 @@
   "kibicomputers.configuration.machine.consoleInputKiB.tooltip": "1台のコンピューターのコンソールの入力のバッファ（入力して読まれていない分）の大きさ（KiB）。冷えた起動のときに効く。",
   "kibicomputers.configuration.machine.consoleOutputKiB": "コンソールの出力（KiB）",
   "kibicomputers.configuration.machine.consoleOutputKiB.tooltip": "1台のコンピューターのコンソールの出力のバッファの大きさ（KiB）。いっぱいならプログラムが待つ。冷えた起動のときに効く。",
-  "kibicomputers.configuration.machine.maxPendingConsoleKiB": "表示を待つ出力（KiB）",
-  "kibicomputers.configuration.machine.maxPendingConsoleKiB.tooltip": "1台のコンピューターの、表示を待っているコンソールの出力の上限（KiB）。超えた分は捨てる。",
   "kibicomputers.configuration.cpu.tier1FuelPerTick": "ティア 1 の燃料（1 tick）",
   "kibicomputers.configuration.cpu.tier1FuelPerTick.tooltip": "ティア 1 の CPU の 1 tick の燃料（おおよそ WebAssembly の命令の数）。",
   "kibicomputers.configuration.cpu.tier1MaxDevices": "ティア 1 のデバイスの数",

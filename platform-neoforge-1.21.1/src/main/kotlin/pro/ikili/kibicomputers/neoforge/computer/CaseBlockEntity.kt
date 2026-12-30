@@ -116,7 +116,7 @@ class CaseBlockEntity(pos: BlockPos, state: BlockState) :
             if (computer.machine == null && wiring.connectedMachine === machine) wiring.disconnect()
         }
 
-        override fun onConsoleOutput(machine: Machine, bytes: ByteArray) = wiring.onConsoleOutput(machine, bytes)
+        override fun receivesConsoleOutput(): Boolean = wiring.receivesConsoleOutput()
 
         override fun onBootFailed(machine: Machine, failure: BootFailure, detail: String) {
             wiring.onBootFailed(machine, failure, detail)

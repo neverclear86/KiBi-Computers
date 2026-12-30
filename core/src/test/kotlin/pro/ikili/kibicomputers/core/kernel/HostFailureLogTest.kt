@@ -10,6 +10,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import pro.ikili.kibicomputers.core.device.SCREEN_ADDRESS
 import pro.ikili.kibicomputers.core.device.ScreenDevice
+import pro.ikili.kibicomputers.core.device.lines
 import pro.ikili.kibicomputers.core.display.TextBuffer
 import pro.ikili.kibicomputers.core.persist.MachineIdIndex
 import pro.ikili.kibicomputers.core.persist.MachineOwner
@@ -394,19 +395,26 @@ class HostFailureLogTest {
     }
 
     @Test
-    fun `出力を止めている相手の再開が投げると、出力の再開の種類でWARNINGが出る`() = timeout(limit) {
+    fun `端末が例外を投げ続けても、投げた塊だけを捨て、直れば次の出力が流れる`() = timeout(limit) {
         Captured().use { logs ->
             Harness().use { h ->
                 val m = h.machine(host = QuietHost())
-                m.holdConsoleOutput { throw IllegalStateException("再開のバグ") }
+                val screen = ScreenDevice(TextBuffer(20, 3), 2)
+                var broken = true
+                val real = screen.display.consoleSink
+                m.console.retarget(object : ConsoleSink by real {
+                    override fun write(bytes: ByteArray, budget: Long): Int =
+                        if (broken) throw IllegalStateException("端末のバグ") else real.write(bytes, budget)
+                })
+                m.writeConsole("lost".toByteArray())
                 h.scheduler.tick()
+                assertEquals(0, m.console.pendingBytes, "投げた塊を残さない")
+                assertEquals(4, m.console.droppedBytes.get())
+                assertEquals(1, logs.of(m, Level.WARNING).size)
+                broken = false
+                m.writeConsole("ok".toByteArray())
                 h.scheduler.tick()
-                m.releaseConsoleOutput()
-                val warning = logs.of(m, Level.WARNING).single()
-                assertTrue(warning.message.contains("出力の再開"), warning.message)
-                assertTrue(warning.message.contains("再開のバグ"))
-                assertNotNull(warning.thrown)
-                assertEquals(1, logs.of(m, Level.FINE).size, "止めている間は毎 tick 回るので、2回目からは DEBUG")
+                assertEquals("ok", screen.display.lines()[0])
             }
         }
     }

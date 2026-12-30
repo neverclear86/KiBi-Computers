@@ -285,7 +285,7 @@ internal class MachineSwapper(
                 postpone = postponeReasonLocked(m)
                 if (postpone == null) {
                     processes = m.describeProcesses()
-                    captured = states.capture(m, base, FullSaveRule(1.0)) { if (plan.sabotage == SwapPlan.Sabotage.DROP_PENDING_OUTPUT) m.consoleTtyLocked().drainOutput(m.wakeSink) }
+                    captured = states.capture(m, base, FullSaveRule(1.0)) { if (plan.sabotage == SwapPlan.Sabotage.DROP_PENDING_OUTPUT) m.consoleTtyLocked().let { it.consumeOutput(it.outputAvailable, m.wakeSink) } }
                 }
             }
             postpone != null || captured != null

@@ -48,15 +48,40 @@ internal class TtyBytes(private val limit: Int) {
         length += other.length
     }
 
+    /** 後ろに [bytes] を全部足す */
+    fun addAll(bytes: ByteArray) {
+        ensureRoom(bytes.size)
+        System.arraycopy(bytes, 0, buffer!!, head + length, bytes.size)
+        length += bytes.size
+    }
+
     /** 先頭から [n] バイトを [dst] の [off] に写して取り除く */
     fun take(dst: ByteArray, off: Int, n: Int) {
         require(n in 0..length) { "範囲外: $n" }
         if (n == 0) return
         System.arraycopy(buffer!!, head, dst, off, n)
+        skip(n)
+    }
+
+    /** 先頭から [n] バイトを取り除く */
+    fun skip(n: Int) {
+        require(n in 0..length) { "範囲外: $n" }
         head += n
         length -= n
         stableLength = 0
         if (length == 0) clear()
+    }
+
+    /** 先頭の写し（[max] バイトまで。取り除かない） */
+    fun peek(max: Int): ByteArray {
+        val n = minOf(max, length)
+        return if (n == 0) ByteArray(0) else buffer!!.copyOfRange(head, head + n)
+    }
+
+    /** 先頭の前に [bytes] を足す */
+    fun addFirst(bytes: ByteArray) {
+        if (length + bytes.size > limit) throw IllegalStateException("上限 $limit を超える")
+        replaceWith(bytes + peek(length))
     }
 
     /** 中身を全部取り出す */
@@ -67,10 +92,7 @@ internal class TtyBytes(private val limit: Int) {
     }
 
     /** 中身の写し（取り除かない） */
-    fun toByteArray(): ByteArray {
-        if (length == 0) return ByteArray(0)
-        return buffer!!.copyOfRange(head, head + length)
-    }
+    fun toByteArray(): ByteArray = peek(length)
 
     /** 後ろから [n] バイトを取り除く */
     fun dropLast(n: Int) {

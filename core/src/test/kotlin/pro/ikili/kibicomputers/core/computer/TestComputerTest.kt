@@ -99,7 +99,7 @@ class TestComputerTest {
             assertEquals(null, case.machine)
 
             // 画面を消して、つなぎを外す
-            console.reset()
+            console.display.resetTerminal()
             assertTrue(lines(screen).all { it.isEmpty() })
             machine.devices.detach(screenAddress)
             machine.devices.detach(keyboardAddress)

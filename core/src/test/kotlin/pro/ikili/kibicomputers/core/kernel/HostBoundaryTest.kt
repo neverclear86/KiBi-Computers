@@ -6,12 +6,15 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import pro.ikili.kibicomputers.core.kernel.io.WriteResult
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
+import pro.ikili.kibicomputers.core.kernel.tty.Tty
 import java.nio.file.Paths
 import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
@@ -91,7 +94,7 @@ class HostBoundaryTest {
     }
 
     @Test
-    fun `コンソールと積んだ処理はtickの中でメインスレッドから、起きた順に配られ、続いたコンソールはまとまる`() = timeout(limit) {
+    fun `コンソールと積んだ処理はtickの中でメインスレッドから配られ、コンソールは1本の列として書いた順にまとまる`() = timeout(limit) {
         Harness().use { h ->
             val host = RecordingHost()
             val m = h.machine(host = host)
@@ -116,9 +119,8 @@ class HostBoundaryTest {
             assertEquals(
                 listOf(
                     "state:RUNNING",
-                    "console:hello",
+                    "console:hello!",
                     "callback:1",
-                    "console:!",
                     "callback:2",
                     "state:STOPPED",
                 ),
@@ -162,19 +164,66 @@ class HostBoundaryTest {
     }
 
     @Test
-    fun `配っていない出力が上限を超えた分は捨てる`() = timeout(limit) {
+    fun `TTYができる前のカーネルの文言は控えに入り、入りきらない行は丸ごと捨て、TTYができたら先頭に出る`() = timeout(limit) {
         Harness().use { h ->
             val host = RecordingHost()
             val m = h.machine(host = host)
-            val max = MachineLimits.MAX_PENDING_CONSOLE_BYTES.toInt()
-            assertTrue(m.writeConsole(ByteArray(max - 10) { 'a'.code.toByte() }))
-            assertFalse(m.writeConsole(ByteArray(30) { 'b'.code.toByte() }))
-            assertEquals(20, m.droppedConsoleBytes.get())
-            assertFalse(m.writeConsole(byteArrayOf(1)))
+            fun text() = synchronized(host.console) { host.console.toString(Charsets.UTF_8) }
+            val line = "a".repeat(Tty.KERNEL_SLACK_BYTES - 12)
+            assertTrue(m.writeConsole("$line\n".toByteArray()))
+            assertFalse(m.writeConsole("too long line\n".toByteArray()))
+            assertEquals(15, m.console.droppedBytes.get())
+            assertTrue(m.writeConsole("fits\n".toByteArray()))
+            m.lock.withLockValue { m.consoleTtyLocked().write("tty".toByteArray(), 0, 3, m.wakeSink) }
             h.scheduler.tick()
-            assertEquals(max, synchronized(host.console) { host.console.size() })
+            assertEquals("$line\r\nfits\r\ntty", text())
             // 配った後はまた積める
-            assertTrue(m.writeConsole(ByteArray(max)))
+            assertTrue(m.writeConsole("$line\n".toByteArray()))
+        }
+    }
+
+    @Test
+    fun `受け取らない接続層で画面がなければ、その場で捨て、書き手は次のtickを待たない`() = timeout(limit) {
+        Harness().use { h ->
+            val delivered = AtomicInteger()
+            val m = h.machine(
+                host = object : MachineHost {
+                    override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) = Unit
+
+                    override fun receivesConsoleOutput(): Boolean = false
+
+                    override fun onConsoleOutput(machine: Machine, bytes: ByteArray) {
+                        delivered.incrementAndGet()
+                    }
+                },
+            )
+            m.giveFuel()
+            val payload = ByteArray(m.config.consoleOutputBytes)
+            val written = AtomicReference<Int>()
+            val pid = m.spawnTest(
+                h.program(hostCallModule()),
+                runDriver(configure = { ctx, b ->
+                    b.host(ctx) { c, _, _ ->
+                        // 1 回で TTY がいっぱいになる量を、tick を挟まずに 5 回書ける
+                        var total = 0
+                        repeat(5) {
+                            val r = c.withKernelLock {
+                                m.consoleTtyLocked().write(payload, 0, payload.size, c.wakeSink).also { c.reserveConsoleFlushLocked() }
+                            }
+                            total += (r as WriteResult.Bytes).count
+                            c.flushConsole()
+                        }
+                        written.set(total)
+                        LongArray(0)
+                    }
+                }),
+            )
+            eventually { m.stateOf(pid) == ProcessState.EXITED }
+            assertEquals(5 * payload.size, written.get())
+            m.writeConsoleLine("kibi: nobody reads this")
+            h.scheduler.tick()
+            assertEquals(0, m.console.pendingBytes)
+            assertEquals(0, delivered.get())
         }
     }
 

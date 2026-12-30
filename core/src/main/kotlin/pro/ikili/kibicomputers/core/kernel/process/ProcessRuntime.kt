@@ -113,8 +113,8 @@ internal class ProcessRuntime(
     var threadHoldGroup: FairShareGroup? = null
 
     /**
-     * コンソールの TTY に書いて、まだ `Machine.pumpConsole` で書いていない（`Machine.consolePumpsReserved` に 1 つ数えている。#419・#890）。
-     * カーネルロックの中で読み書きする。`Machine.reserveConsolePumpLocked` が立て、`Machine.releaseConsolePumpLocked`（`pumpConsole` と
+     * コンソールの TTY に書いて、まだ `Console.pumpFromProcess` で書き終えていない（`Console.reserved` に 1 つ数えている。#419・#890）。
+     * カーネルロックの中で書く。`Console.reserveLocked` が立て、`Console.unreserveLocked`（`pumpFromProcess` と
      * プロセスの終わりの [ProcessRunner.finishLocked]）が下ろす。数との間に呼び出しを挟まないよう、setter を通さないフィールドにする
      */
     @JvmField
