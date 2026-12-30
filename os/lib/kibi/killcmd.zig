@@ -31,7 +31,8 @@ pub fn run(args: []const []const u8, jobs: ?Jobs, print: Print) u8 {
     var rest = args;
     if (rest.len > 0 and cli.eql(rest[0], "-l")) {
         for (signals) |s| {
-            if (!print(s.name) or !print("\n")) return 1;
+            // 書けなければやめる。読み手が閉じた（`PIPE`）ときは 0 のまま。ほかの失敗は [Print] の側が知らせて 1 にする
+            if (!print(s.name) or !print("\n")) break;
         }
         return 0;
     }

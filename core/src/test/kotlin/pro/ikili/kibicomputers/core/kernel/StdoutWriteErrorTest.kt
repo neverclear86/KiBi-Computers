@@ -31,60 +31,84 @@ import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 /**
  * 標準出力に書けなかったときの扱い（#1442。設計書 stage1-basic-os.md の決定 13）。書いている途中でディスクがいっぱいになる先に
  * 書かせ、理由の 1 行と 0 でない終了コードになることを、`/bin` のコマンドの表とシェルの組み込みで確かめる。読み手が先に
- * 閉じた（`PIPE`）ときは、何も出ない。`/bin` にコマンドを足したら、[commands]（標準出力に書く）か [silent] に足す
+ * 閉じた（`PIPE`）ときは、何も出ず、書く側の終了コードは表のとおり。`/bin` にコマンドを足したら、[commands]（標準出力に書く）か
+ * [silent] に足す
  */
 class StdoutWriteErrorTest {
     private val limit = Duration.ofSeconds(240)
 
-    /** [line]（行き先のリダイレクトは付けない）を動かすと、[name] の理由の行を出して [status] で終わる */
-    private class Case(val line: String, val status: Int = 1, val name: String = line.substringAfter("/bin/").substringBefore(' '))
+    /**
+     * [line]（行き先のリダイレクトは付けない）を動かすと、[name] の理由の行を出して [status] で終わる。読み手が先に閉じた
+     * パイプに書いたときは、何も知らせずに [pipe] で終わる
+     */
+    private class Case(val line: String, val pipe: Int, val status: Int = 1, val name: String = line.substringAfter("/bin/").substringBefore(' '))
+
+    /** シェルの組み込み [name] を [line] の形で動かす。[pipe] は [Case.pipe] と同じ */
+    private class Builtin(val name: String, val line: String, val pipe: Int)
 
     /** `/bin` の、標準出力に書くコマンドと、その書き方 */
     private val commands: Map<String, List<Case>> = mapOf(
-        "access" to listOf(Case("/bin/access")),
-        "basename" to listOf(Case("/bin/basename /a/b")),
-        "cat" to listOf(Case("/bin/cat /home/f"), Case("echo a | /bin/cat")),
-        "clear" to listOf(Case("/bin/clear")),
-        "cut" to listOf(Case("/bin/cut -c 1 /home/f")),
-        "date" to listOf(Case("/bin/date")),
-        "devcall" to listOf(Case("/bin/devcall test:dev get")),
-        "df" to listOf(Case("/bin/df")),
-        "diff" to listOf(Case("/bin/diff /home/f /home/g", status = 2), Case("/bin/diff -u /home/f /home/g", status = 2)),
-        "dirname" to listOf(Case("/bin/dirname /a/b")),
-        "du" to listOf(Case("/bin/du /home/f")),
-        "echo" to listOf(Case("/bin/echo x"), Case("/bin/echo -n x")),
-        "env" to listOf(Case("/bin/env")),
-        "find" to listOf(Case("/bin/find /home")),
+        "access" to listOf(Case("/bin/access", pipe = 0)),
+        "basename" to listOf(Case("/bin/basename /a/b", pipe = 0)),
+        "cat" to listOf(Case("/bin/cat /home/f", pipe = 1), Case("echo a | /bin/cat", pipe = 1)),
+        "clear" to listOf(Case("/bin/clear", pipe = 1)),
+        "cut" to listOf(Case("/bin/cut -c 1 /home/f", pipe = 1)),
+        "date" to listOf(Case("/bin/date", pipe = 0)),
+        "devcall" to listOf(Case("/bin/devcall test:dev get", pipe = 1)),
+        "df" to listOf(Case("/bin/df", pipe = 1)),
+        "diff" to listOf(Case("/bin/diff /home/f /home/g", pipe = 2, status = 2), Case("/bin/diff -u /home/f /home/g", pipe = 2, status = 2)),
+        "dirname" to listOf(Case("/bin/dirname /a/b", pipe = 0)),
+        "du" to listOf(Case("/bin/du /home/f", pipe = 1)),
+        "echo" to listOf(Case("/bin/echo x", pipe = 1), Case("/bin/echo -n x", pipe = 1)),
+        "env" to listOf(Case("/bin/env", pipe = 0)),
+        "find" to listOf(Case("/bin/find /home", pipe = 1)),
         "grep" to listOf(
-            Case("/bin/grep a /home/f", status = 2),
-            Case("/bin/grep -c a /home/f", status = 2),
-            Case("/bin/grep -l a /home/f", status = 2),
+            Case("/bin/grep a /home/f", pipe = 0, status = 2),
+            Case("/bin/grep -c a /home/f", pipe = 0, status = 2),
+            Case("/bin/grep -l a /home/f", pipe = 0, status = 2),
         ),
-        "head" to listOf(Case("/bin/head /home/f"), Case("/bin/head -c 3 /home/f"), Case("/bin/head /home/f /home/g")),
-        "kill" to listOf(Case("/bin/kill -l")),
-        "less" to listOf(Case("/bin/less /home/f")),
-        "ls" to listOf(Case("/bin/ls /home"), Case("/bin/ls -l /home")),
-        "lsdev" to listOf(Case("/bin/lsdev"), Case("/bin/lsdev -l")),
-        "man" to listOf(Case("/bin/man cat"), Case("/bin/man -k cat")),
-        "more" to listOf(Case("/bin/more /home/f")),
-        "mount" to listOf(Case("/bin/mount"), Case("/bin/mount -l")),
-        "nano" to listOf(Case("/bin/nano -h")),
-        "printenv" to listOf(Case("/bin/printenv"), Case("/bin/printenv PATH")),
-        "ps" to listOf(Case("/bin/ps")),
-        "pwd" to listOf(Case("/bin/pwd")),
-        "seq" to listOf(Case("/bin/seq 3"), Case("/bin/seq 100000")),
-        "sort" to listOf(Case("/bin/sort /home/f")),
-        "stat" to listOf(Case("/bin/stat /home/f")),
-        "tail" to listOf(Case("/bin/tail /home/f"), Case("/bin/tail -n +1 /home/f"), Case("/bin/tail /home/f /home/g")),
-        "tee" to listOf(Case("echo a | /bin/tee")),
-        "tr" to listOf(Case("echo a | /bin/tr a b")),
-        "uniq" to listOf(Case("/bin/uniq /home/f")),
-        "vi" to listOf(Case("/bin/vi -h")),
-        "wc" to listOf(Case("/bin/wc /home/f")),
-        "which" to listOf(Case("/bin/which cat")),
+        "head" to listOf(Case("/bin/head /home/f", pipe = 1), Case("/bin/head -c 3 /home/f", pipe = 1), Case("/bin/head /home/f /home/g", pipe = 1)),
+        "kill" to listOf(Case("/bin/kill -l", pipe = 0)),
+        "less" to listOf(Case("/bin/less /home/f", pipe = 0)),
+        "ls" to listOf(Case("/bin/ls /home", pipe = 1), Case("/bin/ls -l /home", pipe = 1)),
+        "lsdev" to listOf(Case("/bin/lsdev", pipe = 1), Case("/bin/lsdev -l", pipe = 1)),
+        "man" to listOf(Case("/bin/man cat", pipe = 0), Case("/bin/man -k cat", pipe = 0)),
+        "more" to listOf(Case("/bin/more /home/f", pipe = 0)),
+        "mount" to listOf(Case("/bin/mount", pipe = 1), Case("/bin/mount -l", pipe = 1)),
+        "nano" to listOf(Case("/bin/nano -h", pipe = 0)),
+        "printenv" to listOf(Case("/bin/printenv", pipe = 0), Case("/bin/printenv PATH", pipe = 0)),
+        "ps" to listOf(Case("/bin/ps", pipe = 1)),
+        "pwd" to listOf(Case("/bin/pwd", pipe = 1)),
+        "seq" to listOf(Case("/bin/seq 3", pipe = 0), Case("/bin/seq 100000", pipe = 0)),
+        "sort" to listOf(Case("/bin/sort /home/f", pipe = 0)),
+        "stat" to listOf(Case("/bin/stat /home/f", pipe = 1)),
+        "tail" to listOf(Case("/bin/tail /home/f", pipe = 1), Case("/bin/tail -n +1 /home/f", pipe = 1), Case("/bin/tail /home/f /home/g", pipe = 1)),
+        "tee" to listOf(Case("echo a | /bin/tee", pipe = 0)),
+        "tr" to listOf(Case("echo a | /bin/tr a b", pipe = 1)),
+        "uniq" to listOf(Case("/bin/uniq /home/f", pipe = 0)),
+        "vi" to listOf(Case("/bin/vi -h", pipe = 0)),
+        "wc" to listOf(Case("/bin/wc /home/f", pipe = 0)),
+        "which" to listOf(Case("/bin/which cat", pipe = 0)),
         // 自分では書かない。起こした echo が知らせ、xargs は子の失敗の 123 で終わる
-        "xargs" to listOf(Case("echo a | /bin/xargs", name = "echo", status = 123)),
-        "yes" to listOf(Case("/bin/yes"), Case("/bin/yes ${'$'}(printf %05000d 0)")),
+        "xargs" to listOf(Case("echo a | /bin/xargs", pipe = 123, name = "echo", status = 123)),
+        "yes" to listOf(Case("/bin/yes", pipe = 0), Case("/bin/yes ${'$'}(printf %05000d 0)", pipe = 0)),
+    )
+
+    /** 標準出力に書くシェルの組み込みと、その書き方 */
+    private val builtins: List<Builtin> = listOf(
+        Builtin("echo", "echo x", pipe = 1),
+        Builtin("printf", "printf x", pipe = 1),
+        Builtin("printf", "printf 'x\\c'", pipe = 0),
+        Builtin("pwd", "pwd", pipe = 1),
+        Builtin("cd", "cd -", pipe = 0),
+        Builtin("export", "export -p", pipe = 1),
+        Builtin("readonly", "readonly -p", pipe = 1),
+        Builtin("set", "set", pipe = 1),
+        Builtin("set", "set -o", pipe = 0),
+        Builtin("type", "type cd ls", pipe = 0),
+        Builtin("command", "command -v cd", pipe = 0),
+        Builtin("kill", "kill -l", pipe = 0),
+        Builtin("jobs", "jobs", pipe = 1),
     )
 
     /** 標準出力に書かないコマンド */
@@ -181,27 +205,12 @@ class StdoutWriteErrorTest {
 
     @Test
     fun `シェルの組み込みも、書けないと理由を1行出して1で終わる`() {
-        val builtins = listOf(
-            "echo" to "echo x",
-            "printf" to "printf x",
-            "printf" to "printf 'x\\c'",
-            "pwd" to "pwd",
-            "cd" to "cd -",
-            "export" to "export -p",
-            "readonly" to "readonly -p",
-            "set" to "set",
-            "set" to "set -o",
-            "type" to "type cd ls",
-            "command" to "command -v cd",
-            "kill" to "kill -l",
-            "jobs" to "jobs",
-        )
         val script = "cd /tmp; cd /home; readonly R=1; sleep 100 &\n" +
-            builtins.withIndex().joinToString("\n") { (i, b) -> "${b.second} 2>&1 >/full/$i; echo ${'$'}?" } +
+            builtins.withIndex().joinToString("\n") { (i, b) -> "${b.line} 2>&1 >/full/$i; echo ${'$'}?" } +
             "\nkill ${'$'}!\n" +
             // `-e` は、書けなかった組み込みで止まる
             "set -e; echo x >/full/e 2>/tmp/e; echo 止まらない"
-        val expected = builtins.joinToString("") { "sh: ${it.first}: write error: $NO_SPACE\n1\n" }
+        val expected = builtins.joinToString("") { "sh: ${it.name}: write error: $NO_SPACE\n1\n" }
         assertEquals(expected, sh(script))
     }
 
@@ -256,6 +265,21 @@ class StdoutWriteErrorTest {
         )
         val script = lines.joinToString("\n") { "{ ${it.first}; } | head -n 1" }
         assertEquals(lines.joinToString("") { it.second + "\n" }, sh(script))
+    }
+
+    @Test
+    fun `読み手が先に閉じた形では、どのコマンドも組み込みも何も知らせず、終了コードは表のとおり`() {
+        val lines = commands.values.flatten().map { it.line to it.pipe } + builtins.map { it.line to it.pipe }
+        // 先に `yes` を同じパイプに書かせる。`yes` が終わるのは読み手が閉じた後なので、続く行の書き込みは必ず `PIPE` になる
+        val script = "cd /tmp; cd /home; readonly R=1\n" +
+            lines.joinToString("\n") { (line, _) ->
+                // 組み込みの `jobs` は、書くものがあるように後ろのジョブを 1 つ作る
+                val job = if (line == "jobs") "sleep 100 & " else ""
+                val quoted = line.replace("'", "'\\''")
+                "{ ${job}yes; $line 2>>/tmp/err; echo ${'$'}? '$quoted' >>/tmp/status; } | true"
+            } +
+            "\ncat /tmp/status /tmp/err"
+        assertEquals(lines.joinToString("") { (line, pipe) -> "$pipe $line\n" }, sh(script))
     }
 
     private companion object {
