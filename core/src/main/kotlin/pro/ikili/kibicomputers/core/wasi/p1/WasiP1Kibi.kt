@@ -34,7 +34,7 @@ import pro.ikili.kibicomputers.core.wasi.kibi.KibiTty
  *
  * import は WIT から Canonical ABI の core の形そのままに導く（Q2-B）: モジュール名は `<ns>:<pkg>/<interface>@<版>`、
  * 関数名は wit-bindgen と同じ（`[static]`・`[method]`・`[resource-drop]`）。可変長の結果はゲストの `cabi_realloc` で場所を取る。
- * resource のハンドルはカーネルの fd 番号（Q3-A）。版は完全一致だけを受け付ける（Q5-A）。
+ * resource のハンドルはカーネルの fd 番号（Q3-A）。版は `@0.1.<n>` を、n を問わず受け付ける（#1328。下の段落）。
  *
  * | モジュール | 名前 | core の型 |
  * | --- | --- | --- |
@@ -71,9 +71,11 @@ import pro.ikili.kibicomputers.core.wasi.kibi.KibiTty
  * | [PROCESS] | （[WasiP1KibiProcess] の表。#74） | |
  * | [DEVICE] | （[WasiP1KibiDevice] の表。#77） | |
  *
- * p2・p3 だけの interface（`kibi:io` の `pipe-streams`・`pipe-async`、`kibi:kernel` の `timers-poll`・`events-poll`・
- * `timers-async`・`events-async`、`kibi:process` の `process-poll`・`process-async`、`kibi:device` の `bus-poll`・`bus-async`）は出さない
- * （表にないので、import すると `NOEXEC`）。関数のない `kibi:device/types` も同じ。
+ * モジュール名の版は基準の版（`KibiImportNames.CANONICAL_VERSION`）で書く。ゲストの `@0.1.<n>` の import は、読み込みの入口で
+ * この綴りに直してから、この表・登録・待つ import に渡す（#1328）。
+ *
+ * p2 だけの interface（`kibi:io` の `pipe-streams`、`kibi:kernel` の `timers-poll`・`events-poll`、`kibi:process` の `process-poll`、
+ * `kibi:device` の `bus-poll`）は出さない（表にないので、import すると `NOEXEC`）。関数のない `kibi:device/types` も同じ。
  * `kibi:io/tty` の `mode`（`flags`）は下位 5 ビットだけを読む（上のビットは捨てる。Canonical ABI の lift と同じ）。
  * `u64` の時間の引数（`set-after`・`set-at`）は、2^63 以上を `Long.MAX_VALUE` に頭打ちにしてカーネルへ渡す（ADR 0426）。
  *

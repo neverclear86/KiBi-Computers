@@ -19,7 +19,7 @@ KiBi Computers のコンピューターでは、プログラムは WebAssembly�
 | WASI p2・Component Model | **一部対応**。`wasi:cli/run@0.2.x` を export するコマンドのコンポーネントを exec で動かせます。`kibi:*` の p2 向けの interface（`imports-p2` の world）も import できます。状態は保存されません（[p2・p3](./p2-p3.md)） |
 | WASI p3（非同期） | **未実装**（[#266](https://github.com/neverclear86/KiBi-Computers/issues/266)・[#268](https://github.com/neverclear86/KiBi-Computers/issues/268)） |
 | `kibi:*` の p2 向けの interface（`events-poll`・`timers-poll`・`process-poll`・`pipe-streams`・`bus-poll` と、共通のもの） | **対応**（#685）。コンポーネントから import できます（[p2・p3 の予定](./p2-p3.md)） |
-| `kibi:*` の p3 向けの interface（`*-async`） | **仮置き**。WIT はありますが、形は p3 の層を作るときに変わります（[p2・p3 の予定](./p2-p3.md)） |
+| `kibi:*` の p3 向けの interface | **未実装**。`kibi:*` には、まだ入れていません（[p2・p3 の予定](./p2-p3.md)） |
 | ソケット（`sock_*`・`wasi:sockets`） | **未実装**。p1 の `sock_*` は `NOSYS` を返します（[#76](https://github.com/neverclear86/KiBi-Computers/issues/76)） |
 
 p2・p3 と Component Model は、カーネルの同じ土台（fd、イベント待ち、ストリーム）の上の薄い層です。p2 のコマンドは動き、p3 などの残りは後で足す予定です。p2・p3 でも、`kibi:*` の同じ WIT を使います。同じ操作は同じカーネルの関数を通り、層ごとに仕様の言葉へ写します。p1 との差は [p1 との差](./p2-p3.md#p1-との差)の表にあります（ADR 1183）。
@@ -36,11 +36,11 @@ p2・p3 と Component Model は、カーネルの同じ土台（fd、イベン�
 | [kibi:device](./kibi-device.md) | デバイスの一覧と呼び出し |
 | [kibi:computer](./kibi-computer.md) | 残りの RAM、起動からの経過とゲーム内時間、電源、プレイヤーの権限の確認と依頼 |
 | [kibi:fs](./kibi-fs.md) | ディスクのマウント、マウントとディスクの一覧 |
-| [p2・p3 の予定](./p2-p3.md) | p2・p3 と Component Model の今の状況と予定、`kibi:*` の p2 の interface と仮置きの p3 の interface |
+| [p2・p3 の予定](./p2-p3.md) | p2・p3 と Component Model の今の状況と予定、`kibi:*` の p2 の interface |
 
 ## 版と互換性
 
-- `kibi:*` のパッケージは、すべて `@0.1.0` です。読み込みでは版の完全一致だけを受け付けます（`@0.2.0` や版なしの import は `NOEXEC`）
+- `kibi:*` のパッケージは、すべて `@0.1.0` です。読み込みでは `@0.1.<n>` を、n を問わず同じものとして受け付けます（`@0.2.0` や版なしの import は `NOEXEC`。[版](./kibi-abi.md#版)）
 - **正式版（v0.1.0）までは、互換を保ちません。** 版を上げないまま、WIT・import の形・エラーの値を変えることがあります。互換を保つのは正式版からです
 - この仕様書に「仮の値」と書いた数（上限、既定の容量、燃料など）は、正式版の前に見直します（[#251](https://github.com/neverclear86/KiBi-Computers/issues/251)）。仮の値に頼らないプログラムにしてください
 

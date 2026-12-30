@@ -38,6 +38,7 @@ import pro.ikili.kibicomputers.core.runtime.component.link.ComponentProgram
 import pro.ikili.kibicomputers.core.runtime.component.link.LinkTesting
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.wasi.kibi.KibiErrors
+import pro.ikili.kibicomputers.core.wasi.kibi.KibiVersions
 import pro.ikili.kibicomputers.core.wasi.p2.KernelComponentHost
 import pro.ikili.kibicomputers.core.wasi.p2.KibiP2WitTool
 import pro.ikili.kibicomputers.core.wasi.p2.P2Testing
@@ -642,6 +643,20 @@ class KibiP2WaitPointTest {
             assertEquals(2, dev.calls("defer"), "巻き直しでメソッドが二重に走った")
             assertNull(r.suspend.pendingInvoke)
             assertEquals(0, pendingCallObjects(m))
+        }
+    }
+
+    @Test
+    fun `0点1系のほかの版を名乗るコンポーネントのinvokeも、巻き戻して待つ（#1328）`() = timeout(limit) {
+        device { h, m, dev ->
+            val r = Run(h, m, KibiVersions.relabel(deviceCommand(fill = false), 1))
+            for (n in 1..2) {
+                r.awaitDefer(dev, n)
+                r.assertParked()
+                dev.deferred[n - 1].complete(DeviceValue.of(4L + n))
+            }
+            r.finish()
+            assertEquals(2, dev.calls("defer"))
         }
     }
 

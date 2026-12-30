@@ -14,7 +14,7 @@ description: 独自拡張 kibi:* の WIT から WASI p1 向けの import を導�
 | `kibi:computer@0.1.0` | `memory`・`clock`・`power`・`access` | [kibi:computer](./kibi-computer.md) |
 | `kibi:fs@0.1.0` | `mounts` | [kibi:fs](./kibi-fs.md) |
 
-名前が `-poll`・`-async`・`-streams` で終わる interface は p2・p3 向けで、p1 では import できません。`-poll`・`-streams` は p2 で使えます（#685）。`-async` は p3 向けの仮置きです（[p2・p3 の予定](./p2-p3.md)）。現在時刻と単調時計は WASI の `clock_time_get` を使い、`kibi:*` には入れていません。
+名前が `-poll`・`-streams` で終わる interface は p2 向けで、p1 では import できません（[p2・p3 の予定](./p2-p3.md)）。現在時刻と単調時計は WASI の `clock_time_get` を使い、`kibi:*` には入れていません。
 
 WIT の元のファイル（説明のコメントつき）は、リポジトリの [`core/src/main/wit/`](https://github.com/neverclear86/KiBi-Computers/tree/main/core/src/main/wit) にあります。各ページの WIT は、そこからコメントを除いたものです。
 
@@ -170,7 +170,10 @@ void *cabi_realloc(void *old_ptr, size_t old_size, size_t align, size_t new_size
 
 ## 版
 
-- すべてのパッケージは `@0.1.0` です。読み込みでは版の完全一致だけを受け付け、違う版や版なしの名前は `NOEXEC` です
+- すべてのパッケージは `@0.1.0` です
+- 読み込みでは `@0.1.<n>` を受け付け、n を問わず同じ実装につなぎます。n がこの MOD より新しくても、使っている関数がすべてあれば動きます。1 つのプログラムに違う n が混ざっていてもかまいません
+- この MOD にない関数を使っていると `NOEXEC` で、画面に関数の名前と版が出ます（例: `import kibi:process/process@0.1.7#foo is not in this version of the mod (the mod may be outdated)`）
+- `@0.2.0` などの違う版、版なし、`-rc` や `+build` の付いた版は `NOEXEC` です
 - 正式版（v0.1.0）までは、版を上げずに互換を壊すことがあります
 
 ## WASIX との関係

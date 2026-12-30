@@ -17,6 +17,7 @@ interface mounts {
         image,
         tmp,
         dev,
+        other,
     }
     record fs-usage {
         total-bytes: u64,
@@ -92,4 +93,4 @@ interface mounts {
 | `mount-info` | `point @0`・`@4`、`source @8`・`@12`、`kind: u8 @16`、`read-only: u8 @17`、`id: u32 @20`、`usage` の判別子 `u8 @24`・`fs-usage @32` | 72 / 8 |
 | `disk-info` | `source @0`・`@4`、`capacity-bytes: u64 @8`、`max-entries: u32 @16`、`mount-point` の判別子 `u8 @20`・`ptr @24`・`len @28` | 32 / 8 |
 
-`fs-kind` の判別子は `disk` = 0、`image` = 1、`tmp` = 2、`dev` = 3 です。詰め物と使わない値の場所は 0 で埋めます。
+`fs-kind` の判別子は `disk` = 0、`image` = 1、`tmp` = 2、`dev` = 3、`other` = 4 です。`other` は後から増える種類の受け皿で、今は返りません（返ったら、中身は `source` で見分けてください）。詰め物と使わない値の場所は 0 で埋めます。

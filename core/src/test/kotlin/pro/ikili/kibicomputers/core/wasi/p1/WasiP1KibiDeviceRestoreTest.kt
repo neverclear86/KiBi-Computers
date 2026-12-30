@@ -47,6 +47,7 @@ import pro.ikili.kibicomputers.core.persist.RestoreRequest
 import pro.ikili.kibicomputers.core.persist.RestoreSource
 import pro.ikili.kibicomputers.core.persist.SnapshotSection
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
+import pro.ikili.kibicomputers.core.wasi.kibi.KibiVersions
 import java.nio.ByteBuffer
 import java.nio.file.Path
 import java.time.Duration
@@ -95,14 +96,17 @@ class WasiP1KibiDeviceRestoreTest {
         m.kernel.processes[pid]?.handles?.entries()?.values?.firstNotNullOfOrNull { m.kernel.objects[it.objectId] as? PendingDeviceCall }
     }
 
-    /** [m] に kibi-device-wasi.wasm（`/bin/kd`）とデバイス [Dev] を置き、出力を受けるストリームの ID を返す */
-    private fun prepare(h: Harness, m: Machine, calls: AtomicInteger): Int {
+    private val program: ByteArray by lazy {
+        requireNotNull(javaClass.getResourceAsStream("/kibicomputers/wasm/kibi-device-wasi.wasm")).use { it.readBytes() }
+    }
+
+    /** [m] に kibi-device-wasi.wasm（[wasm]。`/bin/kd`）とデバイス [Dev] を置き、出力を受けるストリームの ID を返す */
+    private fun prepare(h: Harness, m: Machine, calls: AtomicInteger, wasm: ByteArray = program): Int {
         h.scheduler.hooks.bootVolumes = BootVolumeOpener { id -> if (id == "root") BootVolume(TestMemoryFileSystem(), readOnly = false) else null }
-        val bytes = requireNotNull(javaClass.getResourceAsStream("/kibicomputers/wasm/kibi-device-wasi.wasm")).use { it.readBytes() }
         m.vfs.mount(VfsPath.ROOT, TestMemoryFileSystem(), readOnly = false, source = "disk:root")
         m.vfs.createDirectory(VfsPath.parse("/bin"))
         val f = m.vfs.open(VfsPath.parse("/bin/kd"), OpenOptions(read = true, write = true, create = true, truncate = true))
-        m.vfs.write(f, bytes, 0, bytes.size)
+        m.vfs.write(f, wasm, 0, wasm.size)
         assertTrue(m.devices.attach(address, Dev(calls)))
         return m.lock.withLockValue { ByteStream(64 * 1024).also { m.kernel.objects.add(it) }.id }
     }
@@ -115,10 +119,10 @@ class WasiP1KibiDeviceRestoreTest {
         return pid
     }
 
-    private fun save(h: Harness, store: MachineSaveStore, stage: Stage, calls: AtomicInteger): Saved {
+    private fun save(h: Harness, store: MachineSaveStore, stage: Stage, calls: AtomicInteger, wasm: ByteArray): Saved {
         // 1 tick に1つだけホストの呼び出しを実行し、先に積んだ空の呼び出しの後ろに invoke の呼び出しを並ばせる（Queued のまま保存するため）
         val m = h.machine(fuelPerTick = 10_000_000, maxHostCallsPerTick = 1)
-        val output = prepare(h, m, calls)
+        val output = prepare(h, m, calls, wasm)
         if (stage != Stage.RUNNING) repeat(BLOCKERS) { m.submitHostCall(0, HostCall { }) }
         val method = if (stage == Stage.RUNNING) "defer" else "main-echo"
         val pid = execOnce(m, output, method)
@@ -181,11 +185,18 @@ class WasiP1KibiDeviceRestoreTest {
 
     @ParameterizedTest
     @EnumSource(Stage::class)
-    fun `invokeで待っている間に保存して戻しても、メソッドは1回だけ走り、実行中のものはinterrupted`(stage: Stage) = timeout(Duration.ofSeconds(120)) {
+    fun `invokeで待っている間に保存して戻しても、メソッドは1回だけ走り、実行中のものはinterrupted`(stage: Stage) = saveAndRestore(stage, program)
+
+    /** 保存データの待つ import は基準の版の綴り、モジュールは元のバイト列で指す。戻すときに同じ書き換えがかかり、続きから動く */
+    @Test
+    fun `0点1系のほかの版を名乗るモジュールも、invokeで待っている間に保存して戻せる（#1328）`() =
+        saveAndRestore(Stage.QUEUED, KibiVersions.relabel(program, 1))
+
+    private fun saveAndRestore(stage: Stage, wasm: ByteArray) = timeout(Duration.ofSeconds(120)) {
         val store = MachineSaveStore(dir, MachineIdIndex(), "test", modules = modules)
         val calls = AtomicInteger()
         Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
-            val saved = save(h, store, stage, calls)
+            val saved = save(h, store, stage, calls, wasm)
             val before = calls.get()
             assertEquals(if (stage == Stage.QUEUED) 0 else 1, before, "保存する前に走った回数")
 

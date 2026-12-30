@@ -53,6 +53,7 @@ import pro.ikili.kibicomputers.core.runtime.component.link.LinkTesting
 import pro.ikili.kibicomputers.core.runtime.component.link.LinkTesting.call
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.wasi.kibi.KibiErrors
+import pro.ikili.kibicomputers.core.wasi.kibi.KibiVersions
 import java.nio.file.Path
 import java.time.Duration
 import java.util.concurrent.atomic.AtomicReference
@@ -211,9 +212,10 @@ class KibiP2ComponentTest {
             """.trimIndent(),
             wat,
         )
-        Harness().use { h ->
+        // 2 つめは、タイマーだけ別の版を名乗る（#1328）。events@0.1.0 で開いたキューを、timers@0.1.1 の関数に渡せる
+        for (guest in listOf(bytes, KibiVersions.relabel(bytes, 1, "kibi:kernel/timers"))) Harness().use { h ->
             val m = machine(h)
-            val step = runGuest(h, m, bytes) { ctx ->
+            val step = runGuest(h, m, guest) { ctx ->
                 assertEquals(0, ctx.withKernelLock { P2.tableLocked(ctx).size }, "ホストの resource が残った")
             }
             assertEquals(0, step, "WAT の段 $step で失敗した")

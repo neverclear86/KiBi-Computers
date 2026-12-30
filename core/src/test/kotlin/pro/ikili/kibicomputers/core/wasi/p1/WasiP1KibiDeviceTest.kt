@@ -44,6 +44,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmBinary
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
+import pro.ikili.kibicomputers.core.wasi.kibi.KibiVersions
 import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -309,6 +310,17 @@ class WasiP1KibiDeviceTest {
         assertEquals(1, dev.calls("defer"))
         assertFalse(driver.kibiDevice!!.hasPendingInvokeForTest)
     }
+
+    @Test
+    fun `0点1系のほかの版を名乗るモジュールのinvokeも、待機点型で巻き戻して待つ（#1328）`() =
+        run(Mode.UNWIND, "once", ADDRESS, "defer", moduleBytes = KibiVersions.relabel(bytes, 1)) {
+            assertEquals(ProcessKind.WAIT_POINT, driver!!.kind)
+            waitUntil("defer で待たない") { dev.deferred.isNotEmpty() && state() == ProcessState.WAITING_EVENT }
+            assertTrue(m.isAtWaitPoint, "待っている間は保存できる待機点")
+            dev.deferred.single().complete(DeviceValue.of(5L))
+            assertLine("once ok 1 i:5", finish())
+            assertEquals(1, dev.calls("defer"))
+        }
 
     @Test
     fun `待っている呼び出しを忘れても、巻き直しで起こしたkeyから引き、メソッドは1回だけ走る`() = run(Mode.UNWIND, "once", ADDRESS, "defer") {

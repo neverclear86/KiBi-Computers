@@ -113,7 +113,8 @@ interface process {
 
     /// 子のプロセス。作った親がハンドルを閉じたら、子は親なしになる（終わっていれば刈り取られる）
     resource process {
-        /// VFS の実行ファイル path（相対パスは親のカーネルの cwd から）から子を作る。読み込み（コンパイル）が終わるまで待つ
+        /// VFS の実行ファイル path（相対パスは親のカーネルの cwd から）から子を作る。読み込み（コンパイル）が終わるまで待つ。
+        /// 待つ間、p1・p2 では呼んだプログラム全体が止まる。p3 では、呼んだインスタンス全体が止まる
         spawn: static func(path: string, options: spawn-options) -> result<process, error-code>;
         /// 子の pid
         pid: func() -> u32;

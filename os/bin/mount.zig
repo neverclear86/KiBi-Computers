@@ -75,6 +75,7 @@ fn listMounts() void {
             .image => "image",
             .tmp => "tmp",
             .dev => "dev",
+            .other => "other",
             _ => "?",
         });
         out.write(if (m.readOnly()) " (ro)\n" else " (rw)\n");

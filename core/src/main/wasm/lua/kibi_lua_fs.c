@@ -253,9 +253,10 @@ static int l_isReadOnly(lua_State *L) {
     return 1;
 }
 
-static const char *const KIND_NAMES[] = {"disk", "image", "tmp", "dev"};
+/* fs-kind の判別子の順。other（4）と、それより後の知らない種類は、表に入れず "other" にする（#1328。起動の RAM を増やさない） */
+static const char *const KIND_NAMES[KIBI_FS_KIND_OTHER] = {"disk", "image", "tmp", "dev"};
 
-/* getDrive: マウントの種類（"disk"・"image"・"tmp"・"dev"）。ないパスは nil */
+/* getDrive: マウントの種類（"disk"・"image"・"tmp"・"dev"・"other"）。ないパスは nil */
 static int l_getDrive(lua_State *L) {
     const char *abs = check_abs(L, 1);
     struct stat st;
@@ -266,7 +267,7 @@ static int l_getDrive(lua_State *L) {
         lua_pushnil(L);
         return 1;
     }
-    lua_pushstring(L, m.kind < 4 ? KIND_NAMES[m.kind] : "unknown");
+    lua_pushstring(L, m.kind < KIBI_FS_KIND_OTHER ? KIND_NAMES[m.kind] : "other");
     return 1;
 }
 

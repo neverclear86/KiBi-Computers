@@ -7,6 +7,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmModuleShape
 import pro.ikili.kibicomputers.core.runtime.component.Alias
 import pro.ikili.kibicomputers.core.runtime.component.ByteRange
 import pro.ikili.kibicomputers.core.runtime.component.Canon
+import pro.ikili.kibicomputers.core.runtime.component.ComponentImportPolicy
 import pro.ikili.kibicomputers.core.runtime.component.ComponentSection
 import pro.ikili.kibicomputers.core.runtime.component.ComponentTypeDef
 import pro.ikili.kibicomputers.core.runtime.component.CoreValType
@@ -463,7 +464,10 @@ internal class ComponentPlanner private constructor(
     private fun hostImport(f: Frame, name: String, desc: ExternDesc): Item {
         if (desc !is ExternDesc.Instance) fail("import $name: ホストはインスタンスだけを出す（${desc.sort.label}）")
         val decl = f.scope.ref(desc.typeIndex) as? TypeEntry.InstanceDecl ?: fail("import $name の型がインスタンス型でない")
-        val iface = host.interfaceOf(name) ?: fail("ホストが出さないインターフェース $name", UserReasons.notAvailable(name))
+        val iface = host.interfaceOf(name) ?: fail(
+            "ホストが出さないインターフェース $name",
+            if (ComponentImportPolicy.isNewerKibi(name)) UserReasons.notInThisVersion(name) else UserReasons.notAvailable(name),
+        )
         val exports = LinkedHashMap<String, Item>()
         for ((member, shape) in shapeOf(decl)) {
             exports[member] = when (shape) {

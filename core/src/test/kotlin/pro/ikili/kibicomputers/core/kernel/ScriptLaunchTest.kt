@@ -113,7 +113,7 @@ class ScriptLaunchTest {
         val files = mapOf("ver.wasm" to oldVersion, "viaver" to script("#!/home/ver.wasm"))
         val out = sh(files, "-c", "./viaver; echo st \$?; env ./viaver; echo st \$?")
         val reason = "kibi: cannot run /home/ver.wasm: unsupported version kibi:process/process@0.2.0 " +
-            "(this computer has kibi:process/process@0.1.0)\n"
+            "(this computer has kibi 0.1)\n"
         assertEquals(
             reason + "sh: ./viaver: /home/ver.wasm: Exec format error\nst 126\n" +
                 reason + "env: ./viaver: Exec format error\nst 126\n",
@@ -143,7 +143,7 @@ class ScriptLaunchTest {
                 "sh broken.wasm; echo st \$?; . ./image.png; echo st \$?; [ -e /tmp/created ] && echo CREATED; echo end",
         )
         val version = "kibi: cannot run /home/ver.wasm: unsupported version kibi:process/process@0.2.0 " +
-            "(this computer has kibi:process/process@0.1.0)\n"
+            "(this computer has kibi 0.1)\n"
         val refused = "sh: /home/ver.wasm: cannot run this WebAssembly program\nst 126\n"
         assertEquals(
             version + refused +
@@ -173,6 +173,11 @@ class ScriptLaunchTest {
             "newer" to (
                 command("""(import "kibi:process/process@0.1.0" "nope" (func))""") to
                     "import kibi:process/process@0.1.0#nope is not in this version of the mod (the mod may be outdated)"
+                ),
+            // 0.1 系は受けて、ない関数だけを、書いてある版のまま示して断る（#1328）
+            "newer7" to (
+                command("""(import "kibi:process/process@0.1.7" "nope" (func))""") to
+                    "import kibi:process/process@0.1.7#nope is not in this version of the mod (the mod may be outdated)"
                 ),
             "type" to (
                 command("""(import "wasi_snapshot_preview1" "fd_write" (func))""") to
@@ -235,6 +240,22 @@ class ScriptLaunchTest {
             "p2func" to (
                 wat("""(component (import "kibi:process/process@0.1.0" (instance (export "nope" (func)))))""") to
                     "import kibi:process/process@0.1.0#nope is not in this version of the mod (the mod may be outdated)"
+                ),
+            "p2func7" to (
+                wat("""(component (import "kibi:process/process@0.1.7" (instance (export "nope" (func)))))""") to
+                    "import kibi:process/process@0.1.7#nope is not in this version of the mod (the mod may be outdated)"
+                ),
+            "p2iface" to (
+                wat("""(component (import "kibi:gpu/screen@0.1.3" (instance)))""") to
+                    "import kibi:gpu/screen@0.1.3 is not in this version of the mod (the mod may be outdated)"
+                ),
+            "p2old" to (
+                wat("""(component (import "kibi:gpu/screen@0.1.0" (instance)))""") to
+                    "import kibi:gpu/screen@0.1.0 is not available on this computer"
+                ),
+            "p2ver" to (
+                wat("""(component (import "kibi:process/process@0.2.0" (instance)))""") to
+                    "unsupported version kibi:process/process@0.2.0 (this computer has kibi 0.1)"
                 ),
         )
         val files = cases.associate { (name, case) -> name to case.first }

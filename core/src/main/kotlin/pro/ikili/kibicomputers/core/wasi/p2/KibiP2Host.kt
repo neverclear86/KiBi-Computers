@@ -21,7 +21,7 @@ import pro.ikili.kibicomputers.core.wasi.kibi.KibiErrors
 
 /**
  * カーネルがコンポーネントをリンクするホスト（#685。ADR 0685・0263）。`wasi:*` は [WasiP2Host]（`@0.2.<n>`）、`kibi:*` は [KibiP2Host]
- * （`@0.1.0` の完全一致。ADR 0073 の Q5-A）に渡す。どちらも固定で状態を持たないので、これも固定（`KernelDrivers.COMPONENT_HOST`）
+ * （`@0.1.<n>`。ADR 1328）に渡す。どちらも固定で状態を持たないので、これも固定（`KernelDrivers.COMPONENT_HOST`）
  */
 internal object KernelComponentHost : ComponentHost {
     override fun interfaceOf(name: String): HostInterface? = when {
@@ -35,9 +35,10 @@ internal object KernelComponentHost : ComponentHost {
  * `kibi:*` の p2 のホスト（#685。ADR 0685）。出すのは各パッケージの `imports-p2` の world の interface（[KibiP2Wit.TEXT]）:
  * `kibi:kernel/{types,events,timers,events-poll,timers-poll}`、`kibi:process/{process,process-poll}`、`kibi:io/{tty,pipe-streams}`、
  * `kibi:fs/mounts`、`kibi:device/{types,bus,bus-poll}`、`kibi:computer/{memory,clock,power,access}`。
- * p1 だけの `kibi:io/fd`・`kibi:io/pipe`、p3 の `*-async` は出さない（`null`。読み込みの失敗 → `NOEXEC`）。
+ * p1 だけの `kibi:io/fd`・`kibi:io/pipe` は出さない（`null`。読み込みの失敗 → `NOEXEC`）。
  * `kibi:computer/memory` の `commit` は、lower した `commit` を import した core インスタンスの線形メモリ（[ComponentCall.callerMemory]）の区画を数える（#777。ADR 0777）。
- * 待たないので [HostWait.NONE]（[WasiP2Io.waiting] で作らない）
+ * 待たないので [HostWait.NONE]（[WasiP2Io.waiting] で作らない）。
+ * 版は `@0.1.<n>` を n を問わず受け、同じ [HostInterface] を返す（版の違う名前で import した resource も、同じものとしてまとまる。#1328）
  *
  * 待ちうる関数（#757・#800）は、`kibi:device/bus` の `[method]device.invoke` と、`kibi:process` の `[static]process.spawn`・
  * `spawn-with-handles` だけ。どれも [WasiP2Io.waiting] で作り（[HostWait.UNWIND]）、巻き戻せるときは巻き戻して待つ。待ち方は
@@ -64,7 +65,7 @@ internal object KibiP2Host : ComponentHost {
 
     override fun interfaceOf(name: String): HostInterface? {
         val n = InterfaceName.parse(name) ?: return null
-        if (n.namespace != "kibi" || n.version != ComponentImportPolicy.KIBI_VERSION) return null
+        if (n.namespace != "kibi" || ComponentImportPolicy.rejectKibiVersion(n) != null) return null
         return built.interfaces["kibi:${n.pkg}/${n.iface}"]
     }
 

@@ -36,9 +36,6 @@ internal object KibiP2WitTool {
         for (dir in root.listFiles { f -> f.isDirectory }.orEmpty()) {
             for (f in dir.listFiles { f -> f.extension == "wit" }.orEmpty()) out["w/deps/${dir.name}/${f.name}"] = f.readBytes()
         }
-        // p3 の WIT（`*-async`）が参照する wasi:* の 0.3 は、テストのスタブで解決する（p2 の部分は WasiP2Wit.TEXT が持つ）
-        val stub = File(checkNotNull(javaClass.getResource("/wit-stubs/wasi-filesystem-0.3.0")).toURI())
-        for (f in stub.listFiles { f -> f.extension == "wit" }.orEmpty()) out["w/deps/wasi-filesystem-0.3.0/${f.name}"] = f.readBytes()
         return out
     }
 

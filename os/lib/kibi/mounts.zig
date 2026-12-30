@@ -20,8 +20,8 @@ pub const String = extern struct {
     }
 };
 
-/// enum fs-kind
-pub const Kind = enum(u8) { disk = 0, image = 1, tmp = 2, dev = 3, _ };
+/// enum fs-kind。other は後から増える種類の受け皿（まだ返らない。#1328）
+pub const Kind = enum(u8) { disk = 0, image = 1, tmp = 2, dev = 3, other = 4, _ };
 
 /// record fs-usage（40 バイト、align 8）。使用量は管理の分を含むので `du` とは合わない。`tmp` の空きは目安
 pub const Usage = extern struct {

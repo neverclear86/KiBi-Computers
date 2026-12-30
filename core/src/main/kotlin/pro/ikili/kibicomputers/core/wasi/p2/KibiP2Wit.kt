@@ -306,6 +306,7 @@ package kibi:fs@0.1.0 {
       image,
       tmp,
       dev,
+      other,
     }
 
     record fs-usage {

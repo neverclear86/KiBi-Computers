@@ -44,7 +44,7 @@ Most functions raise an error with the path and the reason, such as `/tmp/x: No 
 - `fs.open(path, mode)` opens a file and returns a handle, or nil and the reason. `mode` is `r`, `w`, `a`, `r+` or `w+`, with `b` added for binary mode. Writing makes the parent directories. A handle has `read([count])`, `readAll()`, `readLine([withTrailing])`, `write(value)`, `writeLine(text)`, `flush()`, `seek([whence [, offset]])` and `close()`, as far as the mode allows. In binary mode, `read()` returns a byte as a number, and `write(number)` writes a byte
 - `fs.find(pattern)` returns the paths that match `pattern`, sorted. `*` matches any characters and `?` matches one character, within one part of the path
 - `fs.complete(part, location [, files [, dirs]])` returns the endings that complete `part` in the directory `location`. Instead of `files` and `dirs`, a table with `include_files`, `include_dirs` and `include_hidden` can be given
-- `fs.getDrive(path)` returns the kind of the mount (mount(1)): `image`, `disk`, `tmp` or `dev`, or nil if the path does not exist. `fs.isDriveRoot(path)` tells whether a mount starts at `path`
+- `fs.getDrive(path)` returns the kind of the mount (mount(1)): `image`, `disk`, `tmp`, `dev` or `other` (reserved for kinds added later; not returned today), or nil if the path does not exist. `fs.isDriveRoot(path)` tells whether a mount starts at `path`
 - `fs.getFreeSpace(path)` returns the free bytes of the mount (0 when it is read-only, `"unlimited"` when it has no limit), and `fs.getCapacity(path)` its size (nil when it is read-only or has no limit). The free space of `tmp` is an estimate (df(1))
 - `fs.isReadOnly(path)` tells whether the mount is read-only
 

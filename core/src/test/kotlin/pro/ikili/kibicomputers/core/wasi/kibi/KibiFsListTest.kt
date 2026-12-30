@@ -36,7 +36,7 @@ class KibiFsListTest {
         assertEquals(KibiFs.Kind.DISK, KibiFs.kindOf("test:root"))
         assertEquals(KibiFs.Kind.DISK, KibiFs.kindOf(""))
         // 判別子は WIT の enum fs-kind の順
-        assertEquals(listOf("DISK", "IMAGE", "TMP", "DEV"), KibiFs.Kind.entries.map { it.name })
+        assertEquals(listOf("DISK", "IMAGE", "TMP", "DEV", "OTHER"), KibiFs.Kind.entries.map { it.name })
     }
 
     @Test

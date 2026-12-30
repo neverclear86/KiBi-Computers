@@ -1,0 +1,9 @@
+// p3 の下書き（#1328。ADR 1328）。動かしていないので、公開する kibi:* には入れない。#266 が実際に動かしてから戻す。
+// 単独では解析できない。`core/src/main/wit/kibi-io/` のファイルに、このディレクトリのファイルを重ねて 1 つのパッケージとして解析する。
+package kibi:io@0.1.0;
+
+/// p3 のゲスト向け（仮置き。ADR 0075・0427）
+world imports-p3 {
+    import pipe-async;
+    import tty;
+}
