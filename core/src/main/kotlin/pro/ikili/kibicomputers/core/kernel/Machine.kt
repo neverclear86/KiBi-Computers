@@ -4202,7 +4202,8 @@ public class Machine private constructor(
 
     /**
      * 起動の手順を、init を作らずに終える（起動用のスレッドから）。マウントを外す。
-     * [failure] が `null`（取り消し）か、取り消されていれば何も知らせない。そうでなければコンソールに書いて [MachineHost.onBootFailed] で知らせる
+     * [failure] が `null`（取り消し）か、取り消されていれば何も知らせない。そうでなければコンソールに書いて [MachineHost.onBootFailed] で知らせる。
+     * init を動かせない・作れない失敗は、受け手が [detail] を捨てても追えるように、サーバーのログにも出す
      *
      * @param reason コンソールのメッセージに入れる短い英語（errno の名前など）
      * @param detail [MachineHost.onBootFailed] に渡す理由（`null` なら [reason]）。内部の診断の文なので、コンソールには書かない
@@ -4213,19 +4214,25 @@ public class Machine private constructor(
         reason: String,
         detail: String? = null,
         screenReason: String? = null,
-    ): Unit = lock.withLockValue {
-        if (!bootingValue) return@withLockValue
-        bootingValue = false
-        // 取り消しの登録（whenInitLoaded）を外す。読み込みの後の失敗なら登録は何もしない。取り消しなら信号はもう終わっている（#592）
-        bootCancelSignal.complete(Unit)
-        if (kernel.processes.liveCount() == 0) unmountAllLocked()
-        if (failure != null && !bootCancelled) {
-            writeConsoleLine(BootSequence.consoleMessage(failure, reason))
-            if (screenReason != null) writeConsoleLine(UserReasons.bootLine(screenReason))
-            postNotification(HostNotification.BootFailed(failure, detail ?: reason))
+    ) {
+        var diagnosis: String? = null
+        lock.withLockValue {
+            if (!bootingValue) return@withLockValue
+            bootingValue = false
+            // 取り消しの登録（whenInitLoaded）を外す。読み込みの後の失敗なら登録は何もしない。取り消しなら信号はもう終わっている（#592）
+            bootCancelSignal.complete(Unit)
+            if (kernel.processes.liveCount() == 0) unmountAllLocked()
+            if (failure != null && !bootCancelled) {
+                writeConsoleLine(BootSequence.consoleMessage(failure, reason))
+                if (screenReason != null) writeConsoleLine(UserReasons.bootLine(screenReason))
+                postNotification(HostNotification.BootFailed(failure, detail ?: reason))
+                if (failure == BootFailure.INIT_NOT_EXECUTABLE || failure == BootFailure.INIT_START_FAILED) diagnosis = detail ?: reason
+            }
+            bootCancelled = false
+            maybePostRebootLocked()
         }
-        bootCancelled = false
-        maybePostRebootLocked()
+        // ログはカーネルロックの外で出す（#1198）
+        diagnosis?.let { reportGuestLog(GuestLogLimiter.Kind.BOOT_FAILED) { "マシン $id の起動に失敗した（$failure）: $it" } }
     }
 
     /**

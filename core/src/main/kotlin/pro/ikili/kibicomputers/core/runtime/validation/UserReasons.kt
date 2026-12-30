@@ -1,7 +1,7 @@
 package pro.ikili.kibicomputers.core.runtime.validation
 
 /**
- * 動かせない WASM の、画面に出す理由（英語。#1333）。内部の診断の文（例外の message。日本語）とは別に持つ（`docs/design/roots.md` の根 15）。
+ * 動かせない WASM（とシバン付きのスクリプト）の、画面に出す理由（英語。#1333）。内部の診断の文（例外の message。日本語）とは別に持つ（`docs/design/roots.md` の根 15）。
  * 断る所で、作り手が直せるものにだけ付ける。import の名前などは WASM の中身なので信用せず、[printable] を通す
  */
 internal object UserReasons {
@@ -25,6 +25,15 @@ internal object UserReasons {
 
     /** 理由が付いていない `NOEXEC`（壊れている・上限を超える、など） */
     const val NOT_RUNNABLE: String = "not a runnable WebAssembly program"
+
+    const val SHEBANG_NUL: String = "the #! line contains a NUL byte"
+
+    const val SHEBANG_NO_INTERPRETER: String = "the #! line has no interpreter"
+
+    const val SHEBANG_NOT_UTF8: String = "the #! line is not valid UTF-8"
+
+    /** シバンの行が [limitBytes] バイトに収まらない */
+    fun shebangTooLong(limitBytes: Int): String = "the #! line is too long (limit $limitBytes bytes)"
 
     fun notAvailable(import: String): String = "import ${printable(import)} is not available on this computer"
 
