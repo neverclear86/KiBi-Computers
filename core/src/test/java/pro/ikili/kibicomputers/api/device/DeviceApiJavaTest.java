@@ -28,6 +28,14 @@ class DeviceApiJavaTest {
             .direct("fail", (ctx, args) -> {
                 throw new DeviceException("overheated");
             })
+            // 配列と表の引数の受け取り方（#1293）。取り出しの振る舞いは DeviceValueTest が確かめる
+            .direct("load-rods", (ctx, args) -> {
+                List<DeviceValue> slots = args.getList(0);
+                DeviceTable options = args.getTable(1);
+                long total = options.get("extra").getType() == DeviceValue.Type.INTEGER ? options.get("extra").asLong() : 0;
+                for (DeviceValue slot : slots) total += slot.asTable().get("count").asLong();
+                return new DeviceValue[] {DeviceValue.of(total)};
+            })
             .build();
 
         @Override
@@ -65,7 +73,7 @@ class DeviceApiJavaTest {
     void deviceCanBeWrittenInJava() {
         Reactor reactor = new Reactor();
         assertEquals("mymod:reactor", reactor.getKind());
-        assertEquals(List.of("get-heat", "add", "fail"), reactor.getMethods().getNames());
+        assertEquals(List.of("get-heat", "add", "fail", "load-rods"), reactor.getMethods().getNames());
         // 既定のメソッドは書かなくても呼べる
         DeviceContext context = new DeviceContext() {
             @Override
@@ -112,9 +120,9 @@ class DeviceApiJavaTest {
         assertNotNull(builder.build());
     }
 
-    /** 在庫を 1 回で返す・表を受け取るデバイスの書き方（#1293） */
+    /** 配列と表の値の作り方・読み方（#1293）。引数で受け取る書き方は Reactor の load-rods */
     @Test
-    void listsAndTablesFromJava() throws DeviceException {
+    void listsAndTablesFromJava() {
         DeviceTable slot = DeviceTable.builder()
             .put("name", DeviceValue.of("minecraft:stone"))
             .put("count", DeviceValue.of(64))
@@ -147,12 +155,7 @@ class DeviceApiJavaTest {
         assertEquals(1, replaced.size());
         assertEquals(2, replaced.get("\uDC00").asLong());
 
-        DeviceArguments args = new DeviceArguments(List.of(DeviceValue.of(List.of(DeviceValue.of(7))), DeviceValue.of(sparse)));
-        assertEquals(7, args.getList(0).get(0).asLong());
-        assertEquals(7, args.getTable(0).get(1).asLong());
-        assertEquals("c", args.getTable(1).get(3).asText());
-        assertThrows(DeviceException.class, () -> args.getList(1));
-        assertThrows(UnsupportedOperationException.class, () -> args.getList(0).clear());
+        assertThrows(UnsupportedOperationException.class, () -> result[0].asList().clear());
         assertThrows(NullPointerException.class, () -> DeviceValue.of(java.util.Arrays.asList(DeviceValue.of(1), null)));
         assertThrows(NullPointerException.class, () -> DeviceTable.builder().put("a", null));
     }

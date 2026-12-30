@@ -141,6 +141,7 @@ class DeviceValueTest {
         val args = DeviceArguments(listOf(ints(1, 2), sparse, DeviceValue.of(1)))
         assertEquals(3, args.size())
         assertEquals(listOf(DeviceValue.of(1), DeviceValue.of(2)), args.getList(0))
+        assertThrows<UnsupportedOperationException> { (args.getList(0) as MutableList<DeviceValue>).clear() }
         assertEquals(2L, args.getTable(0).get(2).asLong())
         assertEquals(3L, args.getTable(1).get(3).asLong())
         assertEquals("argument #2: array expected, got table", assertThrows<BadArgumentsException> { args.getList(1) }.message)
