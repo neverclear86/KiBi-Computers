@@ -36,7 +36,7 @@ object BootLanguageGameTests {
     private val CASE = BlockPos(1, 1, 1)
 
     /** 言語 [language] のクライアントのプレイヤー（ワールドには入れない。`clientInformation()` だけを使う） */
-    private fun player(helper: GameTestHelper, language: String): ServerPlayer = ServerPlayer(
+    internal fun player(helper: GameTestHelper, language: String): ServerPlayer = ServerPlayer(
         helper.level.server,
         helper.level,
         GameProfile(UUID.randomUUID(), "lang-$language"),
