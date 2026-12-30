@@ -31,6 +31,7 @@ import kotlin.random.Random
  * @param afterKill プロセスが kill で終わった直後（親が知る前）にも止める
  * @param throughHostWaits ホスト側の処理（子のプログラムの読み込み）を待つ位置でだけ入れ替え、状態の突き合わせはしない。写しはその待ちを
  *   外して「戻したら起こす」に変えるので、表は正しく違う。偽なら、その位置は見送る
+ * @param dropStepEnds step の終わりの知らせを捨てる（知らせるスレッドが、台本が終わるまで遅れたときと同じ）。止めるのは次の step の始まりだけになる
  * @param sabotage わざと壊す（検査が落ちることの確かめ）。TTY に出力が残っている位置でだけ入れ替える
  */
 internal class SwapPlan(
@@ -39,6 +40,7 @@ internal class SwapPlan(
     val maxSwaps: Int = 8,
     val afterKill: Boolean = false,
     val throughHostWaits: Boolean = false,
+    val dropStepEnds: Boolean = false,
     val sabotage: Sabotage? = null,
 ) {
     enum class Sabotage {
@@ -54,7 +56,7 @@ internal class SwapPlan(
     }
 
     override fun toString(): String =
-        "SwapPlan(seed=$seed, interval=$interval, maxSwaps=$maxSwaps, afterKill=$afterKill, throughHostWaits=$throughHostWaits, sabotage=$sabotage)"
+        "SwapPlan(seed=$seed, interval=$interval, maxSwaps=$maxSwaps, afterKill=$afterKill, throughHostWaits=$throughHostWaits, dropStepEnds=$dropStepEnds, sabotage=$sabotage)"
 }
 
 /** 入れ替えの記録。[guard] の中で落ちたら、記録と世代のファイルを [root] に写す（CI は `core/build/machine-swap/` を artifact に載せる） */
@@ -107,7 +109,7 @@ internal class SwapReport(
  *
  * 使う側は、[start] の後にプロセスを動かし、`tick()` を回すのと同じスレッドで、その前に [poll] を呼び、返った台を使う。
  * 写してから切るまでの間に `tick()` が挟まらないので、写しに入った出力を古い台が画面に出すことはない。
- * [KernelTestHooks] の `afterUnregister`・`afterFinishLocked` と、復元の間のフック（[SavedStateComparison.restoring]）を使う
+ * [KernelTestHooks] の `beforeStepStart`・`afterUnregister`・`afterFinishLocked` と、復元の間のフック（[SavedStateComparison.restoring]）を使う
  */
 internal class MachineSwapper(
     private val h: Harness,
@@ -182,7 +184,8 @@ internal class MachineSwapper(
 
     fun start() {
         report.line(plan.toString())
-        h.scheduler.hooks.afterUnregister = { m, pid -> stepped(m, pid) }
+        h.scheduler.hooks.beforeStepStart = { m, pid -> stepStarting(m, pid) }
+        if (!plan.dropStepEnds) h.scheduler.hooks.afterUnregister = { m, pid -> stepEnded(m, pid) }
         if (plan.afterKill) {
             // カーネルロックの中。止める印を立てるだけで、待たない
             h.scheduler.hooks.afterFinishLocked = { m, rt -> if (rt.process.state == ProcessState.KILLED) stopAt(m, "kill の直後（pid ${rt.pid}）", killed = true) }
@@ -205,19 +208,36 @@ internal class MachineSwapper(
 
     private fun nextInterval(): Int = random.nextInt(plan.interval.first, plan.interval.last + 1)
 
-    /** step の終わり（カーネルロックの外）。止めている間・復元の間の、WASM が進まない空の step は数えない */
+    /**
+     * step の始まり（CPU を持って、WASM を動かす前。カーネルロックの外）。ここで数える: 1 台で CPU を持つのは 1 プロセスなので、
+     * このフックが遅れれば台も進まない。止める番号まで数えたのに [stepEnded] がまだ止めていなければ、ここで止める
+     * （この step は WASM を動かさずに終わる）。[stepEnded] だけだと、そのスレッドが遅れる間に台本が終わりうる。
+     * 止めている間・復元の間の、WASM が進まない空の step は数えない
+     */
     @Synchronized
-    private fun stepped(m: Machine, pid: Int) {
-        if (!counting || m !== machine || m.isQuiesced) return
-        steps++
-        if (steps >= target && swaps < plan.maxSwaps) stop = Stop(m.quiesce(), "step $steps（pid $pid）の後", mustSwap = false)
+    private fun stepStarting(m: Machine, pid: Int) {
+        if (!stopIfDue(m) { "step $steps の後（次の pid $pid の前）" }) steps++
+    }
+
+    /** step の終わり（カーネルロックの外）。次の step を待たずに止める（入力や読み込みを待つ位置でも止まるように） */
+    @Synchronized
+    private fun stepEnded(m: Machine, pid: Int) {
+        stopIfDue(m) { "step $steps（pid $pid）の後" }
+    }
+
+    /** 止める番号まで数えていれば止める。数えない間（止まっているときを含む）か、止めたら `true` */
+    private inline fun stopIfDue(m: Machine, reason: () -> String): Boolean {
+        if (!counting || m !== machine || m.isQuiesced) return true
+        if (steps < target || swaps >= plan.maxSwaps) return false
+        stop = Stop(m.quiesce(), reason(), mustSwap = false)
+        return true
     }
 
     @Synchronized
     private fun stopAt(m: Machine, reason: String, killed: Boolean = false, input: Boolean = false) {
         if (!counting || m !== machine) return
         val pending = stop
-        // step の番号で止めた直後（stepped はカーネルロックを取らないので、呼ぶ側の確かめの後でも止まりうる）なら、
+        // step の番号で止めた直後（step のフックはカーネルロックを取らないので、呼ぶ側の確かめの後でも止まりうる）なら、
         // その止めを、必ず入れ替える止めに変える。止めがないのに止まっているのは復元の間
         if (pending == null && m.isQuiesced) return
         stop = Stop(pending?.handle ?: m.quiesce(), reason, mustSwap = true, killed || pending?.killed == true, input || pending?.input == true)

@@ -46,6 +46,7 @@ class ShellSwapTest {
         fun run(plan: SwapPlan?) =
             ShellFixture.run(listOf("-c", script.trimIndent()), swapping = ShellFixture.Swapping(plan, store, report, fuelPerTick, commands, tmpfs, freshPrograms))
         val expected = run(null)
+        report.line("入れ替えない実行: 終了コード ${expected.exitCode}、画面の終わり:\n${expected.console.takeLast(2_000)}")
         val actual = run(plan(seed))
         assertEquals(expected.raw, actual.raw, "画面")
         assertEquals(expected.exitCode, actual.exitCode, "終了コード")
@@ -187,6 +188,15 @@ class ShellSwapTest {
         minSwaps = 2,
         plan = { SwapPlan(it, 3..3, maxSwaps = 4, throughHostWaits = true) },
         freshPrograms = 8,
+    )
+
+    @Test
+    fun `stepの終わりの知らせが遅れても、台本が終わる前に入れ替わる`() = check(
+        "late-step-ends",
+        """
+        for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do echo line ${d}i | cat; done
+        """,
+        plan = { SwapPlan(it, 3..4, dropStepEnds = true) },
     )
 
     /** [typing] を会話的なシェルに打つ。画面は、復元の後の描き直しの分だけを除いて比べる。[Typed.swap] の入力の直後は、すべて入れ替える */
