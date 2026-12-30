@@ -60,6 +60,21 @@ class VfsPathTest {
     }
 
     @Test
+    fun `名前の並びから作ると、長すぎるものは例外でなくnull（#1436）`() {
+        // 名前ごとに「バイト数 + 1」なので、255 バイトの名前 16 個でちょうど 4,096
+        val full = List(16) { "x".repeat(255) }
+        assertEquals(p("/" + full.joinToString("/")), VfsPath.ofOrNull(full))
+        assertNull(VfsPath.ofOrNull(full.dropLast(1) + "x".repeat(254) + "y"), "4,097 バイト")
+        // 段の数は見ない
+        assertEquals(2048, VfsPath.ofOrNull(List(2048) { "d" })?.depth)
+        assertNull(VfsPath.ofOrNull(List(2049) { "d" }))
+        // 名前の上限も見る。大文字小文字をそろえて引いたホストの名前は、頼まれた名前より UTF-8 で長いことがある（`s` と `ſ`）
+        assertTrue(DiskNames.sameName("s".repeat(200), "ſ".repeat(200)))
+        assertNull(VfsPath.ofOrNull(listOf("ſ".repeat(200))))
+        assertEquals(VfsPath.ROOT, VfsPath.ofOrNull(emptyList()))
+    }
+
+    @Test
     fun `親と子と前方一致`() {
         val ab = p("/a/b")
         assertEquals(p("/a"), ab.parent)
