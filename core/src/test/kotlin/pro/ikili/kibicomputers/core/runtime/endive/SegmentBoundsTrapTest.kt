@@ -3,6 +3,7 @@ package pro.ikili.kibicomputers.core.runtime.endive
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Test
+import pro.ikili.kibicomputers.core.runtime.WasmException
 import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
@@ -11,8 +12,9 @@ import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 
 /**
  * 表・メモリ・セグメントの範囲の外（符号付きで負になるオフセット・長さ、桁あふれする和）が、JVM の例外を漏らさずトラップになる（#1305）。
- * `EndiveRuntime` は、漏れた `IndexOutOfBoundsException` をトラップに変えない（前は GC の配列の命令のために変えていた。#1003）ので、
- * 残る命令でここが漏れないことを、コンパイルありとインタプリタだけ、計測ありとなしで確かめる
+ * Endive 1.3.1 は、`table.copy` の一部の組で `ArrayIndexOutOfBoundsException` を漏らし、`EndiveRuntime` がトラップに変える。
+ * 変えたトラップは原因が `IndexOutOfBoundsException` なので、Endive 自身のトラップと見分けて、漏れる組がちょうど [leaking] であることも
+ * 確かめる（ほかの命令が漏れ始めても、Endive が直っても落ちる）。コンパイルありとインタプリタだけ、計測ありとなしで確かめる
  */
 class SegmentBoundsTrapTest {
     private val runtimes = listOf("コンパイルあり" to EndiveRuntime(), "インタプリタだけ" to EndiveRuntime(compile = false))
@@ -42,7 +44,14 @@ class SegmentBoundsTrapTest {
               (func (export "call_indirect") $three (call_indirect (local.get 0)))
               (func (export "memory.init") $three (memory.init 0 $args))
               (func (export "memory.copy") $three (memory.copy $args))
-              (func (export "memory.fill") $three (memory.fill $args)))
+              (func (export "memory.fill") $three (memory.fill $args))
+              (func (export "i32.load") $three (drop (i32.load (local.get 0))))
+              (func (export "i64.store") $three (i64.store (local.get 0) (i64.const 0)))
+              (func (export "i32.load offset") $three (drop (i32.load offset=0xffffffff (local.get 0))))
+              (func (export "i32.store8 offset") $three (i32.store8 offset=0xffffffff (local.get 0) (i32.const 0)))
+              ;; 落としたセグメントは、長さ 0 として扱われる
+              (func (export "table.init dropped") $three (elem.drop 0) (table.init 0 0 $args))
+              (func (export "memory.init dropped") $three (data.drop 0) (memory.init 0 $args)))
             """.trimIndent(),
         )
         val min = Int.MIN_VALUE.toLong()
@@ -63,7 +72,14 @@ class SegmentBoundsTrapTest {
             "memory.init" to destinations + sources + lengths,
             "memory.copy" to destinations + sources + lengths,
             "memory.fill" to destinations + lengths,
+            "i32.load" to destinations,
+            "i64.store" to destinations,
+            "i32.load offset" to destinations,
+            "i32.store8 offset" to destinations,
+            "table.init dropped" to destinations + sources + lengths,
+            "memory.init dropped" to destinations + sources + lengths,
         )
+        val leaking = listOf("table.copy", "table.copy externref").flatMap { listOf(it to listOf(0L, max, 2L), it to listOf(1L, 1L, max)) }.toSet()
         val bad = ArrayList<String>()
         for ((name, runtime) in runtimes) {
             for ((kind, bytes) in listOf("計測なし" to wasm, "計測あり" to FuelInjector.inject(wasm).bytes)) {
@@ -72,9 +88,33 @@ class SegmentBoundsTrapTest {
                     for (a in arguments) {
                         module.instantiate(config).use { instance ->
                             val thrown = runCatching { instance.call(function, *a.toLongArray()) }.exceptionOrNull()
-                            if (thrown !is WasmTrapException) bad += "$name・$kind $function$a: $thrown"
+                            val converted = thrown?.cause is IndexOutOfBoundsException
+                            if (thrown !is WasmTrapException || converted != (function to a in leaking)) {
+                                bad += "$name・$kind $function$a: $thrown（原因: ${thrown?.cause}）"
+                            }
                         }
                     }
+                }
+            }
+        }
+        assertEquals(emptyList<String>(), bad)
+    }
+
+    @Test
+    fun `範囲の外に置くactiveなセグメントは、インスタンスを作るときもJVMの例外を漏らさない`() {
+        val modules = listOf("-1", "-2147483648", "2147483647").flatMap { offset ->
+            listOf(
+                "(module (table 10 funcref) (func) (elem (i32.const $offset) func 0 0))",
+                "(module (memory 1) (data (i32.const $offset) \"ab\"))",
+            )
+        }
+        val bad = ArrayList<String>()
+        for ((name, runtime) in runtimes) {
+            for (wat in modules) {
+                val wasm = WitTool.wat(wat)
+                for ((kind, bytes) in listOf("計測なし" to wasm, "計測あり" to FuelInjector.inject(wasm).bytes)) {
+                    val thrown = runCatching { runtime.load(bytes).instantiate(config).close() }.exceptionOrNull()
+                    if (thrown !is WasmException) bad += "$name・$kind $wat: $thrown"
                 }
             }
         }
