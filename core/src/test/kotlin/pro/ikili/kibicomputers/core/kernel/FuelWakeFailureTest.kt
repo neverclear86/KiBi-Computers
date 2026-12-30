@@ -228,15 +228,14 @@ internal class FuelWakeFailureTest {
             eventuallyLocked(m, { "落ちない: ${first.process.state}" }) { first.process.state.isTerminal }
             val second = m.spawnRt(h.program(spinForever()), runDriver())
             var grants = 0L
-            // 1 本目は終わっているので、終わっていない待ち手は 2 本目だけ。列の長さは、掃除で 2 から 1 に減るので待たない（形 H。#1441）
-            eventuallyLocked(m, { "2 本目が燃料待ちに入らない: ${second.process.state}、燃料待ち ${m.fuelWaiterCount}" }) {
+            // 掃除が済むのを待ってから先へ進み、「掃除の後に数を見る」順に固定する。掃除の後の待ち手は 2 本目だけで、次の tick まで変わらない
+            // （掃除の前の 2 は、一瞬しか成り立たないので待たない。形 H。#1441）。入れ直さない不具合では、台が列にいなくて掃除も走らないので、
+            // 列が空なら待たずに、下の比べで落とす
+            eventuallyLocked(m, { "2 本目だけが燃料待ちにならない: ${second.process.state}、燃料待ち ${m.fuelWaiterCount}" }) {
                 grants = second.fuelGrants
-                m.hasFuelWaitersLocked() && m.kernel.fuel <= 0
+                m.hasFuelWaitersLocked() && m.kernel.fuel <= 0 && (h.scheduler.dispatcher.size == 0 || m.fuelWaiterCount == 1)
             }
-            // 掃除を待つ前に比べる（入れ直さない不具合では、掃除も走らない）
             assertEquals(1, h.scheduler.dispatcher.size, "燃料待ちがいるのに、ディスパッチャーの列にいない")
-            eventuallyEquals(1, "終わった 1 本目が燃料待ちの列から外れない") { m.fuelWaiterCount }
-            assertEquals(1, h.scheduler.dispatcher.size, "2 本目が待っているのに、ディスパッチャーの列から外れた")
             h.scheduler.tick()
             eventuallyLocked(m, { "手持ちを受け取らない: ${second.process.state}、${second.fuelGrants} 回" }) { second.fuelGrants == grants + 1 }
             m.stop()
