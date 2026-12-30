@@ -377,7 +377,7 @@ internal object WasiP2Fs {
     }
 
     /** 基点 [self] から [text]（[pathText]）を辿る（基点の解決はカーネルロックの中。辿り方は p1 と共有の [PathTarget.resolve]。#1216） */
-    private fun resolve(ctx: ProcessContext, self: CanonValue, text: String): PathTarget = 
+    private fun resolve(ctx: ProcessContext, self: CanonValue, text: String): PathTarget =
         PathTarget.resolve(directory(ctx, self).path, text, ctx.hostWork)
 
     /** 基点 [self] から [path] を辿った先の stat。末尾の `/` があり、ディレクトリでなければ `not-directory` */

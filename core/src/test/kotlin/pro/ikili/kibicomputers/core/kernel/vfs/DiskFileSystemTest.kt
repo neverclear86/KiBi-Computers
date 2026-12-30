@@ -1353,6 +1353,52 @@ class DiskFileSystemTest {
         }
     }
 
+    /** `/d` にファイル `f` だけがあるディスクを、一度引いた名前ばかりの状態にする */
+    private fun knownDisk(): DiskFileSystem = disk().also {
+        it.createDirectory(p("/d"))
+        it.createFile(p("/d/f"))
+    }
+
+    // 数は (ホスト呼び出し, 見た名前, 段)。パスを引く分は、根と `/d` の属性（2 回・1 段）と、前に見た名前の属性（1 回・2 段）
+
+    @Test
+    fun `作る・消すは、ホスト呼び出しを1回ずつ数える`() {
+        val fs = knownDisk()
+        // 根・/d の属性、/d の一覧、作る
+        assertEquals(Triple(4L, 1L, 4L), fs.counted { fs.createFile(p("/d/g")) })
+        assertEquals(Triple(4L, 2L, 4L), fs.counted { fs.createDirectory(p("/d/s")) })
+        // 根・/d・対象の属性、消す
+        assertEquals(Triple(4L, 0L, 5L), fs.counted { fs.removeFile(p("/d/g")) })
+        assertEquals(Triple(4L, 0L, 5L), fs.counted { fs.removeDirectory(p("/d/s")) })
+    }
+
+    @Test
+    fun `開くと時刻の変更は、ホスト呼び出しを1回ずつ数える`() {
+        val fs = knownDisk()
+        val node = fs.stat(p("/d/f")).node
+        // 属性と、開く
+        assertEquals(Triple(2L, 0L, 4L), fs.counted { fs.retain(node, writable = true) })
+        fs.release(node)
+        // 属性と、時刻の口
+        assertEquals(Triple(2L, 0L, 4L), fs.counted { fs.setTimes(node, 0, 0) })
+    }
+
+    @Test
+    fun `名前の変更は、移すパスも一覧も空かの確かめも、ホスト呼び出しに数える`() {
+        val fs = knownDisk()
+        // 移す元を引く（3 回・3 段）、置き換え先の親を引く（2 回・1 段）、親の一覧（1 回・1 段）、移す（2 パス・4 段）
+        assertEquals(Triple(8L, 1L, 9L), fs.counted { fs.rename(p("/d/f"), p("/d/h")) })
+        // 大文字小文字だけ: 上の一覧の後に、前の名前の属性（1 回・2 段）と、一時的な名前を通る 2 回の移動（4 パス・8 段）
+        assertEquals(Triple(11L, 1L, 15L), fs.counted { fs.rename(p("/d/h"), p("/d/H")) })
+        // ファイルを置き換える: 一覧の後に、置き換え先の属性と、移す（2 パス・4 段）
+        fs.createFile(p("/d/i"))
+        assertEquals(Triple(9L, 2L, 11L), fs.counted { fs.rename(p("/d/i"), p("/d/H")) })
+        // 空のディレクトリを置き換える: さらに、空かの確かめ（名前 1 つに数える）、退かす・移す（4 パス・8 段）、消す
+        fs.createDirectory(p("/d/x"))
+        fs.createDirectory(p("/d/y"))
+        assertEquals(Triple(13L, 4L, 19L), fs.counted { fs.rename(p("/d/x"), p("/d/y")) })
+    }
+
     @Test
     fun `後片付けはホスト呼び出しに数えない`() {
         val fs = disk()
