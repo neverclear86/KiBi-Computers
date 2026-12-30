@@ -109,7 +109,7 @@ fn copyAll(names: []const []const u8) u8 {
                 break;
             };
             if (got == 0) break;
-            io.writeAll(io.STDOUT, copy_buf[0..got]) catch return status;
+            if (!cli.put(copy_buf[0..got])) return status;
         }
     }
     return status;
