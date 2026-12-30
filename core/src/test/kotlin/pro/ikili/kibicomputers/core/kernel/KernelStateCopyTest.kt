@@ -94,6 +94,7 @@ class KernelStateCopyTest {
             // 元: 状態・fd 表・一時的なタイマー・参照の数・ProcessObject は変わらない
             m.lock.withLockValue {
                 val k = m.kernel
+                assertProcessIndexes(k.processes, "元のプロセス表")
                 val child = k.processes[f.child]!!
                 assertEquals(ProcessState.WAITING_EVENT, child.state)
                 assertEquals(handlesBefore, child.handles.entries())
@@ -124,6 +125,7 @@ class KernelStateCopyTest {
     }
 
     private fun assertCopyKilled(copy: KernelStateCopy, f: Family, childObj: Int, parentObj: Int, streamId: Int) {
+        assertProcessIndexes(copy.processes, "写しのプロセス表")
         val child = copy.processes[f.child]!!
         assertEquals(ProcessState.KILLED, child.state)
         assertEquals(KillSignal.KILL, child.termSignal)

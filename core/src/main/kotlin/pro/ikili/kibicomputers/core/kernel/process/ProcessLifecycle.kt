@@ -99,7 +99,7 @@ internal class ProcessLifecycle(private val machine: Machine) {
         }
         ChildSelector.Any -> {
             val self = kernel.processes[parentPid]
-            if (self == null || self.objectId == 0 || kernel.processes.childrenOf(parentPid).isEmpty()) {
+            if (self == null || self.objectId == 0 || kernel.processes.childCount(parentPid) == 0) {
                 emptyList()
             } else {
                 listOf(WaitKey(self.objectId, WaitCondition.CHILD_EXITED))
@@ -128,11 +128,11 @@ internal class ProcessLifecycle(private val machine: Machine) {
 
     /**
      * ハンドル [obj] のプロセスに [signal] を送る（待たない）。刈り取られた・pid が使い回された（`objectId` が違う）なら送らずに
-     * [KillResult.ALREADY_EXITED]。ほかは [killLocked] と同じ
+     * [KillResult.ALREADY_EXITED]。ほかは（[payer] も）[killLocked] と同じ
      */
-    fun killProcessHandleLocked(obj: ProcessObject, signal: KillSignal): KillResult {
+    fun killProcessHandleLocked(obj: ProcessObject, signal: KillSignal, payer: HostWork?): KillResult {
         currentOf(obj) ?: return KillResult.ALREADY_EXITED
-        return killLocked(obj.pid, signal)
+        return killLocked(obj.pid, signal, payer)
     }
 
     /**
@@ -149,16 +149,22 @@ internal class ProcessLifecycle(private val machine: Machine) {
         // p2 の `process` のハンドル（ホストの resource の表。#685）も、まだ持っているハンドルとして数える
         machine.payHostResourceVisitLocked(holder)
         if (holder.hostResources.any { it.objectId == obj.id }) return
-        if (child.state.isTerminal) machine.reapLocked(child.pid) else child.parentPid = 0
+        if (child.state.isTerminal) machine.reapLocked(child.pid) else kernel.processes.changeParent(child, 0)
     }
 
-    /** [pid] に [signal] を送る（待たない）。init には送れない */
-    fun killLocked(pid: Int, signal: KillSignal): KillResult {
+    /**
+     * [pid] に [signal] を送る（待たない）。init には送れない。
+     *
+     * [payer] があれば、止める前に、相手の子の数の燃料を足す（#1427）: 後始末が子を 1 人ずつ付け替えるか刈り取る（[ExitBookkeeping.recordExit]）。
+     * 止めないとき（無視・もう終わっているなど）は足さない
+     */
+    fun killLocked(pid: Int, signal: KillSignal, payer: HostWork?): KillResult {
         val process = kernel.processes[pid] ?: return KillResult.NOT_FOUND
         if (process.state.isTerminal) return KillResult.ALREADY_EXITED
         if (machine.isInitLocked(pid)) return KillResult.NOT_PERMITTED
         if (signal.ignorable && signal in process.ignoredSignals) return KillResult.IGNORED
         val rt = machine.runtimes[pid] ?: return KillResult.NOT_FOUND
+        payer?.add(kernel.processes.childCount(pid) * ProcessTable.VISIT_FUEL)
         machine.killRuntimeLocked(rt, signal)
         return KillResult.DELIVERED
     }
@@ -174,22 +180,20 @@ internal class ProcessLifecycle(private val machine: Machine) {
      * 呼び手は 1 回のカーネルロックで呼ぶ（途中で放すと、子の終わりで起きた親が次の子を起こす）。スレッドのない待機点型はその場で終わり、
      * 子の刈り取りで表が変わるので、先に写した一覧へ送る。
      *
-     * [payer] があれば、見る前に燃料を足す: 一覧を作る分（表の件数）と、止める 1 人ごとの後始末が表を全部見る分
-     * （[ProcessTable.childrenOf] と [ProcessTable.liveCount]）。端末からのシグナルはプレイヤーの操作なので、払う者はいない
+     * [payer] があれば、見る前に燃料を足す: 一覧を作る分（表の件数）と、止める 1 人ごとの子の数（[killLocked]。1 人の子を見るのは 1 回なので、
+     * 合わせても表の件数まで）。端末からのシグナルはプレイヤーの操作なので、払う者はいない
      */
     fun killGroupLocked(group: Int, signal: KillSignal, payer: HostWork?): KillResult {
         val table = kernel.processes
         if (!table.hasGroup(group)) return KillResult.NOT_FOUND
-        val scan = table.size * ProcessTable.VISIT_FUEL
-        payer?.add(scan)
+        payer?.add(table.size * ProcessTable.VISIT_FUEL)
         val members = table.membersOf(group)
         if (members.all(machine::isInitLocked)) return KillResult.NOT_PERMITTED
         val targets = members.filter { pid ->
             val p = table[pid]
             p != null && !p.state.isTerminal && !machine.isInitLocked(pid) && !(signal.ignorable && signal in p.ignoredSignals)
         }
-        payer?.add(targets.size * SCANS_PER_KILL * scan)
-        for (pid in targets) killLocked(pid, signal)
+        for (pid in targets) killLocked(pid, signal, payer)
         return if (targets.isEmpty()) KillResult.IGNORED else KillResult.DELIVERED
     }
 
@@ -200,10 +204,5 @@ internal class ProcessLifecycle(private val machine: Machine) {
             kernel.wakeForegroundReaders(process.pid, machine.wakeSink)
         }
         return process.groupId
-    }
-
-    private companion object {
-        /** プロセス 1 つを止める後始末が、表を全部見る回数 */
-        const val SCANS_PER_KILL: Long = 2
     }
 }

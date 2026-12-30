@@ -35,114 +35,16 @@ import pro.ikili.kibicomputers.core.runtime.HostWork
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicReference
-import kotlin.random.Random
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /** プロセスグループと、前景グループのものになった端末（#1277。決まりは `docs/design/kibi-abi.md`） */
 internal class ProcessGroupTest {
     private val limit = Duration.ofSeconds(60)
 
-    // ---- 表の索引 ----
-
-    @Suppress("UNCHECKED_CAST")
-    private fun indexOf(table: ProcessTable): MutableMap<Int, Int> =
-        ProcessTable::class.java.getDeclaredField("groupSizes").apply { isAccessible = true }.get(table) as MutableMap<Int, Int>
-
-    private fun replaceIndex(table: ProcessTable, index: Map<Int, Int>) = indexOf(table).run {
-        clear()
-        putAll(index)
-    }
-
-    private fun assertIndex(table: ProcessTable, message: String) {
-        val expected = table.all().groupingBy { it.groupId }.eachCount()
-        assertEquals(expected, indexOf(table), message)
-        for (group in expected.keys + 9_999) {
-            assertEquals(group in expected, table.hasGroup(group), "$message: $group")
-            assertEquals(table.all().filter { it.groupId == group }.map { it.pid }, table.membersOf(group), "$message: $group")
-        }
-    }
+    // ---- 表の索引（合わせ方は ProcessTableIndexTest） ----
 
     private fun entry(pid: Int, groupId: Int = pid): Process =
         Process(pid, 0, ProcessKind.WAIT_POINT, ModuleHash.of(byteArrayOf(1)), unmetered = false, groupId = groupId)
-
-    /** 索引を合わせる道。検査器の下限と、わざと壊す確かめの単位（原則 13） */
-    internal enum class IndexOp { ADD_OWN, ADD_JOIN, REMOVE_LAST, REMOVE_MEMBER, CHANGE_GROUP, COPY, RESTORE, RESET }
-
-    /**
-     * 乱数の操作の列を表に流し、毎回、索引を中身と突き合わせる。返すのは、索引の中身が実際に動いた回数（空の表の写し・復元・
-     * 作り直しのような、何も確かめない操作は数えない）。[sabotage] の道では、操作が合わせた索引を捨てる（更新を書き忘れたのと同じ）
-     */
-    private fun runIndexOps(sabotage: IndexOp? = null): Map<IndexOp, Int> {
-        val random = Random(1277)
-        var table = ProcessTable(64)
-        val counts = HashMap<IndexOp, Int>()
-        repeat(3_000) { i ->
-            val pids = table.all().map { it.pid }
-            val before = HashMap(indexOf(table))
-            var op: IndexOp? = null
-            when (random.nextInt(20)) {
-                in 0..7 -> {
-                    val pid = table.allocatePid()
-                    val joined = pids.randomOrNull(random)?.takeIf { random.nextBoolean() }?.let { table[it]!!.groupId }
-                    table.add(entry(pid, joined ?: pid))
-                    op = if (joined == null) IndexOp.ADD_OWN else IndexOp.ADD_JOIN
-                }
-                in 8..13 -> pids.randomOrNull(random)?.let { pid ->
-                    op = if (before[table[pid]!!.groupId] == 1) IndexOp.REMOVE_LAST else IndexOp.REMOVE_MEMBER
-                    table.remove(pid)
-                }
-                in 14..16 -> pids.randomOrNull(random)?.let { pid ->
-                    val process = table[pid]!!
-                    if (process.groupId != pid) op = IndexOp.CHANGE_GROUP
-                    table.changeGroup(process, pid)
-                }
-                17 -> {
-                    // 写しを変えても、元は変わらない
-                    val copy = table.copyForSnapshot()
-                    if (pids.isNotEmpty()) op = IndexOp.COPY
-                    if (op != null && op == sabotage) replaceIndex(copy, emptyMap())
-                    assertIndex(copy, "$i: 写し")
-                    pids.forEach(copy::remove)
-                    assertIndex(copy, "$i: 空にした写し")
-                    assertEquals(before, indexOf(table))
-                }
-                18 -> {
-                    val back = ProcessTable(64)
-                    val entries = table.all().toList()
-                    // 断られた復元は、何も変えない
-                    assertThrows<IllegalArgumentException> { back.restore(entries, listOf(99_999), table.nextPid) }
-                    assertEquals(emptyMap<Int, Int>(), indexOf(back))
-                    back.restore(entries, emptyList(), table.nextPid)
-                    table = back
-                    if (pids.isNotEmpty()) op = IndexOp.RESTORE
-                    if (op != null && op == sabotage) replaceIndex(table, emptyMap())
-                }
-                else -> if (random.nextInt(5) == 0) {
-                    table.all().forEach { it.state = ProcessState.EXITED }
-                    table.reset()
-                    if (pids.isNotEmpty()) op = IndexOp.RESET
-                }
-            }
-            op?.let { counts.merge(it, 1, Int::plus) }
-            // 写しと復元は、上で新しい表の索引を捨てた。ほかは、元の表の索引を操作の前の値に戻す
-            if (op != null && op == sabotage && op != IndexOp.COPY && op != IndexOp.RESTORE) replaceIndex(table, before)
-            assertIndex(table, "$i")
-        }
-        return counts
-    }
-
-    @Test
-    fun `グループの人数の索引は、どの操作の後も中身から数え直した値と同じ`() {
-        val counts = runIndexOps()
-        // 一度も動かなかった道がないように、下限を置く
-        for (op in IndexOp.entries) assertTrue((counts[op] ?: 0) >= 10, "$op が ${counts[op]} 回しか動かない: $counts")
-    }
-
-    @ParameterizedTest
-    @EnumSource(IndexOp::class)
-    fun `索引の更新を1か所でも抜くと、突き合わせが落ちる`(op: IndexOp) {
-        assertThrows<AssertionError> { runIndexOps(sabotage = op) }
-    }
 
     @Test
     fun `使用中のグループの番号は、先頭がいなくても新しいpidに使わない`() {
@@ -450,7 +352,8 @@ internal class ProcessGroupTest {
         val size = tableSize
         val (result, fuel) = killGroup(leader, KillSignal.INTERRUPT)
         assertEquals(KillResult.DELIVERED, result)
-        assertEquals((size + 3L * 2 * size) * ProcessTable.VISIT_FUEL, fuel)
+        // 一覧を作る分と、止める相手の子（child・moved・grandchild）
+        assertEquals((size + 3L) * ProcessTable.VISIT_FUEL, fuel)
         for (pid in listOf(leader, child, grandchild)) {
             h.tickUntilTrue("$pid が残る") { m.processState(pid)?.isTerminal != false }
         }

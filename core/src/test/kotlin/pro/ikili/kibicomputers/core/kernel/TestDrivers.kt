@@ -209,6 +209,9 @@ internal class Harness(
         ),
     )
     private var counter = 0
+
+    /** [machine] で作った台（[close] が、プロセス表の索引を確かめる。#1427） */
+    private val machines: MutableList<Machine> = CopyOnWriteArrayList()
     private val closeActions = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
 
     /**
@@ -246,7 +249,7 @@ internal class Harness(
                 maxBlockingProcesses(maxBlockingProcesses ?: maxProcesses)
             }.build(),
             environment,
-        )
+        ).also { machines += it }
 
     /** Fake のモジュールを読み込んだ [Program] にする */
     fun program(module: FakeModule): Program {
@@ -312,6 +315,8 @@ internal class Harness(
             }
             assertTrue(ended, "スケジューラが終わらない。残ったスレッド:\n$stuck")
             assertNoKernelThreads()
+            // 起こす・止める・刈り取る・巻き戻す・復元するのどの道でも、索引を合わせ忘れていない（#1427）
+            for (m in machines) m.lock.withLockValue { assertProcessIndexes(m.kernel.processes, "台 ${m.id} のプロセス表") }
         }
     }
 }

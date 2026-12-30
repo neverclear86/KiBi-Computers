@@ -41,7 +41,7 @@ internal class ExitBookkeeping(
         // 親へ知らせる（親がいない・もう終わっているなら、親のないゾンビにする）
         val parent = if (process.parentPid == 0) null else view.processes[process.parentPid]?.takeIf { !it.state.isTerminal }
         if (parent == null) {
-            process.parentPid = 0
+            view.processes.changeParent(process, 0)
             view.processes.addOrphanZombie(process.pid)
         } else {
             objectOf(parent)?.let { obj ->
@@ -52,7 +52,7 @@ internal class ExitBookkeeping(
         // 子: 終わっていなければ親なしに付け替える（止めない）。ゾンビは待つ相手がいないので刈り取る
         for (childPid in view.processes.childrenOf(process.pid)) {
             val child = view.processes[childPid] ?: continue
-            if (child.state.isTerminal) reap(childPid) else child.parentPid = 0
+            if (child.state.isTerminal) reap(childPid) else view.processes.changeParent(child, 0)
         }
     }
 
