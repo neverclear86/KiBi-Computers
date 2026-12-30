@@ -2,6 +2,7 @@ package pro.ikili.kibicomputers.core.kernel.process
 
 import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.vfs.fsError
+import pro.ikili.kibicomputers.core.runtime.validation.UserReasons
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
@@ -51,15 +52,17 @@ internal object Shebang {
         }
         if (end < 0) {
             // 改行がない: ファイルが上限より短ければ、終わりまでが1行
-            if (length >= MAX_LINE_BYTES) fsError(Errno.NOEXEC, "シバンの行が長すぎる（上限 $MAX_LINE_BYTES バイト）")
+            if (length >= MAX_LINE_BYTES) {
+                fsError(Errno.NOEXEC, "シバンの行が長すぎる（上限 $MAX_LINE_BYTES バイト）", UserReasons.shebangTooLong(MAX_LINE_BYTES))
+            }
             end = length
         }
         val text = decode(head, 2, end - 2)
-        if (text.indexOf('\u0000') >= 0) fsError(Errno.NOEXEC, "シバンの行に NUL がある")
+        if (text.indexOf('\u0000') >= 0) fsError(Errno.NOEXEC, "シバンの行に NUL がある", UserReasons.SHEBANG_NUL)
         val body = text.trim(::isBlank)
         val split = body.indexOfFirst(::isBlank)
         val interpreter = if (split < 0) body else body.substring(0, split)
-        if (interpreter.isEmpty()) fsError(Errno.NOEXEC, "シバンにインタプリタがない")
+        if (interpreter.isEmpty()) fsError(Errno.NOEXEC, "シバンにインタプリタがない", UserReasons.SHEBANG_NO_INTERPRETER)
         val arg = if (split < 0) null else body.substring(split).trim(::isBlank).ifEmpty { null }
         return Line(interpreter, arg)
     }
@@ -73,6 +76,6 @@ internal object Shebang {
             .decode(ByteBuffer.wrap(bytes, off, len))
             .toString()
     } catch (e: CharacterCodingException) {
-        fsError(Errno.NOEXEC, "シバンの行が UTF-8 として読めない")
+        fsError(Errno.NOEXEC, "シバンの行が UTF-8 として読めない", UserReasons.SHEBANG_NOT_UTF8)
     }
 }

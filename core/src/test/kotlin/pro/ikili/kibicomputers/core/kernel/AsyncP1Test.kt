@@ -32,6 +32,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.runtime.WasmBinary
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
+import pro.ikili.kibicomputers.core.runtime.validation.UserReasons
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1Driver
 import java.time.Duration
@@ -424,10 +425,10 @@ class AsyncP1Test {
     }
 
     @Test
-    fun `initが変換できない作りなら起動に失敗し、コンソールに理由を出す`() = timeout(limit) {
+    fun `initが変換できない作りなら起動に失敗し、コンソールに英語の理由、onBootFailedに診断の文を出す`() = timeout(limit) {
         Harness(execRuntime = EndiveRuntime()).use { h ->
             val console = StringBuffer()
-            val failures = CopyOnWriteArrayList<BootFailure>()
+            val failures = CopyOnWriteArrayList<Pair<BootFailure, String>>()
             val host = object : MachineHost {
                 override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) {}
 
@@ -436,7 +437,7 @@ class AsyncP1Test {
                 }
 
                 override fun onBootFailed(machine: Machine, failure: BootFailure, detail: String) {
-                    failures += failure
+                    failures += failure to detail
                 }
             }
             val disk = TestMemoryFileSystem().also { fs ->
@@ -451,11 +452,12 @@ class AsyncP1Test {
                 h.scheduler.tick()
                 failures.isNotEmpty()
             }
-            assertEquals(listOf(BootFailure.INIT_NOT_EXECUTABLE), failures.toList())
+            assertEquals(listOf(BootFailure.INIT_NOT_EXECUTABLE), failures.map { it.first })
+            val detail = failures.single().second
+            assertTrue(detail.contains("待機点に変換できない") && detail.contains("v128"), detail)
             assertEquals(MachineState.STOPPED, m.state)
             val text = console.toString().replace("\r\n", "\n")
-            assertTrue(text.contains("kibi: cannot start /sbin/init: NOEXEC\n"), text)
-            assertTrue(text.contains("待機点に変換できない") && text.contains("v128"), text)
+            assertTrue(text.endsWith("kibi: cannot start /sbin/init: NOEXEC\nkibi: ${UserReasons.UNSUSPENDABLE}\n"), text)
         }
     }
 

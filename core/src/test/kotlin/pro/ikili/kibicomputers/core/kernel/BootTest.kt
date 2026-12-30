@@ -263,8 +263,11 @@ class BootTest {
             bootDisks() to (BootFailure.NO_BOOT_DISK to "kibi: no bootable disk"),
             bootDisks("missing", "missing2") to (BootFailure.NO_BOOT_DISK to "kibi: no bootable disk"),
             bootDisks("missing", "empty", "dir") to (BootFailure.NO_INIT to "kibi: /sbin/init not found"),
-            bootDisks("garbage") to (BootFailure.INIT_NOT_EXECUTABLE to "kibi: cannot start /sbin/init: NOEXEC"),
-            bootDisks("library") to (BootFailure.INIT_NOT_EXECUTABLE to "kibi: cannot start /sbin/init: NOEXEC"),
+            // 実行できない理由を次の行に出す（#367。英語だけ。#1387）
+            bootDisks("garbage") to
+                (BootFailure.INIT_NOT_EXECUTABLE to "kibi: cannot start /sbin/init: NOEXEC\nkibi: not a runnable WebAssembly program"),
+            bootDisks("library") to
+                (BootFailure.INIT_NOT_EXECUTABLE to "kibi: cannot start /sbin/init: NOEXEC\nkibi: no _start export (not a command)"),
             bootDisks("unmetered") to (BootFailure.INIT_START_FAILED to "kibi: cannot start /sbin/init: invalid"),
         )
         for ((config, expected) in cases) {
@@ -277,14 +280,7 @@ class BootTest {
             val consoleAt = host.log.indexOfFirst { it.startsWith("console:") }
             val failedAt = host.log.indexOf("bootFailed:$failure")
             assertTrue(consoleAt in 0 until failedAt, "コンソール → onBootFailed の順: ${host.log}")
-            assertTrue(host.console.contains("$message\n"), "$config: ${host.console}")
-            if (failure == BootFailure.INIT_NOT_EXECUTABLE) {
-                // 実行できない理由を次の行に出す（#367）
-                val last = host.console.toString().trimEnd('\n').substringAfterLast('\n')
-                assertTrue(last.startsWith("kibi: ") && last != message, "$config: ${host.console}")
-            } else {
-                assertTrue(host.console.endsWith("$message\n"), "$config: ${host.console}")
-            }
+            assertTrue(host.console.endsWith("$message\n"), "$config: ${host.console}")
             assertEquals(MachineState.STOPPED, m.state)
             assertEquals(emptyList<String>(), host.states(), "$config: 状態は変わらない")
             assertEquals(emptyList<Pair<String, String>>(), mounts(), "$config: マウントを残さない")
