@@ -145,6 +145,50 @@ internal class ConsoleTest {
     }
 
     @Test
+    fun `書き手がいて見送るtickは、カーネルロックも待たない`() = timeout(limit) {
+        Harness().use { h ->
+            val m = h.machine(fuelPerTick = 1_000_000_000)
+            val sink = CountingSink(DisplayDevice.forTier(ScreenTier.PIXEL))
+            m.console.retarget(sink)
+            val inside = CountDownLatch(1)
+            val done = CountDownLatch(1)
+            sink.afterProcessWrite = {
+                inside.countDown()
+                done.awaitKeepingInterrupt()
+            }
+            val rt = m.spawnWriter(h, "y\n".toByteArray())
+            eventually(30_000, "書き手が書かない") {
+                if (inside.count > 0) h.scheduler.tick()
+                inside.count == 0L
+            }
+            // 書き手が取り直しているカーネルロックの代わりに、別のスレッドが持ったままにする。待つなら戻らない（出力し続ける台の数だけ tick が延びる）
+            val holding = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val holder = Thread {
+                m.lock.withLock {
+                    holding.countDown()
+                    release.awaitKeepingInterrupt()
+                }
+            }
+            holder.isDaemon = true
+            holder.start()
+            try {
+                holding.awaitOrFail("カーネルロックを持てない")
+                m.console.drainOnTick()
+            } finally {
+                release.countDown()
+                holder.joinOrFail("カーネルロックを放さない")
+                done.countDown()
+            }
+            eventually(30_000, "書き終わらない") {
+                h.scheduler.tick()
+                rt.process.state.isTerminal && m.console.pendingBytes == 0
+            }
+            assertEquals(ProcessState.EXITED, rt.process.state, "${rt.lastError}")
+        }
+    }
+
+    @Test
     fun `書き手が塊の途中にいる間にCRASHEDになっても、理由が最後に出る`() = timeout(limit) {
         Harness().use { h ->
             val m = h.machine(fuelPerTick = 1_000_000_000)
