@@ -2,6 +2,7 @@ package pro.ikili.kibicomputers.core.wasi
 
 import com.sun.management.ThreadMXBean
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -19,6 +20,7 @@ import pro.ikili.kibicomputers.core.kernel.Harness
 import pro.ikili.kibicomputers.core.kernel.ProcessKilledException
 import pro.ikili.kibicomputers.core.kernel.Machine
 import pro.ikili.kibicomputers.core.kernel.TestDriver
+import pro.ikili.kibicomputers.core.kernel.VOID
 import pro.ikili.kibicomputers.core.kernel.event.EventFilter
 import pro.ikili.kibicomputers.core.kernel.event.EventLimits
 import pro.ikili.kibicomputers.core.kernel.event.EventQueue
@@ -197,6 +199,26 @@ class HostFunctionWorkTest {
             }
         }
 
+        /**
+         * 本物の子（スレッドのない待機点型）を起こし、その子に [children] 人の子を足す（半分は終わっている）。止めると、その場で全員を付け替えるか
+         * 刈り取る。[child] の子は動かす部分がなく、止めても後始末が動かない
+         */
+        fun target(children: Int, group: SpawnGroup = SpawnGroup.Inherit): Int {
+            val pid = ctx.spawn(component, TestDriver(ProcessKind.WAIT_POINT) { error("動かさない") }, SpawnOptions(group = group))
+            ctx.withKernelLock {
+                repeat(children) {
+                    val child = Process(10_000 + next(), pid, ProcessKind.WAIT_POINT, ModuleHash.of(byteArrayOf(1)), false)
+                    if (it % 2 == 0) child.state = ProcessState.EXITED
+                    ctx.kernel.processes.add(child)
+                    this.children += child.pid
+                }
+            }
+            return pid
+        }
+
+        /** [target] の pid を指す `ProcessObject` のオブジェクトID */
+        fun objectOf(pid: Int): Int = ctx.withKernelLock { ctx.kernel.processes[pid]!!.objectId.also(ctx.kernel.objects::retain) }
+
         /** 前景がグループ [FRONT] の端末。前景が空のときの読みと poll が待たないよう、1 行打ってある */
         fun frontTty(): Tty = Tty(4_096, 16_384).also {
             it.foregroundGroup = FRONT
@@ -229,6 +251,8 @@ class HostFunctionWorkTest {
             for (d in listOf("/d", "/m")) m.vfs.createDirectory(VfsPath.parse(d))
             for (i in 1..DIRECTORY_ENTRIES) m.vfs.createDirectory(VfsPath.parse("/d/entry$i"))
             m.vfs.open(VfsPath.parse("/f"), OpenOptions(read = true, write = true, create = true)).let { m.vfs.write(it, ByteArray(IO), 0, IO) }
+            h.runtime.define(CHILD_FILE, FakeModule.builder().fuelMetered().export("_start", VOID) { _, _ -> LongArray(0) }.build())
+            m.vfs.open(VfsPath.parse(CHILD), OpenOptions(read = true, write = true, create = true)).let { m.vfs.write(it, CHILD_FILE, 0, CHILD_FILE.size) }
             for (i in 1..MOUNTS) {
                 m.vfs.createDirectory(VfsPath.parse("/m/$i"))
                 m.vfs.mount(VfsPath.parse("/m/$i"), TestMemoryFileSystem(), readOnly = false, source = "test:$i")
@@ -439,7 +463,8 @@ class HostFunctionWorkTest {
         WasiP1.specFunctions.filter { WasiP1.typeOf(it) != null }.associateWith { P1.MODULE to it } +
             WasiP1Kibi.functions.associateBy { (module, name) -> "$module.$name" }
 
-    private fun p1Work(key: String, example: P1Example, maxProcesses: Int = 64, setup: Guest.() -> Unit = {}): Work {
+    /** [check] は、測った後に、仕事が本当に済んだかを確かめる（途中で断られた呼び出しを、安いと数えないように） */
+    private fun p1Work(key: String, example: P1Example, maxProcesses: Int = 64, check: Guest.() -> Unit = {}, setup: Guest.() -> Unit = {}): Work {
         val (module, name) = p1Functions.getValue(key)
         val type = if (module == P1.MODULE) WasiP1.typeOf(name)!! else WasiP1Kibi.typeOf(module, name)!!
         // cabi_realloc は、いつも同じ広い場所を返す（中身は読まない）
@@ -459,6 +484,7 @@ class HostFunctionWorkTest {
                     p1.fill()
                     try {
                         measure(0) { ctx.instance.call("f", *args) }
+                        check()
                     } finally {
                         works += last
                         removeChildren()
@@ -509,8 +535,8 @@ class HostFunctionWorkTest {
 
     private fun i64(v: Long): CanonValue = CanonValue.I64(v)
 
-    private fun spawnOptions(): CanonValue = CanonValue.Fields(
-        listOf(CanonValue.Items(List(KibiProcess.MAX_ARGS) { CanonValue.str("aaaaaaa") }), CanonValue.NONE, CanonValue.NONE, CanonValue.Items(emptyList()), CanonValue.Case(0, null)),
+    private fun spawnOptions(args: Int = KibiProcess.MAX_ARGS): CanonValue = CanonValue.Fields(
+        listOf(CanonValue.Items(List(args) { CanonValue.str("aaaaaaa") }), CanonValue.NONE, CanonValue.NONE, CanonValue.Items(emptyList()), CanonValue.Case(0, null)),
     )
 
     private val p2Examples: Map<String, P2Example> = buildMap {
@@ -688,7 +714,7 @@ class HostFunctionWorkTest {
         else -> 0
     }
 
-    private fun p2Work(key: String, example: P2Example, maxProcesses: Int = 64, setup: Guest.() -> Unit = {}): Work {
+    private fun p2Work(key: String, example: P2Example, maxProcesses: Int = 64, check: Guest.() -> Unit = {}, setup: Guest.() -> Unit = {}): Work {
         val (iface, name) = key.split("#")
         val f = interfaces.getValue(iface).functions.getValue(name)
         return best(
@@ -701,6 +727,7 @@ class HostFunctionWorkTest {
                 var result: CanonValue? = null
                 g.measure(declared + args.sumOf(::carried)) { result = f.body.call(call, args) }
                 g.last = g.last.copy(fuel = g.last.fuel + (result?.let(::carried) ?: 0))
+                g.check()
             },
         )
     }
@@ -805,17 +832,16 @@ class HostFunctionWorkTest {
     }
 
     @Test
-    fun `上限までいるグループを1回で止めても、後始末の走査まで払った分に見合う`() = timeout(Duration.ofMinutes(3)) {
-        // 既定の 64 の台で、呼び手のほかの 63 人を同じグループに起こし、表をゾンビで 128 件に埋める。後始末は本物の子でしか動かない
+    fun `上限までいるグループを1回で止めても、後始末で見る子まで払った分に見合う`() = timeout(Duration.ofMinutes(3)) {
+        // 既定の 64 の台で、呼び手のほかの 63 人を同じグループに起こし、1 人だけに子を付け、表をゾンビで 128 件に埋める
         val members = 63
+        val children = 40
         fun killAll(ignore: Boolean) = p1Work(
             "${WasiP1Kibi.PROCESS}.kill-group",
             P1Example(once = true) {
-                val driver = TestDriver(ProcessKind.WAIT_POINT) { error("動かさない") }
-                var group = 0
-                repeat(members) {
-                    group = g.ctx.spawn(component, driver, SpawnOptions(group = if (group == 0) SpawnGroup.NewGroup else SpawnGroup.Join(group))).let { pid -> if (group == 0) pid else group }
-                }
+                val group = g.target(0, SpawnGroup.NewGroup)
+                repeat(members - 2) { g.target(0, SpawnGroup.Join(group)) }
+                g.target(children, SpawnGroup.Join(group))
                 g.ctx.withKernelLock {
                     val table = g.ctx.kernel.processes
                     assertEquals(members, table.membersOf(group).size)
@@ -828,12 +854,116 @@ class HostFunctionWorkTest {
         val killed = killAll(ignore = false)
         println("#1277 kill-group: $killed")
         assertNull(violation(killed))
-        assertTrue(killed.processes >= 128L * 2 * members, "後始末が走査していない（検査が空振りしている）: $killed")
+        assertEquals(128L + children, killed.processes)
         // 全員が無視するなら、一覧を作る分だけ
         val ignored = killAll(ignore = true)
         assertNull(violation(ignored))
         assertEquals(128L, ignored.processes)
-        assertEquals(128L * 2 * members * ProcessTable.VISIT_FUEL, killed.fuel - ignored.fuel)
+        assertEquals(children * ProcessTable.VISIT_FUEL, killed.fuel - ignored.fuel)
+    }
+
+    @Test
+    fun `プロセス表が満杯でも、killは相手の子だけを見て払い、spawnは表を見ない`() = timeout(Duration.ofMinutes(5)) {
+        // #1427: 設定の最大（1,024）の台の、2,048 件の表
+        val max = KernelLimits.MAX_PROCESSES_CEILING
+        val process = WasiP1Kibi.PROCESS
+        var target = 0
+        fun Guest.aim(children: Int): Int = target(children).also {
+            target = it
+            fillTable(2 * max, front = false)
+        }
+        fun works(children: Int): Map<String, Work> {
+            val killed: Guest.() -> Unit = { assertEquals(ProcessState.KILLED, m.stateOf(target)) }
+            return mapOf(
+                "$process.kill-pid" to P1Example(false) { longArrayOf(g.aim(children).toLong(), 0, ret) },
+                "$process.[method]process.kill" to P1Example(false) { longArrayOf(fd(g.objectOf(g.aim(children))), 0, ret) },
+            ).mapValues { (key, example) -> p1Work(key, example, max, killed) } + mapOf(
+                "kibi:process/process#kill-pid" to P2Example(false) { listOf(i32(g.aim(children)), CanonValue.Case(0, null)) },
+                "kibi:process/process#[method]process.kill" to P2Example(false) { listOf(kernel(g.objectOf(g.aim(children)), "process"), CanonValue.Case(0, null)) },
+            ).mapValues { (key, example) -> p2Work(key, example, max, killed) }
+        }
+        val alone = works(0)
+        val many = works(1_000)
+        for ((name, w) in alone) {
+            assertNull(violation(w), "$name: $w")
+            assertEquals(0, w.processes, "$name: $w")
+            val parent = many.getValue(name)
+            assertNull(violation(parent), "$name: $parent")
+            assertEquals(1_000, parent.processes, "$name: $parent")
+            assertEquals(1_000 * ProcessTable.VISIT_FUEL, parent.fuel - w.fuel, name)
+        }
+
+        val spawned: Guest.() -> Unit = { assertTrue(ctx.children().isNotEmpty(), "起こせていない（検査が空振りしている）") }
+        val spawns = mapOf(
+            "p1" to p1Work(
+                "$process.[static]process.spawn",
+                P1Example(once = true) { text(CHILD) + LongArray(12) + ret },
+                max,
+                spawned,
+            ) { fillTable(2 * max, front = false) },
+            "p2" to p2Work("kibi:process/process#[static]process.spawn", P2Example(once = true) { listOf(CanonValue.str(CHILD), spawnOptions(args = 0)) }, max, spawned) {
+                fillTable(2 * max, front = false)
+            },
+        )
+        for ((name, w) in spawns) {
+            assertNull(violation(w), "$name の spawn: $w")
+            assertEquals(0, w.processes, "$name の spawn: $w")
+        }
+    }
+
+    @Test
+    fun `子のいる相手を止めないkillは、子の数の燃料を払わない`() = timeout(Duration.ofMinutes(5)) {
+        // #1427: 燃料を足すのは止めるときだけ。終わった相手は子を持たない（終わりの記録で付け替えるか刈り取る）ので、ここでは見ない
+        val max = KernelLimits.MAX_PROCESSES_CEILING
+        val process = WasiP1Kibi.PROCESS
+        var target = 0
+        var initBefore = 0
+        fun Guest.aim(children: Int, init: Boolean): Int = target(children).also {
+            target = it
+            ctx.withKernelLock {
+                initBefore = ctx.kernel.initPid
+                if (init) ctx.kernel.initPid = it else ctx.kernel.processes[it]!!.ignoredSignals += KillSignal.INTERRUPT
+            }
+            fillTable(2 * max, front = false)
+        }
+        val alive: Guest.() -> Unit = {
+            assertFalse(m.stateOf(target).isTerminal, "相手が止まった（検査が空振りしている）")
+            ctx.withKernelLock { ctx.kernel.initPid = initBefore }
+        }
+        fun works(children: Int): Map<String, Work> = mapOf(
+            "p1 の無視" to p1Work("$process.kill-pid", P1Example(false) { longArrayOf(g.aim(children, init = false).toLong(), 0, ret) }, max, alive),
+            "p1 の init" to p1Work("$process.kill-pid", P1Example(false) { longArrayOf(g.aim(children, init = true).toLong(), 0, ret) }, max, alive),
+            "p1 の無視（ハンドル）" to p1Work(
+                "$process.[method]process.kill",
+                P1Example(false) { longArrayOf(fd(g.objectOf(g.aim(children, init = false))), 0, ret) },
+                max,
+                alive,
+            ),
+            "p2 の無視" to p2Work(
+                "kibi:process/process#kill-pid",
+                P2Example(false) { listOf(i32(g.aim(children, init = false)), CanonValue.Case(0, null)) },
+                max,
+                alive,
+            ),
+            "p2 の init" to p2Work(
+                "kibi:process/process#kill-pid",
+                P2Example(false) { listOf(i32(g.aim(children, init = true)), CanonValue.Case(0, null)) },
+                max,
+                alive,
+            ),
+            "p2 の無視（ハンドル）" to p2Work(
+                "kibi:process/process#[method]process.kill",
+                P2Example(false) { listOf(kernel(g.objectOf(g.aim(children, init = false)), "process"), CanonValue.Case(0, null)) },
+                max,
+                alive,
+            ),
+        )
+        val alone = works(0)
+        for ((name, w) in works(1_000)) {
+            assertNull(violation(w), "$name: $w")
+            assertEquals(0, w.processes, "$name: $w")
+            assertEquals(alone.getValue(name).fuel, w.fuel, name)
+        }
     }
 
     @Test
@@ -868,7 +998,7 @@ class HostFunctionWorkTest {
     fun `わざと費用に見合わない関数を足すと、検査が見つける`() = timeout(Duration.ofMinutes(2)) {
         val allocating = P2.body(HostCost.CALL) { _, a -> CanonValue.Bytes(ByteArray((a[0] as CanonValue.I32).value)) }
         val scanning = P2.body(HostCost.CALL) { ctx, _ -> CanonValue.I32(ctx.withKernelLock { P2.tableLocked(ctx).count { true } }) }
-        val scanningProcesses = P2.body(HostCost.CALL) { ctx, _ -> CanonValue.I32(ctx.withKernelLock { ctx.kernel.processes.liveCount() }) }
+        val scanningProcesses = P2.body(HostCost.CALL) { ctx, _ -> CanonValue.I32(ctx.withKernelLock { ctx.kernel.processes.all().count { !it.state.isTerminal } }) }
         val paying = P2.body(HostCost.CALL) { ctx, a ->
             val n = (a[0] as CanonValue.I32).value
             ctx.hostWork.add(HostFuel.bytes(n))
@@ -914,6 +1044,10 @@ class HostFunctionWorkTest {
 
         /** [Guest.fillTable] の前景のグループの番号 */
         const val FRONT = 90_000
+
+        /** 起こせる実行ファイル。小さいので、読み取りの燃料が表の走査を隠さない */
+        const val CHILD = "/child"
+        val CHILD_FILE: ByteArray = "work-child".toByteArray()
         const val IO = 64 * 1_024
         const val PAGES = 16
         const val REALLOC_AT = 512L * 1_024

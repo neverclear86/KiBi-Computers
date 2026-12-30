@@ -182,7 +182,7 @@ class MachineRestoreTest {
         m.lock.withLockValue {
             m.kernel.initPid = pid
             // 子を親の子にする（表の親子の印だけ。子のハンドルは持たせない）
-            m.kernel.processes[childPid]!!.parentPid = pid
+            m.kernel.processes.run { changeParent(get(childPid)!!, pid) }
         }
         eventually(60_000, "入力を待たない") {
             h.scheduler.tick()
