@@ -33,9 +33,11 @@ import java.util.UUID
 /**
  * ステージ1の受け入れのシナリオ（設計書 `docs/design/stage1-basic-os.md` の 7 節の S1〜S16）の GameTest（#1205）。
  *
- * ここのテストは、クリエイティブでない最小の構成で動かす: BASIC のケース（S7 だけは、ディスクを 2 枚挿すので ADVANCED）、
- * ティア 1 の HDD、ティア 1 の画面（単色の 50x16）、キーボード。CPU・RAM にはまだ正式なティアのアイテムがない（#122・#123）ので、
- * 鉄インゴットで代える。燃料と RAM はコンフィグの部品なしの値になり、その既定はティア 1 と同じ。起動部品は挿さっているとみなす（#125）。
+ * ここのテストと、下の表で対応付けたテストは、クリエイティブでない最小の構成で動かす: BASIC のケース（S7 だけは、ディスクを
+ * 2 枚挿すので ADVANCED）、ティア 1 の HDD、ティア 1 の画面（単色の 50x16）、キーボード。CPU・RAM にはまだ正式なティアの
+ * アイテムがない（#122・#123）ので、鉄インゴットで代える。燃料と RAM はコンフィグの部品なしの値になり、その既定はティア 1 と同じ。
+ * 起動部品は挿さっているとみなす（#125）。例外は S10 と、S1 の部品が足りないときの分で、HDD のスロットにも鉄インゴットを入れる
+ * （画面は単色）。
  *
  * 対応表（このファイルにないものは、そのシナリオに足りる既存のテスト）:
  *
@@ -52,7 +54,7 @@ import java.util.UUID
  * | S9 | nano の編集中・Lua の待ち中に保存して入り直す | [s9NanoContinuesAfterRestore]、[MachineRestoreGameTests.restoresALuaProgramWaitingInParallel] |
  * | S10 | 異常終了の後に開き直す | `CrashRestartGameTests`（`runCrashRestartTestServer`。#1264） |
  * | S11 | raw にしたプログラムを殺しても、次のコマンドが cooked で行を読む | [s11ScriptReadsCookedAfterRawChildIsKilled]（Lua から起こした子の分は #1252） |
- * | S12 | Ctrl+C の届かない後ろの計算を `kill -9` で止める。メモリ不足で落ちる | [s12BackgroundLoopIsKilledAndOutOfMemoryIsReported] |
+ * | S12 | SIGINT を無視する後ろの計算を `kill -9` で止める。メモリ不足で落ちる | [s12IgnoringLoopIsKilledAndOutOfMemoryIsReported] |
  * | S13 | `man intro`・`man ls`（日英） | [s13ManualFollowsThePlayersLanguage] |
  * | S14 | `reboot`・`shutdown`・`lsdev`・`devcall` | [StandardOsGameTests.guestShutdownTurnsCaseOffButRebootKeepsRunning]、[StandardOsGameTests.shellListsAndCallsAdjacentDevices]、[s14DevcallBeepsTheInternalSpeaker] |
  * | S15 | 2 人が同じ画面を見て、入力は 1 人だけ | [s15TwoPlayersSeeOneScreenAndOnlyOneTypes] |
@@ -357,21 +359,28 @@ object Stage1AcceptanceGameTests {
     }
 
     /**
-     * S12: 後ろで回り続ける計算は Ctrl+C では止まらず、`kill -9` で止まって終了コードが出る。前景の子のシグナルと、
-     * メモリ不足で落ちるプログラムは、理由と終了コードが出る
+     * S12: SIGINT を無視して後ろで回り続ける計算は、Ctrl+C でも `kill -INT` でも止まらず、`kill -9` で止まって終了コードが出る。
+     * 前景の子のシグナルと、メモリ不足で落ちるプログラムは、理由と終了コードが出る。
+     *
+     * 無視する計算は、入力をファイルから読む `sh -i`（会話的なシェルは SIGINT を無視する）の空のループ。ループの前に作る目印を
+     * 待ってから、シグナルを送る。`kill -INT` で止まっていれば、後の `wait` の終了コードは 137 でなく 130 になる
      */
     @JvmStatic
     @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = TIMEOUT_TICKS)
-    fun s12BackgroundLoopIsKilledAndOutOfMemoryIsReported(helper: GameTestHelper) {
-        boot(helper)
-            .run("lua -e 'while true do end' &")
-            .await("the job should start") { text -> atPrompt(text) && text.any { it.startsWith("[1] ") } }
+    fun s12IgnoringLoopIsKilledAndOutOfMemoryIsReported(helper: GameTestHelper) {
+        val steps = boot(helper)
+        steps.then { Files.writeString(steps.home.resolve("loop.sh"), "echo up > /home/up\nwhile :; do :; done\n") }
+            .run("sh -i < /home/loop.sh 2> /home/err &")
+            .await("the job should start looping") { text ->
+                atPrompt(text) && text.any { it.startsWith("[1] ") } && Files.exists(steps.home.resolve("up"))
+            }
             .key(ctrl(Key.C)).await("Ctrl+C should give a new prompt") { text -> "$ ^C" in text && atPrompt(text) }
+            .command("kill -INT %1; echo rc=\$?", "rc=0")
             .command("ps")
-            .await("the job should survive Ctrl+C") { text -> text.any { it.endsWith("lua -e while true do end") } }
+            .await("the job should survive SIGINT") { text -> text.any { it.endsWith("sh -i") } }
             .command("kill -9 %1; wait \$!; echo rc=\$?", "rc=137")
             .command("ps")
-            .await("the job should be gone") { text -> text.none { "while true" in it } }
+            .await("the job should be gone") { text -> text.none { it.endsWith("sh -i") } }
             .command("sh -c 'kill -9 \$\$'; echo rc=\$?", "sh: killed by SIGKILL (exit 137)", "rc=137")
             .command(
                 "lua -e 'local t={} while true do t[#t+1]=string.rep(\"x\",1048576)..#t end'; echo rc=\$?",

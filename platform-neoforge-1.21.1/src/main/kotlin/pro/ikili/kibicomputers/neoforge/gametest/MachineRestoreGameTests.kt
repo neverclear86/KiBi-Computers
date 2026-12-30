@@ -682,7 +682,8 @@ object MachineRestoreGameTests {
     @JvmStatic
     @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = BOOT_TIMEOUT_TICKS)
     fun restoresALuaProgramWaitingInParallel(helper: GameTestHelper) {
-        val first = placeComputer(helper)
+        // ステージ1の S9 に対応付けているので、最小の構成（ティア 1 の HDD と単色の画面。[Stage1AcceptanceGameTests]）で動かす
+        val first = StandardOsGameTests.placeComputer(helper, screenTier = ScreenTier.MONOCHROME).case
         var copy: CaseBlockEntity? = null
         val save = ReadySave()
         val script = "os.queueEvent('o'); os.pullEvent('o'); local r, m = false, 0; parallel.waitForAll(" +

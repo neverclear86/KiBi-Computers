@@ -39,6 +39,7 @@ import pro.ikili.kibicomputers.neoforge.machine.ServerMachines
 import pro.ikili.kibicomputers.neoforge.registry.KiBiBlocks
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.Collections
 import java.util.UUID
 
 /** ゲームの中で標準 OS を起動する仮の起動経路（#461）の GameTest。 */
@@ -114,7 +115,7 @@ object StandardOsGameTests {
     @JvmStatic
     @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = BOOT_TIMEOUT_TICKS)
     fun guestShutdownTurnsCaseOffButRebootKeepsRunning(helper: GameTestHelper) {
-        val (case, screen, keyboard) = placeComputer(helper)
+        val (case, screen, keyboard) = placeComputer(helper, screenTier = ScreenTier.MONOCHROME)
         val player = helper.makeMockPlayer(GameType.SURVIVAL)
         val menu = CaseMenu.server(0, player.inventory, case)
         val key = MachineKey.of(helper.level, helper.absolutePos(CASE))
@@ -175,7 +176,7 @@ object StandardOsGameTests {
     @JvmStatic
     @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = BOOT_TIMEOUT_TICKS)
     fun shellWritesHomeOnDiskAndKeepsItAcrossPowerCycles(helper: GameTestHelper) {
-        val (case, screen, keyboard) = placeComputer(helper)
+        val (case, screen, keyboard) = placeComputer(helper, screenTier = ScreenTier.MONOCHROME)
         val file = homeDirectory(helper, case).resolve("a")
         var step = 0
         helper.succeedWhen {
@@ -229,9 +230,11 @@ object StandardOsGameTests {
     @JvmStatic
     @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = BOOT_TIMEOUT_TICKS)
     fun userSettingsOnHomeTakeEffectAndBrokenInittabFallsBack(helper: GameTestHelper) {
-        val (case, screen, keyboard) = placeComputer(helper)
+        val (case, screen, keyboard) = placeComputer(helper, screenTier = ScreenTier.MONOCHROME)
         val home = homeDirectory(helper, case)
         val warning = "init: /home/etc/inittab: no shell or respawn entry; using /etc/inittab"
+        // 単色の画面の幅では折り返すので、画面の続いた行として探す
+        val warningRows = warning.chunked(screen.text.width).map { it.trimEnd() }
         var step = 0
         var cycles = 0
         fun powerCycle() {
@@ -270,7 +273,7 @@ object StandardOsGameTests {
                     helper.fail("broke the inittab and power cycled")
                 }
                 3 -> {
-                    helper.assertTrue(text.any { it == warning }, "init should warn and use /etc/inittab: $text")
+                    helper.assertTrue(Collections.indexOfSubList(text, warningRows) >= 0, "init should warn and use /etc/inittab: $text")
                     helper.assertTrue(text.any { it == "$" }, "the shell should start from /etc/inittab: $text")
                     typeLine(helper, keyboard, "echo \"set=\$FOO,\$BAR\"")
                     step = 4
@@ -355,7 +358,7 @@ object StandardOsGameTests {
     @JvmStatic
     @GameTest(template = SmokeGameTests.EMPTY, timeoutTicks = BOOT_TIMEOUT_TICKS)
     fun shellListsAndCallsAdjacentDevices(helper: GameTestHelper) {
-        val (case, screen, keyboard) = placeComputer(helper)
+        val (case, screen, keyboard) = placeComputer(helper, screenTier = ScreenTier.MONOCHROME)
         val expected = "dv 3 1 ${screen.text.width} ${screen.text.height}"
         var typed = false
         helper.succeedWhen {
