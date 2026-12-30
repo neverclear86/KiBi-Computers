@@ -76,6 +76,11 @@ pub fn main() u8 {
     }
     if (have_prev) emit(&w, prev_buf[0..prev_len], n);
     w.flush();
+    // 出力のファイルに書けなかった（標準出力の失敗は、書いた所で扱っている）
+    if (rest.len == 2 and w.failed) {
+        cli.warnErr(rest[1], w.reason);
+        status = 1;
+    }
     return status;
 }
 

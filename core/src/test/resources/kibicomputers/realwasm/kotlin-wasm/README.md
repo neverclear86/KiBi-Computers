@@ -2,7 +2,8 @@
 
 実際の GC 言語のツールチェーンで作ったモジュール。WasmGC と型付き関数参照を使うので、読み込みで断る（#1272。`callref-io-*` の `exec` が `NOEXEC` になることを `GcRejectionExecTest` が、`exprcalc-*` を構造の確認が断ることを `RealGcModuleTest` が確かめる）。
 
-断るまでは、GC の検証の手間の予算（`ModuleLimits.maxGcValidationWork`。#1009）などの見積もりが、正しい実物を断らないかを確かめるのに使っていた（見積もりのコードは #1305 で消すまで残るので、`RealGcModuleTest` が見積もりを直に呼ぶ。測った値は ADR 0048 の「実物での計測（#1071）」）。`callref-io-*` は、止まりうる `call_ref` の変換（#1090）で、`exec` の経路（燃料の挿入 → 待機点への変換）で待機点型として動くことを確かめるのに使っていた（測った値は ADR 0329 の「追記（#1090）」）。
+断るまでは、`callref-io-*` は `exec` の経路で待機点型として動くことを、`exprcalc-*` は見積もりが正しい実物を断らないことを確かめるのに使っていた
+（測った値は ADR 0048 の「実物での計測（#1071）」と ADR 0329 の「追記（#1090）」。コードは #1305 で消した）。
 
 リポジトリの中の、外部のツールチェーンで作ってコミットした `.wasm` はここだけ（ほかのテストの WASM は、ビルドのときに `zig cc` か WAT から作る）。メインのビルドと CI は Kotlin/Wasm のツールチェーンに依存しない。
 
@@ -23,7 +24,7 @@
 | `exprcalc-optimized.wasm`（76,146 バイト） | `build/compileSync/wasmWasi/main/productionExecutable/optimized/gc-languages-kotlin-wasm.wasm`（binaryen の後。ふつうの production の配布物） | `d0fad2b0fc7c9cb728e13e9e330815fcd87fcf8b1c42fddf81b6aeca77833f61` |
 
 - ツールチェーン: Kotlin 2.4.21（`gradle/libs.versions.toml` の `kotlin` と同じ）の Kotlin Multiplatform plugin、`wasmWasi { binaries.executable() }`。binaryen は plugin が取得する既定の版。Windows 10 で作った。
-- 作り直したら、この表、`RealGcModuleTest` の SHA-256、ADR 0048 の表を一緒に直す。
+- 作り直したら、この表、`RealGcModuleTest` の SHA-256 を一緒に直す。
 
 ### callref-io（#1090）
 

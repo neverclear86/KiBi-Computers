@@ -131,7 +131,7 @@ val heavyTestClassSeconds = mapOf(
     "runtime.endive.EndiveCompilerTest" to 9,
     "kernel.LuaParallelScaleTest" to 9,
     "kernel.LuaKibiApiRestoreTest" to 8,
-    "runtime.asyncify.AsyncifyGcTest" to 8,
+    "runtime.asyncify.AsyncifyRefTest" to 8,
     "kernel.InstantiateStackExhaustionKernelTest" to 7,
     "kernel.ComponentProcessTest" to 6,
     "kernel.LuaCoroutineRestoreTest" to 5,

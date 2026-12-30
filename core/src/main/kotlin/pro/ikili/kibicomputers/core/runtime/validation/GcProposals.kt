@@ -31,6 +31,22 @@ internal object GcProposals {
     fun reject(use: String): Nothing =
         throw WasmLoadException("WasmGC・型付き関数参照には対応していない: $use", userReason = UserReasons.GC)
 
+    /**
+     * [module] が GC・型付き関数参照を使っていれば断る。[findUse] に、型のセクションの struct・array・親のある型を足したもの。
+     *
+     * 本番の読み込みでは [ModulePrescan] がもう断っているので、当たらない。燃料の挿入と待機点への変換が、構造の確認を通さずに呼ばれたとき
+     * （上限なしの読み込みなど）にも、数えないまま・型を追えないまま通さないための確かめ（#1305）
+     */
+    fun rejectAny(module: WasmModule) {
+        val types = module.typeSection()
+        for (i in 0 until types.subTypeCount()) {
+            val sub = types.getSubType(i)
+            if (sub.compType().funcType() == null) reject("型 $i が struct か array")
+            if (sub.typeIdx().isNotEmpty()) reject("型 $i が親の型を持つ")
+        }
+        findUse(module)?.let(::reject)
+    }
+
     /** [module] が GC・型付き関数参照を使う最初の場所の説明。使っていなければ `null`。[deadline] を途中で確かめる */
     fun findUse(module: WasmModule, deadline: LoadDeadline? = null): String? {
         val types = module.typeSection()

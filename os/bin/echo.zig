@@ -15,10 +15,10 @@ pub fn main() u8 {
         words = words[1..];
     }
     for (words, 0..) |w, i| {
-        if (i > 0) kibi.io.writeAll(kibi.io.STDOUT, " ") catch return 1;
-        kibi.io.writeAll(kibi.io.STDOUT, w) catch return 1;
+        if (i > 0 and !kibi.cli.put(" ")) return 1;
+        if (!kibi.cli.put(w)) return 1;
     }
-    if (newline) kibi.io.writeAll(kibi.io.STDOUT, "\n") catch return 1;
+    if (newline and !kibi.cli.put("\n")) return 1;
     return 0;
 }
 

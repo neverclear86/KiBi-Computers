@@ -86,8 +86,6 @@ class GuestLogSitesTest {
             "runtime/component/link/ComponentProgram.kt" to 1,
             // インタプリタに回した理由ごとに間引く
             "runtime/endive/CompileFallbackLog.kt" to 2,
-            // GC の数え直しの失敗（インスタンスごとに 1 回）
-            "runtime/endive/EndiveRuntime.kt" to 1,
         )
     }
 }

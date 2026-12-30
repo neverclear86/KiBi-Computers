@@ -58,25 +58,6 @@ internal class KernelTestHooks {
     @Volatile
     var beforeWaitRegister: ((Machine, Int) -> Unit)? = null
 
-    /**
-     * 待ち点の GC の数え直し（#1002）で、インスタンスを辿る直前（カーネルロックの外。プロセスのスレッド）。例外を投げると、辿って出た例外として扱う。
-     * ここで別のスレッドの kill と同じくインスタンスを閉じると、辿っている最中に閉じた場合を作れる
-     */
-    @Volatile
-    var duringGcRecount: ((Machine, Int) -> Unit)? = null
-
-    /** 待ち点の GC の数え直しの費用の差し替え（#1002。区切り 1 つで辿った手間 → 燃料（#1095）。`null` なら `gcRecountFuel`） */
-    @Volatile
-    var gcRecountFuel: ((Long) -> Long)? = null
-
-    /** GC の数え直しの区切り 1 つの手間の上限の差し替え（#1095。`null` なら手持ちの燃料とスライスから決める） */
-    @Volatile
-    var gcRecountSliceWork: Long? = null
-
-    /** GC の数え直しの途中の状態のヒープの、サーバー全体の上限の差し替え（#1095。バイト。`null` なら最大ヒープの 1/8） */
-    @Volatile
-    var gcRecountHeapLimit: Long? = null
-
     /** 使われている間のプログラムが持ち続けるヒープの、サーバー全体の上限の差し替え（#1164。バイト。`null` なら最大ヒープの 1/8） */
     @Volatile
     var retainedCodeLimit: Long? = null
@@ -92,10 +73,6 @@ internal class KernelTestHooks {
     /** 読み込みを待つ実行ファイルのバイト数の、1 台あたりの上限の差し替え（#1267。`null` なら 32 MiB） */
     @Volatile
     var pendingLoadBytesMachineLimit: Long? = null
-
-    /** GC の数え直しの区切りを辿った後（カーネルロックの外。プロセスのスレッド。#1095。引数は、終わったか） */
-    @Volatile
-    var afterGcRecountSlice: ((Machine, Int, Boolean) -> Unit)? = null
 
     /**
      * 燃料待ちの待ち手 1 つを起こす途中（カーネルロックの中。起こす側のスレッド: ディスパッチャー、燃料を返したプロセス、外れた step、

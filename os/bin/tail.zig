@@ -92,10 +92,10 @@ pub fn main() u8 {
 
 /// `==> 名前 <==`（[blank_before] なら前に空行）
 fn header(name: []const u8, blank_before: bool) void {
-    if (blank_before) io.out("\n");
-    io.out("==> ");
-    io.out(if (cli.eql(name, "-")) "standard input" else name);
-    io.out(" <==\n");
+    if (blank_before) _ = cli.put("\n");
+    _ = cli.put("==> ");
+    _ = cli.put(if (cli.eql(name, "-")) "standard input" else name);
+    _ = cli.put(" <==\n");
 }
 
 fn isRegular(fd: io.Fd) bool {
@@ -260,5 +260,5 @@ fn lastLinesStream(fd: io.Fd, n: u64) kibi.Error!void {
 
 /// 標準出力に書く。書き先が閉じていたら、知らせずに 1 で終わる
 fn write(bytes: []const u8) void {
-    io.writeAll(io.STDOUT, bytes) catch kibi.process.exit(1);
+    if (!cli.put(bytes)) kibi.process.exit(1);
 }

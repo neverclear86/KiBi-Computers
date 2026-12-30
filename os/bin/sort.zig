@@ -128,7 +128,7 @@ pub fn main() u8 {
     w.flush();
     if (output) |path| {
         if (w.failed) {
-            cli.warnErr(path, error.IO);
+            cli.warnErr(path, w.reason);
             status = 1;
         }
         io.close(w.fd) catch {};

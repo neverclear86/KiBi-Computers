@@ -7,5 +7,5 @@ pub fn main() u8 {
         kibi.cli.warnErr(null, e);
         return 1;
     };
-    return kibi.killcmd.run(if (argv.len > 0) argv[1..] else argv, null);
+    return kibi.killcmd.run(if (argv.len > 0) argv[1..] else argv, null, kibi.cli.put);
 }

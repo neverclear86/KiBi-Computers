@@ -65,7 +65,7 @@ pub fn seek(fd: Fd, offset: i64, whence: Whence) Error!u64 {
     return pos;
 }
 
-/// 標準出力に全部書く（失敗は捨てる）
+/// 標準出力に全部書く（失敗は捨てる）。試しのプログラム（`os/test`）向けで、コマンドは `cli.put` を使う（#1442）
 pub fn out(bytes: []const u8) void {
     writeAll(STDOUT, bytes) catch {};
 }

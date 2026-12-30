@@ -783,6 +783,35 @@ class DiskFileSystemTest {
         // 外で消したら STALE
         assertTrue(fs.adoptNode(50, p("/a/gone.txt"), FileType.REGULAR_FILE))
         errno(Errno.STALE) { fs.read(50, 0, ByteArray(1), 0, 1) }
+        // 表に入れなかった番号も、後から作るものに配らない（別のファイルに当たらず STALE のまま。#1436）
+        assertFalse(fs.adoptNode(60, p("/a/f.txt"), FileType.REGULAR_FILE))
+        assertEquals(61, fs.writeAll("/a/after-refused.txt", "x"))
+        errno(Errno.STALE) { fs.statNode(60) }
+        fs.reserveNode(70)
+        fs.reserveNode(65)
+        assertEquals(71, fs.writeAll("/a/after-reserved.txt", "x"))
+        errno(Errno.STALE) { fs.statNode(70) }
+    }
+
+    @Test
+    fun `名前の変更で4096バイトを超えたもののpathHintは例外でなくnullで、浅く戻せばパスを返す（#1436）`() {
+        val fs = disk()
+        val a = "/" + List(15) { "a".repeat(200) }.joinToString("/")
+        val b = "/" + List(15) { "b".repeat(200) }.joinToString("/")
+        Files.createDirectories(dir.resolve("disk$a"))
+        Files.createDirectories(dir.resolve("disk$b"))
+        val node = fs.stat(p(b)).node
+        val top = p("/" + "b".repeat(200))
+        val moved = p("$a/b")
+        fs.rename(top, moved)
+        try {
+            assertNull(fs.pathHint(node))
+            assertEquals(moved, fs.pathHint(fs.stat(moved).node), "上限に収まるものはパスを返す")
+        } finally {
+            // 深いままだと、Linux では @TempDir の後始末が絶対パスで消せない
+            fs.rename(moved, top)
+        }
+        assertEquals(p(b), fs.pathHint(node))
     }
 
     // ---- #433: 名前の引き方と、大文字小文字の端のケース ----
@@ -1539,6 +1568,8 @@ class DiskFileSystemTest {
         fs.rename(p("/top"), p("/a/top"))
         errno(Errno.NAMETOOLONG) { fs.stat(p("/a/top$inner")) }
         assertEquals("deep", fs.readAll(node))
+        // 4,096 バイトに収まるので、保存するパスは返す（段の数では断らない。#1436）
+        assertEquals(p("/a/top$inner"), fs.pathHint(node))
         fs.rename(p("/a/top"), p("/top"))
         assertEquals(node, fs.stat(p("/top$inner")).node)
     }
