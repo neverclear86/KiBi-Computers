@@ -19,7 +19,6 @@ import pro.ikili.kibicomputers.core.kernel.MachineHost
 import pro.ikili.kibicomputers.core.kernel.MachineState
 import pro.ikili.kibicomputers.core.kernel.event.EventFilter
 import pro.ikili.kibicomputers.core.kernel.event.EventQueue
-import pro.ikili.kibicomputers.core.kernel.event.EventValue
 import pro.ikili.kibicomputers.core.kernel.event.KernelEvent
 import pro.ikili.kibicomputers.core.kernel.joinOrFail
 import java.io.ByteArrayOutputStream
@@ -175,7 +174,7 @@ class DeviceBusTest {
     }
 
     @Test
-    fun `postEventは送り元をaddressにしてイベントキューに届け、noneは載せず、外した後はfalse`() = timeout(limit) {
+    fun `postEventは送り元をaddressにしてイベントキューに届け、noneも同じ位置に載せ、外した後はfalse`() = timeout(limit) {
         Harness().use { h ->
             val m = h.machine()
             val q = m.subscribeAll()
@@ -187,8 +186,8 @@ class DeviceBusTest {
             assertEquals(
                 listOf(
                     // つないだときのカーネルのイベント（#67、ADR 0067）
-                    KernelEvent(DeviceEvents.ATTACHED, "", listOf(EventValue.Text(a), EventValue.Text("test:recording"))),
-                    KernelEvent("heat", a, listOf(EventValue.Integer(5), EventValue.Text("hot"), EventValue.Boolean(true))),
+                    KernelEvent(DeviceEvents.ATTACHED, "", listOf(DeviceValue.of(a), DeviceValue.of("test:recording"))),
+                    KernelEvent("heat", a, listOf(DeviceValue.of(5), DeviceValue.none(), DeviceValue.of("hot"), DeviceValue.of(true))),
                 ),
                 batch.events,
             )

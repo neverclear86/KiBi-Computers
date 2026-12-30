@@ -20,6 +20,8 @@
 
 #include "lua.h"
 
+#include "kibi_device.h"
+
 /*
  * cabi_realloc で取った場所を、まとめて戻す（呼び出し1回分の結果を Lua の値に写し終えたら呼ぶ）。
  * import を呼ぶ前にも呼ぶ（写す途中の Lua のエラーで戻し損ねた分を、次の呼び出しで戻すため）
@@ -48,6 +50,14 @@ int kibi_lua_arena_held(void);
  */
 int kibi_lua_reserve(size_t need);
 
+/*
+ * kibi_lua_reserve と同じだが、中身の多い結果のために、大きさを 2 つに分ける（#1293）。
+ * [scattered] は、cabi_realloc が 1 つずつ取るときの最悪（malloc の頭と切り上げを含む）。残りがこれより多ければ、先に取らない。
+ * [packed] は、まとめて 1 つに取る大きさ。残りが少なければこれを先に取る。先に取らなかったときも、cabi_realloc が取っている途中で
+ * 残りが少なくなれば、まだ取っていない分をまとめて取る
+ */
+int kibi_lua_reserve_result(size_t scattered, size_t packed);
+
 /* kibi_lua_reserve が 0 なら "not enough memory" の Lua のエラーにする（pcall で受けられる） */
 void kibi_lua_check_memory(lua_State *L, size_t need);
 
@@ -56,6 +66,12 @@ const char *kibi_lua_error_name(uint8_t code);
 
 /* 正しい UTF-8（過長・サロゲート・U+10FFFF 超えを含まない）なら 1 */
 int kibi_lua_utf8_valid(const char *s, size_t len);
+
+/*
+ * 平らな値の並び [v]（[n] 個。見出しと中身）を Lua の値にして積み、積んだ数（直下の数）を返す（#1293）。配列・表はテーブルになる。
+ * 表の中の none はキーがないのと同じで、配列の中の none は穴になる。Lua の確保をするので、kibi_lua_arena_hold の中から呼ぶ
+ */
+int kibi_lua_push_values(lua_State *L, const kibi_device_value_t *v, size_t n);
 
 int luaopen_peripheral(lua_State *L);
 /* os のテーブルに KiBi の関数を足す（スタックの上に os のテーブルがあること） */

@@ -34,7 +34,7 @@ internal class DeviceDispatcher(private val bus: DeviceBus) {
     /** 実行中の後で返す呼び出し */
     private val running: MutableSet<Deferred> = ConcurrentHashMap.newKeySet()
 
-    /** 始めた呼び出し。[fuel] は呼んだプロセスが払う燃料（基本の費用 + 引数のバイト数 + 直接のメソッドが使った分。結果の分は別） */
+    /** 始めた呼び出し。[fuel] は呼んだプロセスが払う燃料（[DeviceLimits.callFuel] + 直接のメソッドが使った分。結果の分は別） */
     class Started(
         val future: CompletableFuture<List<DeviceValue>>,
         val fuel: Long,
@@ -76,11 +76,8 @@ internal class DeviceDispatcher(private val bus: DeviceBus) {
      * （メインスレッドのメソッドか）と実行に同じものを使うため（#66）
      */
     fun start(pid: Int, device: AttachedDevice?, method: String, args: List<DeviceValue>, onRun: (() -> Unit)? = null): Started {
-        val argBytes = DeviceLimits.payloadBytes(args)
-        val fuel = DeviceLimits.CALL_FUEL + argBytes * DeviceLimits.FUEL_PER_BYTE
-        if (args.size > DeviceLimits.MAX_VALUES || argBytes > DeviceLimits.MAX_PAYLOAD_BYTES) {
-            return Started(failed(CallError.Kernel(Errno.TOOBIG)), fuel)
-        }
+        val fuel = DeviceLimits.callFuel(args)
+        if (!DeviceLimits.fits(args)) return Started(failed(CallError.Kernel(Errno.TOOBIG)), fuel)
         if (DeviceLimits.utf8Length(method) > DeviceLimits.MAX_METHOD_BYTES) {
             return Started(failed(CallError.Kernel(Errno.NAMETOOLONG)), fuel)
         }
@@ -162,7 +159,7 @@ internal class DeviceDispatcher(private val bus: DeviceBus) {
             }
             list += v
         }
-        if (!DeviceLimits.fits(list)) return failed(CallError.Kernel(Errno.TOOBIG))
+        if (!DeviceLimits.fits(list)) return failed(CallError.RESULT_TOO_LARGE)
         return CompletableFuture.completedFuture(list)
     }
 
@@ -250,7 +247,7 @@ internal class DeviceDispatcher(private val bus: DeviceBus) {
         override fun complete(vararg values: DeviceValue) {
             val list = values.toList()
             if (!DeviceLimits.fits(list)) {
-                finish(CallError.Kernel(Errno.TOOBIG))
+                finish(CallError.RESULT_TOO_LARGE)
                 return
             }
             if (future.complete(list)) running.remove(this)

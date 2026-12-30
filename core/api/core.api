@@ -15,7 +15,9 @@ public final class pro/ikili/kibicomputers/api/device/DeviceArguments {
 	public final fun getBoolean (I)Z
 	public final fun getBytes (I)[B
 	public final fun getDouble (I)D
+	public final fun getList (I)Ljava/util/List;
 	public final fun getLong (I)J
+	public final fun getTable (I)Lpro/ikili/kibicomputers/api/device/DeviceTable;
 	public final fun getText (I)Ljava/lang/String;
 	public final fun isNone (I)Z
 	public final fun size ()I
@@ -68,18 +70,44 @@ public final class pro/ikili/kibicomputers/api/device/DeviceMethods$Companion {
 	public final fun empty ()Lpro/ikili/kibicomputers/api/device/DeviceMethods;
 }
 
+public final class pro/ikili/kibicomputers/api/device/DeviceTable {
+	public static final field Companion Lpro/ikili/kibicomputers/api/device/DeviceTable$Companion;
+	public static final fun builder ()Lpro/ikili/kibicomputers/api/device/DeviceTable$Builder;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun get (J)Lpro/ikili/kibicomputers/api/device/DeviceValue;
+	public final fun get (Ljava/lang/String;)Lpro/ikili/kibicomputers/api/device/DeviceValue;
+	public fun hashCode ()I
+	public final fun keys ()Ljava/util/List;
+	public final fun size ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class pro/ikili/kibicomputers/api/device/DeviceTable$Builder {
+	public final fun build ()Lpro/ikili/kibicomputers/api/device/DeviceTable;
+	public final fun put (JLpro/ikili/kibicomputers/api/device/DeviceValue;)Lpro/ikili/kibicomputers/api/device/DeviceTable$Builder;
+	public final fun put (Ljava/lang/String;Lpro/ikili/kibicomputers/api/device/DeviceValue;)Lpro/ikili/kibicomputers/api/device/DeviceTable$Builder;
+}
+
+public final class pro/ikili/kibicomputers/api/device/DeviceTable$Companion {
+	public final fun builder ()Lpro/ikili/kibicomputers/api/device/DeviceTable$Builder;
+}
+
 public abstract class pro/ikili/kibicomputers/api/device/DeviceValue {
 	public static final field Companion Lpro/ikili/kibicomputers/api/device/DeviceValue$Companion;
 	public final fun asBoolean ()Z
 	public final fun asBytes ()[B
 	public final fun asDouble ()D
+	public final fun asList ()Ljava/util/List;
 	public final fun asLong ()J
+	public final fun asTable ()Lpro/ikili/kibicomputers/api/device/DeviceTable;
 	public final fun asText ()Ljava/lang/String;
 	public abstract fun getType ()Lpro/ikili/kibicomputers/api/device/DeviceValue$Type;
 	public static final fun none ()Lpro/ikili/kibicomputers/api/device/DeviceValue;
 	public static final fun of (D)Lpro/ikili/kibicomputers/api/device/DeviceValue;
 	public static final fun of (J)Lpro/ikili/kibicomputers/api/device/DeviceValue;
 	public static final fun of (Ljava/lang/String;)Lpro/ikili/kibicomputers/api/device/DeviceValue;
+	public static final fun of (Ljava/util/List;)Lpro/ikili/kibicomputers/api/device/DeviceValue;
+	public static final fun of (Lpro/ikili/kibicomputers/api/device/DeviceTable;)Lpro/ikili/kibicomputers/api/device/DeviceValue;
 	public static final fun of (Z)Lpro/ikili/kibicomputers/api/device/DeviceValue;
 	public static final fun of ([B)Lpro/ikili/kibicomputers/api/device/DeviceValue;
 }
@@ -89,16 +117,20 @@ public final class pro/ikili/kibicomputers/api/device/DeviceValue$Companion {
 	public final fun of (D)Lpro/ikili/kibicomputers/api/device/DeviceValue;
 	public final fun of (J)Lpro/ikili/kibicomputers/api/device/DeviceValue;
 	public final fun of (Ljava/lang/String;)Lpro/ikili/kibicomputers/api/device/DeviceValue;
+	public final fun of (Ljava/util/List;)Lpro/ikili/kibicomputers/api/device/DeviceValue;
+	public final fun of (Lpro/ikili/kibicomputers/api/device/DeviceTable;)Lpro/ikili/kibicomputers/api/device/DeviceValue;
 	public final fun of (Z)Lpro/ikili/kibicomputers/api/device/DeviceValue;
 	public final fun of ([B)Lpro/ikili/kibicomputers/api/device/DeviceValue;
 }
 
 public final class pro/ikili/kibicomputers/api/device/DeviceValue$Type : java/lang/Enum {
+	public static final field ARRAY Lpro/ikili/kibicomputers/api/device/DeviceValue$Type;
 	public static final field BOOLEAN Lpro/ikili/kibicomputers/api/device/DeviceValue$Type;
 	public static final field BYTES Lpro/ikili/kibicomputers/api/device/DeviceValue$Type;
 	public static final field FLOAT Lpro/ikili/kibicomputers/api/device/DeviceValue$Type;
 	public static final field INTEGER Lpro/ikili/kibicomputers/api/device/DeviceValue$Type;
 	public static final field NONE Lpro/ikili/kibicomputers/api/device/DeviceValue$Type;
+	public static final field TABLE Lpro/ikili/kibicomputers/api/device/DeviceValue$Type;
 	public static final field TEXT Lpro/ikili/kibicomputers/api/device/DeviceValue$Type;
 	public static fun getEntries ()Lkotlin/enums/EnumEntries;
 	public static fun valueOf (Ljava/lang/String;)Lpro/ikili/kibicomputers/api/device/DeviceValue$Type;

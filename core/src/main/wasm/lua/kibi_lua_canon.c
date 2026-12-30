@@ -36,6 +36,44 @@ static unsigned char *reserve_base = NULL;
 static size_t reserve_size = 0;
 static size_t reserve_used = 0;
 
+/*
+ * kibi_lua_reserve_result が先に取らなかった結果の、まだ取っていない中身の最大。0 なら、途中でまとめて取る形に切り替えない
+ */
+static size_t split_left = 0;
+
+/*
+ * kibi_lua_realloc が残す分（KIBI_LUA_KEEP）と、確保ごとの頭・malloc の頭の分（8 KiB）に、
+ * 残りが KEEP + STACK_GUARD を切ったときに kibi_lua_realloc が先に数える C のスタックの分（KIBI_LUA_STACK_GUARD）を足す（#729）。
+ * 速い道を通った後の cabi_realloc の確保の途中で残りがその線を切ると、初めての count_stack がここで走り、
+ * その後の commit（keep KIBI_LUA_KEEP）が断られて OUT_OF_MEMORY → トラップになるため、確保の間は残りがその線を切らないようにする
+ */
+#define KIBI_LUA_MEMORY_MARGIN (KIBI_LUA_KEEP + KIBI_LUA_STACK_GUARD + 8 * 1024)
+
+/*
+ * 1 回の確保が、頼んだ大きさのほかに数えさせうる量の最大: 頭、区画の両端の端数、後ろの先読み 8 KiB、
+ * memory.grow が先に数える両端の区画と区画の表、free が書く区画（kibi_wasi.c）
+ */
+#define KIBI_LUA_ONE_ALLOC_EXTRA (32 * 1024)
+
+/*
+ * 1 つずつ取っている途中で残りが少なくなったら、まだ取っていない分をまとめて 1 つに取る。1 つずつ取ると、区画の大きさの種類ごとに
+ * 別のページから切り出して端の分も数えるので、大きさの混じった結果は、入口の見積もりより多く数えることがある（#1293）。
+ * 切り替える線は、この確保の後でも、まとめて取る分が必ず取れる残り
+ */
+static void pack_rest_if_low(size_t new_size) {
+    if (new_size > split_left) return;
+    if (kibi_memory_remaining() >= (uint64_t)split_left + new_size + KIBI_LUA_MEMORY_MARGIN + KIBI_LUA_ONE_ALLOC_EXTRA) {
+        split_left -= new_size;
+        return;
+    }
+    reserve_base = kibi_lua_realloc(NULL, split_left);
+    if (reserve_base != NULL) {
+        reserve_size = split_left;
+        reserve_used = 0;
+    }
+    split_left = 0;
+}
+
 __attribute__((export_name("cabi_realloc")))
 void *cabi_realloc(void *ptr, size_t old_size, size_t align, size_t new_size) {
     (void)ptr;
@@ -43,6 +81,7 @@ void *cabi_realloc(void *ptr, size_t old_size, size_t align, size_t new_size) {
     if (align == 0 || (align & (align - 1)) != 0 || align > KIBI_LUA_MAX_ALIGN) return KIBI_LUA_OUT_OF_MEMORY;
     /* 大きさ 0 のリストでも呼ばれる（Canonical ABI）。読み書きされないので、揃った 0 でない場所を返す */
     if (new_size == 0) return (void *)align;
+    pack_rest_if_low(new_size);
     if (reserve_base != NULL) {
         size_t start = (reserve_used + align - 1) & ~(align - 1);
         if (start <= reserve_size && new_size <= reserve_size - start) {
@@ -73,6 +112,7 @@ void kibi_lua_arena_reset(void) {
         reserve_base = NULL;
         reserve_size = reserve_used = 0;
     }
+    split_left = 0;
 }
 
 /* kibi_lua_arena_hold の入れ子の数 */
@@ -90,24 +130,24 @@ int kibi_lua_arena_held(void) {
     return arena_holds > 0;
 }
 
-/*
- * kibi_lua_realloc が残す分（KIBI_LUA_KEEP）と、確保ごとの頭・malloc の頭の分（8 KiB）に、
- * 残りが KEEP + STACK_GUARD を切ったときに kibi_lua_realloc が先に数える C のスタックの分（KIBI_LUA_STACK_GUARD）を足す（#729）。
- * 速い道を通った後の cabi_realloc の確保の途中で残りがその線を切ると、初めての count_stack がここで走り、
- * その後の commit（keep KIBI_LUA_KEEP）が断られて OUT_OF_MEMORY → トラップになるため、確保の間は残りがその線を切らないようにする
- */
-#define KIBI_LUA_MEMORY_MARGIN (KIBI_LUA_KEEP + KIBI_LUA_STACK_GUARD + 8 * 1024)
-
-int kibi_lua_reserve(size_t need) {
-    if (kibi_memory_remaining() >= (uint64_t)need + KIBI_LUA_MEMORY_MARGIN) return 1;
+int kibi_lua_reserve_result(size_t scattered, size_t packed) {
+    if (kibi_memory_remaining() >= (uint64_t)scattered + KIBI_LUA_MEMORY_MARGIN) {
+        /* 1 つずつ取る最悪がまとめて取る大きさより大きいもの（中身の多い結果）だけ、途中で切り替える */
+        split_left = scattered > packed ? packed : 0;
+        return 1;
+    }
     /* 残りが少ない: 結果の最大の大きさを先に取る（解放した穴に入れば、新しく数えずに済む） */
     kibi_lua_arena_reset();
-    unsigned char *block = kibi_lua_realloc(NULL, need);
+    unsigned char *block = kibi_lua_realloc(NULL, packed);
     if (block == NULL) return 0;
     reserve_base = block;
-    reserve_size = need;
+    reserve_size = packed;
     reserve_used = 0;
     return 1;
+}
+
+int kibi_lua_reserve(size_t need) {
+    return kibi_lua_reserve_result(need, need);
 }
 
 void kibi_lua_check_memory(lua_State *L, size_t need) {

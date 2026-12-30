@@ -10,6 +10,7 @@ import pro.ikili.kibicomputers.api.device.DeviceCompletion
 import pro.ikili.kibicomputers.api.device.DeviceContext
 import pro.ikili.kibicomputers.api.device.DeviceException
 import pro.ikili.kibicomputers.api.device.DeviceMethods
+import pro.ikili.kibicomputers.api.device.DeviceTable
 import pro.ikili.kibicomputers.api.device.DeviceValue
 import pro.ikili.kibicomputers.core.device.DeviceLimits
 import pro.ikili.kibicomputers.core.device.PendingDeviceCall
@@ -57,6 +58,13 @@ class LuaKibiApiTest {
 
         const val ADDRESS = "00000000-0000-4000-8000-0000000000a1"
         const val OTHER = "00000000-0000-4000-8000-0000000000a2"
+        const val VALUES = "00000000-0000-4000-8000-0000000000a3"
+
+        /**
+         * [ValueDev] の `mixed` が返す文字列の長さ。先頭の 9 個は、確保の区画の大きさ（64 バイト〜16 KiB）がどれも違う長さで、
+         * 残りは 37 バイト。合計は呼び出しの上限（64 KiB）の少し下
+         */
+        val MIXED_SIZES: List<Int> = listOf(16000, 8000, 3900, 1900, 900, 450, 200, 80, 8) + List(920) { 37 }
     }
 
     private val luaBytes: ByteArray by lazy {
@@ -131,6 +139,91 @@ class LuaKibiApiTest {
         }
     }
 
+    /** 配列と表を渡す・返すデバイス（#1293）。[VALUES] につなぐ */
+    private class ValueDev : Device {
+        override val kind = "test:values"
+
+        @Volatile
+        private var context: DeviceContext? = null
+
+        override fun onAttached(context: DeviceContext) {
+            this.context = context
+        }
+
+        /** `table` を呼んだ回数 */
+        val tableCalls = AtomicInteger()
+
+        /** `mixed` の中で、結果を返す前に呼ぶ */
+        @Volatile
+        var beforeMixed: () -> Unit = {}
+
+        /** `texts`・`mixed` を呼んだ回数 */
+        val textCalls = AtomicInteger()
+
+        private fun slot(name: String, count: Long): DeviceValue =
+            DeviceValue.of(DeviceTable.builder().put("name", DeviceValue.of(name)).put("count", DeviceValue.of(count)).build())
+
+        private fun shape(v: DeviceValue): String = when (v.type) {
+            DeviceValue.Type.ARRAY -> v.asList().joinToString(",", "[", "]") { shape(it) }
+            DeviceValue.Type.TABLE -> v.asTable().let { t ->
+                t.keys().map { k -> shape(k) + "=" + shape(if (k.type == DeviceValue.Type.TEXT) t.get(k.asText()) else t.get(k.asLong())) }
+            }.sorted().joinToString(",", "{", "}")
+            DeviceValue.Type.TEXT -> "'" + v.asText() + "'"
+            DeviceValue.Type.INTEGER -> v.asLong().toString()
+            DeviceValue.Type.FLOAT -> v.asDouble().toString()
+            DeviceValue.Type.BYTES -> "b" + v.asBytes().size
+            else -> if (v.type == DeviceValue.Type.BOOLEAN) v.asBoolean().toString() else "none"
+        }
+
+        override val methods: DeviceMethods = DeviceMethods.builder()
+            .direct("echo") { _, args -> Array(args.size()) { args.get(it) } }
+            // 54 スロットの名前と個数を 1 回で返す（#1293）
+            .direct("slots") { _, _ ->
+                arrayOf(DeviceValue.of(List(54) { slot("minecraft:item_${it + 1}", it + 1L) }))
+            }
+            // 配列・表・none を持つイベントを出す
+            .direct("post") { _, _ ->
+                val nested = DeviceTable.builder()
+                    .put("a", DeviceValue.none())
+                    .put("b", DeviceValue.of(listOf(slot("stone", 64))))
+                    .build()
+                val posted = context!!.postEvent(
+                    "struct",
+                    DeviceValue.of(listOf(DeviceValue.of(1), DeviceValue.none(), DeviceValue.of(3))),
+                    DeviceValue.none(),
+                    DeviceValue.of(nested),
+                    DeviceValue.of("after"),
+                    DeviceValue.none(),
+                )
+                arrayOf(DeviceValue.of(posted))
+            }
+            // 引数を表として読み、キー 1 と、キーの数を返す
+            .direct("table") { _, args ->
+                tableCalls.incrementAndGet()
+                val t = args.getTable(0)
+                arrayOf(t.get(1), DeviceValue.of(t.size().toLong()))
+            }
+            // 引数の形を文字にする
+            .direct("shape") { _, args -> Array(args.size()) { DeviceValue.of(shape(args.get(it))) } }
+            .direct("nones") { _, _ ->
+                val t = DeviceTable.builder().put("a", DeviceValue.none()).put("b", DeviceValue.of(1)).build()
+                arrayOf(DeviceValue.of(listOf(DeviceValue.of(1), DeviceValue.none(), DeviceValue.of(3))), DeviceValue.none(), DeviceValue.of(t))
+            }
+            .direct("surrogates") { _, _ ->
+                arrayOf(DeviceValue.of(DeviceTable.builder().put("\uD800", DeviceValue.of(1)).put("\uD801", DeviceValue.of("\uDC00x")).build()))
+            }
+            .direct("texts") { _, args ->
+                textCalls.incrementAndGet()
+                arrayOf(DeviceValue.of(List(args.getLong(0).toInt()) { DeviceValue.of("%037d".format(it)) }))
+            }
+            .direct("mixed") { _, _ ->
+                textCalls.incrementAndGet()
+                beforeMixed()
+                arrayOf(DeviceValue.of(MIXED_SIZES.map { DeviceValue.of("x".repeat(it)) }))
+            }
+            .build()
+    }
+
     private inner class Run(
         script: String,
         memoryBytes: Long? = null,
@@ -155,6 +248,8 @@ class LuaKibiApiTest {
          * 本物の時間が流れることに頼るテストでは使わない。[environment] とは組にできない
          */
         manualTime: Boolean = false,
+        /** [ADDRESS] のデバイスのほかに、[VALUES] につなぐもの */
+        val values: ValueDev? = null,
     ) : AutoCloseable {
         init {
             require(!tickOnlyWhileWaiting || maxHostCallsPerTick == 1) { "tickOnlyWhileWaiting は maxHostCallsPerTick = 1 と組にする" }
@@ -183,6 +278,7 @@ class LuaKibiApiTest {
             write("/bin/lua", luaBytes)
             write("/home/t.lua", ("#!/bin/lua\n" + script).toByteArray(Charsets.UTF_8))
             assertTrue(m.devices.attach(ADDRESS, dev))
+            if (values != null) assertTrue(m.devices.attach(VALUES, values))
             output = m.lock.withLockValue { ByteStream(256 * 1024).also { m.kernel.objects.add(it) }.id }
             val out = StdioSource.Object(output, HandleRights.WRITE)
             pid = m.exec("/home/t.lua", KernelDrivers.DEFAULT, SpawnOptions(stdio = StdioSpec(StdioSource.Closed, out, out), fds = SpawnOptions.ROOT_PREOPEN))
@@ -326,6 +422,9 @@ class LuaKibiApiTest {
 
     private fun run(script: String): String = Run(script).use { it.finish() }
 
+    /** [run] と同じだが、[ValueDev] もつなぐ */
+    private fun runValues(script: String): String = Run(script, values = ValueDev()).use { it.finish() }
+
     /** [run] と同じだが、メインスレッドのメソッドが start の直後に終わらないように tick を進める（[Run.finishTickingWhileWaiting]） */
     private fun runYielding(script: String): String = Run(script, maxHostCallsPerTick = 1).use { it.finishTickingWhileWaiting() }
 
@@ -399,9 +498,9 @@ class LuaKibiApiTest {
             print(math.type(peripheral.call("$ADDRESS", "echo", 3)), math.type(peripheral.call("$ADDRESS", "echo", 2.5)))
             print(select("#", peripheral.call("$ADDRESS", "echo", nil, 1, nil)))
             print(pcall(peripheral.call, "$ADDRESS", "echo", "\xff"))
-            print(pcall(peripheral.call, "$ADDRESS", "echo", {}))
-            print(pcall(peripheral.call, "$ADDRESS", "echo", table.unpack({}, 1, 33)))
-            print(select("#", peripheral.call("$ADDRESS", "echo", table.unpack({}, 1, 32))))
+            print(pcall(peripheral.call, "$ADDRESS", "echo", print))
+            print(pcall(peripheral.call, "$ADDRESS", "echo", table.unpack({}, 1, 1025)))
+            print(select("#", peripheral.call("$ADDRESS", "echo", table.unpack({}, 1, 1024))))
             print(pcall(peripheral.call, "$ADDRESS", "echo", string.rep("a", 65537)))
             print(#peripheral.call("$ADDRESS", "echo", string.rep("a", 65536)))
             """.trimIndent(),
@@ -413,11 +512,281 @@ class LuaKibiApiTest {
         assertEquals("integer\tfloat", lines[3], out)
         assertEquals("3", lines[4], out)
         assertTrue(lines[5].startsWith("false\t") && "bad argument #3" in lines[5] && "UTF-8" in lines[5], out)
-        assertTrue(lines[6].startsWith("false\t") && "bad argument #3" in lines[6] && "table" in lines[6], out)
+        assertTrue(lines[6].startsWith("false\t") && "bad argument #3" in lines[6] && "function" in lines[6], out)
         assertTrue(lines[7].startsWith("false\t") && "too many arguments" in lines[7], out)
-        assertEquals("32", lines[8], out)
+        assertEquals("1024", lines[8], out)
         assertTrue(lines[9].startsWith("false\t") && "too large" in lines[9], out)
         assertEquals("65536", lines[10], out)
+    }
+
+    @Test
+    fun `54スロットの名前と個数を1回で受け取り、pairsで回せる`() = timeout(limit) {
+        val out = runValues(
+            """
+            local slots = peripheral.call("$VALUES", "slots")
+            local n, sum, ok = 0, 0, true
+            for i, slot in pairs(slots) do
+                n = n + 1
+                sum = sum + slot.count
+                local fields = 0
+                for k in pairs(slot) do fields = fields + 1 end
+                ok = ok and fields == 2 and slot.name == "minecraft:item_" .. i and slot.count == i
+            end
+            print(n, #slots, sum, ok)
+            """.trimIndent(),
+        )
+        assertEquals("54\t54\t1485\ttrue\n", out)
+    }
+
+    @Test
+    fun `Luaの表は、キーがちょうど1からnなら配列、ほかは表になり、同じ道で受け取れる`() = timeout(limit) {
+        val out = runValues(
+            """
+            local a = "$VALUES"
+            print(peripheral.call(a, "table", {[1] = "x", [2] = "y"}))
+            print(peripheral.call(a, "table", {[1] = "x", [3] = "y"}))
+            print(peripheral.call(a, "shape", {}, {1, 2.0, {3}}, {[1.0] = 1, [2] = 2}, {[0] = 1}, {a = {b = {}}, [7] = true}))
+            print(peripheral.call(a, "shape", {10/2, 1.5, peripheral.bytes("\xff")}, {["1"] = "s", [1] = "i"}, {nil, 2}))
+            -- raw で読む: __index・__pairs・__len は呼ばない
+            local mt = {__index = function() return 1 end, __pairs = function() error("pairs") end, __len = function() error("len") end}
+            print(peripheral.call(a, "shape", setmetatable({5}, mt)))
+            -- 同じ表を 2 か所に入れてよい
+            local shared = {1}
+            print(peripheral.call(a, "shape", {shared, shared}))
+            -- 17 個以上の引数（C のスタックに置かない）
+            local many = {}
+            for i = 1, 300 do many[i] = {i, "s" .. i} end
+            local r = {peripheral.call(a, "echo", table.unpack(many))}
+            local ok = #r == 300
+            for i = 1, 300 do ok = ok and r[i][1] == i and r[i][2] == "s" .. i end
+            print(ok)
+            """.trimIndent(),
+        )
+        assertEquals(
+            listOf(
+                "x\t2", "x\t2", "[]\t[1,2,[3]]\t[1,2]\t{0=1}\t{'a'={'b'=[]},7=true}", "[5,1.5,b1]\t{'1'='s',1='i'}\t{2=2}", "[5]", "[[1],[1]]", "true",
+            ).joinToString("\n", postfix = "\n"),
+            out,
+        )
+    }
+
+    @Test
+    fun `noneの組はキーがないのと同じで、配列の中では穴になり、対になっていないサロゲートのキーは1つにそろう`() = timeout(limit) {
+        val out = runValues(
+            """
+            local list, none, t = peripheral.call("$VALUES", "nones")
+            print(list[1], list[2], list[3], none, t.a, t.b, next(t), select("#", peripheral.call("$VALUES", "nones")))
+            local s = peripheral.call("$VALUES", "surrogates")
+            local n = 0
+            for k in pairs(s) do n = n + 1 end
+            print(n, s["?"])
+            """.trimIndent(),
+        )
+        assertEquals("1\tnil\t3\tnil\tnil\t1\tb\t3\n1\t?x\n", out)
+    }
+
+    @Test
+    fun `イベントの配列と表はテーブルで届き、noneはnilとしてその位置に残る`() = timeout(limit) {
+        val out = runValues(
+            """
+            os.queueEvent("ready")
+            os.pullEvent("ready")
+            print(peripheral.call("$VALUES", "post"))
+            local ev = table.pack(os.pullEvent("struct"))
+            print(ev.n, ev[1], ev[2])
+            local list, none, t, after, last = table.unpack(ev, 3, ev.n)
+            print(list[1], list[2], list[3], none, after, last)
+            local keys = 0
+            for _ in pairs(t) do keys = keys + 1 end
+            print(keys, t.a, #t.b, t.b[1].name, t.b[1].count)
+            """.trimIndent(),
+        )
+        assertEquals("true\n7\tstruct\t$VALUES\n1\tnil\t3\tnil\tafter\tnil\n1\tnil\t1\tstone\t64\n", out)
+    }
+
+    @Test
+    fun `渡せない表は、メソッドを動かさずにLuaのエラーになる`() = timeout(limit) {
+        Run(
+            """
+            local a = "$VALUES"
+            local function try(...) print(select(2, pcall(peripheral.call, a, "table", ...))) end
+            local cycle = {}
+            cycle[1] = cycle
+            try(cycle)
+            local function nested(n) local t = 1; for i = 1, n do t = {t} end return t end
+            try(nested(9))
+            try({[1.5] = 1})
+            try({[true] = 1})
+            try({[{}] = 1})
+            try({f = print})
+            try({["\xff"] = 1})
+            local big = {}
+            for i = 1, 1024 do big[i] = 1 end
+            try(big)
+            try({k = string.rep("a", 65536)})
+            print(select("#", peripheral.call(a, "echo", nested(8))))
+            big[1024] = nil
+            print(#peripheral.call(a, "echo", big))
+            """.trimIndent(),
+            values = ValueDev(),
+        ).use { r ->
+            val lines = r.finish().lines()
+            val expected = listOf(
+                "table nested too deeply", "table nested too deeply", "keys must be strings or integers", "keys must be strings or integers", "keys must be strings or integers",
+                "cannot pass a function", "UTF-8", "too many arguments", "too large",
+            )
+            for ((i, e) in expected.withIndex()) assertTrue(e in lines[i], "$i: ${lines[i]}")
+            for (i in 0..6) assertTrue("bad argument #3" in lines[i], "$i: ${lines[i]}")
+            assertEquals(listOf("1", "1023"), lines.subList(expected.size, expected.size + 2))
+            assertEquals(0, r.values!!.tableCalls.get())
+        }
+    }
+
+    @Test
+    fun `引数を写す間に__gcが表の文字列を入れ替えても、渡る値は1つの時点の中身になる`() = timeout(limit) {
+        // 文字列は表だけが持つ。写し始めてから import までに Lua の確保があると、__gc が表を書き換え、指していた文字列が回収される
+        val out = runValues(
+            """
+            local a, t, gen, hits = "$VALUES", {}, 0, 0
+            local function fill()
+                gen = gen + 1
+                local c = string.char(65 + gen % 26)
+                for i = 1, 40 do t[i] = c:rep(100) .. i end
+            end
+            local mt = {}
+            mt.__gc = function() if hits < 300 then hits = hits + 1; fill(); setmetatable({}, mt) end end
+            fill()
+            setmetatable({}, mt)
+            collectgarbage("incremental", 1, 1000)
+            local bad = 0
+            for round = 1, 200 do
+                local r = peripheral.call(a, "echo", t)
+                local c = r[1]:sub(1, 1)
+                for i = 1, 40 do if r[i] ~= c:rep(100) .. i then bad = bad + 1 end end
+            end
+            print(bad, hits > 100)
+            """.trimIndent(),
+        )
+        assertEquals("0\ttrue\n", out)
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = [90, 120, 170, 220, 250, 262, 400])
+    fun `短い文字列が1000個の結果を、RAMの残りの境目で受けても、CRASHEDにならない`(remainingKib: Long) = timeout(limit) {
+        // 約 256 KiB より多ければばらばらに取り、少なければ先に 82 KiB をまとめて取る（取れなければ、メソッドを動かさずに断る）
+        Run(
+            """
+            print("ready"); io.stdout:flush()
+            os.sleep(2)
+            local ok, r = pcall(peripheral.call, "$VALUES", "texts", 1000)
+            if ok then
+                local good = 0
+                for i = 1, 1000 do if r[i] == string.format("%037d", i - 1) then good = good + 1 end end
+                r = nil
+                print(good)
+            else
+                print(r)
+            end
+            """.trimIndent(),
+            memoryBytes = 1024 * 1024L,
+            manualTime = true,
+            values = ValueDev(),
+        ).use { r ->
+            r.waitFor("ready\n")
+            val held = r.squeeze(remainingKib * 1024)
+            val out = r.finish()
+            r.release(held)
+            when (remainingKib) {
+                90L -> {
+                    assertEquals("ready\nnot enough memory\n", out)
+                    assertEquals(0, r.values!!.textCalls.get(), "断るときは、メソッドを動かさない")
+                }
+                400L -> assertEquals("ready\n1000\n", out)
+                else -> assertTrue(out == "ready\n1000\n" || out.endsWith("not enough memory\n"), out)
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = [90, 250, 258, 265, 280, 300, 400, 600])
+    fun `大きさの混じった文字列の結果を、RAMの残りの境目で受けても、CRASHEDにならない`(remainingKib: Long) = timeout(limit) {
+        // ばらばらに取ると、区画の大きさの種類ごとに別のページから切り出し、ページごとの端数と先読みも数える。
+        // 約 256 KiB より多ければばらばらに取り始め、途中で残りが少なくなったら、まだ取っていない分をまとめて取る
+        Run(
+            """
+            print("ready"); io.stdout:flush()
+            os.sleep(2)
+            local ok, r = pcall(peripheral.call, "$VALUES", "mixed")
+            if ok then
+                local bytes = 0
+                for i = 1, #r do bytes = bytes + #r[i] end
+                local n = #r
+                r = nil
+                print(n, bytes)
+            else
+                print(r)
+            end
+            """.trimIndent(),
+            memoryBytes = 1024 * 1024L,
+            manualTime = true,
+            values = ValueDev(),
+        ).use { r ->
+            r.waitFor("ready\n")
+            val held = r.squeeze(remainingKib * 1024)
+            val out = r.finish()
+            r.release(held)
+            val received = "ready\n${MIXED_SIZES.size}\t${MIXED_SIZES.sum()}\n"
+            when (remainingKib) {
+                90L -> {
+                    assertEquals("ready\nnot enough memory\n", out)
+                    assertEquals(0, r.values!!.textCalls.get(), "断るときは、メソッドを動かさない")
+                }
+                600L -> assertEquals(received, out)
+                else -> assertTrue(out == received || out.endsWith("not enough memory\n"), out)
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = [150, 175, 200, 230, 600])
+    fun `呼び出しの前の確かめの後でRAMが減っても、大きさの混じった結果を受けてCRASHEDにならない`(remainingKib: Long) = timeout(limit) {
+        // 呼び出しの前の確かめは通った（1 つずつ取り始める）のに、取っている途中で足りなくなる形を、メソッドの中で残りを絞って作る。
+        // cabi_realloc が、まだ取っていない分をまとめて取る形に切り替える（#1293）
+        val values = ValueDev()
+        Run(
+            """
+            repeat os.sleep(0.05) until peripheral.call("$ADDRESS", "posted")
+            local ok, r = pcall(peripheral.call, "$VALUES", "mixed")
+            if ok then
+                local bytes = 0
+                for i = 1, #r do bytes = bytes + #r[i] end
+                local n = #r
+                r = nil
+                print(n, bytes)
+            else
+                print(r)
+            end
+            """.trimIndent(),
+            memoryBytes = 1024 * 1024L,
+            values = values,
+        ).use { r ->
+            var held = 0L
+            values.beforeMixed = {
+                val account = r.m.memoryAccount
+                val bytes = account.limitBytes - account.usedBytes - remainingKib * 1024
+                if (bytes >= 0 && account.tryReserveBytes(bytes)) held = bytes
+            }
+            r.dev.posted = true
+            val out = r.finish()
+            assertTrue(held > 0, "残りを絞れていない: $out")
+            r.release(held)
+            val received = "${MIXED_SIZES.size}\t${MIXED_SIZES.sum()}\n"
+            if (remainingKib == 600L) {
+                assertEquals(received, out)
+            } else {
+                assertTrue(out == received || out.endsWith("not enough memory\n"), out)
+            }
+        }
     }
 
     @Test
@@ -967,9 +1336,9 @@ class LuaKibiApiTest {
     }
 
     /**
-     * 結果の場所（約 66 KiB）が入る解放済みの穴を、先に潰しておく Lua のコード。4000 バイトの文字列を持つ要素を、Lua の使用量が [kb] KB になるまで積み、
+     * 結果の場所（約 82 KiB）が入る解放済みの穴を、先に潰しておく Lua のコード。4000 バイトの文字列を持つ要素を、Lua の使用量が [kb] KB になるまで積み、
      * 新しい 12 個（約 48 KB）だけ解放する。空きは 1 つながりの 48 KB の穴になり、take の結果の場所（約 39 KiB）には足りるが、
-     * 回収の結果の場所（約 66 KiB）には足りない（それまでの呼び出しが残した大きな穴は、この積みで使われる）。
+     * 回収の結果の場所（約 82 KiB）には足りない（それまでの呼び出しが残した大きな穴は、この積みで使われる）。
      * これは穴の形を整えるだけで、残りは決めない。残りは、この後 Lua が os.sleep で待つ間に、[Run.squeeze] でバイト単位に合わせる
      * （埋めながら試す形は、残りが 4 KiB 単位で減り、スレッドの動き方で結果が変わるので使わない。ADR 0094）。
      * 一度絞ると、解放しても大きな場所は取れなくなる（RAM は解放しても減らない。#370）ので、元に戻す関数は用意しない
@@ -985,7 +1354,7 @@ class LuaKibiApiTest {
 
     @Test
     fun `RAMが足りないコルーチンの呼び出しは、メソッドを動かさずにnot enough memoryになり、fdを漏らさない`() = timeout(limit) {
-        // 残りは 76 KiB: 結果の場所（約 66 KiB）を取る kibi_lua_reserve は断られ（kibi_lua_realloc は KIBI_LUA_KEEP の 16 KiB を残す）、
+        // 残りは 76 KiB: 結果の場所（約 82 KiB）を取る kibi_lua_reserve は断られ（kibi_lua_realloc は KIBI_LUA_KEEP の 16 KiB を残す）、
         // 残りが KEEP + STACK_GUARD（32 KiB）より上なので、C のスタックは数えず、Lua 自身の小さな確保は通る（ADR 0094 の #729）。
         // 残りは、Lua が os.sleep で待つ間に、テストの側でバイト単位に合わせる（埋めながら試す形は使わない）
         Run(
@@ -1177,12 +1546,16 @@ class LuaKibiApiTest {
         // note_refusal がなければ、プロセスが終わったときの「kibi:memory commit was refused」の注記（断られた commit の数で決まる）が出ない。
         // 絞る前に C のスタックを深くまで書いておき（string.gsub のコールバックの入れ子）、絞った後のスタックの計数が新しく区画を数えないようにする。
         // そうすると、計数は何も数えずに通り、残りが MIN 未満のまま MIN の線に着く。pcall の外で確保して、Lua のエラー（not enough memory）で終わらせる
+        // os の回収の道も絞る前に通しておく。残りが 1 区画（4 KiB）に足りないので、初めて書く静的な変数の区画があるとトラップになり、
+        // 結果が lua.wasm の静的な変数の配置で変わる（#802 と同じ。#1293 で配置がずれて落ちた）
         // もう 1 か所の note_refusal（memory.grow の後の見直しで MIN を割る道）は、Lua からでは通る道が決まらない（緊急の GC のやり直しが MIN の線で断る）ので、
         // 包みを直接呼ぶ LuaAllocProgramTest で確かめる
         val script = """
             local gsub = string.gsub
             local function deep(n) if n > 0 then gsub("x", "x", function() deep(n - 1) end) end end
             deep(40)
+            os.queueEvent("x")
+            os.pullEventRaw()
             print("ready")
             io.stdout:flush()
             os.sleep(2)
@@ -1677,7 +2050,7 @@ class LuaKibiApiTest {
         // 結果の場所は穴に入り、60 KiB の文字列を Lua に写す確保だけが断られる形を、fd の上限（256）より多く続ける（#727・#729）
         val script = """
             local call, pc, addr, big, echo = peripheral.call, pcall, "$ADDRESS", "big", "echo"
-            local s = ("z"):rep(72 * 1024)
+            local s = ("z"):rep(90 * 1024)
             s = nil
             collectgarbage()
             print("ready")

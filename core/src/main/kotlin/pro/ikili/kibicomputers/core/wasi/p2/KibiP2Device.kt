@@ -6,6 +6,7 @@ import pro.ikili.kibicomputers.core.device.CallResult
 import pro.ikili.kibicomputers.core.device.DeviceCallException
 import pro.ikili.kibicomputers.core.device.DeviceInfo
 import pro.ikili.kibicomputers.core.device.DeviceLimits
+import pro.ikili.kibicomputers.core.device.DeviceValueCodec
 import pro.ikili.kibicomputers.core.kernel.ResourceLimitException
 import pro.ikili.kibicomputers.core.kernel.process.ComponentSuspend
 import pro.ikili.kibicomputers.core.kernel.process.DeviceInvokeStart
@@ -23,8 +24,7 @@ import pro.ikili.kibicomputers.core.wasi.p2.P2.body
  * `kibi:device/bus`・`kibi:device/bus-poll` の p2 の実装（#685。ADR 0685）。意味は p1 と同じ（ADR 0077）:
  *
  * - `open`: 36 バイトでない address は `detached`。[ResourceLimitException] は `kernel(nfile)`、[FsException] はその errno のまま `kernel(…)`（表が満杯なら `mfile`）
- * - `invoke`・`start` の引数は p1 の lift と同じ順・同じコード（method が 64 バイトを超えたら `name-too-long`、引数が 32 個を超える・
- *   text・bytes の合計が 64 KiB を超えたら `too-big`）
+ * - `invoke`・`start` の引数は p1 の lift と同じ順・同じコード（method が 64 バイトを超えたら `name-too-long`、引数の並びは [DeviceValueCodec]）
  * - `invoke` は待ちうる関数（[WasiP2Io.waiting]。#800）。待機点型では p1 の UNWIND と同じく巻き戻して待ち、ブロッキング型（と作っている途中）は
  *   `ctx.invokeDevice` で待つ。待機点型で、メインスレッドのメソッドを呼んだときにホストの表が満杯なら `kernel(mfile)`（`pending-call` を置けない。
  *   ブロッキング型では置かないのでならない。p1 の待機点型と同じ差）
@@ -81,7 +81,7 @@ internal object KibiP2Device {
                 }
                 when (result) {
                     null -> CanonValue.NONE
-                    is CallResult.Values -> CanonValue.some(CanonValue.ok(values(result.values)))
+                    is CallResult.Values -> CanonValue.some(CanonValue.ok(KibiP2.values(result.values)))
                     is CallResult.Error -> CanonValue.some(CanonValue.err(callError(result.error)))
                 }
             },
@@ -111,7 +111,7 @@ internal object KibiP2Device {
         if (!w.canUnwind()) {
             return callResult {
                 val (method, args) = callArgs(a[1], a[2])
-                values(ctx.invokeDevice(KibiP2.handle(ctx, a[0], DEVICE), method, args))
+                KibiP2.values(ctx.invokeDevice(KibiP2.handle(ctx, a[0], DEVICE), method, args))
             }
         }
         return callFailure {
@@ -156,7 +156,7 @@ internal object KibiP2Device {
     }
 
     private fun fromResult(r: CallResult): CanonValue = when (r) {
-        is CallResult.Values -> CanonValue.ok(values(r.values))
+        is CallResult.Values -> CanonValue.ok(KibiP2.values(r.values))
         is CallResult.Error -> CanonValue.err(callError(r.error))
     }
 
@@ -179,49 +179,51 @@ internal object KibiP2Device {
     private fun callArgs(methodValue: CanonValue, argsValue: CanonValue): Pair<String, List<DeviceValue>> {
         val method = P2.str(methodValue)
         KibiP2.checkBytes(method, DeviceLimits.MAX_METHOD_BYTES, Errno.NAMETOOLONG, "method")
-        val items = (argsValue as CanonValue.Items).items
+        return method to liftValues((argsValue as CanonValue.Items).items)
+    }
+
+    /** 引数の `list<value>` を読む。上限と誤りは p1 の `P1Canonical.liftDeviceValues` と同じ */
+    @Throws(FsException::class)
+    fun liftValues(items: List<CanonValue>): List<DeviceValue> {
         if (items.size > DeviceLimits.MAX_VALUES) fsError(Errno.TOOBIG, "引数は ${DeviceLimits.MAX_VALUES} 個まで（${items.size}）")
-        var payload = 0L
-        val out = ArrayList<DeviceValue>(items.size)
-        for (v in items) {
-            val c = v as CanonValue.Case
-            out += when (c.index) {
-                0 -> DeviceValue.none()
-                1 -> DeviceValue.of((c.payload as CanonValue.I64).value)
-                2 -> DeviceValue.of((c.payload as CanonValue.F64).value)
-                3 -> DeviceValue.of((c.payload as CanonValue.Bool).value)
-                4 -> {
-                    val s = P2.str(checkNotNull(c.payload))
-                    payload += s.toByteArray(Charsets.UTF_8).size
-                    DeviceValue.of(s)
-                }
-                5 -> {
-                    val b = (c.payload as CanonValue.Bytes).bytes
-                    payload += b.size
-                    DeviceValue.of(b)
-                }
-                else -> fsError(Errno.INVAL, "value の判別子が不正（${c.index}）")
+        return DeviceValueCodec.lift(CanonValues(items))
+    }
+
+    /** 汎用の lift が読んだ `list<value>`。中身の燃料は、汎用の lift がもう払っている */
+    private class CanonValues(private val items: List<CanonValue>) : DeviceValueCodec.Source {
+        override val size: Int get() = items.size
+
+        private fun case(index: Int): CanonValue.Case = items[index] as CanonValue.Case
+
+        override fun tag(index: Int): Int = case(index).index
+
+        override fun count(index: Int): Long = (case(index).payload as CanonValue.I32).value.toLong() and 0xffff_ffffL
+
+        override fun length(index: Int): Long {
+            val c = case(index)
+            return if (c.index == DeviceValueCodec.TEXT) {
+                DeviceLimits.utf8Length(P2.str(checkNotNull(c.payload)))
+            } else {
+                (c.payload as CanonValue.Bytes).bytes.size.toLong()
             }
         }
-        if (payload > DeviceLimits.MAX_PAYLOAD_BYTES) {
-            fsError(Errno.TOOBIG, "text・bytes の合計は ${DeviceLimits.MAX_PAYLOAD_BYTES} バイトまで（$payload）")
+
+        override fun onPayload(bytes: Long) = Unit
+
+        override fun read(index: Int): DeviceValue {
+            val c = case(index)
+            return when (c.index) {
+                DeviceValueCodec.NONE -> DeviceValue.none()
+                DeviceValueCodec.INTEGER -> DeviceValue.of((c.payload as CanonValue.I64).value)
+                DeviceValueCodec.FLOAT -> DeviceValue.of((c.payload as CanonValue.F64).value)
+                DeviceValueCodec.BOOLEAN -> DeviceValue.of((c.payload as CanonValue.Bool).value)
+                DeviceValueCodec.TEXT -> DeviceValue.of(P2.str(checkNotNull(c.payload)))
+                else -> DeviceValue.of((c.payload as CanonValue.Bytes).bytes)
+            }
         }
-        return method to out
     }
 
     private fun deviceInfo(d: DeviceInfo): CanonValue = CanonValue.Fields(listOf(CanonValue.str(d.address), CanonValue.str(d.kind)))
-
-    /** `list<value>` */
-    private fun values(list: List<DeviceValue>): CanonValue = CanonValue.Items(list.map(::value))
-
-    private fun value(v: DeviceValue): CanonValue = when (v.type) {
-        DeviceValue.Type.NONE -> CanonValue.Case(0, null)
-        DeviceValue.Type.INTEGER -> CanonValue.Case(1, CanonValue.I64(v.asLong()))
-        DeviceValue.Type.FLOAT -> CanonValue.Case(2, CanonValue.F64(v.asDouble()))
-        DeviceValue.Type.BOOLEAN -> CanonValue.Case(3, CanonValue.Bool(v.asBoolean()))
-        DeviceValue.Type.TEXT -> CanonValue.Case(4, CanonValue.str(v.asText()))
-        DeviceValue.Type.BYTES -> CanonValue.Case(5, CanonValue.Bytes(v.asBytes()))
-    }
 
     private fun callError(e: CallError): CanonValue = when (e) {
         is CallError.Kernel -> CanonValue.Case(CALL_ERROR_KERNEL, CanonValue.Case(KibiErrors.code(e.errno), null))

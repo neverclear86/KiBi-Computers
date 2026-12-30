@@ -3,11 +3,11 @@ package pro.ikili.kibicomputers.core.kernel.tty
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import pro.ikili.kibicomputers.api.device.DeviceValue
 import pro.ikili.kibicomputers.core.kernel.Harness
 import pro.ikili.kibicomputers.core.kernel.Machine
 import pro.ikili.kibicomputers.core.kernel.TestDriver
 import pro.ikili.kibicomputers.core.kernel.emptyModule
-import pro.ikili.kibicomputers.core.kernel.event.EventValue
 import pro.ikili.kibicomputers.core.kernel.process.ProcessContext
 import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
@@ -15,10 +15,10 @@ import pro.ikili.kibicomputers.core.kernel.process.StepResult
 import pro.ikili.kibicomputers.core.kernel.spawnTest
 import pro.ikili.kibicomputers.core.kernel.stateOf
 import pro.ikili.kibicomputers.core.kernel.tickUntilTrue
+import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 import pro.ikili.kibicomputers.core.wasi.kibi.KibiEvents
 import java.time.Duration
 import java.util.concurrent.atomic.AtomicReference
-import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /** 画面の大きさが変わったときの `tty-resize` のイベント（#427。ADR 0427） */
 class TtyResizeEventTest {
@@ -40,7 +40,7 @@ class TtyResizeEventTest {
         }
     }
 
-    private fun values(vararg v: Long): List<EventValue> = v.map { EventValue.Integer(it) }
+    private fun values(vararg v: Long): List<DeviceValue> = v.map { DeviceValue.of(it) }
 
     @Test
     fun `resizeConsoleで、tty-resizeのキューにconsoleから列・行・世代が入る`() = inProcess { ctx, m ->

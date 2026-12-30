@@ -3,6 +3,7 @@
 - 状態: 採用（WIT の案の全文は、2026-12-26 に PR #1360 でオーナーが承認した）
 - Issue: #1276（U2）。方針は 2026-12-24 のオーナーの回答（`docs/design/foundation-review.md` の質問 2 の 10 項目と、原則 9・19・20）
 - **今の決まり**: 互換の規則・値の規則・上限は [`docs/design/kibi-abi.md`](../design/kibi-abi.md)（読み書き・iovec の数・乱数の 1 回の上限は [`docs/design/resources.md`](../design/resources.md)）。型と関数の形は WIT（`core/src/main/wit/`）と、まだ入れていない分の案（`core/src/main/wit-draft/v0.1/`）
+- 注記（#1293）: 下の担当の表の #1293 の分（`value`）は `core/src/main/wit/` に入った。任せた `none` の扱いなどは [ADR 1293](1293-structured-values.md) で決めた
 - 番号は Issue 番号にそろえている
 
 ## 問題

@@ -1,6 +1,7 @@
 # 0108: デバイス操作のコマンド（`lsdev`・`devcall`）
 
 - 状態: 採用
+- 注記（#1293）: `devcall` の引数は 1,024 個まで。配列と表の結果も 1 行に書く（[ADR 1293](1293-structured-values.md)、man の devcall(1)）
 - Issue: #108（task）。前提: ADR 0077（`kibi:device/bus` の p1 の import）、0067（接続・切断のイベント）、0087（復元のイベント）、0098（標準 OS のビルドと `kibi` ライブラリ）、0103（コマンドの共通の約束）、0094（Lua の `peripheral`）、0106（man）、#271（用語）
 - 番号は Issue 番号にそろえている
 

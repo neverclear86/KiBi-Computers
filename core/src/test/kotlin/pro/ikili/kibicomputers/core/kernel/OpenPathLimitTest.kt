@@ -68,7 +68,11 @@ internal fun fillOpenPaths(objects: ObjectTable, path: VfsPath): List<Int> = bui
 /** 開いたファイルのパスの、1 台の最悪（バイト）。確かめてから足すまでに、ほかのプロセスも足しうる（プロセスごとに 1 本。設計書の「数の上限」） */
 internal fun openPathWorstBytes(processes: Int): Long = MachineLimits.OPEN_PATH_BYTES + processes * OpenFile.pathCost(deepPath(VfsPath.MAX_PATH_BYTES / 2))
 
-/** 積んだデバイスの呼び出しの、1 台の最悪（バイト）。invoke の待ちは断らない（1 プロセスに 1 つ。設計書の「数の上限」） */
+/**
+ * 積んだデバイスの呼び出しの、1 台の最悪（バイト）。invoke の待ちは断らない（1 プロセスに 1 つ。設計書の「数の上限」）。
+ * 値を 1,024 個にした（#1293）ので、パスと合わせた最悪は既定の RAM 32 MiB を超える。抑えているのは個数の上限で、最悪値は `DesignDocTest` が
+ * 設計書の印と突き合わせる（「台の RAM に収まる」ことは確かめない）
+ */
 internal fun pendingCallsWorstBytes(processes: Int): Long =
     (DeviceLimits.MAX_PENDING_CALLS_PER_MACHINE + processes) * PendingDeviceCall(PendingDeviceCall.State.Running).footprint.maxBytes
 
@@ -194,14 +198,6 @@ class OpenPathLimitTest {
             }
             m.close()
         }
-    }
-
-    @Test
-    fun `パスと積んだ呼び出しの1台の最悪は、合わせても台のRAMに収まる`() {
-        val config = MachineConfig.builder().build()
-        val paths = openPathWorstBytes(config.maxProcesses)
-        val calls = pendingCallsWorstBytes(config.maxProcesses)
-        assertTrue(paths + calls <= config.memoryBytes, "$paths + $calls > ${config.memoryBytes}")
     }
 
     // ---- p1 の path_open ----

@@ -29,7 +29,7 @@ internal class PendingDeviceCall(state: State) : KernelObject() {
 
     // 引数か結果のどちらか一方。text は JVM で UTF-8 の 2 倍までになる
     override val footprint: HostFootprint
-        get() = HostFootprint.counted(ObjectQuota.DEVICE_CALLS, 2L * DeviceLimits.MAX_PAYLOAD_BYTES + DeviceLimits.MAX_VALUES * HostFootprint.OBJECT_BYTES)
+        get() = HostFootprint.counted(ObjectQuota.DEVICE_CALLS, 2L * DeviceLimits.MAX_PAYLOAD_BYTES + DeviceLimits.MAX_VALUES * DeviceLimits.VALUE_FOOTPRINT_BYTES)
 
     /** 進み具合 */
     var state: State = state

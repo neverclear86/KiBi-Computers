@@ -89,10 +89,31 @@ interface types {
         cross-device,
         not-capable,
     }
+    variant value {
+        none,
+        integer(s64),
+        float(f64),
+        boolean(bool),
+        text(string),
+        bytes(list<u8>),
+        array(u32),
+        table(u32),
+    }
 }
 ```
 
 The mapping between each `error-code` value and the p1 errno is in the table in [Common rules for kibi:*](./kibi-abi.md#errors). `types` has no functions, so it has no imports.
+
+### Values (`value`)
+
+Event values and the arguments and results of [devices](./kibi-device.md) share one type. In a list of values (`list<value>`), arrays and tables are flattened: a header, then the contents.
+
+- `array(n)` is followed by n values. `table(n)` is followed by n pairs (key, value). n counts the direct children only, not what is nested inside them
+- Example: the single value `[[1, 2], 3]` is `array(2), array(2), integer(1), integer(2), integer(3)`, and `{ name = "stone", count = 64 }` is `table(2), text("name"), text("stone"), text("count"), integer(64)`
+- An array is the same value as a table whose keys are the `integer`s 1 to n, and an empty array is the same as an empty table. Which form arrives is not specified; accept both
+- Table keys are `text` or `integer` only. `integer(1)` and `text("1")` are different keys, and the order of the pairs has no meaning
+- Treat a pair whose value is `none` the same as a missing key
+- Values nest up to 8 levels (provisional). An array or table directly in the list is level 1, even when it is empty
 
 ## events
 
@@ -102,18 +123,11 @@ An event queue collects the events the kernel and devices send, filtered by kind
 // kibi-kernel/events.wit
 package kibi:kernel@0.1.0;
 interface events {
-    use types.{error-code};
-    variant event-value {
-        integer(s64),
-        float(f64),
-        boolean(bool),
-        text(string),
-        bytes(list<u8>),
-    }
+    use types.{error-code, value};
     record event {
         kind: string,
         source: string,
-        values: list<event-value>,
+        values: list<value>,
     }
     record event-batch {
         events: list<event>,
@@ -126,7 +140,7 @@ interface events {
 }
 ```
 
-- `event.kind` is the kind (1 to 64 bytes of UTF-8), `source` is the sender (a device address and so on; `""` if none), and `values` are the values (up to 32)
+- `event.kind` is the kind (1 to 64 bytes of UTF-8), `source` is the sender (a device address and so on; `""` if none), and `values` are the values ([`value`](#values-value); up to 32 counting headers and contents, and up to 4 KiB of `text` and `bytes` in total)
 - `event-queue.open`: an empty `kinds` receives every kind. `kinds` has up to 16 entries, each 1 to 64 bytes of UTF-8. Omitting `capacity` uses the default capacity (provisional); if given, it must be 1 to 256
 - `event-queue.take`: takes up to `max` events, oldest first, without waiting (empty if none). `max` must be at least 1; a value larger than the capacity means "all". `dropped` is the number of events discarded because the queue was full since the previous take
 - An event reaches every queue that receives its kind
@@ -151,9 +165,9 @@ Module: `kibi:kernel/events@0.1.0`
 | `result<event-queue, error-code>` | Discriminant `u8 @0`. If ok, the handle `i32 @4`; if err, the `error-code` `u8 @4` | 8 / 4 |
 | `result<event-batch, error-code>` | Discriminant `u8 @0`. If ok, `events.ptr @8`, `events.len @12`, `dropped: u64 @16`; if err, `u8 @8` | 24 / 8 |
 | `event` | `kind @0`, `source @8`, `values @16` (each a `ptr` and `len`) | 24 / 4 |
-| `event-value` | Discriminant `u8 @0`, value `@8` (`integer` and `float` are 8 bytes, `boolean` is a `u8`, `text` and `bytes` are `ptr @8` and `len @12`) | 16 / 8 |
+| `value` | Discriminant `u8 @0`, value `@8` (`integer` and `float` are 8 bytes, `boolean` is a `u8`, `text` and `bytes` are `ptr @8` and `len @12`, `array` and `table` are a `u32 @8`) | 16 / 8 |
 
-The `event-value` discriminants are `integer` = 0, `float` = 1, `boolean` = 2, `text` = 3, `bytes` = 4. The payload of `result<event-batch, …>` is aligned to `dropped` (a u64), so it starts at @8.
+The `value` discriminants are `none` = 0, `integer` = 1, `float` = 2, `boolean` = 3, `text` = 4, `bytes` = 5, `array` = 6, `table` = 7. The payload of `result<event-batch, …>` is aligned to `dropped` (a u64), so it starts at @8.
 
 ### Argument checks
 

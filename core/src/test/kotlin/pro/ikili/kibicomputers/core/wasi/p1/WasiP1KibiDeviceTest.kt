@@ -250,8 +250,8 @@ class WasiP1KibiDeviceTest {
         assertTrue(Regex("methods 9 echo:0 count:0 needs-int:0 fail:0 surrogate:0 swap:0 unplug:0 main-echo:1 defer:1\n").containsMatchIn(out), out)
         assertLine("echo ok 7 none i:-5 f:1.5 b:1 t:6869 y:3 b:0", out)
         assertLine("empty ok 0", out)
-        // 対になっていないサロゲートは U+FFFD（ef bf bd）にして書く
-        assertLine("surrogate ok 1 t:61efbfbd62", out)
+        // 対になっていないサロゲートは `?`（3f）にして書く（数える 1 バイトにそろえる。#1293）
+        assertLine("surrogate ok 1 t:613f62", out)
         assertLine("fail err failed boom", out)
         assertTrue(Regex("bad err bad-arguments .+\n").containsMatchIn(out), out)
         assertLine("nsm err no-such-method", out)
@@ -385,8 +385,8 @@ class WasiP1KibiDeviceTest {
         assertLine("name-huge ${kernel(Errno.NAMETOOLONG)}", out)
         assertLine("name-utf8 ${kernel(Errno.INVAL)}", out)
         assertLine("name-fault ${kernel(Errno.FAULT)}", out)
-        assertLine("args32 ok 32", out)
-        assertLine("args33 ${kernel(Errno.TOOBIG)}", out)
+        assertLine("args1024 ok 1024", out)
+        assertLine("args1025 ${kernel(Errno.TOOBIG)}", out)
         assertLine("payload64k ok 1 i:2", out)
         assertLine("payload-over ${kernel(Errno.TOOBIG)}", out)
         assertLine("tag ${kernel(Errno.INVAL)}", out)

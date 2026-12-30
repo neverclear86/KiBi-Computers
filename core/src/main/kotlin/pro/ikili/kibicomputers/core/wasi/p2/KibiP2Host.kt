@@ -1,5 +1,7 @@
 package pro.ikili.kibicomputers.core.wasi.p2
 
+import pro.ikili.kibicomputers.api.device.DeviceValue
+import pro.ikili.kibicomputers.core.device.DeviceValueCodec
 import pro.ikili.kibicomputers.core.kernel.ResourceLimitException
 import pro.ikili.kibicomputers.core.kernel.fd.HandlePlacement
 import pro.ikili.kibicomputers.core.kernel.obj.HandleEntry
@@ -106,6 +108,20 @@ internal object KibiP2 {
         CanonValue.err(code(e.errno))
     } catch (e: ResourceLimitException) {
         CanonValue.err(code(Errno.NFILE))
+    }
+
+    /** `list<value>`（イベントの値と、デバイスの結果。配列・表は見出しと中身を平らに並べる。[DeviceValueCodec.flatten]） */
+    fun values(list: List<DeviceValue>): CanonValue = CanonValue.Items(DeviceValueCodec.flatten(list).map(::value))
+
+    private fun value(v: DeviceValue): CanonValue = when (v.type) {
+        DeviceValue.Type.NONE -> CanonValue.Case(DeviceValueCodec.NONE, null)
+        DeviceValue.Type.INTEGER -> CanonValue.Case(DeviceValueCodec.INTEGER, CanonValue.I64(v.asLong()))
+        DeviceValue.Type.FLOAT -> CanonValue.Case(DeviceValueCodec.FLOAT, CanonValue.F64(v.asDouble()))
+        DeviceValue.Type.BOOLEAN -> CanonValue.Case(DeviceValueCodec.BOOLEAN, CanonValue.Bool(v.asBoolean()))
+        DeviceValue.Type.TEXT -> CanonValue.Case(DeviceValueCodec.TEXT, CanonValue.str(v.asText()))
+        DeviceValue.Type.BYTES -> CanonValue.Case(DeviceValueCodec.BYTES, CanonValue.Bytes(v.asBytes()))
+        DeviceValue.Type.ARRAY -> CanonValue.Case(DeviceValueCodec.ARRAY, CanonValue.I32(v.childCount()))
+        DeviceValue.Type.TABLE -> CanonValue.Case(DeviceValueCodec.TABLE, CanonValue.I32(v.childCount()))
     }
 
     /** [label] の resource を、プロセスのホストの resource の表に [KernelEntry] として置く置き場（満杯なら `MFILE`） */

@@ -20,6 +20,7 @@ import pro.ikili.kibicomputers.core.kernel.eventually
 import pro.ikili.kibicomputers.core.kernel.fillFuel
 import pro.ikili.kibicomputers.core.kernel.hostCallModule
 import pro.ikili.kibicomputers.core.kernel.host
+import pro.ikili.kibicomputers.core.kernel.fd.FdPlacement
 import pro.ikili.kibicomputers.core.kernel.fd.FdTable
 import pro.ikili.kibicomputers.core.kernel.io.ByteStream
 import pro.ikili.kibicomputers.core.kernel.process.KillSignal
@@ -116,7 +117,7 @@ class DeviceDispatcherTest {
                 .direct("author") { _, _ -> throw DeviceException("overheated") }
                 .direct("bug") { _, _ -> throw IllegalStateException("バグ") }
                 .direct("null") { _, _ -> arrayOfNulls<DeviceValue>(1) as Array<DeviceValue> }
-                .direct("big-result") { _, _ -> Array(33) { DeviceValue.of(1L) } }
+                .direct("big-result") { _, _ -> Array(DeviceLimits.MAX_VALUES + 1) { DeviceValue.of(1L) } }
                 .build()
             assertEquals(error(CallError.Detached), m.start("echo").result())
             m.devices.attach(address, TestDevice(methods))
@@ -126,9 +127,9 @@ class DeviceDispatcherTest {
             assertEquals(error(CallError.Failed("overheated")), m.start("author").result())
             assertEquals(error(CallError.INTERNAL_ERROR), m.start("bug").result())
             assertEquals(error(CallError.INTERNAL_ERROR), m.start("null").result())
-            assertEquals(error(CallError.Kernel(Errno.TOOBIG)), m.start("big-result").result())
+            assertEquals(error(CallError.Failed("result too large")), m.start("big-result").result(), "もう実行しているので failed")
             // 引数の数・バイト数・メソッド名の長さの上限
-            assertEquals(error(CallError.Kernel(Errno.TOOBIG)), m.start("echo", *Array(33) { DeviceValue.none() }).result())
+            assertEquals(error(CallError.Kernel(Errno.TOOBIG)), m.start("echo", *Array(DeviceLimits.MAX_VALUES + 1) { DeviceValue.none() }).result())
             val half = DeviceValue.of(ByteArray(DeviceLimits.MAX_PAYLOAD_BYTES / 2))
             assertTrue(m.start("echo", half, half).result() is CallResult.Values, "ちょうど上限は通る")
             assertEquals(error(CallError.Kernel(Errno.TOOBIG)), m.start("echo", half, half, DeviceValue.of("x")).result())
@@ -168,9 +169,50 @@ class DeviceDispatcherTest {
                 .build()
             m.devices.attach(address, TestDevice(methods))
             assertEquals(DeviceLimits.CALL_FUEL + 500, m.start("heavy").fuel)
-            assertEquals(DeviceLimits.CALL_FUEL + 3 + 4 + 500, m.start("heavy", DeviceValue.of("abc"), DeviceValue.of(ByteArray(4))).fuel)
-            assertEquals(DeviceLimits.CALL_FUEL + 2, m.start("main", DeviceValue.of("é")).fuel)
+            val each = DeviceLimits.FUEL_PER_VALUE
+            assertEquals(DeviceLimits.CALL_FUEL + 3 + 4 + 2 * each + 500, m.start("heavy", DeviceValue.of("abc"), DeviceValue.of(ByteArray(4))).fuel)
+            assertEquals(DeviceLimits.CALL_FUEL + 2 + each, m.start("main", DeviceValue.of("é")).fuel)
+            // 見出しと、入れ子の中の値も 1 個ずつ数える
+            val nested = DeviceValue.of(listOf(DeviceValue.of("ab"), DeviceValue.of(listOf(DeviceValue.of(1)))))
+            assertEquals(DeviceLimits.CALL_FUEL + 2 + 4 * each, m.start("main", nested).fuel)
             h.scheduler.tick()
+        }
+    }
+
+    @Test
+    fun `大きすぎる結果は、直接・メインスレッド・後で返すのどれでもfailedになり、上限ちょうどは通る`() = timeout(limit) {
+        fun nested(depth: Int): DeviceValue = (1..depth).fold(DeviceValue.of(1)) { v, _ -> DeviceValue.of(listOf(v)) }
+        // 同じ値を何度も入れ子にした木は、小さなメモリで総数が指数的に増える。たどらずに断る
+        val huge = (1..40).fold(DeviceValue.of(1)) { v, _ -> DeviceValue.of(listOf(v, v, v, v)) }
+        val results = mapOf(
+            "full" to (DeviceValue.of(List(DeviceLimits.MAX_VALUES - 1) { DeviceValue.of(1) }) to true),
+            "count" to (DeviceValue.of(List(DeviceLimits.MAX_VALUES) { DeviceValue.of(1) }) to false),
+            "deep8" to (nested(DeviceLimits.MAX_DEPTH) to true),
+            "deep9" to (nested(DeviceLimits.MAX_DEPTH + 1) to false),
+            "payload" to (DeviceValue.of(listOf(DeviceValue.of("x".repeat(DeviceLimits.MAX_PAYLOAD_BYTES + 1)))) to false),
+            "huge" to (huge to false),
+        )
+        Harness().use { h ->
+            val m = h.machine()
+            val methods = DeviceMethods.builder()
+                .direct("direct") { _, args -> arrayOf(results.getValue(args.getText(0)).first) }
+                .mainThread("main") { _, args -> arrayOf(results.getValue(args.getText(0)).first) }
+                .mainThread("later") { ctx, args ->
+                    ctx.defer().complete(results.getValue(args.getText(0)).first)
+                    emptyArray()
+                }
+                .build()
+            m.devices.attach(address, TestDevice(methods))
+            for ((name, expected) in results) {
+                val (value, ok) = expected
+                for (method in listOf("direct", "main", "later")) {
+                    val call = m.start(method, DeviceValue.of(name))
+                    h.scheduler.tick()
+                    assertEquals(if (ok) values(value) else error(CallError.RESULT_TOO_LARGE), call.result(), "$method $name")
+                }
+                // 引数では、メソッドを動かさずに too-big
+                if (!ok) assertEquals(error(CallError.Kernel(Errno.TOOBIG)), m.start("direct", value).result(), name)
+            }
         }
     }
 
@@ -679,5 +721,61 @@ class DeviceDispatcherTest {
         // 文字の途中（サロゲートの対の間）で切らない
         val cut = "y".repeat(DeviceLimits.MAX_ERROR_MESSAGE_BYTES - 2) + "😀"
         assertEquals("y".repeat(DeviceLimits.MAX_ERROR_MESSAGE_BYTES - 2), DeviceLimits.truncateMessage(cut))
+    }
+
+    @Test
+    fun `truncateMessageは対になっていないサロゲートを疑問符にして、数えた量より多く書かせない`() {
+        // ゲストへ書く側は対になっていないサロゲートを U+FFFD（3 バイト）にするので、残すと上限の 3 倍まで書く
+        assertEquals("a?b?", DeviceLimits.truncateMessage("a\uD800b\uDC00"))
+        assertEquals("?".repeat(DeviceLimits.MAX_ERROR_MESSAGE_BYTES), DeviceLimits.truncateMessage("\uD800".repeat(2000)))
+    }
+
+    @Test
+    fun `結果を受け取る4つの道は、どれも中身のバイト数と値の数の燃料を払う`() = timeout(limit) {
+        Harness().use { h ->
+            val m = h.machine(fuelPerTick = 1_000_000)
+            m.fillFuel()
+            // 見出し 2 個と中身 3 個で 5 個、中身は 4 バイト
+            val result = DeviceValue.of(listOf(DeviceValue.of("abcd"), DeviceValue.of(listOf(DeviceValue.of(1), DeviceValue.of(2)))))
+            val received = 4 * DeviceLimits.FUEL_PER_BYTE + 5 * DeviceLimits.FUEL_PER_VALUE
+            m.devices.attach(address, TestDevice(DeviceMethods.builder().direct("d") { _, _ -> arrayOf(result) }.build()))
+            val paid = CopyOnWriteArrayList<Pair<String, Long>>()
+            val pid = m.spawnTest(
+                h.program(hostCallModule()),
+                runDriver(configure = { ctx, b ->
+                    b.host(ctx) { c, _, _ ->
+                        fun <T> measure(name: String, block: () -> T): T {
+                            val before = c.fuelHolder.fuel
+                            val r = block()
+                            paid.add(name to before - c.fuelHolder.fuel)
+                            return r
+                        }
+                        val place = c.withKernelLock { FdPlacement(c.kernel.processes[c.pid]!!, c.kernel.objects, c.wakeSink) }
+                        fun entry(handle: Int) = c.withKernelLock { c.kernel.processes[c.pid]!!.handles[handle]!! }
+                        val fd = c.openDevice(address)
+                        measure("invoke") { c.invokeDevice(address, "d", emptyList()) }
+                        measure("beginDeviceInvoke") { c.beginDeviceInvoke(fd, "d", emptyList(), mayWait = true) }
+                        val byFd = measure("start(fd)") { c.startDeviceCall(fd, "d", emptyList()) }
+                        measure("take(fd)") { c.takeDeviceCall(byFd) }
+                        val byHandle = measure("start(handle)") { c.startDeviceCall(entry(fd), "d", emptyList(), place) }
+                        measure("take(handle)") { c.takeDeviceCall(entry(byHandle)) }
+                        LongArray(0)
+                    }
+                }),
+            )
+            h.tickUntil { m.stateOf(pid) == ProcessState.EXITED }
+            val call = DeviceLimits.CALL_FUEL
+            assertEquals(
+                listOf(
+                    "invoke" to call + received,
+                    "beginDeviceInvoke" to call + received,
+                    "start(fd)" to call,
+                    "take(fd)" to received,
+                    "start(handle)" to call,
+                    "take(handle)" to received,
+                ),
+                paid.toList(),
+            )
+        }
     }
 }

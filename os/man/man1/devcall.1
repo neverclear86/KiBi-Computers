@@ -26,7 +26,9 @@ Without a prefix, `none` is none, `true` and `false` are booleans, a whole numbe
 
 Results are written the same way: `none`, integers, floats (always with `.` or `e`, such as `2.0`; `f:inf`, `f:-inf` and `f:nan` with the prefix), `true` or `false`, text, and bytes as `x:` followed by hexadecimal. Control characters in text are written as `?`.
 
-At most 32 arguments, 64 KiB of text and bytes in all, and a method name of 64 bytes are allowed.
+An array is written on one line as `[1, 2]`, and a table as `{count = 64, name = "stone"}`. Text inside them is quoted, with `\` before `"` and `\`. A key that is not a plain name is written as `["a b"]`, and an integer key as `[3]`. The order of the keys is not fixed. Arrays and tables cannot be given as arguments; use lua(1) for that.
+
+At most 1024 arguments, 64 KiB of text and bytes in all, and a method name of 64 bytes are allowed.
 
 ## EXIT STATUS
 
@@ -40,4 +42,4 @@ When the computer goes back to an earlier save, such as after a crash, the same 
 
 ## SEE ALSO
 
-lsdev(1), kibi(7), peripheral(3)
+lsdev(1), lua(1), kibi(7), peripheral(3)

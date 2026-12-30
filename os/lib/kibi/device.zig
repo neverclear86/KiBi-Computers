@@ -8,15 +8,17 @@
 //! - `start`・`take`（待たずに積む呼び出し）は、使うプログラムができたときに足す
 //!
 //! 配置は `core/src/main/wasm/common/kibi_device.h` と同じ（下の `comptime` で確かめる）。
-//! 値の判別子は `kibi:kernel/events` の `event-value` と番号が違う（none=0 から。ADR 0065）ので、`events.Value` を使い回さない。
+//! 値の型 [Value] はイベントと同じ（`kibi:kernel/types` の `value`。#1293）で、`events.zig` もこれを使う。
 const io = @import("io.zig");
 const errno = @import("errno.zig");
 const canon = @import("canon.zig");
 
 pub const Error = errno.Error;
 
-/// 呼び出し 1 回の引数・結果の数の最大（`DeviceLimits.MAX_VALUES`）
-pub const MAX_VALUES = 32;
+/// 呼び出し 1 回の引数・結果の数の最大（配列・表の見出しと中身も数える。`DeviceLimits.MAX_VALUES`）
+pub const MAX_VALUES = 1024;
+/// 入れ子の段の最大（`DeviceLimits.MAX_DEPTH`。イベントの値も同じ）
+pub const MAX_DEPTH = 8;
 /// 呼び出し 1 回の text・bytes の中身の合計の最大（バイト。`DeviceLimits.MAX_PAYLOAD_BYTES`）
 pub const MAX_PAYLOAD_BYTES = 64 * 1024;
 /// メソッドの名前の最大（バイト。`DeviceLimits.MAX_METHOD_BYTES`）
@@ -40,10 +42,11 @@ pub const String = extern struct {
     }
 };
 
-/// variant value の判別子（`events` の値とは番号が違う）
-pub const Tag = enum(u8) { none = 0, integer = 1, float = 2, boolean = 3, text = 4, bytes = 5, _ };
+/// variant value の判別子
+pub const Tag = enum(u8) { none = 0, integer = 1, float = 2, boolean = 3, text = 4, bytes = 5, array = 6, table = 7, _ };
 
-/// variant value（16 バイト、align 8）。引数の並びは align 8 に置く（揃っていなければ長さ 0 でもトラップ。#430）
+/// variant value（16 バイト、align 8）。配列・表は見出し（`val.count`）だけで、中身は並びの中で後に続く（配列は count 個、表は count 組の
+/// キーと値）。引数の並びは align 8 に置く（揃っていなければ長さ 0 でもトラップ。#430）
 pub const Value = extern struct {
     tag: Tag,
     val: extern union {
@@ -52,6 +55,7 @@ pub const Value = extern struct {
         boolean: u8,
         text: String,
         bytes: String,
+        count: u32,
     },
 
     pub fn none() Value {

@@ -5,7 +5,6 @@ import pro.ikili.kibicomputers.api.device.DeviceContext
 import pro.ikili.kibicomputers.api.device.DeviceMethods
 import pro.ikili.kibicomputers.api.device.DeviceValue
 import pro.ikili.kibicomputers.core.kernel.Machine
-import pro.ikili.kibicomputers.core.kernel.event.EventValue
 import pro.ikili.kibicomputers.core.kernel.event.KernelEvent
 
 /**
@@ -44,9 +43,9 @@ internal class AttachedDevice(
         if (!attached) return false
         if (DeviceLimits.utf8Length(kind) > DeviceLimits.MAX_EVENT_BYTES) return false
         val event = try {
-            KernelEvent(kind, address, values.mapNotNull { toEventValue(it) })
+            KernelEvent(kind, address, values.toList())
         } catch (e: IllegalArgumentException) {
-            // 名前が空・値が多すぎる・大きすぎる（EventLimits）
+            // 名前が空・値が多すぎる・大きすぎる・入れ子が深すぎる（EventLimits）
             return false
         }
         bus.machine.postEvent(event)
@@ -54,16 +53,4 @@ internal class AttachedDevice(
     }
 
     override fun toString(): String = "AttachedDevice($address, $kind)"
-
-    companion object {
-        /** [value] をイベントの値にする（同じ種類のまま写す）。`none` はイベントに載らないので `null` */
-        fun toEventValue(value: DeviceValue): EventValue? = when (value.type) {
-            DeviceValue.Type.NONE -> null
-            DeviceValue.Type.INTEGER -> EventValue.Integer(value.asLong())
-            DeviceValue.Type.FLOAT -> EventValue.Float(value.asDouble())
-            DeviceValue.Type.BOOLEAN -> EventValue.Boolean(value.asBoolean())
-            DeviceValue.Type.TEXT -> EventValue.Text(value.asText())
-            DeviceValue.Type.BYTES -> EventValue.Bytes(value.bytesUnsafe())
-        }
-    }
 }

@@ -38,6 +38,36 @@ public final class ReactorDevice implements Device {
   1台あたり 1 tick に件数の上限があり、サーバー全体の予算もある）。後からワールドを変えるなら、6 節の取り消しの扱いを守る
 - `onAttached`・`onDetached` は、メインスレッドで、デバイスの表の書き込みのロックの中で呼ばれる。ブロックしたり重い処理をしたりしない
 
+### 一覧と表を返す
+
+値（`DeviceValue`）は、配列（`DeviceValue.of(List)`）と表（`DeviceTable`）を持てる。在庫のような一覧は 1 回の呼び出しで返す。1 件ずつのメソッドに分けると、
+メインスレッドの呼び出しが件数の分だけ要り、途中で中身が変わって食い違う。
+
+```java
+.mainThread("list-items", (ctx, args) -> {
+    List<DeviceValue> slots = new ArrayList<>();
+    for (int i = 0; i < inventory.getSlots(); i++) {
+        ItemStack stack = inventory.getStackInSlot(i);
+        if (stack.isEmpty()) continue;
+        slots.add(DeviceValue.of(DeviceTable.builder()
+            .put("slot", DeviceValue.of(i + 1))
+            .put("name", DeviceValue.of(BuiltInRegistries.ITEM.getKey(stack.getItem()).toString()))
+            .put("count", DeviceValue.of(stack.getCount()))
+            .build()));
+    }
+    return new DeviceValue[] {DeviceValue.of(slots)};
+})
+```
+
+- **項目の多い結果は、最初から表で返す。** 後から項目を足すときは、表のキーを足すだけにする（順番・意味・型は変えない）。受け手は知らないキーを無視する約束
+- **1 回の上限**（引数と結果のそれぞれ。仮の値）: 1,024 個、入れ子 8 段、文字列とバイト列の合計 64 KiB。配列・表そのものと、表のキーも 1 個に数える。
+  上の例の表（`slot`・`name`・`count`）は 1 件 7 個（表 1・キー 3・値 3）なので、54 スロットなら一覧の配列を入れて 379 個、1 回に返せるのは 146 件まで。結果が超えると、呼ぶ側には `failed` が届く
+- **上限を超えうる一覧はページに分ける。** 始める位置を引数で受け、続きの位置を結果に足す（例: `list-items(from)` が `[一覧, 次の位置]` を返し、終わりなら次の位置を返さない）
+- 一覧の中に `DeviceValue.none()` を入れない（Lua では穴になり、`#` が決まらない）。表では、値がないキーを省く。受け手には「値が `none`」と「キーがない」は同じに見える
+- キーが整数の 1〜n の表は、n 個の配列と同じ値。引数で表を受けるときは `args.getTable(i)` を使う（配列も受ける）。配列だけを受けるなら `args.getList(i)`
+- `DeviceTable` のキーは文字列か整数。整数の `1` と文字列の `"1"` は別のキー。対になっていないサロゲートを含むキーは `?` にそろう
+- イベント（`DeviceContext.postEvent`）の値にも配列と表を載せられる。上限は 32 個・4 KiB と小さいので、大きな中身は載せず、イベントで知らせてメソッドで取らせる
+
 ## 2. 能力を登録する
 
 MOD のイベントバスの `RegisterCapabilitiesEvent` で登録する。KiBi Computers が入っていないときに `KibiCapabilities` を読むと

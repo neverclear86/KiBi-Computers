@@ -10,29 +10,29 @@ import pro.ikili.kibicomputers.core.device.CallError
 import pro.ikili.kibicomputers.core.device.CallResult
 import pro.ikili.kibicomputers.core.device.DeviceInfo
 import pro.ikili.kibicomputers.core.device.DeviceLimits
+import pro.ikili.kibicomputers.core.device.DeviceValueCodec
 import pro.ikili.kibicomputers.core.device.MethodInfo
 import pro.ikili.kibicomputers.core.kernel.event.EventBatch
-import pro.ikili.kibicomputers.core.kernel.event.EventValue
 import pro.ikili.kibicomputers.core.kernel.event.KernelEvent
 import pro.ikili.kibicomputers.core.kernel.fd.PipeFds
 import pro.ikili.kibicomputers.core.kernel.process.ExitReason
 import pro.ikili.kibicomputers.core.kernel.process.ExitStatus
 import pro.ikili.kibicomputers.core.kernel.process.KillSignal
 import pro.ikili.kibicomputers.core.kernel.process.ProcessArgs
-import pro.ikili.kibicomputers.core.wasi.kibi.KibiErrors
-import pro.ikili.kibicomputers.core.wasi.kibi.KibiFs
-import pro.ikili.kibicomputers.core.wasi.kibi.KibiProcess
-import pro.ikili.kibicomputers.core.kernel.vfs.FsUsage
 import pro.ikili.kibicomputers.core.kernel.tty.TtySize
 import pro.ikili.kibicomputers.core.kernel.tty.TtySizeInfo
 import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
+import pro.ikili.kibicomputers.core.kernel.vfs.FsUsage
 import pro.ikili.kibicomputers.core.runtime.FakeMemory
 import pro.ikili.kibicomputers.core.runtime.HostFuel
 import pro.ikili.kibicomputers.core.runtime.HostWork
 import pro.ikili.kibicomputers.core.runtime.WasmMemory
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
+import pro.ikili.kibicomputers.core.wasi.kibi.KibiErrors
+import pro.ikili.kibicomputers.core.wasi.kibi.KibiFs
+import pro.ikili.kibicomputers.core.wasi.kibi.KibiProcess
 
 /** p1 向けの Canonical ABI の lift・lower（[P1Canonical]。#73）の配置と検査 */
 class P1CanonicalTest {
@@ -260,11 +260,11 @@ class P1CanonicalTest {
         val m = FakeMemory(1)
         val r = BumpRealloc()
         val values = listOf(
-            EventValue.Integer(-2),
-            EventValue.Float(1.5),
-            EventValue.Boolean(true),
-            EventValue.Text("h\uD800"),
-            EventValue.Bytes(byteArrayOf(1, 2, 3)),
+            DeviceValue.of(-2),
+            DeviceValue.of(1.5),
+            DeviceValue.of(true),
+            DeviceValue.of("h\uD800"),
+            DeviceValue.of(byteArrayOf(1, 2, 3)),
         )
         val batch = EventBatch(listOf(KernelEvent("key", "kb", values), KernelEvent("t")), dropped = 5)
         P1Canonical.lowerBatchResult(m, r, 0x100, batch, 0)
@@ -275,7 +275,7 @@ class P1CanonicalTest {
         assertEquals(5L, m.readI64(0x110))
         // 呼び出しの順: 配列 → 1つ目（kind, source, values, text, bytes）→ 2つ目（kind, source, values）
         assertEquals(
-            listOf(4 to 48, 1 to 3, 1 to 2, 8 to 80, 1 to 4, 1 to 3, 1 to 1, 1 to 0, 8 to 0),
+            listOf(4 to 48, 1 to 3, 1 to 2, 8 to 80, 1 to 2, 1 to 3, 1 to 1, 1 to 0, 8 to 0),
             r.calls,
         )
         assertEquals(0, list % 4)
@@ -286,16 +286,16 @@ class P1CanonicalTest {
         val vals = m.readI32(list + 16)
         assertEquals(5, m.readI32(list + 20))
         assertEquals(0, vals % 8)
-        assertEquals(P1Canonical.VALUE_INTEGER, m.readU8(vals))
+        assertEquals(DeviceValueCodec.INTEGER, m.readU8(vals))
         assertEquals(-2L, m.readI64(vals + 8))
-        assertEquals(P1Canonical.VALUE_FLOAT, m.readU8(vals + 16))
+        assertEquals(DeviceValueCodec.FLOAT, m.readU8(vals + 16))
         assertEquals(1.5, java.lang.Double.longBitsToDouble(m.readI64(vals + 24)))
-        assertEquals(P1Canonical.VALUE_BOOLEAN, m.readU8(vals + 32))
+        assertEquals(DeviceValueCodec.BOOLEAN, m.readU8(vals + 32))
         assertEquals(1, m.readU8(vals + 40))
-        assertEquals(P1Canonical.VALUE_TEXT, m.readU8(vals + 48))
-        // 対になっていないサロゲートは U+FFFD
-        assertArrayEquals(byteArrayOf('h'.code.toByte(), 0xef.toByte(), 0xbf.toByte(), 0xbd.toByte()), str(vals + 56))
-        assertEquals(P1Canonical.VALUE_BYTES, m.readU8(vals + 64))
+        assertEquals(DeviceValueCodec.TEXT, m.readU8(vals + 48))
+        // 値の中の対になっていないサロゲートは ?（数えるバイト数と同じ 1 バイト。#1293）
+        assertArrayEquals("h?".toByteArray(), str(vals + 56))
+        assertEquals(DeviceValueCodec.BYTES, m.readU8(vals + 64))
         assertArrayEquals(byteArrayOf(1, 2, 3), str(vals + 72))
 
         val second = list + 24
@@ -315,7 +315,7 @@ class P1CanonicalTest {
 
     @Test
     fun `cabi_reallocが範囲の外やalignの違う場所を返したらトラップ`() {
-        val batch = EventBatch(listOf(KernelEvent("a", "", listOf(EventValue.Integer(1)))), 0)
+        val batch = EventBatch(listOf(KernelEvent("a", "", listOf(DeviceValue.of(1)))), 0)
         assertEquals(
             WasmTrapKind.MEMORY_OUT_OF_BOUNDS,
             assertThrows<WasmTrapException> { P1Canonical.lowerBatchResult(FakeMemory(1), BumpRealloc(outside = true), 0x100, batch, 0) }.kind,
@@ -527,8 +527,8 @@ class P1CanonicalTest {
         assertEquals(3 * HostFuel.LIST_ELEMENT, work.take())
         // value は text 17 バイトと bytes 16 バイト
         for ((i, len) in listOf(17, 16).withIndex()) {
-            val at = 0x500 + i * P1Canonical.DEVICE_VALUE_SIZE
-            m.writeU8(at, if (i == 0) P1Canonical.DEVICE_VALUE_TEXT else P1Canonical.DEVICE_VALUE_BYTES)
+            val at = 0x500 + i * P1Canonical.VALUE_SIZE
+            m.writeU8(at, if (i == 0) DeviceValueCodec.TEXT else DeviceValueCodec.BYTES)
             m.writeI32(at + 8, 0x100)
             m.writeI32(at + 12, len)
         }
@@ -788,7 +788,7 @@ class P1CanonicalTest {
         assertEquals(7, m.readI32(0x108))
         m.zeros(0x10c, 4)
         assertEquals(0, listPtr % 8)
-        fun at(i: Int) = listPtr + i * P1Canonical.DEVICE_VALUE_SIZE
+        fun at(i: Int) = listPtr + i * P1Canonical.VALUE_SIZE
         // none: 全部 0
         m.zeros(at(0), 16)
         // integer
@@ -1068,8 +1068,8 @@ class P1CanonicalTest {
         val m = CountingMemory()
         // 配列が線形メモリの外
         assertErrno(Errno.FAULT) { P1Canonical.liftDeviceValues(HostWork(), m, WasmMemory.PAGE_SIZE - 16, 2) }
-        // 判別子が 0..5 の外
-        m.writeU8(0x200, 6)
+        // 判別子が 0..7 の外
+        m.writeU8(0x200, 8)
         assertErrno(Errno.INVAL) { P1Canonical.liftDeviceValues(HostWork(), m, 0x200, 1) }
         m.writeU8(0x200, 0xff)
         assertErrno(Errno.INVAL) { P1Canonical.liftDeviceValues(HostWork(), m, 0x200, 1) }

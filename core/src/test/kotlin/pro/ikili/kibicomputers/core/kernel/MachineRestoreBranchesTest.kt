@@ -1,9 +1,5 @@
 package pro.ikili.kibicomputers.core.kernel
 
-import org.junit.jupiter.api.Timeout
-import pro.ikili.kibicomputers.core.kernel.event.EventValue
-import pro.ikili.kibicomputers.core.kernel.event.EventQueue
-import pro.ikili.kibicomputers.core.kernel.event.EventFilter
 import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -11,11 +7,15 @@ import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.fail
 import org.junit.jupiter.api.io.TempDir
+import pro.ikili.kibicomputers.api.device.DeviceValue
 import pro.ikili.kibicomputers.core.kernel.boot.BootVolume
 import pro.ikili.kibicomputers.core.kernel.boot.BootVolumeOpener
+import pro.ikili.kibicomputers.core.kernel.event.EventFilter
+import pro.ikili.kibicomputers.core.kernel.event.EventQueue
 import pro.ikili.kibicomputers.core.kernel.fd.FdTable
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSource
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSpec
@@ -47,8 +47,8 @@ import pro.ikili.kibicomputers.core.persist.MachineOwner
 import pro.ikili.kibicomputers.core.persist.MachineSaveStore
 import pro.ikili.kibicomputers.core.persist.MachineSnapshot
 import pro.ikili.kibicomputers.core.persist.MachineSnapshotSource
-import pro.ikili.kibicomputers.core.persist.QuiesceHandle
 import pro.ikili.kibicomputers.core.persist.ModuleStore
+import pro.ikili.kibicomputers.core.persist.QuiesceHandle
 import pro.ikili.kibicomputers.core.persist.RestoreListener
 import pro.ikili.kibicomputers.core.persist.RestoreOutcome
 import pro.ikili.kibicomputers.core.persist.RestoreRequest
@@ -61,8 +61,9 @@ import pro.ikili.kibicomputers.core.persist.snapshot.KernelSectionCodec
 import pro.ikili.kibicomputers.core.persist.snapshot.P1SectionCodec
 import pro.ikili.kibicomputers.core.persist.snapshot.SnapshotReader
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
-import pro.ikili.kibicomputers.core.wasi.p2.P2Testing
 import pro.ikili.kibicomputers.core.runtime.validation.ModuleLimits
+import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
+import pro.ikili.kibicomputers.core.wasi.p2.P2Testing
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
@@ -72,7 +73,6 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
-import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
  * 復元（#85、ADR 0085）の主な分岐（#578、#590）: 差分の世代から戻す、RUNNABLE のプロセス（燃料待ち・イベントで起きたが燃料がない・
@@ -1218,7 +1218,7 @@ class MachineRestoreBranchesTest {
             // 根は開けるが、2つ目のディスク data は開けない（抜かれた）
             val root = CountingDisk()
             h.scheduler.hooks.bootVolumes = BootVolumeOpener { id -> if (id == "root") BootVolume(root, readOnly = false) else null }
-            val events = CopyOnWriteArrayList<Pair<String, List<EventValue>>>()
+            val events = CopyOnWriteArrayList<Pair<String, List<DeviceValue>>>()
             var queue: EventQueue? = null
             h.scheduler.hooks.duringRestoreInstall = { m ->
                 m.kernel.events.ensureCapacity(m.kernel.objects)
@@ -1232,7 +1232,7 @@ class MachineRestoreBranchesTest {
             h.scheduler.hooks.duringRestoreInstall = null
             assertEquals(listOf(RestoreOutcome.RESTORED to null), finished.outcomes.toList())
             m.lock.withLockValue { queue!!.pendingEvents().filter { it.type.startsWith("disk-") }.forEach { events += it.type to it.values } }
-            assertEquals(listOf("disk-removed" to listOf<EventValue>(EventValue.Text("data"), EventValue.Text("/data"))), events.toList())
+            assertEquals(listOf("disk-removed" to listOf<DeviceValue>(DeviceValue.of("data"), DeviceValue.of("/data"))), events.toList())
             assertEquals(null, m.lock.withLockValue { m.kernel.mounts.at(VfsPath.parse("/data")) })
             assertEquals("disk:root", m.lock.withLockValue { m.kernel.mounts.at(VfsPath.ROOT)?.source })
             assertEquals(0, m.diskClaimCount, "予約は残らない")
@@ -1300,7 +1300,7 @@ class MachineRestoreBranchesTest {
 
         fun diskEvents(m: Machine): List<Triple<String, String, String>> = m.lock.withLockValue {
             queue!!.pendingEvents().filter { it.type.startsWith("disk-") }.map {
-                Triple(it.type, (it.values[0] as EventValue.Text).value, (it.values[1] as EventValue.Text).value)
+                Triple(it.type, it.values[0].asText(), it.values[1].asText())
             }
         }
     }

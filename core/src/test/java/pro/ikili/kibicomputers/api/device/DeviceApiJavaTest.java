@@ -28,6 +28,14 @@ class DeviceApiJavaTest {
             .direct("fail", (ctx, args) -> {
                 throw new DeviceException("overheated");
             })
+            // 配列と表の引数の受け取り方（#1293）。取り出しの振る舞いは DeviceValueTest が確かめる
+            .direct("load-rods", (ctx, args) -> {
+                List<DeviceValue> slots = args.getList(0);
+                DeviceTable options = args.getTable(1);
+                long total = options.get("extra").getType() == DeviceValue.Type.INTEGER ? options.get("extra").asLong() : 0;
+                for (DeviceValue slot : slots) total += slot.asTable().get("count").asLong();
+                return new DeviceValue[] {DeviceValue.of(total)};
+            })
             .build();
 
         @Override
@@ -65,7 +73,7 @@ class DeviceApiJavaTest {
     void deviceCanBeWrittenInJava() {
         Reactor reactor = new Reactor();
         assertEquals("mymod:reactor", reactor.getKind());
-        assertEquals(List.of("get-heat", "add", "fail"), reactor.getMethods().getNames());
+        assertEquals(List.of("get-heat", "add", "fail", "load-rods"), reactor.getMethods().getNames());
         // 既定のメソッドは書かなくても呼べる
         DeviceContext context = new DeviceContext() {
             @Override
@@ -110,6 +118,46 @@ class DeviceApiJavaTest {
         assertThrows(IllegalArgumentException.class, () -> builder.direct("ok", handler));
         assertThrows(IllegalArgumentException.class, () -> builder.mainThread("Bad", handler));
         assertNotNull(builder.build());
+    }
+
+    /** 配列と表の値の作り方・読み方（#1293）。引数で受け取る書き方は Reactor の load-rods */
+    @Test
+    void listsAndTablesFromJava() {
+        DeviceTable slot = DeviceTable.builder()
+            .put("name", DeviceValue.of("minecraft:stone"))
+            .put("count", DeviceValue.of(64))
+            .build();
+        DeviceValue[] result = new DeviceValue[] {DeviceValue.of(List.of(DeviceValue.of(slot)))};
+        assertEquals(DeviceValue.Type.ARRAY, result[0].getType());
+        DeviceTable read = result[0].asList().get(0).asTable();
+        assertEquals(2, read.size());
+        assertEquals("minecraft:stone", read.get("name").asText());
+        assertEquals(64, read.get("count").asLong());
+        assertEquals(slot, read);
+        assertEquals(DeviceValue.none(), read.get("damage"));
+
+        // int・long・Long のどれで書いても、同じ整数のキーになる
+        Long boxed = 3L;
+        DeviceTable sparse = DeviceTable.builder().put(1, DeviceValue.of("a")).put(boxed, DeviceValue.of("c")).build();
+        assertEquals("a", sparse.get(1).asText());
+        assertEquals("a", sparse.get(1L).asText());
+        assertEquals("c", sparse.get(3).asText());
+        assertEquals("c", sparse.get(boxed).asText());
+        assertEquals(DeviceValue.none(), sparse.get("1"));
+        long sum = 0;
+        for (DeviceValue key : sparse.keys()) {
+            if (key.getType() == DeviceValue.Type.INTEGER) sum += key.asLong();
+        }
+        assertEquals(4, sum);
+
+        // 対になっていないサロゲートのキーは "?" と同じ
+        DeviceTable replaced = DeviceTable.builder().put("\uD800", DeviceValue.of(1)).put("?", DeviceValue.of(2)).build();
+        assertEquals(1, replaced.size());
+        assertEquals(2, replaced.get("\uDC00").asLong());
+
+        assertThrows(UnsupportedOperationException.class, () -> result[0].asList().clear());
+        assertThrows(NullPointerException.class, () -> DeviceValue.of(java.util.Arrays.asList(DeviceValue.of(1), null)));
+        assertThrows(NullPointerException.class, () -> DeviceTable.builder().put("a", null));
     }
 
     @Test

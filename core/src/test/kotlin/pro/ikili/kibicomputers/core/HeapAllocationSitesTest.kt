@@ -397,14 +397,22 @@ class HeapAllocationSitesTest {
                 """,
             )
             site(
+                "C: 復元 1 件の値の並び。数の上限（MAX_VALUES）と、ファイルに残っているバイト数を確かめてから作る（#1293）",
+                """
+                persist/snapshot/KernelObjectCodec.kt: DeviceValue.arrayUnsafe(Array(input.count(maxValues - total, 1)) { read(depth + 1) })
+                persist/snapshot/KernelObjectCodec.kt: val keys = Array(n) { DeviceValue.none() }
+                """,
+            )
+            site(
                 "C: 1 回の呼び出しの list。要素の数の上限（maxCount・MAX_VALUES）を確かめてから作る",
                 """
                 wasi/p1/P1Canonical.kt: val out = ArrayList<String>(count.toInt())
                 wasi/p1/P1Canonical.kt: val out = ArrayList<String>(count.toInt())
                 wasi/p1/P1Canonical.kt: val out = ArrayList<Pair<String, String>>(count.toInt())
                 wasi/p1/P1Canonical.kt: val out = ArrayList<KibiProcess.FdAssign>(count.toInt())
-                wasi/p1/P1Canonical.kt: val out = ArrayList<DeviceValue>(n)
-                wasi/p2/KibiP2Device.kt: val out = ArrayList<DeviceValue>(items.size)
+                device/DeviceValueCodec.kt: ARRAY -> DeviceValue.arrayUnsafe(Array(source.count(i).toInt()) { read() })
+                device/DeviceValueCodec.kt: val keys = Array(n) { DeviceValue.none() }
+                device/DeviceValueCodec.kt: val out = ArrayList<DeviceValue>(values.size)
                 """,
             )
             site(

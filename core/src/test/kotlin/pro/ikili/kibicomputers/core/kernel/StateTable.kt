@@ -109,6 +109,7 @@ internal class SavedStateRules(
                 "AsyncStack.refCount" to "GC の参照を持つ間のプロセスは、写しの中で殺す（#1059）",
                 "MountTable.foldingIds" to "ファイルシステムをつなぐときに決め直す（#606、ADR 0051）",
                 "MountTable.folds" to "ファイルシステムをつなぐときに作り直す（#606、ADR 0051）",
+                "DeviceValue\$ContainerValue.hash" to "初めて求めたときに覚えるハッシュ。中身から求め直せる（#1293）",
                 "OpenFile.retained" to "実行時だけの印（#52、ADR 0082）",
                 "Tty.pending" to "入りきらなかった入力の待ちの列。実行時だけ（#609）",
                 "Tty.pendingChunks" to "入りきらなかった入力の待ちの列。実行時だけ（#609）",

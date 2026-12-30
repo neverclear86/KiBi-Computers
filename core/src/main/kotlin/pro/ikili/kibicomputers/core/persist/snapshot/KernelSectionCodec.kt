@@ -76,7 +76,7 @@ internal class DecodedKernelState(
 )
 
 /**
- * `KERNEL` 節（版 1）の中身（#82、ADR 0082）。並びの順に、先頭（燃料・コンソール・init・時計）→ プロセス表 → オブジェクト表 →
+ * `KERNEL` 節（版は `SnapshotSection.KERNEL_VERSION`）の中身（#82、ADR 0082）。並びの順に、先頭（燃料・コンソール・init・時計）→ プロセス表 → オブジェクト表 →
  * イベントの索引 → マウントの表。数値はビッグエンディアン、文字列は u32 のバイト数 + UTF-8。
  */
 internal object KernelSectionCodec {

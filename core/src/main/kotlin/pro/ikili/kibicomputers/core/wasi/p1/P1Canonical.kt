@@ -5,9 +5,9 @@ import pro.ikili.kibicomputers.core.device.CallError
 import pro.ikili.kibicomputers.core.device.CallResult
 import pro.ikili.kibicomputers.core.device.DeviceInfo
 import pro.ikili.kibicomputers.core.device.DeviceLimits
+import pro.ikili.kibicomputers.core.device.DeviceValueCodec
 import pro.ikili.kibicomputers.core.device.MethodInfo
 import pro.ikili.kibicomputers.core.kernel.event.EventBatch
-import pro.ikili.kibicomputers.core.kernel.event.EventValue
 import pro.ikili.kibicomputers.core.kernel.fd.PipeFds
 import pro.ikili.kibicomputers.core.kernel.process.ExitStatus
 import pro.ikili.kibicomputers.core.kernel.process.ProcessArgs
@@ -43,7 +43,8 @@ import java.nio.charset.CodingErrorAction
  * - `result<size, error-code>`: `{ tag: u8 @0, ok: { columns: u32 @8, rows: u32 @12, generation: u64 @16 } | err: u8 @8 }`（24 / 8。#427）
  * - `result<event-batch, error-code>`: `{ tag: u8 @0, ok: { events.ptr @8, events.len @12, dropped: u64 @16 } | err: u8 @8 }`（24 / 8）
  * - `event`: `{ kind @0, source @8, values @16 }`（24 / 4）
- * - `event-value`: `{ tag: u8 @0, payload @8 }`（s64・f64 は 8 バイト、bool は u8、text・bytes は (ptr, len)。16 / 8）
+ * - `value`（イベントとデバイスの値。#1293）: `{ tag: u8 @0, payload @8 }`（s64・f64 は 8 バイト、bool は u8、text・bytes は (ptr, len)、
+ *   array・table の見出しは u32。16 / 8。判別子は [DeviceValueCodec]）
  * - `tuple<string, string>`（`kibi:process` の env の要素）: `{ name.ptr @0, name.len @4, value.ptr @8, value.len @12 }`（16 / 4。#74）
  * - `fd-assign`: `{ fd: u32 @0, source.tag: u8 @4, source.parent: u32 @8 }`（12 / 4。#74）
  * - `result<option<exit-status>, error-code>`: `{ tag @0, ok: { opt_tag @4, status_tag @8, exited: u32 @12 | killed: { sig_is_some @12, sig @13 } }
@@ -56,8 +57,7 @@ import java.nio.charset.CodingErrorAction
  *   `fs-usage` は `{ total @0, used @8, available @16, total-entries.tag @24, total-entries.some @28, used-entries @32 }`（40 / 8）
  * - `list<disk-info>` の結果（`list-disks`）: `{ ptr @0, len @4 }`（8 / 4）。`disk-info` は
  *   `{ source @0/@4, capacity-bytes @8, max-entries @16, mount-point.tag @20, mount-point.ptr @24, mount-point.len @28 }`（32 / 8。#453）
- * - `kibi:device`（#77、ADR 0077）の `value`: `{ tag: u8 @0, payload @8 }`（16 / 8。判別子は none=0・integer=1・float=2・boolean=3・text=4・bytes=5 で、
- *   `event-value` とは番号が違う。ADR 0065）。`call-error`: `{ tag: u8 @0, payload @4 }`（12 / 4。`kernel` は error-code の u8、
+ * - `kibi:device`（#77、ADR 0077）の `call-error`: `{ tag: u8 @0, payload @4 }`（12 / 4。`kernel` は error-code の u8、
  *   `bad-arguments`・`failed` は string）。`result<list<value>, call-error>`・`result<device, call-error>`・`result<pending-call, call-error>`:
  *   `{ tag @0, payload @4 }`（16 / 4）。`option<result<list<value>, call-error>>`: `{ tag @0, result @4 }`（20 / 4）。
  *   `device-info`: `{ address @0/@4, kind @8/@12 }`（16 / 4）。`method-info`: `{ name @0/@4, main-thread: u8 @8 }`（12 / 4）
@@ -110,7 +110,7 @@ internal object P1Canonical {
     const val EVENT_SIZE: Int = 24
     const val EVENT_ALIGN: Int = 4
 
-    /** `event-value` の大きさ・align */
+    /** `value`（イベントとデバイスの値）の大きさ・align */
     const val VALUE_SIZE: Int = 16
     const val VALUE_ALIGN: Int = 8
 
@@ -149,25 +149,6 @@ internal object P1Canonical {
 
     /** `fd-assign` の大きさ */
     const val FD_ASSIGN_SIZE: Int = 12
-
-    /** `event-value` の判別子 */
-    const val VALUE_INTEGER: Int = 0
-    const val VALUE_FLOAT: Int = 1
-    const val VALUE_BOOLEAN: Int = 2
-    const val VALUE_TEXT: Int = 3
-    const val VALUE_BYTES: Int = 4
-
-    /** `kibi:device/types` の `value` の判別子（`event-value` の [VALUE_INTEGER] などとは番号が違う。ADR 0065） */
-    const val DEVICE_VALUE_NONE: Int = 0
-    const val DEVICE_VALUE_INTEGER: Int = 1
-    const val DEVICE_VALUE_FLOAT: Int = 2
-    const val DEVICE_VALUE_BOOLEAN: Int = 3
-    const val DEVICE_VALUE_TEXT: Int = 4
-    const val DEVICE_VALUE_BYTES: Int = 5
-
-    /** `kibi:device/types` の `value` の大きさ・align */
-    const val DEVICE_VALUE_SIZE: Int = 16
-    const val DEVICE_VALUE_ALIGN: Int = 8
 
     /** `kibi:device/types` の `call-error` の判別子 */
     const val CALL_ERROR_KERNEL: Int = 0
@@ -574,56 +555,54 @@ internal object P1Canonical {
 
     /**
      * `kibi:device` の引数の `list<value>` を読む。確かめる順は: [ptr] の align 8（違えば長さ 0 でもトラップ。#430）→ [len] が
-     * [DeviceLimits.MAX_VALUES] を超えたら要素を読まずに `TOOBIG` → 配列の範囲（外なら `FAULT`）→ 各要素の判別子（0..5 の外なら `INVAL`）と
-     * text・bytes の長さの合計（[DeviceLimits.MAX_PAYLOAD_BYTES] を超えたら中身を読まずに `TOOBIG`）→ 各要素の中身（範囲外なら `FAULT`、
-     * text が正しい UTF-8 でなければ `INVAL`）。`boolean` は 0 でなければ true（Canonical ABI の lift と同じ）。
-     * 上限の値と返すコードは `DeviceDispatcher.start` と同じ。ホストが読むのは最大で 32 × 16 + 64 KiB バイト
+     * [DeviceLimits.MAX_VALUES] を超えたら要素を読まずに `TOOBIG` → 配列の範囲（外なら `FAULT`）→ [DeviceValueCodec.lift] の順
+     * （中身は、範囲外なら `FAULT`、text が正しい UTF-8 でなければ `INVAL`）。`boolean` は 0 でなければ true（Canonical ABI の lift と同じ）。
+     * 上限の値と返すコードは `DeviceDispatcher.start` と同じ。ホストが読むのは最大で 1,024 × 16 + 64 KiB バイト
      */
     @Throws(FsException::class)
     fun liftDeviceValues(work: HostWork, memory: WasmMemory, ptr: Int, len: Int): List<DeviceValue> {
-        checkListAlign(ptr, DEVICE_VALUE_ALIGN)
+        checkListAlign(ptr, VALUE_ALIGN)
         val count = u32(len)
         if (count > DeviceLimits.MAX_VALUES) fsError(Errno.TOOBIG, "引数は ${DeviceLimits.MAX_VALUES} 個まで（$count）")
         work.add(count * HostFuel.LIST_ELEMENT)
-        if (!P1.inBounds(memory, ptr, count * DEVICE_VALUE_SIZE)) fsError(Errno.FAULT, "list の範囲が線形メモリの外")
-        val n = count.toInt()
-        var payload = 0L
-        for (i in 0 until n) {
-            val at = ptr + i * DEVICE_VALUE_SIZE
-            when (val tag = memory.readU8(at)) {
-                DEVICE_VALUE_TEXT, DEVICE_VALUE_BYTES -> payload += u32(memory.readI32(at + 12))
-                DEVICE_VALUE_NONE, DEVICE_VALUE_INTEGER, DEVICE_VALUE_FLOAT, DEVICE_VALUE_BOOLEAN -> {}
-                else -> fsError(Errno.INVAL, "value の判別子が不正（$tag）")
-            }
-        }
-        if (payload > DeviceLimits.MAX_PAYLOAD_BYTES) {
-            fsError(Errno.TOOBIG, "text・bytes の合計は ${DeviceLimits.MAX_PAYLOAD_BYTES} バイトまで（$payload）")
-        }
-        work.add(HostFuel.bytes(payload))
-        val out = ArrayList<DeviceValue>(n)
-        for (i in 0 until n) {
-            val at = ptr + i * DEVICE_VALUE_SIZE
-            val tag = memory.readU8(at)
-            out += when (tag) {
-                DEVICE_VALUE_NONE -> DeviceValue.none()
-                DEVICE_VALUE_INTEGER -> DeviceValue.of(memory.readI64(at + 8))
-                DEVICE_VALUE_FLOAT -> DeviceValue.of(java.lang.Double.longBitsToDouble(memory.readI64(at + 8)))
-                DEVICE_VALUE_BOOLEAN -> DeviceValue.of(memory.readU8(at + 8) != 0)
+        if (!P1.inBounds(memory, ptr, count * VALUE_SIZE)) fsError(Errno.FAULT, "list の範囲が線形メモリの外")
+        return DeviceValueCodec.lift(MemoryValues(work, memory, ptr, count.toInt()))
+    }
+
+    /** 線形メモリの [ptr] に並んだ [size] 個の `value`（範囲は確かめてある） */
+    private class MemoryValues(private val work: HostWork, private val memory: WasmMemory, private val ptr: Int, override val size: Int) : DeviceValueCodec.Source {
+        private fun at(index: Int): Int = ptr + index * VALUE_SIZE
+
+        override fun tag(index: Int): Int = memory.readU8(at(index))
+
+        override fun count(index: Int): Long = u32(memory.readI32(at(index) + 8))
+
+        override fun length(index: Int): Long = u32(memory.readI32(at(index) + 12))
+
+        override fun onPayload(bytes: Long) = work.add(HostFuel.bytes(bytes))
+
+        override fun read(index: Int): DeviceValue {
+            val at = at(index)
+            return when (val tag = tag(index)) {
+                DeviceValueCodec.NONE -> DeviceValue.none()
+                DeviceValueCodec.INTEGER -> DeviceValue.of(memory.readI64(at + 8))
+                DeviceValueCodec.FLOAT -> DeviceValue.of(java.lang.Double.longBitsToDouble(memory.readI64(at + 8)))
+                DeviceValueCodec.BOOLEAN -> DeviceValue.of(memory.readU8(at + 8) != 0)
                 else -> {
                     val p = memory.readI32(at + 8)
-                    val l = u32(memory.readI32(at + 12))
+                    val l = length(index)
                     if (!P1.inBounds(memory, p, l)) fsError(Errno.FAULT, "value の中身が線形メモリの外")
                     val bytes = memory.read(p, l.toInt())
-                    if (tag == DEVICE_VALUE_TEXT) DeviceValue.of(decodeUtf8(bytes)) else DeviceValue.of(bytes)
+                    if (tag == DeviceValueCodec.TEXT) DeviceValue.of(decodeUtf8(bytes)) else DeviceValue.of(bytes)
                 }
             }
         }
-        return out
     }
 
     /**
      * `result<list<value>, call-error>`（`invoke`）を [retPtr] に書く。ok なら、場所を Canonical ABI の lower の順に [realloc] で取る:
-     * 外側の配列（align 8、16 × 個数）→ 各要素の text・bytes の中身（align 1）を前から。0 個でも呼ぶ。
+     * 外側の配列（align 8、16 × 個数。配列・表の見出しと中身は平らに並べる。[DeviceValueCodec.flatten]）→ 各要素の text・bytes の中身
+     * （align 1）を前から。0 個でも呼ぶ。
      * err の `bad-arguments`・`failed` は、その文字列の場所を取る。使わない所と詰め物は 0
      */
     fun lowerCallResult(memory: WasmMemory, realloc: Realloc, retPtr: Int, result: CallResult) {
@@ -657,11 +636,9 @@ internal object P1Canonical {
     private fun writeCallResult(memory: WasmMemory, realloc: Realloc, at: Int, result: CallResult) {
         when (result) {
             is CallResult.Values -> {
-                val values = result.values
-                val listPtr = alloc(memory, realloc, DEVICE_VALUE_ALIGN, allocSize(values.size, DEVICE_VALUE_SIZE))
-                for ((i, v) in values.withIndex()) writeDeviceValue(memory, realloc, listPtr + i * DEVICE_VALUE_SIZE, v)
+                val (listPtr, count) = lowerValues(memory, realloc, result.values)
                 memory.writeI32(at + 4, listPtr)
-                memory.writeI32(at + 8, values.size)
+                memory.writeI32(at + 8, count)
             }
             is CallResult.Error -> {
                 memory.writeU8(at, 1)
@@ -691,34 +668,50 @@ internal object P1Canonical {
         memory.writeI32(at + 8, l)
     }
 
-    /** `value` を [at] に書く（詰め物も 0 にする） */
-    private fun writeDeviceValue(memory: WasmMemory, realloc: Realloc, at: Int, v: DeviceValue) {
-        memory.write(at, ByteArray(DEVICE_VALUE_SIZE))
+    /** [values] を `list<value>`（平らな並び）として書き、(ptr, len) を返す。場所は、並び → 各要素の中身の順に取る */
+    private fun lowerValues(memory: WasmMemory, realloc: Realloc, values: List<DeviceValue>): Pair<Int, Int> {
+        val flat = DeviceValueCodec.flatten(values)
+        val listPtr = alloc(memory, realloc, VALUE_ALIGN, allocSize(flat.size, VALUE_SIZE))
+        for ((i, v) in flat.withIndex()) writeValue(memory, realloc, listPtr + i * VALUE_SIZE, v)
+        return listPtr to flat.size
+    }
+
+    /** `value` を [at] に書く。配列・表は見出しだけ。判別子の後ろの詰め物も 0 にする（ゲストが読まない所でも、前の中身を残さない） */
+    private fun writeValue(memory: WasmMemory, realloc: Realloc, at: Int, v: DeviceValue) {
+        memory.write(at, ByteArray(VALUE_SIZE))
         when (v.type) {
-            DeviceValue.Type.NONE -> memory.writeU8(at, DEVICE_VALUE_NONE)
+            DeviceValue.Type.NONE -> memory.writeU8(at, DeviceValueCodec.NONE)
             DeviceValue.Type.INTEGER -> {
-                memory.writeU8(at, DEVICE_VALUE_INTEGER)
+                memory.writeU8(at, DeviceValueCodec.INTEGER)
                 memory.writeI64(at + 8, v.asLong())
             }
             DeviceValue.Type.FLOAT -> {
-                memory.writeU8(at, DEVICE_VALUE_FLOAT)
+                memory.writeU8(at, DeviceValueCodec.FLOAT)
                 memory.writeI64(at + 8, java.lang.Double.doubleToRawLongBits(v.asDouble()))
             }
             DeviceValue.Type.BOOLEAN -> {
-                memory.writeU8(at, DEVICE_VALUE_BOOLEAN)
+                memory.writeU8(at, DeviceValueCodec.BOOLEAN)
                 memory.writeU8(at + 8, if (v.asBoolean()) 1 else 0)
             }
             DeviceValue.Type.TEXT -> {
                 val (p, l) = lowerBytes(memory, realloc, utf8(v.asText()))
-                memory.writeU8(at, DEVICE_VALUE_TEXT)
+                memory.writeU8(at, DeviceValueCodec.TEXT)
                 memory.writeI32(at + 8, p)
                 memory.writeI32(at + 12, l)
             }
             DeviceValue.Type.BYTES -> {
                 val (p, l) = lowerBytes(memory, realloc, v.bytesUnsafe())
-                memory.writeU8(at, DEVICE_VALUE_BYTES)
+                memory.writeU8(at, DeviceValueCodec.BYTES)
                 memory.writeI32(at + 8, p)
                 memory.writeI32(at + 12, l)
+            }
+            DeviceValue.Type.ARRAY -> {
+                memory.writeU8(at, DeviceValueCodec.ARRAY)
+                memory.writeI32(at + 8, v.childCount())
+            }
+            DeviceValue.Type.TABLE -> {
+                memory.writeU8(at, DeviceValueCodec.TABLE)
+                memory.writeI32(at + 8, v.childCount())
             }
         }
     }
@@ -822,46 +815,14 @@ internal object P1Canonical {
             val (sp, sl) = lowerBytes(memory, realloc, utf8(e.source))
             memory.writeI32(at + 8, sp)
             memory.writeI32(at + 12, sl)
-            val valuesPtr = alloc(memory, realloc, VALUE_ALIGN, e.values.size * VALUE_SIZE)
-            for ((j, v) in e.values.withIndex()) lowerValue(memory, realloc, valuesPtr + j * VALUE_SIZE, v)
+            val (valuesPtr, count) = lowerValues(memory, realloc, e.values)
             memory.writeI32(at + 16, valuesPtr)
-            memory.writeI32(at + 20, e.values.size)
+            memory.writeI32(at + 20, count)
         }
         memory.writeU8(retPtr, 0)
         memory.writeI32(retPtr + 8, listPtr)
         memory.writeI32(retPtr + 12, events.size)
         memory.writeI64(retPtr + 16, batch.dropped)
-    }
-
-    private fun lowerValue(memory: WasmMemory, realloc: Realloc, at: Int, v: EventValue) {
-        // 判別子の後ろの詰め物も 0 にする（ゲストが読まない所でも、前の中身を残さない）
-        memory.write(at, ByteArray(VALUE_SIZE))
-        when (v) {
-            is EventValue.Integer -> {
-                memory.writeU8(at, VALUE_INTEGER)
-                memory.writeI64(at + 8, v.value)
-            }
-            is EventValue.Float -> {
-                memory.writeU8(at, VALUE_FLOAT)
-                memory.writeI64(at + 8, java.lang.Double.doubleToRawLongBits(v.value))
-            }
-            is EventValue.Boolean -> {
-                memory.writeU8(at, VALUE_BOOLEAN)
-                memory.writeU8(at + 8, if (v.value) 1 else 0)
-            }
-            is EventValue.Text -> {
-                val (p, l) = lowerBytes(memory, realloc, utf8(v.value))
-                memory.writeU8(at, VALUE_TEXT)
-                memory.writeI32(at + 8, p)
-                memory.writeI32(at + 12, l)
-            }
-            is EventValue.Bytes -> {
-                val (p, l) = lowerBytes(memory, realloc, v.toByteArray())
-                memory.writeU8(at, VALUE_BYTES)
-                memory.writeI32(at + 8, p)
-                memory.writeI32(at + 12, l)
-            }
-        }
     }
 
     /** [bytes] の場所を取って書き、(ptr, len) を返す */

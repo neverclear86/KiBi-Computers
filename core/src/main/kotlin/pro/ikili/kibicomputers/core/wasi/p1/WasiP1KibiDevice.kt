@@ -53,7 +53,7 @@ import pro.ikili.kibicomputers.core.wasi.kibi.KibiDevice
  * - [P1Wait.BLOCK]（と、巻き戻せない作っている途中）: `ctx.invokeDevice`（スレッドを持ったまま待つ）
  * - [P1Wait.NONE]: 直接のメソッドはその場の結果、メインスレッドのメソッドは積まずに `kernel(again)`
  *
- * 引数の誤りは `kernel(error-code)`: メソッド名が 64 バイトを超えたら `name-too-long`、引数が 32 個を超える・text・bytes の合計が 64 KiB を
+ * 引数の誤りは `kernel(error-code)`: メソッド名が 64 バイトを超えたら `name-too-long`、引数が（見出し・入れ子の中も数えて）1,024 個を超える・入れ子が 8 段を超える・text・bytes の合計が 64 KiB を
  * 超えたら `too-big`（どれも中身を読む前に）、判別子・UTF-8 の誤りは `invalid`、範囲外は `fault`。確かめる順は引数の順（method → args）→ ハンドル。
  * 引数の list の ptr が align 8 に揃っていなければトラップ（長さ 0 でも。#430）。
  * 不正なハンドル: `info`・`methods`・`[resource-drop]*` はトラップ（結果に error がない。Component Model と同じ）、

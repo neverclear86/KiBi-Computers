@@ -213,7 +213,7 @@ fn watchDevices() u8 {
 /// 接続・切断のイベント 1 件を表に当てて書く（知っている接続・知らない切断は書かない）
 fn apply(out: *cli.Writer, ev: *const events.Event) void {
     const vs = ev.values();
-    if (vs.len < 2 or vs[0].tag != events.VALUE_TEXT or vs[1].tag != events.VALUE_TEXT) return;
+    if (vs.len < 2 or vs[0].tag != .text or vs[1].tag != .text) return;
     const address = vs[0].val.text.slice();
     const kind = vs[1].val.text.slice();
     const name = ev.kind.slice();

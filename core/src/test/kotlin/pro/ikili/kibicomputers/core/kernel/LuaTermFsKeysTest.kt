@@ -4,19 +4,20 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import pro.ikili.kibicomputers.api.device.DeviceValue
 import pro.ikili.kibicomputers.core.device.KeyboardDevice
 import pro.ikili.kibicomputers.core.display.TextBuffer
-import pro.ikili.kibicomputers.core.display.terminal.AnsiTerminal
 import pro.ikili.kibicomputers.core.display.drawnBackground
 import pro.ikili.kibicomputers.core.display.drawnForeground
+import pro.ikili.kibicomputers.core.display.terminal.AnsiTerminal
 import pro.ikili.kibicomputers.core.display.terminal.TerminalColors
 import pro.ikili.kibicomputers.core.input.Key
 import pro.ikili.kibicomputers.core.input.KeyboardEvent
-import pro.ikili.kibicomputers.core.kernel.event.EventValue
 import pro.ikili.kibicomputers.core.kernel.event.KernelEvent
 import pro.ikili.kibicomputers.core.kernel.event.RestoreEvents
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSource
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSpec
+import pro.ikili.kibicomputers.core.kernel.io.ReadResult
 import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
 import pro.ikili.kibicomputers.core.kernel.process.KillSignal
 import pro.ikili.kibicomputers.core.kernel.process.ProcessContext
@@ -34,17 +35,16 @@ import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.kernel.vfs.Written
 import pro.ikili.kibicomputers.core.kernel.vfs.fsError
-import pro.ikili.kibicomputers.core.kernel.io.ReadResult
 import pro.ikili.kibicomputers.core.runtime.WasmAsyncState
-import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmHostFunction
 import pro.ikili.kibicomputers.core.runtime.WasmHostImport
+import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
+import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 import pro.ikili.kibicomputers.core.wasi.p1.P1
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1Kibi
 import java.io.ByteArrayOutputStream
 import java.time.Duration
-import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
  * Lua の term・colors・colours・keys・fs（#724。ADR 0724）を、実際の Endive と標準 OS のイメージの `/bin/lua`、カーネルで確かめる。
@@ -1632,7 +1632,7 @@ class LuaTermFsKeysTest {
                 driver = { m, text ->
                     if (!sent && text.contains("ready")) {
                         sent = true
-                        m.postEvent(KernelEvent(RestoreEvents.TYPE, RestoreEvents.SOURCE, listOf(EventValue.Integer(5), EventValue.Integer(7))))
+                        m.postEvent(KernelEvent(RestoreEvents.TYPE, RestoreEvents.SOURCE, listOf(DeviceValue.of(5), DeviceValue.of(7))))
                     }
                 },
             ).assertOk()

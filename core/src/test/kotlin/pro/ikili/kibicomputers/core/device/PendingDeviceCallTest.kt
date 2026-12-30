@@ -55,7 +55,7 @@ class PendingDeviceCallTest {
             )
             val restored = PendingDeviceCall.restore(PendingDeviceCall.Snapshot.Queued(address, "m", args))
             m.lock.withLock { m.kernel.objects.add(restored) }
-            assertEquals(DeviceLimits.CALL_FUEL + 1, m.dispatchPendingDeviceCall(0, restored))
+            assertEquals(DeviceLimits.CALL_FUEL + 1 + args.size * DeviceLimits.FUEL_PER_VALUE, m.dispatchPendingDeviceCall(0, restored))
             assertFalse(m.lock.withLock { restored.isReady(WaitCondition.READABLE) })
             h.scheduler.tick()
             assertEquals(listOf(args), seen)

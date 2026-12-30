@@ -4,10 +4,10 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
-import pro.ikili.kibicomputers.core.kernel.SharedPrograms
+import pro.ikili.kibicomputers.api.device.DeviceValue
 import pro.ikili.kibicomputers.core.kernel.Harness
 import pro.ikili.kibicomputers.core.kernel.Machine
-import pro.ikili.kibicomputers.core.kernel.event.EventValue
+import pro.ikili.kibicomputers.core.kernel.SharedPrograms
 import pro.ikili.kibicomputers.core.kernel.event.KernelEvent
 import pro.ikili.kibicomputers.core.kernel.eventually
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSource
@@ -29,8 +29,8 @@ import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import pro.ikili.kibicomputers.core.kernel.withLockValue
 import pro.ikili.kibicomputers.core.runtime.WasmInstanceConfig
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
-import java.time.Duration
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
+import java.time.Duration
 
 /** 独自拡張 `kibi:kernel/events`（#73）の p1 の import を、kibi_events.c（実際の Endive）とカーネルで確かめる */
 class WasiP1KibiTest {
@@ -110,7 +110,7 @@ class WasiP1KibiTest {
     private val event = KernelEvent(
         "test",
         "dev",
-        listOf(EventValue.Integer(-5), EventValue.Float(1.5), EventValue.Boolean(true), EventValue.Text("hé"), EventValue.Bytes(byteArrayOf(1, 2))),
+        listOf(DeviceValue.of(-5), DeviceValue.of(1.5), DeviceValue.of(true), DeviceValue.of("hé"), DeviceValue.of(byteArrayOf(1, 2))),
     )
 
     private fun Run.waitAndPost() {

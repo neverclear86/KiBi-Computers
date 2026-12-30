@@ -11,15 +11,7 @@ description: つないでいるデバイスの一覧と、メソッドの呼び�
 // kibi-device/types.wit
 package kibi:device@0.1.0;
 interface types {
-    use kibi:kernel/types@0.1.0.{error-code};
-    variant value {
-        none,
-        integer(s64),
-        float(f64),
-        boolean(bool),
-        text(string),
-        bytes(list<u8>),
-    }
+    use kibi:kernel/types@0.1.0.{error-code, value};
     record device-info {
         address: string,
         kind: string,
@@ -38,7 +30,7 @@ interface types {
 }
 ```
 
-- `value` は入れ子のない値です。case の名前は `kibi:kernel/events` の `event-value` と同じですが、判別子の番号は違います（`none` = 0 から）
+- `value` はイベントの値と同じ型で、配列と表を持てます（[値](./kibi-kernel.md#値value)）。引数と結果のそれぞれで、見出しと中身も数えて 1,024 個まで、入れ子は 8 段まで（どちらも仮の値）、`text`・`bytes` の中身は合わせて 64 KiB までです。結果が超えたときは、メソッドを実行した後なので `failed` です
 - `device-info.address` は小文字の UUID（36 文字）、`kind` は `<名前空間>:<名前>`（例: `kibicomputers:screen`）です
 - `method-info.main-thread` が真のメソッドは、ゲームのメインスレッドで次の tick の中で実行するので、結果まで時間がかかります
 
@@ -102,7 +94,7 @@ interface bus {
 
 | 型 | 配置 | 大きさ / align |
 | --- | --- | --- |
-| `value` | 判別子 `u8 @0`、値 `@8`（`integer`・`float` は 8 バイト、`boolean` は `u8`、`text`・`bytes` は `ptr @8`・`len @12`） | 16 / 8 |
+| `value` | 判別子 `u8 @0`、値 `@8`（`integer`・`float` は 8 バイト、`boolean` は `u8`、`text`・`bytes` は `ptr @8`・`len @12`、`array`・`table` は `u32 @8`） | 16 / 8 |
 | `device-info` | `address` の `ptr @0`・`len @4`、`kind` の `ptr @8`・`len @12` | 16 / 4 |
 | `method-info` | `name` の `ptr @0`・`len @4`、`main-thread: u8 @8` | 12 / 4 |
 | `call-error` | 判別子 `u8 @0`、`kernel` なら `error-code` の `u8 @4`、`bad-arguments`・`failed` なら `ptr @4`・`len @8` | 12 / 4 |
@@ -110,7 +102,7 @@ interface bus {
 | `result<device, call-error>`・`result<pending-call, call-error>` | 判別子 `u8 @0`、ok ならハンドル `u32 @4`、err なら `call-error @4` | 16 / 4 |
 | `option<result<list<value>, call-error>>` | 判別子 `u8 @0`、`result @4` | 20 / 4 |
 
-`value` の判別子は `none` = 0、`integer` = 1、`float` = 2、`boolean` = 3、`text` = 4、`bytes` = 5、`call-error` の判別子は `kernel` = 0、`detached` = 1、`no-such-method` = 2、`bad-arguments` = 3、`failed` = 4 です。
+`value` の判別子は `none` = 0、`integer` = 1、`float` = 2、`boolean` = 3、`text` = 4、`bytes` = 5、`array` = 6、`table` = 7、`call-error` の判別子は `kernel` = 0、`detached` = 1、`no-such-method` = 2、`bad-arguments` = 3、`failed` = 4 です。
 
 ## 引数とハンドルの誤り
 
@@ -120,9 +112,11 @@ interface bus {
 | --- | --- |
 | `method` が 64 バイトを超える（読む前） | `kernel(name-too-long)` |
 | `args` の ptr が 8 に揃っていない（長さ 0 でも。`args` のほかの検査より先） | トラップ |
-| `args` が 32 個を超える（要素を読む前） | `kernel(too-big)` |
+| `args` が（見出しと中身も数えて）1,024 個を超える（要素を読む前） | `kernel(too-big)` |
 | `text`・`bytes` の長さの合計が 64 KiB を超える（中身を読む前） | `kernel(too-big)` |
-| `value` の判別子が 0〜5 の外、UTF-8 の誤り | `kernel(invalid)` |
+| `value` の判別子が 0〜7 の外、UTF-8 の誤り | `kernel(invalid)` |
+| 入れ子が 8 段を超える | `kernel(too-big)` |
+| 見出しの数に続く値が足りない、表のキーが `text` でも `integer` でもない、同じ表に同じキーが 2 回ある | `kernel(invalid)` |
 | 引数の場所が線形メモリの外 | `kernel(fault)` |
 | `invoke`・`start`・`take` の不正なハンドル | `kernel(bad-descriptor)` |
 | `info`・`methods`・`[resource-drop]*` の不正なハンドル | トラップ |

@@ -2,6 +2,7 @@
 
 - 状態: 採用
 - 注記（#1276）: ADR 1276 で改めた。今の決まりは [`docs/design/kibi-abi.md`](../design/kibi-abi.md)
+- 注記（#1293）: 値は、配列と表を持つ 1 つの型（`kibi:kernel/types` の `value`）になった。今の決まりは [`docs/design/kibi-abi.md`](../design/kibi-abi.md) の「値」。決めた理由は [ADR 1293](1293-structured-values.md)
 - Issue: #63（task）。前提: ADR 0043（カーネル全体の設計）、0058（fd 表）
 - 後続: #64（タイマー）、#65・#67（デバイスのイベント・接続と切断）、#72（p1 の `poll_oneoff`）、#73（`kibi:*` の WIT と p1 の import）、#81・#82（保存）、#94・#95（Lua の `event`）、#143（マウス）、#164（ネットワーク）、#266（p3 の waitable-set）、#316（コマンド型の p1 の待たせ方）
 - 番号は Issue 番号にそろえている

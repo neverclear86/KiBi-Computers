@@ -5,14 +5,16 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import pro.ikili.kibicomputers.api.device.DeviceTable
 import pro.ikili.kibicomputers.api.device.DeviceValue
 import pro.ikili.kibicomputers.core.device.CallError
 import pro.ikili.kibicomputers.core.device.CallResult
 import pro.ikili.kibicomputers.core.device.DeviceHandle
+import pro.ikili.kibicomputers.core.device.DeviceLimits
+import pro.ikili.kibicomputers.core.device.DeviceValueCodec
 import pro.ikili.kibicomputers.core.device.PendingDeviceCall
 import pro.ikili.kibicomputers.core.kernel.event.EventFilter
 import pro.ikili.kibicomputers.core.kernel.event.EventQueue
-import pro.ikili.kibicomputers.core.kernel.event.EventValue
 import pro.ikili.kibicomputers.core.kernel.event.KernelEvent
 import pro.ikili.kibicomputers.core.kernel.io.ByteStream
 import pro.ikili.kibicomputers.core.kernel.io.PipeEnd
@@ -93,14 +95,69 @@ class KernelObjectCodecTest {
     @Test
     fun `イベントキューは全種類の値とあふれた数を持つ`() {
         val q = EventQueue(EventFilter(setOf("a", "b")), 2)
-        val values = listOf(EventValue.Integer(-1), EventValue.Float(1.5), EventValue.Boolean(true), EventValue.Text("日本語"), EventValue.Bytes(byteArrayOf(1, 2)))
+        val values = listOf(
+            DeviceValue.of(-1), DeviceValue.of(1.5), DeviceValue.none(), DeviceValue.of(true), DeviceValue.of("日本語"), DeviceValue.of(byteArrayOf(1, 2)),
+            nested, DeviceValue.of(emptyList()),
+        )
         q.offer(KernelEvent("a", "src", values), NoopWakeSink)
         q.offer(KernelEvent("b"), NoopWakeSink)
         q.offer(KernelEvent("a"), NoopWakeSink)
         val back = roundTrip(q)
         assertEquals(1, back.dropped)
         assertEquals(2, back.size)
+        assertEquals(values, back.pendingEvents()[0].values)
         assertEquals(setOf("a", "b"), back.filter.types)
+    }
+
+    /** 表と配列と none の入れ子 */
+    private val nested = DeviceValue.of(DeviceTable.builder().put("name", DeviceValue.of("石")).put(-3, DeviceValue.none()).put("list", DeviceValue.of(listOf(DeviceValue.of(1), DeviceValue.none()))).build())
+
+    @Test
+    fun `対になっていないサロゲートのキーと文字を持つ値も、保存して戻せ、ゲストに同じ並びが届く`() {
+        val table = DeviceValue.of(DeviceTable.builder().put("\uD800", DeviceValue.of(1)).put("\uD801", DeviceValue.of("a\uDC00")).build())
+        val q = EventQueue(EventFilter.ALL, 2).also { it.offer(KernelEvent("a", "", listOf(table)), NoopWakeSink) }
+        val done = PendingDeviceCall(PendingDeviceCall.State.Done(CallResult.Values(listOf(table))))
+        val sent = DeviceValueCodec.flatten(listOf(table))
+        assertEquals(listOf(DeviceValue.of("?"), DeviceValue.of("a?")), sent.drop(1))
+        assertEquals(sent.drop(1), DeviceValueCodec.flatten(roundTrip(q).pendingEvents()[0].values).drop(1))
+        val result = (roundTrip(done).snapshot() as PendingDeviceCall.Snapshot.Done).result as CallResult.Values
+        assertEquals(sent.drop(1), DeviceValueCodec.flatten(result.values).drop(1))
+    }
+
+    @Test
+    fun `数・段・キー・中身が上限から外れた値の並びは、壊れたデータとして断る`() {
+        fun u32(v: Int) = byteArrayOf((v ushr 24).toByte(), (v ushr 16).toByte(), (v ushr 8).toByte(), v.toByte())
+        fun text(s: String) = byteArrayOf(4) + u32(s.length) + s.toByteArray()
+        val none = byteArrayOf(0)
+        val one = byteArrayOf(1, 0, 0, 0, 0, 0, 0, 0, 1)
+        fun nestedArrays(depth: Int) = (1..depth).fold(none) { v, _ -> byteArrayOf(6) + u32(1) + v }
+        fun repeated(n: Int, v: ByteArray) = (1..n).fold(ByteArray(0)) { all, _ -> all + v }
+        fun read(vararg values: ByteArray) = SnapshotReader(values.fold(u32(values.size)) { a, b -> a + b }).let { r -> KernelObjectCodec.readDeviceValues(r).also { r.expectEnd() } }
+        // 上限ちょうど
+        assertEquals(1, read(nestedArrays(DeviceLimits.MAX_DEPTH)).size)
+        val full = DeviceLimits.MAX_VALUES - 1
+        assertEquals(full, read(byteArrayOf(6) + u32(full) + repeated(full, none))[0].asList().size)
+        val broken = mapOf(
+            "9 段" to nestedArrays(DeviceLimits.MAX_DEPTH + 1),
+            "とても深い" to nestedArrays(20_000),
+            "多すぎる要素" to byteArrayOf(6) + u32(full + 1) + repeated(full + 1, none),
+            "負に見える数" to byteArrayOf(6) + u32(-1) + none,
+            "2 倍であふれる組の数" to byteArrayOf(7) + u32(Int.MIN_VALUE) + none + none,
+            "重複したキー" to byteArrayOf(7) + u32(2) + text("a") + none + text("a") + one,
+            "重複した整数のキー" to byteArrayOf(7) + u32(2) + one + none + one + none,
+            "none のキー" to byteArrayOf(7) + u32(1) + none + none,
+            "配列のキー" to byteArrayOf(7) + u32(1) + nestedArrays(1) + none,
+            "足りない" to byteArrayOf(6) + u32(2) + none,
+            "知らない印" to byteArrayOf(8),
+        )
+        for ((name, bytes) in broken) assertThrows<SnapshotFormatException>(name) { read(bytes) }
+        val half = text("x".repeat(DeviceLimits.MAX_PAYLOAD_BYTES / 2))
+        assertEquals(2, read(half, half).size)
+        assertThrows<SnapshotFormatException> { read(half, half, text("x")) }
+        assertThrows<SnapshotFormatException> { read(byteArrayOf(7) + u32(1) + text("k") + half, half) }
+        // 総数は並び全体で数える
+        val list = byteArrayOf(6) + u32(600) + repeated(600, none)
+        assertThrows<SnapshotFormatException> { read(list, list) }
     }
 
     @Test
@@ -119,7 +176,7 @@ class KernelObjectCodecTest {
         assertTrue(roundTrip(HostCompletion().apply { done = true }).done)
         assertEquals("addr", roundTrip(DeviceHandle("addr", "screen")).address)
 
-        val args = listOf(DeviceValue.none(), DeviceValue.of(1L), DeviceValue.of(2.5), DeviceValue.of(true), DeviceValue.of("s"), DeviceValue.of(byteArrayOf(3)))
+        val args = listOf(DeviceValue.none(), DeviceValue.of(1L), DeviceValue.of(2.5), DeviceValue.of(true), DeviceValue.of("s"), DeviceValue.of(byteArrayOf(3)), nested)
         roundTrip(PendingDeviceCall(PendingDeviceCall.State.Queued("addr", "m", args)))
         // 実行し始めたものは interrupted で失敗したことにする
         val running = PendingDeviceCall(PendingDeviceCall.State.Queued("addr", "m", emptyList())).apply { markRunning() }

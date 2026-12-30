@@ -12,7 +12,6 @@ import pro.ikili.kibicomputers.core.kernel.ResourceLimitException
 import pro.ikili.kibicomputers.core.kernel.TestDriver
 import pro.ikili.kibicomputers.core.kernel.emptyModule
 import pro.ikili.kibicomputers.core.kernel.event.EventFilter
-import pro.ikili.kibicomputers.core.kernel.event.EventValue
 import pro.ikili.kibicomputers.core.kernel.eventually
 import pro.ikili.kibicomputers.core.kernel.host
 import pro.ikili.kibicomputers.core.kernel.hostCallModule
@@ -142,7 +141,7 @@ class TimerWaitTest {
                     val batch = ctx.takeEvents(queue.get())
                     val e = batch.events.single()
                     assertEquals(TimerLimits.EVENT_TYPE, e.type)
-                    got.set(e.values.map { (it as EventValue.Integer).value })
+                    got.set(e.values.map { it.asLong() })
                     assertEquals(0, ctx.takeEvents(other.get()).events.size, "ほかのキューには入れない")
                     StepResult.Exit(0)
                 },

@@ -1,14 +1,15 @@
 package pro.ikili.kibicomputers.core.persist.snapshot
 
+import pro.ikili.kibicomputers.api.device.DeviceTable
 import pro.ikili.kibicomputers.api.device.DeviceValue
 import pro.ikili.kibicomputers.core.device.CallError
 import pro.ikili.kibicomputers.core.device.CallResult
 import pro.ikili.kibicomputers.core.device.DeviceHandle
+import pro.ikili.kibicomputers.core.device.DeviceLimits
 import pro.ikili.kibicomputers.core.device.PendingDeviceCall
 import pro.ikili.kibicomputers.core.kernel.event.EventFilter
 import pro.ikili.kibicomputers.core.kernel.event.EventLimits
 import pro.ikili.kibicomputers.core.kernel.event.EventQueue
-import pro.ikili.kibicomputers.core.kernel.event.EventValue
 import pro.ikili.kibicomputers.core.kernel.event.KernelEvent
 import pro.ikili.kibicomputers.core.kernel.io.ByteStream
 import pro.ikili.kibicomputers.core.kernel.io.PipeEnd
@@ -49,9 +50,6 @@ internal object KernelObjectCodec {
 
     /** 読むときの、文字列（パス・アドレスなど）のバイト数の上限 */
     const val MAX_STRING_BYTES: Int = 1 shl 20
-
-    /** 読むときの、デバイスの値の並びの数の上限 */
-    const val MAX_DEVICE_VALUES: Int = 65_535
 
     /** [obj] の種類の番号。表にない種類なら [IllegalStateException] */
     fun kindOf(obj: KernelObject): Int = when (obj) {
@@ -247,48 +245,14 @@ internal object KernelObjectCodec {
     fun writeEvent(out: SnapshotWriter, event: KernelEvent) {
         out.string(event.type)
         out.string(event.source)
-        out.count(event.values.size)
-        for (v in event.values) {
-            when (v) {
-                is EventValue.Integer -> {
-                    out.u8(VALUE_INTEGER)
-                    out.i64(v.value)
-                }
-                is EventValue.Float -> {
-                    out.u8(VALUE_FLOAT)
-                    out.i64(java.lang.Double.doubleToRawLongBits(v.value))
-                }
-                is EventValue.Boolean -> {
-                    out.u8(VALUE_BOOLEAN)
-                    out.bool(v.value)
-                }
-                is EventValue.Text -> {
-                    out.u8(VALUE_TEXT)
-                    out.string(v.value)
-                }
-                is EventValue.Bytes -> {
-                    out.u8(VALUE_BYTES)
-                    out.blob(v.toByteArray())
-                }
-            }
-        }
+        writeDeviceValues(out, event.values)
     }
 
     @Throws(SnapshotFormatException::class)
     fun readEvent(input: SnapshotReader): KernelEvent {
         val type = input.string(EventLimits.MAX_TYPE_BYTES)
         val source = input.string(EventLimits.MAX_SOURCE_BYTES)
-        val count = input.count(EventLimits.MAX_VALUES, 1)
-        val values = List(count) {
-            when (val tag = input.u8()) {
-                VALUE_INTEGER -> EventValue.Integer(input.i64())
-                VALUE_FLOAT -> EventValue.Float(java.lang.Double.longBitsToDouble(input.i64()))
-                VALUE_BOOLEAN -> EventValue.Boolean(input.bool())
-                VALUE_TEXT -> EventValue.Text(input.string(EventLimits.MAX_PAYLOAD_BYTES))
-                VALUE_BYTES -> EventValue.Bytes(input.blob(EventLimits.MAX_PAYLOAD_BYTES))
-                else -> throw SnapshotFormatException("イベントの値のタグ $tag を知らない")
-            }
-        }
+        val values = readDeviceValues(input, EventLimits.MAX_VALUES, EventLimits.MAX_PAYLOAD_BYTES)
         return try {
             KernelEvent(type, source, values)
         } catch (e: IllegalArgumentException) {
@@ -296,8 +260,9 @@ internal object KernelObjectCodec {
         }
     }
 
-    // ---- デバイスの値（公開 API の型。今ある読み出しの口だけで写す） ----
+    // ---- デバイスとイベントの値（木の形のまま。#1293） ----
 
+    /** [values] を、直下の数と各値の順に書く */
     fun writeDeviceValues(out: SnapshotWriter, values: List<DeviceValue>) {
         out.count(values.size)
         for (v in values) writeDeviceValue(out, v)
@@ -324,26 +289,79 @@ internal object KernelObjectCodec {
             }
             DeviceValue.Type.BYTES -> {
                 out.u8(VALUE_BYTES)
-                out.blob(v.asBytes())
+                out.blob(v.bytesUnsafe())
+            }
+            DeviceValue.Type.ARRAY -> {
+                out.u8(VALUE_ARRAY)
+                out.count(v.childCount())
+                for (e in v.elementsUnsafe()) writeDeviceValue(out, e)
+            }
+            DeviceValue.Type.TABLE -> {
+                out.u8(VALUE_TABLE)
+                out.count(v.childCount())
+                val keys = v.keysUnsafe()
+                val elements = v.elementsUnsafe()
+                for (i in keys.indices) {
+                    writeDeviceValue(out, keys[i])
+                    writeDeviceValue(out, elements[i])
+                }
             }
         }
     }
 
+    /** [writeDeviceValues] で書いた並びを読む。数・段・キー・中身の合計が上限から外れていれば [SnapshotFormatException] */
     @Throws(SnapshotFormatException::class)
-    fun readDeviceValues(input: SnapshotReader): List<DeviceValue> {
-        val count = input.count(MAX_DEVICE_VALUES, 1)
-        return List(count) { readDeviceValue(input) }
+    fun readDeviceValues(
+        input: SnapshotReader,
+        maxValues: Int = DeviceLimits.MAX_VALUES,
+        maxPayloadBytes: Int = DeviceLimits.MAX_PAYLOAD_BYTES,
+    ): List<DeviceValue> {
+        val reader = ValueReader(input, maxValues, maxPayloadBytes)
+        val values = List(input.count(maxValues, 1)) { reader.read(0) }
+        if (DeviceLimits.payloadBytes(values) > maxPayloadBytes) throw SnapshotFormatException("値の中身の合計が上限 $maxPayloadBytes を超える")
+        return values
     }
 
-    @Throws(SnapshotFormatException::class)
-    fun readDeviceValue(input: SnapshotReader): DeviceValue = when (val tag = input.u8()) {
-        VALUE_NONE -> DeviceValue.none()
-        VALUE_INTEGER -> DeviceValue.of(input.i64())
-        VALUE_FLOAT -> DeviceValue.of(java.lang.Double.longBitsToDouble(input.i64()))
-        VALUE_BOOLEAN -> DeviceValue.of(input.bool())
-        VALUE_TEXT -> DeviceValue.of(input.string())
-        VALUE_BYTES -> DeviceValue.of(input.blob())
-        else -> throw SnapshotFormatException("デバイスの値のタグ $tag を知らない")
+    /** 値の並び 1 つを読む。総数と段は、中へ入る前に確かめる（壊れたデータで深く再帰しない・大きな配列を確保しない） */
+    private class ValueReader(private val input: SnapshotReader, private val maxValues: Int, private val maxPayloadBytes: Int) {
+        private var total = 0
+
+        /** 外側の段の数が [depth] の値 1 つ */
+        fun read(depth: Int): DeviceValue = read(input.u8(), depth)
+
+        private fun read(tag: Int, depth: Int): DeviceValue {
+            if (++total > maxValues) throw SnapshotFormatException("値の数が上限 $maxValues を超える")
+            return when (tag) {
+                VALUE_NONE -> DeviceValue.none()
+                VALUE_INTEGER -> DeviceValue.of(input.i64())
+                VALUE_FLOAT -> DeviceValue.of(java.lang.Double.longBitsToDouble(input.i64()))
+                VALUE_BOOLEAN -> DeviceValue.of(input.bool())
+                VALUE_TEXT -> DeviceValue.of(input.string(maxPayloadBytes))
+                VALUE_BYTES -> DeviceValue.of(input.blob(maxPayloadBytes))
+                VALUE_ARRAY -> {
+                    checkDepth(depth)
+                    DeviceValue.arrayUnsafe(Array(input.count(maxValues - total, 1)) { read(depth + 1) })
+                }
+                VALUE_TABLE -> {
+                    checkDepth(depth)
+                    val n = input.count((maxValues - total) / 2, 2)
+                    val keys = Array(n) { DeviceValue.none() }
+                    val values = keys.copyOf()
+                    for (i in 0 until n) {
+                        val key = input.u8()
+                        if (key != VALUE_TEXT && key != VALUE_INTEGER) throw SnapshotFormatException("表のキーのタグが $key")
+                        keys[i] = read(key, depth + 1)
+                        values[i] = read(depth + 1)
+                    }
+                    DeviceTable.tableValue(keys, values, replace = false) ?: throw SnapshotFormatException("表に同じキーが 2 回ある")
+                }
+                else -> throw SnapshotFormatException("値のタグ $tag を知らない")
+            }
+        }
+
+        private fun checkDepth(depth: Int) {
+            if (depth >= DeviceLimits.MAX_DEPTH) throw SnapshotFormatException("値の入れ子が ${DeviceLimits.MAX_DEPTH} 段を超える")
+        }
     }
 
     private const val VALUE_NONE = 0
@@ -352,6 +370,8 @@ internal object KernelObjectCodec {
     private const val VALUE_BOOLEAN = 3
     private const val VALUE_TEXT = 4
     private const val VALUE_BYTES = 5
+    private const val VALUE_ARRAY = 6
+    private const val VALUE_TABLE = 7
 
     // ---- 列挙の番号（列挙の順番ではなく、ここで決めた表） ----
 

@@ -2,8 +2,8 @@ package pro.ikili.kibicomputers.core.device
 
 import org.jetbrains.annotations.ApiStatus
 import pro.ikili.kibicomputers.api.device.Device
+import pro.ikili.kibicomputers.api.device.DeviceValue
 import pro.ikili.kibicomputers.core.kernel.Machine
-import pro.ikili.kibicomputers.core.kernel.event.EventValue
 import pro.ikili.kibicomputers.core.kernel.event.KernelEvent
 import java.util.concurrent.atomic.AtomicLong
 
@@ -132,7 +132,7 @@ public class DeviceBus internal constructor(internal val machine: Machine) {
      * キューがない・止まった・閉じたマシンでは、[Machine.postEvent] が捨てるだけ
      */
     private fun postLocked(type: String, attached: AttachedDevice) {
-        machine.postEvent(KernelEvent(type, DeviceEvents.SOURCE, listOf(EventValue.Text(attached.address), EventValue.Text(attached.kind))))
+        machine.postEvent(KernelEvent(type, DeviceEvents.SOURCE, listOf(DeviceValue.of(attached.address), DeviceValue.of(attached.kind))))
     }
 
     /**

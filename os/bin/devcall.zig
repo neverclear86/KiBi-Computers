@@ -13,7 +13,9 @@
 //!
 //! 結果: none は `none`、integer は 10 進、float は `.`・`e` を含む形（`2.0`・`1e20`。`inf`・`-inf`・`nan` は `f:` を付けて `f:inf`）、
 //! boolean は `true`・`false`、text は制御文字を `?` にしたもの、bytes は `x:` と 16 進。
-//! 上限（引数 32 個、text・bytes の合計 64 KiB、メソッド名 64 バイト）は呼ぶ前に確かめる（1）。
+//! 配列は `[1, 2]`、表は `{name = "stone", count = 64}`（#1293）。その中の text は `"` で囲み、`"` と `\` の前に `\` を付ける。
+//! 名前の形（英数字と `_`、頭は数字でない）でない text のキーは `["a b"]`、integer のキーは `[3]`。
+//! 上限（引数 1,024 個、text・bytes の合計 64 KiB、メソッド名 64 バイト）は呼ぶ前に確かめる（1）。
 //! 失敗は `devcall: 対象: 説明` で 1。失敗してもやり直さない（メインスレッドのメソッドはもう走ったかもしれない）
 const std = @import("std");
 const kibi = @import("kibi");
@@ -48,7 +50,7 @@ pub fn main() u8 {
     const rest = operands[2..];
 
     if (rest.len > device.MAX_VALUES) {
-        cli.warn(null, "too many arguments (max 32)");
+        cli.warn(null, std.fmt.comptimePrint("too many arguments (max {d})", .{device.MAX_VALUES}));
         return 1;
     }
     for (rest, 0..) |a, i| {
@@ -84,8 +86,9 @@ pub fn main() u8 {
         },
     };
     const out = &cli.stdout;
-    for (values) |*v| {
-        writeValue(out, v);
+    var pos: usize = 0;
+    while (pos < values.len) {
+        pos = writeValue(out, values, pos, false);
         out.byte('\n');
     }
     out.flush();
@@ -281,13 +284,18 @@ fn validUtf8(s: []const u8) bool {
 
 // ---- 結果 ----
 
-fn writeValue(out: *cli.Writer, v: *const device.Value) void {
+/// 平らな並び [values] の [pos] の値 1 つ（配列・表なら中身も）を書き、その次の位置を返す。[nested] は配列・表の中か（text を引用符で囲む）。
+/// 入れ子の段はカーネルが `device.MAX_DEPTH` までに抑えている
+fn writeValue(out: *cli.Writer, values: []const device.Value, pos: usize, nested: bool) usize {
+    if (pos >= values.len) return pos;
+    const v = &values[pos];
+    var next = pos + 1;
     switch (v.tag) {
         .none => out.write("none"),
         .integer => writeInteger(out, v.val.integer),
         .float => writeFloat(out, v.val.float),
         .boolean => out.write(if (v.val.boolean != 0) "true" else "false"),
-        .text => out.printable(v.val.text.slice()),
+        .text => if (nested) writeQuoted(out, v.val.text.slice()) else out.printable(v.val.text.slice()),
         .bytes => {
             out.write("x:");
             const digits = "0123456789abcdef";
@@ -296,8 +304,65 @@ fn writeValue(out: *cli.Writer, v: *const device.Value) void {
                 out.byte(digits[b & 15]);
             }
         },
+        .array => {
+            out.byte('[');
+            for (0..v.val.count) |i| {
+                if (i > 0) out.write(", ");
+                next = writeValue(out, values, next, true);
+            }
+            out.byte(']');
+        },
+        .table => {
+            out.byte('{');
+            for (0..v.val.count) |i| {
+                if (i > 0) out.write(", ");
+                next = writeKey(out, values, next);
+                out.write(" = ");
+                next = writeValue(out, values, next, true);
+            }
+            out.byte('}');
+        },
         _ => out.byte('?'),
     }
+    return next;
+}
+
+/// 表のキー。名前の形の text はそのまま、ほかは `[…]` で囲む（integer の 1 と text の "1" を見分けられるように）
+fn writeKey(out: *cli.Writer, values: []const device.Value, pos: usize) usize {
+    if (pos < values.len and values[pos].tag == .text and isName(values[pos].val.text.slice())) {
+        out.write(values[pos].val.text.slice());
+        return pos + 1;
+    }
+    out.byte('[');
+    const next = writeValue(out, values, pos, true);
+    out.byte(']');
+    return next;
+}
+
+/// 英数字と `_` だけで、頭が数字でないか
+fn isName(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s, 0..) |c, i| switch (c) {
+        'a'...'z', 'A'...'Z', '_' => {},
+        '0'...'9' => if (i == 0) return false,
+        else => return false,
+    };
+    return true;
+}
+
+/// text を `"` で囲んで書く。`"` と `\` の前に `\` を付け、制御文字は `?` にする
+fn writeQuoted(out: *cli.Writer, s: []const u8) void {
+    out.byte('"');
+    var start: usize = 0;
+    for (s, 0..) |c, i| {
+        if (c == '"' or c == '\\') {
+            out.printable(s[start..i]);
+            out.byte('\\');
+            start = i;
+        }
+    }
+    out.printable(s[start..]);
+    out.byte('"');
 }
 
 fn writeInteger(out: *cli.Writer, v: i64) void {

@@ -5,11 +5,11 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.io.TempDir
+import pro.ikili.kibicomputers.api.device.DeviceValue
 import pro.ikili.kibicomputers.core.kernel.boot.BootVolume
 import pro.ikili.kibicomputers.core.kernel.boot.BootVolumeOpener
 import pro.ikili.kibicomputers.core.kernel.event.EventFilter
 import pro.ikili.kibicomputers.core.kernel.event.EventQueue
-import pro.ikili.kibicomputers.core.kernel.event.EventValue
 import pro.ikili.kibicomputers.core.kernel.event.KernelEvent
 import pro.ikili.kibicomputers.core.kernel.event.RestoreEvents
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSource
@@ -34,12 +34,12 @@ import pro.ikili.kibicomputers.core.persist.RestoreRequest
 import pro.ikili.kibicomputers.core.persist.RestoreSource
 import pro.ikili.kibicomputers.core.persist.SaveReadiness
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
+import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 import java.nio.file.Path
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
  * 復元のイベント `restored`（#87、ADR 0087）: 成功した復元で、戻したキューに1件ずつ届き、値は実時間・ゲーム内時間の飛び。
@@ -73,7 +73,7 @@ class RestoreEventTest {
     }
 
     private fun restored(realtime: Long, world: Long): KernelEvent =
-        KernelEvent(RestoreEvents.TYPE, "", listOf(EventValue.Integer(realtime), EventValue.Integer(world)))
+        KernelEvent(RestoreEvents.TYPE, "", listOf(DeviceValue.of(realtime), DeviceValue.of(world)))
 
     /**
      * `prompt` を動かし、全部を受けるキューと `restored` だけを受けるキュー（と、[extra] の種類だけを受けるキュー）を持たせて、

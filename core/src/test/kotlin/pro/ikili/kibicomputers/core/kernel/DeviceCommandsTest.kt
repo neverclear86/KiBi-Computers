@@ -7,6 +7,7 @@ import pro.ikili.kibicomputers.api.device.Device
 import pro.ikili.kibicomputers.api.device.DeviceContext
 import pro.ikili.kibicomputers.api.device.DeviceException
 import pro.ikili.kibicomputers.api.device.DeviceMethods
+import pro.ikili.kibicomputers.api.device.DeviceTable
 import pro.ikili.kibicomputers.api.device.DeviceValue
 import pro.ikili.kibicomputers.core.kernel.event.EventLimits
 import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
@@ -66,6 +67,18 @@ class DeviceCommandsTest {
             .direct("fail") { _, _ -> throw DeviceException("boom") }
             .direct("ctrl-fail") { _, _ -> throw DeviceException("bad\u001b[31m\nx") }
             .direct("ctrl-text") { _, _ -> arrayOf(DeviceValue.of("a\u001bb\nc")) }
+            .direct("nested") { _, _ ->
+                val slot = DeviceTable.builder().put("name", DeviceValue.of("stone")).put("count", DeviceValue.of(64)).build()
+                val keys = DeviceTable.builder().put(3, DeviceValue.of(1)).put("3", DeviceValue.of(2)).put("a b", DeviceValue.of(byteArrayOf(-1))).put("_x1", DeviceValue.none()).build()
+                arrayOf(
+                    DeviceValue.of(listOf(DeviceValue.of(1), DeviceValue.of(2.0))),
+                    DeviceValue.of(slot),
+                    DeviceValue.of(emptyList()),
+                    DeviceValue.of("top \"text\""),
+                    DeviceValue.of(listOf(DeviceValue.of("q\"b\\\u001b\n石"), DeviceValue.of(listOf(DeviceValue.of(true))), DeviceValue.of(slot))),
+                    DeviceValue.of(keys),
+                )
+            }
             .direct("emit") { _, _ ->
                 context!!.postEvent("device-attached", DeviceValue.of(C), DeviceValue.of("test:fake"))
                 emptyArray()
@@ -184,6 +197,21 @@ class DeviceCommandsTest {
     }
 
     @Test
+    fun `devcallは配列と表を1行に書き、中のtextだけを引用符で囲む`() {
+        assertEquals(
+            """
+            [1, 2.0]
+            {count = 64, name = "stone"}
+            []
+            top "text"
+            ["q\"b\\??石", [true], {count = 64, name = "stone"}]
+            {[3] = 1, ["3"] = 2, _x1 = none, ["a b"] = x:ff}
+            """.trimIndent() + "\n",
+            sh("devcall $A nested", devices()),
+        )
+    }
+
+    @Test
     fun `devcallのデバイスの指定と失敗`() {
         val long65 = "a".repeat(65)
         val long64 = "a".repeat(64)
@@ -210,8 +238,8 @@ class DeviceCommandsTest {
             devcall $A echo x:zz; echo ${'$'}?
             devcall $A echo b:yes; echo ${'$'}?
             devcall $A echo f:abc; echo ${'$'}?
-            devcall $A echo ${(1..32).joinToString(" ")} | wc -l
-            devcall $A echo ${(1..33).joinToString(" ")}; echo ${'$'}?
+            devcall $A echo ${(1..33).joinToString(" ")} | wc -l
+            devcall $A echo ${(1..1025).joinToString(" ")}; echo ${'$'}?
             devcall $A; echo ${'$'}?
             devcall -x; echo ${'$'}?
             """,
@@ -261,8 +289,8 @@ class DeviceCommandsTest {
             2
             devcall: argument 1: invalid number
             2
-            32
-            devcall: too many arguments (max 32)
+            33
+            devcall: too many arguments (max 1024)
             1
             devcall: missing operand
             usage: devcall device method [arg ...]
@@ -305,6 +333,7 @@ class DeviceCommandsTest {
               fail
               ctrl-fail
               ctrl-text
+              nested
               emit
               main-size (main)
             ---

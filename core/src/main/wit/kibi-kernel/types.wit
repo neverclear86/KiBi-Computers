@@ -84,4 +84,25 @@ interface types {
         cross-device,
         not-capable,
     }
+
+    /// デバイスの引数・結果と、イベントの値。値の並び（`list<value>`）の中で使い、入れ子は「見出し、続いて中身」の順に平らに並べる。
+    /// 例: 値 1 つ `[[1, 2], 3]` は `array(2), array(2), integer(1), integer(2), integer(3)`。
+    /// `{ name = "stone", count = 64 }` は `table(2), text("name"), text("stone"), text("count"), integer(64)`。
+    ///
+    /// 配列は、キーが `integer` の 1..n の表と同じ値で、空の配列と空の表も同じ。どちらの形で届くかは約束しないので、受け手は両方を受ける。
+    /// 表の組の並び順に意味はない。`integer(1)` と `text("1")` は別のキー。
+    /// ゲストが渡した並びが、見出しの数と合わない・同じ表に同じキーが 2 回ある・キーが text でも integer でもないなら、`invalid`。
+    /// 数・バイト数・入れ子の深さの上限は、使う側（`kibi:kernel/events` のイベント、`kibi:device` の引数と結果）に書く。
+    variant value {
+        none,
+        integer(s64),
+        float(f64),
+        boolean(bool),
+        text(string),
+        bytes(list<u8>),
+        /// 配列の見出し。続く n 個の値が要素。n は直下の数で、入れ子の中身は数えない
+        array(u32),
+        /// 表の見出し。続く n 組（キー、値）が中身。キーは text か integer だけ。n は直下の組の数で、入れ子の中身は数えない
+        table(u32),
+    }
 }

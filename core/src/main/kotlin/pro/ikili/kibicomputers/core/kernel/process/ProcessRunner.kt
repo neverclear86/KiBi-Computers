@@ -2240,7 +2240,7 @@ internal class ProcessRunner(private val machine: Machine) {
                     ?: fsError(Errno.BADF, "ハンドル（オブジェクト ${call.objectId}）は pending-call でない")
                 obj.result
             }
-            if (result is CallResult.Values) payDeviceFuel(DeviceLimits.payloadBytes(result.values) * DeviceLimits.FUEL_PER_BYTE)
+            if (result is CallResult.Values) payDeviceFuel(DeviceLimits.resultFuel(result.values))
             return result
         }
 
@@ -2283,7 +2283,7 @@ internal class ProcessRunner(private val machine: Machine) {
             }
             return when (val result = DeviceDispatcher.resultOf(future)) {
                 is CallResult.Values -> {
-                    payDeviceFuel(DeviceLimits.payloadBytes(result.values) * DeviceLimits.FUEL_PER_BYTE)
+                    payDeviceFuel(DeviceLimits.resultFuel(result.values))
                     result.values
                 }
                 is CallResult.Error -> throw DeviceCallException(result.error)
@@ -2345,7 +2345,7 @@ internal class ProcessRunner(private val machine: Machine) {
                 payDeviceFuel(started.fuel)
                 check(started.future.isDone) { "直接の呼び出しが終わらずに返った" }
                 val result = DeviceDispatcher.resultOf(started.future)
-                if (result is CallResult.Values) payDeviceFuel(DeviceLimits.payloadBytes(result.values) * DeviceLimits.FUEL_PER_BYTE)
+                if (result is CallResult.Values) payDeviceFuel(DeviceLimits.resultFuel(result.values))
                 return DeviceInvokeStart.Done(result)
             }
             // メインスレッドのメソッドは結果を待つ（待機点型は巻き戻し、ブロッキング型は block で待つ）。
@@ -2394,7 +2394,7 @@ internal class ProcessRunner(private val machine: Machine) {
                     ?: fsError(Errno.BADF, "fd $fd は pending-call でない")
                 obj.result
             }
-            if (result is CallResult.Values) payDeviceFuel(DeviceLimits.payloadBytes(result.values) * DeviceLimits.FUEL_PER_BYTE)
+            if (result is CallResult.Values) payDeviceFuel(DeviceLimits.resultFuel(result.values))
             return result
         }
 

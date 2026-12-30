@@ -29,23 +29,8 @@ pub const Bytes = extern struct {
     }
 };
 
-pub const VALUE_INTEGER: u8 = 0;
-pub const VALUE_FLOAT: u8 = 1;
-pub const VALUE_BOOLEAN: u8 = 2;
-pub const VALUE_TEXT: u8 = 3;
-pub const VALUE_BYTES: u8 = 4;
-
-/// variant event-value（16 バイト、align 8）
-pub const Value = extern struct {
-    tag: u8,
-    val: extern union {
-        integer: i64,
-        float: f64,
-        boolean: u8,
-        text: Bytes,
-        bytes: Bytes,
-    },
-};
+/// 値（デバイスの引数・結果と同じ型。#1293）
+pub const Value = @import("device.zig").Value;
 
 /// record event（24 バイト、align 4）
 pub const Event = extern struct {
@@ -81,7 +66,6 @@ const ResultBatch = extern struct {
 
 comptime {
     if (@sizeOf(Bytes) != 8 or @alignOf(Bytes) != 4) @compileError("string");
-    if (@sizeOf(Value) != 16 or @alignOf(Value) != 8 or @offsetOf(Value, "val") != 8) @compileError("event-value");
     if (@sizeOf(Event) != 24 or @alignOf(Event) != 4) @compileError("event");
     if (@offsetOf(Event, "source") != 8 or @offsetOf(Event, "values_ptr") != 16) @compileError("event fields");
     if (@sizeOf(Batch) != 16 or @offsetOf(Batch, "dropped") != 8) @compileError("event-batch");
