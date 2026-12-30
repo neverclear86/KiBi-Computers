@@ -12,6 +12,7 @@ import pro.ikili.kibicomputers.core.device.SCREEN_ADDRESS
 import pro.ikili.kibicomputers.core.device.ScreenDevice
 import pro.ikili.kibicomputers.core.device.lines
 import pro.ikili.kibicomputers.core.display.TextBuffer
+import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.persist.MachineIdIndex
 import pro.ikili.kibicomputers.core.persist.MachineOwner
 import pro.ikili.kibicomputers.core.persist.MachineSaveStore
@@ -236,6 +237,60 @@ class HostFailureLogTest {
                 h.scheduler.tick()
                 assertEquals(1, logs.of(a, Level.WARNING).size)
                 assertNull(logs.of(a, Level.FINE).single().thrown)
+            }
+        }
+    }
+
+    @Test
+    fun `受け取るかの問い合わせが投げたら、受け取らないとして捨て、プロセスもtickも続く`() = timeout(limit) {
+        Captured().use { logs ->
+            Harness().use { h ->
+                val asked = CopyOnWriteArrayList<Thread>()
+                val delivered = CopyOnWriteArrayList<String>()
+                val m = h.machine(
+                    host = object : MachineHost {
+                        override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) = Unit
+
+                        override fun receivesConsoleOutput(): Boolean {
+                            asked += Thread.currentThread()
+                            throw IllegalStateException("問い合わせのバグ")
+                        }
+
+                        override fun onConsoleOutput(machine: Machine, bytes: ByteArray) {
+                            delivered += String(bytes)
+                        }
+                    },
+                )
+                // プロセスの道（tick を呼ばないので燃料を入れておく）
+                m.lock.withLockValue { m.kernel.fuel = m.config.fuelPerTick }
+                val pid = m.spawnTest(
+                    h.program(hostCallModule()),
+                    runDriver(configure = { ctx, b ->
+                        b.host(ctx) { c, _, _ ->
+                            c.withKernelLock {
+                                m.consoleTtyLocked().write("out".toByteArray(), 0, 3, c.wakeSink)
+                                c.reserveConsoleFlushLocked()
+                            }
+                            c.flushConsole()
+                            LongArray(0)
+                        }
+                    }),
+                )
+                eventually { m.stateOf(pid) == ProcessState.EXITED }
+                assertEquals(0, m.console.pendingBytes, "プロセスのスレッドで、その場で捨てる")
+                assertTrue(asked.single() !== Thread.currentThread())
+
+                // メインスレッドの道
+                val after = CopyOnWriteArrayList<String>()
+                m.writeConsole("x".toByteArray())
+                m.postHostCallback { after += "callback" }
+                h.scheduler.tick()
+                assertEquals(listOf("callback"), after.toList(), "後の通知に伝えない")
+                assertTrue(asked.last() === Thread.currentThread())
+                assertEquals(0, m.console.pendingBytes)
+                assertTrue(delivered.isEmpty())
+                val warning = logs.of(m, Level.WARNING).single()
+                assertTrue(warning.message.contains("コンソール出力") && warning.message.contains("問い合わせのバグ"), warning.message)
             }
         }
     }

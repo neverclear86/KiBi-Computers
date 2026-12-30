@@ -1494,7 +1494,8 @@ public class Machine private constructor(
             pendingRebootRanTicks = -1L
             initStartTick = -1L
             beginPhaseDisksLocked()
-            // 起動のメッセージより前に、通知の列で受け手（この関数を呼ぶ知らせ）より後ろに並べる（#86）
+            // 起動のメッセージより前に積む。復元の受け手の中から呼んだときは、受け手が返るまで配らないので
+            // （[Console.holdLocked]・[Console.release]）、受け手がつないだ画面に出る（#86・#1296）
             if (notice != null) writeConsoleLine(notice)
         } finally {
             lock.unlock()
@@ -4237,14 +4238,14 @@ public class Machine private constructor(
 
     /**
      * 接続層の例外を、この台で一度ログに出した種類（[HostFailureKind] の ordinal のビット。#674）。
-     * メインスレッド（[deliverNotifications] の中）だけで読み書きする。保存しない（作り直したマシンでは、また最初の1回になる）
+     * [reportHostFailure]（`@Synchronized`）の中だけで読み書きする。保存しない（作り直したマシンでは、また最初の1回になる）
      */
     private var hostFailuresLogged = 0
 
     /**
      * 種類ごとに、この台で最後にログに出した例外の目印（クラスとメッセージのハッシュ）。[hostFailuresLogged] が立っている種類だけ意味がある。
      * 同じ目印の繰り返し（毎 tick 投げるなど）では、スタックトレースを読まずに済ませるために持つ。[hostFailuresLogged] と同じく
-     * メインスレッドだけで読み書きし、保存しない
+     * [reportHostFailure] の中だけで読み書きし、保存しない
      */
     private var hostFailureSignatures: IntArray? = null
 
@@ -4253,8 +4254,10 @@ public class Machine private constructor(
      * 例外の中身が変わったとき（クラスかメッセージが違う）は、スケジューラ全体で見て、投げた場所（例外のクラスと
      * スタックの上のほう。標準ライブラリのフレームは除く）がまだ記録にない場合に限り、WARNING にスタックトレースを付ける（[MachineScheduler.claimHostFailureTrace]）。
      * 記録が上限に達して新しい場所を覚えられないときは、スタックトレースを付けず、そう書いた WARNING にする。
-     * 全台が同じ不具合で投げても、1,000 本のスタックトレースでログを埋めない（ADR 0088 の「ログと数え口」と同じ考え方）
+     * 全台が同じ不具合で投げても、1,000 本のスタックトレースでログを埋めない（ADR 0088 の「ログと数え口」と同じ考え方）。
+     * メインスレッドのほか、プロセスのスレッドも呼ぶ（[MachineHost.receivesConsoleOutput]。#1296）。カーネルロックは持たずに呼ぶ
      */
+    @Synchronized
     internal fun reportHostFailure(kind: HostFailureKind, t: Throwable) {
         try {
             val bit = 1 shl kind.ordinal
@@ -4301,7 +4304,7 @@ public class Machine private constructor(
         /** [MachineHost.onRebootRequested] */
         REBOOT_REQUESTED("再起動の通知"),
 
-        /** [MachineHost.onConsoleOutput] */
+        /** [MachineHost.onConsoleOutput]・[MachineHost.receivesConsoleOutput] */
         CONSOLE_OUTPUT("コンソール出力"),
 
         /** 画面のデバイスへの書き込み */

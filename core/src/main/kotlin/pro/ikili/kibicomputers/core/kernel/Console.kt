@@ -251,11 +251,13 @@ internal class Console(private val machine: Machine) {
     /** [pumpFromProcess] の 1 塊。触ったセルの数を返す（書かなければ 0） */
     fun pumpChunk(rt: ProcessRuntime): Long {
         val s = sink
-        if (s == null || lock.isHeldByCurrentThread) {
-            val receives = machine.host.receivesConsoleOutput()
+        val kernelLocked = lock.isHeldByCurrentThread
+        if (s == null || kernelLocked) {
+            // 接続層は、カーネルロックを持たずに呼ぶ。持っている（ロックの順）なら、捨てるかもメインスレッドに任せる
+            val discard = !kernelLocked && !hostReceives(onProcessThread = true)
             lock.withLock {
                 // 画面がなく、受け取る者もいない: 次の tick を待たせずに、その場で捨てる
-                if (sink == null && !receives) discardLocked()
+                if (discard && sink == null) discardLocked()
                 unreserveLocked(rt)
             }
             return 0
@@ -314,9 +316,21 @@ internal class Console(private val machine: Machine) {
         markDirty()
     }
 
+    /**
+     * 接続層が、画面のない台の出力を受け取るか。接続層が例外を投げたら、ログに出して、受け取らないとして扱う（ADR 0044）。
+     * プロセスのスレッドで尽きたスタックは、ゲストの呼び出しの深さによるので、そのまま投げる（ADR 0043）
+     */
+    private fun hostReceives(onProcessThread: Boolean): Boolean = try {
+        machine.host.receivesConsoleOutput()
+    } catch (t: Throwable) {
+        if (isFatal(t) || onProcessThread && t is StackOverflowError) throw t
+        machine.reportHostFailure(Machine.HostFailureKind.CONSOLE_OUTPUT, t)
+        false
+    }
+
     /** 画面がない: 列の全部と [tail] を接続層に渡す（受け取らないなら捨てる） */
     private fun deliverToHost(tail: ByteArray) {
-        val receives = machine.host.receivesConsoleOutput()
+        val receives = hostReceives(onProcessThread = false)
         val output = lock.withLock { (if (receives) peekLocked(Int.MAX_VALUE) else EMPTY).also { discardLocked() } }
         if (!receives) return
         val bytes = if (tail.isEmpty()) output else output + tail
