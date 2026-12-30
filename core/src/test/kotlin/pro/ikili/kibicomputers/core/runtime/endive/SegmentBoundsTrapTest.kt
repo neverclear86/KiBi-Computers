@@ -114,7 +114,9 @@ class SegmentBoundsTrapTest {
                 val wasm = WitTool.wat(wat)
                 for ((kind, bytes) in listOf("計測なし" to wasm, "計測あり" to FuelInjector.inject(wasm).bytes)) {
                     val thrown = runCatching { runtime.load(bytes).instantiate(config).close() }.exceptionOrNull()
-                    if (thrown !is WasmException) bad += "$name・$kind $wat: $thrown"
+                    // 漏れた IndexOutOfBoundsException は、トラップ（WasmException の一種）に変わって原因に残る
+                    val leaked = generateSequence(thrown) { it.cause }.any { it is IndexOutOfBoundsException }
+                    if (thrown !is WasmException || leaked) bad += "$name・$kind $wat: $thrown（原因: ${thrown?.cause}）"
                 }
             }
         }
