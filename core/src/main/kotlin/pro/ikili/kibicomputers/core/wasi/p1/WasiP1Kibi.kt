@@ -34,7 +34,7 @@ import pro.ikili.kibicomputers.core.wasi.kibi.KibiTty
  *
  * import は WIT から Canonical ABI の core の形そのままに導く（Q2-B）: モジュール名は `<ns>:<pkg>/<interface>@<版>`、
  * 関数名は wit-bindgen と同じ（`[static]`・`[method]`・`[resource-drop]`）。可変長の結果はゲストの `cabi_realloc` で場所を取る。
- * resource のハンドルはカーネルの fd 番号（Q3-A）。版は完全一致だけを受け付ける（Q5-A）。
+ * resource のハンドルはカーネルの fd 番号（Q3-A）。版は `@0.1.<n>` を、n を問わず受け付ける（#1328。下の段落）。
  *
  * | モジュール | 名前 | core の型 |
  * | --- | --- | --- |
