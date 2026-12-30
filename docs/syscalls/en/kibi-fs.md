@@ -17,6 +17,7 @@ interface mounts {
         image,
         tmp,
         dev,
+        other,
     }
     record fs-usage {
         total-bytes: u64,
@@ -92,4 +93,4 @@ Module: `kibi:fs/mounts@0.1.0`
 | `mount-info` | `point @0`, `@4`; `source @8`, `@12`; `kind: u8 @16`; `read-only: u8 @17`; `id: u32 @20`; the `usage` discriminant `u8 @24` and `fs-usage @32` | 72 / 8 |
 | `disk-info` | `source @0`, `@4`; `capacity-bytes: u64 @8`; `max-entries: u32 @16`; the `mount-point` discriminant `u8 @20`, `ptr @24`, `len @28` | 32 / 8 |
 
-The `fs-kind` discriminants are `disk` = 0, `image` = 1, `tmp` = 2, `dev` = 3. Padding and unused value space are filled with 0.
+The `fs-kind` discriminants are `disk` = 0, `image` = 1, `tmp` = 2, `dev` = 3, `other` = 4. `other` is reserved for kinds added later and is not returned today (if you get it, look at `source`). Padding and unused value space are filled with 0.

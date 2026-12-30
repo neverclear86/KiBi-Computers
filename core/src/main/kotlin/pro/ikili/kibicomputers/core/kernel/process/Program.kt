@@ -4,8 +4,10 @@ import pro.ikili.kibicomputers.core.kernel.fd.StdioSource
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSpec
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.persist.SavedModule
+import pro.ikili.kibicomputers.core.runtime.DeclaredKibiImports
 import pro.ikili.kibicomputers.core.runtime.Instrumentation
 import pro.ikili.kibicomputers.core.runtime.InterpreterUse
+import pro.ikili.kibicomputers.core.runtime.KibiImportNames
 import pro.ikili.kibicomputers.core.runtime.WasmLoadException
 import pro.ikili.kibicomputers.core.runtime.WasmModule
 import pro.ikili.kibicomputers.core.runtime.WasmRuntime
@@ -130,6 +132,8 @@ internal class Program private constructor(
      * （`ModuleStore`）にも、保存のときにここから書く（[savedModule]）。書き換えない。コンポーネントは、保存できず置き場に要らないので `null`
      */
     val sourceBytes: ByteArray? = null,
+    /** 読み込みの入口で版を直した `kibi:*` の import の、元の名前（#1328。断る文に出す）。コンポーネントは直さないので空 */
+    val declaredImports: DeclaredKibiImports = DeclaredKibiImports.NONE,
 ) {
     /** 保存データが指すモジュール（[sourceBytes] と、そのハッシュ。#1285）。保存できないコンポーネントは `null` */
     val savedModule: SavedModule? = sourceBytes?.let { SavedModule(moduleSource.originalHash, it) }
@@ -232,7 +236,8 @@ internal class Program private constructor(
         fun cacheWaitImports(bytes: ByteArray, waitImports: Set<String>): Set<String> = if (isComponent(bytes)) emptySet() else waitImports
 
         /**
-         * [bytes] をそのまま [runtime] に読み込ませ、同じ bytes からハッシュを作る（読み込んだものと識別子がずれない）。
+         * [bytes] を [runtime] に読み込ませ、読み込んだバイト列からハッシュを作る（読み込んだものと識別子がずれない）。
+         * 変えるのは `kibi:*` の import の版の綴りだけ（[KibiImportNames]。#1328）。[moduleSource] と [sourceBytes] は元の [bytes] のもの。
          *
          * [limits] があれば、読み込む前に構造の上限を確かめ、時間の上限を守る（#40。[ModulePrescan]・[LoadDeadline]）。
          * 時間は [runtime] に渡す直前まで確かめ、渡した後は超えても結果を使う（#1214）
@@ -242,17 +247,20 @@ internal class Program private constructor(
             val copy = bytes.copyOf()
             val deadline = limits?.let { LoadDeadline(it.timeLimitNanos) }
             if (limits != null) ModulePrescan.check(copy, limits, deadline)
+            val normalized = KibiImportNames.normalize(copy)
             deadline?.check("パース・検証・コンパイルの前")
-            val module = runtime.load(copy, deadline?.remainingNanos ?: Long.MAX_VALUE, limits?.maxCompileWork ?: Long.MAX_VALUE)
-            val hash = ModuleHash.of(copy)
+            val module = runtime.load(normalized.bytes, deadline?.remainingNanos ?: Long.MAX_VALUE, limits?.maxCompileWork ?: Long.MAX_VALUE)
+            val hash = ModuleHash.of(normalized.bytes)
+            val originalHash = if (normalized.bytes === copy) hash.bytes() else ModuleSource.sha256(copy)
             val retained = module.retainedCodeBytes
             return Program(
                 hash,
                 module,
-                ModuleSource(hash.bytes(), false, emptyList(), 0, false),
+                ModuleSource(originalHash, false, emptyList(), 0, false),
                 cacheWeight = copy.size + retained,
                 retainedCodeBytes = retained,
                 sourceBytes = copy,
+                declaredImports = normalized.declared,
             )
         }
 
@@ -262,6 +270,9 @@ internal class Program private constructor(
          *
          * [limits] があれば、挿入する前に構造の上限を確かめ、変換・挿入の全体で時間の上限を守る（#40）。
          * 時間は [runtime] に渡す直前まで確かめ、渡した後（パース・検証・コンパイル）は超えても結果を使う（#1214）
+         *
+         * 挿入の前に、`kibi:*` の import の版の綴りを基準の版に直す（[KibiImportNames]。#1328）。[waitImports] は基準の版で書いた名前。
+         * [moduleSource] のハッシュ・[sourceBytes]・[cacheWeight] は、直す前の [bytes] のもの。
          *
          * [waitImports] が空でなければ、挿入の後に待機点への変換（`Asyncify`、#329）をかける。順番は
          * 「構造の上限の確認 → 燃料の計測コードの挿入 → 変換 → パースと検証」（理由は [Instrumentation]。#341）。変換できない作り（v128 のローカル、末尾呼び出しなど）は、
@@ -278,6 +289,7 @@ internal class Program private constructor(
         fun loadMetered(runtime: WasmRuntime, bytes: ByteArray, limits: ModuleLimits? = null, waitImports: Set<String> = emptySet()): Program {
             val deadline = limits?.let { LoadDeadline(it.timeLimitNanos) }
             if (limits != null) ModulePrescan.check(bytes, limits, deadline)
+            val normalized = KibiImportNames.normalize(bytes)
             // 待機点への変換（Asyncify.transform）は、燃料の計測コードを挿入した後のバイト列を Endive の parse に最大 2 回（段1と、断られたときの段2）かけるので、
             // 変換にかける前にも数える（#1042）。変換しない（[waitImports] が空の）ときは、このバイト列がそのまま下の確かめに渡るので、ここでは数えない
             val afterFuel: (ByteArray) -> Unit = { metered ->
@@ -288,7 +300,7 @@ internal class Program private constructor(
                 }
             }
             val applied = try {
-                Instrumentation.applyDetailed(bytes, waitImports, checkpoint = { stage -> deadline?.check(stage) }, afterFuel = afterFuel)
+                Instrumentation.applyDetailed(normalized.bytes, waitImports, checkpoint = { stage -> deadline?.check(stage) }, afterFuel = afterFuel)
             } catch (e: AsyncifyUnsupported) {
                 throw WasmLoadException("待機点に変換できない: ${e.message ?: "理由不明"}", e)
             }
@@ -318,6 +330,7 @@ internal class Program private constructor(
                 cacheWeight = bytes.size + retained,
                 retainedCodeBytes = retained,
                 sourceBytes = bytes,
+                declaredImports = normalized.declared,
             )
         }
 

@@ -8,7 +8,11 @@ import org.junit.jupiter.api.assertDoesNotThrow
 import org.junit.jupiter.api.assertThrows
 import pro.ikili.kibicomputers.core.kernel.Harness
 import pro.ikili.kibicomputers.core.kernel.Machine
+import pro.ikili.kibicomputers.core.kernel.eventually
 import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
+import pro.ikili.kibicomputers.core.kernel.process.ProcessState
+import pro.ikili.kibicomputers.core.kernel.process.Program
+import pro.ikili.kibicomputers.core.kernel.stateOf
 import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
@@ -101,7 +105,55 @@ class WasiP1ImportCheckTest {
     fun `独自拡張の版が違えば断る`() {
         assertNoexec(load(command(Triple("kibi:computer/memory@0.2.0", "remaining", emptyList<Int>() to listOf(0x7e)))), "版が違う")
         assertNoexec(load(command(Triple("kibi:computer/memory", "remaining", emptyList<Int>() to listOf(0x7e)))), "版が違う")
-        assertNoexec(load(command(Triple("kibi:kernel/events@0.1.1", "[resource-drop]event-queue", listOf(I32) to emptyList()))), "版が違う")
+    }
+
+    /** 実行ファイルと同じ道（読み込み → ドライバー）で断り、画面に出す理由が [reason] になる */
+    private fun assertRefused(reason: String, vararg imports: Triple<String, String, Pair<List<Int>, List<Int>>>) {
+        val program = Program.loadMetered(runtime, command(*imports), null, WasiP1.WAIT_IMPORTS)
+        val e = assertThrows<FsException> { KernelDrivers.DEFAULT.create(program) }
+        assertEquals(Errno.NOEXEC, e.errno)
+        assertEquals(reason, e.userReason)
+    }
+
+    @Test
+    fun `0点1系は版を問わず受け、ない関数は元の版の付いた理由で断る（#1328）`() {
+        val ticks = emptyList<Int>() to listOf(0x7e)
+        for (v in listOf("0.1.0", "0.1.1", "0.1.9", "0.1.123456789012345678901234567890")) {
+            val program = Program.loadMetered(runtime, command(Triple("kibi:computer/clock@$v", "uptime-ticks", ticks)), null, WasiP1.WAIT_IMPORTS)
+            assertDoesNotThrow(v) { KernelDrivers.DEFAULT.create(program) }
+        }
+        val outdated = "is not in this version of the mod (the mod may be outdated)"
+        assertRefused("import kibi:computer/clock@0.1.7#nope $outdated", Triple("kibi:computer/clock@0.1.7", "nope", ticks))
+        assertRefused("import kibi:computer/clock@0.1.7#uptime-ticks has the wrong type", Triple("kibi:computer/clock@0.1.7", "uptime-ticks", emptyList<Int>() to listOf(I32)))
+        // 知らないインターフェースは、版がホストより新しいときだけ、MOD が古いのかもしれないと伝える
+        assertRefused("import kibi:gpu/screen@0.1.3#draw $outdated", Triple("kibi:gpu/screen@0.1.3", "draw", ticks))
+        assertRefused("import kibi:gpu/screen@0.1.0.draw is not available on this computer", Triple("kibi:gpu/screen@0.1.0", "draw", ticks))
+        assertRefused("import kibi:io/pipe-streams@0.1.0.create is not available on this computer", Triple("kibi:io/pipe-streams@0.1.0", "create", ticks))
+        for (bad in listOf("@0.2.0", "", "@0.1.1-rc", "@0.1.1+b", "@0.1.01", "@0.1", "@1.1.0")) {
+            assertRefused("unsupported version kibi:computer/clock$bad (this computer has kibi 0.1)", Triple("kibi:computer/clock$bad", "uptime-ticks", ticks))
+        }
+        assertRefused("import kibi:gpu/screen@0.2.0.draw is not available on this computer", Triple("kibi:gpu/screen@0.2.0", "draw", ticks))
+    }
+
+    @Test
+    fun `1つのモジュールに0点1系の違う版が混ざり、同じ関数を二重にimportしても動く（#1328）`() = timeout(Duration.ofSeconds(60)) {
+        val wasm = WasmBinary().run {
+            val ticks = listOf("0.1.0", "0.1.1", "0.1.2").map { importFunc("kibi:computer/clock@$it", "uptime-ticks", emptyList(), listOf(0x7e)) }
+            // どの版の uptime-ticks も呼べる（結果は捨てる）
+            val body = ticks.flatMap { listOf(0x10, it, 0x1a) }
+            exportFunc(WasiP1Driver.START, func(emptyList(), emptyList(), code(*body.toTypedArray())))
+            build()
+        }
+        Harness(execRuntime = EndiveRuntime()).use { h ->
+            val m = h.machine(fuelPerTick = 10_000_000)
+            m.install("/bin/mixed", wasm)
+            val pid = m.exec("/bin/mixed", KernelDrivers.DEFAULT)
+            eventually(60_000, "終わらない") {
+                h.scheduler.tick()
+                m.stateOf(pid).isTerminal
+            }
+            assertEquals(ProcessState.EXITED, m.stateOf(pid))
+        }
     }
 
     private val open = Triple(WasiP1Kibi.EVENTS, "[static]event-queue.open", listOf(I32, I32, I32, I32, I32) to emptyList<Int>())
@@ -277,7 +329,6 @@ class WasiP1ImportCheckTest {
         assertNoexec(load(command(Triple(WasiP1Kibi.CLOCK, "uptime-ticks", emptyList<Int>() to listOf(I32)))), "型が違う")
         // 版が違う
         assertNoexec(load(command(Triple("kibi:kernel/timers@0.2.0", "[resource-drop]timer", listOf(I32) to emptyList()))), "版が違う")
-        assertNoexec(load(command(Triple("kibi:computer/clock@0.1.1", "world-ticks", emptyList<Int>() to listOf(I64)))), "版が違う")
         // 表にない関数・p2 と p3 の interface
         assertNoexec(load(command(Triple(WasiP1Kibi.TIMERS, "[method]timer.wait", listOf(I32, I32) to emptyList()))), "許可していない")
         assertNoexec(load(command(Triple(WasiP1Kibi.CLOCK, "now", emptyList<Int>() to listOf(I64)))), "許可していない")

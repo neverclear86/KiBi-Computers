@@ -3165,7 +3165,8 @@ class ComponentLoaderTest {
         fun component(import: String) = wat("(component $import)")
         assertDoesNotThrow { ComponentLoader.load(component("""(import "wasi:cli/stdout@0.2.3" (instance))""")) }
         assertDoesNotThrow { ComponentLoader.load(component("""(import "kibi:kernel/events@0.1.0" (instance))""")) }
-        assertMessage(rejects(component("""(import "kibi:kernel/events@0.2.0" (instance))""")), "@0.1.0")
+        assertDoesNotThrow { ComponentLoader.load(component("""(import "kibi:kernel/events@0.1.1" (instance))""")) }
+        assertMessage(rejects(component("""(import "kibi:kernel/events@0.2.0" (instance))""")), "@0.1.<n>")
         assertMessage(rejects(component("""(import "kibi:kernel/events" (instance))""")), "版なし")
         assertMessage(rejects(component("""(import "acme:foo/bar@1.0.0" (instance))""")), "名前空間 acme")
         assertMessage(rejects(component("""(import "plain" (instance))""")), "インターフェースの名前")

@@ -313,9 +313,9 @@ KiBi のコンピューターは、Minecraft の中のブロック（ケース�
 | 層 | 状態 | 中身 |
 | --- | --- | --- |
 | WASI p1 | 【完了】 | `fd_*`・`path_*`・`poll_oneoff`・args・environ・clock・random・`proc_exit`。preopen は fd 3 の `/` 1 つ（0070〜0072）。`sock_*`・`proc_raise` は `NOSYS`。入口は `_start` だけ。 |
-| `kibi:*` WIT | 【p1・p2 完了】 | 6 パッケージ（kernel・process・io・device・computer・fs。network は未）。全部 `@0.1.0` で、版は完全一致（0073）。<br>・p1 へは、Canonical ABI で平らにした import で出す。<br>・resource のハンドルは fd 番号、エラーは共通の `error-code`。<br>・WASIX には揃えない。 <!-- check: kibi-wit-packages=6 --> <!-- check: kibi-wit-package-names=kernel,process,io,device,computer,fs --> <!-- check: kibi-wit-version=0.1.0 --> |
+| `kibi:*` WIT | 【p1・p2 完了】 | 6 パッケージ（kernel・process・io・device・computer・fs。network は未）。全部 `@0.1.0` で、`@0.1.<n>` を n を問わず受ける（1328）。<br>・p1 へは、Canonical ABI で平らにした import で出す。<br>・resource のハンドルは fd 番号、エラーは共通の `error-code`。<br>・WASIX には揃えない。 <!-- check: kibi-wit-packages=6 --> <!-- check: kibi-wit-package-names=kernel,process,io,device,computer,fs --> <!-- check: kibi-wit-version=0.1.0 --> |
 | WASI p2 + Component Model | 【コマンドのみ】 | 自前で実装（0260）。<br>・読み込みは wasm-tools で検証する（0262）。<br>・燃料はインスタンス間で共有する（0263）。<br>・Canonical ABI は仕様を固定（0264）。<br>・動くもの: `wasi:cli`・`clocks`・`random`・`io`・`filesystem`。`sockets` は空、`http` は未。<br>・<b>状態は保存できない。</b>保存のたびに、写しの中で殺す。 |
-| WASI p3 | 【未着手】 | コードはない。`wasi:*@0.3` は `NOEXEC`。`kibi:*` の `*-async` は、WIT だけの仮置き。 |
+| WASI p3 | 【未着手】 | コードはない。`wasi:*@0.3` は `NOEXEC`。`kibi:*` の p3 向けの interface は、公開しない下書き（`core/src/main/wit-draft/p3/`。1328）。 |
 
 **ホスト関数の費用と、1 回の上限**: [resources.md](resources.md) に移した（#1290）。
 
@@ -329,7 +329,6 @@ KiBi のコンピューターは、Minecraft の中のブロック（ケース�
 
 - **p1 と p2 の「同じ意味」を合わせる後追い**が続いた（#760→#794→#795→#816→#865→#885）。どちらに合わせるかが書かれていない。→ 決定 5（ADR 1183。差の表は `docs/syscalls/{ja,en}/p2-p3.md` の「p1 との差」）
 - ADR 0316 の本文（68 行目）は、変換できない p1 を BLOCKING で動かすと読める。実装は、すでに `NOEXEC` で断っている。→ 決定 3 で直す。
-- p3 の仮置きの WIT が、p2 向けと同じ場所に並んでいて紛らわしい。
 
 ### 3.9 保存と復元
 
@@ -549,7 +548,7 @@ KiBi のコンピューターは、Minecraft の中のブロック（ケース�
 - <b>入らない。</b>展開後の OS は、項目の分を足すと約 1.10 MiB。ティア 1 のディスクは 1 MiB。
 - <b>更新できない。</b>HDD から起動すると、`image:os` がどこにも見えない。
 - <b>直せない。</b>inittab や init を壊すと、その台は起動しなくなる。BASIC は STORAGE が 1 スロットしかない。
-- **古いバイナリがワールドに残る。**`kibi:*` は版の完全一致なので、ABI を変えると、インストール済みの HDD が全部動かなくなる。
+- **古いバイナリがワールドに残る。**`kibi:*` は v0.1.0 まで版を上げずに形を変えるので、ABI を変えると、インストール済みの HDD が動かなくなる。
 - <b>1,000 台の基準が変わる。</b>起動のたびに、台ごとにホストのファイルから読むことになる。
 
 そこで、2 案を比べます。

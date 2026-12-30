@@ -14,7 +14,7 @@ The extensions are defined as WIT packages named `kibi:<area>`. WASI p1 programs
 | `kibi:computer@0.1.0` | `memory`, `clock`, `power`, `access` | [kibi:computer](./kibi-computer.md) |
 | `kibi:fs@0.1.0` | `mounts` | [kibi:fs](./kibi-fs.md) |
 
-Interfaces whose names end in `-poll`, `-async`, or `-streams` are for p2 and p3 and cannot be imported from p1. `-poll` and `-streams` work in p2 (#685); `-async` is a provisional one for p3 ([p2 and p3 plans](./p2-p3.md)). The current time and the monotonic clock come from WASI `clock_time_get`; they are not in `kibi:*`.
+Interfaces whose names end in `-poll` or `-streams` are for p2 and cannot be imported from p1 ([p2 and p3 plans](./p2-p3.md)). The current time and the monotonic clock come from WASI `clock_time_get`; they are not in `kibi:*`.
 
 The original WIT files (with descriptive comments, in Japanese) are in [`core/src/main/wit/`](https://github.com/neverclear86/KiBi-Computers/tree/main/core/src/main/wit) in the repository. The WIT on each page is that WIT with the comments removed.
 
@@ -170,7 +170,10 @@ The other `kibi:*` functions do not wait. `shutdown` and `reboot` in `kibi:compu
 
 ## Versions
 
-- Every package is `@0.1.0`. The loader accepts only an exact version match; another version or a name without a version fails with `NOEXEC`
+- Every package is `@0.1.0`
+- The loader accepts `@0.1.<n>` and links every n to the same implementation. Even if n is newer than this mod, the program runs as long as every function it uses exists. One program may mix different n
+- If a program uses a function this mod does not have, it fails with `NOEXEC`, and the screen shows the function and the version (for example, `import kibi:process/process@0.1.7#foo is not in this version of the mod (the mod may be outdated)`)
+- Other versions such as `@0.2.0`, names without a version, and versions with `-rc` or `+build` fail with `NOEXEC`
 - Until the first release (v0.1.0), compatibility may break without a version bump
 
 ## Relation to WASIX

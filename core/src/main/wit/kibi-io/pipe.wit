@@ -1,6 +1,6 @@
 package kibi:io@0.1.0;
 
-/// パイプ（#59・#75。ADR 0059・0075）。p1 だけ。p2/p3 では pipe-streams・pipe-async を使う。
+/// パイプ（#59・#75。ADR 0059・0075）。p1 だけ。p2 では pipe-streams を使う。
 /// 読む端は fd_read・poll_oneoff の FD_READ、書く端は fd_write・FD_WRITE で使う（向きの違う使い方は bad-descriptor）。
 /// 書く端をすべて閉じると読む側は残りを読んだ後に EOF、読む端をすべて閉じると書く側は pipe。
 interface pipe {

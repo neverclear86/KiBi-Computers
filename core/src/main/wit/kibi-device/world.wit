@@ -12,9 +12,3 @@ world imports-p2 {
     include imports;
     import bus-poll;
 }
-
-/// p3 のゲスト向け（仮置き。ADR 0077）
-world imports-p3 {
-    include imports;
-    import bus-async;
-}

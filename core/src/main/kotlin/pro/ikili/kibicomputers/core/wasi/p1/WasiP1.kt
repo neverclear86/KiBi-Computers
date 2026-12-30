@@ -13,8 +13,10 @@ import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.kernel.vfs.fsError
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
+import pro.ikili.kibicomputers.core.runtime.DeclaredKibiImports
 import pro.ikili.kibicomputers.core.runtime.HostCost
 import pro.ikili.kibicomputers.core.runtime.HostFuel
+import pro.ikili.kibicomputers.core.runtime.component.ComponentImportPolicy
 import pro.ikili.kibicomputers.core.runtime.validation.UserReasons
 import pro.ikili.kibicomputers.core.runtime.WasmAsyncState
 import pro.ikili.kibicomputers.core.runtime.WasmExternKind
@@ -158,34 +160,36 @@ internal object WasiP1 {
      *
      * 許すのは `wasi_snapshot_preview1` の、仕様にある名前の関数だけ。実装している関数は型も一致しなければならない
      * （インスタンスを作るときのリンクの失敗を、読み込みのときに分かるようにする）。
-     * 独自拡張（`kibi:` で始まるモジュール。[WasiP1Kibi]。#73）は、出している関数だけを、型が一致するときに許す。版は完全一致だけ
-     * （`@0.2.0` などは断る）。`cabi_realloc` が要る関数を import するなら、モジュールが `cabi_realloc: (i32, i32, i32, i32) -> i32` を
+     * 独自拡張（`kibi:` で始まるモジュール。[WasiP1Kibi]。#73）は、出している関数だけを、型が一致するときに許す。`@0.1.<n>` の版は、
+     * 読み込みの入口（`KibiImportNames`）で基準の版に直してあるので、ここで見るのは基準の版だけ（残っている `@0.2.0` などは断る）。
+     * [declared] は直す前の名前の表で、断る文に元の版を出すのに使う（#1328）。`cabi_realloc` が要る関数を import するなら、モジュールが `cabi_realloc: (i32, i32, i32, i32) -> i32` を
      * export していなければ断る。モジュール `kibi` は燃料・待機点への変換の予約の空間なので、ゲストの import は断る
      * （#408 の旧名 `kibi.memory_*` も。今は [WasiP1Kibi.MEMORY]）。
      * メモリ・テーブル・グローバル・タグの import や、ほかのモジュール名（`env` など）は断る。
      */
     @Throws(FsException::class)
-    fun checkImports(module: WasmModule) {
+    fun checkImports(module: WasmModule, declared: DeclaredKibiImports = DeclaredKibiImports.NONE) {
         var needsRealloc: String? = null
         for (imp in module.imports) {
-            val name = "${imp.module}.${imp.name}"
+            val declaredModule = declared.moduleOf(imp.module, imp.name)
+            val name = "$declaredModule.${imp.name}"
             fun refuse(message: String, userReason: String = UserReasons.notAvailable(name)): Nothing =
                 fsError(Errno.NOEXEC, message, userReason)
             if (imp.module.startsWith(WasiP1Kibi.PREFIX)) {
                 if (imp.kind != WasmExternKind.FUNCTION) refuse("関数でない import は許可していない: $name（${imp.kind}）")
+                // 版の付いたモジュール名の後ろに `.` で関数名をつなぐと読みにくいので、画面の文は `#` で区切る
+                val shown = "$declaredModule#${imp.name}"
                 if (imp.module !in WasiP1Kibi.modules) {
                     val base = imp.module.substringBefore('@')
-                    val supported = WasiP1Kibi.modules.filter { it.substringBefore('@') == base }
-                    if (supported.isNotEmpty()) {
+                    if (WasiP1Kibi.modules.any { it.substringBefore('@') == base }) {
                         refuse(
-                            "独自拡張の版が違う: ${imp.module}（出しているのは $supported）",
-                            UserReasons.unsupportedVersion(imp.module, supported.joinToString()),
+                            "独自拡張の版が違う: $declaredModule（出しているのは ${ComponentImportPolicy.KIBI_SUPPORTED}）",
+                            UserReasons.unsupportedVersion(declaredModule, ComponentImportPolicy.KIBI_SUPPORTED),
                         )
                     }
-                    refuse("許可していない import: $name")
+                    val reason = if (ComponentImportPolicy.isNewerKibi(declaredModule)) UserReasons.notInThisVersion(shown) else UserReasons.notAvailable(name)
+                    refuse("許可していない import: $name", reason)
                 }
-                // 版の付いたモジュール名の後ろに `.` で関数名をつなぐと読みにくいので、画面の文は `#` で区切る
-                val shown = "${imp.module}#${imp.name}"
                 val expected = WasiP1Kibi.typeOf(imp.module, imp.name)
                     ?: refuse("許可していない import: $name", UserReasons.notInThisVersion(shown))
                 if (imp.functionType != expected) {

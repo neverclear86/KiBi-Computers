@@ -38,7 +38,7 @@ internal object KernelDrivers {
             val module = program.module
             val isCommand = module.exports.any { it.name == WasiP1Driver.START && it.kind == WasmExternKind.FUNCTION }
             if (!isCommand) fsError(Errno.NOEXEC, "動かせる形でない（${WasiP1Driver.START} がない）", UserReasons.NO_START)
-            WasiP1.checkImports(module)
+            WasiP1.checkImports(module, program.declaredImports)
             return WasiP1Driver(module)
         }
     }

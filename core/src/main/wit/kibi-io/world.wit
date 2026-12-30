@@ -12,9 +12,3 @@ world imports-p2 {
     import pipe-streams;
     import tty;
 }
-
-/// p3 のゲスト向け（仮置き。ADR 0075・0427）
-world imports-p3 {
-    import pipe-async;
-    import tty;
-}

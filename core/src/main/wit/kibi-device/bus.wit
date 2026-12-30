@@ -16,7 +16,7 @@ interface bus {
         info: func() -> device-info;
         /// メソッドの一覧
         methods: func() -> list<method-info>;
-        /// 呼んで、結果まで待つ
+        /// 呼んで、結果まで待つ。待つ間、p1・p2 では呼んだプログラム全体が止まる。p3 では、呼んだインスタンス全体が止まる
         invoke: func(method: string, args: list<value>) -> result<list<value>, call-error>;
         /// 待たずに積む（1プロセス 16 個、1 台の合計で 64 個まで。どちらも超えたら kernel(again)）
         start: func(method: string, args: list<value>) -> result<pending-call, call-error>;

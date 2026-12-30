@@ -4,7 +4,7 @@ package kibi:kernel@0.1.0;
 ///
 /// p1 では、`timer` のハンドルはカーネルの fd 番号。鳴った回数が 1 以上の間、`poll_oneoff` の `FD_READ` で待てる。
 /// 時計は `wasi:clocks/monotonic-clock`（p1 の `clock_time_get(MONOTONIC)`）と同じで、単位はナノ秒。
-/// p2 の `pollable`・p3 の async での待ち方は、`wasi:io` に依存しないよう別の interface（`timers-poll`・`timers-async`）に置く。
+/// p2 の `pollable` での待ち方は、`wasi:io` に依存しないよう別の interface（`timers-poll`）に置く。
 interface timers {
     use types.{error-code};
     use events.{event-queue};

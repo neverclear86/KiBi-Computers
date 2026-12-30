@@ -43,6 +43,7 @@ typedef struct {
 #define KIBI_FS_KIND_IMAGE 1
 #define KIBI_FS_KIND_TMP 2
 #define KIBI_FS_KIND_DEV 3
+#define KIBI_FS_KIND_OTHER 4 // 後から増える種類の受け皿（まだ返らない。#1328）
 
 // record fs-usage（40 バイト、align 8）。使用量は管理の分を含むので du とは合わない。tmp の空きは目安
 typedef struct {

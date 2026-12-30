@@ -25,8 +25,8 @@ internal object KibiFs {
     /** `list-mounts`・`list-disks` で、呼び出しごとの燃料に加えて1件ごとに払う燃料（仮の値。確定は #251） */
     const val MOUNT_LIST_FUEL_PER_ENTRY: Long = 10
 
-    /** WIT の `fs-kind`。[ordinal] が判別子（`disk` 0・`image` 1・`tmp` 2・`dev` 3） */
-    enum class Kind { DISK, IMAGE, TMP, DEV }
+    /** WIT の `fs-kind`。[ordinal] が判別子（`disk` 0・`image` 1・`tmp` 2・`dev` 3・`other` 4）。[OTHER] は後から増える種類の受け皿で、まだ返さない（#1328） */
+    enum class Kind { DISK, IMAGE, TMP, DEV, OTHER }
 
     /** `mount-info` 1つ（ABI に依らない形）。[usage] が `null` なら `none` */
     data class MountInfo(val point: String, val source: String, val kind: Kind, val readOnly: Boolean, val id: Int, val usage: FsUsage?)

@@ -1,6 +1,6 @@
 package kibi:fs@0.1.0;
 
-/// マウントの操作（#56。ADR 0056）。p1・p2・p3 で共通（待たない関数なので -poll・-async の版は置かない）。
+/// マウントの操作（#56。ADR 0056）。p1・p2 で共通（待たない関数なので -poll の版は置かない）。
 /// 挿したディスクは、カーネルが /mnt/<識別子の先頭8文字> に自動でマウントし、kibi:kernel/events のキューに
 /// 種類 "disk-inserted"・"disk-removed"（source ""、values は [識別子, マウントの位置]。マウントしていなければ位置は ""）が届く。
 interface mounts {
@@ -26,6 +26,8 @@ interface mounts {
         tmp,
         /// デバイスファイルの /dev（source "dev"）
         dev,
+        /// 上のどれでもない（後から増える種類。今は返らない）。中身は source で見分ける
+        other,
     }
 
     /// 容量と使用量（#453、ADR 0453）。使用量は管理の分（ディスクは項目ごとの 256 バイト、tmpfs は項目ごとの分と 4 KiB 単位の塊）を含むので、

@@ -38,6 +38,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmModule
 import pro.ikili.kibicomputers.core.runtime.WasmRuntime
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
+import pro.ikili.kibicomputers.core.wasi.kibi.KibiVersions
 import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicInteger
@@ -90,7 +91,8 @@ class WasiP1KibiProcessTest {
         }
     }
 
-    private inner class Run(val h: Harness, val m: Machine, mode: Mode, args: List<String>) {
+    /** [wasm] は親と子の実行ファイル（既定はテストのプログラムのまま） */
+    private inner class Run(val h: Harness, val m: Machine, mode: Mode, args: List<String>, wasm: ByteArray = bytes) {
         private val output: Int
         private val text = StringBuilder()
         val pid: Int
@@ -101,7 +103,7 @@ class WasiP1KibiProcessTest {
             m.vfs.createDirectory(VfsPath.parse("/bin"))
             m.vfs.createDirectory(VfsPath.parse("/home"))
             val files = listOf(
-                "/bin/kp" to bytes,
+                "/bin/kp" to wasm,
                 "/bin/text" to "not wasm".toByteArray(),
                 // シバンのスクリプト（#452 の list-processes の argv）
                 "/bin/hang.sh" to "#!/bin/kp hang\n".toByteArray(),
@@ -111,7 +113,11 @@ class WasiP1KibiProcessTest {
                 m.vfs.write(f, b, 0, b.size)
             }
             output = m.lock.withLockValue { m.kernel.objects.add(ByteStream(64 * 1024)) }
-            val program = if (mode == Mode.UNWIND) asyncProgram else plainProgram
+            val program = when {
+                wasm !== bytes -> Program.loadMetered(EndiveRuntime(), wasm, null, WasiP1.WAIT_IMPORTS)
+                mode == Mode.UNWIND -> asyncProgram
+                else -> plainProgram
+            }
             val out = StdioSource.Object(output, HandleRights.WRITE)
             val options = SpawnOptions(
                 allowUnmetered = !program.module.isFuelMetered,
@@ -407,11 +413,11 @@ class WasiP1KibiProcessTest {
     }
 
     /** 子の読み込みを止めたまま、親が spawn で待つところまで進める */
-    private fun gated(mode: Mode, block: Run.(GatedRuntime) -> Unit) = timeout(Duration.ofSeconds(120)) {
+    private fun gated(mode: Mode, wasm: ByteArray = bytes, block: Run.(GatedRuntime) -> Unit) = timeout(Duration.ofSeconds(120)) {
         val runtime = GatedRuntime(EndiveRuntime())
         harness(mode, runtime).use { h ->
             try {
-                val r = Run(h, h.machine(fuelPerTick = 10_000_000), mode, listOf("run", "exit", "5"))
+                val r = Run(h, h.machine(fuelPerTick = 10_000_000), mode, listOf("run", "exit", "5"), wasm)
                 r.waitUntil("読み込みに入らない") { runtime.loads.get() > 0 }
                 r.waitUntil("spawn で待たない: ${r.state()}") { r.state() == ProcessState.WAITING_EVENT || r.state() == ProcessState.WAITING_HOST }
                 r.block(runtime)
@@ -422,7 +428,13 @@ class WasiP1KibiProcessTest {
     }
 
     @Test
-    fun `待機点型は読み込みを巻き戻して待ち、開くと子を作る`() = gated(Mode.UNWIND) { runtime ->
+    fun `待機点型は読み込みを巻き戻して待ち、開くと子を作る`() = gated(Mode.UNWIND) { runtime -> parkedSpawn(runtime) }
+
+    @Test
+    fun `0点1系のほかの版を名乗るモジュールのspawnも、待機点型で巻き戻して待つ（#1328）`() =
+        gated(Mode.UNWIND, KibiVersions.relabel(bytes, 1)) { runtime -> parkedSpawn(runtime) }
+
+    private fun Run.parkedSpawn(runtime: GatedRuntime) {
         assertEquals(ProcessKind.WAIT_POINT, driver!!.kind)
         // 巻き戻している（スレッドを持たない）。子はまだない
         assertTrue(driver!!.kibiProcess!!.hasPendingSpawnForTest)

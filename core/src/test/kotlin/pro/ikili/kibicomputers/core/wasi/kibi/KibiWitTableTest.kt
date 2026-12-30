@@ -83,11 +83,11 @@ class KibiWitTableTest {
     }
 
     @Test
-    fun `今のWITの関数は、p3の仮置きを除いてすべて改訂の案にもある`() {
+    fun `今のWITの関数は、すべて改訂の案にもある`() {
         // 今の WIT に関数を足す・改名する PR が、案に写し忘れると落ちる（ADR 1276 の「案の寿命」5）。案にだけある関数は、まだ実装していない分
         if (!draftRoot.isDirectory) return
-        val missing = derived().filterNot { it.first.substringBefore('@').endsWith("-async") } - derived(draftRoot)
-        assertEquals(emptyList<Pair<String, String>>(), missing, "src/main/wit を変えたら、同じ変更を src/main/wit-draft/v0.1 にも入れる")
+        val missing = derived() - derived(draftRoot)
+        assertEquals(emptySet<Pair<String, String>>(), missing, "src/main/wit を変えたら、同じ変更を src/main/wit-draft/v0.1 にも入れる")
     }
 
     private fun witFiles(root: File): List<File> =
@@ -105,19 +105,18 @@ class KibiWitTableTest {
             setOf(WasiP1Kibi.IO_FD to "dup", WasiP1Kibi.IO_FD to "dup-to", WasiP1Kibi.IO_PIPE to "create"),
             io.filter { it.first == WasiP1Kibi.IO_FD || it.first == WasiP1Kibi.IO_PIPE }.toSet(),
         )
-        // p2・p3 だけの interface は p1 に出さない
-        for (m in listOf("kibi:io/pipe-streams@0.1.0", "kibi:io/pipe-async@0.1.0")) {
-            assertTrue(io.any { it.first == m }, "$m が WIT にない")
-            assertFalse(m in WasiP1Kibi.modules, "$m を p1 に出している")
-        }
+        // p2 だけの interface は p1 に出さない
+        val streams = "kibi:io/pipe-streams@0.1.0"
+        assertTrue(io.any { it.first == streams }, "$streams が WIT にない")
+        assertFalse(streams in WasiP1Kibi.modules, "$streams を p1 に出している")
     }
 
     @Test
-    fun `kibi_ioのp1のworldとp3のinterfaceはwasiを参照せず、p2はwasi_io_streamsのstreamだけを使う`() {
+    fun `kibi_ioのp1のworldはwasiを参照せず、p2はwasi_io_streamsのstreamだけを使う`() {
         val world = witText("kibi-io/world.wit")
         val imports = Regex("""world\s+imports\s*\{([^}]*)}""").find(world)!!.groupValues[1]
         assertFalse("wasi:" in imports, imports)
-        for (f in listOf("fd.wit", "pipe.wit", "pipe-async.wit", "tty.wit")) {
+        for (f in listOf("fd.wit", "pipe.wit", "tty.wit")) {
             assertFalse(useLines(witText("kibi-io/$f")).any { "wasi:" in it }, "$f が wasi:* を使っている")
         }
         val uses = useLines(witText("kibi-io/pipe-streams.wit")).filter { "wasi:" in it }
@@ -125,12 +124,12 @@ class KibiWitTableTest {
     }
 
     @Test
-    fun `kibi_io_ttyの関数はすべてp1に出していて、3つのworldがttyをimportし、ttyはwasiを参照しない`() {
+    fun `kibi_io_ttyの関数はすべてp1に出していて、2つのworldがttyをimportし、ttyはwasiを参照しない`() {
         val expected = setOf("is-tty", "get-mode", "set-mode", "get-size", "get-foreground", "set-foreground").map { WasiP1Kibi.IO_TTY to it }.toSet()
         assertEquals(expected, derived().filter { it.first == WasiP1Kibi.IO_TTY }.toSet())
         for (fn in expected) assertTrue(fn in WasiP1Kibi.functions, "$fn を p1 に出していない")
         val world = witText("kibi-io/world.wit")
-        for (w in listOf("imports", "imports-p2", "imports-p3")) {
+        for (w in listOf("imports", "imports-p2")) {
             val body = Regex("""world\s+$w\s*\{([^}]*)}""").find(world)!!.groupValues[1]
             assertTrue(Regex("""(?m)^\s*import\s+tty\s*;""").containsMatchIn(body), "$w が tty を import していない: $body")
         }
@@ -174,26 +173,24 @@ class KibiWitTableTest {
     }
 
     @Test
-    fun `kibi_kernelのp2とp3のinterfaceはWITにあり、p1には出さない`() {
+    fun `kibi_kernelのp2のinterfaceはWITにあり、p1には出さない`() {
         val wit = derived()
         val expected = mapOf(
             "kibi:kernel/timers-poll@0.1.0" to "subscribe",
             "kibi:kernel/events-poll@0.1.0" to "subscribe",
-            "kibi:kernel/timers-async@0.1.0" to "wait",
-            "kibi:kernel/events-async@0.1.0" to "take",
         )
         for ((m, f) in expected) {
-            assertTrue((m to f) in wit, "$m.$f が WIT にない（async func も読めること）")
+            assertTrue((m to f) in wit, "$m.$f が WIT にない")
             assertFalse(m in WasiP1Kibi.modules, "$m を p1 に出している")
         }
     }
 
     @Test
-    fun `kibi_kernelのp1とp3の部分はwasiを参照せず、p2はpipe-streamsと同じ版のwasi_io_pollのpollableだけを使う`() {
+    fun `kibi_kernelのp1の部分はwasiを参照せず、p2はpipe-streamsと同じ版のwasi_io_pollのpollableだけを使う`() {
         val world = witText("kibi-kernel/world.wit")
         val imports = Regex("""world\s+imports\s*\{([^}]*)}""").find(world)!!.groupValues[1]
         assertFalse("wasi:" in imports, imports)
-        for (f in listOf("types.wit", "events.wit", "timers.wit", "timers-async.wit", "events-async.wit", "world.wit")) {
+        for (f in listOf("types.wit", "events.wit", "timers.wit", "world.wit")) {
             assertFalse(useLines(witText("kibi-kernel/$f")).any { "wasi:" in it }, "$f が wasi:* を使っている")
         }
         assertFalse(useLines(witText("kibi-computer/clock.wit")).any { "wasi:" in it })
@@ -223,7 +220,7 @@ class KibiWitTableTest {
     }
 
     @Test
-    fun `kibi_processのprocessの関数はすべてp1に出し、process-pollとprocess-asyncは出さない`() {
+    fun `kibi_processのprocessの関数はすべてp1に出し、process-pollは出さない`() {
         val wit = derived()
         val expected = setOf(
             "[static]process.spawn", "[method]process.pid", "[method]process.status", "[method]process.kill", "[resource-drop]process",
@@ -235,14 +232,13 @@ class KibiWitTableTest {
         assertTrue(WasiP1Kibi.needsRealloc(WasiP1Kibi.PROCESS, "list-processes"))
         assertFalse("${WasiP1Kibi.PROCESS}.list-processes" in WasiP1.WAIT_IMPORTS)
         assertFalse(WasiP1Kibi.needsRealloc(WasiP1Kibi.PROCESS, "[static]process.spawn"))
-        for ((m, f) in listOf("kibi:process/process-poll@0.1.0" to "subscribe", "kibi:process/process-async@0.1.0" to "wait")) {
-            assertTrue((m to f) in wit, "$m.$f が WIT にない")
-            assertFalse(m in WasiP1Kibi.modules, "$m を p1 に出している")
-        }
+        val poll = "kibi:process/process-poll@0.1.0"
+        assertTrue((poll to "subscribe") in wit, "$poll が WIT にない")
+        assertFalse(poll in WasiP1Kibi.modules, "$poll を p1 に出している")
     }
 
     @Test
-    fun `kibi_processのp1の部分はwasiを参照せず、p2とp3はほかのkibiパッケージと同じ版のwasiだけを使う`() {
+    fun `kibi_processのp1の部分はwasiを参照せず、p2はほかのkibiパッケージと同じ版のwasiだけを使う`() {
         val world = witText("kibi-process/world.wit")
         val imports = Regex("""world\s+imports\s*\{([^}]*)}""").find(world)!!.groupValues[1]
         assertFalse("wasi:" in imports, imports)
@@ -254,10 +250,6 @@ class KibiWitTableTest {
                 "use wasi:filesystem/types@0.2.12.{descriptor};",
             ),
             useLines(witText("kibi-process/process-poll.wit")).filter { "wasi:" in it },
-        )
-        assertEquals(
-            listOf("use wasi:filesystem/types@0.3.0.{descriptor};"),
-            useLines(witText("kibi-process/process-async.wit")).filter { "wasi:" in it },
         )
         // process は kibi:kernel/types の error-code を使う（p1 の errno と同じ並び）
         assertTrue("use kibi:kernel/types@0.1.0.{error-code};" in useLines(witText("kibi-process/process.wit")))
@@ -420,6 +412,15 @@ class KibiWitTableTest {
     }
 
     @Test
+    fun `公開するWITに、動かしていないp3の下書きがない（#1328）`() {
+        for (f in allWitFiles()) {
+            assertFalse(f.name.endsWith("-async.wit"), f.path)
+            val code = f.readLines().joinToString("\n") { it.substringBefore("//") }
+            assertFalse(Regex("""\basync\b|-async\b|\bimports-p3\b|wasi:[^;]*@0\.3\.""").containsMatchIn(code), "${f.path} に p3 の下書きが残っている（置き場は wit-draft/p3）")
+        }
+    }
+
+    @Test
     fun `WITには%で逃がした識別子がない`() {
         val escaped = Regex("""%([a-z][a-z0-9-]*)""")
         val found = allWitFiles().flatMap { f ->
@@ -444,11 +445,10 @@ class KibiWitTableTest {
     }
 
     @Test
-    fun `kibi_deviceはbusだけをp1に出し、typesとp2・p3のinterfaceは出さない`() {
+    fun `kibi_deviceはbusだけをp1に出し、typesとp2のinterfaceは出さない`() {
         val device = derived().filter { it.first.startsWith("kibi:device/") }.toSet()
         assertTrue(("kibi:device/bus@0.1.0" to "list-devices") in device, device.toString())
         assertTrue(("kibi:device/bus-poll@0.1.0" to "subscribe") in device, device.toString())
-        assertTrue(("kibi:device/bus-async@0.1.0" to "invoke") in device, device.toString())
         assertEquals(setOf("kibi:device/bus@0.1.0"), WasiP1Kibi.modules.filter { it.startsWith("kibi:device/") }.toSet())
         // 止まりうるのは invoke だけ（#77。ADR 0077）
         assertEquals(

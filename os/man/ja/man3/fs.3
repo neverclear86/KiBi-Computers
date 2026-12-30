@@ -44,7 +44,7 @@ lua(1) には `fs` ライブラリがあります（`require("fs")` でも使え
 - `fs.open(path, mode)` は、ファイルを開いてハンドルを返します。開けなければ nil と理由を返します。`mode` は `r`・`w`・`a`・`r+`・`w+` で、`b` を足すとバイナリのモードです。書くときは親のディレクトリを作ります。ハンドルは、モードに応じて `read([count])`・`readAll()`・`readLine([withTrailing])`・`write(value)`・`writeLine(text)`・`flush()`・`seek([whence [, offset]])`・`close()` を持ちます。バイナリのモードでは、`read()` は 1 バイトを数で返し、`write(数)` は 1 バイトを書きます
 - `fs.find(pattern)` は、`pattern` に合うパスを並べて返します。`*` は任意の文字の並びに、`?` は 1 文字に合い、パスの 1 区間の中だけで合わせます
 - `fs.complete(part, location [, files [, dirs]])` は、ディレクトリ `location` の中で `part` を補う続きを返します。`files`・`dirs` の代わりに、`include_files`・`include_dirs`・`include_hidden` を持つテーブルも渡せます
-- `fs.getDrive(path)` は、マウント（mount(1)）の種類 `image`・`disk`・`tmp`・`dev` を返します。パスがなければ nil です。`fs.isDriveRoot(path)` は、`path` がマウントの始まりかを返します
+- `fs.getDrive(path)` は、マウント（mount(1)）の種類 `image`・`disk`・`tmp`・`dev`・`other` を返します（`other` は後から増える種類で、今は返りません）。パスがなければ nil です。`fs.isDriveRoot(path)` は、`path` がマウントの始まりかを返します
 - `fs.getFreeSpace(path)` はマウントの空きのバイト数（読み取り専用なら 0、上限がなければ `"unlimited"`）を、`fs.getCapacity(path)` はその大きさ（読み取り専用か上限がなければ nil）を返します。`tmp` の空きは目安です（df(1)）
 - `fs.isReadOnly(path)` は、マウントが読み取り専用かを返します
 

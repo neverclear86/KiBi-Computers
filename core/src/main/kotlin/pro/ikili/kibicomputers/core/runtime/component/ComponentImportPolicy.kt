@@ -7,15 +7,38 @@ import pro.ikili.kibicomputers.core.runtime.validation.UserReasons
  *
  * ここで見るのは形だけ（種類と名前の文法、予約した名前）。インスタンスの型がホストの出す型に合うか（部分型か）の照合は、
  * リンク（#263）の仕事。`wasi:*` の版の受け付け方は ADR 0267（#267）で決めた: `@0.2.<n>` だけを受け、`<n>` は問わない
- * （[rejectWasiVersion]）。`wasi:*` の 0.3 は #268 で足す。
+ * （[rejectWasiVersion]）。`wasi:*` の 0.3 は #268 で足す。`kibi:*` は `@0.1.<n>` を受ける（[rejectKibiVersion]。ADR 1328）。
  */
 internal fun interface ComponentImportPolicy {
     /** [import] を断る理由。許すなら `null` */
     fun reject(import: ComponentImport): String?
 
     companion object {
-        /** `kibi:*` の版（ADR 0073 の Q5-A。ホストは版の完全一致だけを受け付ける） */
+        /** ホストが出している `kibi:*` の版。関数を足したリリースで n を上げる（`docs/design/kibi-abi.md`）。受ける版は [rejectKibiVersion] */
         const val KIBI_VERSION: String = "0.1.0"
+
+        /** 画面に出す、ホストの `kibi:*` の版 */
+        const val KIBI_SUPPORTED: String = "kibi 0.1"
+
+        /**
+         * `kibi:*` の名前 [name] の版を断る理由（#1328。ADR 1328）。受けるのは `@0.1.<n>` だけで、`<n>` は問わない（0.1 系は足すだけなので、
+         * ホストより新しくても古くても同じ実装につなぐ。ゲストの使う関数がホストになければ、そこで断る）。版なし・pre-release・
+         * `+build` 付き・ほかの版は断る。p1 の import（`KibiImportNames`）・p2 の読み込み・p2 のホストが、どれもこれで決める
+         */
+        fun rejectKibiVersion(name: InterfaceName): String? =
+            if (name.version != null && KIBI_0_1.matches(name.version)) null else "kibi:* の版は @0.1.<n> だけ（${name.version ?: "版なし"}）"
+
+        /** インターフェースの名前 [import] が、受ける版（[rejectKibiVersion]）のうち、ホスト（[KIBI_VERSION]）より新しい `kibi:*` か。知らない interface のとき、MOD が古いのかを見分ける */
+        fun isNewerKibi(import: String): Boolean {
+            val name = InterfaceName.parse(import) ?: return false
+            if (name.namespace != "kibi" || rejectKibiVersion(name) != null) return false
+            // <n> に上限はないので、数にせず、桁数・辞書順の順に比べる（先頭の 0 は受けない）
+            val guest = checkNotNull(name.version).substringAfterLast('.')
+            val host = KIBI_VERSION.substringAfterLast('.')
+            return compareValuesBy(guest, host, { it.length }, { it }) > 0
+        }
+
+        private val KIBI_0_1 = Regex("""0\.1\.(0|[1-9][0-9]*)""")
 
         /**
          * `wasi:*` の名前 [name] の版を断る理由（ADR 0267）。受けるのは `@0.2.<n>` だけで、`<n>` は問わない（ホストの基準より
@@ -45,7 +68,7 @@ internal fun interface ComponentImportPolicy {
                 } else {
                     UserReasons.unsupportedVersion(import.name, "wasi 0.2")
                 }
-                "kibi" -> UserReasons.unsupportedVersion(import.name, "kibi @$KIBI_VERSION")
+                "kibi" -> UserReasons.unsupportedVersion(import.name, KIBI_SUPPORTED)
                 else -> UserReasons.notAvailable(import.name)
             }
         }
@@ -57,7 +80,7 @@ internal fun interface ComponentImportPolicy {
          *   インスタンスだけを出す）
          * - 名前はインターフェースの名前（`<名前空間>:<パッケージ>/<インターフェース>[@<版>]`）
          * - 名前空間は `wasi` と `kibi` だけ（ほかはホストが出さない）
-         * - `kibi:*` は版 `@0.1.0` の完全一致だけ。`wasi:*` は `@0.2.<n>` だけ（[rejectWasiVersion]。ADR 0267）
+         * - `kibi:*` は `@0.1.<n>` だけ（[rejectKibiVersion]）。`wasi:*` は `@0.2.<n>` だけ（[rejectWasiVersion]。ADR 0267）
          */
         val DEFAULT: ComponentImportPolicy = ComponentImportPolicy { import ->
             if (import.desc !is ExternDesc.Instance) {
@@ -67,7 +90,7 @@ internal fun interface ComponentImportPolicy {
                 ?: return@ComponentImportPolicy "インターフェースの名前（名前空間:パッケージ/インターフェース@版）でない"
             when (name.namespace) {
                 "wasi" -> rejectWasiVersion(name)
-                "kibi" -> if (name.version == KIBI_VERSION) null else "kibi:* の版は @$KIBI_VERSION だけ（${name.version ?: "版なし"}）"
+                "kibi" -> rejectKibiVersion(name)
                 else -> "ホストが出さない名前空間 ${name.namespace}"
             }
         }
@@ -78,9 +101,11 @@ internal fun interface ComponentImportPolicy {
 internal data class InterfaceName(val namespace: String, val pkg: String, val iface: String, val version: String?) {
     companion object {
         private val WORD = Regex("[a-z][a-z0-9]*|[A-Z][A-Z0-9]*")
+
+        // 名前は WASM の中身で、長さを信用できない。繰り返しは戻らない形（`*+`）にする（`*` だと、`.a.a.a…` の長い版で正規表現が再帰し、スタックを使い切る）
         private val SEMVER = Regex(
             "(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)" +
-                "(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?",
+                "(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*+)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*+)?",
         )
 
         /** [text] を読む。インターフェースの名前でなければ `null` */
