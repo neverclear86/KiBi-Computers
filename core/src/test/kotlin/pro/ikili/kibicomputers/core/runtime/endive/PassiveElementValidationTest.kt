@@ -15,7 +15,7 @@ import pro.ikili.kibicomputers.engine.endive.wasm.Parser
 /**
  * パッシブ・宣言の要素セグメントの項目の式を、読み込みで確かめる（#893）。
  *
- * Endive 1.2.0 の検証は、アクティブの要素の式しか定数式として確かめないので、正しくない式が `table.init`・`array.new_elem` まで届いていた
+ * Endive 1.2.0 の検証は、アクティブの要素の式しか定数式として確かめないので、正しくない式が `table.init` まで届いていた
  * （funcref の要素に `v128.const` の項目を置くと、下位 32 ビットが関数の番号として表に入り、インタプリタでは負の番号で
  * `ArrayIndexOutOfBoundsException` がそのまま出た）。`wasm-tools parse` は式の型を確かめないので、正しくない式も WAT で書ける。
  * 式の先頭の `ref.func` の範囲（flag 1・3 の番号の並びを含む）は Endive の検証がもう断るので、この判定の範囲の分岐は先頭でない `ref.func` で確かめる
@@ -23,13 +23,6 @@ import pro.ikili.kibicomputers.engine.endive.wasm.Parser
 class PassiveElementValidationTest {
     private val head = """
         (type ${'$'}t (func (result i32)))
-        (type ${'$'}S (struct (field i32)))
-        (type ${'$'}P (struct (field i8) (field (mut i16))))
-        (type ${'$'}A (array i32))
-        (type ${'$'}SF (struct (field funcref)))
-        (type ${'$'}FS (struct (field i32) (field funcref)))
-        (type ${'$'}NN (struct (field (ref ${'$'}S))))
-        (type ${'$'}AN (array (ref ${'$'}S)))
         (global ${'$'}gi i32 (i32.const 0))
         (global ${'$'}gm (mut funcref) (ref.null func))
         (global ${'$'}gf funcref (ref.func ${'$'}f))
@@ -142,41 +135,6 @@ class PassiveElementValidationTest {
     }
 
     @Test
-    fun `取る値の型が合わない式を断る`() {
-        // 要素の型 to 項目。どれも wasm-tools が type mismatch で断り、Endive は通す
-        val cases = listOf(
-            "(ref null \$SF)" to "(struct.new \$SF (i32.const -5))",
-            "(ref \$S)" to "(struct.new \$S (i64.const 1))",
-            "(ref \$S)" to "(struct.new \$S (ref.null func))",
-            "(ref \$S)" to "(struct.new \$S)",
-            "(ref \$P)" to "(struct.new \$P (i64.const 1) (i32.const 2))",
-            "(ref \$FS)" to "(struct.new \$FS (ref.null func) (i32.const 0))",
-            "(ref \$S)" to "(struct.new_default \$P)",
-            "(ref \$A)" to "(array.new \$A (i64.const 0) (i32.const 1))",
-            "(ref \$A)" to "(array.new \$A (i32.const 0) (i64.const 1))",
-            "(ref \$A)" to "(array.new_fixed \$A 2 (i32.const 1) (f32.const 1))",
-            "(ref \$A)" to "(array.new_default \$A (i64.const 3))",
-            "(ref i31)" to "(ref.i31 (i64.const 1))",
-            "(ref i31)" to "(ref.i31 (i32.add (i64.const 1) (i64.const 2)))",
-            "(ref struct)" to "(ref.i31 (i32.const 0))",
-            // 既定値で作れない（null を持てない参照のフィールド・要素）
-            "(ref \$NN)" to "(struct.new_default \$NN)",
-            "(ref \$AN)" to "(array.new_default \$AN (i32.const 1))",
-            // 変換の結果が null を持てるかは、取った値に従う
-            "(ref any)" to "(any.convert_extern (ref.null extern))",
-            "(ref extern)" to "(extern.convert_any (ref.null any))",
-            "(ref any)" to "(any.convert_extern (extern.convert_any (ref.null any)))",
-            // 変換が取る値の型
-            "anyref" to "(any.convert_extern (ref.null func))",
-            "externref" to "(extern.convert_any (ref.null extern))",
-        )
-        for ((type, item) in cases) {
-            assertRejectedEverywhere("パッシブ: $type $item", module("(elem $type $item)"), "（パッシブ）の項目 0")
-            assertRejectedEverywhere("宣言: $type $item", module("(elem declare $type $item)"), "（宣言）の項目 0")
-        }
-    }
-
-    @Test
     fun `範囲の外の型の番号のref_nullは場所を付けて断る`() {
         for (idx in listOf("99", "1000")) {
             val bytes = module("(elem funcref (item (ref.null $idx)))")
@@ -194,7 +152,7 @@ class PassiveElementValidationTest {
         (import "m" "ig" (global ${'$'}ig i32))
         (import "m" "igf" (global ${'$'}igf funcref))
         (import "m" "igm" (global ${'$'}igm (mut funcref)))
-        (import "m" "ige" (global ${'$'}ige (ref extern)))
+        (import "m" "ige" (global ${'$'}ige externref))
         (global ${'$'}gf funcref (ref.func ${'$'}f))
         (func ${'$'}f (type ${'$'}t) i32.const 10)
     """
@@ -210,8 +168,7 @@ class PassiveElementValidationTest {
             "(elem (ref null \$t) (ref.null \$t) (ref.func 1))",
             "(elem funcref (global.get \$gf))",
             "(elem funcref (ref.null func) (global.get 4))",
-            "(elem (ref any) (any.convert_extern (global.get \$ige)))",
-            "(elem (ref extern) (global.get \$ige))",
+            "(elem externref (global.get \$ige))",
         )
         for (elem in accepted) {
             val bytes = moduleWithImports(elem)
@@ -227,8 +184,6 @@ class PassiveElementValidationTest {
             "(elem funcref (global.get \$igm))" to "可変のグローバル",
             "(elem funcref (ref.null func) (global.get 5))" to "グローバルがない",
             "(elem externref (global.get \$igf))" to "値の型",
-            "(elem anyref (any.convert_extern (global.get \$igf)))" to "値の型",
-            "(elem (ref any) (any.convert_extern (ref.null extern)))" to "値の型",
         )
         for ((elem, reason) in rejected) assertRejectedEverywhere("import: $elem", moduleWithImports(elem), reason)
     }
@@ -242,24 +197,7 @@ class PassiveElementValidationTest {
             "(elem declare funcref (ref.func ${'$'}f))",
             "(elem (ref ${'$'}t) (ref.func ${'$'}f))",
             "(elem (ref null ${'$'}t) (ref.null ${'$'}t) (ref.func ${'$'}f))",
-            "(elem externref (ref.null extern) (extern.convert_any (ref.null any)))",
-            "(elem anyref (any.convert_extern (ref.null extern)) (ref.i31 (i32.add (i32.const 1) (i32.const 2))))",
-            "(elem (ref i31) (ref.i31 (i32.const 1)))",
-            "(elem (ref ${'$'}S) (struct.new_default ${'$'}S) (struct.new ${'$'}S (i32.mul (global.get ${'$'}gi) (i32.const 3))))",
-            "(elem (ref ${'$'}P) (struct.new ${'$'}P (i32.const 1) (i32.const 2)))",
-            "(elem (ref ${'$'}A) (array.new_fixed ${'$'}A 2 (i32.const 1) (i32.const 2)) (array.new_default ${'$'}A (i32.const 3)) (array.new ${'$'}A (i32.const 0) (i32.const 1)))",
-            "(elem structref (ref.null struct) (struct.new_default ${'$'}S))",
-            "(elem eqref (ref.i31 (i32.const 0)) (array.new_fixed ${'$'}A 0))",
-            // 変換の結果が null を持てるかは、取った値に従う
-            "(elem (ref extern) (extern.convert_any (ref.i31 (i32.const 0))))",
-            "(elem (ref any) (any.convert_extern (extern.convert_any (ref.i31 (i32.const 0)))))",
-            "(elem (ref null any) (any.convert_extern (extern.convert_any (ref.null any))))",
-            // 取る値の型が合うもの（フィールド・要素の型、i8・i16 は i32、null を持てない参照）
-            "(elem (ref ${'$'}FS) (struct.new ${'$'}FS (i32.const 1) (ref.func ${'$'}f)))",
-            "(elem (ref null ${'$'}SF) (struct.new ${'$'}SF (ref.null func)))",
-            "(elem (ref ${'$'}NN) (struct.new ${'$'}NN (struct.new_default ${'$'}S)))",
-            "(elem (ref ${'$'}AN) (array.new_fixed ${'$'}AN 1 (struct.new_default ${'$'}S)) (array.new ${'$'}AN (struct.new_default ${'$'}S) (i32.const 2)))",
-            "(elem (ref ${'$'}A) (array.new_default ${'$'}A (i32.add (i32.const 1) (i32.const 1))))",
+            "(elem externref (ref.null extern))",
         )
         for (elem in elems) {
             val bytes = module(elem)

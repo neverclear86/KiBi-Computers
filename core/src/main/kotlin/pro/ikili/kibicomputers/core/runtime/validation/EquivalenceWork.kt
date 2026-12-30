@@ -4,11 +4,10 @@ import pro.ikili.kibicomputers.engine.endive.wasm.types.TypeSection
 
 /**
  * 型の表の同値類（[TypeClasses.representatives]）と、rec グループごとの比べの字句（[TypeClasses.TokenSink]）から求める、別のグループとの
- * `canonicallyEquivalent` 1 回の手間の上界（#1140。#1160 で `CompileWork` から出し、燃料の挿入（`TypeComparePlan`）でも使う）。
+ * `canonicallyEquivalent` 1 回の手間の上界（#1140。`CompileWork` が使う）。
  * グループ g の字句は [start] の g 番目から g + 1 番目の手前まで。
  *
- * 字句は [maxTokens] 個まで持ち、超えたら持たない（[usable] が false）。グループごとの手間は [maxSteps] で止める。燃料の挿入では、
- * どちらの値も、字句の順・ハッシュ（[TypeClasses.mix]）と同じく挿入の出力の一部になる（変えたら `Instrumentation.VERSION` を上げる）。
+ * 字句は [maxTokens] 個まで持ち、超えたら持たない（[usable] が false）。グループごとの手間は [maxSteps] で止める。
  * 自前の計算は再帰で書かず、並べ替えと二分探索で、字句の数 N に対して O(N log N) の手間と O(N) のヒープで求める。
  */
 internal class EquivalenceWork(types: TypeSection, private val costs: TypeCosts, private val maxTokens: Int, private val maxSteps: Long) :

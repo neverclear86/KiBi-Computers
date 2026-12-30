@@ -13,7 +13,7 @@ import kotlin.io.path.nameWithoutExtension
 
 /**
  * 公式の仕様テスト（`wasm-spec/`。`docs/design/verification.md` の「T2 の確かめ方」）のモジュールに、本番の構造の確認（[ModulePrescan]）を当てる。
- * 比較器（`WasmSpec*Test`）は構造の確認を通らないので、T2 の範囲のうち本番が WasmGC・型付き関数参照の断り（#1272）で断るものと、
+ * 比較器（`WasmSpec*Test`）は構造の確認を通らず、断られるモジュールを書き換えた写しを使うので、T2 の範囲のうち本番が WasmGC・型付き関数参照の断り（#1272）で断るものと、
  * ほかのモジュールがどれも断られないことを、ここで確かめる
  */
 class WasmSpecRejectionTest {
@@ -43,7 +43,7 @@ class WasmSpecRejectionTest {
     }
 
     private companion object {
-        /** タグの引数に具体的な型への参照（`(ref $t)`）を使うモジュール。末尾呼び出しを抜いた写しにも同じものがある */
-        val EXPECTED: List<String> = listOf("try_table:393", "try_table-no-tail-call:374")
+        /** タグの引数に具体的な型への参照（`(ref $t)`）を使うモジュール（比較器は、これを funcref に書き換えた写しを使う） */
+        val EXPECTED: List<String> = listOf("try_table:393")
     }
 }

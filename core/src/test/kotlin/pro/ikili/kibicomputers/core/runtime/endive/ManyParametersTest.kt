@@ -45,7 +45,6 @@ class ManyParametersTest {
     /** [call] で `%g`（0 番。表の 0 番にもある）を、引数 [args] で呼ぶ */
     private fun invoke(call: String, args: String): String = when (call) {
         CALL, RETURN_CALL -> "($call %g $args)"
-        CALL_REF, RETURN_CALL_REF -> "($call $args (ref.func %g))"
         else -> "($call $args (i32.const 0))"
     }
 
@@ -139,7 +138,7 @@ class ManyParametersTest {
 
     @Test
     fun `待機点に変換して燃料切れで巻き戻しても、値が変わらない`() {
-        for (call in listOf(CALL_INDIRECT, CALL_REF)) {
+        for (call in listOf(CALL, CALL_INDIRECT)) {
             val params = i32s(300)
             assertTransformedForms(call, calls(params, call), listOf("run"), expected(params))
         }
@@ -154,37 +153,6 @@ class ManyParametersTest {
         assertTrue(report.stats.fuelUnwinds > 0, "$name ${report.stats}")
         assertEquals(report.stats.modules, report.stats.stage1, "$name ${report.stats}")
         assertEquals(report.stats.compileTried, report.stats.compiled, "$name ${report.stats}")
-    }
-
-    @Test
-    fun `オブジェクトの参照の引数は、数が多くても null にならずに届く`() {
-        // 先頭に externref、i32 を並べ、後ろに structref と i64。%S のフィールドの値で、届いた参照を見分ける
-        for (numbers in REFERENCE_SHAPES) {
-            for (call in ALL_CALLS) {
-                val args = "(extern.convert_any (struct.new %S (i32.const 3))) " + (1..numbers).joinToString(" ") { "(i32.const $it)" } +
-                    " (struct.new %S (i32.const 7)) (i64.const 9)"
-                val bytes = wat(
-                    """
-                    (module
-                      (type %S (struct (field i32)))
-                      (type %w (func (param externref ${i32s(numbers).joinToString(" ")} structref i64) (result i32)))
-                      (table 1 funcref)
-                      (elem (i32.const 0) func %g)
-                      (elem declare func %g)
-                      (func %g (type %w)
-                        (i32.add
-                          (i32.mul (i32.const 1000000) (struct.get %S 0 (ref.cast (ref %S) (any.convert_extern (local.get 0)))))
-                          (i32.add
-                            (i32.mul (i32.const 10000) (struct.get %S 0 (ref.cast (ref %S) (local.get ${numbers + 1}))))
-                            (i32.add (i32.mul (i32.const 10) (local.get $numbers)) (i32.wrap_i64 (local.get ${numbers + 2}))))))
-                      (func (export "run") (result i32) ${invoke(call, args)}))
-                    """,
-                )
-                val want = 3_070_000 + 10 * numbers + 9
-                assertEquals(want, result(compiled(bytes, "$call $numbers")), "$call $numbers")
-                assertEquals(want, result(EndiveRuntime(compile = false).load(bytes)), "$call $numbers")
-            }
-        }
     }
 
     /**
@@ -230,7 +198,7 @@ class ManyParametersTest {
                 assertEquals(want, result(EndiveRuntime(compile = false).load(bytes)), "$call $numbers")
             }
         }
-        for (call in listOf(CALL, CALL_INDIRECT, CALL_REF)) {
+        for (call in listOf(CALL, CALL_INDIRECT)) {
             assertTransformedForms("exnref $call", exnParams(300, call), listOf("run"), 3_070_000 + 10 * 300 + 9)
         }
     }
@@ -252,7 +220,6 @@ class ManyParametersTest {
             """
             (func %tail (type %r) (return_call %end))
             (func %tail_indirect (type %r) (return_call_indirect (type %r) (i32.const 0)))
-            (func %tail_ref (type %r) (return_call_ref %r (ref.func %end)))
             """
         }
         return wat(
@@ -292,7 +259,7 @@ class ManyParametersTest {
     @Test
     fun `インタプリタに回す関数との間でも、多い引数を正しく渡す`() {
         for (params in listOf(i32s(252), i32s(254), i64s(127))) {
-            for (call in listOf(CALL_INDIRECT, CALL_REF, CALL)) {
+            for (call in listOf(CALL_INDIRECT, CALL)) {
                 // SIMD を使う関数（3・4 番）はインタプリタで動く。from は多い引数でコンパイルした %fwd を呼び、%back は多い引数をコンパイルした to から受け取る
                 val module = EndiveRuntime().load(
                     calls(
@@ -314,11 +281,9 @@ class ManyParametersTest {
     private companion object {
         const val CALL = "call"
         const val CALL_INDIRECT = "call_indirect (type %w)"
-        const val CALL_REF = "call_ref %w"
         const val RETURN_CALL = "return_call"
         const val RETURN_CALL_INDIRECT = "return_call_indirect (type %w)"
-        const val RETURN_CALL_REF = "return_call_ref %w"
-        val ALL_CALLS = listOf(CALL, CALL_INDIRECT, CALL_REF, RETURN_CALL, RETURN_CALL_INDIRECT, RETURN_CALL_REF)
+        val ALL_CALLS = listOf(CALL, CALL_INDIRECT, RETURN_CALL, RETURN_CALL_INDIRECT)
 
         /** 参照の引数のテストの、i32 の引数の数。参照と i64 を足したスロットの合計が、配列に詰める境目の前後になる */
         val REFERENCE_SHAPES = listOf(247, 248, 249, 250, 251, 300)
@@ -329,14 +294,12 @@ class ManyParametersTest {
             "return" to "(call %ret)",
             "pass" to "(call %pass)",
             "call_indirect" to "(call_indirect (type %r) (i32.const 0))",
-            "call_ref" to "(call_ref %r (ref.func %end))",
         )
 
         /** [RESULT_CALLS] の、末尾呼び出しで戻り値を返すもの */
         val TAIL_RESULT_CALLS = mapOf(
             "return_call" to "(call %tail)",
             "return_call_indirect" to "(call %tail_indirect)",
-            "return_call_ref" to "(call %tail_ref)",
         )
     }
 }

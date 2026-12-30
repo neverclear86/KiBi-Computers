@@ -462,6 +462,10 @@ KiBi のコンピューターは、Minecraft の中のブロック（ケース�
 - 通す: 関数の型だけの rec グループ、親が 0 個の `sub`、func・extern・exn の系統の null を許す参照（funcref・`(ref null exn)`・nullfuncref など）、`ref.func`、要素のセグメントの型が null を許さないこと（関数の番号で並べるセグメントは、仕様の上で `(ref func)` になる）。
 - 見るのは、書かれた型と命令の即値だけ。スタックの型は推論しない。
 - T1・T2 の実物が 1 つも当たらないことを、テスト（`RealModulesAcceptedTest`）で確かめる。
+- 構造の確認を通さない呼び方（テストなど）でも、燃料の挿入（`FuelInjector`）と待機点への変換（`Asyncify`）が同じ形を断る。オブジェクトを数えないまま作れる道を残さないため（#1305）。
+- **動かしていたときの専用のコードは #1305 で消した。** 消す直前の `main` は `cf021885641100851d6ef77c4ca2348a866f5e40`。戻すときは、そのコミットの `core.runtime.fuel` の `GcCosts`・`TypeCompareFuel`（確保と型の比べの燃料）、`core.runtime.endive` の `GcLiveCount`・`EndiveRuntime`（RAM の勘定と数え直し）、`core.kernel` の `ProcessRunner`・`GcRecountHeapBudget`（数え直しを区切って続ける道）、`Asyncify`（具体的な型の一時ローカルと `call_ref` の待ち点）から見る。経緯と測った値は ADR 0048・0329。
+- 残る関数の参照は、変換の中ではどれも funcref として扱う。`ref.func` の値の型は `(ref $t)` だが、具体的な型を求める場所を書けないので、待ち点をまたぐ一時ローカルも funcref で足りる。
+- `call_indirect` の型の照合は、引数と戻り値の数で燃料を足す（`CallIndirectFuel`。値は仮で、確定は #251）。Endive は関数の型だけの rec グループをグループごと比べるので、段の数は、即値の型の rec グループの全部の型の（1 + 引数と戻り値の数）の和。64 段までは足さず、超えた分は 1 段につき燃料 2。
 
 **SIMD の扱い**（#1271・#443）:
 

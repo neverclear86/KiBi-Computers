@@ -76,21 +76,6 @@ class ForeignFuncRefTest {
             ),
             "要素セグメント 0（パッシブ）",
         )
-        // 関数の型の参照の要素も、番号で持つので同じ
-        assertRejected(
-            form,
-            """
-            (module
-              (type ${'$'}t (func (result i32)))
-              (import "env" "fr" (global ${'$'}fr (ref null ${'$'}t)))
-              (table 2 (ref null ${'$'}t))
-              (elem declare func ${'$'}f)
-              (elem (table 0) (i32.const 0) (ref null ${'$'}t) (ref.func ${'$'}f))
-              (elem ${'$'}pe (ref null ${'$'}t) (global.get ${'$'}fr))
-              (func ${'$'}f (result i32) i32.const 1))
-            """,
-            "要素セグメント 2（パッシブ）",
-        )
     }
 
     @ParameterizedTest
@@ -108,76 +93,6 @@ class ForeignFuncRefTest {
             ),
             "グローバル 0 の初期値",
         )
-    }
-
-    /** GC の型を持つモジュールを、判定だけにかける（読み込みの経路で断ることは、struct.new の形で確かめる） */
-    private fun gcDetect(wat: String): String? = EndiveRuntime.foreignFuncRefInitializer(Parser.parse(WitTool.wat(wat)))
-
-    @ParameterizedTest
-    @ValueSource(strings = ["plain", "shared"])
-    fun `GCのオブジェクトの中にimportしたfuncrefのグローバルを入れる定数式を、製品の読み込みの経路で断る`(form: String) {
-        // struct・array の型を持つモジュールも、製品の EndiveRuntime（コンパイルあり）の読み込みまで届く（#891）
-        assertRejected(
-            form,
-            """
-            (module
-              (type ${'$'}ft (func (result i32)))
-              (type ${'$'}S (struct (field (ref null ${'$'}ft))))
-              (import "env" "fr" (global ${'$'}fr (ref null ${'$'}ft)))
-              (global (ref ${'$'}S) (struct.new ${'$'}S (global.get ${'$'}fr))))
-            """,
-            "グローバル 0",
-        )
-    }
-
-    @org.junit.jupiter.api.Test
-    fun `GCのオブジェクトの中に、importしたfuncrefのグローバルを入れる定数式を断る`() {
-        val head = """
-            (type ${'$'}ft (func (result i32)))
-            (type ${'$'}S (struct (field (ref null ${'$'}ft))))
-            (type ${'$'}A (array (mut (ref null ${'$'}ft))))
-            (import "env" "fr" (global ${'$'}fr (ref null ${'$'}ft)))
-        """
-        // struct.new
-        val s = gcDetect("(module $head (global (ref ${'$'}S) (struct.new ${'$'}S (global.get ${'$'}fr))))")
-        assertTrue(s != null && s.contains("グローバル 0") && s.contains("GC のオブジェクト"), s)
-        // array.new_fixed・array.new
-        val a = gcDetect("(module $head (global (ref ${'$'}A) (array.new_fixed ${'$'}A 2 (global.get ${'$'}fr) (global.get ${'$'}fr))))")
-        assertTrue(a != null && a.contains("グローバル 0"), a)
-        val n = gcDetect("(module $head (global (ref ${'$'}A) (array.new ${'$'}A (global.get ${'$'}fr) (i32.const 2))))")
-        assertTrue(n != null && n.contains("グローバル 0"), n)
-        // GC の型のパッシブの要素の式
-        val e = gcDetect("(module $head (elem ${'$'}pe (ref ${'$'}S) (struct.new ${'$'}S (global.get ${'$'}fr))))")
-        assertTrue(e != null && e.contains("要素セグメント 0"), e)
-        // アクティブの要素の式も、式の中でオブジェクトに入れるので同じ
-        val ae = gcDetect(
-            "(module $head (table ${'$'}t 1 (ref null ${'$'}S)) (elem (table ${'$'}t) (i32.const 0) (ref ${'$'}S) (struct.new ${'$'}S (global.get ${'$'}fr))))",
-        )
-        assertTrue(ae != null && ae.contains("要素セグメント 0"), ae)
-        // 表の初期値の式も、Instance のコンストラクターが同じ computeConstant で作って置くので同じ
-        val t = gcDetect("(module $head (table 1 (ref null ${'$'}S) (struct.new ${'$'}S (global.get ${'$'}fr))))")
-        assertTrue(t != null && t.contains("表 0 の初期値"), t)
-    }
-
-    @org.junit.jupiter.api.Test
-    fun `GCのオブジェクトを作っても、importした関数の参照を入れなければ断らない`() {
-        val head = """
-            (type ${'$'}ft (func (result i32)))
-            (type ${'$'}S (struct (field (ref null ${'$'}ft)) (field i32)))
-            (type ${'$'}A (array (mut (ref null ${'$'}ft))))
-            (import "env" "fr" (global ${'$'}fr (ref null ${'$'}ft)))
-            (import "env" "n" (global ${'$'}n i32))
-            (func ${'$'}f (result i32) i32.const 1)
-            (elem declare func ${'$'}f)
-        """
-        // 自分の ref.func・import した i32・既定値の new は、番号を運ばない
-        assertNull(gcDetect("(module $head (global (ref ${'$'}S) (struct.new ${'$'}S (ref.func ${'$'}f) (global.get ${'$'}n))))"))
-        assertNull(gcDetect("(module $head (global (ref ${'$'}S) (struct.new_default ${'$'}S)))"))
-        assertNull(gcDetect("(module $head (global (ref ${'$'}A) (array.new_default ${'$'}A (i32.const 2))))"))
-        // import した funcref のグローバルがあっても、オブジェクトに入れなければ断らない
-        assertNull(gcDetect("(module $head (global ${'$'}g (ref null ${'$'}S) (ref.null ${'$'}S)))"))
-        // 表の初期値の式で、自分の ref.func を入れるオブジェクトも断らない
-        assertNull(gcDetect("(module $head (table 1 (ref null ${'$'}S) (struct.new ${'$'}S (ref.func ${'$'}f) (global.get ${'$'}n))))"))
     }
 
     @org.junit.jupiter.api.Test

@@ -31,7 +31,6 @@ import pro.ikili.kibicomputers.core.runtime.WasmTableBudget
 import pro.ikili.kibicomputers.core.runtime.WasmTrapException
 import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
 import pro.ikili.kibicomputers.core.runtime.WasmValueType
-import pro.ikili.kibicomputers.core.runtime.fuel.GcCosts
 import pro.ikili.kibicomputers.core.runtime.validation.CompileWork
 import pro.ikili.kibicomputers.core.runtime.validation.LoadDeadline
 import pro.ikili.kibicomputers.core.runtime.validation.LoadFailureMessages
@@ -76,7 +75,6 @@ import pro.ikili.kibicomputers.engine.endive.wasm.types.OpCode
 import pro.ikili.kibicomputers.engine.endive.wasm.types.PassiveElement
 import pro.ikili.kibicomputers.engine.endive.wasm.types.MemoryLimits
 import pro.ikili.kibicomputers.engine.endive.wasm.types.MutabilityType
-import pro.ikili.kibicomputers.engine.endive.wasm.types.StorageType
 import pro.ikili.kibicomputers.engine.endive.wasm.types.Table
 import pro.ikili.kibicomputers.engine.endive.wasm.types.TableLimits
 import pro.ikili.kibicomputers.engine.endive.wasm.types.TypeSection
@@ -107,7 +105,6 @@ import pro.ikili.kibicomputers.engine.endive.wasm.WasmModule as EndiveModule
  *
  * テーブル（#361）も同じように、作るときに要素数の上限を縮め（[WasmInstanceConfig.maxTableElements]）、
  * [WasmInstanceConfig.tableBudget] があれば、要素数 × 要素1つのバイト数を数える（[BudgetedTable]）。
- * GC のオブジェクト（struct・array）も、作る前に [WasmInstanceConfig.tableBudget] に数える（#939。[GcAllocations]）。
  */
 @ApiStatus.Internal
 public class EndiveRuntime internal constructor(
@@ -275,7 +272,7 @@ public class EndiveRuntime internal constructor(
         val describe = { functions: Set<Int> -> describeFunctions(functions, functionNames(module)) }
         if (simd == null) {
             FALLBACK_LOG.report(InterpreterReason.V128_SIGNATURE) {
-                "${label()} の型（関数の型、struct のフィールド、array の要素）に v128 があり、SIMD はコンパイルしない（#443）ので、モジュール全体をインタプリタで動かす"
+                "${label()} の関数の型に v128 があり、SIMD はコンパイルしない（#443）ので、モジュール全体をインタプリタで動かす"
             }
             return Compilation.whole(InterpreterReason.V128_SIGNATURE)
         }
@@ -657,26 +654,18 @@ public class EndiveRuntime internal constructor(
         private const val LARGE_FUNCTION_INSTRUCTIONS: Int = 4096
 
         /**
-         * SIMD（v128）を使う関数の番号（import を含めた番号）。関数の型（引数・戻り値）か、struct のフィールド・array の要素
-         * （GC の提案）に v128 があるなら `null`（#424、#891）。
+         * SIMD（v128）を使う関数の番号（import を含めた番号）。関数の型（引数・戻り値）に
+         * v128 があるなら `null`（#424）。
          *
          * SIMD の命令（`0xFD` の接頭辞）、v128 の局所変数、v128 のグローバルの読み書きのどれかを含む関数を選ぶ。
-         * v128 の値は、これらと、型に v128 がある関数の呼び出し・ブロック、v128 のフィールド・要素の読み出し（`struct.get`・`array.get`）
-         * からしか生まれない。後の 2 つは型で断るので、残りの関数は v128 を扱わない。
+         * v128 の値は、これらと、型に v128 がある関数の呼び出し・ブロックからしか生まれない。後のものは型で断るので、残りの関数は v128 を扱わない。
          */
         internal fun simdFunctions(module: EndiveModule): Set<Int>? {
             val types = module.typeSection()
             for (i in 0 until types.subTypeCount()) {
-                // 型の番号は rec グループを平らにした番号。struct・array の型は funcType() が null（#891）
-                val comp = types.getSubType(i).compType()
-                val func = comp.funcType()
-                val v128 = when {
-                    func != null -> func.params().any(::isV128) || func.returns().any(::isV128)
-                    comp.structType() != null -> comp.structType().fieldTypes().any { isV128(it.storageType().valType()) }
-                    comp.arrayType() != null -> isV128(comp.arrayType().fieldType().storageType().valType())
-                    else -> false
-                }
-                if (v128) return null
+                // 型の番号は rec グループを平らにした番号
+                val func = types.getSubType(i).compType().funcType() ?: continue
+                if (func.params().any(::isV128) || func.returns().any(::isV128)) return null
             }
             val imports = module.importSection()
             val v128Globals = HashSet<Int>()
@@ -710,23 +699,8 @@ public class EndiveRuntime internal constructor(
         private fun isV128(type: ValType?): Boolean = type == ValType.V128
 
         /**
-         * 定数式で GC のオブジェクト（struct・array）を作る命令（`struct.new` など）を初期値に持つグローバル・要素セグメントがあれば、
-         * その名前（「グローバル 3」「要素セグメント 0」）。なければ `null`（#851）。`ref.i31` などは、オブジェクトを作らないので数えない
-         */
-        internal fun gcObjectInitializer(module: EndiveModule): String? {
-            module.globalSection().globals().forEachIndexed { i, g ->
-                if (g.initInstructions().any(::isGcAllocation)) return "グローバル $i"
-            }
-            val elements = module.elementSection()
-            for (i in 0 until elements.elementCount()) {
-                if (elements.getElement(i).initializers().any { init -> init.any(::isGcAllocation) }) return "要素セグメント $i"
-            }
-            return null
-        }
-
-        /**
          * Endive が、ほかのインスタンスの関数の参照を、自分の関数の番号として置いてしまう定数式があれば、その場所と理由。なければ `null`（#706）。
-         * 場所の番号は [gcObjectInitializer] と同じく、セクションの中の番号（グローバルは import を数えない）
+         * 場所の番号は、セクションの中の番号（グローバルは import を数えない）
          *
          * import したグローバルの funcref の値は、渡した側のインスタンスでの関数の番号になっている。Endive 1.2.0 は、アクティブの要素では
          * その持ち主のインスタンスを引く（`ConstantEvaluators.computeConstantInstance`）が、次の形では引かずに自分の番号として置く
@@ -734,41 +708,24 @@ public class EndiveRuntime internal constructor(
          * - パッシブの要素（`table.init` で置く。`OpcodeImpl.TABLE_INIT`）の式が、import したグローバルを `global.get` する
          * - 関数の参照の型の、定義したグローバルの初期値が、import したグローバルを `global.get` する（`Instance.initialize` が持ち主を
          *   自分にする。そのグローバルを要素の式で使うと、アクティブ・パッシブのどちらも違う関数になる）
-         * - 定数式の `struct.new`・`array.new`・`array.new_fixed` が、番号で持つ参照の型の import したグローバルを `global.get` して、
-         *   フィールド・要素に入れる（Endive 1.2.0 の `ConstantEvaluators.computeConstant` は、funcref のフィールドを渡した側での番号のまま
-         *   int で入れる。`struct.get` → `call_ref`・`table.set` で、受け取った側の同じ番号の関数になる）。グローバルの初期値、どの要素セグメントの式、
-         *   表の初期値の式（例: `(table 1 (ref null $S) (struct.new $S (global.get $fr)))`。`Instance` のコンストラクターが同じ
-         *   `computeConstant` で作って `setObjRef` で置く）を見る
          *
          * 表の初期値の式が import したグローバルを直に `global.get` する形（`(table 8 funcref (global.get $fr))`）は、アクティブの要素と同じく
          * `computeConstantInstance` で持ち主を引いて置くので正しく、断らない。
-         * 最初の 2 つは、JVM で番号（int）として持つ参照の型（funcref・関数の型の参照。`isObjectRef` でないもの）だけ。externref・
-         * GC の参照そのもの（struct・array の参照）は参照ごと置くので正しい。宣言の要素は `table.init` で使えないので見ない。
-         * 関数の本体で値として運ぶ形（`global.get` → `table.set`・`call_ref`、import した表からの `table.get`）も同じく間違うが、
+         * どちらも、JVM で番号（int）として持つ参照の型（funcref。`isObjectRef` でないもの）だけ。externref は参照ごと置くので正しい。宣言の要素は `table.init` で使えないので見ない。
+         * 関数の本体で値として運ぶ形（`global.get` → `table.set`、import した表からの `table.get`）も同じく間違うが、
          * 定数式ではないので、ここでは見ない（#932）。Endive が直ったら、この判定を外す（#932）
          */
         internal fun foreignFuncRefInitializer(module: EndiveModule): String? {
             val imports = module.importSection()
-            val importedGlobalTypes = ArrayList<ValType>()
-            for (i in 0 until imports.importCount()) {
-                val imp = imports.getImport(i)
-                if (imp is GlobalImport) importedGlobalTypes += imp.type()
-            }
-            if (importedGlobalTypes.isEmpty()) return null
+            val importedGlobals = imports.count(ExternalType.GLOBAL)
+            if (importedGlobals == 0) return null
             val types = module.typeSection()
             fun heldAsIndex(type: ValType) = type.isReference && !ValType.isObjectRef(type.id(), types)
             fun readsImportedGlobal(init: List<Instruction>) =
-                init.any { it.opcode() == OpCode.GLOBAL_GET && it.operand(0) < importedGlobalTypes.size }
-            // GC のオブジェクトを作る式が、番号で持つ参照の型の import したグローバルを指す形（中のフィールド・要素に、番号のまま入る）
-            fun putsImportedFuncRefInObject(init: List<Instruction>) =
-                init.any(::takesOperandsIntoObject) &&
-                    init.any { it.opcode() == OpCode.GLOBAL_GET && it.operand(0) < importedGlobalTypes.size && heldAsIndex(importedGlobalTypes[it.operand(0).toInt()]) }
+                init.any { it.opcode() == OpCode.GLOBAL_GET && it.operand(0) < importedGlobals }
             module.globalSection().globals().forEachIndexed { i, g ->
                 if (heldAsIndex(g.valueType()) && readsImportedGlobal(g.initInstructions())) {
                     return "グローバル $i の初期値が、import したグローバルの関数の参照を指す"
-                }
-                if (putsImportedFuncRefInObject(g.initInstructions())) {
-                    return "グローバル $i の初期値が、GC のオブジェクトの中に import したグローバルの関数の参照を入れる"
                 }
             }
             val elements = module.elementSection()
@@ -777,27 +734,17 @@ public class EndiveRuntime internal constructor(
                 if (el is PassiveElement && heldAsIndex(el.type()) && el.initializers().any(::readsImportedGlobal)) {
                     return "要素セグメント $i（パッシブ）の式が、import したグローバルの関数の参照を指す"
                 }
-                if (el.initializers().any(::putsImportedFuncRefInObject)) {
-                    return "要素セグメント $i の式が、GC のオブジェクトの中に import したグローバルの関数の参照を入れる"
-                }
-            }
-            val tables = module.tableSection()
-            for (i in 0 until tables.tableCount()) {
-                val init: List<Instruction>? = tables.getTable(i).initialize()
-                if (init != null && putsImportedFuncRefInObject(init)) {
-                    return "表 $i の初期値の式が、GC のオブジェクトの中に import したグローバルの関数の参照を入れる"
-                }
             }
             return null
         }
 
         /**
          * 定数式のうち、正しくないものがあれば、その場所と理由。なければ `null`（#893・#942）。
-         * 場所の番号は [gcObjectInitializer] と同じく、セクションの中の番号（グローバルは import を数えない）
+         * 場所の番号は、セクションの中の番号（グローバルは import を数えない）
          *
          * Endive 1.2.0 の検証（`Validator.validateConstantExpression`）は、式の結果の型しか確かめず、命令が取る値の型を確かめない
-         * （`(global i32 (i32.add (i64.const 1) (i64.const 2)))`、`struct.new` のフィールドの型が違う値など）。さらに、パッシブ（flag 1・5）・
-         * 宣言（flag 3・7）の要素の式は、定数式としても確かめない（`drop` なども通る）。どちらも、型の合わない値が `struct.get`・`table.init`・
+         * （`(global i32 (i32.add (i64.const 1) (i64.const 2)))` など）。さらに、パッシブ（flag 1・5）・
+         * 宣言（flag 3・7）の要素の式は、定数式としても確かめない（`drop` なども通る）。どちらも、型の合わない値が `table.init`・
          * `call_indirect` などに届き、正しくない値が使われるか、JVM の例外（`ArrayIndexOutOfBoundsException` など）で止まる。
          * ここでは、次の場所の式を同じ規則（[constExprProblem]）で確かめる:
          * - グローバルの初期値: 期待する型はグローバルの型。`global.get` は、import したものと自分より前のグローバルだけ
@@ -811,11 +758,8 @@ public class EndiveRuntime internal constructor(
          * 式の先頭の `ref.func` の範囲（flag 1・3 の番号の並びを含む）は、Endive の検証（`Validator` のコンストラクターの `declaredFunctions`）が
          * もう断るので、ここに届くのは先頭でない `ref.func` だけ。
          * 型が合うかは、Endive の検証と同じ `ValType.matches` で決める。
-         * 判定は読み込みのときに 1 回だけ（関数の型とグローバルの一覧は 1 回だけ作る）。コストは「命令が取る値の数（式の長さの和に比例）×
-         * 型の照合 1 回のコスト」で、式の長さだけには比例しない: 型の番号の違う型どうしの照合（Endive の `ValType.matches` →
-         * `heapTypeSubtype`）は、上位の型を 1 段ずつたどり、各段で rec グループの全部の型を構造で比べ（`TypeSection.canonicallyEquivalent`）、
-         * グループの外の型への参照は結果を覚えずに比べ直すので、型セクションの形しだいで大きくなる。同じ照合は Endive 自身の検証
-         * （関数の本体と、定数式の結果の型）も 1 命令・1 式ごとに呼ぶので、ここで新しい最悪の場合を足すわけではない（回数が定数式の取る値の分だけ増える）。
+         * 判定は読み込みのときに 1 回だけ（関数の型とグローバルの一覧は 1 回だけ作る）で、コストは式の長さの和に比例する（値の型の照合は、
+         * 具体的な型への参照がないので O(1)）。WasmGC の命令は定数式に使えないものとして断る（#1305）。
          * Endive が直ったら、この判定を外す
          */
         internal fun invalidConstExpr(module: EndiveModule): String? {
@@ -893,19 +837,12 @@ public class EndiveRuntime internal constructor(
             val stack = ArrayList<ValType>()
             fun fail(reason: String): Nothing = throw ConstExprProblem(reason)
             fun ref(opcode: Int, typeIdx: Int): ValType = ValType.builder().withOpcode(opcode).withTypeIdx(typeIdx).build()
-            fun subType(idx: Long) = if (idx in 0 until types.subTypeCount()) types.getSubType(idx.toInt()) else null
-            // 命令 [op] が値を 1 つ取る。型が [want] に合わなければ断る（値の型の検証は Endive にない。#893）。取った値の型を返す
-            fun pop(op: OpCode, want: ValType): ValType {
+            // 命令 [op] が値を 1 つ取る。型が [want] に合わなければ断る（値の型の検証は Endive にない。#893）
+            fun pop(op: OpCode, want: ValType) {
                 if (stack.isEmpty()) fail("スタックの値が足りない")
                 val actual = stack.removeAt(stack.size - 1)
                 if (!ValType.matches(actual, want, types)) fail("命令 $op が取る値の型（$actual）が期待する型（$want）に合わない")
-                return actual
             }
-            // struct のフィールド・array の要素の型を、スタックの値の型にしたもの（i8・i16 は i32）
-            fun unpacked(storage: StorageType): ValType = if (storage.packedType() != null) ValType.I32 else storage.valType()
-            // `*.new_default` で既定値が作れる型（数・v128・null を持てる参照）か
-            fun defaultable(storage: StorageType): Boolean =
-                storage.packedType() != null || !storage.valType().isReference || storage.valType().isNullable
             try {
                 for (ins in expr) {
                     val op = ins.opcode()
@@ -953,48 +890,6 @@ public class EndiveRuntime internal constructor(
                             if (mutable) fail("可変のグローバルは定数式で読めない")
                             type
                         }
-                        OpCode.REF_I31 -> {
-                            pop(op, ValType.I32)
-                            ref(ValType.ID.Ref, ValType.TypeIdxCode.I31.code())
-                        }
-                        OpCode.STRUCT_NEW, OpCode.STRUCT_NEW_DEFAULT -> {
-                            val st = subType(ins.operand(0))?.compType()?.structType() ?: fail("型 ${ins.operand(0)} が struct でない")
-                            if (op == OpCode.STRUCT_NEW) {
-                                // 値は、最後のフィールドのものが上にある
-                                for (k in st.fieldTypes().indices.reversed()) pop(op, unpacked(st.fieldTypes()[k].storageType()))
-                            } else if (!st.fieldTypes().all { defaultable(it.storageType()) }) {
-                                fail("型 ${ins.operand(0)} に、null を持てない参照のフィールドがあるので、既定値で作れない")
-                            }
-                            ref(ValType.ID.Ref, ins.operand(0).toInt())
-                        }
-                        OpCode.ARRAY_NEW, OpCode.ARRAY_NEW_DEFAULT, OpCode.ARRAY_NEW_FIXED -> {
-                            val arr = subType(ins.operand(0))?.compType()?.arrayType() ?: fail("型 ${ins.operand(0)} が array でない")
-                            val elem = arr.fieldType().storageType()
-                            when (op) {
-                                OpCode.ARRAY_NEW -> {
-                                    pop(op, ValType.I32) // 長さ（上）
-                                    pop(op, unpacked(elem))
-                                }
-                                OpCode.ARRAY_NEW_DEFAULT -> {
-                                    if (!defaultable(elem)) fail("型 ${ins.operand(0)} の要素が null を持てない参照なので、既定値で作れない")
-                                    pop(op, ValType.I32)
-                                }
-                                else -> {
-                                    // 個数は u32。スタックより多ければ、取る前に断る
-                                    val n = ins.operand(1)
-                                    if (n > stack.size) fail("スタックの値が足りない")
-                                    repeat(n.toInt()) { pop(op, unpacked(elem)) }
-                                }
-                            }
-                            ref(ValType.ID.Ref, ins.operand(0).toInt())
-                        }
-                        // 結果が null を持てるかは、取った値に従う（仕様。null を持てない値からは、null を持てない値になる）
-                        OpCode.ANY_CONVERT_EXTERN, OpCode.EXTERN_CONVERT_ANY -> {
-                            val toAny = op == OpCode.ANY_CONVERT_EXTERN
-                            val actual = pop(op, if (toAny) ValType.ExternRef else ValType.AnyRef)
-                            val heap = if (toAny) ValType.TypeIdxCode.ANY else ValType.TypeIdxCode.EXTERN
-                            ref(if (actual.isNullable) ValType.ID.RefNull else ValType.ID.Ref, heap.code())
-                        }
                         else -> fail("命令 $op は定数式に使えない")
                     }
                     stack += push
@@ -1006,17 +901,6 @@ public class EndiveRuntime internal constructor(
                 return e.message
             }
             return null
-        }
-
-        /** 値をスタックから取って、GC のオブジェクト（struct・array）の中に入れる命令（`*.new_default`・`array.new_elem`・`array.new_data` は値を取らない） */
-        private fun takesOperandsIntoObject(ins: Instruction): Boolean = when (ins.opcode()) {
-            OpCode.STRUCT_NEW, OpCode.ARRAY_NEW, OpCode.ARRAY_NEW_FIXED -> true
-            else -> false
-        }
-
-        private fun isGcAllocation(ins: Instruction): Boolean = when (ins.opcode()) {
-            OpCode.STRUCT_NEW, OpCode.STRUCT_NEW_DEFAULT, OpCode.ARRAY_NEW, OpCode.ARRAY_NEW_DEFAULT, OpCode.ARRAY_NEW_FIXED -> true
-            else -> false
         }
 
         /** SIMD の命令の接頭辞 */
@@ -1145,187 +1029,10 @@ internal class BudgetedTable(
 }
 
 /**
- * インスタンスが作った GC のオブジェクト（struct・array）の RAM の勘定（#939。ADR 0048 の「GC のオブジェクト」）。
- *
- * 計測コードが、オブジェクトを作る命令の前に `kibi.gc_alloc` でバイト数（[GcCosts] の見積もり）を渡し、ここで [budget] に数える。
- * 断られたら、Endive に作らせずにトラップで止める（失敗した確保は数えない。#335 と同じ）。インスタンスを作るときの定数式の分も、作る前にここで数える。
- *
- * 数えた分は、オブジェクトが要らなくなっても返さず、インスタンスを閉じたとき（作るのに失敗したときも）に [releaseAll] でまとめて返す
- * （ADR 0048 の「解放しても減らさない」と同じ。GC のオブジェクトは状態の保存をまたがないので、作り直したインスタンスは 0 から数え直す）。
- *
- * 確保のたびにプロセス → マシン → サーバー全体の 3 段の CAS を回さないよう、足りなくなったら [PREFETCH_BYTES] ずつ前借りし（断られても
- * 断った記録を残さない [WasmTableBudget.tryPrefetchBytes]）、前借りできなければ要る分だけを数える。前借りの残りはホストの側に持ち、
- * WASM のグローバルには置かない（状態の保存が可変のグローバルを写すため）。
- *
- * [budget] が `null`（テスト）なら数えないが、[UNBUDGETED_MAX_BYTES] 以上の 1 回の確保は断る（Endive に負の長さを渡さない）。
- * `close()` と確保は別のスレッドから重なりうる（kill など）ので、どちらも同期し、閉じた後の確保は断る（数えると二度と返らない）
- */
-internal class GcAllocations(private val budget: WasmTableBudget?) {
-    /** [budget] から数えたバイト数（前借りの残りを含む）。閉じたら -1 */
-    private var reserved = 0L
-
-    /** 前借りの残り */
-    private var credit = 0L
-
-    /** 前回の数え直し（なければ作ってから）の後に確保を頼まれたバイト数（#1002。数え直すきっかけ） */
-    private var sinceRecount = 0L
-
-    /** 前回の数え直しで数えた生きている量（#1002。次のきっかけの閾値に使う） */
-    private var lastLive = 0L
-
-    /** 前回の数え直しで辿った手間（#1002。テーブルの走査のように生きている量に比例しない手間も、次のきっかけの閾値に入れる） */
-    private var lastWork = 0L
-
-    /** 確保を頼まれた回数（#1002。数え直しの間に確保があったら、数えた結果を捨てる） */
-    private var epoch = 0L
-
-    /** [bytes] バイトを数えられれば `true`。断られたら、閉じた後なら、または負なら何も数えずに `false` */
-    @Synchronized
-    fun allocate(bytes: Long): Boolean {
-        if (bytes < 0 || reserved < 0) return false
-        epoch++
-        sinceRecount = GcCosts.saturatedAdd(sinceRecount, bytes)
-        if (budget == null) return bytes < UNBUDGETED_MAX_BYTES
-        if (bytes <= credit) {
-            credit -= bytes
-            return true
-        }
-        val need = bytes - credit
-        if (need < PREFETCH_BYTES && budget.tryPrefetchBytes(PREFETCH_BYTES)) {
-            reserved += PREFETCH_BYTES
-            credit = PREFETCH_BYTES - need
-            return true
-        }
-        if (!budget.tryReserveBytes(need)) return false
-        reserved += need
-        credit = 0
-        return true
-    }
-
-    /**
-     * 数え直す頃か（#1002）: 前回から確保を頼まれた量が、[RECOUNT_MIN_BYTES]・前回の生きている量・前回辿った手間のバイト換算
-     * （手間 × [GcCosts.REF_ELEMENT_BYTES]）のうち最大のもの以上。閾値を前回の手間に比例させるので、数え直しの手間は、
-     * 生きている量に比例する分も、テーブルの走査のように比例しない分も、確保 1 バイトあたりで一定に収まる。
-     *
-     * RAM の残りが閾値より小さいと、閾値に届く前に、捨てたオブジェクトの累計で上限に届いて止まる（確保を断られたところは
-     * WASM のスタックの途中で、スタックの上の参照を辿れないので、そこでは数え直せない）。そこで、前回から確保を頼まれた量が
-     * [RECOUNT_LOW_HEADROOM_MIN_BYTES] 以上で、今数えられる残り（[WasmTableBudget.remainingBytes] と前借りの残り）以上なら、
-     * 閾値に届かなくても数え直す（数え直した後の空きの半分を使ったところで数え直す）。
-     * 待ち点から次の待ち点までに作って捨てる量が、数え直した後の空きの半分に収まるプログラムは止まらない
-     */
-    @Synchronized
-    fun recountDue(): Boolean {
-        if (reserved < 0) return false
-        val threshold = maxOf(RECOUNT_MIN_BYTES, lastLive, minOf(lastWork, Long.MAX_VALUE / GcCosts.REF_ELEMENT_BYTES) * GcCosts.REF_ELEMENT_BYTES)
-        if (sinceRecount >= threshold) return true
-        val b = budget ?: return false
-        return sinceRecount >= RECOUNT_LOW_HEADROOM_MIN_BYTES && sinceRecount >= GcCosts.saturatedAdd(b.remainingBytes, credit)
-    }
-
-    /** 数え直しを始めるときの印（[applyRecount] に渡す） */
-    @Synchronized
-    fun recountEpoch(): Long = epoch
-
-    /**
-     * [allocate] と同じだが、断ったときは、そのときの勘定の手がかり（[describe]）を返す（#1107）。数えたら `null`。
-     * 断ったかどうかの判定と手がかりを同じロックの中で読むので、このプロセスの欄（数えている量・前借り・きっかけの量など）は
-     * 断った時点のものと一致する（別々に呼ぶと、間に別のスレッドの確保・数え直しが入りうる）。ただし「残り」は
-     * マシン全体の空きから計算するので、同じマシンのほかのプロセスが同時に確保・返却していれば、断った時点とずれる。
-     *
-     * [allocate] は断る前に「前回の数え直しから頼まれた量」と「確保の回数」へ今回の分を足すので、この 2 つは断られた今回の
-     * 確保（[bytes] バイト、1 回）を含む。直前の待ち点で数え直しの頃（[recountDue]）だったかは、そこから今回の分を引いた値
-     * （メッセージの「今回を除くと」の値）で読む
-     */
-    @Synchronized
-    fun allocateOrDescribe(bytes: Long): String? = if (allocate(bytes)) null else describe(bytes)
-
-    /**
-     * 今の勘定の手がかり（#1107。確保を断ったときのトラップのメッセージに入れる）。断った理由が、数え直しが当たらなかったのか、
-     * 当たったが下がらなかったのか、断ったときの残りがいくらだったのかを、後から見分けられるようにする。
-     * [refused] は断られた今回の確保のバイト数（[allocateOrDescribe] が渡す）で、「前回の数え直しから頼まれた量」と
-     * 「確保の回数」がそれを含むこと、含まない値（今回を除くと）を併記する。
-     * 「残り」はマシン全体の空きから計算するので、ほかのプロセスの確保・返却で、読んだ直後に変わりうる（概算の手がかり）
-     */
-    @Synchronized
-    fun describe(refused: Long): String {
-        // allocate は負の bytes と閉じた後には何も足さずに断る
-        val added = refused >= 0 && reserved >= 0
-        val before = if (added) sinceRecount - minOf(refused, sinceRecount) else sinceRecount
-        val epochBefore = if (added) epoch - 1 else epoch
-        val note = if (added) "断られた今回の $refused バイト・1 回を含む" else "断られた今回の分は含まない"
-        return "数えている量 ${if (reserved < 0) -1 else reserved - credit}、前借りの残り $credit、" +
-            "前回の数え直しから頼まれた量 $sinceRecount（$note。今回を除くと $before）、前回の生きている量 $lastLive、前回の手間 $lastWork、" +
-            "確保の回数 $epoch（今回を除くと $epochBefore）、残り ${budget?.remainingBytes}"
-    }
-
-    /** 数えている量（前借りの残りを除く。#1002 のテストが読む）。閉じたら -1 */
-    @Synchronized
-    fun countedBytes(): Long = if (reserved < 0) -1 else reserved - credit
-
-    /**
-     * 生きている量を数え直した結果 [live] を反映する（#1002）。勘定は下げるだけで、上げない（[live] が数えている量以上なら変えない）。
-     * 下げるときは前借りの残りも返す（次の確保がまた前借りする）。閉じた後、または [startEpoch] の後に確保があったら何もしない。
-     * どの場合も、きっかけの量は 0 に戻す（下がらなくても、次は同じだけ確保してから数え直す）。返す側なので、断った記録は書き換えない。
-     *
-     * @return 返したバイト数（前借りの残りを含む）。反映しなかったら -1
-     */
-    @Synchronized
-    fun applyRecount(live: Long, startEpoch: Long, work: Long): Long {
-        if (reserved < 0 || startEpoch != epoch || live < 0) return -1
-        sinceRecount = 0
-        lastWork = work
-        val counted = reserved - credit
-        lastLive = minOf(live, counted)
-        if (budget == null || live >= counted) return 0
-        val released = reserved - live
-        budget.releaseBytes(released)
-        reserved = live
-        credit = 0
-        return released
-    }
-
-    /**
-     * 数え直せなかった（#1002）: 勘定は変えず、きっかけの量を 0 に戻す。閾値には、今数えている量を使う
-     * （数えられない形のプログラムが、待ち点のたびに辿り直さない）。閉じた後、または [startEpoch] の後に確保があったら何もしない
-     */
-    @Synchronized
-    fun skipRecount(startEpoch: Long, work: Long) {
-        if (reserved < 0 || startEpoch != epoch) return
-        sinceRecount = 0
-        lastWork = work
-        lastLive = reserved - credit
-    }
-
-    /** 数えた分をすべて返す。以後の確保は断る。2回呼んでもよい */
-    @Synchronized
-    fun releaseAll() {
-        if (reserved > 0) budget?.releaseBytes(reserved)
-        reserved = -1
-        credit = 0
-    }
-
-    companion object {
-        /** 前借りの単位（64 KiB） */
-        const val PREFETCH_BYTES: Long = 64L * 1024
-
-        /** 数え直すきっかけの、前回から確保した量の下限（#1002。仮の値） */
-        const val RECOUNT_MIN_BYTES: Long = 64L * 1024
-
-        /** RAM の残りが少ないときに数え直すきっかけの、前回から確保した量の下限（#1002。仮の値。[recountDue]） */
-        const val RECOUNT_LOW_HEADROOM_MIN_BYTES: Long = 4L * 1024
-
-        /** 数えないとき（テスト）に断る 1 回の確保の大きさ（16 GiB。長さ 2^31 以上の配列は必ずこれを超える） */
-        const val UNBUDGETED_MAX_BYTES: Long = 1L shl 34
-    }
-}
-
-/**
  * テーブルの要素1つが使う JVM のメモリ（バイト。#361）の見積もり。Endive は要素ごとに `int`（4）と
- * インスタンスへの参照（圧縮しない参照で 8）を持ち、GC の参照のテーブルはさらに値の参照（8）を持つ。
- * i31ref を入れられるテーブル（anyref・eqref・i31ref・externref）は、要素ごとに `WasmI31Ref` 1 つ分（[GcCosts.I31_BYTES]。#939）を足す。
+ * インスタンスへの参照（圧縮しない参照で 8）を持ち、externref・exnref のテーブルはさらに値の参照（8）を持つ。
  */
-private fun tableElementBytes(table: Table): Long =
-    (if (table.elementType().isObjectRef()) 20L else 12L) + if (GcCosts.mayHoldI31(table.elementType())) GcCosts.I31_BYTES else 0L
+private fun tableElementBytes(table: Table): Long = if (table.elementType().isObjectRef()) 20L else 12L
 
 /**
  * [config] の上限で Endive のテーブルを作る（#361）。数えるテーブルは [created] に足す。
@@ -1466,8 +1173,6 @@ private const val REF_NULL: Int = -1
 /** 戻り値のないホストの関数の戻り値 */
 private val NO_VALUES = LongArray(0)
 
-private val EMPTY_ROOTS = arrayOfNulls<Any>(0)
-
 /** 状態のグローバルの値 → 状態 */
 private val ASYNC_STATES: Array<WasmAsyncState> = WasmAsyncState.values()
 
@@ -1569,16 +1274,6 @@ private fun arrayBoundsTrap(e: Throwable): WasmTrapException =
 /** RAM の上限を超えた書き込み（[RamExhausted]）のトラップ（#407） */
 private fun outOfMemory(e: RamExhausted): WasmTrapException = WasmTrapException(WasmTrapKind.OUT_OF_MEMORY, e.message ?: "out of memory", e)
 
-/**
- * GC のオブジェクト（[bytes] バイト）を RAM に数えられなかったトラップ（#939）。[state] は断ったときの勘定（[GcAllocations.allocateOrDescribe]。#1107。「残り」だけは同じマシンのほかのプロセスでずれうる）。
- * メッセージはテスト・ログ用（`ProcessRuntime.lastError`）で、コンソールの理由（`crashReason`）はトラップの種類から作る
- */
-private fun gcOutOfMemory(bytes: Long, state: String): WasmTrapException =
-    WasmTrapException(WasmTrapKind.OUT_OF_MEMORY, "out of memory: RAM の上限を超えて GC のオブジェクト（${bytes.toULong()} バイト）を作ろうとした（$state）")
-
-/** `kibi.gc_alloc` の戻り値（使わない。#939） */
-private val GC_ALLOC_RESULT = longArrayOf(0)
-
 /** Endive のトラップのメッセージから種類を決める。詳しい扱いは #41。 */
 internal fun trapKind(message: String): WasmTrapKind {
     val m = message.lowercase()
@@ -1642,12 +1337,6 @@ private class EndiveWasmModule(
 
     override val isAsyncified: Boolean
 
-    /** GC のオブジェクトを作る前に RAM に数える import（[WasmFuel.GC_ALLOC_NAME]。#939）を持つか */
-    val countsGcAllocations: Boolean
-
-    /** 型の番号ごとの GC のオブジェクトの見積もり（#1002。生きている量で数え直すときに使う。初めて数え直すときに作る） */
-    val gcLayout: GcCosts.Layout by lazy { GcCosts.layout(module.typeSection()) }
-
     /**
      * このモジュールのインスタンスの状態を取り出せない作りなら、その理由。取り出せるなら `null`（#82、#1274）。
      * 保存の写しのたびに命令をなめないように、初めて読むときに 1 回だけ作る
@@ -1664,9 +1353,6 @@ private class EndiveWasmModule(
                 return "取り出せない型の可変のグローバル $i（${g.valueType()}）"
             }
         }
-        // GC のオブジェクト（struct・array）を初期値に持つグローバル・要素セグメントは、不変でも写せない。オブジェクトの中身（可変のフィールド）は
-        // 写さないので、戻すと `struct.set`・`array.set` で書いた値が初期値に戻ってしまう（#851。製品の経路（コンパイルあり）でも届く。#891）
-        EndiveRuntime.gcObjectInitializer(module)?.let { return "GC のオブジェクトを初期値に持つ$it" }
         // テーブルは funcref だけ
         if (module.importSection().count(ExternalType.TABLE) > 0) return "テーブルの import を持つモジュール"
         val tables = module.tableSection()
@@ -1676,12 +1362,6 @@ private class EndiveWasmModule(
         }
         return null
     }
-
-    /**
-     * インスタンスを作るときに定数式（グローバルの初期値・アクティブの要素の式）が作る GC のオブジェクトのバイト数（#939。[GcCosts.estimate]）。
-     * 作る前に数える。燃料を計測しないモジュール（テスト）は数えない（0）
-     */
-    private val instantiateGcBytes: Long
 
     override val imports: List<WasmImportDescriptor>
     override val exports: List<WasmExportDescriptor>
@@ -1756,12 +1436,6 @@ private class EndiveWasmModule(
         val (pushRefImport, popRefImport) = refStackImports(WasmAsync.PUSH_REF, WasmAsync.POP_REF, "参照の退避", ::isAnyRef)
         // 関数の参照の退避（#1090）: 参照の退避と同じく、import 2 つは組で、待機点に変換したモジュールだけが持てる。型は (funcref) -> () と () -> (funcref)
         val (pushFuncImport, popFuncImport) = refStackImports(WasmAsync.PUSH_FUNC, WasmAsync.POP_FUNC, "関数の参照の退避", ::isFuncRef)
-        // 巻き直しの型の比べの燃料（#1155）: 待機点に変換したモジュールだけが持てる。型は (i64) -> ()
-        val rewindCostImport = rawImports.firstOrNull { it.module == WasmAsync.IMPORT_MODULE && it.name == WasmAsync.REWIND_COST }
-        if (rewindCostImport != null) {
-            if (!isAsyncified) throw WasmLoadException("${WasmAsync.IMPORT_MODULE}.${WasmAsync.REWIND_COST} は待機点に変換したモジュールだけが持てる")
-            if (rewindCostImport.functionType != WasmAsync.PUSH_TYPE) throw WasmLoadException("${WasmAsync.IMPORT_MODULE}.${WasmAsync.REWIND_COST} の型が違う")
-        }
         // 例外の参照の退避（#1174）: 参照の退避と同じく、import 2 つは組で、待機点に変換したモジュールだけが持てる。型は (exnref) -> () と () -> (exnref)
         val (pushExnImport, popExnImport) = refStackImports(WasmAsync.PUSH_EXN, WasmAsync.POP_EXN, "例外の参照の退避", ::isExnRef)
         // 止まりうる関数の中の燃料切れ（#339）: 燃料を計測し、変換もしたモジュールだけが持てる
@@ -1770,18 +1444,9 @@ private class EndiveWasmModule(
             if (!isAsyncified || !isFuelMetered) throw WasmLoadException("${WasmAsync.IMPORT_MODULE}.${WasmAsync.FUEL} は燃料を計測し、待機点に変換したモジュールだけが持てる")
             if (asyncFuelImport.functionType != WasmAsync.FUEL_TYPE) throw WasmLoadException("${WasmAsync.IMPORT_MODULE}.${WasmAsync.FUEL} の型が違う")
         }
-        // GC のオブジェクトの確保（#939）: 燃料を計測するモジュールだけが持てる（計測コードの挿入が足す）
-        val gcImport = rawImports.firstOrNull { it.module == WasmFuel.IMPORT_MODULE && it.name == WasmFuel.GC_ALLOC_NAME }
-        if (gcImport != null) {
-            if (!isFuelMetered) throw WasmLoadException("${WasmFuel.IMPORT_MODULE}.${WasmFuel.GC_ALLOC_NAME} は燃料を計測するモジュールだけが持てる")
-            if (gcImport.functionType != WasmFuel.IMPORT_TYPE) throw WasmLoadException("${WasmFuel.IMPORT_MODULE}.${WasmFuel.GC_ALLOC_NAME} の型が違う")
-        }
-        countsGcAllocations = gcImport != null
-        // 大きさを決められない定数式は、計測コードの挿入がもう断っている（ここでも同じ理由で断る）
-        instantiateGcBytes = if (isFuelMetered) GcCosts.estimate(module).instantiateBytes else 0L
         val hidden = listOfNotNull(
-            fuelImport, fuelExport, fuelGlobalImport, pushImport, popImport, stateExport, asyncFuelImport, gcImport, pushRefImport, popRefImport, pushFuncImport, popFuncImport,
-            rewindCostImport, pushExnImport, popExnImport, pushSiteImport,
+            fuelImport, fuelExport, fuelGlobalImport, pushImport, popImport, stateExport, asyncFuelImport, pushRefImport, popRefImport, pushFuncImport, popFuncImport,
+            pushExnImport, popExnImport, pushSiteImport,
         )
         imports = rawImports.filter { imp -> hidden.none { it === imp } }
         exports = rawExports.filter { exp -> hidden.none { it === exp } }
@@ -1870,10 +1535,6 @@ private class EndiveWasmModule(
                 values.addFunction(hostFunction(imp.module, imp.name, type, wrapper) { args -> longArrayOf(wrapper.fuelExhausted(args[0])) })
                 continue
             }
-            if (countsGcAllocations && imp.module == WasmFuel.IMPORT_MODULE && imp.name == WasmFuel.GC_ALLOC_NAME) {
-                values.addFunction(hostFunction(imp.module, imp.name, type, wrapper) { args -> wrapper.gcAllocate(args[0]); GC_ALLOC_RESULT })
-                continue
-            }
             if (isAsyncified && imp.module == WasmAsync.IMPORT_MODULE && imp.name == WasmAsync.FUEL) {
                 values.addFunction(hostFunction(imp.module, imp.name, type, wrapper) { args -> longArrayOf(wrapper.fuelExhaustedUnwindable(args[0])) })
                 continue
@@ -1888,18 +1549,6 @@ private class EndiveWasmModule(
             if (isAsyncified && imp.module == WasmAsync.IMPORT_MODULE && (imp.name == WasmAsync.PUSH_FUNC || imp.name == WasmAsync.POP_FUNC)) {
                 val stack = config.asyncStack ?: throw WasmLinkException("待機点への変換をかけたモジュールに asyncStack がない")
                 values.addFunction(funcStackFunction(imp, stack, wrapper))
-                continue
-            }
-            if (isAsyncified && imp.module == WasmAsync.IMPORT_MODULE && imp.name == WasmAsync.REWIND_COST) {
-                val stack = config.asyncStack ?: throw WasmLinkException("待機点への変換をかけたモジュールに asyncStack がない")
-                values.addFunction(
-                    hostFunction(imp.module, imp.name, type, wrapper) { args ->
-                        // 変換が出す値はいつも正。ほかの値は内部の誤り（燃料を増やさないよう、実行を止める）
-                        check(args[0] > 0) { "巻き直しの型の比べの燃料 ${args[0]} が正でない" }
-                        stack.rewindCost(args[0])
-                        NO_VALUES
-                    },
-                )
                 continue
             }
             if (isAsyncified && imp.module == WasmAsync.IMPORT_MODULE && imp.name == WasmAsync.PUSH_SITE) {
@@ -1931,13 +1580,6 @@ private class EndiveWasmModule(
             val value = if (globalIndex++ == fuelIndex) config.initialFuel else low
             GlobalInstance(value, high, type, mutability)
         }
-        // GC のオブジェクト（#939）: 定数式が作る分を、Endive に作らせる前に数える（作るのに失敗したら、数えた分を返す）
-        val gc = GcAllocations(config.tableBudget)
-        wrapper.gcAllocations = gc
-        if (instantiateGcBytes > 0 && !gc.allocate(instantiateGcBytes)) {
-            gc.releaseAll()
-            throw WasmLinkException("インスタンスを作れない: 初期値の GC のオブジェクトの ${instantiateGcBytes.toULong()} バイトを確保できない（RAM が足りない）")
-        }
         // 数えるメモリ（作るのに失敗したら、確保した分を返す）
         val memories = ArrayList<ReleasableMemory>(1)
         wrapper.budgetedMemories = memories
@@ -1956,7 +1598,6 @@ private class EndiveWasmModule(
         } catch (e: Throwable) {
             memories.forEach { it.releaseAll() }
             tables.forEach { it.releaseAll() }
-            gc.releaseAll()
             translateInstantiateFailure(e)
         }
         wrapper.attach(instance)
@@ -2035,8 +1676,8 @@ private class EndiveWasmModule(
      * 参照の退避の import（[WasmAsync.PUSH_REF]・[WasmAsync.POP_REF]。#1059）。参照は Endive の Object のまま受け渡す（`applyWithRefs`）。
      * 積むのは null でない参照だけ（変換したコードが null を印で分ける）。
      * 例外の参照の退避の import（[WasmAsync.PUSH_EXN]・[WasmAsync.POP_EXN]。#1174）も同じ並びにつなぐ。Endive の exnref は [EndiveWasmException] の
-     * オブジェクトなので、取り出したものの種類が import と合わなければ（順番の食い違い）、実行を止める。合わない参照が `throw_ref` や
-     * `ref.cast` に届くと、Endive の中で JVM の例外が漏れるため（#1003 と同じ種類）
+     * オブジェクトなので、取り出したものの種類が import と合わなければ（順番の食い違い）、実行を止める。合わない参照が `throw_ref` に
+     * 届くと、Endive の中で JVM の例外が漏れるため（#1003 と同じ種類）
      */
     private fun refStackFunction(imp: WasmImportDescriptor, stack: pro.ikili.kibicomputers.core.runtime.WasmAsyncStack, wrapper: EndiveWasmInstance): HostFunction {
         val exn = imp.name == WasmAsync.PUSH_EXN || imp.name == WasmAsync.POP_EXN
@@ -2069,9 +1710,9 @@ private class EndiveWasmModule(
 
     /**
      * 関数の参照の退避の import（[WasmAsync.PUSH_FUNC]・[WasmAsync.POP_FUNC]。#1090）。Endive の関数の参照は、そのインスタンスの関数の番号
-     * （null は -1）で、long の引数・結果で渡る（GC のオブジェクトと違い `applyWithRefs` を通らない）。値の並びには Endive の表し方を持ち込まず、
+     * （null は -1）で、long の引数・結果で渡る（externref・exnref と違い `applyWithRefs` を通らない）。値の並びには Endive の表し方を持ち込まず、
      * null なら 0、そうでなければ番号 + 1 を積む（保存データにも、この形で残る）。取り出した番号は、インスタンスの関数の数の範囲を確かめてから返す
-     * （壊れた保存データの値が `call_ref`・`ref.cast` に届くと、Endive の中で JVM の例外が漏れるため。外れたら実行を止め、プロセスは CRASHED）
+     * （壊れた保存データの値が `call_indirect` などに届くと、Endive の中で JVM の例外が漏れるため。外れたら実行を止め、プロセスは CRASHED）
      */
     private fun funcStackFunction(imp: WasmImportDescriptor, stack: pro.ikili.kibicomputers.core.runtime.WasmAsyncStack, wrapper: EndiveWasmInstance): HostFunction {
         val push = imp.name == WasmAsync.PUSH_FUNC
@@ -2107,71 +1748,6 @@ private class EndiveWasmModule(
         }
 }
 
-/**
- * GC のオブジェクトの勘定を生きている量で数え直した結果（#1002）。
- *
- * @property work 辿った手間（[GcLiveCount.OBJECT_WORK]。区切ったときは全部の区切りの合計。燃料の課金は区切りごとに [GcRecountRun.lastSliceWork] で行う）
- * @property releasedBytes 返したバイト数。下げなかった（途中でやめた・数え直しの間に確保があった・閉じた）なら -1、数え直したが下がらなければ 0
- * @property failed 閉じていないインスタンスを辿って、思いがけない例外が出た（数え直しの不具合。ログに出し、勘定は下げない）
- * @property nanos 辿るのにかかった時間（ナノ秒。#1063。区切ったときは区切りごとの時間の合計で、区切りの間に待った時間は入れない。#1095）
- */
-internal class GcRecount(val work: Long, val releasedBytes: Long, val failed: Boolean = false, val nanos: Long = 0)
-
-/**
- * 区切って続けられる数え直し 1 回（#1095。ADR 0048 の「追記（#1095）」）。[advance] を、終わる（結果を返す）まで呼ぶ。
- * 区切りの間に WASM を動かしてはいけない（呼ぶ側が、待ち点で止めたまま続ける）。区切りの間の状態はホストのヒープにだけ持ち、保存しない。
- * 1 つのプロセスのスレッドだけが続ける（[discard] はカーネルロックの中から、別のスレッドの kill が呼びうる）
- */
-internal interface GcRecountRun {
-    /** 区切りの間に持つヒープの見積もり（バイト。訪れたものの集合と作業の列。#1095 のサーバー全体の上限に数える） */
-    val heapEstimate: Long
-
-    /** 直前の [advance] で辿った手間（燃料の課金に使う） */
-    val lastSliceWork: Long
-
-    /** 直前の [advance] にかかった時間（ナノ秒） */
-    val lastSliceNanos: Long
-
-    /** ここまでに作業の列が作った塊の枠の数の合計（テストが、1 回の区切りで作る量を確かめる。#1122） */
-    val queueAllocatedSlots: Long
-
-    /** 進んだ手間が [budget] だけ増えるまで辿る。終わったら結果（勘定に反映した後のもの）、続きがあれば `null` */
-    fun advance(budget: Long): GcRecount?
-
-    /** 区切りの間の状態を捨てる（kill・閉じたとき。オブジェクトを生かし続けない）。勘定もきっかけも変えない */
-    fun discard()
-}
-
-/** 数え直しの思いがけない例外のログ（#1002。インスタンスごとに最初の 1 回だけ出す） */
-private val GC_RECOUNT_LOG: System.Logger = System.getLogger("kibicomputers.wasm")
-
-/**
- * [instance] が Endive のインスタンスで、数え直す頃なら、GC のオブジェクトの勘定を生きている量で数え直す（#1002。ADR 0048 の「GC のオブジェクト」）。
- * 数え直さなければ `null`。WASM のスタックが空のとき（待機点型のプロセスの待ち点）に、プロセスのスレッドから呼ぶ。
- * [maxWork] は辿る手間の上限（テストが小さくする。`null` なら数えている量から決める）
- */
-internal fun recountGcObjectsIfDue(instance: WasmInstance, maxWork: Long? = null, beforeCount: Runnable? = null): GcRecount? =
-    beginGcRecount(instance, maxWork, beforeCount)?.advance(Long.MAX_VALUE)
-
-/**
- * [recountGcObjectsIfDue] の区切れる版（#1095）: 数え直す頃なら、数え直しを始めて返す（まだ辿らない。[GcRecountRun.advance] で辿る）。
- * 数え直す頃でなければ `null`。[beforeCount] は最初の [GcRecountRun.advance] の、辿る直前に呼ぶ
- */
-internal fun beginGcRecount(instance: WasmInstance, maxWork: Long? = null, beforeCount: Runnable? = null): GcRecountRun? =
-    (instance as? EndiveWasmInstance)?.beginGcRecount(maxWork, beforeCount)
-
-/**
- * [module] のインスタンスを [recountGcObjectsIfDue] が数え直しうるか（Endive のモジュールで、GC のオブジェクトを作る命令を持つ。#1002）。
- * 偽なら、待ち点でカーネルロックを取ってインスタンスを読むまでもない
- */
-internal fun mayRecountGcObjects(module: WasmModule): Boolean = (module as? EndiveWasmModule)?.countsGcAllocations == true
-
-/** 数え直しで辿る手間の上限に足す余裕 */
-private const val RECOUNT_WORK_SLACK: Long = 1L shl 16
-
-/** 区切りの間に持つヒープの見積もりに足す余裕（#1095。[GcRecountRun.heapEstimate]） */
-private const val HEAP_ESTIMATE_SLACK: Long = 4L * 1024
-
 private class EndiveWasmInstance(
     override val module: EndiveWasmModule,
     private val config: WasmInstanceConfig,
@@ -2180,156 +1756,15 @@ private class EndiveWasmInstance(
     private var raw: Instance? = null
     private var memoryWrapper: WasmMemory? = null
 
-    /** 閉じたか（別のスレッドの kill が閉じたあとに、数え直しの例外がそのせいかを見分けるので volatile。#1002） */
+    /** 閉じたか（別のスレッドの kill が閉じうるので volatile） */
     @Volatile
     private var closed = false
-
-    /** 数え直しの思いがけない例外を、もうログに出したか（#1002） */
-    private var recountFailureLogged = false
 
     /** 数えるメモリ（閉じたときに確保した分を返す） */
     var budgetedMemories: List<ReleasableMemory> = emptyList()
 
     /** 数えるテーブル（#361。閉じたときに確保した分を返す） */
     var budgetedTables: List<BudgetedTable> = emptyList()
-
-    /** GC のオブジェクトの勘定（#939。閉じたときに数えた分を返す） */
-    var gcAllocations: GcAllocations? = null
-
-    /**
-     * 数え直す頃なら（[GcAllocations.recountDue]）、グローバルとテーブルから辿れる GC のオブジェクトの数え直しを始める（#1002。[GcLiveCount]）。
-     * 辿るのは [GcRecountRun.advance]（区切って続けられる。#1095）。WASM のスタックが空のとき（待機点型のプロセスの待ち点）だけ呼び、
-     * 終わるまで WASM を動かさない。GC のオブジェクトを作る命令を持たないモジュールは、すぐ `null` を返す。
-     * 閉じたインスタンス（別のスレッドの kill と重なった）を辿って出た例外は捨て、下げない。
-     * 閉じていないのに出た例外（数え直しの不具合や、Endive の表現が変わったなど）も下げないが、[GcRecount.failed] にし、
-     * インスタンスごとに最初の 1 回だけログに出す（数え直しが壊れたまま、静かに #939 の振る舞いに戻らないように）
-     */
-    fun beginGcRecount(maxWorkOverride: Long? = null, beforeCount: Runnable? = null): GcRecountRun? {
-        if (!module.countsGcAllocations) return null
-        val gc = gcAllocations ?: return null
-        if (closed || !gc.recountDue()) return null
-        val epoch = gc.recountEpoch()
-        val counted = gc.countedBytes()
-        if (counted < 0) return null
-        return Recount(gc, epoch, counted, maxWorkOverride, beforeCount)
-    }
-
-    /** 数え直し 1 回（[beginGcRecount]）。辿り始める（根の写しを取る）のは最初の [advance] */
-    private inner class Recount(
-        private val gc: GcAllocations,
-        private val epoch: Long,
-        private val counted: Long,
-        private val maxWorkOverride: Long?,
-        private var beforeCount: Runnable?,
-    ) : GcRecountRun {
-        private var walk: GcLiveCount? = null
-        private var started = false
-        private var totalNanos = 0L
-
-        /** 前の区切りまでに課金した手間（[lastSliceWork] の合計） */
-        private var charged = 0L
-        private var failed = false
-
-        @Volatile
-        private var discarded = false
-
-        // 訪れたものの集合（IdentitySet）と作業の列は、オブジェクト 1 つ（最小 64 バイトで数える）に 32 バイトほどで見積もる。
-        // 集合の表は枠が要素の 2〜4 倍（1 枠は参照 1 つ。4〜8 バイト）で 1 要素あたり 8〜32 バイト、大きくした直後は古い表（半分の大きさ）も持つので、
-        // 参照を圧縮しない JVM では最大 48 バイトほど。作業の列は取り出す前のもの 1 つあたり 8 バイトほど（塊をつないだスタック。#1122。
-        // 塊 1 つ分と予備の 1 つ分の端数が加わる）で、辿り残しが多いときだけ効く。
-        // 平均として 32 バイトに置く（最大でも 1.5 倍ほどの見積もり違いで、上限（ヒープの最大値の 1/8）の余裕に収まる）
-        override val heapEstimate: Long = counted / 2 + HEAP_ESTIMATE_SLACK
-
-        override var lastSliceWork: Long = 0
-            private set
-
-        override var lastSliceNanos: Long = 0
-            private set
-
-        override var queueAllocatedSlots: Long = 0
-            private set
-
-        override fun advance(budget: Long): GcRecount? {
-            val start = System.nanoTime()
-            var finished: GcLiveCount.Result? = null
-            var stop = false
-            try {
-                if (discarded || closed || gc.recountEpoch() != epoch) {
-                    // 閉じた・捨てた・確保があった（区切りの間は WASM が動かないので、保険）: 下げない
-                    stop = true
-                } else {
-                    var w = walk
-                    if (!started) {
-                        started = true
-                        val inst = instance()
-                        // 巻き戻しで退避した参照（#1059。待ち点では、WASM のスタックとローカルにあったオブジェクトはここにある）も根にする。
-                        // 写しはこのスレッドで、退避先のモニターの中で取る（辿るのはその外）。区切りの間は WASM が動かないので、始めに 1 回だけ取る
-                        val roots = config.asyncStack?.refRoots() ?: EMPTY_ROOTS
-                        // 辿る手間の上限: 数えている量のオブジェクトを辿るのにかかる手間（フィールド 1 つで 16 バイト以上、手間 1）の 2 倍と、根の分
-                        // （グローバルとテーブルのスロットと、退避した参照。テーブルはテーブルの勘定に入っていて数えている量に含まれないので、別に足す）と、余裕。
-                        // 区切っても、1 回の数え直しの合計で効かせる
-                        val maxWork = maxWorkOverride ?: GcCosts.saturatedAdd(
-                            GcCosts.saturatedAdd(counted / GcCosts.REF_ELEMENT_BYTES * 2, GcCosts.saturatedAdd(GcLiveCount.rootWork(inst), roots.size.toLong())),
-                            RECOUNT_WORK_SLACK,
-                        )
-                        beforeCount?.run()
-                        beforeCount = null
-                        w = GcLiveCount.start(inst, module.gcLayout, maxWork, roots)
-                        walk = w
-                    }
-                    if (w == null) {
-                        stop = true
-                    } else if (w.advance(budget)) {
-                        finished = w.result()
-                    }
-                }
-            } catch (e: Exception) {
-                if (!closed && !discarded) {
-                    failed = true
-                    if (!recountFailureLogged) {
-                        recountFailureLogged = true
-                        GC_RECOUNT_LOG.log(System.Logger.Level.WARNING, "GC のオブジェクトの勘定を数え直せなかった（勘定は下げない）", e)
-                    }
-                }
-                stop = true
-            }
-            val w = walk
-            if (w != null) queueAllocatedSlots = w.pendingAllocatedSlots
-            lastSliceNanos = System.nanoTime() - start
-            totalNanos += lastSliceNanos
-            if (finished == null && !stop) {
-                // 区切りの燃料は進んだ手間で課金する（大きな配列・テーブルの先にまとめて引いた分を、最初の区切りの借りにしない）
-                lastSliceWork = w!!.progress - charged
-                charged += lastSliceWork
-                return null
-            }
-            val work = w?.totalWork ?: 0
-            // 終わった区切りで、残り（やめたときの、先に引いてまだ走査していない分を含む）を課金する。合計は辿った手間と同じ
-            lastSliceWork = work - charged
-            charged = work
-            w?.discard()
-            walk = null
-            // 数えられなかった（知らない参照・手間の上限・テーブルの import・閉じた）: 下げずに、次は同じだけ確保してから試す
-            // （毎回の待ち点で辿り直すと、待ちごとに数えている量に比例する手間がかかる）
-            val live = finished?.liveBytes
-            if (live == null) {
-                gc.skipRecount(epoch, work)
-                return GcRecount(work, -1, failed, totalNanos)
-            }
-            val released = gc.applyRecount(live, epoch, work)
-            return GcRecount(work, released, nanos = totalNanos)
-        }
-
-        override fun discard() {
-            discarded = true
-        }
-    }
-
-    /** GC のオブジェクトを作る前に、[bytes] バイトを RAM に数える（`kibi.gc_alloc`。#939）。数えられなければ [WasmTrapKind.OUT_OF_MEMORY] のトラップ */
-    fun gcAllocate(bytes: Long) {
-        val gc = checkNotNull(gcAllocations) { "GC のオブジェクトの勘定がない" }
-        gc.allocateOrDescribe(bytes)?.let { throw gcOutOfMemory(bytes, it) }
-    }
 
     /** export の関数（名前ごとに1回だけ引く） */
     private val exportFunctions = HashMap<String, ExportFunction>()
@@ -2556,7 +1991,6 @@ private class EndiveWasmInstance(
         } finally {
             budgetedMemories.forEach { it.releaseAll() }
             budgetedTables.forEach { it.releaseAll() }
-            gcAllocations?.releaseAll()
             overhead.release()
         }
     }

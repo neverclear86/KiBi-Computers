@@ -225,8 +225,8 @@ class FuelInjectorTest {
     }
 
     @Test
-    fun `関数のラベルへのbr_on_nullで抜けても、使った燃料を書き戻す`() {
-        // work(n): n 回ループしてから ref.null → br_on_null 0（関数のラベル）で抜ける。run(n) = work(n) を呼ぶだけ
+    fun `関数のラベルへのbr_ifで抜けても、使った燃料を書き戻す`() {
+        // work(n): n 回ループしてから br_if 0（関数のラベル）で抜ける。run(n) = work(n) を呼ぶだけ
         val wasm = WasmBinary().run {
             val work = func(
                 listOf(I32), emptyList(),
@@ -234,7 +234,7 @@ class FuelInjectorTest {
                     0x03, 0x40,
                     0x20, 0, 0x41, 1, 0x6b, 0x22, 0, 0x0d, 0,
                     0x0b,
-                    0xd0, 0x70, 0xd5, 0, 0x1a,
+                    0x41, 1, 0x0d, 0,
                 ),
             )
             exportFunc("run", func(listOf(I32), emptyList(), code(0x20, 0, 0x10, work)))

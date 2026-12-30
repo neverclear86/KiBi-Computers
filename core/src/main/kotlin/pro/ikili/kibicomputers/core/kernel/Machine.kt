@@ -46,7 +46,6 @@ import pro.ikili.kibicomputers.core.kernel.process.ProcessArgs
 import pro.ikili.kibicomputers.core.kernel.process.ProcessDriver
 import pro.ikili.kibicomputers.core.kernel.process.ProcessDriverFactory
 import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
-import pro.ikili.kibicomputers.core.kernel.process.waitsForGcRecountHeap
 import pro.ikili.kibicomputers.core.kernel.process.ProcessLifecycle
 import pro.ikili.kibicomputers.core.kernel.process.ProcessHandle
 import pro.ikili.kibicomputers.core.kernel.process.ProcessObject
@@ -498,22 +497,9 @@ public class Machine private constructor(
         fuelUnwindsDone.incrementAndGet()
     }
 
-    /** このマシンのプロセスが、待ち点で GC のオブジェクトの勘定を数え直した回数（数え口。#1063） */
-    private val gcRecountsDone = AtomicLong()
-
     /**
-     * このマシンのプロセスが、待ち点で GC のオブジェクトの勘定を数え直した回数（#1063。#1002 の数え直し）。接続層の負荷試験が、
-     * GC のコマンドを動かす台の全部で数え直しが走ったか（待機点型で読み込まれたか）を見るために読む
-     */
-    public val gcRecountCount: Long get() = gcRecountsDone.get()
-
-    internal fun countGcRecount() {
-        gcRecountsDone.incrementAndGet()
-    }
-
-    /**
-     * マシンの燃料（最後に補充・受け渡ししたときの値で、その後の補充は当てはめない）。負なら借り（#1063。数え直しの費用・
-     * 巻き戻しの費用・前借り）。カーネルロックを取るので、毎 tick は呼ばない（接続層の負荷試験が 10 tick ごとに読む）
+     * マシンの燃料（最後に補充・受け渡ししたときの値で、その後の補充は当てはめない）。負なら借り（#1063。巻き戻しの費用・
+     * 前借り）。カーネルロックを取るので、毎 tick は呼ばない（接続層の負荷試験が 10 tick ごとに読む）
      */
     public val fuelBalance: Long get() = lock.withLockValue { kernel.fuel }
 
@@ -1305,7 +1291,7 @@ public class Machine private constructor(
 
     /**
      * 判定が [SaveReadiness.READY] のプロセスでも、中身を取れないと状態を写さずに分かる理由
-     * （[SnapshotCapableDriver.captureBlocker]。GC の参照を持つ p1 など。#1274）。分からなければ `null`
+     * （[SnapshotCapableDriver.captureBlocker]。externref・exnref を持つ p1 など。#1274）。分からなければ `null`
      */
     private fun captureBlockerLocked(process: Process): String? {
         if (process.state.isTerminal) return null
@@ -3202,9 +3188,8 @@ public class Machine private constructor(
 
     /**
      * 終わっていない燃料待ちがいるか（スライスを使い切ったときに、譲るかを決めるのに使う。#47）。カーネルロックの中で呼ぶ。
-     * 数え直しが途中の状態のヒープの上限に当たって待っている待ち手（`waitsForGcRecountHeap`。#1095）は数えない（燃料を使わないので、譲っても進まない）
      */
-    internal fun hasFuelWaitersLocked(): Boolean = fuelWaiters.any { !it.process.state.isTerminal && !it.waitsForGcRecountHeap }
+    internal fun hasFuelWaitersLocked(): Boolean = fuelWaiters.any { !it.process.state.isTerminal }
 
     /**
      * 燃料待ちに入れる。カーネルロックの中で呼ぶ。
@@ -3283,9 +3268,6 @@ public class Machine private constructor(
                 }
                 continue
             }
-            // 数え直しが途中の状態のヒープの上限に当たって、この tick にもう試し直した待ち手（#1095）は、次の tick まで列に残す
-            // （同じ台のほかのプロセスが燃料を返すたびに空の step を繰り返さない）。起こすのも止めない（後ろの待ち手は起こす）
-            if (rt.gcRecount?.let { !it.reserved && it.heapRetryTick == scheduler.now } == true) continue
             if (rt.fuelWaitThreadless && rt.thread != null) {
                 // 燃料待ちに入った step のスレッドがまだ外れていない（#956）: ここで起こすと、CPU の待ち行列に入るのはスレッドが外れてから
                 // （pendingSchedule）になり、列で後ろの待ち手に先を越される。この待ち手から後ろは列に残し、スレッドが外れたら続きを起こす

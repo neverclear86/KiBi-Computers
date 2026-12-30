@@ -18,7 +18,7 @@ import java.util.zip.ZipInputStream
  * 関数の型の引数・戻り値の数とサブタイプの鎖に比例する検証の手間の上限（#1038）: 関数の型の引数・戻り値の数、親の型が自分より前にあること、
  * サブタイプの鎖の深さ、具体的な型との比べ 1 回の手間とその再帰の深さ（[TypeCosts]）と、確かめ 1 回ごとに slack を超えた分の合計
  * （[ModuleLimits.maxSignatureValidationWork]。[SignatureWork]）。 GC の型を持つモジュールは
- * [ModulePrescan.check] がその前に断る（#1272）ので、見積もりだけを [ModulePrescan.estimateWork] で確かめる（コードは #1305 で消す）。
+ * [ModulePrescan.check] がその前に断る（#1272）ので、見積もりだけを [ModulePrescan.estimateWork] で確かめる（コードは #1304 で消す）。
  *
  * 指数・循環の型を Endive に渡すと止まらない・スタックが溢れるので、ここでは見積もりで断られることだけを確かめる。
  */
@@ -31,7 +31,7 @@ class SignatureValidationWorkTest {
     private fun rejects(wasm: ByteArray, limits: ModuleLimits = ModuleLimits.DEFAULT): WasmLoadException =
         assertThrows<WasmLoadException> { ModulePrescan.check(wasm, limits, null) }
 
-    private fun estimated(wasm: ByteArray, limits: ModuleLimits): ModulePrescan.WorkEstimate =
+    private fun estimated(wasm: ByteArray, limits: ModuleLimits): Long =
         requireNotNull(ModulePrescan.estimateWork(wasm, limits)) { "parse できない" }
 
     private fun estimateRejects(wasm: ByteArray, limits: ModuleLimits = ModuleLimits.DEFAULT): WasmLoadException =
@@ -115,7 +115,7 @@ class SignatureValidationWorkTest {
         assertMessage(estimateRejects(chain(4), ModuleLimits(maxSubtypeDepth = 3)), "型 4 のサブタイプの鎖の深さ 4", "上限 3")
         // 既定は 63（V8 と同じ）
         assertMessage(estimateRejects(chain(64)), "鎖の深さ 64", "上限 63")
-        assertDoesNotThrow { Program.loadMetered(runtime, chain(10)) }
+        assertDoesNotThrow { estimated(chain(10), ModuleLimits.DEFAULT) }
     }
 
     /** `A_k = struct { (ref A_{k-1}) × fanout }` の鎖（[rec] なら全部を 1 つの rec グループに、でなければ 1 つずつのグループに置く） */
@@ -140,7 +140,7 @@ class SignatureValidationWorkTest {
         assertMessage(estimateRejects(fanout(12, 2, rec = false), ModuleLimits(maxTypeComparisonWork = 1_000)), "比べ 1 回の手間", "上限 1000")
         // 全部が 1 つの大きな rec グループ（GC の言語の出力に多い形）は、相手がいないので比べは O(1)
         assertDoesNotThrow { estimated(fanout(40, 2, rec = true), ModuleLimits.DEFAULT) }
-        assertDoesNotThrow { Program.loadMetered(runtime, fanout(40, 2, rec = true)) }
+        assertDoesNotThrow { estimated(fanout(40, 2, rec = true), ModuleLimits.DEFAULT) }
     }
 
     /**
@@ -177,7 +177,6 @@ class SignatureValidationWorkTest {
         // 位置 0 の要素の数がグループごとに違う。Endive は位置 0 の要素の数で false を返し、外への参照を比べない
         val wasm = pairChain(40, prefix = { i32s(it) }, tail = { "(sub (struct))" })
         assertDoesNotThrow { estimated(wasm, ModuleLimits.DEFAULT) }
-        assertDoesNotThrow { Program.loadMetered(runtime, wasm) }
     }
 
     @Test
@@ -185,15 +184,15 @@ class SignatureValidationWorkTest {
         // 1 つずつのグループの鎖（A_k は A_{k-1} を 1 つ指す）。手間は k に比例するが、再帰の深さも k
         assertMessage(estimateRejects(fanout(300, 1, rec = false)), "比べの再帰の深さ", "上限 256")
         assertMessage(estimateRejects(fanout(20, 1, rec = false), ModuleLimits(maxTypeComparisonDepth = 10)), "比べの再帰の深さ 11", "上限 10")
-        assertDoesNotThrow { Program.loadMetered(runtime, fanout(200, 1, rec = false)) }
+        assertDoesNotThrow { estimated(fanout(200, 1, rec = false), ModuleLimits.DEFAULT) }
     }
 
     @Test
-    fun `1つずつのrecグループに置いたstructの型が数百あっても、既定の上限で読み込める`() {
+    fun `1つずつのrecグループに置いたstructの型が数百あっても、既定の上限に収まる`() {
         val types = (0 until 300).joinToString(" ") { "(type %s$it (struct (field i32) (field (mut i64)) (field (ref null %s${it / 50 * 50}))))" }
         val uses = (1 until 300).joinToString(" ") { "(drop (struct.new %s$it (i32.const 1) (i64.const 2) (ref.null %s${it / 50 * 50})))" }
         val wasm = wat("(module $types (func (export \"f\") $uses))")
-        assertDoesNotThrow { Program.loadMetered(runtime, wasm) }
+        assertDoesNotThrow { estimated(wasm, ModuleLimits.DEFAULT) }
     }
 
     /** 型 %g（引数 i32 i32・戻り値 i32）、タグ %e（引数 i32 i32）、関数 %g・%h と、本体に [body] を 1 回か 2 回並べた関数 %f（戻り値 i32） */

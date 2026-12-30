@@ -11,8 +11,8 @@ import pro.ikili.kibicomputers.core.runtime.asyncify.AsyncifyUnsupported
  * そこで、次の 2 つを、全体で答えが変わらなくなるまで繰り返す:
  * - 各モジュールの止まりうる import: 計画の行き先（[CoreRef]）が、待ちうるホストの関数（[HostWait.UNWIND] か [HostWait.BLOCK]）を
  *   lower したもの、またはほかのモジュールの止まりうる export
- * - 外から止まりうるとみなす関数の型: 全モジュールの止まりうる関数の型の和。import・export したテーブルへの `call_indirect` と
- *   `call_ref` に当てる（[Asyncify.Prepared.transform]）
+ * - 外から止まりうるとみなす関数の型: 全モジュールの止まりうる関数の型の和。import・export したテーブルへの `call_indirect` に
+ *   当てる（[Asyncify.Prepared.transform]）
  *
  * 同じ中身のモジュールを 2 回以上インスタンス化していれば、止まりうる import は使われ方の和にする（変換は 1 回）。
  *

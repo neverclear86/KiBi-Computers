@@ -155,6 +155,6 @@ class InstrumentationDeterminismTest {
 
     private companion object {
         /** [shapes] のハッシュを測ったときの [Instrumentation.VERSION] */
-        const val RECORDED_VERSION = 16
+        const val RECORDED_VERSION = 17
     }
 }
