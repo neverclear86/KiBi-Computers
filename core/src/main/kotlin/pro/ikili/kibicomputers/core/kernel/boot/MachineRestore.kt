@@ -709,14 +709,17 @@ internal class MachineRestore(private val machine: Machine, private val request:
         }
     }
 
-    /** 開いたファイルの node を、まだマウントしていないディスクに登録する（ホストの I/O はしない。ADR 0085） */
+    /**
+     * 開いたファイルの node を、まだマウントしていないディスクに登録する（ホストの I/O はしない。ADR 0085）。
+     * パスのないもの（保存のときに [FileSystem.pathHint] が `null` だった）は、番号だけを押さえる（操作は `STALE`。#1436）
+     */
     private fun adoptOpenFiles(decoded: DecodedSnapshot, fileSystems: Map<Int, FileSystem>) {
         val kernel = decoded.kernel
         kernel.objects.forEachObject { obj ->
             if (obj !is OpenFile || obj.mountId == 0) return@forEachObject
             val fs = fileSystems[obj.mountId] as? DiskFileSystem ?: return@forEachObject
-            val path = kernel.filePaths[obj.id] ?: return@forEachObject
-            fs.adoptNode(obj.node, path, obj.type)
+            val path = kernel.filePaths[obj.id]
+            if (path != null) fs.adoptNode(obj.node, path, obj.type) else fs.reserveNode(obj.node)
         }
     }
 
