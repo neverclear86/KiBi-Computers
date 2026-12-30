@@ -16,6 +16,7 @@ import org.junit.jupiter.api.fail
 import org.junit.jupiter.api.io.TempDir
 import pro.ikili.kibicomputers.core.kernel.boot.BootVolume
 import pro.ikili.kibicomputers.core.kernel.boot.BootVolumeOpener
+import pro.ikili.kibicomputers.core.kernel.fd.FdTable
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSource
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSpec
 import pro.ikili.kibicomputers.core.kernel.io.ByteStream
@@ -710,9 +711,10 @@ class MachineRestoreBranchesTest {
 
     /**
      * 根を本物の [DiskFileSystem]（[disk]）にし、`/tmp` に模様を書き、標準出力をディスクのファイル `/out.txt` にして `prompt` を動かし、
-     * 入力を待ったところで書いて閉じる。戻すマシンは、同じディレクトリを新しく開く（リースは開くだけで移る）
+     * 入力を待ったところで書いて閉じる。戻すマシンは、同じディレクトリを新しく開く（リースは開くだけで移る）。
+     * [beforeSave] は、入力を待ったところから書くまでの間に呼ぶ（`/out.txt` より後にファイルを開く）
      */
-    private fun saveWithFiles(h: Harness, store: MachineSaveStore, disk: Path): SavedFiles {
+    private fun saveWithFiles(h: Harness, store: MachineSaveStore, disk: Path, beforeSave: (Started) -> Unit = {}): SavedFiles {
         h.scheduler.hooks.bootVolumes = BootVolumeOpener { id -> if (id == "root") BootVolume(DiskFileSystem.open(disk), readOnly = false) else null }
         val m = h.machine(fuelPerTick = 10_000_000)
         val pattern = ByteArray(10_000) { (it % 251 + 1).toByte() }
@@ -736,6 +738,7 @@ class MachineRestoreBranchesTest {
         m.lock.withLockValue { m.kernel.objects.release(outId, m.wakeSink) }
         assertTrue(m.lock.withLockValue { m.kernel.objects[outId] is OpenFile }, "標準出力の開いたファイルが表にない")
         eventually(10_000, "プロンプトをファイルに書かない") { String(Files.readAllBytes(disk.resolve("out.txt"))) == "> " }
+        beforeSave(s)
         val used = m.memoryAccount.usedBytes
         val identity = store.write(store.assignNewId(owner)!!, owner, capture(m)).identity
         val written = stored(store, identity)
@@ -812,6 +815,86 @@ class MachineRestoreBranchesTest {
             assertFalse(Files.exists(disk.resolve("out.txt")), "消えたファイルを作り直した")
             assertEquals(MachineState.RUNNING, m.state)
             m.close()
+        }
+    }
+
+    /** [path] を開き、`prompt` の fd にする（オブジェクトの ID を返す） */
+    private fun openAsFd(s: Started, path: String, options: OpenOptions): Int {
+        val file = s.m.vfs.open(VfsPath.parse(path), options)
+        s.m.lock.withLockValue { FdTable(s.m.kernel.processes[s.pid]!!, s.m.kernel.objects, s.m.wakeSink).open(file) }
+        return file.id
+    }
+
+    /**
+     * パスを保存できなかった開いたファイル [id] を戻した形（#1436）: 世代にそのパスはなく、ほかのもの（`/tmp`・`/out.txt`）は戻って続き、
+     * [id] の操作は、新しいファイルをいくつ見つけた後でも STALE（番号が別のファイルに当たらない）
+     */
+    private fun assertRestoresWithoutPath(h: Harness, store: MachineSaveStore, disk: Path, saved: SavedFiles, id: Int) {
+        val paths = kernelOf(stored(store, saved.identity)).filePaths
+        assertTrue(saved.outId in paths)
+        assertFalse(id in paths, "パスにできないもののパスを書いた: ${paths[id]}")
+        val finished = Finished()
+        val m = restore(h, store, saved.identity, finished)
+        assertEquals(listOf(RestoreOutcome.RESTORED to null), finished.outcomes.toList())
+        val file = m.lock.withLockValue { m.kernel.objects[id] as OpenFile }
+        val out = m.lock.withLockValue { m.kernel.objects[saved.outId] as OpenFile }
+        assertTrue(file.node > out.node, "番号が /out.txt より小さいと、番号の重なりが見えない")
+        assertEquals(Errno.STALE, assertThrows<FsException> { m.vfs.stat(file) }.errno)
+        // 保存したときの番号を通り越すまで、新しいものを作る
+        var last = 0L
+        var n = 0
+        while (last <= file.node) {
+            val fresh = m.vfs.open(VfsPath.parse("/new${n++}"), OpenOptions(read = false, write = true, create = true))
+            last = fresh.node
+            m.vfs.close(fresh)
+        }
+        assertEquals(Errno.STALE, assertThrows<FsException> { m.vfs.stat(file) }.errno, "別のファイルに当たった")
+        assertEquals(saved.pattern.size.toLong(), m.vfs.stat(VfsPath.parse("/tmp/x")).size)
+        send(m, saved.started.input, "hello\n")
+        eventually(60_000, "ファイルに答えを書かない") {
+            h.scheduler.tick()
+            String(Files.readAllBytes(disk.resolve("out.txt"))).startsWith("> 1 hello ")
+        }
+        m.close()
+    }
+
+    @Test
+    fun `renameで4096バイトを超えた開いたファイルがあっても保存でき、戻すとそれだけがSTALEになる（#1436）`() = timeout(limit) {
+        val store = newStore()
+        val disk = dir.resolve("disk")
+        val a = "/" + List(15) { "a".repeat(200) }.joinToString("/")
+        val top = "/" + "b".repeat(200)
+        val b = top + ("/" + "b".repeat(200)).repeat(14)
+        try {
+            Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
+                var id = 0
+                val saved = saveWithFiles(h, store, disk) { s ->
+                    Files.createDirectories(disk.resolve(a.substring(1)))
+                    Files.createDirectories(disk.resolve(b.substring(1)))
+                    // ディレクトリを開く（普通のファイルだと、Windows では中のファイルが開いたままの木を移せないことがある）
+                    id = openAsFd(s, b, OpenOptions(read = true, directory = true))
+                    s.m.vfs.rename(VfsPath.parse(top), VfsPath.parse("$a/b"))
+                }
+                assertRestoresWithoutPath(h, store, disk, saved, id)
+            }
+        } finally {
+            // 深いままだと、Linux では @TempDir の後始末が絶対パスで消せない
+            val moved = disk.resolve("$a/b".substring(1))
+            if (Files.exists(moved)) Files.move(moved, disk.resolve(top.substring(1)))
+        }
+    }
+
+    @Test
+    fun `開いたまま消したファイルは、戻した後に新しいファイルを作ってもSTALEのまま（#1436）`() = timeout(limit) {
+        val store = newStore()
+        val disk = dir.resolve("disk")
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
+            var id = 0
+            val saved = saveWithFiles(h, store, disk) { s ->
+                id = openAsFd(s, "/gone.txt", OpenOptions(read = true, write = true, create = true))
+                s.m.vfs.removeFile(VfsPath.parse("/gone.txt"))
+            }
+            assertRestoresWithoutPath(h, store, disk, saved, id)
         }
     }
 

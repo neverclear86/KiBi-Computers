@@ -62,9 +62,7 @@ internal class VfsPath private constructor(
     override fun toString(): String = if (isRoot) "/" else segments.joinToString("/", prefix = "/")
 
     private fun checkLength() {
-        var bytes = 0
-        for (s in segments) bytes += utf8Length(s) + 1
-        if (bytes > MAX_PATH_BYTES) fsError(Errno.NAMETOOLONG, "パスが長すぎる")
+        if (!fitsPath(segments)) fsError(Errno.NAMETOOLONG, "パスが長すぎる")
     }
 
     companion object {
@@ -98,6 +96,22 @@ internal class VfsPath private constructor(
          * 絶対パスや、`..` で [base] より上へ出るパスは `NOTCAPABLE`（途中で出て戻ってくるものも不可）。
          */
         fun resolveBeneath(base: VfsPath, text: String): VfsPath = walk(base, text, beneath = true)
+
+        /**
+         * 名前の並び [segments] のパス。全体か名前のどれかが長すぎてパスにできなければ `null`（例外を投げない。#1436）。
+         * ディスクの node の表のように、使えない文字がないと分かっている並びに使う（長さだけを確かめる）。並びは写さない（後から変えないこと）
+         */
+        fun ofOrNull(segments: List<String>): VfsPath? =
+            if (fitsPath(segments) && segments.all { utf8Length(it) <= MAX_NAME_BYTES }) VfsPath(segments) else null
+
+        /** 全体が [MAX_PATH_BYTES] に収まるか。超えたと分かったところで数えるのをやめる */
+        private fun fitsPath(segments: List<String>): Boolean {
+            var bytes = 0
+            return segments.all { name ->
+                bytes += utf8Length(name) + 1
+                bytes <= MAX_PATH_BYTES
+            }
+        }
 
         /** [text] が `/` で終わる（`/` だけのときを除く）。終わればディレクトリでなければならない */
         fun hasTrailingSlash(text: String): Boolean = text.length > 1 && text.endsWith('/')

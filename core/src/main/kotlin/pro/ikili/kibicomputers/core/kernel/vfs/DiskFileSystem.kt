@@ -142,26 +142,28 @@ internal class DiskFileSystem private constructor(
     /** 開いたままのホストのファイルの数（テスト用） */
     val openHandles: Int get() = lease.lock.withLock { handles.size }
 
-    /** node の今のパス（ディスクの根から。テスト用。保存は [pathHint] を使う）。知らない node は `null` */
+    /** node の今のパス（ディスクの根から。テスト用。保存は [pathHint] を使う）。知らない node と、長すぎてパスにできないものは `null` */
     fun pathOf(node: Long): VfsPath? = lease.lock.withLock { pathHint(node) }
 
     /**
      * node の今のパスの目安（ディスクの根から。#82 で、開いたファイルの node → パスを保存するときに使う）。知らない node は `null`。
+     * `rename` は移す木の中のパスの長さを調べないので、今のパスが [VfsPath] の上限を超えていることがある。そのときも `null`（#1436）。
      * カーネルロックの中から呼ばれるので、[lease] のロックを取らない（ホストの I/O の間ずっと持たれるため。ADR 0082）。
      * 名前の変更と同時に読むと、古いパスのことがある
      */
-    override fun pathHint(node: Long): VfsPath? = paths[node]?.fold(VfsPath.ROOT) { p, n -> p.child(n) }
+    override fun pathHint(node: Long): VfsPath? = paths[node]?.let(VfsPath::ofOrNull)
 
     /**
      * 保存から戻した開いたファイルの [node]（前のカーネルの番号）を、ディスクの根からのパス [path]・種類 [type] として表に入れる（#85、ADR 0085）。
      * まだマウントしていない（ほかのスレッドと分け合わない）ファイルシステムに、起動用のスレッドから呼ぶ。ホストの I/O はしない
-     * （パスが消えていれば、その node の操作は今の規則どおり `STALE`。ADR 0052）。[nextNode] はそれより大きくする。
+     * （パスが消えていれば、その node の操作は今の規則どおり `STALE`。ADR 0052）。入れても入れなくても、[node] はほかのものに配らない（[reserveNode]）。
      * 同じ node・同じパスがもう入っていれば何もしない。違う node が同じパスを持っていれば、後のものは入れない（その操作は `STALE`）
      *
      * @return 入れた（か、同じものが入っていた）
      */
     fun adoptNode(node: Long, path: VfsPath, type: FileType): Boolean = lease.lock.withLock {
         if (node <= ROOT_NODE) return@withLock node == ROOT_NODE && path.isRoot
+        reserveNode(node)
         val segments = path.segments
         val k = key(segments)
         val existing = nodes[node]
@@ -170,8 +172,15 @@ internal class DiskFileSystem private constructor(
         byKey[k] = node
         nodes[node] = NodeInfo(type, segments)
         paths[node] = segments
-        if (nextNode <= node) nextNode = node + 1
         true
+    }
+
+    /**
+     * 保存から戻した開いたファイルの [node] を、これから見つけるものに配らないようにする（#1436）。今のパスを保存できなかったもの（開いたまま
+     * 消した・長すぎる）は表に入れられないので、番号だけを使ったことにする。その操作は `STALE` のままで、後から見つけた別のファイルに当たらない
+     */
+    fun reserveNode(node: Long): Unit = lease.lock.withLock {
+        if (nextNode <= node) nextNode = node + 1
     }
 
     // ---- パスの操作 ----
