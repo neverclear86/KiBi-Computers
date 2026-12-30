@@ -257,7 +257,7 @@
 | S09×E08（READY） | 予算の中で `SKIP_IF_TRANSIENT` で写す。完了を受け取ってから世代を進め `setChanged`（E09） | — | `Captured` | `MachineResidences.writeIfReady`、`AutosaveCapture.writeOrNotReady` |
 | S09×E08（取り出せると見た後の一瞬の TRANSIENT） | 取り出しが `Transient` → `NOT_READY`、`hitWindow` を立てて次の tick に取り直す。延ばすのは合計 `autosaveQuiesceTicks` まで、使い切ったら飛ばす（#1035・#1098） | — | `Transient` | `AutosaveCapture.writeOrNotReady`、`AutosaveRotation.tick` |
 | S09×E08（TRANSIENT） | `autosaveQuiesceTicks` を過ぎても TRANSIENT のままなら飛ばす（前の世代を残す。次の周期の先頭へ） | — | 写さない | `AutosaveRotation.tick` |
-| S09×E08（UNSAVEABLE。init 以外） | 待たずに `SKIP_IF_TRANSIENT` で写す。保存できないプロセスは写しの中でだけ落とし、`KILLED` 節に書く（元の台では動き続ける。ADR 0086）。落とすプロセスは差分の勘定に入れない。判定が READY でも中身を取れないと分かるプロセス（GC の参照を持つ p1 など。`SnapshotCapableDriver.captureBlocker`）も同じ扱いで、init なら下の行（#1274） | — | `Captured` | `MachineResidences.writeIfReady`、`Machine.captureCopyAttempt` |
+| S09×E08（UNSAVEABLE。init 以外） | 待たずに `SKIP_IF_TRANSIENT` で写す。保存できないプロセスは写しの中でだけ落とし、`KILLED` 節に書く（元の台では動き続ける。ADR 0086）。落とすプロセスは差分の勘定に入れない。判定が READY でも中身を取れないと分かるプロセス（null でない externref・exnref を持ったまま待つ p1 など。`SnapshotCapableDriver.captureBlocker`）も同じ扱いで、init なら下の行（#1274） | — | `Captured` | `MachineResidences.writeIfReady`、`Machine.captureCopyAttempt` |
 | S09×E08（UNSAVEABLE。init） | 写さず、前の世代を残す（0 として外す。#1274） | — | `Declined` | `Machine.captureCopyAttempt` |
 | S09×E08（総量か空きの上限に当たっている） | 写さず、前の世代を残す（0 として外す。ほかの台は同じ周期で書く。[総量と空きの上限](#総量と空きの上限)） | — | `Declined` | `MachineResidence.captureAndSubmitAttempt`、`MachineSaveStore.refusalFor` |
 | S10×E08 | TRANSIENT のまま飛ばす | — | 写さない | 同上 |

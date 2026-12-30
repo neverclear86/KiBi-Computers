@@ -19,9 +19,9 @@ internal class AsyncStackOverflowException(message: String) : RuntimeException(m
  * 壊れない（[copyForSnapshot]。待機点型のコンポーネントは静的に保存できず、step の終わりを待たずに写して殺す。#757）。
  * そのとき写した中身は巻き戻し・巻き直しの途中のものでありうるが、写しの中で殺すので使わない
  *
- * 参照の並び（#1059）: null でない GC のオブジェクトなど（[pushRef]）を、値とは別の後入れ先出しの並びに持つ（i64 の並びには、参照を積んだかの印が入る。
- * ADR 0329 の「追記（#1059）」）。参照は保存できない（GC のオブジェクトは保存をまたがない）ので、参照を持つ間のプロセスは保存の写しで殺す
- * （[heldRefs]。`WasiP1Driver.capturePayload`）。待ち点では、GC のオブジェクトの勘定を数え直すときの根になる（[refRoots]）。
+ * 参照の並び（#1059）: null でない externref・exnref の値（[pushRef]）を、値とは別の後入れ先出しの並びに持つ（i64 の並びには、参照を積んだかの印が入る。
+ * ADR 0329 の「追記（#1059）」）。参照は保存できない（Endive のオブジェクトは保存をまたがない）ので、参照を持つ間のプロセスは保存の写しで殺す
+ * （[heldRefs]。`WasiP1Driver.capturePayload`）。
  * 上限（[MAX_VALUES]）は値と参照で別々に数える（参照 1 つには印が 1 つあるので、参照の数は値の数を超えない）
  *
  * 配列を [UNCOUNTED_CAPACITY] より大きくするときは、伸ばす前に、増えるバイト数を [AsyncStackBudget] に数える（#1279。台の RAM。断るなら例外）。
@@ -65,9 +65,6 @@ internal class AsyncStack {
         refs[refCount] = null
         checkNotNull(v) { "退避した参照が null" }
     }
-
-    /** 積んでいる参照の写し（#1059。下から順。GC のオブジェクトの勘定を数え直すときの根） */
-    fun refRoots(): Array<Any?> = synchronized(this) { refs.copyOf(refCount) }
 
     /** [value] を積む。上限を超えたら [AsyncStackOverflowException]。配列が伸びる分は [budget] に数える */
     fun push(value: Long, budget: AsyncStackBudget? = null): Unit = synchronized(this) {

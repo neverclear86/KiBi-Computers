@@ -13,6 +13,8 @@ import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
 import pro.ikili.kibicomputers.core.device.SCREEN_ADDRESS
 import pro.ikili.kibicomputers.core.device.ScreenDevice
+import pro.ikili.kibicomputers.core.device.lines
+import pro.ikili.kibicomputers.core.device.writeTty
 import pro.ikili.kibicomputers.core.display.ScreenTier
 import pro.ikili.kibicomputers.core.display.TextBuffer
 import pro.ikili.kibicomputers.core.kernel.BootConfig
@@ -681,55 +683,63 @@ class ComputerCaseTest {
     fun `配っていない出力が上限に達していても、CRASHEDの理由は捨てない`() {
         val events = Consoles()
         val case = ComputerCase<String>(CaseTier.BASIC, events)
-        val tiny = config.toBuilder().maxPendingConsoleBytes(1).build()
-        val machine = bootedCase(case, withDisk(case.tier), "disk-a", machineConfig = tiny)
-        // 上限まで詰める（超える分は捨てられる）
-        machine.writeConsoleLine("x".repeat(100))
+        val machine = bootedCase(case, withDisk(case.tier), "disk-a")
+        // 余白まで詰める（入りきらない行は捨てられる）
+        while (machine.writeConsole("${"x".repeat(100)}\n".toByteArray())) Unit
         crash(machine)
         assertTrue(case.settleStoppedMachine())
         assertTrue(events.text.contains("kibi: kernel panic"), "上限で理由が捨てられた: ${events.text}")
     }
 
-    private fun screenLines(text: TextBuffer): List<String> = (0 until text.height).map { y ->
-        val sb = StringBuilder()
-        for (x in 0 until text.width) sb.appendCodePoint(text.getCodePoint(x, y))
-        sb.toString().trimEnd()
-    }
-
-    /** 画面をつなぎ、tick の上限を超える量を書いて、画面がマシンの出力を止めている状態にする（#357） */
-    private fun heldScreen(machine: Machine): Pair<ScreenDevice, TextBuffer> {
-        val text = TextBuffer(80, 25)
-        val screen = ScreenDevice(text, 2)
-        screen.cellsPerTick = 100
+    /** 画面をつなぎ、1 tick では書ききれない量 [output] をためる（1 tick に [CRASH_CELLS] セル） */
+    private fun busyScreen(machine: Machine, output: String): ScreenDevice {
+        val screen = ScreenDevice(TextBuffer(80, 25), 2)
+        machine.console.cellsPerTick = CRASH_CELLS
         machine.devices.attach(SCREEN_ADDRESS, screen)
-        screen.write(ByteArray(1500) { 'x'.code.toByte() })
-        assertTrue(machine.consoleOutputHeld, "画面が出力を止めていない")
-        return screen to text
+        machine.writeTty(output)
+        return screen
+    }
+
+    /** 上限まで出したものの後の、最後の行が理由で、メインスレッドが書いたセルが上限と 1 操作の分に収まる */
+    private fun assertReasonIsLast(machine: Machine, screen: ScreenDevice) {
+        val lines = screen.display.lines().filter { it.isNotEmpty() }
+        assertEquals(Machine.CRASH_NOTICE, lines.last(), "$lines")
+        val console = machine.console
+        assertTrue(console.cellsUsedThisTick <= CRASH_CELLS + screen.screen.width * screen.screen.height, "cells ${console.cellsUsedThisTick}")
+        assertEquals(0, console.pendingBytes, "余りは捨てる")
     }
 
     @Test
-    fun `画面が出力を止めていても、知らせの前にそろえて外す台の理由は画面に出る`() {
-        val case = ComputerCase<String>(CaseTier.BASIC, Consoles())
-        val machine = bootedCase(case, withDisk(case.tier), "disk-a")
-        val (screen, text) = heldScreen(machine)
-        crash(machine)
-        // tick を回さずにそろえる（アンロード・サーバーの停止の経路）。止めている間に取っておいた理由も、外す前に画面へ書く
-        assertTrue(case.settleStoppedMachine())
-        assertNull(case.machine)
-        assertTrue(screenLines(text).any { it.startsWith("kibi: kernel panic") }, "画面に理由が出ない: ${screenLines(text)}")
-        // 取っておいた古い出力は捨て、止めるのもやめる
-        assertEquals(0, screen.backlogBytes)
-        assertFalse(machine.consoleOutputHeld)
+    fun `出力がたまったままでも、知らせの前にそろえて外す台の理由は最後に出る`() {
+        // 行の途中で切れる・OSC の途中で切れる（端末は BEL まで飲み込む）・見えない色のまま切れる
+        for (output in listOf("x".repeat(1500), "\u001b]0;" + "t".repeat(1500), "\u001b[8m\u001b(0" + "\n".repeat(1500))) {
+            val case = ComputerCase<String>(CaseTier.BASIC, Consoles())
+            val machine = bootedCase(case, withDisk(case.tier), "disk-a")
+            val screen = busyScreen(machine, output)
+            crash(machine)
+            // tick を回さずにそろえる（アンロード・サーバーの停止の経路）
+            assertTrue(case.settleStoppedMachine())
+            assertNull(case.machine)
+            assertReasonIsLast(machine, screen)
+            // 後から届くものは書かない
+            val shown = screen.display.lines()
+            machine.writeConsoleLine("too late")
+            repeat(3) { manager.tick() }
+            assertEquals(shown, screen.display.lines())
+        }
     }
 
     @Test
-    fun `画面が出力を止めていても、tickで届くCRASHEDの理由は画面に出る`() {
+    fun `出力がたまったままでも、tickで届くCRASHEDの理由は最後に出て、その tick のセルは上限で止まる`() {
         val case = ComputerCase<String>(CaseTier.BASIC, Consoles())
         val machine = bootedCase(case, withDisk(case.tier), "disk-a")
-        val (_, text) = heldScreen(machine)
+        val screen = busyScreen(machine, "x".repeat(1500))
         crash(machine)
-        tickUntil("マシンが外れない: ${case.status}") { case.status == ComputerStatus.ERROR }
-        assertTrue(screenLines(text).any { it.startsWith("kibi: kernel panic") }, "画面に理由が出ない: ${screenLines(text)}")
+        manager.tick()
+        assertEquals(ComputerStatus.ERROR, case.status)
+        assertReasonIsLast(machine, screen)
+        val x = screen.display.lines().sumOf { line -> line.count { it == 'x' } }
+        assertTrue(x in 1..CRASH_CELLS.toInt(), "たまった出力も上限の中で出す: $x")
     }
 
     @Test
@@ -1483,5 +1493,10 @@ class ComputerCaseTest {
         tickUntil("起動し直さない") { machine.state == MachineState.RUNNING && !machine.isBooting && !machine.isRebootPending }
         assertTrue(case.poweredOn)
         assertEquals(ComputerStatus.RUNNING, case.status)
+    }
+
+    private companion object {
+        /** [busyScreen] で 1 tick に書けるセルの数 */
+        const val CRASH_CELLS = 100L
     }
 }

@@ -190,6 +190,21 @@ internal class AnsiTerminal(
         write(b, 0, b.size)
     }
 
+    /**
+     * 出力の途中（行、エスケープシーケンス、文字の途中）で切れていても読めるように、解釈の途中をやめて文字の属性と文字集合を戻し、
+     * 行の途中なら改行してから、[line] を書く（#1296。[cost] は全部の和）
+     */
+    fun writeOnFreshLine(line: ByteArray) {
+        write(RECOVER)
+        var total = cost
+        if (cursorX != 0) {
+            write("\r\n")
+            total += cost
+        }
+        write(line)
+        cost += total
+    }
+
     /** 画面の大きさを変える（[buffer] の大きさを変え、スクロール領域を画面全体に戻す）。 */
     fun resize(columns: Int, rows: Int) {
         cost = 0
@@ -1061,6 +1076,10 @@ internal class AnsiTerminal(
         const val SUB = 0x1A
         const val ESC = 0x1B
         const val DEL = 0x7F
+
+        /** [writeOnFreshLine] が先に送るもの: CAN、属性の初期化、G0 を ASCII に、SI（G0 を使う） */
+        val RECOVER = "\u0018\u001b[0m\u001b(B\u000f".encodeToByteArray()
+
         const val REPLACEMENT = 0xFFFD
         val SURROGATES = 0xD800..0xDFFF
 

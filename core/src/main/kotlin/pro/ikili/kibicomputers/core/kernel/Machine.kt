@@ -46,7 +46,6 @@ import pro.ikili.kibicomputers.core.kernel.process.ProcessArgs
 import pro.ikili.kibicomputers.core.kernel.process.ProcessDriver
 import pro.ikili.kibicomputers.core.kernel.process.ProcessDriverFactory
 import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
-import pro.ikili.kibicomputers.core.kernel.process.waitsForGcRecountHeap
 import pro.ikili.kibicomputers.core.kernel.process.ProcessLifecycle
 import pro.ikili.kibicomputers.core.kernel.process.ProcessHandle
 import pro.ikili.kibicomputers.core.kernel.process.ProcessObject
@@ -122,7 +121,6 @@ import pro.ikili.kibicomputers.core.runtime.WasmTrapKind
 import pro.ikili.kibicomputers.core.runtime.component.WasmBinaryHeader
 import pro.ikili.kibicomputers.core.runtime.validation.ModuleLimits
 import pro.ikili.kibicomputers.core.runtime.validation.UserReasons
-import java.io.ByteArrayOutputStream
 import java.nio.file.Path
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
@@ -235,8 +233,6 @@ public class MachineConfig private constructor(builder: Builder) {
     /** コンソールの TTY の出力のバッファ（バイト。#58、#719。仮: [MachineLimits.CONSOLE_OUTPUT_BYTES]）。決まるときは [consoleInputBytes] と同じ */
     public val consoleOutputBytes: Int = builder.consoleOutputBytes
 
-    /** 配っていないコンソール出力の上限（バイト。#719。仮: [MachineLimits.MAX_PENDING_CONSOLE_BYTES]） */
-    public val maxPendingConsoleBytes: Long = builder.maxPendingConsoleBytes
 
     /** 明示したスライス（[Builder.fuelSlice]）。[toBuilder] で写すため */
     private val explicitFuelSlice: Long? = builder.fuelSlice
@@ -267,7 +263,6 @@ public class MachineConfig private constructor(builder: Builder) {
         b.hostFilesPerMachine = hostFilesPerMachine
         b.consoleInputBytes = consoleInputBytes
         b.consoleOutputBytes = consoleOutputBytes
-        b.maxPendingConsoleBytes = maxPendingConsoleBytes
         return b
     }
 
@@ -287,7 +282,7 @@ public class MachineConfig private constructor(builder: Builder) {
             maxDevices == other.maxDevices && maxEventQueues == other.maxEventQueues &&
             maxPendingEventBytes == other.maxPendingEventBytes && maxArmedTimers == other.maxArmedTimers &&
             hostFilesPerMachine == other.hostFilesPerMachine && consoleInputBytes == other.consoleInputBytes &&
-            consoleOutputBytes == other.consoleOutputBytes && maxPendingConsoleBytes == other.maxPendingConsoleBytes
+            consoleOutputBytes == other.consoleOutputBytes
 
     /** RAM のページ数 */
     internal val memoryPages: Int get() = pagesOf(memoryBytes)
@@ -311,7 +306,6 @@ public class MachineConfig private constructor(builder: Builder) {
         internal var hostFilesPerMachine: Int = MachineLimits.HOST_FILES_PER_MACHINE
         internal var consoleInputBytes: Int = MachineLimits.CONSOLE_INPUT_BYTES
         internal var consoleOutputBytes: Int = MachineLimits.CONSOLE_OUTPUT_BYTES
-        internal var maxPendingConsoleBytes: Long = MachineLimits.MAX_PENDING_CONSOLE_BYTES
 
         /** 1 tick に配る燃料（1 以上） */
         public fun fuelPerTick(value: Long): Builder = apply {
@@ -395,12 +389,6 @@ public class MachineConfig private constructor(builder: Builder) {
         public fun consoleOutputBytes(value: Int): Builder = apply {
             require(value in 2..Tty.MAX_SNAPSHOT_CAPACITY) { "consoleOutputBytes は 2 以上 ${Tty.MAX_SNAPSHOT_CAPACITY} 以下" }
             consoleOutputBytes = value
-        }
-
-        /** 配っていないコンソール出力の上限（バイト。1 以上） */
-        public fun maxPendingConsoleBytes(value: Long): Builder = apply {
-            require(value >= 1) { "maxPendingConsoleBytes は 1 以上" }
-            maxPendingConsoleBytes = value
         }
 
         /** 設定を作る。 */
@@ -498,22 +486,9 @@ public class Machine private constructor(
         fuelUnwindsDone.incrementAndGet()
     }
 
-    /** このマシンのプロセスが、待ち点で GC のオブジェクトの勘定を数え直した回数（数え口。#1063） */
-    private val gcRecountsDone = AtomicLong()
-
     /**
-     * このマシンのプロセスが、待ち点で GC のオブジェクトの勘定を数え直した回数（#1063。#1002 の数え直し）。接続層の負荷試験が、
-     * GC のコマンドを動かす台の全部で数え直しが走ったか（待機点型で読み込まれたか）を見るために読む
-     */
-    public val gcRecountCount: Long get() = gcRecountsDone.get()
-
-    internal fun countGcRecount() {
-        gcRecountsDone.incrementAndGet()
-    }
-
-    /**
-     * マシンの燃料（最後に補充・受け渡ししたときの値で、その後の補充は当てはめない）。負なら借り（#1063。数え直しの費用・
-     * 巻き戻しの費用・前借り）。カーネルロックを取るので、毎 tick は呼ばない（接続層の負荷試験が 10 tick ごとに読む）
+     * マシンの燃料（最後に補充・受け渡ししたときの値で、その後の補充は当てはめない）。負なら借り（#1063。巻き戻しの費用・
+     * 前借り）。カーネルロックを取るので、毎 tick は呼ばない（接続層の負荷試験が 10 tick ごとに読む）
      */
     public val fuelBalance: Long get() = lock.withLockValue { kernel.fuel }
 
@@ -611,7 +586,7 @@ public class Machine private constructor(
         override fun wakeObject(objectId: Int) = registry.wakeObject(objectId)
 
         override fun outputPending(objectId: Int) {
-            if (objectId != 0 && objectId == kernel.consoleTtyId) markConsoleDirty()
+            if (objectId != 0 && objectId == kernel.consoleTtyId) console.markDirty()
         }
 
         override fun timerClosed(objectId: Int) = timers.cancel(objectId)
@@ -648,8 +623,8 @@ public class Machine private constructor(
     @Volatile
     internal var ttySignalHandler: TtySignalHandler = DEFAULT_TTY_SIGNAL_HANDLER
 
-    /** コンソールの出力に、まだ配っていないバイトがあるかもしれない */
-    private val consoleDirty = AtomicBoolean(false)
+    /** コンソール（TTY の出力の排出、カーネルの文言、入力の入口。#1296） */
+    internal val console = Console(this)
 
     /** pid → 実行時だけのもの */
     internal val runtimes = HashMap<Int, ProcessRuntime>()
@@ -694,37 +669,6 @@ public class Machine private constructor(
 
     private val notifications = ConcurrentLinkedQueue<HostNotification>()
     private val queuedForNotify = AtomicBoolean(false)
-
-    /**
-     * コンソールの出力を止めている相手（#357。画面の処理が追いつかないとき [holdConsoleOutput] で止める）。
-     * `null` なら止めていない。メインスレッドだけで書く（[consoleSink] があれば、そのロックの中で）。
-     * プロセスのスレッドは [pumpConsole] で、[consoleSink] のロックの中で読む（#355）
-     */
-    @Volatile
-    private var consoleHold: ConsoleHoldListener? = null
-
-    /**
-     * コンソールの出力を書く先（表示デバイス。#355）。あれば、コンソールの TTY に書いたプロセスが、自分のスレッドで
-     * [pumpConsole] から書く（端末の処理の重さは、そのプロセスの燃料で払う）。カーネルのメッセージと、プロセス以外が TTY に
-     * 積んだ出力（キー入力のエコーなど）は、これまでどおり [MachineHost.onConsoleOutput] でメインスレッドに配る。
-     * メインスレッドから入れ替える（`ScreenDevice.machine`）
-     */
-    @Volatile
-    internal var consoleSink: ConsoleSink? = null
-
-    /**
-     * 止めている間に配らなかったコンソールの出力（[HostNotification.Console] と、TTY の出力の印 [HostNotification.TtyOutput]）。
-     * 書いた順に並べる。TTY から取り出すのは再開したとき。TTY の印は [consoleDirty] を下ろさずに持つので、多くても1つ
-     * （印の後に TTY に書いた分は、カーネルのメッセージの目印 [HostNotification.Console.ttyMark] で前後を分ける。#381）。
-     * メインスレッドだけで読み書きする
-     */
-    private var deferredConsole: ArrayList<HostNotification>? = null
-
-    /** 配っていないコンソール出力のバイト数（上限を超えた分は捨てる） */
-    private val pendingConsoleBytes = AtomicLong()
-
-    /** 捨てたコンソール出力のバイト数（数え口） */
-    internal val droppedConsoleBytes = AtomicLong()
 
     /** メインスレッドで実行するのを待つホスト呼び出し（カーネルロック） */
     private val hostCalls = ArrayDeque<PendingHostCall<*>>()
@@ -863,6 +807,9 @@ public class Machine private constructor(
      */
     @Volatile
     private var restoringValue = false
+
+    /** 復元の途中か（カーネルロックの中で読む。[Console.input]） */
+    internal val isRestoringLocked: Boolean get() = restoringValue
 
     /**
      * 復元の間このマシンを止める [quiesce]。受け付けたときに取り、終わりの知らせ（[RestoreRequest.listener]）が返った後か、
@@ -1305,7 +1252,7 @@ public class Machine private constructor(
 
     /**
      * 判定が [SaveReadiness.READY] のプロセスでも、中身を取れないと状態を写さずに分かる理由
-     * （[SnapshotCapableDriver.captureBlocker]。GC の参照を持つ p1 など。#1274）。分からなければ `null`
+     * （[SnapshotCapableDriver.captureBlocker]。externref・exnref を持つ p1 など。#1274）。分からなければ `null`
      */
     private fun captureBlockerLocked(process: Process): String? {
         if (process.state.isTerminal) return null
@@ -1492,6 +1439,7 @@ public class Machine private constructor(
             if (restoreCancelled) return false
             if (kernel.processes.size != 0 || kernel.mounts.entries.isNotEmpty() || kernel.consoleTtyId != 0 || runtimes.isNotEmpty()) return false
             restoringValue = true
+            console.holdLocked()
             restoreCancelSignal = CompletableFuture()
             beginPhaseDisksLocked()
             restoreRequest = request
@@ -1532,7 +1480,8 @@ public class Machine private constructor(
             pendingRebootRanTicks = -1L
             initStartTick = -1L
             beginPhaseDisksLocked()
-            // 起動のメッセージより前に、通知の列で受け手（この関数を呼ぶ知らせ）より後ろに並べる（#86）
+            // 起動のメッセージより前に積む。復元の受け手の中から呼んだときは、受け手が返るまで配らないので
+            // （[Console.holdLocked]・[Console.release]）、受け手がつないだ画面に出る（#86・#1296）
             if (notice != null) writeConsoleLine(notice)
         } finally {
             lock.unlock()
@@ -1609,10 +1558,8 @@ public class Machine private constructor(
         // 前段で開けずに表から落としたマウントを知らせる（#56。保存したときの位置で1回だけ。失敗・取り消し・冷えた起動では出さない）
         for ((diskId, point) in prepared.droppedDisks) postDiskEventLocked(DiskEvents.REMOVED, diskId, point)
         postRestoreFinishedLocked(RestoreOutcome.RESTORED, null)
-        // 写しの TTY に残っていた出力を配る印を付け直す（印は写しに入らない。#1286）。付けないと、次に誰かが書くまで画面に出ず、
-        // TTY が満杯で書き込みを待つプロセスは起きない。受け手（画面をつなぐ）より後ろに並べる
-        if (((kernel.objects[kernel.consoleTtyId] as? Tty)?.outputAvailable ?: 0) > 0) markConsoleDirty()
-        // 写しの中で殺したプロセスを知らせる（#86、ADR 0086）。受け手（画面をつなぐ）より後ろに並べるので、つないだ画面に出る
+        // 写しの中で殺したプロセスを知らせる（#86、ADR 0086）。写しの TTY に残っていた出力の後ろに積む。どちらも、受け手（画面をつなぐ）が
+        // 返ってから配る（Console.release。#1286・#1296）ので、つないだ画面に出る
         noticeKilledOnSaveLocked(prepared.killedPids)
         true
     }
@@ -1717,6 +1664,7 @@ public class Machine private constructor(
                         coldBootAfterRestore()
                     }
                 } finally {
+                    console.release()
                     if (delivered != RestoreOutcome.CANCELLED && handle != null) {
                         val close = lock.withLockValue {
                             if (restoreHandle === handle) {
@@ -1754,6 +1702,7 @@ public class Machine private constructor(
         for ((mountId, fs) in prepared.fileSystems) vfs.attach(mountId, fs)
         kernel.fuel = minOf(d.fuel, config.fuelPerTick)
         kernel.consoleTtyId = d.consoleTtyId
+        console.adoptEarlyLocked()
         kernel.initPid = d.initPid
         val jump = restoreClocks(d.clocks)
         scheduler.hooks.duringRestoreInstall?.invoke(this)
@@ -2670,7 +2619,9 @@ public class Machine private constructor(
 
     /** コンソールの `Tty` を、なければ作る（カーネルが参照を1つ持ち、閉じない） */
     internal fun ensureConsoleLocked() {
-        if (kernel.consoleTtyId == 0) kernel.consoleTtyId = kernel.objects.add(Tty(config.consoleInputBytes, config.consoleOutputBytes))
+        if (kernel.consoleTtyId != 0) return
+        kernel.consoleTtyId = kernel.objects.add(Tty(config.consoleInputBytes, config.consoleOutputBytes))
+        console.adoptEarlyLocked()
     }
 
     /** コンソールの `Tty`（なければ作る） */
@@ -2688,19 +2639,15 @@ public class Machine private constructor(
      *
      * @param splittable 文字の境目で分けて入れてよい入力（貼り付けと文字の入力）。入りきらない分は TTY の待ちの列に積み、
      *   プロセスが読んで空いたら続きを入れる（#609）。キーのバイト列（エスケープシーケンス）や画面の応答は `false`（分けない）
+     * @param then TTY に入れた後に、同じカーネルロックの区間で呼ぶ（キーのイベントを出す。#1296）。[length] が 0 でも、復元の途中でも呼ぶ
      */
-    internal fun offerConsoleInput(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size - offset, splittable: Boolean = false): Int = lock.withLockValue {
-        require(offset >= 0 && length >= 0 && offset + length <= bytes.size) { "範囲が配列の外" }
-        // 復元の途中は受け付けない（表を空のまま保つ。#85）
-        if (restoringValue) return@withLockValue 0
-        val tty = consoleTtyLocked()
-        val r = tty.input(bytes, offset, length, wakeSink, splittable)
-        if (r.signals.isNotEmpty()) {
-            val handler = ttySignalHandler
-            for (s in r.signals.distinct()) handler.onSignal(this, s, tty.foregroundGroup)
-        }
-        length - r.dropped
-    }
+    internal fun offerConsoleInput(
+        bytes: ByteArray,
+        offset: Int = 0,
+        length: Int = bytes.size - offset,
+        splittable: Boolean = false,
+        then: (() -> Unit)? = null,
+    ): Int = console.input(bytes, offset, length, splittable, then)
 
     /**
      * コンソールの画面の大きさを変える（画面のデバイス `ScreenDevice` から。#65）。どのスレッドから呼んでもよい。1 未満は [IllegalArgumentException]。
@@ -2724,91 +2671,6 @@ public class Machine private constructor(
 
     /** コンソールの画面の大きさが変わった回数 */
     internal val consoleSizeGeneration: Long get() = lock.withLockValue { if (restoringValue && kernel.consoleTtyId == 0) 0L else consoleTtyLocked().sizeGeneration }
-
-    private fun markConsoleDirty() {
-        // 通知の列に印を積んで、TTY の出力の順番を、ほかの通知（カーネルのメッセージなど）との前後で決める
-        if (consoleDirty.compareAndSet(false, true)) postNotification(HostNotification.TtyOutput)
-    }
-
-    /** コンソールの TTY にたまった出力を取り出す（書き手を起こす）。なければ `null` */
-    private fun drainConsoleOutput(): ByteArray? = lock.withLockValue { drainConsoleOutputLocked() }
-
-    private fun drainConsoleOutputLocked(): ByteArray? {
-        val id = kernel.consoleTtyId
-        val tty = (if (id == 0) null else kernel.objects[id] as? Tty) ?: return null
-        return tty.drainOutput(wakeSink)
-    }
-
-    /**
-     * コンソールの TTY にたまった出力を、呼んだスレッドで [consoleSink] に書く（#355）。コンソールの TTY に書いたプロセスの
-     * スレッドから呼ぶ（`ProcessContext.flushConsole`）。触ったセルの数（燃料で払わせる重さ）を返す。
-     *
-     * 書いた順を保つため、次のときは書かずに 0 を返す（残りはメインスレッドが [deliverNotifications] で配る）:
-     * - [consoleSink] がない、またはカーネルロックを持っている（ロックの順は「表示デバイス → カーネル」）
-     * - 配っていないカーネルのメッセージがある（その前後の TTY の出力は、メインスレッドが目印で分けて配る。#381）
-     * - メインスレッドがコンソールの出力を止めている（画面の処理が追いついていない。#357）
-     *
-     * [reservedBy] なら、そのプロセスの [reserveConsolePumpLocked] の予約を消す（書いても書かなくても。#419）。予約は、TTY から
-     * 取り出すのと同じカーネルロックの中で消すので、書く先のロックを持つメインスレッドからは、予約が消えたときには TTY が空になっている
-     * （書かずに 0 を返したときは、残りをメインスレッドが配る）。
-     *
-     * ここで消すのは、例外でない道だけ（#890）。途中でスタックが尽きた（表示デバイスのロック・カーネルロックを取る途中など）ときは、
-     * 同じ深さの `finally` で取り戻そうとはせず（また溢れる。ADR 0043）、プロセスの終わり（`ProcessRunner.finishLocked`。スタックが
-     * 空いた浅いところ）が戻す。予約してからここに入るまでの間で尽きたときも同じ
-     */
-    internal fun pumpConsole(reservedBy: ProcessRuntime? = null): Long {
-        val sink = consoleSink
-        if (sink == null || lock.isHeldByCurrentThread) {
-            // 書かない。予約だけ消す（カーネルロックを持っているなら再入する）。残りはメインスレッドが配る
-            if (reservedBy != null) lock.withLockValue { releaseConsolePumpLocked(reservedBy) }
-            return 0
-        }
-        sink.lock.lock()
-        try {
-            val bytes = lock.withLockValue {
-                if (reservedBy != null) releaseConsolePumpLocked(reservedBy)
-                if (consoleSink !== sink || consoleHold != null || pendingConsoleBytes.get() > 0L) null else drainConsoleOutputLocked()
-            } ?: return 0
-            return sink.write(bytes)
-        } finally {
-            sink.lock.unlock()
-        }
-    }
-
-    /**
-     * コンソールの TTY に書いて、まだ [pumpConsole] で書いていないプロセスの数（#419。カーネルロック）。
-     * 0 より大きい間は、TTY に残った出力を書き手がいないものとして、メインスレッドが取り出さない（[drainUnreservedConsoleOutput]）。
-     * 予約の持ち主はプロセスで（[ProcessRuntime.consolePumpReserved]。1 つのプロセスが数えるのは 1 つまで）、[pumpConsole] か
-     * プロセスの終わり（`ProcessRunner.finishLocked`）の早い方で戻る（#890。スタックが尽きて [pumpConsole] に届かなくても残らない）。
-     * メインスレッドは tick ごとにこの数だけを読む（プロセスを数え直さない）
-     */
-    private var consolePumpsReserved = 0
-
-    /** [consolePumpsReserved] の今の値（テスト用。#858。スタックが尽きて予約が戻らなかったかを確かめる） */
-    internal val consolePumpsReservedForTest: Int get() = lock.withLockValue { consolePumpsReserved }
-
-    /**
-     * コンソールの TTY に書いたプロセス [rt] が、この後に [pumpConsole]（`reservedBy = rt`）で書くと予約する（#419）。
-     * TTY に書いたのと同じカーネルロックの中で呼ぶ。もう予約していれば何もしない（#890）。
-     * 中では印と数のフィールドだけを読み書きし、ほかの関数を呼ばない（スタックが尽きうるのは、この関数の入口だけにする）
-     */
-    internal fun reserveConsolePumpLocked(rt: ProcessRuntime) {
-        if (!rt.consolePumpReserved) {
-            rt.consolePumpReserved = true
-            consolePumpsReserved++
-        }
-    }
-
-    /**
-     * プロセス [rt] の [reserveConsolePumpLocked] の予約を消す（#890）。カーネルロックの中で呼ぶ。予約していなければ何もしない
-     * （[pumpConsole] とプロセスの終わりの両方から呼ばれても、1 回だけ戻る）。中では印と数のフィールドだけを読み書きする
-     */
-    internal fun releaseConsolePumpLocked(rt: ProcessRuntime) {
-        if (rt.consolePumpReserved) {
-            rt.consolePumpReserved = false
-            consolePumpsReserved--
-        }
-    }
 
     /**
      * イベントを、種類の合うイベントキューに配る（#63、ADR 0063。出す側はタイマー #64、デバイス #65・#67、入力 #143、ネットワーク #164）。
@@ -3059,8 +2921,8 @@ public class Machine private constructor(
             if (crashCause == null) {
                 crashCause = crash
                 // 理由は画面にも書く（#1197）。細部（原因の例外）はサーバーのログに出るので、ここは短い英語の1行にする。
-                // 状態の知らせ（ケースがマシンを外す）より前に積むので、外される前に画面に届く
-                writeConsoleLineForced(CRASH_NOTICE)
+                // 状態の知らせ（ケースがマシンを外す）を配る前に、コンソールの出力の最後に書く（Console.finish）
+                console.closeLocked(CRASH_NOTICE)
                 setStateLocked(MachineState.CRASHED, crash)
             }
         } else if (stateValue == MachineState.RUNNING) {
@@ -3202,9 +3064,8 @@ public class Machine private constructor(
 
     /**
      * 終わっていない燃料待ちがいるか（スライスを使い切ったときに、譲るかを決めるのに使う。#47）。カーネルロックの中で呼ぶ。
-     * 数え直しが途中の状態のヒープの上限に当たって待っている待ち手（`waitsForGcRecountHeap`。#1095）は数えない（燃料を使わないので、譲っても進まない）
      */
-    internal fun hasFuelWaitersLocked(): Boolean = fuelWaiters.any { !it.process.state.isTerminal && !it.waitsForGcRecountHeap }
+    internal fun hasFuelWaitersLocked(): Boolean = fuelWaiters.any { !it.process.state.isTerminal }
 
     /**
      * 燃料待ちに入れる。カーネルロックの中で呼ぶ。
@@ -3283,9 +3144,6 @@ public class Machine private constructor(
                 }
                 continue
             }
-            // 数え直しが途中の状態のヒープの上限に当たって、この tick にもう試し直した待ち手（#1095）は、次の tick まで列に残す
-            // （同じ台のほかのプロセスが燃料を返すたびに空の step を繰り返さない）。起こすのも止めない（後ろの待ち手は起こす）
-            if (rt.gcRecount?.let { !it.reserved && it.heapRetryTick == scheduler.now } == true) continue
             if (rt.fuelWaitThreadless && rt.thread != null) {
                 // 燃料待ちに入った step のスレッドがまだ外れていない（#956）: ここで起こすと、CPU の待ち行列に入るのはスレッドが外れてから
                 // （pendingSchedule）になり、列で後ろの待ち手に先を越される。この待ち手から後ろは列に残し、スレッドが外れたら続きを起こす
@@ -4280,18 +4138,9 @@ public class Machine private constructor(
 
     /** カーネルのメッセージを1行、コンソールに書く（改行を足す） */
     internal fun writeConsoleLine(line: String) {
-        writeConsole((line + "\n").toByteArray(Charsets.UTF_8))
+        writeConsole("$line\n".toByteArray(Charsets.UTF_8))
     }
 
-    /**
-     * 止まる理由の1行を、配っていない分の上限（[MachineConfig.maxPendingConsoleBytes]）に関わらず積む（#1197）。
-     * 上限を超えて出力している台が CRASHED になっても、理由を捨てないため。1台につき1回・短い1行だけなので、上限を超えるのはその分だけ。
-     * 画面にも、画面の tick の上限（#357）によらずに書く（[HostNotification.Console.urgent]。ケースがすぐマシンを外し、続きを書く tick がないため）
-     */
-    private fun writeConsoleLineForced(line: String) {
-        val bytes = "$line\n".toByteArray(Charsets.UTF_8)
-        postConsole(nlToCrNl(bytes, 0, bytes.size), force = true)
-    }
 
     private fun setStateLocked(state: MachineState, cause: Throwable?) {
         if (stateValue == state) return
@@ -4306,52 +4155,13 @@ public class Machine private constructor(
 
     // ---- カーネル → 接続層（#44） ----
 
-    /**
-     * コンソールへ出力する（次の `tick()` 以降に [MachineHost.onConsoleOutput] に渡す。混んでいれば後の tick。#356）。どのスレッドから呼んでもよい。
-     * TTY を通らないカーネルのメッセージ用（TTY の桁の数えには入らない）。TTY の出力とそろえて、LF を CR LF にする（#60）。
-     * 配っていない分（CR LF にした後のバイト数）が [MachineConfig.maxPendingConsoleBytes] を超えるなら、超える分を捨てて `false`。
-     * 書き手を待たせる流量の制御は、ABI 層が TTY（fd 1・2）で行う（#58・#60）。
-     * TTY の出力との前後を保つため、カーネルロックの中で、その時点の TTY の出力の位置を目印に付けて積む（#381）
-     */
-    internal fun writeConsole(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size - offset): Boolean {
-        require(offset >= 0 && length >= 0 && offset + length <= bytes.size) { "範囲が配列の外" }
-        if (length == 0) return true
-        return postConsole(nlToCrNl(bytes, offset, length))
-    }
+    /** コンソールの列に、LF を CR LF にして積む（[Console.writeKernel]）。どのスレッドから呼んでもよい。入りきらなければ全部を捨てて `false` */
+    internal fun writeConsole(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size - offset): Boolean =
+        console.writeKernel(bytes, offset, length)
 
-    /** LF を CR LF にした [bytes] を通知の列に積む（上限を超える分は捨てる） */
-    private fun postConsole(bytes: ByteArray, force: Boolean = false): Boolean = lock.withLockValue {
-        val length = bytes.size
-        var accepted: Int
-        while (true) {
-            val pending = pendingConsoleBytes.get()
-            // force は上限を見ない（writeConsoleLineForced）
-            accepted = if (force) length else (config.maxPendingConsoleBytes - pending).coerceIn(0, length.toLong()).toInt()
-            if (accepted == 0 || pendingConsoleBytes.compareAndSet(pending, pending + accepted)) break
-        }
-        if (accepted < length) droppedConsoleBytes.addAndGet((length - accepted).toLong())
-        if (accepted > 0) {
-            // 目印と列の位置を、TTY の印（markConsoleDirty。TTY に書くときにカーネルロックの中で積む）とそろえる
-            val tty = kernel.consoleTtyId.let { if (it == 0) null else kernel.objects[it] as? Tty }
-            val chunk = if (accepted == length) bytes else bytes.copyOf(accepted)
-            postNotification(HostNotification.Console(chunk, tty, tty?.outputWritten ?: 0L, urgent = force))
-        }
-        accepted == length
-    }
-
-    /** [bytes] の範囲を写し、LF を CR LF にする（ONLCR と同じ） */
-    private fun nlToCrNl(bytes: ByteArray, offset: Int, length: Int): ByteArray {
-        var lf = 0
-        for (i in offset until offset + length) if (bytes[i] == LF_BYTE) lf++
-        if (lf == 0) return bytes.copyOfRange(offset, offset + length)
-        val out = ByteArray(length + lf)
-        var j = 0
-        for (i in offset until offset + length) {
-            val b = bytes[i]
-            if (b == LF_BYTE) out[j++] = CR_BYTE
-            out[j++] = b
-        }
-        return out
+    /** コンソールの列に出力がある印を積む（[Console.markDirty] から） */
+    internal fun postConsoleMark() {
+        postNotification(HostNotification.ConsoleOutput)
     }
 
     /**
@@ -4364,30 +4174,19 @@ public class Machine private constructor(
     }
 
     /**
-     * `tick()` の中で、メインスレッドから通知を配る（ロックの外）。続いたコンソール出力は1回にまとめる。
-     *
-     * TTY の出力は、たまった最初のときに通知の列へ印（[HostNotification.TtyOutput]）を積む。印より後は、TTY から取り出して、
-     * 前後の通知と書いた順に並べる（起動のログ → init の出力 → init の終了のメッセージ → RUNNING など）。カーネルのメッセージの前では、
-     * 印を見たかによらず、そのメッセージを書いた時点までに TTY に書いた分を取り出す（[HostNotification.Console.ttyMark]。#381、#435）
+     * `tick()` の中で、メインスレッドから通知を配る（ロックの外）。コンソールの出力の順は、通知の列でなく TTY の列で決まる（#1296）。
+     * 印（[HostNotification.ConsoleOutput]）は、列を見る時を決めるだけ
      */
     internal fun deliverNotifications() {
         queuedForNotify.set(false)
-        val out = ConsoleCollector()
-        // 止めている相手に、新しい tick になったことを知らせる（続きを処理して、追いつけば止めるのをやめる）
-        consoleHold?.let { safely(HostFailureKind.CONSOLE_HOLD_RESUME) { it.resume() } }
-        if (consoleHold == null) resumeDeferredConsole(out)
         while (true) {
-            val n = notifications.poll() ?: break
-            // 前の通知の中で止めるのをやめたなら、取っておいた分を、後ろの通知より先に配る（書いた順。#435）
-            if (consoleHold == null) resumeDeferredConsole(out)
-            if (n is HostNotification.Console || n === HostNotification.TtyOutput) {
-                // 止めている間は、書いた順に取っておく（配っていないバイト数は、配るまで減らさない。TTY の印は下ろさない）
-                if (consoleHold != null) deferConsole(n) else out.add(n)
-                continue
-            }
-            out.flush()
-            when (n) {
-                is HostNotification.StateChanged -> safely(HostFailureKind.STATE_CHANGED) { host.onStateChanged(this, n.state, n.cause) }
+            when (val n = notifications.poll() ?: break) {
+                HostNotification.ConsoleOutput -> console.drainOnTick()
+                is HostNotification.StateChanged -> {
+                    // 知らせを受けたケースがマシンを外す（画面がつながらなくなる）前に、理由を書く
+                    if (n.state == MachineState.CRASHED) console.finish()
+                    safely(HostFailureKind.STATE_CHANGED) { host.onStateChanged(this, n.state, n.cause) }
+                }
                 is HostNotification.Callback -> safely(HostFailureKind.CALLBACK) { n.callback.run() }
                 is HostNotification.BootFailed -> safely(HostFailureKind.BOOT_FAILED) { host.onBootFailed(this, n.failure, n.detail) }
                 HostNotification.RebootRequested -> {
@@ -4396,225 +4195,21 @@ public class Machine private constructor(
                     val go = lock.withLockValue { (rebootNotified && rebootDueTick == 0L).also { if (it) rebootNotified = false } }
                     if (go) safely(HostFailureKind.REBOOT_REQUESTED) { host.onRebootRequested(this) }
                 }
-                is HostNotification.Console, HostNotification.TtyOutput -> Unit
             }
         }
-        // 通知の中で止めるのをやめた（つなぎを外したなど）なら、取っておいた分もここで配る
-        if (consoleHold == null) resumeDeferredConsole(out)
-        out.flush()
-        // 止めている間は、通知を配るたびに積み直す（止めている台だけ。待っている台の負荷は増えない）。予算（#356）で持ち越されない限り毎 tick 回ってくる
-        if (consoleHold != null) requestNotify()
-        // TTY に残った出力を、次の tick 以降に見直す（この tick の中では配り直さない。混んでいれば予算で後の tick。#356）
-        if (recheckTtyOutput) {
-            recheckTtyOutput = false
-            if (consoleDirty.compareAndSet(false, true)) postNotification(HostNotification.TtyOutput)
-        }
-    }
-
-    /**
-     * ケースが CRASHED のマシンを外す前に（#1197）、積んだまま・止めている間（[holdConsoleOutput]）に取っておいたままのコンソールの出力
-     * （止まる理由の1行を含む）だけを、止めているかによらず、書いた順に配る。外した後は画面につながらず、届かないため。
-     * ほかの通知（デバイスの Callback・BootFailed・RebootRequested・状態の知らせ）は配らずに列に残し、通知の列の印（[queuedForNotify]）
-     * も変えない（外したマシンの通知として、これまでどおりスケジューラーの通知の列と予算（#356）で扱う）。
-     * 止まる理由の1行は、画面の tick の上限（#357）によらずに書く（[HostNotification.Console.urgent]）。メインスレッドから呼ぶ
-     */
-    internal fun deliverConsoleBeforeRelease() {
-        val out = ConsoleCollector()
-        try {
-            deferredConsole?.let { deferred ->
-                deferredConsole = null
-                for (n in deferred) out.add(n)
-            }
-            // 列の中のコンソールの通知だけを、順を変えずに抜き出す（ほかの通知の前後は変えない）
-            val it = notifications.iterator()
-            while (it.hasNext()) {
-                val n = it.next()
-                if (n is HostNotification.Console || n === HostNotification.TtyOutput) {
-                    it.remove()
-                    out.add(n)
-                }
-            }
-        } finally {
-            out.flush()
-        }
-    }
-
-    /**
-     * 1回の通知で配るコンソール出力を、書いた順にまとめる（メインスレッドだけで使う）。
-     * TTY の印を見たら、TTY から取り出すのを、ほかの通知の前・終わり（全部）まで遅らせる。
-     * カーネルのメッセージの前では、印を見たか・飛ばしたか、間にほかの通知が挟まったかによらず、書く先のロックを持ってから、
-     * そのメッセージの目印までを取り出す（#435。配っていないカーネルのメッセージがある間は、プロセスのスレッドは TTY から取り出さない
-     * ので、ここで取り出さないと、メッセージより前に書いた分がメッセージの後に出る）
-     */
-    private inner class ConsoleCollector {
-        private var bytes: ByteArrayOutputStream? = null
-
-        // TTY の印を見て、まだ全部は取り出していない
-        private var ttyPending = false
-
-        // TTY から取り出してから、配り終えるまで持つ、書く先のロック（#355。その間にプロセスのスレッドが後の出力を先に書かないように）
-        private var locked: ConsoleSink? = null
-
-        private fun lockSink() {
-            if (locked != null) return
-            val sink = consoleSink ?: return
-            sink.lock.lock()
-            locked = sink
-        }
-
-        // 書く先のロックを、待たずに取ってみる。書く先がない（メインスレッドで取り出して配る）なら、取れたものとする
-        private fun tryLockSink(): Boolean {
-            if (locked != null) return true
-            val sink = consoleSink ?: return true
-            if (!sink.lock.tryLock()) return false
-            locked = sink
-            return true
-        }
-
-        private fun unlockSink() {
-            val sink = locked ?: return
-            locked = null
-            sink.lock.unlock()
-        }
-
-        fun add(n: HostNotification) {
-            if (n === HostNotification.TtyOutput) {
-                // 印を下ろしてから取り出す（下ろした後の出力は、新しい印で積まれる）
-                consoleDirty.set(false)
-                if (!tryLockSink()) {
-                    // プロセスのスレッドが書く先に書いている最中なら、TTY の出力はそのスレッドが書く（#355）。
-                    // メインスレッドはロックを待たず、残ったままの出力がないかを次の tick 以降に見直す（#351。待つと、出力し続ける台の数に比例して
-                    // メインスレッドが止まる）。この tick にカーネルのメッセージが来たら、そのときにロックを待って、その目印までを取り出す
-                    recheckTtyOutput = true
-                    return
-                }
-                ttyPending = true
-                return
-            }
-            n as HostNotification.Console
-            // 止まる理由の1行（#1197）は、前の分を普通に配ってから、それだけを画面の上限によらずに書く
-            if (n.urgent) flush()
-            // カーネルのメッセージはまれなので、書く先のロックを待ってよい。ロックを持ってから取り出す（プロセスのスレッドと二重に書かない）
-            lockSink()
-            // メッセージより前に TTY に書いた分は、印を見ていなくても（飛ばした、ほかの通知の前の flush で見送ったなど）先に出す（#435）
-            drainTtyBefore(n)?.let(::append)
-            pendingConsoleBytes.addAndGet(-n.bytes.size.toLong())
-            append(n.bytes)
-            if (n.urgent) flush(urgent = true)
-        }
-
-        /**
-         * たまった分を [host] に渡す（TTY の残りも取り出す）。[urgent] なら、画面には tick の上限（#357）によらずに書く
-         * （[pro.ikili.kibicomputers.core.device.ScreenDevice.writeUrgent]。画面が取っておいた古い出力は捨てる）
-         */
-        fun flush(urgent: Boolean = false) {
-            try {
-                if (ttyPending) {
-                    ttyPending = false
-                    // 書く先があれば、プロセスが書いた TTY の出力はそのプロセスのスレッドが書く。書き手のいないものだけ取り出す（#355）
-                    (if (locked == null) drainConsoleOutput() else drainUnreservedConsoleOutput())?.let(::append)
-                }
-                val b = bytes ?: return
-                bytes = null
-                val bytes = b.toByteArray()
-                // 画面のデバイスをつないでいればそこへ（#65、ADR 0065）、なければ接続層へ
-                val screen = devices.primaryScreen
-                if (screen != null && screen.machine === this@Machine) {
-                    safely(HostFailureKind.SCREEN_WRITE) { if (urgent) screen.writeUrgent(bytes) else screen.write(bytes) }
-                } else {
-                    safely(HostFailureKind.CONSOLE_OUTPUT) { host.onConsoleOutput(this@Machine, bytes) }
-                }
-            } finally {
-                unlockSink()
-            }
-        }
-
-        private fun append(b: ByteArray) {
-            (bytes ?: ByteArrayOutputStream().also { bytes = it }).write(b, 0, b.size)
-        }
-    }
-
-    // 次に通知を配るとき（次の tick 以降）に、TTY の出力が残ったままか見直す
-    private var recheckTtyOutput = false
-
-    /**
-     * 書く先（[consoleSink]）があるとき、コンソールの TTY の出力のうち、書き手のいないものを取り出す（#355）。
-     * プロセスが書いた出力は、書いたプロセスが [pumpConsole] で自分のスレッドで書くので、メインスレッドでは書かない。
-     * TTY に書いたプロセスがまだ書いていない（[consolePumpsReserved]。#419）なら取り出さず、次に通知を配るとき（次の tick 以降）に見直す。
-     * 予約がなければ、すぐ取り出す（キー入力のエコー、プロセスが書けなかった分など）。打ち続けて書き足され続けていても、毎 tick 出る（#1270）
-     */
-    private fun drainUnreservedConsoleOutput(): ByteArray? = lock.withLockValue {
-        if (consolePumpsReserved == 0) {
-            drainConsoleOutputLocked()
-        } else {
-            recheckTtyOutput = true
-            null
-        }
-    }
-
-    /**
-     * カーネルのメッセージ [message] を書いた時点までにコンソールの TTY に書いた分を取り出す（書き手を起こす）。なければ `null`。
-     * TTY が替わっていたら（状態を読み込んだなど）全部取り出す
-     */
-    private fun drainTtyBefore(message: HostNotification.Console): ByteArray? = lock.withLockValue {
-        val id = kernel.consoleTtyId
-        val tty = (if (id == 0) null else kernel.objects[id] as? Tty) ?: return@withLockValue null
-        when {
-            // 書いたときは TTY がなかった（それより前の TTY の出力はない）
-            message.tty == null -> null
-            message.tty === tty -> tty.drainOutput(wakeSink, message.ttyMark)
-            else -> tty.drainOutput(wakeSink)
-        }
-    }
-
-    /**
-     * コンソールの出力を配るのを止める（#357）。メインスレッドから呼ぶ。止めている間は、TTY の出力を取り出さないので、
-     * TTY がいっぱいになると書き手（プロセス）は待つ。カーネルのメッセージも、書いた順に取っておく。
-     * 止めている間、このマシンに通知を配るたびに、その始めに [listener] の `resume` を呼ぶ（配るたびに積み直すので、ふつうは毎 tick。
-     * メインスレッドの予算（#356）で通知が持ち越された tick には呼ばない）。[releaseConsoleOutput] で、取っておいた分を
-     * 次の通知で（`resume` の中で止めるのをやめたなら、その通知のうちに）書いた順に配る。
-     * すでに止めていれば、知らせる先を [listener] に替える
-     */
-    internal fun holdConsoleOutput(listener: ConsoleHoldListener) {
-        consoleHold = listener
-        requestNotify()
-    }
-
-    /** [holdConsoleOutput] で止めたのをやめる。メインスレッドから呼ぶ。止めていなければ何もしない */
-    internal fun releaseConsoleOutput() {
-        if (consoleHold == null) return
-        consoleHold = null
-        if (deferredConsole != null) requestNotify()
-    }
-
-    /** コンソールの出力を止めているか（#357）。メインスレッドから呼ぶ */
-    internal val consoleOutputHeld: Boolean get() = consoleHold != null
-
-    private fun requestNotify() {
-        if (queuedForNotify.compareAndSet(false, true)) scheduler.enqueueNotify(this)
+        console.remarkAfterTick()
     }
 
     /** [deliverNotifications] が致命的なエラーで途中で抜けたので、残りの通知を次の tick に配り直す（#674）。スケジューラの `tick()` から呼ぶ */
     internal fun requestNotifyAfterAbort() {
-        requestNotify()
-    }
-
-    private fun deferConsole(n: HostNotification) {
-        (deferredConsole ?: ArrayList<HostNotification>().also { deferredConsole = it }).add(n)
-    }
-
-    /** 止めている間に取っておいた出力を、書いた順に [out] へ渡す */
-    private fun resumeDeferredConsole(out: ConsoleCollector) {
-        val deferred = deferredConsole ?: return
-        deferredConsole = null
-        for (n in deferred) out.add(n)
+        if (queuedForNotify.compareAndSet(false, true)) scheduler.enqueueNotify(this)
     }
 
     /**
      * 接続層に配る通知を呼ぶ。接続層の例外は、ログに出して捨てる（ほかのマシン・後の通知に伝えない。ADR 0044）。
-     * JVM の致命的なエラー（[isFatal]）は、ログに出さずに投げる（#674）。呼ぶのは [deliverNotifications] の中（メインスレッド）だけ
+     * JVM の致命的なエラー（[isFatal]）は、ログに出さずに投げる（#674）。メインスレッドだけで呼ぶ
      */
-    private inline fun safely(kind: HostFailureKind, block: () -> Unit) {
+    internal inline fun safely(kind: HostFailureKind, block: () -> Unit) {
         try {
             block()
         } catch (t: Throwable) {
@@ -4625,14 +4220,14 @@ public class Machine private constructor(
 
     /**
      * 接続層の例外を、この台で一度ログに出した種類（[HostFailureKind] の ordinal のビット。#674）。
-     * メインスレッド（[deliverNotifications] の中）だけで読み書きする。保存しない（作り直したマシンでは、また最初の1回になる）
+     * [reportHostFailure]（`@Synchronized`）の中だけで読み書きする。保存しない（作り直したマシンでは、また最初の1回になる）
      */
     private var hostFailuresLogged = 0
 
     /**
      * 種類ごとに、この台で最後にログに出した例外の目印（クラスとメッセージのハッシュ）。[hostFailuresLogged] が立っている種類だけ意味がある。
      * 同じ目印の繰り返し（毎 tick 投げるなど）では、スタックトレースを読まずに済ませるために持つ。[hostFailuresLogged] と同じく
-     * メインスレッドだけで読み書きし、保存しない
+     * [reportHostFailure] の中だけで読み書きし、保存しない
      */
     private var hostFailureSignatures: IntArray? = null
 
@@ -4641,9 +4236,11 @@ public class Machine private constructor(
      * 例外の中身が変わったとき（クラスかメッセージが違う）は、スケジューラ全体で見て、投げた場所（例外のクラスと
      * スタックの上のほう。標準ライブラリのフレームは除く）がまだ記録にない場合に限り、WARNING にスタックトレースを付ける（[MachineScheduler.claimHostFailureTrace]）。
      * 記録が上限に達して新しい場所を覚えられないときは、スタックトレースを付けず、そう書いた WARNING にする。
-     * 全台が同じ不具合で投げても、1,000 本のスタックトレースでログを埋めない（ADR 0088 の「ログと数え口」と同じ考え方）
+     * 全台が同じ不具合で投げても、1,000 本のスタックトレースでログを埋めない（ADR 0088 の「ログと数え口」と同じ考え方）。
+     * メインスレッドのほか、プロセスのスレッドも呼ぶ（[MachineHost.receivesConsoleOutput]。#1296）。カーネルロックは持たずに呼ぶ
      */
-    private fun reportHostFailure(kind: HostFailureKind, t: Throwable) {
+    @Synchronized
+    internal fun reportHostFailure(kind: HostFailureKind, t: Throwable) {
         try {
             val bit = 1 shl kind.ordinal
             val first = hostFailuresLogged and bit == 0
@@ -4679,7 +4276,7 @@ public class Machine private constructor(
     }
 
     /** [safely] で呼ぶ接続層の通知の種類（ログの出し分けに使う。#674） */
-    private enum class HostFailureKind(val label: String) {
+    internal enum class HostFailureKind(val label: String) {
         /** [MachineHost.onStateChanged] */
         STATE_CHANGED("状態の通知"),
 
@@ -4689,7 +4286,7 @@ public class Machine private constructor(
         /** [MachineHost.onRebootRequested] */
         REBOOT_REQUESTED("再起動の通知"),
 
-        /** [MachineHost.onConsoleOutput] */
+        /** [MachineHost.onConsoleOutput]・[MachineHost.receivesConsoleOutput] */
         CONSOLE_OUTPUT("コンソール出力"),
 
         /** 画面のデバイスへの書き込み */
@@ -4701,8 +4298,6 @@ public class Machine private constructor(
         /** 復元の受け手（[pro.ikili.kibicomputers.core.persist.RestoreListener]） */
         RESTORE_LISTENER("復元の受け手"),
 
-        /** コンソールの出力を止めている相手の再開（[ConsoleHoldListener.resume]） */
-        CONSOLE_HOLD_RESUME("出力の再開"),
     }
 
     // ---- メインスレッドでのホスト呼び出し（#44） ----
@@ -4861,8 +4456,7 @@ public class Machine private constructor(
         /** [describeProcesses] が1プロセスにつき出す待っている相手の最大の数 */
         private const val MAX_LOGGED_WAITS: Int = 8
 
-        private const val LF_BYTE: Byte = 0x0A
-        private const val CR_BYTE: Byte = 0x0D
+
     }
 }
 
@@ -4884,8 +4478,6 @@ internal object DiskEvents {
 
 /** マシンの内部の上限など（公開 API の外） */
 internal object MachineLimits {
-    /** 配っていないコンソール出力の上限（バイト。仮の値） */
-    internal const val MAX_PENDING_CONSOLE_BYTES: Long = 64L * 1024
 
     /** 実行ファイルの大きさの上限（バイト。仮の値。確定は #251） */
     internal const val MAX_EXECUTABLE_BYTES: Int = ModuleLimits.DEFAULT_MAX_BYTES
@@ -4983,40 +4575,12 @@ private class PendingHostCall<T>(
     }
 }
 
-/**
- * コンソールの出力を書く先（表示デバイス。#355、[Machine.consoleSink]）。
- * ロックの順は「[lock] → カーネルロック」。カーネルロックを持ったまま [lock] を取らない
- */
-internal interface ConsoleSink {
-    /** 書く先の状態を守るロック */
-    val lock: ReentrantLock
-
-    /** [lock] を持って呼ぶ。[bytes]（TTY を通ったバイト列）を端末として書き、触ったセルの数を返す */
-    fun write(bytes: ByteArray): Long
-}
-
-/** コンソールの出力を止めている相手（#357。[Machine.holdConsoleOutput]） */
-internal fun interface ConsoleHoldListener {
-    /**
-     * 止めている間、マシンに通知を配るたびに、その始めにメインスレッドから呼ぶ（ふつうは毎 tick。予算（#356）で通知が持ち越された tick には呼ばない）。
-     * 追いついたら中で [Machine.releaseConsoleOutput] を呼んでよい
-     */
-    fun resume()
-}
-
 /** マシンごとの通知の列の要素 */
 private sealed class HostNotification {
     class StateChanged(val state: MachineState, val cause: Throwable?) : HostNotification()
 
-    /**
-     * カーネルのメッセージ。[tty] は書いたときのコンソールの TTY（なければ `null`）、[ttyMark] はそのときの
-     * [Tty.outputWritten]（TTY の出力との前後の目印。#381）。
-     * [urgent] は止まる理由の1行（[Machine.writeConsoleLineForced]。#1197）で、画面の tick の上限（#357）によらずに書く
-     */
-    class Console(val bytes: ByteArray, val tty: Tty?, val ttyMark: Long, val urgent: Boolean = false) : HostNotification()
-
-    /** コンソールの TTY に出力がたまった印（取り出すのは配るとき。列の中の位置が、書いた順の目印になる） */
-    data object TtyOutput : HostNotification()
+    /** コンソールの列に出力がある印（[Console.drainOnTick]） */
+    data object ConsoleOutput : HostNotification()
 
     /** [Machine.postHostCallback] で積んだ処理 */
     class Callback(val callback: Runnable) : HostNotification()

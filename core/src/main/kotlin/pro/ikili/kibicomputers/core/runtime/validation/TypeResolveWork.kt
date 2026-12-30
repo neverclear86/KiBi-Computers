@@ -18,7 +18,7 @@ import pro.ikili.kibicomputers.core.runtime.WasmLoadException
  * - 関数の本体のローカルの宣言（組 1 つに 1 回。個数 0 の組も）
  *
  * 命令の parse（ブロックの型・型つきの `select`・`ref.null` など）は型の番号を読むだけで、resolve しない（検証とコンパイルの分は
- * 構造の確認の GC の検証の手間（`ModulePrescan.checkGcWork`）と [CompileWork] が数える）。
+ * [SignatureWork] と [CompileWork] が数える）。
  *
  * ここでは Endive の parse より前に、バイト列を自前で読んで（型のセクションは 2 回。1 回目で型ごとの大きさを、2 回目で型のセクションの中の参照を数える）、
  * 具体的な型への参照 1 つを「[RESOLVE_BASE] + struct のフィールド 1 つ [RESOLVE_FIELD]（関数の型の引数・戻り値 1 つ [RESOLVE_PARAM]、array は 0）」で

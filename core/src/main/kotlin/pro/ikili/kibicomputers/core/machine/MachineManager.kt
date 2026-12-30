@@ -352,6 +352,8 @@ internal class ManagedHost<K : Any>(
         delegate.onStateChanged(machine, state, cause)
     }
 
+    override fun receivesConsoleOutput(): Boolean = !released && delegate.receivesConsoleOutput()
+
     override fun onConsoleOutput(machine: Machine, bytes: ByteArray) {
         if (released) return
         delegate.onConsoleOutput(machine, bytes)

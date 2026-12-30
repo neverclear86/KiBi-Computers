@@ -116,11 +116,9 @@ class HeapAllocationSitesTest {
                 """,
             )
             site(
-                "C: 1 台のコンソールの通知 1 回 × 64 KiB（maxPendingConsoleBytes）と TTY の出力の上限",
+                "C: 1 台のコンソールの文言 1 行（長くて TTY の出力の上限。入りきらなければ捨てる）",
                 """
-                kernel/Machine.kt: val chunk = if (accepted == length) bytes else bytes.copyOf(accepted)
-                kernel/Machine.kt: val out = ByteArray(length + lf)
-                kernel/Machine.kt: (bytes ?: ByteArrayOutputStream().also { bytes = it }).write(b, 0, b.size)
+                kernel/Console.kt: val out = ByteArray(length + lf)
                 """,
             )
             site(
@@ -153,7 +151,6 @@ class HeapAllocationSitesTest {
                 "A: 512 個を超えて伸びる分は、伸ばす前に台の RAM に数える（#1279）。写しは 65,536 個（MAX_VALUES）まで",
                 """
                 kernel/process/AsyncStack.kt: refs = refs.copyOf(capacity)
-                kernel/process/AsyncStack.kt: fun refRoots(): Array<Any?> = synchronized(this) { refs.copyOf(refCount) }
                 kernel/process/AsyncStack.kt: values = values.copyOf(capacity)
                 kernel/process/AsyncStack.kt: fun toLongArray(): LongArray = synchronized(this) { values.copyOf(count) }
                 kernel/process/AsyncStack.kt: if (count > copy.values.size) copy.values = LongArray(count)
@@ -170,7 +167,6 @@ class HeapAllocationSitesTest {
             site(
                 "D: 1 台に 1 つのコンソールの、入力・出力・待ちの列の容量（Tty の費用の宣言）",
                 """
-                kernel/tty/Tty.kt: val bytes = ByteArray(n)
                 kernel/tty/Tty.kt: val bytes = ByteArray(n)
                 kernel/tty/Tty.kt: if (marks.size <= pos) marks = marks.copyOf(maxOf(pos + 1, marks.size * 2))
                 kernel/tty/Tty.kt: val lineLengths = IntArray(lineCount) { input.i32() }
@@ -265,12 +261,6 @@ class HeapAllocationSitesTest {
                 "C: 1 回の呼び出しの文字列 1 つ（引数・パスの上限まで）",
                 """
                 wasi/WasiUtf8.kt: return ByteArray(buf.remaining()).also { buf.get(it) }
-                """,
-            )
-            site(
-                "D: 画面 1 つの、処理しきれなかった出力。1 tick に配るコンソールの出力の上限まで",
-                """
-                device/ScreenDevice.kt: val joined = ByteArray(pending + bytes.size)
                 """,
             )
             site(

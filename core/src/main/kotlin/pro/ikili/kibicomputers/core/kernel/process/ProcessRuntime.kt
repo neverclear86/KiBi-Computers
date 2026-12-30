@@ -113,8 +113,8 @@ internal class ProcessRuntime(
     var threadHoldGroup: FairShareGroup? = null
 
     /**
-     * コンソールの TTY に書いて、まだ `Machine.pumpConsole` で書いていない（`Machine.consolePumpsReserved` に 1 つ数えている。#419・#890）。
-     * カーネルロックの中で読み書きする。`Machine.reserveConsolePumpLocked` が立て、`Machine.releaseConsolePumpLocked`（`pumpConsole` と
+     * コンソールの TTY に書いて、まだ `Console.pumpFromProcess` で書き終えていない（`Console.reserved` に 1 つ数えている。#419・#890）。
+     * カーネルロックの中で書く。`Console.reserveLocked` が立て、`Console.unreserveLocked`（`pumpFromProcess` と
      * プロセスの終わりの [ProcessRunner.finishLocked]）が下ろす。数との間に呼び出しを挟まないよう、setter を通さないフィールドにする
      */
     @JvmField
@@ -173,12 +173,6 @@ internal class ProcessRuntime(
     var waitSet: WaitSet? = null
 
     /**
-     * 区切って続けている GC の数え直し（#1095。ADR 0048 の「追記（#1095）」）。立っている間の step は、WASM を動かさずに続きを辿る。
-     * カーネルロックの中で読み書きする（中身を辿るのはプロセスのスレッドだけ）。保存しない（戻したプロセスは 0 から数える）
-     */
-    var gcRecount: PendingGcRecount? = null
-
-    /**
      * 終わりを待っているホスト側の処理（#358。[HostCompletion] のオブジェクトID → 処理）。閉じていないものは、プロセスの終わりで閉じる。
      * カーネルロックの中で読み書きする
      */
@@ -231,14 +225,9 @@ internal class ProcessRuntime(
     var fuelUnwindRemaining: Long = 0
 
     /**
-     * 巻き戻しで退避したフレームが知らせた、次の巻き直しの型の比べの燃料の和（#1155。`WasmAsyncStack.rewindCost`）。WASM を動かしている
+     * 巻き戻しで退避したフレームの、次の巻き直しで止まった待ち点まで通る燃料の和（#1279。`WasmAsyncStack.pushSite`）。WASM を動かしている
      * スレッドだけが読み書きする（フレームごとにカーネルロックを取らない）。待ち点に着いたとき（`ProcessRunner.takeRewindCost`）に取り出して 0 に
-     * 戻し、マシンの燃料から借りとして引く。保存の対象ではない（巻き戻すたびに、巻き直しの前に引き終える）
-     */
-    var rewindCompareCost: Long = 0
-
-    /**
-     * 巻き戻しで退避したフレームの、次の巻き直しで止まった待ち点まで通る燃料の和（#1279。`WasmAsyncStack.pushSite`）。扱いは [rewindCompareCost] と同じ。
+     * 戻し、マシンの燃料から借りとして引く。保存の対象ではない（巻き戻すたびに、巻き直しの前に引き終える）。
      * フレーム 1 つにつき必ず正の値を足すので、0 なら「前に引いてから巻き戻していない」
      */
     var rewindSiteCost: Long = 0

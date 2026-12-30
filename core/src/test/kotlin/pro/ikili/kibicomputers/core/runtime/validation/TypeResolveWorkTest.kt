@@ -383,17 +383,21 @@ class TypeResolveWorkTest {
         }
     }
 
-    /** 待ち点（fd_read）をまたいで、具体的な型への参照と i32 を交互にスタックに積む p1 のモジュール（変換が、退避する値のためのローカルを型ごとの組で足す形） */
+    /** `ref.func` の値を、待ち点（fd_read）をまたいで持つ p1 のモジュール */
     private fun waitingModule(): ByteArray = wat(
         """
         (module
-          (type %s (struct ${"(field i32) ".repeat(10)}))
+          (type %f (func (param i32 i32 i32 i32 i32 i32 i32)))
           (import "wasi_snapshot_preview1" "fd_read" (func %read (param i32 i32 i32 i32) (result i32)))
           (memory (export "memory") 1)
-          (func (export "_start") (local %r (ref null %s))
-            (local.get %r) (i32.const 1) (local.get %r) (i32.const 2) (local.get %r) (i32.const 3)
-            (call %read (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
-            (drop) (drop) (drop) (drop) (drop) (drop) (drop)))
+          (table 1 funcref)
+          (elem declare func %g)
+          (func %g (type %f))
+          (func (export "_start")
+            (i32.const 0)
+            (ref.func %g)
+            (drop (call %read (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))
+            (table.set 0)))
         """.trimIndent(),
     )
 
@@ -407,19 +411,6 @@ class TypeResolveWorkTest {
         // 渡されるのは変換の前のバイト列（変換の後の結果とは違い、挿入だけのバイト列と同じ）
         assertTrue(received.single().contentEquals(Instrumentation.applyDetailed(wasm, emptySet()).bytes))
         assertTrue(!received.single().contentEquals(applied.bytes))
-        // 燃料の計測コードの挿入は、具体的な型への参照を増やさない（今は、i32・i64 のローカルの組と数値の型の import・global だけを足す）。
-        // 挿入の後のバイト列の見積もりが元と同じことを、いろいろな形で確かめる。ここが崩れたら、変換の中の parse の手間を、元のバイト列の見積もりで見込めない
-        val shapes = listOf(
-            wasm,
-            TypeResolveShapes.globals(10, 3),
-            TypeResolveShapes.localGroups(10, 5, count = 2),
-            TypeResolveShapes.typeRefs(10, 2, 3),
-            TypeResolveShapes.funcTypeRefs(7, 4),
-        )
-        for (shape in shapes) {
-            val injected = Instrumentation.applyDetailed(shape, emptySet()).bytes
-            assertEquals(TypeResolveWork.estimate(shape), TypeResolveWork.estimate(injected))
-        }
         // 変換しない（待ち点の import がない）ときは呼ばない（挿入の後のバイト列は、呼び出し元が変換の後の確かめで数える）
         var called = 0
         Instrumentation.applyDetailed(wasm, emptySet(), afterFuel = { called++ })
@@ -431,81 +422,14 @@ class TypeResolveWorkTest {
         assertEquals("止める", e.message)
     }
 
-    // 下の 2 つの形は、GC・型付き関数参照の断り（#1272）を通り、元のバイト列の見積もりが 0。`ref.func` の値が待ち点をまたぐと、変換が
-    // 具体的な型（`(ref null $f)`）の一時ローカルを足す（#1059）ので、変換の後でだけ増える。この手間を抑えるのは変換の後の確かめだけ
-
     @Test
-    fun `p1の読み込みは、待機点への変換の後のバイト列でも数える`() {
-        val wasm = wat(
-            """
-            (module
-              (type %f (func (param i32 i32 i32 i32 i32 i32 i32)))
-              (import "wasi_snapshot_preview1" "fd_read" (func %read (param i32 i32 i32 i32) (result i32)))
-              (memory (export "memory") 1)
-              (table 1 funcref)
-              (elem declare func %g)
-              (func %g (type %f))
-              (func (export "_start")
-                (i32.const 0)
-                (ref.func %g)
-                (drop (call %read (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))
-                (table.set 0)))
-            """.trimIndent(),
-        )
+    fun `燃料の挿入と待機点への変換は、具体的な型への参照を足さない`() {
+        // `ref.func` の値が待ち点をまたいでも、一時ローカルは funcref（#1305。前は `(ref null $f)` で、変換の後の見積もりが増えた）。
+        // 上限 0 でも読み込める
+        val wasm = waitingModule()
         assertEquals(0, TypeResolveWork.estimate(wasm))
-        val after = TypeResolveWork.estimate(Instrumentation.applyDetailed(wasm, WasiP1.WAIT_IMPORTS).bytes)
-        assertTrue(after > 0, "変換の後の見積もりが増えない")
-        val limits = ModuleLimits(maxTypeResolveWork = 0)
-        // 変換しない読み込みは、上限 0 で通る
-        assertDoesNotThrow { Program.loadMetered(runtime, wasm, limits) }
-        assertResolveWork(
-            assertThrows { Program.loadMetered(runtime, wasm, limits, WasiP1.WAIT_IMPORTS) },
-            "上限 0",
-            "燃料の計測コードの挿入と待機点への変換の後",
-        )
-        assertDoesNotThrow { Program.loadMetered(runtime, wasm, ModuleLimits(maxTypeResolveWork = after), WasiP1.WAIT_IMPORTS) }
-    }
-
-    @Test
-    fun `コンポーネントのcoreモジュールも、待機点への変換の後のバイト列で数える`() {
-        val host = ComponentHost.of(
-            LinkTesting.host("test:host/wait", "get" to HostFunction(LinkTesting.fn(emptyList(), CanonType.U32), HostCost.CALL, HostWait.UNWIND) { _, _ -> LinkTesting.u32(7) }),
-        )
-        val component = wat(
-            """
-            (component
-              (import "test:host/wait" (instance %h (export "get" (func (result u32)))))
-              (alias export %h "get" (func %get))
-              (core func %get_lower (canon lower (func %get)))
-              (core module %main
-                (type %f (func (param i32 i32 i32 i32 i32 i32 i32)))
-                (import "host" "get" (func %get (result i32)))
-                (table 1 funcref)
-                (elem declare func %g)
-                (func %g (type %f))
-                (func (export "run") (result i32)
-                  (i32.const 0) (ref.func %g) (drop (call %get)) (table.set 0)
-                  (i32.const 0)))
-              (core instance %hx (export "get" (func %get_lower)))
-              (core instance %m (instantiate %main (with "host" (instance %hx))))
-              (func (export "run") (result u32) (canon lift (core func %m "run"))))
-            """.trimIndent(),
-        )
-
-        fun load(work: Long, asyncify: Boolean) = ComponentProgram.load(
-            LinkTesting.runtime,
-            component,
-            host,
-            metered = true,
-            limits = ComponentLimits(moduleLimits = ModuleLimits(maxTypeResolveWork = work)),
-            policy = LinkTesting.ANY_IMPORT,
-            asyncify = asyncify,
-        )
-        // 変換しない読み込みは、上限 0 で通る
-        assertDoesNotThrow { load(0, asyncify = false) }
-        assertResolveWork(assertThrows { load(0, asyncify = true) }, "上限 0", "燃料の計測コードの挿入と待機点への変換の後")
-        val p = assertDoesNotThrow { load(ModuleLimits.DEFAULT.maxTypeResolveWork, asyncify = true) }
-        assertTrue(p.waitPoints, "${p.waitPointRejection}")
+        assertEquals(0, TypeResolveWork.estimate(Instrumentation.applyDetailed(wasm, WasiP1.WAIT_IMPORTS).bytes))
+        assertDoesNotThrow { Program.loadMetered(runtime, wasm, ModuleLimits(maxTypeResolveWork = 0), WasiP1.WAIT_IMPORTS) }
     }
 
     @Test

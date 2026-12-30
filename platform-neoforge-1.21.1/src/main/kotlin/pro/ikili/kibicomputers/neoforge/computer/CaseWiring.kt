@@ -228,8 +228,8 @@ internal class CaseWiring(
         if (machine === core.machine) bootFailure = failure
     }
 
-    // 画面のデバイスをつないでいないときのコンソールの出力。映す画面がないので捨てる
-    override fun onConsoleOutput(machine: Machine, bytes: ByteArray) = Unit
+    // 画面のデバイスをつないでいないときのコンソールの出力は、映す画面がないので受け取らない（カーネルがその場で捨てる）
+    override fun receivesConsoleOutput(): Boolean = false
 
     companion object {
         private val LOGGER = LogUtils.getLogger()

@@ -389,44 +389,6 @@ class AsyncifyTest {
     /** `() -> i32` の型 */
     private val typeRunI32 = bytes(0x60, 0x00, 0x01, 0x7F)
 
-    /**
-     * 型付きの参照型（`(ref 0)`・`(ref null 0)`）を [where]（`type`・`global`・`table`）に持ち、`run() -> i32` を export するモジュール。
-     * [import] なら `w.wait` を import し、[callWait] なら `run` がそれを呼ぶ（止まりうる関数になる）
-     */
-    private fun typedRefModule(where: String, import: Boolean, callWait: Boolean): ByteArray {
-        val types = mutableListOf(typeRunI32)
-        // (func (param (ref 0)))
-        if (where == "type") types += bytes(0x60, 0x01, 0x64, 0x00, 0x00)
-        val sections = mutableListOf(1 to vec(types))
-        if (import) sections += 2 to vec(listOf(name("w") + name("wait") + bytes(0x00, 0x00)))
-        sections += 3 to vec(listOf(bytes(0x00)))
-        // (table 1 (ref null 0))
-        if (where == "table") sections += 4 to vec(listOf(bytes(0x63, 0x00, 0x00, 0x01)))
-        // (global (ref null 0) (ref.null 0))
-        if (where == "global") sections += 6 to vec(listOf(bytes(0x63, 0x00, 0x00, 0xD0, 0x00, 0x0B)))
-        val run = if (import) 1 else 0
-        sections += 7 to vec(listOf(name("run") + bytes(0x00, run)))
-        sections += 10 to vec(listOf(body(if (callWait) bytes(0x10, 0x00) else bytes(0x41, 0x01))))
-        return module(*sections.toTypedArray())
-    }
-
-    @Test
-    fun `型付きの参照型は、止まりうる関数がなくてもあっても変換する`() {
-        for (where in listOf("type", "global", "table")) {
-            // 止まりうる import がない／あっても呼ぶ関数がない: 本体を書き換えずに通す
-            for (import in listOf(false, true)) {
-                val r = Asyncify.transform(typedRefModule(where, import, callWait = false), setOf("w.wait"))
-                assertEquals(0, r.instrumented, where)
-                assertEquals(r.codeBefore, r.codeAfter, where)
-                Parser.parse(r.bytes)
-            }
-            // 止まりうる関数がある: 型の番号の参照も型を追える（#1059。前は断った）。出力は検証に通り、読み込める
-            val r = Asyncify.transform(typedRefModule(where, import = true, callWait = true), setOf("w.wait"))
-            assertEquals(1, r.instrumented, where)
-            assertTrue(EndiveRuntime(compile = false).load(r.bytes).isAsyncified, where)
-        }
-    }
-
     @Test
     fun `テーブルとタグのimportがあると、table_getとthrowの型はimportしたものから数える`() {
         // 型: 0 = () -> i32、1 = (i32 i32) -> ()（import するタグ）、2 = (i64) -> ()（定義するタグ）
@@ -491,26 +453,14 @@ class AsyncifyTest {
 
     /**
      * 外の型（[Asyncify.Prepared.analyze] の `externalSuspendTypes`。コンポーネントのほかのモジュールの止まりうる関数の型。#757）を
-     * `call_indirect`・`call_ref` に当てる範囲。`call_ref` は参照が外から来るので常に当てる。`call_indirect` は、
+     * `call_indirect` に当てる範囲。
      * import・export したテーブル、または、ほかのモジュールの関数の参照が入りうる形のモジュール（funcref のグローバルの import など）のときに当てる
      */
     @Test
-    fun `外の型はcall_refと、外の参照が入りうるテーブルへのcall_indirectに当てる`() {
+    fun `外の型は、外の参照が入りうるテーブルへのcall_indirectに当てる`() {
         val external = setOf(Asyncify.Signature(emptyList(), listOf(0x7F)))
         val none = emptySet<Asyncify.Signature>()
         fun exports(wasm: ByteArray, types: Set<Asyncify.Signature>): Set<String> = Asyncify.prepare(wasm).analyze(emptySet(), types).suspendableExports
-
-        // call_ref（ref.func 0; call_ref 0）
-        val callRef = module(
-            1 to vec(listOf(typeRunI32)),
-            3 to vec(listOf(bytes(0x00))),
-            7 to vec(listOf(name("run") + bytes(0x00, 0x00))),
-            // (elem declare func 0)
-            9 to vec(listOf(bytes(0x03, 0x00, 0x01, 0x00))),
-            10 to vec(listOf(body(bytes(0xD2, 0x00, 0x14, 0x00)))),
-        )
-        assertEquals(setOf("run"), exports(callRef, external))
-        assertEquals(emptySet<String>(), exports(callRef, none))
 
         // call_indirect (type 0) 0。表は [table]（セクション 4）、[extra] は足すセクション
         fun indirect(table: ByteArray?, vararg extra: Pair<Int, ByteArray>): ByteArray {

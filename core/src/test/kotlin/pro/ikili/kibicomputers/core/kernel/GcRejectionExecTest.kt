@@ -24,8 +24,10 @@ class GcRejectionExecTest {
     private fun kotlinWasm(name: String): ByteArray =
         requireNotNull(javaClass.getResourceAsStream("/kibicomputers/realwasm/kotlin-wasm/$name.wasm")) { "$name.wasm がない" }.use { it.readBytes() }
 
-    /** [command] の `exec` が NOEXEC で、理由が [use] になり、プロセスを残さない */
-    private fun assertNoexec(command: ByteArray, use: String) = timeout(limit) {
+    /** [command] の `exec` が NOEXEC で、GC・型付き関数参照の理由が [use] になり、プロセスを残さない */
+    private fun assertNoexec(command: ByteArray, use: String) = assertNoexecReason(command, "WasmGC・型付き関数参照には対応していない: $use")
+
+    private fun assertNoexecReason(command: ByteArray, reason: String) = timeout(limit) {
         Harness(execRuntime = EndiveRuntime()).use { h ->
             val m = h.machine(fuelPerTick = 10_000_000)
             m.vfs.mount(VfsPath.ROOT, TestMemoryFileSystem(), readOnly = false, source = "test:root")
@@ -33,7 +35,7 @@ class GcRejectionExecTest {
             m.vfs.write(f, command, 0, command.size)
             val e = assertThrows<FsException> { m.exec("/cmd", KernelDrivers.DEFAULT) }
             assertEquals(Errno.NOEXEC, e.errno)
-            assertTrue(e.message!!.contains("WasmGC・型付き関数参照には対応していない: $use"), e.message)
+            assertTrue(e.message!!.contains(reason), e.message)
             assertEquals(emptyList<Int>(), m.lock.withLockValue { m.kernel.processes.all().map { it.pid } })
         }
     }
@@ -101,4 +103,15 @@ class GcRejectionExecTest {
         ),
         "型 0 が array",
     )
+
+    /** 消した変換と勘定の import の名前（#1305）。今は予約した名前でなく、ホストにない import として断る */
+    @Test
+    fun `GCの勘定に使っていたimportの名前`() {
+        for ((name, type) in listOf("gc_alloc" to "(param i64) (result i64)", "async_rewind_cost" to "(param i64)")) {
+            assertNoexecReason(
+                wat("(module (import \"kibi\" \"$name\" (func $type)) (memory (export \"memory\") 1) (func (export \"_start\")))"),
+                "kibi.$name",
+            )
+        }
+    }
 }

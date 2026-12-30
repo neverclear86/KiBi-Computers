@@ -96,7 +96,7 @@ internal class TypeShape {
         fun heapOf(v: ValType?): Int = if (v != null && v.isReference() && v.typeIdx() >= 0) v.typeIdx() else -1
 
         /**
-         * Endive が読んだ型の表 [types] から作る。[strict] でなければ（燃料の挿入。#1114）、親が 2 つ以上の型は先頭の親だけを数え、
+         * Endive が読んだ型の表 [types] から作る。[strict] でなければ（コンパイルの見積もり）、親が 2 つ以上の型は先頭の親だけを数え、
          * 形の分からない型は要素のない struct と数える（断らない）
          */
         fun of(types: TypeSection, strict: Boolean = true): TypeShape {
@@ -196,7 +196,7 @@ internal class TypeCosts private constructor(
 
     /**
      * 期待する型が具体的な型 [heapType]（ほかは -1 か範囲の外で、0）のときの、比べ 1 回の手間の上界（段の数。`heapTypeSubtype` の 1 回、
-     * `canonicallyEquivalent` の要素 1 つが 1 段）。失敗する比べも抑える。燃料の挿入（#1114。`TypeComparePlan` が、字句で細かくする元にする。#1160）が使う
+     * `canonicallyEquivalent` の要素 1 つが 1 段）。失敗する比べも抑える
      */
     fun compareSteps(heapType: Int): Long {
         val c = cmp ?: return 0
@@ -346,14 +346,14 @@ internal class TypeCosts private constructor(
          * 呼ばずに返す）だけなので、手間は e の下にある鎖の長さで済む。失敗する比べは、[ModulePrescan] の検証のなぞり（[ModulePrescan.check] は
          * この手間の確かめの後になぞる）が最初の 1 回で断り（手間は [ModuleLimits.maxTypeComparisonWork] まで）、なぞりを通ったモジュールの
          * Endive の検証では起きない。上限で断る守り（親の位置・鎖の深さ・比べ 1 回の手間と再帰の深さ）と、[compareSteps]
-         * （燃料の `TypeComparePlan` が字句で細かくする元の上界。#1160 で、コンパイルの見積もりは [successSteps] を使うようになった）は変えない
+         * は変えない
          */
         @Throws(WasmLoadException::class)
         fun compute(shape: TypeShape, limits: ModuleLimits, unique: BooleanArray? = null): TypeCosts =
             build(shape, limits.maxSubtypeDepth, limits.maxTypeComparisonWork, limits.maxTypeComparisonDepth, strict = true, unique)
 
         /**
-         * [shape] から、上限で断らずに作る（燃料の挿入。#1114）。挿入の出力がバイト列だけで決まるよう、[ModuleLimits] によらない
+         * [shape] から、上限で断らずに作る（コンパイルの見積もり。[CompileWork]）。[ModuleLimits] によらない
          * 決まった値 [maxSteps] で比べ 1 回の手間を止める（超えた型は [maxSteps]）。自分より前にない親は、ないものと数える
          * （構造の確認が断る形。上限なしの読み込みでも、ここは止まる）。[unique] を渡すと、[successSteps] を成功する比べの上界で数える
          * （#1160）。[TypeShape.irregular] の形（自分より前にない親・親が 2 つ以上・形の分からない型）では、[unique] を渡しても使わず

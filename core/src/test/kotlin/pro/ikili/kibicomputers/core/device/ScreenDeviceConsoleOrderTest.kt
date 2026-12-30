@@ -22,23 +22,15 @@ import java.util.concurrent.TimeUnit
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
- * TTY の出力の後に書いたカーネルのメッセージが、TTY の出力より後に出ること（#435、#381）。
- * TTY の印を、書く先のロックが取れずに飛ばしたときや、印とメッセージの間にほかの通知が挟まったときも同じ。
+ * コンソールの出力が、書いた順に出ること（#435、#381、#397、#1296）。プロセスの出力・エコー・カーネルの文言は 1 本の列に積むので、
+ * 書く先のロックが取れずに見送ったときや、間にほかの通知が挟まったとき、1 tick の上限で残ったときも同じ。
  * マシンは起動しない（TTY の出力はキー入力のエコー、カーネルのメッセージは writeConsoleLine で出す）
  */
 @Timeout(10, unit = TimeUnit.MINUTES) // 止まったときの保険（合否の基準ではない。#916）
 class ScreenDeviceConsoleOrderTest {
     private val limit = Duration.ofSeconds(60)
 
-    private fun lines(text: TextBuffer): List<String> = (0 until text.height).map { y ->
-        val sb = StringBuilder()
-        for (x in 0 until text.width) sb.appendCodePoint(text.getCodePoint(x, y))
-        sb.toString().trimEnd()
-    }
-
-    private fun shown(text: TextBuffer): List<String> = lines(text).filter { it.isNotEmpty() }
-
-    private class Env(val manager: MachineManager<String>, val machine: Machine, val screen: TextBuffer, val console: ScreenDevice)
+    private class Env(val manager: MachineManager<String>, val machine: Machine, val console: ScreenDevice)
 
     private fun env(block: (Env) -> Unit) {
         val manager = MachineManager<String>()
@@ -46,16 +38,17 @@ class ScreenDeviceConsoleOrderTest {
             val case = ComputerCase<String>(CaseTier.BASIC, MachineHost { _, _, _ -> })
             assertEquals(ComputerStatus.RUNNING, case.turnOn(manager, "pc", { true }, true, MachineConfig.DEFAULT))
             val machine = case.machine!!
-            val screen = TextBuffer(40, 10)
-            val console = ScreenDevice(screen, 2)
+            val console = ScreenDevice(TextBuffer(40, 10), 2)
             machine.devices.attach(SCREEN_ADDRESS, console)
             manager.tick()
-            block(Env(manager, machine, screen, console))
+            block(Env(manager, machine, console))
             case.turnOff()
         } finally {
             assertTrue(manager.shutdownInCleanup())
         }
     }
+
+    private fun Env.shown(): List<String> = console.display.lines().filter { it.isNotEmpty() }
 
     // 残った TTY の出力を見直す分（次の tick の印、取り出さずに見送る1回）まで回す
     private fun Env.settle() = repeat(5) { manager.tick() }
@@ -84,27 +77,28 @@ class ScreenDeviceConsoleOrderTest {
     }
 
     @Test
-    fun `TTY の印を飛ばした直後のカーネルのメッセージは、TTY の出力の後に出る`() = timeout(limit) {
+    fun `書く先のロックが取れない tick は待たずに返り、放した後の tick で書いた順に出る`() = timeout(limit) {
         env { e ->
-            val lock = e.console.display.lock
-            // メインスレッドが、カーネルのメッセージを配るために表示デバイスのロックを待ち始めたら放す
-            val holder = holdDisplay(e.console) { lock.hasQueuedThreads() }
+            val release = CountDownLatch(1)
+            // tick がロックを待つなら、放す者がいないので戻らない
+            val holder = holdDisplay(e.console) { release.count == 0L }
             try {
                 e.machine.offerConsoleInput("E1\n".toByteArray())
                 e.machine.writeConsoleLine("K1")
-                e.manager.tick()
+                repeat(3) { e.manager.tick() }
+                assertEquals(0, e.machine.console.cellsUsedThisTick)
             } finally {
-                // 通った回は、tick がロックを取れた時点で放している。落ちた回（待ち始める前に落ちた）は、割り込んで放させる
-                holder.interrupt()
+                release.countDown()
                 holder.joinOrFail("表示デバイスのロックを放さない")
             }
-            e.settle()
-            assertEquals(listOf("E1", "K1"), shown(e.screen))
+            e.machine.offerConsoleInput("E2\n".toByteArray())
+            e.manager.tick()
+            assertEquals(listOf("E1", "K1", "E2"), e.shown())
         }
     }
 
     @Test
-    fun `TTY の印を飛ばした後にほかの通知が挟まっても、カーネルのメッセージは TTY の出力の後に出る`() = timeout(limit) {
+    fun `見送った後にほかの通知が挟まっても、書いた順に出る`() = timeout(limit) {
         env { e ->
             val release = CountDownLatch(1)
             val holder = holdDisplay(e.console) { release.count == 0L }
@@ -122,60 +116,42 @@ class ScreenDeviceConsoleOrderTest {
                 holder.joinOrFail("表示デバイスのロックを放さない")
             }
             e.settle()
-            assertEquals(listOf("E1", "K1"), shown(e.screen))
+            assertEquals(listOf("E1", "K1"), e.shown())
         }
     }
 
     @Test
-    fun `TTY の印とカーネルのメッセージの間にほかの通知が挟まっても、書いた順に出る`() = timeout(limit) {
+    fun `エコーとカーネルの文言の間にほかの通知が挟まっても、書いた順に出る`() = timeout(limit) {
         env { e ->
             e.machine.offerConsoleInput("E1\n".toByteArray())
             e.machine.postHostCallback {}
             e.machine.writeConsoleLine("K1")
             e.manager.tick()
             e.settle()
-            assertEquals(listOf("E1", "K1"), shown(e.screen))
+            assertEquals(listOf("E1", "K1"), e.shown())
         }
     }
 
     @Test
-    fun `止めている間にほかの通知が挟まっても、再開すると書いた順に出る`() = timeout(limit) {
+    fun `1 tick の上限で残っている間に文言・エコー・ほかの通知が混ざっても、書いた順に出る`() = timeout(limit) {
         env { e ->
-            e.console.cellsPerTick = 40
-            e.console.write(ByteArray(600) { 'x'.code.toByte() })
-            assertTrue(e.machine.consoleOutputHeld)
+            e.machine.console.cellsPerTick = 40
+            e.machine.writeTty("x".repeat(600) + "\n")
+            e.manager.tick()
+            assertTrue(e.machine.console.pendingBytes > 0)
+            e.machine.writeConsoleLine("K1")
+            e.manager.tick()
             e.machine.offerConsoleInput("E1\n".toByteArray())
             e.machine.postHostCallback {}
-            e.machine.writeConsoleLine("K1")
-            e.machine.offerConsoleInput("E2\n".toByteArray())
-            eventuallyDescribe(30_000, { "書ききらない: ${lines(e.screen)}" }) {
-                e.manager.tick()
-                e.console.backlogBytes == 0 && !e.machine.consoleOutputHeld && lines(e.screen).any { it == "E2" }
-            }
-            e.settle()
-            val rest = shown(e.screen).filter { !it.all { c -> c == 'x' } }
-            assertEquals(listOf("E1", "K1", "E2"), rest, "${lines(e.screen)}")
-        }
-    }
-
-    @Test
-    fun `通知の中で止めるのをやめても、取っておいた分は後のカーネルのメッセージより先に出る`() = timeout(limit) {
-        env { e ->
-            e.console.cellsPerTick = 40
-            e.console.write(ByteArray(600) { 'x'.code.toByte() })
-            assertTrue(e.machine.consoleOutputHeld)
-            e.machine.offerConsoleInput("E1\n".toByteArray())
-            e.machine.writeConsoleLine("K1")
-            // 止めている間に取っておいた分（E1、K1）が残ったまま、通知の中で止めるのをやめる
-            e.machine.postHostCallback { e.machine.releaseConsoleOutput() }
             e.machine.writeConsoleLine("K2")
-            eventuallyDescribe(30_000, { "書ききらない: ${lines(e.screen)}" }) {
+            e.manager.tick()
+            e.machine.offerConsoleInput("E2\n".toByteArray())
+            assertTrue(e.machine.console.pendingBytes > 0, "まだ残っている")
+            eventuallyDescribe(30_000, { "書ききらない: ${e.shown()}" }) {
                 e.manager.tick()
-                e.console.backlogBytes == 0 && lines(e.screen).any { it == "K2" }
+                e.machine.console.pendingBytes == 0
             }
-            e.settle()
-            val rest = shown(e.screen).filter { !it.all { c -> c == 'x' } }
-            assertEquals(listOf("E1", "K1", "K2"), rest, "${lines(e.screen)}")
+            assertEquals(listOf("K1", "E1", "K2", "E2"), e.shown().filter { !it.all { c -> c == 'x' } }, "${e.shown()}")
         }
     }
 }

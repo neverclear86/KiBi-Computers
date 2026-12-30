@@ -34,13 +34,10 @@ class CompileWorkTest {
     private fun estimate(wasm: ByteArray, limit: Long = Long.MAX_VALUE): Long = CompileWork.estimateFunctions(Parser.parse(wasm), emptySet(), limit)
 
     /**
-     * 構造の確認（[ModulePrescan]）を飛ばして、燃料なし・燃料あり（待機点への変換なし）で [runtime] に読み込ませる。GC の型を使う形は
-     * 構造の確認が断る（#1272）ので、見積もりの上限はここで直に渡す（GC の分の見積もりは #1305 で消す）
+     * 構造の確認（[ModulePrescan]）を飛ばして、燃料なしで [runtime] に読み込ませる。GC の型を使う形は構造の確認と燃料の挿入が断る
+     * （#1272・#1305）ので、見積もりの上限はここで直に渡す（GC の分の見積もりは #1304 で消す）
      */
     private fun load(wasm: ByteArray, limit: Long = ModuleLimits.DEFAULT.maxCompileWork) = runtime.load(wasm, Long.MAX_VALUE, limit)
-
-    private fun loadMetered(wasm: ByteArray, limit: Long = ModuleLimits.DEFAULT.maxCompileWork) =
-        load(Instrumentation.applyDetailed(wasm, emptySet()).bytes, limit)
 
     private fun assertCompileWork(e: WasmLoadException) {
         val message = e.message!!
@@ -206,12 +203,10 @@ class CompileWorkTest {
         for ((name, body) in shapes) {
             val wasm = module(10_000, body, 5_000)
             assertCompileWork(assertThrows({ name }) { load(wasm) })
-            assertCompileWork(assertThrows({ name }) { loadMetered(wasm) })
         }
         for ((name, body) in mapOf("table.get" to intArrayOf(0x41, 0x00, 0x25, 0x00, 0x1A), "table.set" to intArrayOf(0x41, 0x00, 0x20, 0x00, 0x26, 0x00))) {
             val wasm = module(10_000, body, 5_000, table = true)
             assertCompileWork(assertThrows({ name }) { load(wasm) })
-            assertCompileWork(assertThrows({ name }) { loadMetered(wasm) })
         }
         // GC の型がなくても、スタックの高さ × ブロック・分岐の数で断る（守りがなければ、手元のコンパイルで約 5 秒かかる形）
         for ((name, body) in mapOf("block" to intArrayOf(0x02, 0x40, 0x0B), "br_if" to intArrayOf(0x41, 0x00, 0x0D, 0x00))) {
@@ -443,12 +438,12 @@ class CompileWorkTest {
 
     @Test
     fun `燃料ありの読み込みは、挿入の後のバイト列で数える`() {
-        val wasm = module(10, intArrayOf(0x20, 0x00, 0x1A), 7)
+        val wasm = deepStack(200, intArrayOf(0x02, 0x40, 0x0B), 50)
         val injected = Instrumentation.applyDetailed(wasm, emptySet()).bytes
         val work = estimate(injected)
-        assertTrue(work >= estimate(wasm), "$work")
-        assertDoesNotThrow { loadMetered(wasm, work) }
-        assertCompileWork(assertThrows { loadMetered(wasm, work - 1) })
+        assertTrue(work > estimate(wasm), "$work")
+        assertDoesNotThrow { Program.loadMetered(runtime, wasm, ModuleLimits(maxCompileWork = work)) }
+        assertCompileWork(assertThrows { Program.loadMetered(runtime, wasm, ModuleLimits(maxCompileWork = work - 1)) })
     }
 
     @Test

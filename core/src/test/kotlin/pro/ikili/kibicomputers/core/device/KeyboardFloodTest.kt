@@ -43,13 +43,13 @@ class KeyboardFloodTest {
         fun tick() {
             h.scheduler.tick()
             val operation = screen.screen.width.toLong() * screen.screen.height + screen.screen.width
-            assertTrue(screen.cellsUsedThisTick <= screen.cellsPerTick + operation, "cells ${screen.cellsUsedThisTick}")
+            assertTrue(m.console.cellsUsedThisTick <= m.console.cellsPerTick + operation, "cells ${m.console.cellsUsedThisTick}")
         }
 
-        /** TTY の出力と画面の取っておいた分がなくなるまで tick を進める */
+        /** TTY の出力がなくなるまで tick を進める */
         fun settle() = eventually(60_000, "出力が配り終わらない") {
             tick()
-            m.lock.withLock { tty.outputAvailable == 0 } && screen.backlogBytes == 0
+            m.console.pendingBytes == 0
         }
 
         /** 確定した行を読み捨てる（読むプロセスの代わり） */
@@ -85,15 +85,14 @@ class KeyboardFloodTest {
             holder.start()
             try {
                 holding.awaitOrFail("表示デバイスのロックを持てない")
-                val echoed = m.lock.withLock { tty.outputWritten + tty.droppedEchoBytes }
+                val echoed = m.lock.withLock { tty.outputAvailable + tty.droppedEchoBytes }
                 val examined = m.lock.withLock { tty.lineCharsExamined }
                 input()
                 assertEquals(before, rows(), "input の間に画面が変わった")
-                assertEquals(0, screen.backlogBytes)
                 m.lock.withLock {
                     // 出力の上限（超過分を含む）と、長い行の呼び戻し 1 回分と、キーごとの小さな定数
                     val echoLimit = tty.outputCapacity + Tty.ECHO_SLACK_BYTES + 10L * Tty.MAX_LINE_BYTES + 4L * keys
-                    val echo = tty.outputWritten + tty.droppedEchoBytes - echoed
+                    val echo = tty.outputAvailable + tty.droppedEchoBytes - echoed
                     assertTrue(echo <= echoLimit, "エコー $echo バイト")
                     val scans = tty.lineCharsExamined - examined
                     assertTrue(scans <= 3L * keys + 2L * Tty.MAX_LINE_BYTES, "行の走査 $scans 回")

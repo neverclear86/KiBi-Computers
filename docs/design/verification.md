@@ -85,7 +85,7 @@ T2 の範囲は [stage1-basic-os.md](stage1-basic-os.md) の決定 2。確かめ
 
 **WASM の機能**（#1262）: 公式の仕様テストのうち T2 の範囲（`core/src/test/resources/wasm-spec/`。版はその README に固定）を、変換の比較器（テストの `TransformComparator`）で動かす。
 
-- 範囲の中にも、本番が読み込みで断る形を使うモジュールがある（`try_table.wast` の、具体的な型への参照を使うもの。#1272）。比較器は本番の構造の確認を通らないので、断られるモジュールの一覧と、ほかが断られないことは、テストの `WasmSpecRejectionTest` で確かめる。
+- 範囲の中にも、本番が読み込みで断る形を使うモジュールがある（`try_table.wast` の、具体的な型への参照を使うもの。#1272）。燃料の挿入と変換も同じ形を断る（#1305）ので、比較器は `try_table.wast` を動かさず、そのモジュールを `funcref`・`exnref` に書き換えて末尾呼び出しを抜いた写し（`try_table-no-tail-call.wast`）を動かす。元の `try_table.wast` も含めて、断られるモジュールの一覧と、ほかが断られないことは、テストの `WasmSpecRejectionTest` で確かめる。
 - すべての関数を止まりうる関数の起点にして段1 で変換し、燃料 1 などで密に巻き戻しても、仕様の期待値と、変換なしのインタプリタの両方に一致すること。段2 に落ちたもの・変換を断ったものは、合格に数えない。
 - 合わないものは「既知の差」の一覧（テストの `KnownDifferences`）に、理由と Issue を付けて挙げる。載っていない失敗と、載っているのに失敗しなくなったものの、どちらでも落とす。NaN のビットは、仕様が決めていない所では比べない。
 - 挿入か変換の出力を変えたら `Instrumentation.VERSION` を上げる。上げ忘れは `InstrumentationDeterminismTest` が落とす。

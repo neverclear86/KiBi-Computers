@@ -374,18 +374,6 @@ internal interface WasmTableBudget {
     fun releaseBytes(bytes: Long)
 
     /**
-     * [tryReserveBytes] と同じだが、断っても断った記録（メモリ不足の表示に使うもの）を残さない（#939。GC のオブジェクトの前借り）。
-     * 前借りを断られても、要る分だけなら数えられることがあるため。既定は [tryReserveBytes]
-     */
-    fun tryPrefetchBytes(bytes: Long): Boolean = tryReserveBytes(bytes)
-
-    /**
-     * 今あと何バイト数えられるかの目安（#1002。GC のオブジェクトの勘定を数え直すきっかけに使う）。ほかの確保と同時に変わるので、
-     * 読んだ後の [tryReserveBytes] が通るとは限らない。分からなければ [Long.MAX_VALUE]（既定）
-     */
-    val remainingBytes: Long get() = Long.MAX_VALUE
-
-    /**
      * この勘定で作ったインスタンスの固定費の見積もりの合計（#1290。数えない分も含む）。数えない分はこの合計に 1 回だけ引くので、
      * 勘定 1 つにつき 1 つ持つ。[pro.ikili.kibicomputers.core.runtime.endive.InstanceOverhead] だけが変える
      */
@@ -446,13 +434,6 @@ public object WasmFuel {
     /** 燃料の残りを入れる、可変の i64 のグローバルの export 名 */
     public const val EXPORT_GLOBAL: String = "kibi_fuel"
 
-    /**
-     * GC のオブジェクト（struct・array）を作る前に、そのバイト数を RAM に数える import の名前（#939）。モジュール名は [IMPORT_MODULE]、型は
-     * [IMPORT_TYPE]（引数はバイト数、戻り値は使わない）。オブジェクトを作る命令を持つモジュールにだけ足す。数えられなければ
-     * [WasmTrapKind.OUT_OF_MEMORY] のトラップでプロセスを止める
-     */
-    public const val GC_ALLOC_NAME: String = "gc_alloc"
-
     /** 燃料切れを知らせる import の型 */
     @JvmField
     public val IMPORT_TYPE: WasmFunctionType = WasmFunctionType.of(listOf(WasmValueType.I64), listOf(WasmValueType.I64))
@@ -496,7 +477,7 @@ public interface WasmAsyncStack {
     }
 
     /**
-     * null でない参照 [value]（GC のオブジェクトなど。#1059）を1つ積む。値（[push]）とは別の後入れ先出しの並び。上限を超えたら例外を投げる。
+     * null でない参照 [value]（externref・exnref の値。#1059）を1つ積む。値（[push]）とは別の後入れ先出しの並び。上限を超えたら例外を投げる。
      * 既定は対応しない（例外）。参照の退避の import（[WasmAsync.PUSH_REF]・[WasmAsync.PUSH_EXN]。#1174）を持つモジュールだけが呼ぶ
      */
     public fun pushRef(value: Any) {
@@ -508,20 +489,7 @@ public interface WasmAsyncStack {
         throw UnsupportedOperationException("この退避先は参照を積めない")
     }
 
-    /**
-     * 積んでいる参照の写し（#1059。GC のオブジェクトの勘定を数え直すときの根。下から順）。待ち点（WASM のスタックが空）で、
-     * WASM を動かしているスレッドから呼ぶ
-     */
-    public fun refRoots(): Array<Any?> = EMPTY_REFS
-
-    /**
-     * 巻き戻しで退避した 1 つのフレームが、次の巻き直しの型の比べ（`ref.cast`）に使う燃料 [fuel]（正の値。#1155）を知らせる。
-     * [WasmAsync.REWIND_COST] の import を持つモジュールだけが、巻き戻しの出口で呼ぶ。既定は何もしない（燃料を数えない退避先）
-     */
-    public fun rewindCost(fuel: Long) {}
 }
-
-private val EMPTY_REFS = arrayOfNulls<Any>(0)
 
 /** 待機点への変換をかけたモジュールが使う名前（#329）。カーネルの内部のもので、プレイヤーには見せない。 */
 @ApiStatus.Internal
@@ -567,8 +535,8 @@ public object WasmAsync {
     public val FUEL_TYPE: WasmFunctionType = WasmFuel.IMPORT_TYPE
 
     /**
-     * null でない参照（any・extern の階層の GC のオブジェクト）を1つ積む import の名前（#1059）。型は `(anyref) -> ()`。
-     * any・extern の階層の参照を待ち点をまたいで持つ止まりうる関数があるモジュールだけが持つ（[PUSH]・[POP] と組で）。
+     * null でない参照（extern の階層。`any.convert_extern` で anyref にしたもの）を1つ積む import の名前（#1059）。型は `(anyref) -> ()`。
+     * extern の階層の参照を待ち点をまたいで持つ止まりうる関数があるモジュールだけが持つ（[PUSH]・[POP] と組で）。
      * ランタイムは [WasmAsyncStack.pushRef] につなぐ
      */
     public const val PUSH_REF: String = "async_push_ref"
@@ -590,16 +558,9 @@ public object WasmAsync {
     public const val POP_FUNC: String = "async_pop_func"
 
     /**
-     * 巻き直しの型の比べの燃料を知らせる import の名前（#1155）。型は [PUSH_TYPE]（`(i64) -> ()`）。巻き直しの入口で、退避した具体的な型の
-     * 参照のローカルを `ref.cast` で元の型に戻す関数が、その比べの段の数のうち slack を超えた分の燃料（関数ごとの定数）を、巻き戻しの出口で渡す。
-     * 比べの燃料が 0 でない関数があるモジュールだけが持つ（[PUSH_FUNC]・[POP_FUNC] の後に並ぶ）。ランタイムは [WasmAsyncStack.rewindCost] につなぐ
-     */
-    public const val REWIND_COST: String = "async_rewind_cost"
-
-    /**
      * null でない例外の参照（exn の階層。`try_table` の `catch_ref`・`catch_all_ref` で取り出したもの）を1つ積む import の名前（#1174）。
      * 型は `(exnref) -> ()`。exn の階層の参照を待ち点をまたいで持つ止まりうる関数があるモジュールだけが持つ（[POP_EXN] と組で。
-     * [REWIND_COST] の後に並ぶ）。ランタイムは [WasmAsyncStack.pushRef] につなぐ（[PUSH_REF] と同じ参照の並び）
+     * [POP_FUNC] の後に並ぶ）。ランタイムは [WasmAsyncStack.pushRef] につなぐ（[PUSH_REF] と同じ参照の並び）
      */
     public const val PUSH_EXN: String = "async_push_exn"
 
@@ -611,5 +572,5 @@ public object WasmAsync {
 
     /** 予約した import の名前（プログラムが同じ名前を使っていたら、変換が断る） */
     @JvmField
-    public val RESERVED_IMPORTS: Set<String> = setOf(PUSH, POP, PUSH_SITE, FUEL, PUSH_REF, POP_REF, PUSH_FUNC, POP_FUNC, REWIND_COST, PUSH_EXN, POP_EXN)
+    public val RESERVED_IMPORTS: Set<String> = setOf(PUSH, POP, PUSH_SITE, FUEL, PUSH_REF, POP_REF, PUSH_FUNC, POP_FUNC, PUSH_EXN, POP_EXN)
 }

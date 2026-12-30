@@ -184,7 +184,7 @@ internal class TransformComparator(
         stats += CompareStats(modules = 1)
         runCatching {
             val metered = FuelInjector.inject(c.wasm, sharedGlobal = shape(c).importedGlobals > 0).let {
-                FuelInjector.Result(breakage.metered(it.bytes), it.checks, it.charges, it.maxUnchecked, it.sizesBefore, it.sizesAfter, it.fuelFunc, it.sites, it.gcFunc)
+                FuelInjector.Result(breakage.metered(it.bytes), it.checks, it.charges, it.maxUnchecked, it.sizesBefore, it.sizesAfter, it.fuelFunc, it.sites)
             }
             val r = Instrumentation.transformStage1(metered, hosts.mapTo(HashSet()) { "${it.module}.${it.name}" }, debug, roots)
             stats += CompareStats(stage1 = 1, functions = r.functions, rewritten = r.instrumented)

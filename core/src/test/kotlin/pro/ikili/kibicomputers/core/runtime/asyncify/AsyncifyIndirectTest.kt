@@ -13,7 +13,7 @@ import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import pro.ikili.kibicomputers.core.wasi.kibi.WitTool
 
 /**
- * `call_indirect`・`call_ref` を、型だけでなく参照が取られうる関数で絞る解析（#338。ADR 0329 の「#338 での改善」）。
+ * `call_indirect` を、型だけでなく参照が取られうる関数で絞る解析（#338。ADR 0329 の「#338 での改善」）。
  * 型が同じ止まりうる関数があっても、その関数が要素セグメント・`ref.func`・export のどれにも出なければ、間接呼び出しからは呼ばれない
  */
 class AsyncifyIndirectTest {
@@ -36,24 +36,6 @@ class AsyncifyIndirectTest {
           $tables
           $table
           $refs
-          (func ${'$'}f (type ${'$'}v_i) (call ${'$'}wait))
-          (func ${'$'}g (type ${'$'}v_i) (i32.const 7))
-          (func (export "run") (result i32)
-            $call))
-        """.trimIndent(),
-    )
-
-    /**
-     * 止まりうる関数 `$f` の参照を取らず、同じ型の止まらない `$g` の参照だけを取って、[call]（`call_ref`・`return_call_ref`）で呼ぶモジュール。
-     * [refsOfF] が `$f` の参照を取る宣言（空なら取らない）
-     */
-    private fun refModule(call: String, refsOfF: String = "") = WitTool.wat(
-        """
-        (module
-          (type ${'$'}v_i (func (result i32)))
-          (import "w" "wait" (func ${'$'}wait (result i32)))
-          (elem declare func ${'$'}g)
-          $refsOfF
           (func ${'$'}f (type ${'$'}v_i) (call ${'$'}wait))
           (func ${'$'}g (type ${'$'}v_i) (i32.const 7))
           (func (export "run") (result i32)
@@ -148,56 +130,21 @@ class AsyncifyIndirectTest {
         assertEquals(setOf("run"), exports(direct))
     }
 
-    /**
-     * `call_ref`・`return_call_indirect`・`return_call_ref` も、参照が取られない止まりうる関数だけが同じ型なら、止まりうるとみなさない。
-     * 前の解析（型だけ）では、止まりうる関数への末尾呼び出しとして読み込みを断っていた形（`call_ref` は、#923 では止まりうる `call_ref` として断り、
-     * #1090 からは待ち点として変換する）
-     */
     @Test
-    fun `参照の取られない止まりうる関数だけが同じ型なら、call_refと末尾の間接呼び出しは断らず変換できる`() {
-        val calls = linkedMapOf(
-            "call_ref" to refModule("(call_ref \$v_i (ref.func \$g))"),
-            "return_call_ref" to refModule("(return_call_ref \$v_i (ref.func \$g))"),
-            "return_call_indirect" to module("", call = "(return_call_indirect (type \$v_i) (i32.const 0))"),
-        )
-        for ((name, wasm) in calls) {
-            assertEquals(emptySet<String>(), exports(wasm), name)
-            // 変換するのは $f だけ
-            val result = Asyncify.transform(wasm, setOf("w.wait"))
-            assertEquals(1, result.instrumented, name)
-            assertNull(WitTool.validate(result.bytes), name)
-            // 前の解析（型だけ）は、$f を呼びうるとみなす（末尾呼び出しは断り、call_ref は run も待ち点にして変換する。#1090）
-            if (name == "call_ref") {
-                assertEquals(2, Asyncify.transform(wasm, setOf("w.wait"), typeOnlyIndirect = true).instrumented, name)
-            } else {
-                assertThrows<AsyncifyUnsupported>(name) { Asyncify.transform(wasm, setOf("w.wait"), typeOnlyIndirect = true) }
-            }
-            // 変換したものを動かすと、$g を呼ぶ
-            assertEquals(7L, run(result.bytes), name)
-        }
-    }
-
-    /**
-     * 止まりうる関数の参照が取られていれば、同じ形を今までどおり止まりうるとみなす（絞り込みが緩めすぎない）。末尾の間接呼び出しは断り、
-     * `call_ref` は待ち点にして変換する（#1090。#923 では断っていた）
-     */
-    @Test
-    fun `参照の取られる止まりうる関数があれば、call_refは待ち点にし、末尾の間接呼び出しは断る`() {
-        val callRef = refModule("(call_ref \$v_i (ref.func \$g))", "(elem declare func \$f)")
-        val result = Asyncify.transform(callRef, setOf("w.wait"))
-        assertEquals(2, result.instrumented)
-        assertEquals(setOf("run"), exports(callRef))
+    fun `末尾の間接呼び出しは、参照の取られない止まりうる関数だけが同じ型なら変換でき、取られていれば断る`() {
+        val call = "(return_call_indirect (type \$v_i) (i32.const 0))"
+        val narrowed = module("", call = call)
+        assertEquals(emptySet<String>(), exports(narrowed))
+        // 変換するのは $f だけで、動かすと $g を呼ぶ
+        val result = Asyncify.transform(narrowed, setOf("w.wait"))
+        assertEquals(1, result.instrumented)
         assertEquals(7L, run(result.bytes))
-        val calls = linkedMapOf(
-            "return_call_ref" to refModule("(return_call_ref \$v_i (ref.func \$g))", "(elem declare func \$f)"),
-            "return_call_indirect" to module("(elem func \$f)", call = "(return_call_indirect (type \$v_i) (i32.const 0))"),
-        )
-        for ((name, wasm) in calls) {
-            assertThrows<AsyncifyUnsupported>(name) { Asyncify.transform(wasm, setOf("w.wait")) }
-        }
+        // 前の解析（型だけ）は、$f を呼びうるとみなして断る
+        assertThrows<AsyncifyUnsupported> { Asyncify.transform(narrowed, setOf("w.wait"), typeOnlyIndirect = true) }
+        assertThrows<AsyncifyUnsupported> { Asyncify.transform(module("(elem func \$f)", call = call), setOf("w.wait")) }
     }
 
-    /** 初期値の式を持つテーブル（関数参照の提案）は、式の `ref.func` を追わず、型だけで絞る前の判定に戻る */
+    /** 初期値の式を持つテーブルは、式の `ref.func` を追わず、型だけで絞る前の判定に戻る（燃料の挿入は、この形を断る） */
     @Test
     fun `初期値の式を持つテーブルがあれば、型だけで判定する`() {
         val wasm = module("(table 1 funcref (ref.func \$f))")
@@ -207,22 +154,18 @@ class AsyncifyIndirectTest {
     }
 
     /**
-     * テーブルのセクションの読み（上限の LEB・型付きの要素型の型の番号）を通る形でも、絞り込みが効く。
+     * テーブルのセクションの読み（上限の LEB・長い書き方の要素型）を通る形でも、絞り込みが効く。
      * 読みを誤ると黙って型だけの判定に戻る（変換は正しいまま、絞り込みだけが無効になる）ので、形ごとに確かめる。
      * `bytes` は、テーブルのセクションにあるはずのバイトの並び（wat が思った形で書き出したか）
      */
     @Test
-    fun `上限つき・型付きの要素型・複数のテーブルでも、参照の取られない止まりうる関数で絞る`() {
-        val typedElem = "(elem (table 0) (i32.const 0) (ref null \$v_i) (ref.func \$g))"
+    fun `上限つき・複数のテーブルでも、参照の取られない止まりうる関数で絞る`() {
         val plainElem = "(elem (i32.const 0) \$g)"
 
         class Form(val tables: String, val elem: String, val bytes: List<Int>)
         val forms = linkedMapOf(
             // clang・wasm-ld がふつうに出す、上限つきの funcref（flag 1、min 2、max 2）
             "上限つきの funcref" to Form("(table 2 2 funcref)", plainElem, listOf(0x70, 0x01, 0x02, 0x02)),
-            // 型付きの要素型（0x63 と型の番号 0）
-            "型付きの要素型" to Form("(table 2 (ref null \$v_i))", typedElem, listOf(0x63, 0x00, 0x00, 0x02)),
-            "上限つきの型付きの要素型" to Form("(table 2 3 (ref null \$v_i))", typedElem, listOf(0x63, 0x00, 0x01, 0x02, 0x03)),
             // 後ろに externref の表（上限が 2 バイトの LEB）が続く
             "複数のテーブル" to Form("(table 2 funcref) (table 1 300 externref)", plainElem, listOf(0x6F, 0x01, 0x01, 0xAC, 0x02)),
         )
@@ -232,7 +175,6 @@ class AsyncifyIndirectTest {
             assertTrue(java.util.Collections.indexOfSubList(tableSection, form.bytes) >= 0, "$name: テーブルのセクションが $tableSection")
             assertEquals(IndirectNarrowing.NARROWED, Asyncify.indirectNarrowing(wasm), name)
             assertEquals(emptySet<String>(), exports(wasm), name)
-            // 型付きの参照型のテーブルを持つモジュールも変換する（#1059）
             val result = Asyncify.transform(wasm, setOf("w.wait"))
             assertEquals(1, result.instrumented, name)
             assertEquals(7L, run(result.bytes), name)
@@ -243,8 +185,7 @@ class AsyncifyIndirectTest {
 
     /**
      * 閉じたテーブルへの `call_indirect` に外の型（#757）を当てるかは、外の関数の参照が入りうるか（`foreignFuncRefs`）で決まる。
-     * funcref のフィールドを持つ struct・array は anyref などで受け取れて、`ref.cast` → `struct.get` → `table.set` で閉じたテーブルに
-     * 入れられるので、funcref 以外の参照型の引数・結果・グローバルも、入りうるとみなす（#338。参照の取られない止まりうる関数を外したので、
+     * 例外の値で funcref を運べる exnref と、保守的に externref も、入りうるとみなす（#338。参照の取られない止まりうる関数を外したので、
      * 同じ型の止まりうる関数がモジュールにあっても、外から入る参照はこちらで拾う）
      */
     @Test
@@ -263,13 +204,13 @@ class AsyncifyIndirectTest {
         fun exports(wasm: ByteArray) = Asyncify.prepare(wasm).analyze(setOf("w.wait"), external).suspendableExports
         // 何も入らない閉じたテーブル（参照の取られない止まりうる import $wait は同じ型だが、表には入らない）
         assertEquals(emptySet<String>(), exports(closed("")))
-        for (t in listOf("anyref", "eqref", "structref", "arrayref", "externref", "funcref")) {
+        for (t in listOf("exnref", "externref", "funcref")) {
             assertEquals(setOf("run"), exports(closed("(import \"x\" \"get\" (func (result $t)))")), "import の結果 $t")
             assertEquals(setOf("run"), exports(closed("(func (export \"set\") (param $t))")), "export の引数 $t")
             assertEquals(setOf("run"), exports(closed("(import \"x\" \"g\" (global $t))")), "import のグローバル $t")
         }
-        // 中身を持てない i31ref と、null だけの型は入りえない
-        for (t in listOf("i31ref", "nullref", "nullfuncref", "nullexternref")) {
+        // null だけの型は入りえない
+        for (t in listOf("nullfuncref", "nullexternref", "nullexnref")) {
             assertEquals(emptySet<String>(), exports(closed("(func (export \"set\") (param $t))")), "export の引数 $t")
         }
     }

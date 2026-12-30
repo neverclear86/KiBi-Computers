@@ -46,6 +46,9 @@ public class DeviceBus internal constructor(internal val machine: Machine) {
     @Volatile
     private var primaryScreenValue: ScreenDevice? = null
 
+    /** コンソールの書く先にした画面（[syncConsole]。書き込みのロックの中で読み書きする） */
+    private var consoleScreen: ScreenDevice? = null
+
     private val generationCounter = AtomicLong()
 
     /** 呼び出しの振り分け */
@@ -90,6 +93,7 @@ public class DeviceBus internal constructor(internal val machine: Machine) {
             setTableLocked(LinkedHashMap(table).also { it[address] = attached })
             try {
                 device.onAttached(attached)
+                syncConsole()
             } catch (t: Throwable) {
                 // つなげなかったので、表から戻す（接続を知らせていないので、切断も出さない）。
                 // onAttached の中で自分を外し、同じ address に別のデバイスをつないでいたら、それは外さない（自分のものだけ戻す）
@@ -116,7 +120,8 @@ public class DeviceBus internal constructor(internal val machine: Machine) {
         try {
             attached.device.onDetached(attached)
         } finally {
-            // 外れたのは事実なので、onDetached が投げても出す（ここには post 以外を置かない。元の例外を隠さない）
+            syncConsole()
+            // 外れたのは事実なので、onDetached が投げても出す（ここには投げうるものを置かない。元の例外を隠さない）
             if (attached.announced) postLocked(DeviceEvents.DETACHED, attached)
         }
         true
@@ -159,6 +164,18 @@ public class DeviceBus internal constructor(internal val machine: Machine) {
 
     private fun recomputePrimaryScreen() {
         primaryScreenValue = table.values.firstNotNullOfOrNull { it.device as? ScreenDevice }
+    }
+
+    /**
+     * コンソールの書く先を [primaryScreen] にそろえる（[writeLock] の中、カーネルロックの外で呼ぶ。#1296）。書く先を決めるのはここだけ。
+     * ロックの順は「書き込みのロック → 表示デバイス → カーネル」
+     */
+    private fun syncConsole() {
+        val screen = primaryScreenValue
+        if (screen === consoleScreen) return
+        consoleScreen = screen
+        if (screen != null) machine.resizeConsole(screen.screen.width, screen.screen.height)
+        machine.console.retarget(screen?.display?.consoleSink)
     }
 
     override fun toString(): String = "DeviceBus(${table.keys})"

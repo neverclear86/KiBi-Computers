@@ -30,13 +30,6 @@ class GcProposalsTest {
     }
 
     @Test
-    fun `structの型は、フィールドの数が上限を超えていても、対応していないという理由で断る`() {
-        val limits = ModuleLimits(maxStructFields = 1)
-        val e = assertThrows<WasmLoadException> { ModulePrescan.check(module("(type (struct (field i32) (field i32)))"), limits, null) }
-        assertEquals("WasmGC・型付き関数参照には対応していない: 型 0 が struct", e.message)
-    }
-
-    @Test
     fun `型のセクションのほかの、どの場所にある具体的な型への参照も断る`() {
         val type = "(type %t (func))"
         val ref = "型 0 への参照"
