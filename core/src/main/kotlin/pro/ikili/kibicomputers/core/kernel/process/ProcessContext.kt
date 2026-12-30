@@ -153,7 +153,7 @@ internal interface ProcessContext {
 
     /**
      * 子のハンドル [fd] のプロセスに [signal] を送る（待たない。#74）。刈り取られた・pid が使い回されたなら送らずに
-     * [KillResult.ALREADY_EXITED]。ほかは [kill] と同じ。[fd] が開いていない・子のハンドルでなければ `FsException(BADF)`
+     * [KillResult.ALREADY_EXITED]。ほかは（[hostWork] に足す燃料も）[kill] と同じ。[fd] が開いていない・子のハンドルでなければ `FsException(BADF)`
      */
     @Throws(FsException::class, ProcessKilledException::class)
     fun killProcessHandle(fd: Int, signal: KillSignal): KillResult
@@ -188,7 +188,8 @@ internal interface ProcessContext {
 
     /**
      * [pid] に [signal] を送る。待たずに返す（止まったことは終了待ちで知る）。マシンの中のどのプロセスにも送れるが、init には送れない
-     * （[KillResult.NOT_PERMITTED]）。自分に送って止まるときは [ProcessKilledException] を投げる
+     * （[KillResult.NOT_PERMITTED]）。相手を止めるときは、相手の子の数の燃料を [hostWork] に足す（[ProcessLifecycle.killLocked]。#1427）。
+     * 自分に送って止まるときは [ProcessKilledException] を投げる
      */
     @Throws(ProcessKilledException::class)
     fun kill(pid: Int, signal: KillSignal): KillResult
@@ -630,7 +631,7 @@ internal interface ProcessContext {
     @Throws(FsException::class)
     fun processHandleStatus(handle: HandleEntry): ExitStatus?
 
-    /** [killProcessHandle] と同じ（子のハンドル [handle]） */
+    /** [killProcessHandle] と同じ（子のハンドル [handle]。[hostWork] に足す燃料も） */
     @Throws(FsException::class, ProcessKilledException::class)
     fun killProcessHandle(handle: HandleEntry, signal: KillSignal): KillResult
 

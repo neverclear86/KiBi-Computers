@@ -56,7 +56,8 @@ import pro.ikili.kibicomputers.core.wasi.kibi.KibiProcess
  * 不正なハンドル（`pid`・`[resource-drop]`）はトラップ（結果に error-code がない。Component Model と同じ）。
  * 燃料（仮の値。確定は #251）: 呼び出しごとの基本料金（[HostCost.CALL]。巻き直して着いた `spawn` も1回と数える）。
  * `spawn`・`set-cwd` は加えて読んだ引数の要素の数とバイト数（[P1Canonical]）。`list-processes` は加えて件数 × [KibiProcess.PROCESS_LIST_FUEL_PER_ENTRY] と、書き出す `args` の数とバイト数。
- * `kill-group` は加えて、プロセス表を見る件数（`ProcessLifecycle.killGroupLocked`）。
+ * `[method]process.kill`・`kill-pid` は加えて、止める相手の子の数（`ProcessLifecycle.killLocked`）。
+ * `kill-group` は加えて、プロセス表の件数と、止める相手の子の数の合計（`ProcessLifecycle.killGroupLocked`）。
  * `list-processes` は待たず、`cabi_realloc` の中からも呼べる。一覧はカーネルロックの中で写し、ロックを放してから `cabi_realloc` を呼ぶ
  * （`cabi_realloc` の中でほかのプロセスが変わっても、返すのは呼んだ時点の写し）。
  */

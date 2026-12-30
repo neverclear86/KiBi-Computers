@@ -90,7 +90,10 @@ internal class Process(
     /** プロセスグループの番号（先頭のプロセスの pid。既定は自分が先頭。#1277） */
     groupId: Int = pid,
 ) {
-    /** 親の pid（親なしは 0）。親が先に終わったら 0 に付け替える（#46） */
+    /**
+     * 親の pid（親なしは 0）。親が先に終わったら 0 に付け替える（#46）。
+     * 表に入れた後に変えるのは [ProcessTable.changeParent] だけ（索引と合わせるため。#1427）
+     */
     var parentPid: Int = parentPid
 
     /**
@@ -105,7 +108,7 @@ internal class Process(
     /** 作業ディレクトリ（VFS の絶対パス）。変えるのは `ProcessContext.changeDirectory` */
     var cwd: VfsPath = cwd
 
-    /** 状態 */
+    /** 状態。表に入れた後に終わりにするのは [ProcessTable.finish] だけ（索引と合わせるため。#1427）。終わっていない状態どうしは直に変えてよい */
     var state: ProcessState = ProcessState.CREATED
 
     /** 終了コード（終わっていなければ `null`） */

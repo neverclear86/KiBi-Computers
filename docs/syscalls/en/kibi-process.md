@@ -124,6 +124,7 @@ When an `exit-status` is turned into a single integer from 0 to 255 (the shell's
 
 - Signals have no handlers; the only effects are "ignored" or "stop". `kill` cannot be ignored
 - `kill` and `kill-pid` do not wait. Learn that the process stopped from `status` or `poll_oneoff`. Sending a signal to yourself that stops you stops you right away
+- When `kill` or `kill-pid` stops its target, it costs fuel for the target's children (provisional) on top of the base fuel
 - Delivered, ignored, and already ended all count as success. A missing target returns `no-such-process`; init returns `not-permitted`
 - `kill` on a handle succeeds without sending anything if the handle's child is gone (its pid was reused by another process)
 - `set-signal-ignored` is not inherited by children
@@ -141,7 +142,7 @@ A process group is a set of programs started together. Every process is in exact
   - `join(group)`: the group with that number
 - `new-group` moves the caller to a new group that it leads and returns the number (its own pid). If it already leads a group, nothing changes. The foreground does not change
 - `kill-group` sends a signal to everyone in the group at once. It succeeds even if everyone ignores the signal or only zombies are left. 0, 2^31 or more, and a number nobody is in return `no-such-process`. init is skipped; if only init is in the group, `not-permitted`
-- `kill-group` costs fuel for the processes it looks at (provisional) on top of the base fuel. It grows with the number of processes on the machine and the number it stops
+- `kill-group` costs fuel for the processes on the machine and for the children of the processes it stops (provisional) on top of the base fuel
 
 ### Working directory
 

@@ -54,6 +54,7 @@ ADR 0058 で残した「0/1/2 以外の fd を子に渡す方法」は、`SpawnO
 - `Process.parentPid`（今まであった）。親がなければ 0
 - 親は終わっていないプロセスでなければならない（ゾンビを親にすると `IllegalArgumentException`）
 - 子の一覧は `ProcessTable.childrenOf(pid)`（表を走査する。プロセスの上限が小さい（仮 64）ので、子の並びを別に持たない）。`Machine.children`・`ProcessContext.children`
+  - 追記（#1427）: 表を走査する作りはやめた。今の決まりは `docs/design/resources.md` の「数の上限」の索引の項
 - 親が終わったときの子の扱い（親なしへの付け替え）、終了待ち、刈り取りは ADR 0046（#46）
 
 ## 作業ディレクトリ
