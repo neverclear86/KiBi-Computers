@@ -21,4 +21,10 @@ class UserReasonsTest {
             UserReasons.wrongType("x".repeat(100_000)),
         )
     }
+
+    @Test
+    fun `起動の理由の行も、制御の文字を消して長さを切る`() {
+        assertEquals("kibi: a[31mb", UserReasons.bootLine("a\u001b[31m\nb"))
+        assertEquals("kibi: ${"x".repeat(240)}...", UserReasons.bootLine("x".repeat(100_000)))
+    }
 }

@@ -72,6 +72,8 @@ ADR 0043・0044 と同じく、`pro.ikili.kibicomputers.api` には何も足さ�
 
 カーネルが固定の英語の1行を書く（改行は LF。コンソールへの書き出しで CR LF になる）。翻訳した表示が要るときは、接続層が `onBootFailed` を受けて自分で出す。
 
+- 追記（#1387）: `INIT_NOT_EXECUTABLE` の次の行に書く理由の、今の決まりは設計書（`docs/design/stage1-basic-os.md`）の「動かせない WASM の理由は、画面に 1 行出す」
+
 | 場面 | メッセージ |
 | --- | --- |
 | 起動を始めた | `kibi: booting from disk <識別子>`（起動部品のプログラムだけの起動は `kibi: booting from firmware`。#99、ADR 0099） |

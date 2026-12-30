@@ -2557,7 +2557,7 @@ public class Machine private constructor(
             headLength += n
         }
         Shebang.parse(head, headLength)?.let { return ExecutableContent.Script(it) }
-        if (size > MachineLimits.MAX_EXECUTABLE_BYTES) fsError(Errno.FBIG, "$path は大きすぎる（${size} バイト。上限 ${MachineLimits.MAX_EXECUTABLE_BYTES}）")
+        if (size > MachineLimits.MAX_EXECUTABLE_BYTES) executableTooLarge("$path は大きすぎる（$size バイト。上限 ${MachineLimits.MAX_EXECUTABLE_BYTES}）")
         if (headLength < head.size) return ExecutableContent.Binary(head.copyOf(headLength))
         // stat の大きさの配列に直接読む（写しを作らない。#1267）。stat は開く前のものなので、読む間に伸び縮みしていれば合わせる
         val expected = maxOf(size.toInt(), headLength)
@@ -2573,7 +2573,7 @@ public class Machine private constructor(
             } else {
                 // 配列が埋まった。まだ続きがあれば（読む間に伸びた・stat の大きさが 0 のファイル）伸ばす
                 if (vfs.read(file, probe, 0, 1) <= 0) break
-                if (length >= MachineLimits.MAX_EXECUTABLE_BYTES) fsError(Errno.FBIG, "$path は大きすぎる（上限 ${MachineLimits.MAX_EXECUTABLE_BYTES}）")
+                if (length >= MachineLimits.MAX_EXECUTABLE_BYTES) executableTooLarge("$path は大きすぎる（上限 ${MachineLimits.MAX_EXECUTABLE_BYTES}）")
                 val grown = minOf(maxOf(length * 2, 64 * 1024), MachineLimits.MAX_EXECUTABLE_BYTES)
                 work?.add(HostFuel.bytes(grown - length))
                 bytes = bytes.copyOf(grown)
@@ -2582,6 +2582,9 @@ public class Machine private constructor(
         }
         return ExecutableContent.Binary(if (length == bytes.size) bytes else bytes.copyOf(length))
     }
+
+    private fun executableTooLarge(message: String): Nothing =
+        fsError(Errno.FBIG, message, UserReasons.tooLarge(MachineLimits.MAX_EXECUTABLE_BYTES))
 
     /** 割り当てる fd 1つ。表にあるオブジェクト（[Existing]）か、まだ表に足していないもの（[NewObject]） */
     private sealed interface PendingFd {
@@ -4202,9 +4205,15 @@ public class Machine private constructor(
      * [failure] が `null`（取り消し）か、取り消されていれば何も知らせない。そうでなければコンソールに書いて [MachineHost.onBootFailed] で知らせる
      *
      * @param reason コンソールのメッセージに入れる短い英語（errno の名前など）
-     * @param detail [MachineHost.onBootFailed] に渡す理由（`null` なら [reason]）。[BootFailure.INIT_NOT_EXECUTABLE] なら、コンソールにも次の行に書く
+     * @param detail [MachineHost.onBootFailed] に渡す理由（`null` なら [reason]）。内部の診断の文なので、コンソールには書かない
+     * @param screenReason コンソールの次の行に書く英語の理由（[UserReasons]。`null` なら書かない。#1387）
      */
-    internal fun endBoot(failure: BootFailure?, reason: String, detail: String? = null): Unit = lock.withLockValue {
+    internal fun endBoot(
+        failure: BootFailure?,
+        reason: String,
+        detail: String? = null,
+        screenReason: String? = null,
+    ): Unit = lock.withLockValue {
         if (!bootingValue) return@withLockValue
         bootingValue = false
         // 取り消しの登録（whenInitLoaded）を外す。読み込みの後の失敗なら登録は何もしない。取り消しなら信号はもう終わっている（#592）
@@ -4212,8 +4221,7 @@ public class Machine private constructor(
         if (kernel.processes.liveCount() == 0) unmountAllLocked()
         if (failure != null && !bootCancelled) {
             writeConsoleLine(BootSequence.consoleMessage(failure, reason))
-            // init を実行できない理由（待機点に変換できない作りなら、どの命令・どの機能か。#367）は、次の行に出す
-            if (failure == BootFailure.INIT_NOT_EXECUTABLE && detail != null) writeConsoleLine("kibi: $detail")
+            if (screenReason != null) writeConsoleLine(UserReasons.bootLine(screenReason))
             postNotification(HostNotification.BootFailed(failure, detail ?: reason))
         }
         bootCancelled = false
