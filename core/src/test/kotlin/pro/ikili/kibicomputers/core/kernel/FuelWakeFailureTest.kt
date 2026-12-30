@@ -215,16 +215,25 @@ internal class FuelWakeFailureTest {
         Harness().use { h ->
             val m = h.machine(fuelPerTick = FUEL, fuelSlice = FUEL)
             val failOnce = AtomicInteger(1)
-            h.scheduler.dispatcher.atStage = { stage -> if (stage == Stage.ADD && failOnce.getAndDecrement() > 0) throw OutOfMemoryError("test") }
+            h.scheduler.dispatcher.atStage = { stage ->
+                if (stage == Stage.ADD) {
+                    if (failOnce.getAndDecrement() > 0) throw OutOfMemoryError("test")
+                    // 入れ直した直後に見直させ、終わった 1 本目の掃除を必ず走らせる（add は知らせない。#1441）
+                    h.scheduler.dispatcher.signal()
+                }
+            }
             // 1 本目は、燃料待ちに入るところで投げて落ちる（待ち手は燃料待ちの列に残る）
             val first = m.spawnRt(h.program(spinForever()), runDriver())
             h.scheduler.tick()
             eventuallyLocked(m, { "落ちない: ${first.process.state}" }) { first.process.state.isTerminal }
             val second = m.spawnRt(h.program(spinForever()), runDriver())
             var grants = 0L
-            eventuallyLocked(m, { "2 本目が燃料待ちに入らない: ${second.process.state}、燃料待ち ${m.fuelWaiterCount}" }) {
+            // 掃除が済むのを待ってから先へ進み、「掃除の後に数を見る」順に固定する。掃除の後の待ち手は 2 本目だけで、次の tick まで変わらない
+            // （掃除の前の 2 は、一瞬しか成り立たないので待たない。形 H。#1441）。入れ直さない不具合では、台が列にいなくて掃除も走らないので、
+            // 列が空なら待たずに、下の比べで落とす
+            eventuallyLocked(m, { "2 本目だけが燃料待ちにならない: ${second.process.state}、燃料待ち ${m.fuelWaiterCount}" }) {
                 grants = second.fuelGrants
-                m.fuelWaiterCount == 2 && m.kernel.fuel <= 0
+                m.hasFuelWaitersLocked() && m.kernel.fuel <= 0 && (h.scheduler.dispatcher.size == 0 || m.fuelWaiterCount == 1)
             }
             assertEquals(1, h.scheduler.dispatcher.size, "燃料待ちがいるのに、ディスパッチャーの列にいない")
             h.scheduler.tick()
