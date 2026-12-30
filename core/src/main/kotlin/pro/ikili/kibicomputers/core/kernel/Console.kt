@@ -58,10 +58,11 @@ internal class Console(private val machine: Machine) {
     /** 列に出力があるかもしれず、通知の列に印を積んである */
     private val dirty = AtomicBoolean(false)
 
-    /** この tick で書ききれなかったので、配り終えたら次の tick の印を積む（メインスレッド） */
+    /** この tick に列を見送った・書ききれなかったので、配り終えたら次の tick の印を積む（メインスレッド） */
     private var remark = false
 
-    /** 復元を受け付けてから、結果を受け手に知らせるまで（受け手が画面をつなぐ）。その間は配らない（カーネルロック） */
+    /** 復元を受け付けてから、結果を受け手に知らせるまで（受け手が画面をつなぐ）。その間は配らない。書くのはカーネルロックの中 */
+    @Volatile
     private var held = false
 
     /** 止まった理由の行（CRASHED。カーネルロック）。立ったら、プロセスは続きを書かず、文言も受け付けない */
@@ -157,8 +158,10 @@ internal class Console(private val machine: Machine) {
      * コンソールの TTY に書いて、まだ [pumpFromProcess] で書き終えていないプロセスの数（#419。カーネルロック）。
      * 0 より大きい間は、メインスレッドは列に触らない（その出力は、書いたプロセスが燃料で払って書く）。
      * 予約の持ち主はプロセスで（[ProcessRuntime.consolePumpReserved]。1 つのプロセスが数えるのは 1 つまで）、[pumpFromProcess] か
-     * プロセスの終わり（`ProcessRunner.finishLocked`）の早い方で戻る（#890。スタックが尽きて [pumpFromProcess] に届かなくても残らない）
+     * プロセスの終わり（`ProcessRunner.finishLocked`）の早い方で戻る（#890。スタックが尽きて [pumpFromProcess] に届かなくても残らない）。
+     * 書くのはカーネルロックの中。メインスレッドは、見送るかを決めるためにロックなしでも読む（[drainOnTick]）
      */
+    @Volatile
     var reserved = 0
         private set
 
@@ -222,8 +225,9 @@ internal class Console(private val machine: Machine) {
                 unreserveLocked(writer)
                 return null
             }
-        } else if (empty || reserved > 0 && !ignoreReservation) {
-            return null
+        } else {
+            remark = !empty
+            if (empty || reserved > 0 && !ignoreReservation) return null
         }
         return if (more) peekLocked(PEEK_BYTES) else null
     }
@@ -280,24 +284,26 @@ internal class Console(private val machine: Machine) {
         if (left > 0) budgetLeft = left - drain(s, left, ignoreReservation = ignoreReservation)
     }
 
-    /** 通知の列の印を見た（メインスレッド）。ロックを待たない。残ったら、配り終えたところで次の tick の印を積む（[remarkAfterTick]） */
+    /**
+     * 通知の列の印を見た（メインスレッド）。書く先のロックを待たない。残ったら、配り終えたところで次の tick の印を積む（[remarkAfterTick]）。
+     *
+     * 書き手がいて見送る tick では、カーネルロックも取らない: 書き手はそのロックを細かく取り直しているので、出力し続ける台の数だけ
+     * 奪い合うと tick が延びる（#351）。残りがあるかは見ずに、次の tick に見直す
+     */
     fun drainOnTick() {
         dirty.set(false)
-        try {
-            val s = sink
-            when {
-                lock.withLock { held } -> Unit
-                finished -> lock.withLock { discardLocked() }
-                s == null -> deliverToHost(EMPTY)
-                // 書いている最中なら、そのプロセスが続きも書く。待つと、出力し続ける台の数に比例して tick が延びる（#351）
-                s.lock.tryLock() -> try {
-                    drainWithinBudget(s, ignoreReservation = false)
-                } finally {
-                    s.lock.unlock()
-                }
+        val s = sink
+        when {
+            // 配り始めるときに [release] が印を積む
+            held -> Unit
+            finished -> lock.withLock { discardLocked() }
+            s == null -> deliverToHost(EMPTY)
+            reserved > 0 || budget() <= 0 || !s.lock.tryLock() -> remark = true
+            else -> try {
+                drainWithinBudget(s, ignoreReservation = false)
+            } finally {
+                s.lock.unlock()
             }
-        } finally {
-            if (lock.withLock { !held && pendingLocked() > 0 }) remark = true
         }
     }
 
