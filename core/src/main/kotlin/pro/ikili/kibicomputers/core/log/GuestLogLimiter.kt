@@ -43,6 +43,9 @@ internal class GuestLogLimiter(
 
         /** ディスクを自動マウントできない */
         AUTO_MOUNT("自動マウントの失敗", System.Logger.Level.WARNING),
+
+        /** init を動かせない・作れない。内部の診断の文は画面に書かないので、ここで残す（#1387） */
+        BOOT_FAILED("起動の失敗", System.Logger.Level.WARNING),
     }
 
     /** ログの出どころの台（[machineId]）。`Machine` が1つ持つ（台の Map を持たないので、台が消えれば一緒に消える） */

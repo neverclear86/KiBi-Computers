@@ -13,6 +13,7 @@ import pro.ikili.kibicomputers.core.kernel.vfs.FileType
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.kernel.vfs.ImageFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
+import pro.ikili.kibicomputers.core.runtime.validation.UserReasons
 
 /** 起動の途中で `stop()`・`reboot()` された（失敗の通知は出さない） */
 internal class BootCancelledException : RuntimeException("起動を取り消した")
@@ -224,7 +225,11 @@ internal class BootSequence(private val machine: Machine, private val config: Bo
     } catch (e: FsException) {
         when (e.errno) {
             Errno.NOENT -> machine.endBoot(BootFailure.NO_INIT, e.message ?: "NOENT")
-            Errno.ACCES, Errno.FBIG, Errno.NOEXEC -> machine.endBoot(BootFailure.INIT_NOT_EXECUTABLE, e.errno.name, e.message)
+            Errno.ACCES, Errno.FBIG, Errno.NOEXEC -> {
+                // 画面には、画面用に持たせた英語だけを出す。例外の message は日本語やホストのパスを含みうる（#1387）
+                val screenReason = e.userReason ?: if (e.errno == Errno.NOEXEC) UserReasons.NOT_RUNNABLE else null
+                machine.endBoot(BootFailure.INIT_NOT_EXECUTABLE, e.errno.name, e.message, screenReason)
+            }
             else -> machine.endBoot(BootFailure.INIT_START_FAILED, e.errno.name, e.message)
         }
         null

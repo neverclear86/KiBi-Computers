@@ -187,6 +187,8 @@ internal class Harness(
     private val firstCloseWaitMillis: Long = CLOSE_FIRST_WAIT_MILLIS,
     /** 実行ファイルの読み込みの失敗を覚えておく時間（ナノ秒。#1214） */
     programFailureTtlNanos: Long = ProgramCache.DEFAULT_FAILURE_TTL_NANOS,
+    /** 実行ファイルの読み込み方。渡したら [sharePrograms] によらずこれを使う（読み込みを止めて順を作るテスト。#1430） */
+    programLoader: ProgramLoader? = null,
 ) : AutoCloseable {
     val runtime = FakeWasmRuntime()
     val scheduler = MachineScheduler.create(
@@ -202,7 +204,7 @@ internal class Harness(
             moduleStore = moduleStore,
             rebootBackoff = rebootBackoff,
             nanoTime = nanoTime,
-            programLoader = if (sharePrograms && SharedPrograms.shareable(schedulerConfig)) SharedPrograms.executableLoader else null,
+            programLoader = programLoader ?: if (sharePrograms && SharedPrograms.shareable(schedulerConfig)) SharedPrograms.executableLoader else null,
             programFailureTtlNanos = programFailureTtlNanos,
         ),
     )

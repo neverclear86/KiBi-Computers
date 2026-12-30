@@ -1,7 +1,7 @@
 package pro.ikili.kibicomputers.core.runtime.validation
 
 /**
- * 動かせない WASM の、画面に出す理由（英語。#1333）。内部の診断の文（例外の message。日本語）とは別に持つ（`docs/design/roots.md` の根 15）。
+ * 動かせない WASM（とシバン付きのスクリプト）の、画面に出す理由（英語。#1333）。内部の診断の文（例外の message。日本語）とは別に持つ（`docs/design/roots.md` の根 15）。
  * 断る所で、作り手が直せるものにだけ付ける。import の名前などは WASM の中身なので信用せず、[printable] を通す
  */
 internal object UserReasons {
@@ -23,8 +23,17 @@ internal object UserReasons {
 
     const val NO_RUN: String = "no wasi:cli/run@0.2 export (not a command)"
 
-    /** 理由が付いていないもの（壊れている・上限を超える、など） */
-    private const val DEFAULT = "not a runnable WebAssembly program"
+    /** 理由が付いていない `NOEXEC`（壊れている・上限を超える、など） */
+    const val NOT_RUNNABLE: String = "not a runnable WebAssembly program"
+
+    const val SHEBANG_NUL: String = "the #! line contains a NUL byte"
+
+    const val SHEBANG_NO_INTERPRETER: String = "the #! line has no interpreter"
+
+    const val SHEBANG_NOT_UTF8: String = "the #! line is not valid UTF-8"
+
+    /** シバンの行が [limitBytes] バイトに収まらない */
+    fun shebangTooLong(limitBytes: Int): String = "the #! line is too long (limit $limitBytes bytes)"
 
     fun notAvailable(import: String): String = "import ${printable(import)} is not available on this computer"
 
@@ -38,9 +47,15 @@ internal object UserReasons {
     /** [name] の版が違う。[supported] はこのコンピューターが出しているもの（ホストの持つ文字列） */
     fun unsupportedVersion(name: String, supported: String): String = "unsupported version ${printable(name)} (this computer has $supported)"
 
-    /** コンソールに書く 1 行（改行なし） */
+    /** 実行ファイルが [limitBytes] バイトを超える */
+    fun tooLarge(limitBytes: Int): String = "the file is too large (limit $limitBytes bytes)"
+
+    /** ゲストの `spawn` の失敗でコンソールに書く 1 行（改行なし） */
     fun consoleLine(path: String, reason: String?): String =
-        "kibi: cannot run ${printable(path, MAX_PATH_CHARS)}: ${printable(reason ?: DEFAULT, MAX_REASON_CHARS)}"
+        "kibi: cannot run ${printable(path, MAX_PATH_CHARS)}: ${printable(reason ?: NOT_RUNNABLE, MAX_REASON_CHARS)}"
+
+    /** init を動かせないとき、`kibi: cannot start …` の次の行に書く理由（改行なし。#1387） */
+    fun bootLine(reason: String): String = "kibi: ${printable(reason, MAX_REASON_CHARS)}"
 
     /**
      * 信用できない [text] を画面に出せる形にする: 端末の制御文字・表示の向きを変える書式の文字・行の区切り・対になっていないサロゲートを消し、

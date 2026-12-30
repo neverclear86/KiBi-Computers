@@ -102,7 +102,7 @@ internal enum class Errno(val code: Int) {
 internal class FsException(
     val errno: Errno,
     message: String? = null,
-    /** 画面に出す短い英語の理由（実行ファイルを動かせない `NOEXEC` で、作り手が直せるものだけ。#1333）。[message] は内部の診断の文 */
+    /** 画面に出す短い英語の理由（実行ファイルを動かせない `NOEXEC`・`FBIG` で、作り手が直せるものだけ。#1333・#1387）。[message] は内部の診断の文 */
     val userReason: String? = null,
 ) : Exception(message ?: errno.name) {
     init {
