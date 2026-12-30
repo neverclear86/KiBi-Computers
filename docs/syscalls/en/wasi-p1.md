@@ -128,6 +128,7 @@ An executable that is not a regular file returns `ACCES`; one that is too large 
 ## Paths
 
 - A path is UTF-8 given as `(ptr, len)` (no NUL terminator). Broken UTF-8 returns `ILSEQ`; a path that is too long (provisional: 4096 bytes) returns `NAMETOOLONG` without reading the memory
+- A path inside a computer disk can be at most 128 levels deep, counted from the mount point. A deeper path returns `NAMETOOLONG` (this does not apply to `/tmp` or the bundled image, and operations on an fd that is already open are not refused)
 - Only paths under the base fd can be reached. **Absolute paths and `..` that leaves the base return `NOTCAPABLE`**
 - If the base fd is not open, `BADF`; if it is not a directory, `NOTDIR`
 - There are no links. The `SYMLINK_FOLLOW` bit of `lookupflags` is accepted and ignored; unknown bits return `INVAL`

@@ -68,7 +68,6 @@ import pro.ikili.kibicomputers.core.runtime.component.canon.CanonValue
 import pro.ikili.kibicomputers.core.runtime.component.link.ComponentCall
 import pro.ikili.kibicomputers.core.runtime.component.link.HostInterface
 import pro.ikili.kibicomputers.core.runtime.component.link.ResourceTable
-import pro.ikili.kibicomputers.core.testing.KnownDifferences
 import pro.ikili.kibicomputers.core.wasi.kibi.KibiProcess
 import pro.ikili.kibicomputers.core.wasi.p1.P1
 import pro.ikili.kibicomputers.core.wasi.p1.P1Canonical
@@ -734,28 +733,6 @@ class HostFunctionWorkTest {
 
     // ---- 検査 ----
 
-    /** まだ直していない、見合わない関数 */
-    private val known = KnownDifferences {
-        val fs = "wasi:filesystem/types#[method]"
-        differAt(
-            "ディレクトリの全項目を、読んだ数で払わずに列挙する",
-            1280,
-            listOf("fd_readdir", "${fs}directory-entry-stream.read-directory-entry").associateWith { "確保" },
-        )
-        differAt(
-            "パスを、段の数で払わずに解く",
-            1280,
-            listOf(
-                "path_create_directory", "path_filestat_get", "path_filestat_set_times", "path_open", "path_readlink", "path_remove_directory",
-                "path_rename", "path_unlink_file", "${fs}descriptor.create-directory-at", "${fs}descriptor.remove-directory-at",
-                "${fs}descriptor.unlink-file-at", "${fs}descriptor.readlink-at", "${fs}descriptor.stat-at", "${fs}descriptor.metadata-hash-at",
-                "${fs}descriptor.set-times-at", "${fs}descriptor.open-at", "${fs}descriptor.rename-at",
-                "${WasiP1Kibi.FS_MOUNTS}.unmount", "kibi:fs/mounts#unmount",
-                "${WasiP1Kibi.PROCESS}.set-cwd", "kibi:process/process#set-cwd",
-            ).associateWith { "確保" },
-        )
-    }
-
     @Test
     fun `どのホスト関数も、最大の引数で呼んだときの確保と触った項目が、払った燃料に見合う`() = timeout(Duration.ofMinutes(8)) {
         // 例のない関数・関数のない例
@@ -784,7 +761,7 @@ class HostFunctionWorkTest {
             // 自分の台を止める関数は、止められた呼び出しなので払わない（ProcessRunner.payHostWork）
             if ("computer/power" !in name) assertTrue(w.fuel >= HostFuel.CALL, "$name が基本料金を払っていない: $w")
         }
-        known.assertMatches(works.mapNotNull { (name, w) -> violation(w)?.let { name to it } }.toMap())
+        assertEquals(emptyMap<String, String>(), works.mapNotNull { (name, w) -> violation(w)?.let { name to it } }.toMap(), "燃料に見合わない関数")
     }
 
     @Test

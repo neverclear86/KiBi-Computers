@@ -195,6 +195,7 @@ internal object P2 {
             val e = table[rep] as? P2Entry ?: trap("ホストの resource $rep がない")
             if (e.children > 0) trap("${e.label} に子の pollable が残っている")
             table.remove(rep)
+            if (ctx.directoryReadAhead?.owner === e) ctx.directoryReadAhead = null
             if (e is PollableEntry && e.parent != 0) (table[e.parent] as? P2Entry)?.let { it.children-- }
             val id = e.objectId
             val obj = if (id != 0) ctx.kernel.objects[id] else null

@@ -323,7 +323,7 @@ class WasiP1HostCostTest {
         val bytes = HostFuel.bytes(17) + HostFuel.bytes(16)
         // ないパス: (path, args, env なし, cwd なし, fds なし, group は inherit, 結果)
         val spawned = paid(SPAWN, EVENTS.toLong(), 5, IOVS.toLong(), 2, 0, 0, 0, 0, 0, 0, IOVS.toLong(), 0, 0, 0, RESULT.toLong())
-        assertEquals(HostFuel.CALL + HostFuel.bytes(5) + elements + bytes, spawned)
+        assertEquals(HostFuel.CALL + HostFuel.bytes(5) + elements + bytes + 2 * HostFuel.PATH_SEGMENT, spawned)
         assertEquals(1, mem.readU8(RESULT), "err でない")
         // 値は text 17 バイトと bytes 16 バイト。ハンドルは不正
         for ((i, len) in listOf(17, 16).withIndex()) {
@@ -340,10 +340,12 @@ class WasiP1HostCostTest {
     // ---- ほか ----
 
     @Test
-    fun `fd_readdirは1回の上限がなく、書き出した量を払う`() = guest {
+    fun `fd_readdirは1回の上限がなく、列挙した項目と書き出した量を払う`() = guest {
+        // 中身は a と dev。書き出さなくても（長さ 0）、列挙した分は払う（#1280）
+        val listed = 2 * HostFuel.DIRECTORY_ENTRY
         for (len in listOf(0L, 10L, 100_000L)) {
             val paid = call("fd_readdir", 3, BUF.toLong(), len, 0, RESULT.toLong())
-            assertEquals(Paid(0, HostFuel.CALL + HostFuel.bytes(mem.readI32(RESULT).toLong())), paid, "$len")
+            assertEquals(Paid(0, HostFuel.CALL + listed + HostFuel.bytes(mem.readI32(RESULT).toLong())), paid, "$len")
         }
     }
 

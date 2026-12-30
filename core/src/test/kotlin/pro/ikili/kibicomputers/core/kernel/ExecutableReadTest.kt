@@ -75,8 +75,12 @@ class ExecutableReadTest {
         assertEquals(Errno.FBIG, assertThrows<FsException> { exec(content(10), Long.MAX_VALUE) }.errno)
     }
 
-    /** 読み取りとハッシュの燃料: 頭（シバンの行の上限）と、残り */
-    private fun readFuel(size: Int): Long = HostFuel.bytes(Shebang.MAX_LINE_BYTES.toLong()) + HostFuel.bytes(maxOf(0L, size.toLong() - Shebang.MAX_LINE_BYTES))
+    /** `/名前` を解く分（基点の根と文字列の 2 段。#1280） */
+    private val pathFuel = 2 * HostFuel.PATH_SEGMENT
+
+    /** 根にある実行ファイルを 1 つ読む燃料: パスを解く分と、読み取りとハッシュの分（頭（シバンの行の上限）と、残り） */
+    private fun readFuel(size: Int): Long =
+        pathFuel + HostFuel.bytes(Shebang.MAX_LINE_BYTES.toLong()) + HostFuel.bytes(maxOf(0L, size.toLong() - Shebang.MAX_LINE_BYTES))
 
     @Test
     fun `execの燃料は大きさに比例し、共有の読み込みに当たっても、断られても払う（#1268）`() = timeout(limit) {
@@ -108,7 +112,7 @@ class ExecutableReadTest {
             assertEquals(readFuel(1_000), fuel("/bad"), "WASM として読めない")
             assertEquals(2 * readFuel(0) + readFuel(5_000), fuel("/s2"), "シバンの段ごとに頭の分")
             assertEquals(readFuel(0), fuel("/huge"), "大きすぎて断るなら頭の分だけ")
-            assertEquals(0, fuel("/none"), "ないファイル")
+            assertEquals(pathFuel, fuel("/none"), "ないファイルは、パスを解く分だけ")
             m.stop()
             m.awaitTerminationOrFail()
         }

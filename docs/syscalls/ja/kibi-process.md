@@ -220,6 +220,7 @@ interface process {
 | 読み込み中・待ちの実行ファイルの合計の大きさが、このマシン・同じ持ち主・サーバー全体のどれかの上限（仮の値）を超える | `again` |
 | このマシンで動いているプログラムのファイルの大きさの合計（同じ中身は 1 回だけ数えます。標準 OS のものは数えません）が、上限（32 MiB。仮の値）を超える | `again` |
 | `cwd` がない・ディレクトリでない | `no-entry`・`not-directory` |
+| `path`・`cwd` が、ディスクの中の 128 段より深いところ（`set-cwd` も同じ） | `name-too-long` |
 | 実行ファイルを読み込むあいだに、親の作業ディレクトリが変わった（`cwd` か `fds` の preopen を指定したとき） | `again` |
 | `fds` の `fd` が 256 以上（0〜2 と 3〜255 だけ書けます）、`parent` が開いていない | `bad-descriptor` |
 | `new-foreground` の fd が開いていない、TTY でない（読み込みの後に確かめます） | `bad-descriptor`・`no-tty` |

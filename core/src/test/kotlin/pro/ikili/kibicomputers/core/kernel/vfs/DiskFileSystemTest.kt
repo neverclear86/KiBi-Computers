@@ -1326,4 +1326,174 @@ class DiskFileSystemTest {
         assertEquals(0, fs.usedBytes)
         assertEquals(0, fs.usedEntries)
     }
+
+    // ---- 近道と、数えた量（#1280） ----
+
+    /** [block] が増やした、ホスト呼び出し・見た名前・段の数 */
+    private fun DiskFileSystem.counted(block: () -> Unit): Triple<Long, Long, Long> {
+        val (c, n, s) = Triple(ioCount.calls, ioCount.names, ioCount.segments)
+        block()
+        return Triple(ioCount.calls - c, ioCount.names - n, ioCount.segments - s)
+    }
+
+    @Test
+    fun `2回目のstatのホスト呼び出しは、項目の数によらず、一覧しない`() {
+        for (n in listOf(10, 1_000)) {
+            val d = Files.createDirectories(dir.resolve("n$n/d"))
+            for (i in 1..n) Files.createFile(d.resolve("f$i"))
+            val fs = disk("n$n")
+            // 根の属性・根の一覧・/d の属性・/d の一覧・/d/f1 の属性
+            assertEquals(Triple(5L, 1L + n, 4L), fs.counted { fs.stat(p("/d/f1")) }, "$n 項目の 1 回目")
+            assertEquals(Triple(3L, 0L, 3L), fs.counted { fs.stat(p("/D/F1")) }, "$n 項目の 2 回目")
+            assertEquals(Triple(3L, n.toLong(), 2L), fs.counted { errno(Errno.NOENT) { fs.stat(p("/d/none")) } }, "$n 項目の、ないパス")
+            // 一覧で見た名前も、次からは一覧しない
+            val node = fs.stat(p("/d")).node
+            assertEquals(Triple(2L, n.toLong(), 2L), fs.counted { fs.readDirectory(node) }, "$n 項目の一覧")
+            assertEquals(Triple(3L, 0L, 3L), fs.counted { fs.stat(p("/d/f2")) })
+        }
+    }
+
+    @Test
+    fun `後片付けはホスト呼び出しに数えない`() {
+        val fs = disk()
+        val node = fs.writeAll("/f", "x")
+        fs.retain(node, writable = true)
+        assertEquals(Triple(0L, 0L, 0L), fs.counted { fs.release(node) })
+        fs.retain(node, writable = true)
+        assertEquals(Triple(0L, 0L, 0L), fs.counted { fs.retire() })
+    }
+
+    @Test
+    fun `一度見た名前を外で消す・作り直す・種類を変えると、すぐ見える`() {
+        val fs = disk()
+        val file = dir.resolve("disk/f")
+        val node = fs.writeAll("/f", "one")
+        Files.delete(file)
+        errno(Errno.NOENT) { fs.stat(p("/f")) }
+        Files.writeString(file, "again")
+        assertEquals("again", fs.readAll(fs.stat(p("/f")).node))
+        // ファイル → ディレクトリ
+        Files.delete(file)
+        Files.createDirectory(file)
+        Files.writeString(file.resolve("x"), "x")
+        val replaced = fs.stat(p("/f"))
+        assertEquals(FileType.DIRECTORY, replaced.type)
+        assertTrue(replaced.node != node)
+        errno(Errno.STALE) { fs.statNode(node) }
+        assertEquals("x", fs.readAll(fs.stat(p("/f/x")).node))
+        // ディレクトリ → ファイル
+        Files.delete(file.resolve("x"))
+        Files.delete(file)
+        Files.writeString(file, "file")
+        errno(Errno.NOTDIR) { fs.stat(p("/f/x")) }
+        assertEquals("file", fs.readAll(fs.stat(p("/f")).node))
+    }
+
+    /** 大文字小文字だけの名前の変更を、外で行う（一時的な名前を通す） */
+    private fun renameOutside(from: String, to: String) {
+        val temp = dir.resolve("disk/temp")
+        Files.move(dir.resolve("disk/$from"), temp)
+        Files.move(temp, dir.resolve("disk/$to"))
+    }
+
+    @Test
+    fun `一度見た名前の大文字小文字を外で変えても引け、名前の変更は今のホストの名前で決める`() {
+        val fs = disk()
+        val node = fs.writeAll("/a", "x")
+        renameOutside("a", "A")
+        assertEquals(node, fs.stat(p("/a")).node)
+        assertEquals("x", fs.readAll(node))
+        assertEquals(listOf("A"), fs.readDirectory(DiskFileSystem.ROOT_NODE).map { it.name })
+        // 表は A、ホストは a: A への変更を「何もしない」と誤らない
+        renameOutside("A", "a")
+        fs.rename(p("/a"), p("/A"))
+        assertEquals(listOf("A"), hostNames())
+        assertEquals(node, fs.stat(p("/a")).node)
+    }
+
+    @Test
+    fun `一度見たディレクトリをジャンクションに置き換えると、見えなくなる`() {
+        val outside = Files.createDirectories(dir.resolve("outside"))
+        Files.writeString(outside.resolve("x"), "secret")
+        val fs = disk()
+        fs.createDirectory(p("/d"))
+        fs.writeAll("/d/x", "mine")
+        fs.stat(p("/d/x"))
+        Files.delete(dir.resolve("disk/d/x"))
+        Files.delete(dir.resolve("disk/d"))
+        junction(dir.resolve("disk/d"), outside)
+        errno(Errno.NOENT) { fs.stat(p("/d")) }
+        errno(Errno.NOENT) { fs.stat(p("/d/x")) }
+    }
+
+    @Test
+    fun `一度見たファイルをシンボリックリンクに置き換えると、見えなくなる`() {
+        val outside = Files.writeString(dir.resolve("outside"), "secret")
+        val fs = disk()
+        fs.writeAll("/f", "mine")
+        Files.delete(dir.resolve("disk/f"))
+        assumeTrue(runCatching { Files.createSymbolicLink(dir.resolve("disk/f"), outside) }.isSuccess, "シンボリックリンクを作れるホストだけ")
+        errno(Errno.NOENT) { fs.stat(p("/f")) }
+    }
+
+    @Test
+    fun `一度見た後に大文字小文字違いが外から足されたら、次の一覧からそちらを選ぶ`() {
+        val fs = disk()
+        fs.writeAll("/a", "lower")
+        assumeTrue(
+            runCatching { Files.writeString(dir.resolve("disk/A"), "upper") }.isSuccess && hostNames().size == 2,
+            "大文字小文字を区別するホストだけ",
+        )
+        assertEquals("lower", fs.readAll(fs.stat(p("/a")).node))
+        assertEquals(listOf("A"), fs.readDirectory(DiskFileSystem.ROOT_NODE).map { it.name })
+        assertEquals("upper", fs.readAll(fs.stat(p("/a")).node))
+    }
+
+    @Test
+    fun `読めないディレクトリの一覧と、その中の初めて見る名前はACCES`() {
+        val fs = disk()
+        fs.createDirectory(p("/d"))
+        val host = dir.resolve("disk/d")
+        val node = fs.stat(p("/d")).node
+        assumeTrue(runCatching { Files.setPosixFilePermissions(host, emptySet()) }.isSuccess, "POSIX の権限があるホストだけ")
+        try {
+            assumeTrue(runCatching { Files.newDirectoryStream(host).close() }.isFailure, "root では読める")
+            errno(Errno.ACCES) { fs.readDirectory(node) }
+            errno(Errno.ACCES) { fs.stat(p("/d/x")) }
+        } finally {
+            Files.setPosixFilePermissions(host, java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))
+        }
+    }
+
+    @Test
+    fun `パスは128段まで通り、129段はどの操作でもホストに触らずにNAMETOOLONG`() {
+        val deepest = "/d".repeat(DiskFileSystem.MAX_DEPTH)
+        Files.createDirectories(dir.resolve("disk/" + deepest.substring(1)))
+        val fs = disk()
+        fs.writeAll("/f", "x")
+        val bottom = fs.stat(p(deepest))
+        assertEquals(FileType.DIRECTORY, bottom.type)
+        fs.removeDirectory(p(deepest))
+        fs.createDirectory(p(deepest))
+        val over = p("$deepest/x")
+        val ops = listOf<() -> Unit>(
+            { fs.stat(over) }, { fs.createFile(over) }, { fs.createDirectory(over) }, { fs.removeFile(over) }, { fs.removeDirectory(over) },
+            { fs.rename(p("/f"), over) }, { fs.rename(over, p("/g")) },
+        )
+        for ((i, op) in ops.withIndex()) assertEquals(Triple(0L, 0L, 0L), fs.counted { errno(Errno.NAMETOOLONG, op) }, "$i 番目")
+    }
+
+    @Test
+    fun `名前の変更で128段を超えたものは、パスで引けないが、開いたものは使え、浅く戻せば引ける`() {
+        val fs = disk()
+        Files.createDirectories(dir.resolve("disk/top" + "/d".repeat(DiskFileSystem.MAX_DEPTH - 2)))
+        val inner = "/d".repeat(DiskFileSystem.MAX_DEPTH - 2) + "/f"
+        val node = fs.writeAll("/top$inner", "deep")
+        fs.createDirectory(p("/a"))
+        fs.rename(p("/top"), p("/a/top"))
+        errno(Errno.NAMETOOLONG) { fs.stat(p("/a/top$inner")) }
+        assertEquals("deep", fs.readAll(node))
+        fs.rename(p("/a/top"), p("/top"))
+        assertEquals(node, fs.stat(p("/top$inner")).node)
+    }
 }

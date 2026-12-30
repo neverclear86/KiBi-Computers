@@ -6,7 +6,9 @@ import pro.ikili.kibicomputers.core.kernel.fd.descriptorFileType
 import pro.ikili.kibicomputers.core.kernel.obj.HandleEntry
 import pro.ikili.kibicomputers.core.kernel.obj.HandleRights
 import pro.ikili.kibicomputers.core.kernel.obj.KernelObject
+import pro.ikili.kibicomputers.core.kernel.process.DirectoryReadAhead
 import pro.ikili.kibicomputers.core.kernel.process.ProcessContext
+import pro.ikili.kibicomputers.core.kernel.vfs.DirEntry
 import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.vfs.FileStat
 import pro.ikili.kibicomputers.core.kernel.vfs.FileType
@@ -35,8 +37,8 @@ import pro.ikili.kibicomputers.core.wasi.p2.P2.body
  * - ディレクトリの中身を変える関数（`create-directory-at`・`remove-directory-at`・`rename-at`・`unlink-file-at`・`set-times-at`、
  *   `open-at` の作る・切り詰める・書く）は、基点の descriptor が `mutate-directory` を持つときだけ（なければ `read-only`）。
  *   `open-at` で開いたディレクトリは、基点の `mutate-directory` を引き継ぐ（wasmtime と同じ。持たない基点で求めたら `read-only`）
- * - `read-directory` の stream は、ディレクトリの参照と最後に返した名前だけを持ち、`read-directory-entry` のたびに読み直す
- *   （p1 の `fd_readdir` と同じ。ゲストが大きなディレクトリで stream を多く持っても、ホストのヒープに中身の写しを留めない）
+ * - `read-directory` の stream は、ディレクトリの参照と最後に返した名前だけを持つ。`read-directory-entry` は、続きの
+ *   256 件までを先読みする（[DirectoryReadAhead]。プロセスに 1 つだけなので、stream を多く持っても中身の写しは増えない。#1280）
  * - 開くのは `FdTable.openObject` を通す（`/dev/tty`・`/dev/device/<address>` の差し替えは p1 と同じ口。ADR 0054）
  * - シンボリックリンク・ハードリンクはない（ADR 0051）: `symlink-at`・`link-at` は `unsupported`、`readlink-at` は `invalid`。
  *   `path-flags` の `symlink-follow` は受けて無視する
@@ -63,9 +65,6 @@ internal object WasiP2Fs {
     private const val FLAG_MUTATE = 32
 
     private const val NANOS_PER_SECOND = 1_000_000_000L
-
-    /** `read-directory-entry` が読み直したときの、燃料 1 あたりの項目数（仮の値。確定は #251。呼び出しごとに 1 は別に足す） */
-    private const val DIRECTORY_ENTRIES_PER_FUEL = 64
 
     fun functions(t: WasiP2Types): Map<String, Map<String, P2Function>> {
         val w = t[TYPES]
@@ -179,7 +178,7 @@ internal object WasiP2Fs {
                 CanonValue.I64(ctx.vfs.pwrite(f, offset, data, 0, len).toLong())
             },
             "[method]descriptor.read-directory" to fs(HostCost.CALL) { ctx, a ->
-                // 中身は持たない（ストリームは開いたディレクトリの参照だけ持ち、読むたびに読み直す）
+                // 中身は持たない（ストリームは開いたディレクトリの参照だけ持つ）
                 ctx.withKernelLock {
                     val (entry, obj) = targetLocked(ctx, a[0])
                     FdTarget.directory(obj)
@@ -274,18 +273,10 @@ internal object WasiP2Fs {
             "[method]descriptor.metadata-hash" to fs(HostCost.CALL) { ctx, a -> hash(descriptorStat(ctx, a[0])) },
             "[method]descriptor.metadata-hash-at" to fs(HostCost.CALL) { ctx, a -> hash(statAt(ctx, a[0], a[2])) },
             "[method]directory-entry-stream.read-directory-entry" to fs(HostCost.CALL) { ctx, a ->
-                val (dir, last) = ctx.withKernelLock {
-                    val s = P2.entryLocked<DirectoryStreamEntry>(ctx, a[0])
-                    (ctx.kernel.objects[s.objectId] as? OpenFile ?: fsError(Errno.BADF)) to s.last
-                }
-                // 読み直して、最後に返した名前より後の最初の 1 つを返す（VFS の I/O はロックの外。並びは名前の順）
-                val entries = ctx.vfs.readDirectory(dir)
-                ctx.hostWork.add(1L + entries.size / DIRECTORY_ENTRIES_PER_FUEL)
-                val next = entries.firstOrNull { last == null || it.name > last }
+                val next = nextEntry(ctx, a[0])
                 if (next == null) {
                     CanonValue.NONE
                 } else {
-                    ctx.withKernelLock { P2.entryLocked<DirectoryStreamEntry>(ctx, a[0]).last = next.name }
                     CanonValue.some(dirEntry.value("type" to typeOf(next.type), "name" to CanonValue.str(next.name)))
                 }
             },
@@ -296,6 +287,38 @@ internal object WasiP2Fs {
         )
         val preopens = mapOf("get-directories" to body(HostCost.CALL) { ctx, _ -> CanonValue.Items(preopens(ctx)) })
         return mapOf(TYPES to types, PREOPENS to preopens)
+    }
+
+    /**
+     * stream [self] の次の項目（最後に返した名前より後の最初の 1 つ。並びは名前の順）。なければ `null`。
+     * この stream の先読みがないか、返し終えて続きがあれば、ディレクトリを読み直して先読みを作る（VFS の I/O はロックの外）。
+     * 読み直すたびに全項目の分を払う。終わりまで返したら先読みを捨てる（次の呼び出しは読み直すので、後から足されたものが見える）
+     */
+    private fun nextEntry(ctx: ProcessContext, self: CanonValue): DirEntry? {
+        val (stream, dir) = ctx.withKernelLock {
+            val s = P2.entryLocked<DirectoryStreamEntry>(ctx, self)
+            s to (ctx.kernel.objects[s.objectId] as? OpenFile ?: fsError(Errno.BADF))
+        }
+        val held = ctx.directoryReadAhead?.takeIf { it.owner === stream && (it.hasNext || it.end) }
+        val ahead = held ?: readAhead(ctx, stream, dir).also { ctx.directoryReadAhead = it }
+        val next = ahead.poll()
+        if (next == null) {
+            ctx.directoryReadAhead = null
+        } else {
+            // 保存の写しと重ならないよう、ロックの中で進める（先読みは保存しないので、戻した後はここから読み直す）
+            ctx.withKernelLock { stream.last = next.name }
+        }
+        return next
+    }
+
+    private fun readAhead(ctx: ProcessContext, stream: DirectoryStreamEntry, dir: OpenFile): DirectoryReadAhead {
+        val all = ctx.vfs.readDirectory(dir)
+        ctx.hostWork.add(all.size * HostFuel.DIRECTORY_ENTRY)
+        val last = stream.last
+        val from = if (last == null) 0 else all.indexOfFirst { it.name > last }.let { if (it < 0) all.size else it }
+        val to = minOf(all.size, from + DirectoryReadAhead.LIMIT)
+        // 写しにする（subList のままだと、全項目がヒープに留まる）
+        return DirectoryReadAhead(stream, all.subList(from, to).toList(), end = to == all.size)
     }
 
     /**
@@ -354,7 +377,8 @@ internal object WasiP2Fs {
     }
 
     /** 基点 [self] から [text]（[pathText]）を辿る（基点の解決はカーネルロックの中。辿り方は p1 と共有の [PathTarget.resolve]。#1216） */
-    private fun resolve(ctx: ProcessContext, self: CanonValue, text: String): PathTarget = PathTarget.resolve(directory(ctx, self).path, text)
+    private fun resolve(ctx: ProcessContext, self: CanonValue, text: String): PathTarget = 
+        PathTarget.resolve(directory(ctx, self).path, text, ctx.hostWork)
 
     /** 基点 [self] から [path] を辿った先の stat。末尾の `/` があり、ディレクトリでなければ `not-directory` */
     private fun statAt(ctx: ProcessContext, self: CanonValue, path: CanonValue): FileStat {

@@ -67,7 +67,7 @@ interface mounts {
 | `point` of `unmount` is not a mount point | `invalid` |
 | A string outside the linear memory | `fault` |
 | `source` over 4096 bytes or not UTF-8 | `invalid` |
-| `point` too long (4096 bytes) | `name-too-long` |
+| `point` too long (4096 bytes), or `point` of `mount` more than 128 levels deep inside another disk | `name-too-long` |
 
 ## p1 imports
 
