@@ -287,6 +287,9 @@ internal class ProcessRuntime(
     /** ホスト関数の途中で足した、まだ払っていない燃料（#1268。払うのは `ProcessRunner.payingHostWork`）。プロセスのスレッドだけが読み書きする */
     val hostWork: HostWork = HostWork()
 
+    /** p2 のディレクトリの一覧の先読み（[ProcessContext.directoryReadAhead]）。終わったら捨てる。ほかはプロセスのスレッドだけが読み書きする */
+    var directoryReadAhead: DirectoryReadAhead? = null
+
     /** 燃料待ちの条件変数（カーネルロックの） */
     val fuelCondition: Condition = machine.lock.newCondition()
 

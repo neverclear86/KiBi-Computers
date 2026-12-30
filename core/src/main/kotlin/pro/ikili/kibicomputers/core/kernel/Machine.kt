@@ -81,12 +81,14 @@ import pro.ikili.kibicomputers.core.kernel.vfs.FileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.FileType
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.kernel.vfs.HostFileBudget
+import pro.ikili.kibicomputers.core.kernel.vfs.HostIoPayer
 import pro.ikili.kibicomputers.core.kernel.vfs.MountEntry
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenFile
 import pro.ikili.kibicomputers.core.kernel.vfs.OpenOptions
 import pro.ikili.kibicomputers.core.kernel.vfs.TmpFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.Vfs
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
+import pro.ikili.kibicomputers.core.kernel.vfs.addPath
 import pro.ikili.kibicomputers.core.kernel.vfs.fsError
 import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
@@ -2478,6 +2480,7 @@ public class Machine private constructor(
         var target = text
         var argv = args
         repeat(Shebang.MAX_DEPTH + 1) {
+            work?.addPath(base, target)
             val path = VfsPath.resolve(base, target)
             when (val content = readExecutable(path, VfsPath.hasTrailingSlash(target), work)) {
                 is ExecutableContent.Binary -> return Executable(path, content.bytes, argv)
@@ -2520,14 +2523,20 @@ public class Machine private constructor(
         if (options.cwd == null && directories.isEmpty()) return null
         check(!lock.isHeldByCurrentThread) { "作業ディレクトリ・preopen を指定する spawn は、カーネルロックを持たずに呼ぶ" }
         val base = lock.withLockValue { parentLocked(parentPid)?.cwd ?: VfsPath.ROOT }
+        // 段の分は、呼んだスレッドのプロセスが払う（#1280。起動用のスレッドなら誰も払わない）
+        val work = HostIoPayer.work
         val cwd = options.cwd?.let { text ->
+            work?.addPath(base, text)
             val path = VfsPath.resolve(base, text)
             if (vfs.stat(path).type != FileType.DIRECTORY) fsError(Errno.NOTDIR, "$path はディレクトリではない")
             path
         } ?: base
         // OpenFile はファイルシステムを参照せず、ディレクトリは開いたことを知らせないので、表に足す前に捨てても何も漏れない
         val opened = LinkedHashMap<Int, OpenFile>()
-        for ((fd, d) in directories) opened[fd] = vfs.open(VfsPath.resolve(base, d.path), OpenOptions(read = true, directory = true))
+        for ((fd, d) in directories) {
+            work?.addPath(base, d.path)
+            opened[fd] = vfs.open(VfsPath.resolve(base, d.path), OpenOptions(read = true, directory = true))
+        }
         return SpawnPaths(base, cwd, opened)
     }
 

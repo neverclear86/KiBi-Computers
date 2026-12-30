@@ -286,6 +286,8 @@ internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wai
             val parentNode = if (parent == null) {
                 f.node
             } else {
+                // `..` の node のために、親のパスを根から辿る
+                ctx.hostWork.add(parent.depth * HostFuel.PATH_SEGMENT)
                 try {
                     ctx.vfs.stat(parent).node
                 } catch (_: FsException) {
@@ -295,7 +297,10 @@ internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wai
             val list = ArrayList<Dirent>()
             list += Dirent(".", P1.FILETYPE_DIRECTORY, f.node)
             list += Dirent("..", P1.FILETYPE_DIRECTORY, parentNode)
-            for (e in ctx.vfs.readDirectory(f)) list += Dirent(e.name, P1.fileType(e.type), e.node)
+            val children = ctx.vfs.readDirectory(f)
+            // 呼ぶたびに全項目を列挙するので、[buf] に入らなくても全部の分を払う
+            ctx.hostWork.add(children.size * HostFuel.DIRECTORY_ENTRY)
+            for (e in children) list += Dirent(e.name, P1.fileType(e.type), e.node)
             list
         }
         val out = java.io.ByteArrayOutputStream()
@@ -314,7 +319,7 @@ internal class WasiP1Fd(private val ctx: ProcessContext, private val wait: P1Wai
             }
         }
         val used = minOf(out.size().toLong(), cap).toInt()
-        // 1 回の上限はない（部分で返すと、呼び手は一覧の終わりと読む）。列挙そのものの費用は #1280
+        // 1 回の上限はない（部分で返すと、呼び手は一覧の終わりと読む）
         ctx.hostWork.add(HostFuel.bytes(used))
         val bytes = out.toByteArray()
         memory.write(bufPtr, bytes, 0, used)

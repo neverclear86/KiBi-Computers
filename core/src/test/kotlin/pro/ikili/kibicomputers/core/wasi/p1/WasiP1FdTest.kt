@@ -355,7 +355,9 @@ class WasiP1FdTest {
                         val memFile = cost(name, 5)
                         assertTrue(memFile >= HostFuel.CALL && memFile < WasiP1Fd.SYNC_FUEL, "$name の /mem のファイル: $memFile")
                         assertEquals(memFile, cost(name, 4), "$name のディスクのディレクトリは、ホストに書き出さない")
-                        assertEquals(memFile + WasiP1Fd.SYNC_FUEL, cost(name, 3), "$name のディスクのファイル")
+                        // 開いたままのファイルが、まだパスの先にあるかを確かめる 1 回（/data/a.txt の 2 段。#1280）
+                        val refresh = HostFuel.HOST_PATH_CALL + 2 * HostFuel.HOST_PATH_SEGMENT
+                        assertEquals(memFile + refresh + WasiP1Fd.SYNC_FUEL, cost(name, 3), "$name のディスクのファイル")
                     }
                 }
                 disk.retire()

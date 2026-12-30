@@ -78,8 +78,8 @@ internal class DescriptorEntry(val handle: HandleEntry, val flags: Int) : P2Entr
 
 /**
  * `directory-entry-stream`。`read-directory` で開いたディレクトリ（[objectId]）の参照を自分で持ち、中身の写しは持たない。
- * `read-directory-entry` のたびに VFS から読み直し、[last]（最後に返した名前。名前の順）より後の最初の 1 つを返す
- * （p1 の `fd_readdir` と同じく読み直す。ディレクトリが大きくても、ホストのヒープに留まるのはこの小さな値だけ。ADR 0267）
+ * [last]（最後に返した名前。名前の順）より後の最初の 1 つを返す。続きの先読みは、stream でなくプロセスが 1 つだけ持つ
+ * （[pro.ikili.kibicomputers.core.kernel.process.DirectoryReadAhead]。stream をいくつ持っても、stream ごとに留まるのはこの小さな値だけ）
  */
 internal class DirectoryStreamEntry(override val objectId: Int) : P2Entry() {
     /** 最後に返した名前（まだ返していなければ `null`） */

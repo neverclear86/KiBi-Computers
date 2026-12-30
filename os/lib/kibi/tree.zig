@@ -10,8 +10,8 @@ pub const Error = @import("errno.zig").Error;
 
 /// 木の深さの上限
 pub const MAX_DEPTH = 32;
-/// 深さごとのディレクトリの読み込みの領域
-const DIR_BUF = 1024;
+/// 深さごとのディレクトリの読み込みの領域。`fd_readdir` は呼ぶたびに全項目の分の燃料を払うので、`ls` と同じ大きさにして回数を減らす（#1280）
+const DIR_BUF = 4096;
 
 var dir_bufs: [MAX_DEPTH][DIR_BUF]u8 = undefined;
 var copy_buf: [8192]u8 = undefined;
@@ -38,7 +38,7 @@ pub fn remove(path: []const u8) bool {
     return removeDir(0);
 }
 
-/// [path_a] のディレクトリを中身ごと消す。読みながら消すと読む位置がずれるので、1 つ消すたびに頭から読み直す
+/// [path_a] のディレクトリを中身ごと消す。読みながら消すと読む位置がずれるので、一度に読めた分を消してから、頭から読み直す
 fn removeDir(depth: usize) bool {
     if (depth >= MAX_DEPTH) {
         cli.warnErr(path_a.slice(), error.LOOP);
@@ -50,32 +50,30 @@ fn removeDir(depth: usize) bool {
             return false;
         };
         var dir = fs.Dir.init(fd, &dir_bufs[depth]);
-        const first = dir.next() catch |e| {
-            io.close(fd) catch {};
-            cli.warnErr(path_a.slice(), e);
-            return false;
-        };
-        const entry = first orelse {
-            io.close(fd) catch {};
-            break;
-        };
-        const old = path_a.push(entry.name) catch |e| {
-            io.close(fd) catch {};
-            cli.warnErr(path_a.slice(), e);
-            return false;
-        };
+        const first = dir.next();
         io.close(fd) catch {};
-        // 名前は dir_bufs[depth] の中にあり、下の深さは別の領域を使うので、ここまでに写し終えている
-        const ok = if (entry.kind == .directory) removeDir(depth + 1) else blk: {
-            fs.unlink(path_a.slice()) catch |e| {
-                cli.warnErr(path_a.slice(), e);
-                break :blk false;
-            };
-            break :blk true;
+        var batch = first catch |e| {
+            cli.warnErr(path_a.slice(), e);
+            return false;
         };
-        path_a.truncate(old);
-        // 消せなければ、同じ項目を読み続けないようやめる
-        if (!ok) return false;
+        if (batch == null) break;
+        // 名前は dir_bufs[depth] の中にあり、下の深さは別の領域を使う
+        while (batch) |entry| : (batch = dir.nextBuffered()) {
+            const old = path_a.push(entry.name) catch |e| {
+                cli.warnErr(path_a.slice(), e);
+                return false;
+            };
+            const ok = if (entry.kind == .directory) removeDir(depth + 1) else blk: {
+                fs.unlink(path_a.slice()) catch |e| {
+                    cli.warnErr(path_a.slice(), e);
+                    break :blk false;
+                };
+                break :blk true;
+            };
+            path_a.truncate(old);
+            // 消せなければ、同じ項目を読み続けないようやめる
+            if (!ok) return false;
+        }
     }
     fs.rmdir(path_a.slice()) catch |e| {
         cli.warnErr(path_a.slice(), e);

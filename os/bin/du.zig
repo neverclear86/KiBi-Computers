@@ -11,7 +11,7 @@ const SYNOPSIS = "du [-as] [-b|-k] [file...]";
 
 const MAX_DEPTH = kibi.tree.MAX_DEPTH;
 
-var dir_bufs: [MAX_DEPTH][1024]u8 = undefined;
+var dir_bufs: [MAX_DEPTH][4096]u8 = undefined;
 var path: cli.PathBuf = .{};
 var all = false;
 var summary = false;

@@ -40,6 +40,8 @@ import java.util.concurrent.TimeUnit
  *   根（ディスクのディレクトリ自身）だけは対象外で、リンクをたどる（ADR 1199）。
  *   パスは名前を引くときに根から1段ずつ確かめるので、その時点で途中にあるリンクからはディスクの外へ出ない。
  *   一度引いた node の操作は、最後の段だけを確かめる（途中の段を後から外で差し替えた場合は ADR 1199 の対象外）
+ * - パスの深さは [MAX_DEPTH] 段まで（#1280。超えたら `NAMETOOLONG`）。開いた fd の操作（node）と、保存から戻したものは断らない
+ * - ホストに頼んだ仕事を [ioCount] に数え、操作を呼んだスレッドのプロセスが払う（[io]・[HostIoPayer]。#1280）
  * - node は、マウントのたびに 1（根）から、初めて見たときに割り当てる（使い回さない）。名前を変えても変わらない。
  *   外で消されたら `STALE`
  * - 容量: 普通のファイルの大きさの合計＋項目（根を除く）1つあたり [ENTRY_COST] バイト（[DiskQuota]）。マウントのときに木をたどって数え、
@@ -134,6 +136,9 @@ internal class DiskFileSystem private constructor(
     @Volatile
     var beforeHostMove: ((from: Path, to: Path) -> Unit)? = null
 
+    /** ホストに頼んだ仕事の累計（#1280） */
+    val ioCount = HostIoCount()
+
     /** 開いたままのホストのファイルの数（テスト用） */
     val openHandles: Int get() = lease.lock.withLock { handles.size }
 
@@ -172,6 +177,7 @@ internal class DiskFileSystem private constructor(
     // ---- パスの操作 ----
 
     override fun stat(path: VfsPath): FileStat = io {
+        checkDepth(path)
         val r = resolve(path) ?: fsError(Errno.NOENT, "$path はない")
         statOf(r.node, r.attrs)
     }
@@ -190,21 +196,23 @@ internal class DiskFileSystem private constructor(
     }
 
     override fun removeFile(path: VfsPath): Unit = io {
+        checkDepth(path)
         writable()
         val r = resolve(path) ?: fsError(Errno.NOENT, "$path はない")
         if (r.type == FileType.DIRECTORY) fsError(Errno.ISDIR)
         closeHandle(r.node)
-        host { Files.delete(hostPath(r.segments)) }
+        host { Files.delete(counted(r.path)) }
         forget(r.node)
         releaseUsage(r.attrs.size() + ENTRY_COST)
     }
 
     override fun removeDirectory(path: VfsPath): Unit = io {
+        checkDepth(path)
         writable()
         if (path.isRoot) fsError(Errno.BUSY)
         val r = resolve(path) ?: fsError(Errno.NOENT, "$path はない")
         if (r.type != FileType.DIRECTORY) fsError(Errno.NOTDIR)
-        host { Files.delete(hostPath(r.segments)) }
+        host { Files.delete(counted(r.path)) }
         forget(r.node)
         releaseUsage(ENTRY_COST)
     }
@@ -216,6 +224,8 @@ internal class DiskFileSystem private constructor(
      * 戻せずに一時的な名前に残ったときは、表をその名前に合わせて失敗にする）
      */
     override fun rename(from: VfsPath, to: VfsPath, requireDirectory: Boolean): Unit = io {
+        checkDepth(from)
+        checkDepth(to)
         writable()
         if (from.isRoot || to.isRoot) fsError(Errno.BUSY)
         val src = resolve(from) ?: fsError(Errno.NOENT, "$from はない")
@@ -223,14 +233,13 @@ internal class DiskFileSystem private constructor(
         DiskNames.check(to.name)
         val dstParent = resolveDirectory(to.parent!!)
         // 自分の下へ移すかは、解決した結果を大文字小文字をそろえた鍵で比べる（`/d` → `/D/x` も。ホストには触らない）
-        val srcKey = key(src.segments)
-        val dstParentKey = key(dstParent.segments)
-        if (dstParentKey == srcKey || dstParentKey.startsWith("$srcKey/")) fsError(Errno.INVAL, "ディレクトリを自分の下へは移せない")
-        val old = findChild(dstParent, to.name)
+        if (dstParent.key == src.key || dstParent.key.startsWith("${src.key}/")) fsError(Errno.INVAL, "ディレクトリを自分の下へは移せない")
+        // 近道を使わない: 表の名前の大文字小文字が古いと、大文字小文字だけの変更を「何もしない」と誤る
+        val old = listChild(dstParent, to.name)
         val target = dstParent.segments + to.name
         if (old == null) {
             // 置き換えない（こちらの規則では無くても、ホストに見せていないものがあれば EXIST。外のものを消さない）
-            host { moveHost(hostPath(src.segments), hostPath(target)) }
+            host { moveHost(src.path, dstParent.path.resolve(to.name)) }
             relocate(src.segments, target)
             return@io
         }
@@ -247,7 +256,7 @@ internal class DiskFileSystem private constructor(
         if (old.type == FileType.DIRECTORY && hasVisibleChildren(old.segments)) fsError(Errno.NOTEMPTY)
         // 置き換えられる側の開いたままのファイルは閉じる（閉じても、次の操作がその場で開き直すだけ）
         closeHandle(old.node)
-        val leftover = replaceHost(hostPath(src.segments), old.segments, old.type == FileType.DIRECTORY)
+        val leftover = replaceHost(src.path, old.segments, old.type == FileType.DIRECTORY)
         // ここから先は、ホストでは置き換えが済んでいる。forget は relocate より先（鍵が同じなので、後だと移したものを消す）
         forget(old.node)
         if (!leftover) {
@@ -314,9 +323,11 @@ internal class DiskFileSystem private constructor(
         if (info.type != FileType.DIRECTORY) fsError(Errno.NOTDIR)
         val dir = hostPath(info.segments)
         if (attrsOf(dir)?.isDirectory != true) stale(node)
-        listVisible(info.segments).map { (name, attrs) ->
+        val key = key(info.segments)
+        visibleEntries(dir).map { (name, attrs) ->
+            // 使うのは種類だけ。Windows の列挙の大きさ・時刻は、開いたままのファイルで古いことがある
             val type = typeOf(attrs)
-            DirEntry(name, type, nodeFor(info.segments + name, type))
+            DirEntry(name, type, nodeFor(childKey(key, name), info.segments + name, type))
         }
     }
 
@@ -325,7 +336,7 @@ internal class DiskFileSystem private constructor(
         val info = info(node)
         val path = hostPath(info.segments)
         if (attrsOf(path) == null) stale(node)
-        val view = Files.getFileAttributeView(path, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+        val view = Files.getFileAttributeView(counted(path), BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
         host { view.setTimes(modifiedNanos?.let(::fileTime), accessedNanos?.let(::fileTime), null) }
     }
 
@@ -421,8 +432,15 @@ internal class DiskFileSystem private constructor(
 
     // ---- 中身 ----
 
-    /** パスを辿った先 */
-    private class Resolved(val node: Long, val type: FileType, val segments: List<String>, val attrs: BasicFileAttributes)
+    /** パスを辿った先。[path] はホストのパス、[key] はそろえた鍵（[key]。どちらも、辿る間に 1 段ずつ伸ばす） */
+    private class Resolved(
+        val node: Long,
+        val type: FileType,
+        val segments: List<String>,
+        val attrs: BasicFileAttributes,
+        val path: Path,
+        val key: String,
+    )
 
     /**
      * node の表・使用量・開いたままのファイルの数が、ホストと食い違っていないかを確かめる（テスト用。スタックが尽きた後の状態を見る。#858）。
@@ -456,7 +474,10 @@ internal class DiskFileSystem private constructor(
     /** リースの I/O のロック（テスト用。スタック切れでロックが残らないことを、ほかのスレッドから確かめる。#858） */
     internal val ioLockForTest: java.util.concurrent.locks.ReentrantLock get() = lease.lock
 
-    /** このディスクの操作を、リースの I/O のロックの中で行う。古い世代・止められた後は `IO` */
+    /**
+     * このディスクの操作を、リースの I/O のロックの中で行う。古い世代・止められた後は `IO`。
+     * [block] がホストに頼んだ分（[ioCount]）は、失敗しても、このスレッドのプロセスが払う（[HostIoPayer]。#1280）
+     */
     private inline fun <T> io(block: () -> T): T {
         // ホストの I/O と表の付け替えが続く操作なので、ロックを取る前（何も変えていないうちに）スタックを確かめる（#858）。
         // 途中で尽きると、ホストと node の表・使用量・開いたままの枠が食い違う（`DiskFileSystemStackExhaustionTest`）
@@ -464,7 +485,12 @@ internal class DiskFileSystem private constructor(
         lease.lock.lock()
         try {
             if (revoked || lease.generation != generation) fsError(Errno.IO, "ディスクはもう使えない（止められたか、別のカーネルが開いた）")
-            return host(block)
+            val before = ioCount.fuel
+            try {
+                return host(block)
+            } finally {
+                HostIoPayer.work?.add(ioCount.fuel - before)
+            }
         } finally {
             lease.lock.unlock()
         }
@@ -472,6 +498,17 @@ internal class DiskFileSystem private constructor(
 
     private fun writable() {
         if (readOnly) fsError(Errno.ROFS)
+    }
+
+    private fun checkDepth(path: VfsPath) {
+        if (path.depth > MAX_DEPTH) fsError(Errno.NAMETOOLONG, "ディスクのパスは $MAX_DEPTH 段まで（${path.depth} 段）")
+    }
+
+    /** ホストに渡す直前のパス [path] を数える（[ioCount]）。パスを渡すホスト呼び出しは、1 回ごとにこれを通す */
+    private fun counted(path: Path): Path {
+        ioCount.calls++
+        ioCount.segments += path.nameCount - root.nameCount
+        return path
     }
 
     private fun info(node: Long): NodeInfo = nodes[node] ?: fsError(Errno.STALE)
@@ -496,7 +533,7 @@ internal class DiskFileSystem private constructor(
      */
     private fun attrsOf(path: Path): BasicFileAttributes? {
         val attrs = try {
-            Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            Files.readAttributes(counted(path), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
         } catch (e: NoSuchFileException) {
             return null
         } catch (e: NotDirectoryException) {
@@ -512,8 +549,12 @@ internal class DiskFileSystem private constructor(
 
     private fun key(segments: List<String>): String = segments.joinToString("/") { DiskNames.fold(it) }
 
-    private fun nodeFor(segments: List<String>, type: FileType): Long {
-        val k = key(segments)
+    /** 鍵が [parentKey] のディレクトリの子 [name] の鍵（[key] と同じ形） */
+    private fun childKey(parentKey: String, name: String): String =
+        if (parentKey.isEmpty()) DiskNames.fold(name) else "$parentKey/${DiskNames.fold(name)}"
+
+    /** [segments]（鍵は [k]）の node。なければ割り当てる */
+    private fun nodeFor(k: String, segments: List<String>, type: FileType): Long {
         val existing = byKey[k]
         if (existing != null) {
             val info = nodes[existing]!!
@@ -570,23 +611,36 @@ internal class DiskFileSystem private constructor(
     /**
      * [parent] の下の [name]（大文字小文字をそろえて探す）。なければ `null`。
      *
-     * 一覧（[listVisible]）と同じ規則で選ぶ（#433）: ホストの名前の一覧から、そろえると [name] と同じものを候補にし、名前の順で
-     * 最初の「見せるもの」（[visibleAttrs]）を返す。返す名前と属性は同じ項目のもの。属性を読むのは候補だけ（ふつうは1つ）なので、
-     * 1段あたりのホストの I/O は「名前の一覧1回＋属性1回」（項目ごとの属性は読まない）。
-     *
-     * 完全に同じ名前の項目があっても一覧は省けない。Linux では大文字小文字違い（`a` と `A`）が並ぶことがあり、名前の順で先のものを
-     * 選ぶには一覧が要る。Windows・macOS では完全一致の属性の読み取りが違う大文字小文字や 8.3 の別名にも当たるので、実際の名前は
-     * 一覧でしか分からない（一覧は長い名前しか返さないので、8.3 の別名は候補に出ない）
+     * 前に見た名前なら、表の実際の名前の属性を 1 回読むだけで返す（#1280。一覧しない）。毎回ホストで確かめるので、外での削除・置き換えは
+     * すぐ見える。要求された名前では読まない（Windows で、大文字小文字違いや 8.3 の別名に当たる）。属性を読めなければ、消えた・リンクに
+     * なった・大文字小文字が変わったのどれかなので、一覧して探し直す（[listChild]）。
+     * 大文字小文字を区別するホストで、前に見た名前より先に並ぶ大文字小文字違いが外から足されたときは、次に一覧するまで前のものを返す
      */
     private fun findChild(parent: Resolved, name: String): Resolved? {
         if (!DiskNames.isValid(name)) return null
-        val dir = hostPath(parent.segments)
+        val known = byKey[childKey(parent.key, name)] ?: return listChild(parent, name)
+        return shownChild(parent, nodes.getValue(known).segments.last()) ?: listChild(parent, name)
+    }
+
+    /**
+     * [parent] の下の [name]（使える名前。[DiskNames.isValid] は大文字小文字によらないので、候補では確かめ直さない）を、一覧して探す。
+     *
+     * ディレクトリの一覧（[visibleEntries]）と同じ規則で選ぶ（#433）: ホストの名前の一覧から、そろえると [name] と同じものを候補にし、名前の順で
+     * 最初の「見せるもの」（[shownChild]）を返す。返す名前と属性は同じ項目のもの。属性を読むのは候補だけ（ふつうは1つ）なので、
+     * 1段あたりのホストの I/O は「名前の一覧1回＋属性1回」（項目ごとの属性は読まない）。
+     *
+     * 初めて見る名前では、完全に同じ名前の項目があっても一覧は省けない。Linux では大文字小文字違い（`a` と `A`）が並ぶことがあり、名前の順で先のものを
+     * 選ぶには一覧が要る。Windows・macOS では完全一致の属性の読み取りが違う大文字小文字や 8.3 の別名にも当たるので、実際の名前は
+     * 一覧でしか分からない（一覧は長い名前しか返さないので、8.3 の別名は候補に出ない）
+     */
+    private fun listChild(parent: Resolved, name: String): Resolved? {
         // 候補（ふつうは0〜1個。2個目からだけリストを作る）
         var first: String? = null
         var more: ArrayList<String>? = null
         host {
-            Files.newDirectoryStream(dir).use { stream ->
+            Files.newDirectoryStream(counted(parent.path)).use { stream ->
                 for (p in stream) {
+                    ioCount.names++
                     val n = p.fileName.toString()
                     if (!DiskNames.sameName(n, name)) continue
                     val f = first
@@ -600,19 +654,23 @@ internal class DiskFileSystem private constructor(
             }
         }
         val candidates: List<String> = more?.apply { sort() } ?: listOfNotNull(first)
-        for (n in candidates) {
-            val attrs = visibleAttrs(dir, n) ?: continue
-            val segs = parent.segments + n
-            val type = typeOf(attrs)
-            return Resolved(nodeFor(segs, type), type, segs, attrs)
-        }
-        return null
+        return candidates.firstNotNullOfOrNull { shownChild(parent, it) }
+    }
+
+    /** [parent] の下の、ホストでの名前が [name] のもの。見せるもの（[isShown]）でなければ `null` */
+    private fun shownChild(parent: Resolved, name: String): Resolved? {
+        val path = parent.path.resolve(name)
+        val attrs = attrsOf(path) ?: return null
+        val segments = parent.segments + name
+        val key = childKey(parent.key, name)
+        val type = typeOf(attrs)
+        return Resolved(nodeFor(key, segments, type), type, segments, attrs, path, key)
     }
 
     /** [path] を根から1段ずつ辿る。なければ `null`、途中がディレクトリでなければ `NOTDIR` */
     private fun resolve(path: VfsPath): Resolved? {
         val rootAttrs = attrsOf(root) ?: fsError(Errno.IO, "ディスクのディレクトリ $root がない")
-        var cur = Resolved(ROOT_NODE, FileType.DIRECTORY, emptyList(), rootAttrs)
+        var cur = Resolved(ROOT_NODE, FileType.DIRECTORY, emptyList(), rootAttrs, root, "")
         for (name in path.segments) {
             if (cur.type != FileType.DIRECTORY) fsError(Errno.NOTDIR)
             cur = findChild(cur, name) ?: return null
@@ -627,57 +685,24 @@ internal class DiskFileSystem private constructor(
     }
 
     /**
-     * ディレクトリの中身のうち、見せるもの（使える名前の、普通のファイルとディレクトリ。[isShown]）を名前の順に。
-     * 大文字小文字だけ違う名前が2つあれば（Linux のホストで外から置いたもの）、名前の順で先のものだけ
-     */
-    private fun listVisible(segments: List<String>): List<Pair<String, BasicFileAttributes>> = host {
-        visibleEntries(hostPath(segments))
-    }
-
-    /**
-     * [listVisible] と [recount] が共有する、見せる項目を選ぶ規則（#433、#607）。ホストの名前 [names] を `String` の自然順に並べ、
-     * そろえると同じ名前（[DiskNames.fold]）のうち、最初の見せるもの（[shown] が属性を返すもの）を1つ選ぶ。
-     * もう選んだ鍵と同じ名前は、[shown] を呼ばずに飛ばす（選ぶ結果は「見せるものかを確かめてから重複を見る」のと同じ）。
-     * [names] は並べ替える
-     */
-    private inline fun pickVisible(
-        names: MutableList<String>,
-        shown: (String) -> BasicFileAttributes?,
-    ): List<Pair<String, BasicFileAttributes>> {
-        names.sort()
-        val seen = HashSet<String>()
-        val out = ArrayList<Pair<String, BasicFileAttributes>>()
-        for (name in names) {
-            val key = DiskNames.fold(name)
-            if (key in seen) continue
-            val attrs = shown(name) ?: continue
-            seen += key
-            out += name to attrs
-        }
-        return out
-    }
-
-    /**
-     * ディレクトリ [dir] の見せる項目（[pickVisible]）。属性は項目ごとに [visibleAttrs] で読む（候補が重複した名前の分は読まない）。
-     * `host {}` を通さないので、一覧の失敗は素の [IOException]（走査中なら [DirectoryIteratorException]）で出る。
-     * 1項目の属性を読めないときは、[attrsOf] がその項目を見せないもの（`null`）にする
+     * ディレクトリ [dir] の中身のうち、見せるもの（使える名前の、普通のファイルとディレクトリ。[isShown]）を名前（`String` の自然順）の順に。
+     * そろえると同じ名前（[DiskNames.fold]。Linux のホストで外から置いたもの）のうち、最初の見せるものを1つ選ぶ。
+     * 一覧（[readDirectory]）と数え直し（[countHost]）が共有する規則（#433、#607）。
+     * 一覧の失敗は素の [IOException] で出る。1項目の属性を読めないときは、その項目を見せないものとして続ける
      */
     private fun visibleEntries(dir: Path): List<Pair<String, BasicFileAttributes>> {
-        val names = ArrayList<String>()
-        Files.newDirectoryStream(dir).use { stream -> for (p in stream) names += p.fileName.toString() }
-        return pickVisible(names) { visibleAttrs(dir, it) }
-    }
-
-    /** ディレクトリ [dir] の項目 [name] を見せるなら、その属性（使える名前の、普通のファイルかディレクトリ）。見せないなら `null` */
-    private fun visibleAttrs(dir: Path, name: String): BasicFileAttributes? {
-        if (!DiskNames.isValid(name)) return null
-        return attrsOf(dir.resolve(name))
+        val found = listWithAttrs(dir)
+        val seen = HashSet<String>()
+        return found.entries.filter { (name, attrs) -> DiskNames.isValid(name) && isShown(attrs) }
+            .sortedBy { it.key }
+            .filter { seen.add(DiskNames.fold(it.key)) }
+            .map { it.toPair() }
     }
 
     /** ホストの名前の変更（[options] がなければ置き換えない。あれば `EXIST`）。先にテスト用の [beforeHostMove] を呼ぶ */
     private fun moveHost(from: Path, to: Path, vararg options: StandardCopyOption) {
         beforeHostMove?.invoke(from, to)
-        Files.move(from, to, *options)
+        Files.move(counted(from), counted(to), *options)
     }
 
     /**
@@ -713,7 +738,7 @@ internal class DiskFileSystem private constructor(
             throw e
         }
         return try {
-            host { Files.delete(aside) }
+            host { Files.delete(counted(aside)) }
             false
         } catch (ignored: FsException) {
             // 空のディレクトリが残るだけ
@@ -751,10 +776,12 @@ internal class DiskFileSystem private constructor(
     private fun tempName(): String = ".kibi-rename-${System.nanoTime()}"
 
     private fun hasVisibleChildren(segments: List<String>): Boolean = host {
-        Files.newDirectoryStream(hostPath(segments)).use { it.iterator().hasNext() }
+        ioCount.names++
+        Files.newDirectoryStream(counted(hostPath(segments))).use { it.iterator().hasNext() }
     }
 
     private fun create(path: VfsPath, type: FileType): Long {
+        checkDepth(path)
         writable()
         val parentPath = path.parent ?: fsError(Errno.EXIST)
         val parent = resolveDirectory(parentPath)
@@ -765,13 +792,13 @@ internal class DiskFileSystem private constructor(
             fsError(Errno.NOSPC, "ディスクがいっぱい")
         }
         val segs = parent.segments + path.name
-        val target = hostPath(segs)
         host {
+            val target = counted(parent.path.resolve(path.name))
             if (type == FileType.DIRECTORY) Files.createDirectory(target) else Files.createFile(target)
         }
         usedEntries++
         usedBytes += ENTRY_COST
-        val node = nodeFor(segs, type)
+        val node = nodeFor(childKey(parent.key, path.name), segs, type)
         if (type == FileType.REGULAR_FILE) sizes[node] = 0
         return node
     }
@@ -795,7 +822,7 @@ internal class DiskFileSystem private constructor(
             setOf(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
         }
         val ch = try {
-            FileChannel.open(path, options)
+            FileChannel.open(counted(path), options)
         } catch (e: NoSuchFileException) {
             stale(node)
         }
@@ -929,6 +956,9 @@ internal class DiskFileSystem private constructor(
         fsError(Errno.IO, "ファイルが閉じられた（割り込まれた）")
     } catch (e: IOException) {
         fsError(Errno.IO, e.toString())
+    } catch (e: DirectoryIteratorException) {
+        // 一覧の途中の失敗
+        fsError(Errno.IO, e.cause.toString())
     }
 
     companion object {
@@ -937,6 +967,9 @@ internal class DiskFileSystem private constructor(
 
         /** ファイル・ディレクトリ1つの容量の消費（中身を除く。`/tmp` と同じ。仮の値。確定は #251） */
         const val ENTRY_COST: Long = 256
+
+        /** パスの深さの上限（ディスクの根からの段。ABI。#1280）。1 段ごとにホストを呼ぶので、1 回の操作の長さを抑える */
+        const val MAX_DEPTH: Int = 128
 
         /**
          * 根より下の項目を見せるか（#1225）: 普通のファイルとディレクトリだけで、`isOther` のものは見せない。
@@ -1011,13 +1044,11 @@ internal class DiskFileSystem private constructor(
     }
 
     /**
-     * 木をたどって使用量を数え直す（#607）。数えるのは一覧（[listVisible]）と同じ規則（[pickVisible]）で見せる項目だけで、
+     * 木をたどって使用量を数え直す（#607）。数えるのは一覧と同じ規則（[visibleEntries]）で見せる項目だけで、
      * 見せないもの（使えない名前、普通のファイル・ディレクトリ以外（ジャンクションなど [isShown] でないもの）、
      * 大文字小文字だけ違う名前で隠れた側）の下はたどらない。
      *
-     * 1ディレクトリずつ深さ1の [Files.walkFileTree] で名前と属性を集める。Windows のホストでは、ディレクトリの列挙で得た属性を
-     * そのまま使うので、項目ごとに属性を読み直さない（[visibleEntries] の項目ごとの読み取りは、4,096 項目で約 20 倍遅かった）。
-     * 属性はリンクをたどらない（[attrsOf] と同じ）。深い木でもスタックがあふれないよう、明示的なスタックで1ディレクトリずつたどる
+     * 深い木でもスタックがあふれないよう、明示的なスタックで1ディレクトリずつたどる
      * （木全体の名前を一度にメモリへ載せない）。
      *
      * 読めないディレクトリはその下を数えずに続け、マウントを失敗させない（そのディレクトリ自身は数える。根が読めなければ 0）。
@@ -1037,10 +1068,10 @@ internal class DiskFileSystem private constructor(
         stack.addLast(root)
         while (stack.isNotEmpty()) {
             val dir = stack.removeLast()
-            val found = listWithAttrs(dir) ?: continue
-            val children = pickVisible(ArrayList(found.keys)) { name ->
-                val attrs = found[name]
-                if (attrs != null && DiskNames.isValid(name) && isShown(attrs)) attrs else null
+            val children = try {
+                visibleEntries(dir)
+            } catch (e: IOException) {
+                continue
             }
             for ((name, attrs) in children) {
                 entries++
@@ -1056,39 +1087,34 @@ internal class DiskFileSystem private constructor(
     }
 
     /**
-     * [dir] の直下の項目の名前と属性（リンクをたどらない）。ディレクトリを読めなければ `null`。属性を読めない項目は入れない。
+     * [dir] の直下の項目の名前と属性（リンクをたどらない。[attrsOf] と同じ）。属性を読めない項目は入れない。
      * 深さ1の [Files.walkFileTree] を使うのは、Windows のホストで列挙の属性をそのまま使えるのがこの API だけだから
+     * （項目ごとに読み直すと、4,096 項目で約 20 倍遅かった）
      */
-    private fun listWithAttrs(dir: Path): Map<String, BasicFileAttributes>? {
+    @Throws(IOException::class)
+    private fun listWithAttrs(dir: Path): Map<String, BasicFileAttributes> {
         val found = HashMap<String, BasicFileAttributes>()
-        var failed = false
-        try {
-            Files.walkFileTree(
-                dir,
-                emptySet(),
-                1,
-                object : SimpleFileVisitor<Path>() {
-                    override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                        // 深さ1では、子ディレクトリもここに来る。始点（dir）自身が来るのは、dir がディレクトリでないときだけ
-                        if (file != dir) found[file.fileName.toString()] = attrs
-                        return FileVisitResult.CONTINUE
-                    }
+        Files.walkFileTree(
+            counted(dir),
+            emptySet(),
+            1,
+            object : SimpleFileVisitor<Path>() {
+                override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    // 深さ1では、子ディレクトリもここに来る。始点（dir）自身が来るのは、dir がディレクトリでないときだけ
+                    if (file == dir) throw NotDirectoryException(dir.toString())
+                    ioCount.names++
+                    found[file.fileName.toString()] = attrs
+                    return FileVisitResult.CONTINUE
+                }
 
-                    override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult {
-                        if (file == dir) failed = true
-                        return FileVisitResult.CONTINUE
-                    }
-
-                    override fun postVisitDirectory(d: Path, exc: IOException?): FileVisitResult {
-                        if (exc != null) failed = true
-                        return FileVisitResult.CONTINUE
-                    }
-                },
-            )
-        } catch (e: IOException) {
-            return null
-        }
-        return if (failed) null else found
+                override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult {
+                    if (file == dir) throw exc
+                    ioCount.names++
+                    return FileVisitResult.CONTINUE
+                }
+            },
+        )
+        return found
     }
 
     /** 消した項目1つ分（[bytes]）を使用量から引く。数え直しで数えていない項目（外で置かれたもの）もあるので、0 で止める */

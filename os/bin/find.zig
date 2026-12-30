@@ -22,7 +22,7 @@ const SYNOPSIS = "find [path...] [-name pat] [-type f|d|l|c] [-maxdepth n] [-pri
 const MAX_DEPTH = kibi.tree.MAX_DEPTH;
 const MAX_NAMES = 16;
 
-var dir_bufs: [MAX_DEPTH][1024]u8 = undefined;
+var dir_bufs: [MAX_DEPTH][4096]u8 = undefined;
 var path: cli.PathBuf = .{};
 var patterns: [MAX_NAMES][]const u8 = undefined;
 var patterns_len: usize = 0;

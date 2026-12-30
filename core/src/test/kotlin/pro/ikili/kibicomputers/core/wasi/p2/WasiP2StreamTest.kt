@@ -46,6 +46,7 @@ import pro.ikili.kibicomputers.core.runtime.component.canon.CanonValue
 import pro.ikili.kibicomputers.core.runtime.component.link.ComponentCall
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1Fd
 import java.nio.file.Path
+import java.nio.file.Files
 import java.time.Duration
 import java.util.concurrent.atomic.AtomicReference
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
@@ -694,7 +695,9 @@ class WasiP2StreamTest {
                         val mem = cost(fn, memFile)
                         assertTrue(mem >= HostFuel.CALL && mem < WasiP1Fd.SYNC_FUEL, "$fn の /mem のファイル: $mem")
                         assertEquals(mem, cost(fn, root), "$fn のディスクのディレクトリは、ホストに書き出さない")
-                        assertEquals(mem + WasiP1Fd.SYNC_FUEL, cost(fn, diskFile), "$fn のディスクのファイル")
+                        // 開いたままのファイルが、まだパスの先にあるかを確かめる 1 回（/a.txt の 1 段。#1280）
+                        val refresh = HostFuel.HOST_PATH_CALL + HostFuel.HOST_PATH_SEGMENT
+                        assertEquals(mem + refresh + WasiP1Fd.SYNC_FUEL, cost(fn, diskFile), "$fn のディスクのファイル")
                     }
                 }
                 m.stop()
@@ -1037,7 +1040,7 @@ class WasiP2StreamTest {
     }
 
     @Test
-    fun `read-directoryのstreamは中身の写しを持たず、読むたびに名前の順の続きを返す`() = timeout(limit) {
+    fun `read-directoryのstreamは中身の写しを持たず、先読みがなくなれば名前の順の続きを読み直す`() = timeout(limit) {
         Harness().use { h ->
             val m = h.machine(fuelPerTick = 10_000_000)
             m.vfs.mount(VfsPath.ROOT, TestMemoryFileSystem(), readOnly = false, source = "test:root")
@@ -1046,25 +1049,36 @@ class WasiP2StreamTest {
             val output = pipe(m)
             scenario(h, m, input.readEnd, output.writeEnd) { ctx ->
                 val root = root(ctx)
-                val entry = fsTypes.type<CanonType.Record>("directory-entry")
-                val next = { s: CanonValue ->
-                    (ok(ctx.p2(ty, "[method]directory-entry-stream.read-directory-entry", s)) as CanonValue.Case).payload
-                        ?.let { (entry.field(it, "name") as CanonValue.Str).value }
-                }
-                val s = ok(ctx.p2(ty, "[method]descriptor.read-directory", root))!!
+                val next = { s: CanonValue -> nextName(ctx, s) }
+                var s = ok(ctx.p2(ty, "[method]descriptor.read-directory", root))!!
                 // 写しを持たない: 持つのはディレクトリの参照と、最後に返した名前だけ
                 assertNull(ctx.withKernelLock { P2.entryLocked<DirectoryStreamEntry>(ctx, s) }.last)
                 assertEquals("a", next(s))
-                // 途中で足したものも、消したものも、名前の順の続きから読める
+                // 途中で足したもの・消したものは、先読みの中では見えない
                 ctx.vfs.removeFile(VfsPath.parse("/b"))
                 ctx.vfs.open(VfsPath.parse("/c"), OpenOptions(read = true, write = true, create = true))
+                assertEquals("b", next(s))
+                // ほかの stream が読むと先読みが入れ替わり、名前の順の続きから読み直す
+                val other = ok(ctx.p2(ty, "[method]descriptor.read-directory", root))!!
+                assertEquals("a", next(other))
                 assertEquals("c", next(s))
+                assertEquals("c", next(other))
                 assertEquals("d", next(s))
                 assertNull(next(s))
-                assertNull(next(s))
+                assertNull(ctx.directoryReadAhead, "終わりまで返したら捨てる")
+                // 終わりの後に足したものは、次の呼び出しで見える
+                ctx.vfs.open(VfsPath.parse("/e"), OpenOptions(read = true, write = true, create = true))
+                assertEquals("e", next(s))
+                // drop で捨てる。同じ番号を使い回しても、前の先読みは見えない
+                ctx.drop(s)
+                assertNull(ctx.directoryReadAhead)
+                ctx.drop(other)
+                s = ok(ctx.p2(ty, "[method]descriptor.read-directory", root))!!
+                assertEquals(listOf("a", "c", "d", "e"), generateSequence { next(s) }.toList())
                 // descriptor は stream が残っていても drop できる（stream は自分でディレクトリの参照を持つ）
                 val dirId = ctx.withKernelLock { P2.entryLocked<DirectoryStreamEntry>(ctx, s).objectId }
                 val before = ctx.withKernelLock { ctx.kernel.objects.refCount(dirId) }
+                assertEquals("a", ok(ctx.p2(ty, "[method]descriptor.read-directory", root))!!.let { fresh -> next(fresh).also { ctx.drop(fresh) } })
                 ctx.drop(root)
                 assertEquals(before - 1, ctx.withKernelLock { ctx.kernel.objects.refCount(dirId) })
                 assertNull(next(s))
@@ -1074,6 +1088,67 @@ class WasiP2StreamTest {
                 assertEquals("not-directory", errName(ctx.p2(ty, "[method]descriptor.read-directory", file)))
             }
             m.stop()
+        }
+    }
+
+    /** stream [s] の次の名前。終わりなら `null` */
+    private fun nextName(ctx: ProcessContext, s: CanonValue): String? {
+        val entry = fsTypes.type<CanonType.Record>("directory-entry")
+        return (ok(ctx.p2(ty, "[method]directory-entry-stream.read-directory-entry", s)) as CanonValue.Case).payload
+            ?.let { (entry.field(it, "name") as CanonValue.Str).value }
+    }
+
+    @Test
+    fun `ディスクの一覧を読み切る費用は項目の数に比例し、保存の写しから戻した続きも読める（#1280）`(@TempDir dir: Path) = timeout(limit) {
+        Harness().use { h ->
+            val m = h.machine(fuelPerTick = 100_000_000)
+            val sizes = listOf(1, 256, 257, 1_024)
+            for (n in sizes) {
+                val d = Files.createDirectories(dir.resolve("disk/$n"))
+                for (i in 1..n) Files.createFile(d.resolve("f%04d".format(i)))
+            }
+            Files.createDirectories(dir.resolve("disk/" + "d/".repeat(DiskFileSystem.MAX_DEPTH)))
+            val disk = DiskFileSystem.open(dir.resolve("disk"))
+            m.vfs.mount(VfsPath.ROOT, disk, readOnly = false, source = "test:disk")
+            m.vfs.createDirectory(VfsPath.parse("/mem"))
+            m.vfs.mount(VfsPath.parse("/mem"), TestMemoryFileSystem(), readOnly = false, source = "test:mem")
+            val input = pipe(m)
+            val output = pipe(m)
+            scenario(h, m, input.readEnd, output.writeEnd) { ctx ->
+                val root = root(ctx)
+                for (n in sizes) {
+                    val s = ok(ctx.p2(ty, "[method]descriptor.read-directory", ok(openAt(ctx, root, "$n"))!!))!!
+                    ctx.hostWork.take()
+                    val before = disk.ioCount.names
+                    val names = generateSequence { nextName(ctx, s) }.toList()
+                    assertEquals((1..n).map { "f%04d".format(it) }, names)
+                    val lists = (disk.ioCount.names - before) / n
+                    // 端数のないときは、最後の先読みで終わりまであると分かる
+                    assertEquals((n + 255L) / 256, lists, "$n 件の一覧の回数")
+                    val fuel = ctx.hostWork.take()
+                    assertTrue(fuel <= lists * 5_000 + n * 1_300L, "$n 件の燃料 $fuel")
+                }
+                // 保存の写しは最後に返した名前だけを持つ。戻した実体は先読みの持ち主ではないので、続きから読み直す
+                val s = ok(ctx.p2(ty, "[method]descriptor.read-directory", ok(openAt(ctx, root, "257"))!!))!!
+                repeat(3) { nextName(ctx, s) }
+                val restored = ctx.withKernelLock {
+                    val copy = P2.entryLocked<DirectoryStreamEntry>(ctx, s).copyForSnapshot() as DirectoryStreamEntry
+                    P2.tableLocked(ctx).remove((s as CanonValue.Handle).value)
+                    P2.ownLocked(ctx, copy)
+                }
+                Files.delete(dir.resolve("disk/257/f0004"))
+                assertEquals("f0005", nextName(ctx, restored))
+
+                // 深さの上限はディスクだけに掛かる
+                val pf = fsTypes.type<CanonType.Flags>("path-flags").value()
+                val stat = { path: String -> ctx.p2(ty, "[method]descriptor.stat-at", root, pf, CanonValue.str(path)) }
+                val deepest = List(DiskFileSystem.MAX_DEPTH) { "d" }.joinToString("/")
+                ok(stat(deepest))
+                assertEquals("name-too-long", errName(stat("$deepest/d")))
+                assertEquals("no-entry", errName(stat("mem/$deepest/d")))
+            }
+            m.stop()
+            disk.retire()
         }
     }
 

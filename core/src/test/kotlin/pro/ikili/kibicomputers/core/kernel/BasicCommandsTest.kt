@@ -166,6 +166,29 @@ class BasicCommandsTest {
     }
 
     @Test
+    fun `一度に読み切れない数の項目があるディレクトリも、写す・数える・消すができる`() {
+        assertOutput(
+            """
+            300
+            301
+            left
+            """,
+            """
+            cd /mnt
+            mkdir d d/sub
+            for i in $(seq 1 299); do : > d/file-with-a-longer-name-${'$'}i; done
+            : > d/sub/x
+            cp -r d e
+            find d -type f | wc -l
+            find e/* | wc -l
+            rm -r d e
+            echo left
+            ls
+            """,
+        )
+    }
+
+    @Test
     fun `ファイルとディレクトリの操作`() {
         assertOutput(
             """
