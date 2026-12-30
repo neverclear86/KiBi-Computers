@@ -73,6 +73,9 @@ pub const Buffer = struct {
 /// コマンド置換を、シェルの中で集めているところ
 pub var capture_buf: ?*Buffer = null;
 
+/// 組み込みが標準出力に書けなかった理由（`PIPE` は黙るので入れない）。[runInProcess] が組み込みの終わりに知らせる（#1442）
+var write_error: ?kibi.errno.Error = null;
+
 /// 組み込みの標準出力
 pub fn out(s: []const u8) Error!bool {
     if (capture_buf) |b| {
@@ -80,7 +83,10 @@ pub fn out(s: []const u8) Error!bool {
         try b.append(s);
         return true;
     }
-    io.writeAll(io.STDOUT, s) catch return false;
+    io.writeAll(io.STDOUT, s) catch |e| {
+        if (e != error.PIPE) write_error = e;
+        return false;
+    };
     return true;
 }
 
@@ -679,7 +685,14 @@ fn runInProcess(node: *Node, argv: []const []const u8, assigns: ?*parse.Word, tr
         return;
     }
     defer restoreRedirs(&saves);
+    write_error = null;
     state.status = try builtins.run(argv);
+    // 戻り値を見ない組み込みもあるので、ここでまとめて知らせる（リダイレクトを戻す前。`2>` も効く）
+    if (write_error) |e| {
+        write_error = null;
+        util.complain(&.{ argv[0], ": write error: ", kibi.errno.describe(e) });
+        state.status = 1;
+    }
 }
 
 /// 一時の代入をする。[tr] が null でなければ、代入を終えてから `set -x` の跡を出す

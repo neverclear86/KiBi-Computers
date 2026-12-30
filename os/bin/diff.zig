@@ -56,6 +56,8 @@ var out_buf: [4096]u8 = undefined;
 var out = cli.Writer{ .fd = io.STDOUT, .buf = &out_buf };
 
 pub fn main() u8 {
+    // 終了コード 1 は「違う」なので、書けなかったときも誤りの 2
+    cli.write_error_status = 2;
     const argv = kibi.process.args() catch |e| {
         cli.warnErr(null, e);
         return 2;

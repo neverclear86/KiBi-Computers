@@ -1,6 +1,5 @@
 //! `yes [文字列...]`: 引数を空白でつないだ行（既定は `y`）を、書けなくなる（読み手が閉じる）まで書き続ける
 const kibi = @import("kibi");
-const io = kibi.io;
 
 var line_buf: [4096]u8 = undefined;
 var block: [8192]u8 = undefined;
@@ -20,10 +19,10 @@ pub fn main() u8 {
     if (n + 1 > line_buf.len) {
         while (true) {
             for (words, 0..) |w, i| {
-                if (i > 0) io.writeAll(io.STDOUT, " ") catch return 0;
-                io.writeAll(io.STDOUT, w) catch return 0;
+                if (i > 0 and !kibi.cli.put(" ")) return 0;
+                if (!kibi.cli.put(w)) return 0;
             }
-            io.writeAll(io.STDOUT, "\n") catch return 0;
+            if (!kibi.cli.put("\n")) return 0;
         }
     }
     line_buf[n] = '\n';
@@ -31,7 +30,8 @@ pub fn main() u8 {
     // 行を何度か並べたものをまとめて書く
     var len: usize = 0;
     while (len + line.len <= block.len) : (len += line.len) @memcpy(block[len..][0..line.len], line);
-    while (true) io.writeAll(io.STDOUT, block[0..len]) catch return 0;
+    while (kibi.cli.put(block[0..len])) {}
+    return 0;
 }
 
 /// [buf] の [n] から [s] を書く（入らない分は捨て、長さだけ進める）

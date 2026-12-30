@@ -52,10 +52,10 @@ pub fn main() u8 {
         };
         defer cli.closeInput(fd);
         if (names.len > 1) {
-            if (shown > 0) io.out("\n");
-            io.out("==> ");
-            io.out(if (cli.eql(f, "-")) "standard input" else f);
-            io.out(" <==\n");
+            if (shown > 0) _ = cli.put("\n");
+            _ = cli.put("==> ");
+            _ = cli.put(if (cli.eql(f, "-")) "standard input" else f);
+            _ = cli.put(" <==\n");
         }
         shown += 1;
         const ok = switch (unit) {
@@ -79,7 +79,7 @@ fn headLines(fd: io.Fd, path: []const u8, lines: u64) bool {
         while (end < n and left > 0) : (end += 1) {
             if (buf[end] == '\n') left -= 1;
         }
-        io.writeAll(io.STDOUT, buf[0..end]) catch kibi.process.exit(1);
+        if (!cli.put(buf[0..end])) kibi.process.exit(1);
     }
     return true;
 }
@@ -94,7 +94,7 @@ fn headBytes(fd: io.Fd, path: []const u8, bytes: u64) bool {
             return false;
         };
         if (n == 0) break;
-        io.writeAll(io.STDOUT, buf[0..n]) catch kibi.process.exit(1);
+        if (!cli.put(buf[0..n])) kibi.process.exit(1);
         left -= n;
     }
     return true;

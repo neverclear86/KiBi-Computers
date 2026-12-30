@@ -1658,6 +1658,7 @@ class BasicCommandsTest {
             $address
             cat: /dev/device/$address: Function not implemented
             1
+            sh: echo: write error: Function not implemented
             1
             ls: /dev/device/nothing: No such file or directory
             """,

@@ -38,10 +38,7 @@ fn copy(path: []const u8) bool {
             return false;
         };
         if (n == 0) return true;
-        io.writeAll(io.STDOUT, buf[0..n]) catch |e| {
-            // 読み手が閉じたパイプ（`cat f | head`）は黙って終わる
-            if (e != error.PIPE) cli.warnErr("write error", e);
-            kibi.process.exit(1);
-        };
+        // 読み手が閉じたパイプ（`cat f | head`）は黙って終わる
+        if (!cli.put(buf[0..n])) kibi.process.exit(1);
     }
 }

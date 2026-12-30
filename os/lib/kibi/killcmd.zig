@@ -21,15 +21,17 @@ const signals = [_]Named{
     .{ .name = "TERM", .number = 15, .signal = .terminate },
 };
 
+/// 標準出力に書く（`/bin/kill` は `cli.put`、シェルの組み込みは組み込みの出力）。書けなければ false
+pub const Print = *const fn (bytes: []const u8) bool;
+
 /// [args]（コマンド名の後ろの引数）のとおりに動かし、終了コードを返す。[jobs] があれば `%番号` も受ける
-pub fn run(args: []const []const u8, jobs: ?Jobs) u8 {
+pub fn run(args: []const []const u8, jobs: ?Jobs, print: Print) u8 {
     const synopsis = if (jobs == null) "kill [-s signal | -signal] pid|-pgid... | kill -l" else "kill [-s signal | -signal] pid|-pgid|%job... | kill -l";
     var sig: process.Signal = .terminate;
     var rest = args;
     if (rest.len > 0 and cli.eql(rest[0], "-l")) {
         for (signals) |s| {
-            io.out(s.name);
-            io.out("\n");
+            if (!print(s.name) or !print("\n")) return 1;
         }
         return 0;
     }

@@ -68,7 +68,7 @@ fn runOther(name: []const u8, args: []const []const u8) Error!u8 {
     if (eql(name, "wait")) return wait(args);
     if (eql(name, "jobs")) return jobsBuiltin(args);
     // `%番号`（後ろのジョブ）を受けるので、シェルの中で動かす。中身は `/bin/kill` と同じ
-    if (eql(name, "kill")) return kibi.killcmd.run(args, exec.jobGroup);
+    if (eql(name, "kill")) return kibi.killcmd.run(args, exec.jobGroup, printKill);
     if (eql(name, "local")) return local(args);
     if (eql(name, "command")) return commandV(args);
     if (eql(name, "type")) return typeBuiltin(args);
@@ -79,6 +79,11 @@ fn runOther(name: []const u8, args: []const []const u8) Error!u8 {
 fn say(parts: []const []const u8) Error!bool {
     for (parts) |p| if (!(try exec.out(p))) return false;
     return true;
+}
+
+/// `kill -l` の出力（[kibi.killcmd.Print]）
+fn printKill(s: []const u8) bool {
+    return exec.out(s) catch false;
 }
 
 fn complain2(cmd: []const u8, what: []const u8) u8 {

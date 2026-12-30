@@ -141,7 +141,8 @@ pub fn warn(subject: ?[]const u8, message: []const u8) void {
 
 /// [warn] の、名前を指定する形
 pub fn warnAs(prog: []const u8, subject: ?[]const u8, message: []const u8) void {
-    stdout.flush();
+    // 順が混ざらないように、ためた標準出力を先に書く。書けなくても、この知らせを出してから扱う
+    const lost = stdout.drain();
     io.err(prog);
     io.err(": ");
     if (subject) |s| {
@@ -150,6 +151,7 @@ pub fn warnAs(prog: []const u8, subject: ?[]const u8, message: []const u8) void 
     }
     io.err(message);
     io.err("\n");
+    if (lost) |e| writeFailed(e);
 }
 
 /// エラーの説明（strerror 相当）で [warn] する
@@ -178,23 +180,56 @@ pub fn badOption(c: u8, synopsis: []const u8) u8 {
     return usage(&msg, synopsis);
 }
 
+// ---- 標準出力に書けなかったとき（#1442） ----
+//
+// 扱いはここの 1 か所にまとめる（設計書 stage1-basic-os.md の決定 13）。`PIPE`（読み手が先に閉じた）は黙ってやめ、
+// ほかは `<コマンド>: write error: <理由>` を標準エラー出力に書いて、0 でない終了コードで終わる。
+// コマンドは、標準出力には [stdout]（か、fd が標準出力の [Writer]）か [put] で書く（`io.writeAll` を直に使わない）
+
+/// 標準出力に書けなかったときの終了コード。終了コード 1 が結果を表すコマンド（`diff` の「違う」・`grep` の「合う行がない」）は、
+/// `main` の始めに、誤りのコードにする
+pub var write_error_status: u8 = 1;
+
+/// 標準出力に書けなかった理由を知らせる。`PIPE` は黙る。知らせたら true（ほかの出力先があって終わらない `tee` が使う）
+pub fn warnWriteError(err: Error) bool {
+    if (err == error.PIPE) return false;
+    warnErr("write error", err);
+    return true;
+}
+
+/// 標準出力に書けなかったときの扱い: `PIPE` なら何もせず戻る（呼び手が黙ってやめる）。ほかは知らせて [write_error_status] で終わる
+pub fn writeFailed(err: Error) void {
+    if (warnWriteError(err)) process.exit(write_error_status);
+}
+
+/// 標準出力に、ためずに全部書く。読み手が閉じていたら false（呼び手は黙ってやめる）。ほかの失敗は、知らせて終わる
+pub fn put(bytes: []const u8) bool {
+    io.writeAll(io.STDOUT, bytes) catch |e| {
+        writeFailed(e);
+        return false;
+    };
+    return true;
+}
+
 // ---- まとめて書く出力 ----
 
-/// 小さな書き込みをまとめて fd に書く。書けなかったら（読み手が閉じたパイプなど）[failed] を立て、以後は捨てる
+/// 小さな書き込みをまとめて fd に書く。書けなかったら [failed] を立て、以後は捨てる。fd が標準出力なら、[writeFailed] で扱う
+/// （`PIPE` のほかは、そこで終わる）。ほかの fd（出力のファイル）は、呼び手が [reason] を知らせる
 pub const Writer = struct {
     fd: io.Fd,
     buf: []u8,
     len: usize = 0,
     failed: bool = false,
+    /// 書けなかった理由（[failed] のとき）
+    reason: Error = error.IO,
 
     pub fn write(self: *Writer, bytes: []const u8) void {
         if (self.failed) return;
         if (self.len + bytes.len > self.buf.len) {
             self.flush();
+            if (self.failed) return;
             if (bytes.len >= self.buf.len) {
-                io.writeAll(self.fd, bytes) catch {
-                    self.failed = true;
-                };
+                if (self.send(bytes)) |e| self.report(e);
                 return;
             }
         }
@@ -242,14 +277,28 @@ pub const Writer = struct {
     }
 
     pub fn flush(self: *Writer) void {
-        if (self.failed or self.len == 0) {
-            self.len = 0;
-            return;
-        }
-        io.writeAll(self.fd, self.buf[0..self.len]) catch {
-            self.failed = true;
-        };
+        if (self.drain()) |e| self.report(e);
+    }
+
+    /// ためた分を書く。今回の書き込みが失敗したら、その理由（扱いは呼び手）
+    fn drain(self: *Writer) ?Error {
+        const n = self.len;
         self.len = 0;
+        if (self.failed or n == 0) return null;
+        return self.send(self.buf[0..n]);
+    }
+
+    fn send(self: *Writer, bytes: []const u8) ?Error {
+        io.writeAll(self.fd, bytes) catch |e| {
+            self.failed = true;
+            self.reason = e;
+            return e;
+        };
+        return null;
+    }
+
+    fn report(self: *const Writer, e: Error) void {
+        if (self.fd == io.STDOUT) writeFailed(e);
     }
 };
 
