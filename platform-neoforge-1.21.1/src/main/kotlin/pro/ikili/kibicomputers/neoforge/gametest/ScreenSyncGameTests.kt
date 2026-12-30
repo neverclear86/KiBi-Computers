@@ -79,7 +79,7 @@ object ScreenSyncGameTests {
      * 受け取ったフラグメントを、クライアントの画面のつもりのバッファに再生する。
      * 誰が見るかはサーバーが距離で決めるので、ほかのテストの画面の分も届きうる。[pos] の画面の分だけを受け取る。
      */
-    private class FakeClient(private val tier: ScreenTier, val pos: BlockPos) : ScreenSyncTarget {
+    internal class FakeClient(private val tier: ScreenTier, val pos: BlockPos) : ScreenSyncTarget {
         override val text: TextBuffer = tier.createTextBuffer()
         private var px: PixelBuffer? = null
         val receiver = ScreenSyncReceiver()
@@ -131,18 +131,20 @@ object ScreenSyncGameTests {
     }
 
     // 偽物のプレイヤーを、画面の中心から x 方向に [distance] ブロック離れたところ（目の高さを画面の中心にそろえる）に置く
-    private fun moveTo(helper: GameTestHelper, player: ServerPlayer, distance: Double) {
-        val center = helper.absoluteVec(POS.center)
+    private fun moveTo(helper: GameTestHelper, player: ServerPlayer, distance: Double, screen: BlockPos = POS) {
+        val center = helper.absoluteVec(screen.center)
         player.teleportTo(center.x + distance, center.y - player.eyeHeight, center.z)
         helper.level.chunkSource.move(player)
-        deliverChunks(player, helper.absolutePos(POS))
+        deliverChunks(player, helper.absolutePos(screen))
     }
 
-    private fun watcherAt(
+    /** 画面 [screen] の中心から x 方向に [distance] 離れた偽物のプレイヤーと、受け取る「クライアント」を作る。[cleanUp] で片付ける */
+    internal fun watcherAt(
         helper: GameTestHelper,
         tier: ScreenTier,
         distance: Double,
         viewDistance: Int = 2,
+        screen: BlockPos = POS,
     ): Pair<ServerPlayer, FakeClient> {
         ScreenSync.transport = CAPTURE
         val player = helper.makeMockServerPlayerInLevel()
@@ -151,13 +153,13 @@ object ScreenSyncGameTests {
                 ClientInformation("en_us", viewDistance, ChatVisiblity.FULL, true, 0, HumanoidArm.RIGHT, false, true),
             )
         }
-        val client = FakeClient(tier, helper.absolutePos(POS))
+        val client = FakeClient(tier, helper.absolutePos(screen))
         clients[player] = client
-        moveTo(helper, player, distance)
+        moveTo(helper, player, distance, screen)
         return player to client
     }
 
-    private fun cleanUp(helper: GameTestHelper, player: ServerPlayer) {
+    internal fun cleanUp(helper: GameTestHelper, player: ServerPlayer) {
         clients.remove(player)
         helper.level.server.playerList.remove(player)
     }
@@ -166,7 +168,7 @@ object ScreenSyncGameTests {
      * テストが終わったとき（成功・失敗・タイムアウト）に [block] を走らせる（#934）。シーケンスの中の後始末は、途中の段で
      * タイムアウトすると走らず、偽物のプレイヤー・チケット・止めた送信が残って、同じバッチのほかのテストを巻き込む
      */
-    private fun whenTestEnds(helper: GameTestHelper, block: () -> Unit) {
+    internal fun whenTestEnds(helper: GameTestHelper, block: () -> Unit) {
         helper.testInfo.addListener(
             object : GameTestListener {
                 override fun testStructureLoaded(info: GameTestInfo) {}
