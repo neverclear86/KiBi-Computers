@@ -681,7 +681,7 @@ pub fn main() u8 {
             if (comma) |i| start_col = io.parseUnsigned(v[i + 1 ..]) orelse return cli.usage("invalid column number", SYNOPSIS);
         } else if (options and a.len > 1 and a[0] == '-') {
             if (cli.eql(a, "-h") or cli.eql(a, "--help")) {
-                io.out("usage: " ++ SYNOPSIS ++ "\n");
+                _ = cli.put("usage: " ++ SYNOPSIS ++ "\n");
                 return 0;
             }
             return cli.badOption(if (a[1] == '-') '-' else a[1], SYNOPSIS);

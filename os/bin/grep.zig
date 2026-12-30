@@ -34,6 +34,8 @@ var silent = false;
 var with_name: ?bool = null;
 
 pub fn main() u8 {
+    // 終了コード 1 は「合う行がない」なので、書けなかったときも誤りの 2
+    cli.write_error_status = 2;
     const argv = kibi.process.args() catch |e| {
         cli.warnErr(null, e);
         return 2;
