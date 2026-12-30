@@ -12,14 +12,18 @@ import pro.ikili.kibicomputers.core.kernel.ShellFixture.imageStat
 import pro.ikili.kibicomputers.core.kernel.ShellFixture.put
 import pro.ikili.kibicomputers.core.kernel.ShellFixture.root
 import pro.ikili.kibicomputers.core.kernel.ShellFixture.run
+import pro.ikili.kibicomputers.core.kernel.event.EventQueue
 import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
 import pro.ikili.kibicomputers.core.kernel.process.KillResult
 import pro.ikili.kibicomputers.core.kernel.process.KillSignal
 import pro.ikili.kibicomputers.core.kernel.process.Program
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.kernel.process.SpawnOptions
+import pro.ikili.kibicomputers.core.kernel.vfs.FileStat
+import pro.ikili.kibicomputers.core.kernel.vfs.FileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.FileType
 import pro.ikili.kibicomputers.core.kernel.obj.ObjectQuota
+import pro.ikili.kibicomputers.core.kernel.vfs.TestMemoryFileSystem
 import pro.ikili.kibicomputers.core.kernel.vfs.VfsPath
 import pro.ikili.kibicomputers.core.runtime.WasmRuntime
 import pro.ikili.kibicomputers.core.runtime.component.link.ComponentHost
@@ -916,6 +920,9 @@ class ShellTest {
         /** 起こしたプロセスの引数を、起こした順に */
         val spawned = CopyOnWriteArrayList<String>()
 
+        /** 起こしたプロセスが、新しいグループの先頭か（[spawned] と同じ順） */
+        val leads = CopyOnWriteArrayList<Boolean>()
+
         /** 次の [duringSpawn] で呼ぶもの（カーネルロックの中） */
         var duringSpawn: (String) -> Unit = {}
         private val shell: Int
@@ -930,12 +937,31 @@ class ShellTest {
             }
             shell = m.exec("/bin/sh", KernelDrivers.DEFAULT, SpawnOptions(args = listOf("sh"), env = mapOf("PATH" to "/bin"), fds = SpawnOptions.ROOT_PREOPEN))
             h.scheduler.hooks.duringSpawn = { mm, child ->
-                val args = mm.kernel.processes[child]!!.args.joinToString(" ")
+                val process = mm.kernel.processes[child]!!
+                val args = process.args.joinToString(" ")
                 spawned += args
+                leads += process.groupId == child
                 duringSpawn(args)
             }
             step("プロンプトが出ない") { host.text().endsWith("$ ") }
             baseline = resources()
+        }
+
+        /** `/home/sub` に空のファイル [name] を置いたファイルシステムをマウントし、そのファイルが最初に調べられた（開く前）ときに [action] を呼ぶ */
+        fun onStat(name: String, action: () -> Unit) {
+            val files = TestMemoryFileSystem()
+            files.createFile(VfsPath.parse("/$name"))
+            var called = false
+            val trigger = object : FileSystem by files {
+                override fun stat(path: VfsPath): FileStat {
+                    if (!called && path == VfsPath.parse("/$name")) {
+                        called = true
+                        action()
+                    }
+                    return files.stat(path)
+                }
+            }
+            m.vfs.mount(VfsPath.parse("/home/sub"), trigger, readOnly = false, source = "test:trigger")
         }
 
         /** 読み込みを止める（[number] は `/p<number>/hang`） */
@@ -946,6 +972,30 @@ class ShellTest {
         /** パイプの数と、シェルの fd の数 */
         private fun resources(): Pair<Int, Int> = m.lock.withLockValue {
             m.kernel.objects.count(ObjectQuota.PIPES) to m.kernel.processes[shell]!!.handles.size
+        }
+
+        /**
+         * コマンドを動かす間のシェルの fd の空きが [free] 個になるように、fd 表を標準入力の写しで埋める（大きい番号から。小さい番号は
+         * シェルが使う）。行を読む間だけ開いているイベントキュー（行の編集）は、空きに数える。[back] の数え方も合わせる
+         */
+        fun leaveFds(free: Int) = m.lock.withLockValue {
+            val handles = m.kernel.processes[shell]!!.handles
+            val stdin = handles[0]!!
+            val editing = handles.entries().values.count { m.kernel.objects[it.objectId] is EventQueue }
+            var fd = handles.limit
+            var filled = 0
+            while (handles.limit - handles.size + editing > free) {
+                if (handles[--fd] != null) continue
+                m.kernel.objects.retain(stdin.objectId)
+                handles.insertAt(fd, stdin)
+                filled++
+            }
+            baseline = baseline.first to baseline.second + filled
+        }
+
+        /** 番にだけ [signal] を送る */
+        fun killGuard(signal: KillSignal) = m.lock.withLockValue {
+            m.killLocked(m.kernel.processes.all().single { it.args == GUARD }.pid, signal)
         }
 
         fun step(what: String, done: () -> Boolean) = eventuallyDescribe(150_000, { "$what / ${live()} / 起こしたもの $spawned\n${host.text()}" }) {
@@ -1044,9 +1094,7 @@ class ShellTest {
             // 1 段目が入った直後で、置換が始まる前。起こしている途中の子そのものは、このフックの中では止められない（本番では 1 回の
             // ロックで起こし終えるので、起きない形）ので、番にだけ INT を送る。1 段目は、気付いたシェルの kill-group で止まる
             starting {
-                duringSpawn = {
-                    if (it == "/p1/hang 1") m.killLocked(m.kernel.processes.all().single { p -> p.args == GUARD }.pid, KillSignal.INTERRUPT)
-                }
+                duringSpawn = { if (it == "/p1/hang 1") killGuard(KillSignal.INTERRUPT) }
                 val seen = send(line("$d(/p2/hang 2)"))
                 interrupted(seen)
                 assertFalse(spawned.contains("/p2/hang 2"), spawned.toString())
@@ -1112,7 +1160,7 @@ class ShellTest {
         val gate = gate(2)
         val seen = send("/p1/hang 1 | /p2/hang 2")
         step("読み込みが始まらない") { gate.reached.count == 0L }
-        m.lock.withLockValue { m.killLocked(m.kernel.processes.all().single { it.args == GUARD }.pid, KillSignal.TERMINATE) }
+        killGuard(KillSignal.TERMINATE)
         gate.release.countDown()
         step("2 つの段が動かない") {
             m.foregroundProcesses().map { it.args.joinToString(" ") }.toSet() == setOf("/p1/hang 1", "/p2/hang 2")
@@ -1159,6 +1207,93 @@ class ShellTest {
             interrupted(seen)
             assertFalse(spawned.contains("/p2/hang 2"), spawned.toString())
         }
+    }
+
+    @Test
+    fun `番の分でfdの上限に当たるパイプラインは、番を片付けて今までどおり動く`() {
+        // #1430: シェルの fd の空きを、番がいると足りない数にする。やり直す所（段のパイプ・子の spawn・コマンド置換のパイプ・
+        // ヒアドキュメントのパイプ）ごとに 1 件。tight の件は、番がいなければちょうど足りる数（1 つ少ないと動かない）
+        class Case(val line: String, val free: Int, val expected: String, val tight: Boolean = true)
+
+        val d = "${'$'}"
+        val cases = listOf(
+            // 段のパイプ
+            Case("nap | cat", 3, "napped\n"),
+            // 子の spawn（段のパイプは通る）
+            Case("nap | cat", 4, "napped\n", tight = false),
+            // コマンド置換のパイプ
+            Case("echo $d(nap) | cat", 5, "napped\n"),
+            // ヒアドキュメントのパイプ（打った行のエコーと区別できるよう、中身は展開させる）
+            Case("nap | cat <<E\n$d((6*7))\nE", 5, "42\n"),
+        )
+        for (case in cases) {
+            starting {
+                leaveFds(case.free)
+                val seen = send(case.line)
+                back(seen)
+                assertTrue(output(seen).contains(case.expected), "${case.line} ${case.free}: ${output(seen)}")
+                assertFalse(output(seen).contains("sh: "), "${case.line} ${case.free}: ${output(seen)}")
+            }
+            if (!case.tight) continue
+            starting {
+                leaveFds(case.free - 1)
+                val seen = send(case.line)
+                back(seen)
+                assertTrue(output(seen).contains("sh: "), "${case.line} ${case.free - 1}: ${output(seen)}")
+            }
+        }
+    }
+
+    @Test
+    fun `番がCtrl+Cを受けた後でfdの上限に当たったら、失敗を知らせずにやめる`() {
+        // #1430: 子の spawn。後の段の読み込み中に fd 表を埋めて Ctrl+C を送る（読み込みの後の spawn が MFILE になる）
+        starting {
+            val gate = gate(2)
+            val seen = send("/p1/hang 1 | /p2/hang 2; echo no\"tyet\"")
+            step("読み込みが始まらない") { gate.reached.count == 0L }
+            leaveFds(0)
+            press(CTRL_C)
+            gate.release.countDown()
+            interrupted(seen)
+        }
+        // シェルが作るパイプ（ヒアドキュメント）。直前のリダイレクトがファイルを開く所を合図に、番にだけ INT を送る（シェルは番を
+        // 見る所を過ぎているので、気付くのはパイプを作れなかった後）
+        starting {
+            onStat("in") { killGuard(KillSignal.INTERRUPT) }
+            leaveFds(6)
+            val seen = send("nap | cat </home/sub/in <<E; echo no\"tyet\"\nbody\nE")
+            interrupted(seen)
+        }
+    }
+
+    @Test
+    fun `番がいなければ、前の子を刈り取った後の子は新しい前景グループで起こす`() = starting {
+        // #1278・#1430: 番がいる間は、途中の段の後のコマンド置換も番のグループに入る。番がいない（起こせない・上限で片付けた・TERM で
+        // 止まった）ときは、前の子をすべて刈り取っていれば（前景は取り戻してある）、人の残るグループには入れず、新しいグループで起こす
+        val d = "${'$'}"
+        val open = CopyOnWriteArrayList<List<String>>()
+        m.lock.withLockValue {
+            m.scheduler.hooks.afterReapLocked = { mm, p -> if (mm.kernel.foregroundOf(mm.consoleTtyLocked()) == 0) open += p.args }
+        }
+        back(send("x=a; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do x=$d{x}$d{x}; done"))
+        // 2 段目は自分を KILL して、hang が親なしで同じグループに残る。その刈り取りは、1 段目の大きい出力（128 KiB）の空きを待つ間。
+        // 番は、2 段目を起こすときに TERM で止める
+        val stage = "hang </bin/cat >/tmp/h | { kill -s KILL $d$d; }"
+        duringSpawn = {
+            if (it == "sh -c $stage") {
+                duringSpawn = {}
+                killGuard(KillSignal.TERMINATE)
+            }
+        }
+        val seen = send("echo \"${d}x\" | sh -c '$stage' | echo $d(nap)")
+        step("プロンプトに戻らない") { output(seen).endsWith("$ ") }
+        assertEquals(listOf("sh", "hang"), live(), output(seen).takeLast(500))
+        assertFalse(leads[spawned.indexOf("sh -c $stage")], "$spawned $leads")
+        assertTrue(leads[spawned.indexOf("nap")], "$spawned $leads")
+        assertTrue(output(seen).contains("\nnapped\n"), output(seen).takeLast(500))
+        assertEquals(emptyList<List<String>>(), open.toList())
+        m.lock.withLockValue { m.killLocked(m.kernel.processes.all().single { it.args == listOf("hang") }.pid, KillSignal.KILL) }
+        back(seen)
     }
 
     @Test
@@ -1211,7 +1346,8 @@ class ShellTest {
             "x=$d(nap)",
             "nap | cat $d(nap)",
             "noechodie",
-            // 途中の段の大きい出力（128 KiB）の空きを待つ間に刈り取り、その後の段のコマンド置換は新しいグループで動かす
+            // 途中の段の大きい出力（128 KiB）の空きを待つ間に刈り取り、その後の段のコマンド置換を動かす（番がいるので、置換の子は
+            // 番のグループに入る。番がいないときに新しいグループで起こす形は `番がいなければ…` のテスト）
             "x=a; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do x=$d{x}$d{x}; done",
             "echo \"${d}x\" | nap",
             "echo \"${d}x\" | nap | echo $d(nap)",
