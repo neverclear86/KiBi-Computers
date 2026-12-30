@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import pro.ikili.kibicomputers.api.device.DeviceTable
 import pro.ikili.kibicomputers.api.device.DeviceValue
 import pro.ikili.kibicomputers.core.device.CallError
 import pro.ikili.kibicomputers.core.device.CallResult
@@ -14,7 +15,6 @@ import pro.ikili.kibicomputers.core.kernel.boot.BootVolume
 import pro.ikili.kibicomputers.core.kernel.boot.BootVolumeOpener
 import pro.ikili.kibicomputers.core.kernel.event.EventFilter
 import pro.ikili.kibicomputers.core.kernel.event.EventQueue
-import pro.ikili.kibicomputers.core.kernel.event.EventValue
 import pro.ikili.kibicomputers.core.kernel.event.KernelEvent
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSource
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSpec
@@ -270,8 +270,9 @@ class KernelStateRoundTripTest {
             kernel.events.subscribe(q, objects)
         }
         val values = listOf(
-            EventValue.Integer(1), EventValue.Integer(-2), EventValue.Float(0.5), EventValue.Float(-0.0), EventValue.Boolean(true), EventValue.Boolean(false),
-            EventValue.Text("a"), EventValue.Text("日本語"), EventValue.Bytes(byteArrayOf(1)), EventValue.Bytes(byteArrayOf(2, 3)),
+            DeviceValue.of(1), DeviceValue.of(-2), DeviceValue.of(0.5), DeviceValue.of(-0.0), DeviceValue.of(true), DeviceValue.of(false),
+            DeviceValue.of("a"), DeviceValue.of("日本語"), DeviceValue.of(byteArrayOf(1)), DeviceValue.of(byteArrayOf(2, 3)),
+            DeviceValue.none(), nestedValue, DeviceValue.of(listOf(DeviceValue.of("x"))),
         )
         for (event in listOf(KernelEvent("key", "keyboard:1", values), KernelEvent("other"), KernelEvent("timer"), KernelEvent("key"))) {
             kernel.events.post(event, objects, WakeSink.NONE)
@@ -287,6 +288,10 @@ class KernelStateRoundTripTest {
         fillTtys(kernel)
     }
 
+    /** 表と配列と none の入れ子（#1293） */
+    private val nestedValue: DeviceValue =
+        DeviceValue.of(DeviceTable.builder().put("a", DeviceValue.of(listOf(DeviceValue.of(1), DeviceValue.none()))).put(-3, DeviceValue.of("b")).build())
+
     private fun fillDevices(kernel: KernelState) {
         val objects = kernel.objects
         objects.add(DeviceHandle("address-1", "screen"))
@@ -294,6 +299,8 @@ class KernelStateRoundTripTest {
         val values = listOf(
             DeviceValue.none(), DeviceValue.of(1L), DeviceValue.of(2L), DeviceValue.of(2.5), DeviceValue.of(-1.0), DeviceValue.of(true), DeviceValue.of(false),
             DeviceValue.of("s"), DeviceValue.of("t"), DeviceValue.of(byteArrayOf(3)), DeviceValue.of(byteArrayOf(4, 5)),
+            nestedValue, DeviceValue.of(listOf(DeviceValue.of("x"))),
+            DeviceValue.of(DeviceTable.builder().put("other", DeviceValue.of(5)).build()),
         )
         objects.add(PendingDeviceCall(PendingDeviceCall.State.Queued("address-1", "beep", values)))
         objects.add(PendingDeviceCall(PendingDeviceCall.State.Queued("address-2", "eject", emptyList())))

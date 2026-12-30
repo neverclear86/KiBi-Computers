@@ -50,8 +50,15 @@ What a call did to the world does not go back when the computer goes back to an 
 - float: float. A float with an integer value (`10/2`) is sent as an integer
 - string: text. It must be valid UTF-8
 - `peripheral.bytes(s)`: bytes
+- table: an array if its keys are exactly the integers 1 to n (or it is empty), otherwise a table. Keys must be strings or integers. Tables can be nested up to 8 levels. `__index` and `__pairs` are not used
 
-Results come back the same way; text and bytes both become strings. Tables and functions cannot be passed. A call takes at most 32 arguments and 64 KiB of strings, and a method name is at most 64 bytes.
+Results come back the same way; text and bytes both become strings, and arrays and tables both become tables. A none inside a table is the same as a missing key, and a none inside an array leaves a hole. Functions cannot be passed.
+
+A call takes at most 1024 values and 64 KiB of strings; a table counts as one value, plus one for each key (except in an array) and each value in it. A result has the same limits. A method name is at most 64 bytes.
+
+    for i, item in ipairs(peripheral.call(name, "list-items")) do
+        print(item.name, item.count)
+    end
 
 ## ERRORS
 
@@ -69,7 +76,7 @@ A failed call raises a Lua error:
 - Names are addresses, not sides (`left`) or network names
 - A device has one type, its kind
 - Strings that are not UTF-8 must be wrapped with `peripheral.bytes`
-- Tables cannot be passed to or returned from a device
+- Tables passed to a device must not contain themselves or functions, and their keys must be strings or integers
 - A call to a method on the main thread that has not run yet is cancelled when the program ends, and does not run. This holds when the program ends with `terminate`, and also when it ends normally right after `parallel.waitForAny` (parallel(3)) left a coroutine waiting for such a call. CC: Tweaked runs the queued calls even after the program ends
 - Inside a coroutine, a call to a method on the main thread may return without yielding (see DESCRIPTION). CC: Tweaked always yields
 - Where the coroutine cannot yield (for example in a callback of `string.gsub`), a call waits in place instead of raising an error. A coroutine also waits in place when 16 calls of the program are already waiting, or when the whole computer has reached its limit on waiting calls

@@ -5,13 +5,13 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import pro.ikili.kibicomputers.api.device.DeviceValue
 import pro.ikili.kibicomputers.core.kernel.Harness
 import pro.ikili.kibicomputers.core.kernel.Machine
 import pro.ikili.kibicomputers.core.kernel.ResourceLimitException
 import pro.ikili.kibicomputers.core.kernel.TestDriver
 import pro.ikili.kibicomputers.core.kernel.emptyModule
 import pro.ikili.kibicomputers.core.kernel.eventually
-import pro.ikili.kibicomputers.core.kernel.process
 import pro.ikili.kibicomputers.core.kernel.fd.FdIo
 import pro.ikili.kibicomputers.core.kernel.fd.FdTable
 import pro.ikili.kibicomputers.core.kernel.fd.IoResult
@@ -19,6 +19,7 @@ import pro.ikili.kibicomputers.core.kernel.host
 import pro.ikili.kibicomputers.core.kernel.hostCallModule
 import pro.ikili.kibicomputers.core.kernel.io.ByteStream
 import pro.ikili.kibicomputers.core.kernel.kernelThreadNames
+import pro.ikili.kibicomputers.core.kernel.process
 import pro.ikili.kibicomputers.core.kernel.process.ProcessContext
 import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
@@ -32,19 +33,19 @@ import pro.ikili.kibicomputers.core.kernel.vfs.FsException
 import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
 import pro.ikili.kibicomputers.core.kernel.wait.WaitKey
 import pro.ikili.kibicomputers.core.kernel.withLockValue
+import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
-import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /** スケジューラの上でイベントキューを待つ（#63）。 */
 class EventWaitTest {
     private val limit = Duration.ofSeconds(30)
 
-    private fun code(e: KernelEvent): Int = (e.values[0] as EventValue.Integer).value.toInt()
+    private fun code(e: KernelEvent): Int = e.values[0].asLong().toInt()
 
-    private fun ev(type: String = "test", value: Long = 0) = KernelEvent(type, "", listOf(EventValue.Integer(value)))
+    private fun ev(type: String = "test", value: Long = 0) = KernelEvent(type, "", listOf(DeviceValue.of(value)))
 
     /** 待機点型: "test" のキューを開いて待ち、届いたイベントの値で終わる。[handle] にハンドル番号を入れる */
     private fun waitPointDriver(handle: AtomicInteger, resumes: AtomicInteger = AtomicInteger(), extra: (ProcessContext) -> List<WaitKey> = { emptyList() }) =

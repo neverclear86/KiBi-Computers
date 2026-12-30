@@ -2,7 +2,6 @@ package pro.ikili.kibicomputers.core.wasi.p2
 
 import pro.ikili.kibicomputers.core.access.AccessRequestKind
 import pro.ikili.kibicomputers.core.kernel.event.EventBatch
-import pro.ikili.kibicomputers.core.kernel.event.EventValue
 import pro.ikili.kibicomputers.core.kernel.io.PipeEnd
 import pro.ikili.kibicomputers.core.kernel.io.Pipes
 import pro.ikili.kibicomputers.core.kernel.obj.HandleEntry
@@ -223,21 +222,12 @@ internal object KibiP2Kernel {
         listOf(
             CanonValue.Items(
                 batch.events.map { e ->
-                    CanonValue.Fields(listOf(CanonValue.str(e.type), CanonValue.str(e.source), CanonValue.Items(e.values.map(::eventValue))))
+                    CanonValue.Fields(listOf(CanonValue.str(e.type), CanonValue.str(e.source), KibiP2.values(e.values)))
                 },
             ),
             CanonValue.I64(batch.dropped),
         ),
     )
-
-    /** `event-value`（判別子は宣言の順: integer・float・boolean・text・bytes） */
-    private fun eventValue(v: EventValue): CanonValue = when (v) {
-        is EventValue.Integer -> CanonValue.Case(0, CanonValue.I64(v.value))
-        is EventValue.Float -> CanonValue.Case(1, CanonValue.F64(v.value))
-        is EventValue.Boolean -> CanonValue.Case(2, CanonValue.Bool(v.value))
-        is EventValue.Text -> CanonValue.Case(3, CanonValue.str(v.value))
-        is EventValue.Bytes -> CanonValue.Case(4, CanonValue.Bytes(v.toByteArray()))
-    }
 
     private fun u32Clamp(v: Long): CanonValue = CanonValue.I32(v.coerceIn(0L, 0xffff_ffffL).toInt())
 

@@ -275,6 +275,10 @@ internal fun judgeGeneration(store: MachineSaveStore, modules: ModuleStore, id: 
         if (base.asDeltaBase() != ref) return broken("差分の基準が合わない")
         if (base.snapshot.deltaBase != null || base.snapshot.requiresColdBoot) return broken("差分の基準が基準にならない")
     }
+    // 節の版が違うものは、壊れているとは言えない（X13）
+    if (snapshot.sections.any { it.kind == SnapshotSection.KERNEL && it.version != SnapshotSection.KERNEL_VERSION }) {
+        return GenerationVerdict(ColdBootCause.UNREADABLE, detail = "KERNEL 節の版が違う")
+    }
     if (modulesOf(snapshot).any { modules.get(it) == null }) return GenerationVerdict(ColdBootCause.MODULE_MISSING, detail = "モジュールがない")
     return GenerationVerdict(null)
 }

@@ -2,6 +2,7 @@
 
 - 状態: 採用
 - 注記（#1276）: ADR 1276 で改めた。今の決まりは [`docs/design/kibi-abi.md`](../design/kibi-abi.md)
+- 注記（#1293）: 値は、配列と表を持つ 1 つの型（`kibi:kernel/types` の `value`）になった。今の決まりは [`docs/design/kibi-abi.md`](../design/kibi-abi.md) の「値」。決めた理由は [ADR 1293](1293-structured-values.md)
 - Issue: #77（task）。前提: ADR 0065（デバイスのモデルと WIT `kibi:device@0.1.0`）、0066（接続数の上限とハンドルの呼び出し。デバイスは1回だけ引く）、0054（`/dev/device`）、0073（`kibi:*` の WIT と p1 の import の導き方）、0264（Canonical ABI）、0329（待機点への変換）
 - 後続: #108（標準 OS のコマンドと Zig の束縛。ADR 0067 の接続・切断のイベントを受けるのもここ）、#94（Lua の `device`）、#116（SDK の束縛）、#685・#266（p2・p3 の層）、#251（仮の値の確定）
 - 追記（#108）: 標準 OS の Zig の束縛（`kibi.device`）とコマンド（`lsdev`・`devcall`）を作った（ADR 0108）。import は変えていない

@@ -12,19 +12,19 @@ import org.junit.jupiter.api.assertThrows
 import pro.ikili.kibicomputers.api.device.Device
 import pro.ikili.kibicomputers.api.device.DeviceMethods
 import pro.ikili.kibicomputers.api.device.DeviceValue
+import pro.ikili.kibicomputers.core.device.CallResult
 import pro.ikili.kibicomputers.core.device.DeviceHandle
 import pro.ikili.kibicomputers.core.device.DeviceLimits
+import pro.ikili.kibicomputers.core.device.DeviceValueCodec
 import pro.ikili.kibicomputers.core.device.PendingDeviceCall
-import pro.ikili.kibicomputers.core.device.CallResult
 import pro.ikili.kibicomputers.core.kernel.Harness
-import pro.ikili.kibicomputers.core.kernel.ProcessKilledException
 import pro.ikili.kibicomputers.core.kernel.Machine
+import pro.ikili.kibicomputers.core.kernel.ProcessKilledException
 import pro.ikili.kibicomputers.core.kernel.TestDriver
 import pro.ikili.kibicomputers.core.kernel.VOID
 import pro.ikili.kibicomputers.core.kernel.event.EventFilter
 import pro.ikili.kibicomputers.core.kernel.event.EventLimits
 import pro.ikili.kibicomputers.core.kernel.event.EventQueue
-import pro.ikili.kibicomputers.core.kernel.event.EventValue
 import pro.ikili.kibicomputers.core.kernel.event.KernelEvent
 import pro.ikili.kibicomputers.core.kernel.eventually
 import pro.ikili.kibicomputers.core.kernel.fd.FdTable
@@ -68,6 +68,7 @@ import pro.ikili.kibicomputers.core.runtime.component.canon.CanonValue
 import pro.ikili.kibicomputers.core.runtime.component.link.ComponentCall
 import pro.ikili.kibicomputers.core.runtime.component.link.HostInterface
 import pro.ikili.kibicomputers.core.runtime.component.link.ResourceTable
+import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 import pro.ikili.kibicomputers.core.wasi.kibi.KibiProcess
 import pro.ikili.kibicomputers.core.wasi.p1.P1
 import pro.ikili.kibicomputers.core.wasi.p1.P1Canonical
@@ -78,6 +79,7 @@ import pro.ikili.kibicomputers.core.wasi.p2.DescriptorEntry
 import pro.ikili.kibicomputers.core.wasi.p2.DirectoryStreamEntry
 import pro.ikili.kibicomputers.core.wasi.p2.ErrorEntry
 import pro.ikili.kibicomputers.core.wasi.p2.KernelEntry
+import pro.ikili.kibicomputers.core.wasi.p2.KibiP2
 import pro.ikili.kibicomputers.core.wasi.p2.KibiP2Host
 import pro.ikili.kibicomputers.core.wasi.p2.MarkerEntry
 import pro.ikili.kibicomputers.core.wasi.p2.P2
@@ -93,7 +95,6 @@ import java.time.Duration
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
-import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
  * 登録したホスト関数を全部、最大の引数・満杯の表で呼び、確保したバイト数と触った表の項目の数が、払った燃料に見合うことを確かめる（#1290。原則 15）。
@@ -168,7 +169,7 @@ class HostFunctionWorkTest {
         /** 中身のいっぱい入ったイベントキュー */
         fun queue(): EventQueue = EventQueue(EventFilter.ALL, EventLimits.MAX_CAPACITY).also {
             add(it)
-            val payload = listOf(EventValue.Bytes(ByteArray(EventLimits.MAX_PAYLOAD_BYTES)))
+            val payload = listOf(DeviceValue.of(ByteArray(EventLimits.MAX_PAYLOAD_BYTES)))
             ctx.withKernelLock { repeat(EventLimits.MAX_PENDING_BYTES / EventLimits.MAX_PAYLOAD_BYTES) { _ -> it.offer(KernelEvent("e", "s", payload), ctx.wakeSink) } }
         }
 
@@ -231,13 +232,13 @@ class HostFunctionWorkTest {
             children.clear()
         }
 
-        fun finished(): PendingDeviceCall = PendingDeviceCall(PendingDeviceCall.State.Done(CallResult.Values(listOf(PAYLOAD)))).also { add(it) }
+        fun finished(): PendingDeviceCall = PendingDeviceCall(PendingDeviceCall.State.Done(CallResult.Values(FULL_VALUES))).also { add(it) }
     }
 
     private class LoadDevice : Device {
         override val kind: String = "test:device"
         override val methods: DeviceMethods = DeviceMethods.builder().apply {
-            direct("echo") { _, _ -> arrayOf(PAYLOAD) }
+            direct("echo") { _, _ -> FULL_VALUES.toTypedArray() }
             for (i in 1 until DeviceLimits.MAX_METHODS) direct("m$i".padEnd(DeviceLimits.MAX_METHOD_BYTES, 'x')) { _, _ -> emptyArray() }
         }.build()
     }
@@ -333,14 +334,17 @@ class HostFunctionWorkTest {
 
         fun tty(): Long = fd(Tty(4_096, 16_384))
 
-        /** device の値の並び（64 KiB の bytes 1 つ） */
+        /** device の値の並び（[FULL_VALUES] と同じ形） */
         fun values(): LongArray {
             val content = space(DeviceLimits.MAX_PAYLOAD_BYTES)
-            val p = space(P1Canonical.DEVICE_VALUE_SIZE)
-            mem.writeU8(p.toInt(), P1Canonical.DEVICE_VALUE_BYTES)
-            mem.writeI32(p.toInt() + 8, content.toInt())
-            mem.writeI32(p.toInt() + 12, DeviceLimits.MAX_PAYLOAD_BYTES)
-            return longArrayOf(p, 1)
+            val p = space(DeviceLimits.MAX_VALUES * P1Canonical.VALUE_SIZE)
+            for ((i, v) in FULL_VALUES.withIndex()) {
+                val at = p.toInt() + i * P1Canonical.VALUE_SIZE
+                mem.writeU8(at, if (v.type == DeviceValue.Type.TEXT) DeviceValueCodec.TEXT else DeviceValueCodec.BYTES)
+                mem.writeI32(at + 8, content.toInt())
+                mem.writeI32(at + 12, v.payloadBytes().toInt())
+            }
+            return longArrayOf(p, DeviceLimits.MAX_VALUES.toLong())
         }
 
         /** 残りが数個になるまで fd 表を埋める */
@@ -651,7 +655,7 @@ class HostFunctionWorkTest {
         ex("$bus#[static]device.open") { listOf(CanonValue.str(ADDRESS)) }
         for (n in listOf("info", "methods")) ex("$bus#[method]device.$n") { listOf(device()) }
         for (n in listOf("invoke", "start")) {
-            ex("$bus#[method]device.$n") { listOf(device(), CanonValue.str("echo"), CanonValue.Items(listOf(CanonValue.Case(P1Canonical.DEVICE_VALUE_BYTES, bytes)))) }
+            ex("$bus#[method]device.$n") { listOf(device(), CanonValue.str("echo"), KibiP2.values(FULL_VALUES)) }
         }
         ex("$bus#[method]pending-call.take") { listOf(kernel(g.finished().id, "pending-call")) }
         ex("$bus-poll#subscribe") { listOf(kernel(g.finished().id, "pending-call")) }
@@ -1036,7 +1040,9 @@ class HostFunctionWorkTest {
 
         /** 1 文字の名前が並ぶ、いちばん長いパス */
         val DEEP: String = "a/".repeat(VfsPath.MAX_PATH_BYTES / 2 - 1) + "a"
-        val PAYLOAD: DeviceValue = DeviceValue.of(ByteArray(DeviceLimits.MAX_PAYLOAD_BYTES))
+        /** 個数（1,024）と中身（64 KiB）の両方が上限の値の並び。1 文字の text と、残りを埋める bytes（#1293） */
+        val FULL_VALUES: List<DeviceValue> =
+            List(DeviceLimits.MAX_VALUES - 1) { DeviceValue.of("x") } + DeviceValue.of(ByteArray(DeviceLimits.MAX_PAYLOAD_BYTES - DeviceLimits.MAX_VALUES + 1))
 
         /** ソケットを作れないので、まだハンドルのない resource（#164） */
         val SOCKET_RESOURCES = setOf("tcp-socket", "udp-socket", "incoming-datagram-stream", "outgoing-datagram-stream", "resolve-address-stream")

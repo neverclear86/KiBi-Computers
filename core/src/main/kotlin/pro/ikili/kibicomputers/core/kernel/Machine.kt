@@ -1,6 +1,7 @@
 package pro.ikili.kibicomputers.core.kernel
 
 import org.jetbrains.annotations.ApiStatus
+import pro.ikili.kibicomputers.api.device.DeviceValue
 import pro.ikili.kibicomputers.core.device.AttachedDevice
 import pro.ikili.kibicomputers.core.device.DeviceBus
 import pro.ikili.kibicomputers.core.device.DeviceDispatcher
@@ -20,7 +21,6 @@ import pro.ikili.kibicomputers.core.persist.RestoreRequest
 import pro.ikili.kibicomputers.core.kernel.event.EventFilter
 import pro.ikili.kibicomputers.core.kernel.event.EventLimits
 import pro.ikili.kibicomputers.core.kernel.event.EventQueue
-import pro.ikili.kibicomputers.core.kernel.event.EventValue
 import pro.ikili.kibicomputers.core.kernel.event.KernelEvent
 import pro.ikili.kibicomputers.core.kernel.event.RestoreEvents
 import pro.ikili.kibicomputers.core.kernel.fd.FdPlacement
@@ -1604,7 +1604,7 @@ public class Machine private constructor(
         // 「保存から戻った」を知らせる（#87、ADR 0087）。索引と待ちを戻した後なので、戻したキューに届き、待っているプロセスが起きる。
         // 起きたプロセスは、この復元の quiesce が閉じる（受け手が返る）まで割り当てられない。受け手より前に入れるので、受け手の中で
         // つなぎ直したデバイスのイベントや tty-resize より先に並ぶ
-        val values = listOf(EventValue.Integer(jump.realtimeNanos), EventValue.Integer(jump.worldTicks))
+        val values = listOf(DeviceValue.of(jump.realtimeNanos), DeviceValue.of(jump.worldTicks))
         restoredEventQueues = kernel.events.post(KernelEvent(RestoreEvents.TYPE, RestoreEvents.SOURCE, values), kernel.objects, wakeSink)
         // 前段で開けずに表から落としたマウントを知らせる（#56。保存したときの位置で1回だけ。失敗・取り消し・冷えた起動では出さない）
         for ((diskId, point) in prepared.droppedDisks) postDiskEventLocked(DiskEvents.REMOVED, diskId, point)
@@ -2713,7 +2713,7 @@ public class Machine private constructor(
             if (restoringValue) return@withLockValue
             val tty = consoleTtyLocked()
             if (tty.resize(size)) {
-                val values = listOf(EventValue.Integer(columns.toLong()), EventValue.Integer(rows.toLong()), EventValue.Integer(tty.sizeGeneration))
+                val values = listOf(DeviceValue.of(columns.toLong()), DeviceValue.of(rows.toLong()), DeviceValue.of(tty.sizeGeneration))
                 kernel.events.post(KernelEvent(TtyLimits.RESIZE_EVENT_TYPE, TtyLimits.CONSOLE_SOURCE, values), kernel.objects, wakeSink)
             }
         }
@@ -3000,7 +3000,7 @@ public class Machine private constructor(
         val queue = kernel.objects[timer.eventQueueId] as? EventQueue ?: return
         // イベントで知らせた回数は読んだことにする（数えた回数は READABLE のためだけに残さない）
         timer.read()
-        val event = KernelEvent(TimerLimits.EVENT_TYPE, "", listOf(EventValue.Integer(timer.eventTag), EventValue.Integer(count)))
+        val event = KernelEvent(TimerLimits.EVENT_TYPE, "", listOf(DeviceValue.of(timer.eventTag), DeviceValue.of(count)))
         kernel.events.deliverTo(queue, event, kernel.objects, wakeSink)
     }
 
@@ -3765,7 +3765,7 @@ public class Machine private constructor(
 
     /** ディスクのイベント（[DiskEvents]）を出す（カーネルロックの中） */
     private fun postDiskEventLocked(kind: String, diskId: String, point: String) {
-        val values = listOf(EventValue.Text(diskId), EventValue.Text(point))
+        val values = listOf(DeviceValue.of(diskId), DeviceValue.of(point))
         kernel.events.post(KernelEvent(kind, DiskEvents.SOURCE, values), kernel.objects, wakeSink)
     }
 

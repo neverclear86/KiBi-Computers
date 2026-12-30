@@ -79,6 +79,8 @@ static void print_values(const kibi_device_list_value_t *l) {
             for (size_t j = 0; j < v->val.text.len; j++) printf("%02x", (unsigned char)v->val.text.ptr[j]);
             break;
         case KIBI_DEVICE_VALUE_BYTES: printf(" y:%zu", v->val.bytes.len); break;
+        case KIBI_DEVICE_VALUE_ARRAY: printf(" a:%u", v->val.count); break;
+        case KIBI_DEVICE_VALUE_TABLE: printf(" m:%u", v->val.count); break;
         default: printf(" ?%u", v->tag);
         }
     }
@@ -314,13 +316,13 @@ static int run_errors(const char *a) {
     print_result("name-utf8", &r);
     kibi_device_invoke((uint32_t)h, (const char *)0x7ffffff0, 8, NULL, 0, &r);
     print_result("name-fault", &r);
-    // 引数の数: 32 は通り、33 は too-big
-    static kibi_device_value_t many[33];
-    for (int i = 0; i < 33; i++) many[i] = integer(i);
-    kibi_device_invoke((uint32_t)h, "echo", 4, many, 32, &r);
-    printf("args32 %s %zu\n", r.is_err ? "err" : "ok", r.is_err ? 0 : r.val.ok.len);
-    kibi_device_invoke((uint32_t)h, "echo", 4, many, 33, &r);
-    print_result("args33", &r);
+    // 引数の数: 1024 は通り、1025 は too-big
+    static kibi_device_value_t many[1025];
+    for (int i = 0; i < 1025; i++) many[i] = integer(i);
+    kibi_device_invoke((uint32_t)h, "echo", 4, many, 1024, &r);
+    printf("args1024 %s %zu\n", r.is_err ? "err" : "ok", r.is_err ? 0 : r.val.ok.len);
+    kibi_device_invoke((uint32_t)h, "echo", 4, many, 1025, &r);
+    print_result("args1025", &r);
     // text・bytes の合計: 64 KiB は通り、1 バイト超えたら too-big（中身は読まない: ptr が範囲外でも too-big）
     memset(big, 'x', sizeof big);
     kibi_device_value_t two[2];
@@ -333,7 +335,7 @@ static int run_errors(const char *a) {
     print_result("payload-over", &r);
     // 判別子の誤り
     kibi_device_value_t odd = integer(1);
-    odd.tag = 6;
+    odd.tag = 8;
     kibi_device_invoke((uint32_t)h, "echo", 4, &odd, 1, &r);
     print_result("tag", &r);
     // text の UTF-8 の誤り・範囲外

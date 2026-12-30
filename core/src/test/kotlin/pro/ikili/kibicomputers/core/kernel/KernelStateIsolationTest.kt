@@ -3,11 +3,11 @@ package pro.ikili.kibicomputers.core.kernel
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import pro.ikili.kibicomputers.api.device.DeviceValue
 import pro.ikili.kibicomputers.core.kernel.boot.BootVolume
 import pro.ikili.kibicomputers.core.kernel.boot.BootVolumeOpener
 import pro.ikili.kibicomputers.core.kernel.event.EventFilter
 import pro.ikili.kibicomputers.core.kernel.event.EventQueue
-import pro.ikili.kibicomputers.core.kernel.event.EventValue
 import pro.ikili.kibicomputers.core.kernel.event.KernelEvent
 import pro.ikili.kibicomputers.core.kernel.io.ByteStream
 import pro.ikili.kibicomputers.core.kernel.obj.HandleEntry
@@ -72,7 +72,7 @@ class KernelStateIsolationTest {
         val all = EventQueue(EventFilter.ALL)
         state.objects.add(all)
         state.events.subscribe(all, state.objects)
-        val values = listOf(EventValue.Integer(1), EventValue.Float(0.5), EventValue.Boolean(true), EventValue.Text("a"), EventValue.Bytes(byteArrayOf(1)))
+        val values = listOf(DeviceValue.of(1), DeviceValue.of(0.5), DeviceValue.of(true), DeviceValue.of("a"), DeviceValue.of(byteArrayOf(1)))
         repeat(5) { state.events.post(KernelEvent("key", "keyboard:1", values), state.objects, WakeSink.NONE) }
         process.handles.insert(HandleEntry(queue.id))
         // タイマー: 鳴った回数を持つ繰り返しのタイマーと、イベントを出すタイマー、時計（#64）

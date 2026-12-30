@@ -3,12 +3,12 @@ package pro.ikili.kibicomputers.core.wasi.kibi
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import pro.ikili.kibicomputers.api.device.DeviceValue
 import pro.ikili.kibicomputers.core.kernel.Harness
 import pro.ikili.kibicomputers.core.kernel.Machine
 import pro.ikili.kibicomputers.core.kernel.TestDriver
 import pro.ikili.kibicomputers.core.kernel.emptyModule
 import pro.ikili.kibicomputers.core.kernel.event.EventLimits
-import pro.ikili.kibicomputers.core.kernel.event.EventValue
 import pro.ikili.kibicomputers.core.kernel.event.KernelEvent
 import pro.ikili.kibicomputers.core.kernel.fd.FdTable
 import pro.ikili.kibicomputers.core.kernel.io.ByteStream
@@ -21,9 +21,9 @@ import pro.ikili.kibicomputers.core.kernel.stateOf
 import pro.ikili.kibicomputers.core.kernel.tickUntilTrue
 import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
+import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 import java.time.Duration
 import java.util.concurrent.atomic.AtomicReference
-import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /** 独自拡張 `kibi:kernel/events` の意味の部分（[KibiEvents]。#73） */
 class KibiEventsTest {
@@ -56,12 +56,12 @@ class KibiEventsTest {
     fun `開いて取り出すと、受け取る種類だけが届き、あふれた数をdroppedで知らせる`() = inProcess { ctx, m ->
         val q = KibiEvents.open(ctx, listOf("a", "c"), 2)
         val values = listOf(
-            EventValue.Integer(-1),
-            EventValue.Float(2.5),
-            EventValue.Boolean(true),
-            EventValue.Text(""),
-            EventValue.Text("\uD800x"),
-            EventValue.Bytes(ByteArray(0)),
+            DeviceValue.of(-1),
+            DeviceValue.of(2.5),
+            DeviceValue.of(true),
+            DeviceValue.of(""),
+            DeviceValue.of("\uD800x"),
+            DeviceValue.of(ByteArray(0)),
         )
         m.postEvent(KernelEvent("a", "src", values))
         m.postEvent(KernelEvent("b"))

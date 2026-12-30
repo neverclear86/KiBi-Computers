@@ -6,6 +6,8 @@ import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import pro.ikili.kibicomputers.api.device.DeviceTable
+import pro.ikili.kibicomputers.api.device.DeviceValue
 import pro.ikili.kibicomputers.core.kernel.ResourceLimitException
 import pro.ikili.kibicomputers.core.kernel.obj.ObjectTable
 import pro.ikili.kibicomputers.core.kernel.wait.WaitCondition
@@ -26,7 +28,7 @@ class EventQueueTest {
     private val objects = ObjectTable()
     private val sink = RecordingSink()
 
-    private fun ev(type: String = "t", vararg values: EventValue) = KernelEvent(type, "", values.toList())
+    private fun ev(type: String = "t", vararg values: DeviceValue) = KernelEvent(type, "", values.toList())
 
     private fun queue(hub: EventHub, filter: EventFilter = EventFilter.ALL, capacity: Int = EventLimits.DEFAULT_CAPACITY): EventQueue =
         EventQueue(filter, capacity).also {
@@ -40,15 +42,15 @@ class EventQueueTest {
     fun `FIFOで取り出せ、maxで一部だけ取れる`() {
         val q = EventQueue(EventFilter.ALL).also { objects.add(it) }
         assertFalse(q.isReady(WaitCondition.READABLE))
-        for (i in 1..3) q.offer(ev("t", EventValue.Integer(i.toLong())), sink)
+        for (i in 1..3) q.offer(ev("t", DeviceValue.of(i.toLong())), sink)
         assertTrue(q.isReady(WaitCondition.READABLE))
         assertFalse(q.isReady(WaitCondition.WRITABLE))
         assertTrue(q.canWait(WaitCondition.READABLE))
         assertFalse(q.canWait(WaitCondition.WRITABLE))
         val first = q.take(2)
-        assertEquals(listOf(1L, 2L), first.events.map { (it.values[0] as EventValue.Integer).value })
+        assertEquals(listOf(1L, 2L), first.events.map { it.values[0].asLong() })
         assertEquals(1, q.size)
-        assertEquals(listOf(3L), q.take(10).events.map { (it.values[0] as EventValue.Integer).value })
+        assertEquals(listOf(3L), q.take(10).events.map { it.values[0].asLong() })
         assertEquals(0, q.pendingBytes)
         assertTrue(q.take(1).isEmpty)
         assertThrows<IllegalArgumentException> { q.take(0) }
@@ -108,7 +110,7 @@ class EventQueueTest {
         val hub = EventHub()
         val q1 = queue(hub)
         val q2 = queue(hub)
-        val e = ev("x", EventValue.Text("hello"))
+        val e = ev("x", DeviceValue.of("hello"))
         assertEquals(2, hub.post(e, objects, sink))
         assertTrue(q1.take(1).events[0] === q2.take(1).events[0])
     }
@@ -215,12 +217,12 @@ class EventQueueTest {
         assertThrows<IllegalArgumentException> { KernelEvent("あ".repeat(22)) }
         assertThrows<IllegalArgumentException> { KernelEvent("t", "s".repeat(EventLimits.MAX_SOURCE_BYTES + 1)) }
         KernelEvent("t", "s".repeat(EventLimits.MAX_SOURCE_BYTES))
-        assertThrows<IllegalArgumentException> { KernelEvent("t", "", List(EventLimits.MAX_VALUES + 1) { EventValue.Boolean(true) }) }
-        KernelEvent("t", "", List(EventLimits.MAX_VALUES) { EventValue.Boolean(true) })
+        assertThrows<IllegalArgumentException> { KernelEvent("t", "", List(EventLimits.MAX_VALUES + 1) { DeviceValue.of(true) }) }
+        KernelEvent("t", "", List(EventLimits.MAX_VALUES) { DeviceValue.of(true) })
         val half = EventLimits.MAX_PAYLOAD_BYTES / 2
-        KernelEvent("t", "", listOf(EventValue.Text("a".repeat(half)), EventValue.Bytes(ByteArray(half))))
+        KernelEvent("t", "", listOf(DeviceValue.of("a".repeat(half)), DeviceValue.of(ByteArray(half))))
         assertThrows<IllegalArgumentException> {
-            KernelEvent("t", "", listOf(EventValue.Text("a".repeat(half)), EventValue.Bytes(ByteArray(half + 1))))
+            KernelEvent("t", "", listOf(DeviceValue.of("a".repeat(half)), DeviceValue.of(ByteArray(half + 1))))
         }
         assertThrows<IllegalArgumentException> { EventFilter(List(EventLimits.MAX_FILTER_TYPES + 1) { "t$it" }.toSet()) }
         assertThrows<IllegalArgumentException> { EventFilter(setOf("")) }
@@ -232,33 +234,37 @@ class EventQueueTest {
         assertEquals(base, KernelEvent("t").footprint)
         assertEquals(base + EventLimits.OBJECT_OVERHEAD_BYTES + 3, KernelEvent("t", "src").footprint)
         for (n in listOf(1, 2, EventLimits.MAX_VALUES)) {
-            val e = KernelEvent("t", "", List(n) { EventValue.Integer(it.toLong()) })
+            val e = KernelEvent("t", "", List(n) { DeviceValue.of(it.toLong()) })
             assertEquals(base + n * EventLimits.EVENT_VALUE_OVERHEAD_BYTES, e.footprint)
         }
-        val text = KernelEvent("t", "", listOf(EventValue.Text("日本")))
+        val text = KernelEvent("t", "", listOf(DeviceValue.of("日本")))
         assertEquals(base + EventLimits.EVENT_VALUE_OVERHEAD_BYTES + EventLimits.OBJECT_OVERHEAD_BYTES + 6, text.footprint)
-        val bytes = KernelEvent("t", "", listOf(EventValue.Bytes(ByteArray(10))))
+        val bytes = KernelEvent("t", "", listOf(DeviceValue.of(ByteArray(10))))
         assertEquals(base + EventLimits.EVENT_VALUE_OVERHEAD_BYTES + EventLimits.OBJECT_OVERHEAD_BYTES + 10, bytes.footprint)
+        // 入れ子の中まで数える: 表（2 つ分）の中の、text のキーと、数 1 つの配列
+        val each = EventLimits.EVENT_VALUE_OVERHEAD_BYTES
+        val nested = DeviceValue.of(DeviceTable.builder().put("ab", DeviceValue.of(listOf(DeviceValue.of(1)))).build())
+        assertEquals(base + 4 * each + 4 * EventLimits.OBJECT_OVERHEAD_BYTES + 2, KernelEvent("t", "", listOf(nested)).footprint)
         // MAX_VALUES 個の数値を持つイベントは、空のイベントより値の数 × 固定のコストだけ大きい
-        val numbers = KernelEvent("t", "", List(EventLimits.MAX_VALUES) { EventValue.Float(it.toDouble()) })
+        val numbers = KernelEvent("t", "", List(EventLimits.MAX_VALUES) { DeviceValue.of(it.toDouble()) })
         assertTrue(numbers.footprint >= EventLimits.MAX_VALUES * EventLimits.EVENT_VALUE_OVERHEAD_BYTES)
     }
 
     @Test
     fun `Bytesは写しを持ち、中身で比べる`() {
         val src = byteArrayOf(1, 2, 3)
-        val b = EventValue.Bytes(src)
+        val b = DeviceValue.of(src)
         src[0] = 9
-        assertEquals(1, b.toByteArray()[0])
-        b.toByteArray()[1] = 9
-        assertEquals(2, b.toByteArray()[1])
-        assertEquals(EventValue.Bytes(byteArrayOf(1, 2, 3)), b)
-        assertNotEquals(EventValue.Bytes(byteArrayOf(1, 2)), b)
-        val values = arrayListOf<EventValue>(EventValue.Integer(1))
+        assertEquals(1, b.asBytes()[0])
+        b.asBytes()[1] = 9
+        assertEquals(2, b.asBytes()[1])
+        assertEquals(DeviceValue.of(byteArrayOf(1, 2, 3)), b)
+        assertNotEquals(DeviceValue.of(byteArrayOf(1, 2)), b)
+        val values = arrayListOf(DeviceValue.of(1))
         val e = KernelEvent("t", "", values)
-        values += EventValue.Integer(2)
+        values += DeviceValue.of(2)
         assertEquals(1, e.values.size)
-        assertEquals(KernelEvent("t", "", listOf(EventValue.Integer(1))), e)
+        assertEquals(KernelEvent("t", "", listOf(DeviceValue.of(1))), e)
     }
 
     @Test

@@ -11,15 +11,7 @@ description: Listing connected devices and calling their methods (calls that wai
 // kibi-device/types.wit
 package kibi:device@0.1.0;
 interface types {
-    use kibi:kernel/types@0.1.0.{error-code};
-    variant value {
-        none,
-        integer(s64),
-        float(f64),
-        boolean(bool),
-        text(string),
-        bytes(list<u8>),
-    }
+    use kibi:kernel/types@0.1.0.{error-code, value};
     record device-info {
         address: string,
         kind: string,
@@ -38,7 +30,7 @@ interface types {
 }
 ```
 
-- `value` is a value without nesting. Its case names are the same as `event-value` in `kibi:kernel/events`, but the discriminant numbers differ (starting from `none` = 0)
+- `value` is the same type as event values, and can hold arrays and tables ([Values](./kibi-kernel.md#values-value)). The arguments and the results each have up to 1,024 values counting headers and contents, up to 8 levels of nesting (both provisional), and up to 64 KiB of `text` and `bytes` in total. A result over a limit is `failed`, because the method has already run
 - `device-info.address` is a lowercase UUID (36 characters), and `kind` is `<namespace>:<name>` (for example `kibicomputers:screen`)
 - A method whose `method-info.main-thread` is true runs on the game's main thread during the next tick, so its result takes time
 
@@ -102,7 +94,7 @@ Module: `kibi:device/bus@0.1.0`
 
 | Type | Layout | Size / align |
 | --- | --- | --- |
-| `value` | Discriminant `u8 @0`, value `@8` (`integer` and `float` are 8 bytes, `boolean` is a `u8`, `text` and `bytes` are `ptr @8` and `len @12`) | 16 / 8 |
+| `value` | Discriminant `u8 @0`, value `@8` (`integer` and `float` are 8 bytes, `boolean` is a `u8`, `text` and `bytes` are `ptr @8` and `len @12`, `array` and `table` are a `u32 @8`) | 16 / 8 |
 | `device-info` | `address` `ptr @0`, `len @4`; `kind` `ptr @8`, `len @12` | 16 / 4 |
 | `method-info` | `name` `ptr @0`, `len @4`; `main-thread: u8 @8` | 12 / 4 |
 | `call-error` | Discriminant `u8 @0`; for `kernel`, the `error-code` `u8 @4`; for `bad-arguments` and `failed`, `ptr @4` and `len @8` | 12 / 4 |
@@ -110,7 +102,7 @@ Module: `kibi:device/bus@0.1.0`
 | `result<device, call-error>`, `result<pending-call, call-error>` | Discriminant `u8 @0`; if ok, the handle `u32 @4`; if err, `call-error @4` | 16 / 4 |
 | `option<result<list<value>, call-error>>` | Discriminant `u8 @0`, `result @4` | 20 / 4 |
 
-The `value` discriminants are `none` = 0, `integer` = 1, `float` = 2, `boolean` = 3, `text` = 4, `bytes` = 5. The `call-error` discriminants are `kernel` = 0, `detached` = 1, `no-such-method` = 2, `bad-arguments` = 3, `failed` = 4.
+The `value` discriminants are `none` = 0, `integer` = 1, `float` = 2, `boolean` = 3, `text` = 4, `bytes` = 5, `array` = 6, `table` = 7. The `call-error` discriminants are `kernel` = 0, `detached` = 1, `no-such-method` = 2, `bad-arguments` = 3, `failed` = 4.
 
 ## Argument and handle mistakes
 
@@ -120,9 +112,11 @@ The `value` discriminants are `none` = 0, `integer` = 1, `float` = 2, `boolean` 
 | --- | --- |
 | `method` over 64 bytes (before reading it) | `kernel(name-too-long)` |
 | The `args` ptr not aligned to 8 (even with length 0; before the other checks of `args`) | Trap |
-| Over 32 `args` (before reading the elements) | `kernel(too-big)` |
+| Over 1,024 `args`, counting headers and contents (before reading the elements) | `kernel(too-big)` |
 | The total length of `text` and `bytes` over 64 KiB (before reading the contents) | `kernel(too-big)` |
-| A `value` discriminant outside 0 to 5, or a UTF-8 mistake | `kernel(invalid)` |
+| A `value` discriminant outside 0 to 7, or a UTF-8 mistake | `kernel(invalid)` |
+| More than 8 levels of nesting | `kernel(too-big)` |
+| Too few values after a header, a table key that is neither `text` nor `integer`, or the same key twice in one table | `kernel(invalid)` |
 | An argument location outside the linear memory | `kernel(fault)` |
 | An invalid handle to `invoke`, `start`, or `take` | `kernel(bad-descriptor)` |
 | An invalid handle to `info`, `methods`, or `[resource-drop]*` | Trap |

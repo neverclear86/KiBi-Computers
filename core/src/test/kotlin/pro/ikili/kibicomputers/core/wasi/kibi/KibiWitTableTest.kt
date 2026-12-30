@@ -4,6 +4,8 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import pro.ikili.kibicomputers.api.device.DeviceValue
+import pro.ikili.kibicomputers.core.device.DeviceValueCodec
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1
 import pro.ikili.kibicomputers.core.wasi.p1.WasiP1Kibi
 import java.io.File
@@ -437,11 +439,20 @@ class KibiWitTableTest {
     }
 
     @Test
-    fun `kibi_deviceのvalueとkibi_kernelのevent-valueはnoneを除いて同じcase名の並び`() {
-        val value = variantCases(witText("kibi-device/types.wit"), "value")
-        val event = variantCases(witText("kibi-kernel/events.wit"), "event-value")
-        assertEquals(listOf("integer", "float", "boolean", "text", "bytes"), event)
-        assertEquals(listOf("none") + event, value)
+    fun `値の型はkibi_kernelのtypesに1つだけで、case名の並びは判別子とDeviceValueの種類に合う`() {
+        val value = variantCases(witText("kibi-kernel/types.wit"), "value")
+        assertEquals(DeviceValue.Type.entries.map { it.name.lowercase() }, value)
+        val tags = mapOf(
+            "none" to DeviceValueCodec.NONE, "integer" to DeviceValueCodec.INTEGER, "float" to DeviceValueCodec.FLOAT, "boolean" to DeviceValueCodec.BOOLEAN,
+            "text" to DeviceValueCodec.TEXT, "bytes" to DeviceValueCodec.BYTES, "array" to DeviceValueCodec.ARRAY, "table" to DeviceValueCodec.TABLE,
+        )
+        assertEquals(value.indices.toList(), value.map { tags[it] })
+        // イベントとデバイスは、use で同じ型を使う（別の型を持たない。#1293）
+        for (file in listOf("kibi-kernel/events.wit", "kibi-device/types.wit")) {
+            val text = witText(file).lines().joinToString("\n") { it.substringBefore("//") }
+            assertTrue(Regex("""use\s+\S*types\S*\.\{error-code, value}""").containsMatchIn(text), file)
+            assertFalse(Regex("""variant\s+\S*value""").containsMatchIn(text), file)
+        }
     }
 
     @Test

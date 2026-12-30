@@ -13,7 +13,6 @@ import pro.ikili.kibicomputers.core.kernel.boot.BootVolume
 import pro.ikili.kibicomputers.core.kernel.boot.BootVolumeOpener
 import pro.ikili.kibicomputers.core.kernel.event.EventFilter
 import pro.ikili.kibicomputers.core.kernel.event.EventQueue
-import pro.ikili.kibicomputers.core.kernel.event.EventValue
 import pro.ikili.kibicomputers.core.kernel.process.KernelDrivers
 import pro.ikili.kibicomputers.core.kernel.process.KillSignal
 import pro.ikili.kibicomputers.core.kernel.process.ProcessDriverFactory
@@ -183,7 +182,7 @@ class DiskHotplugTest {
     /** キューにある、ディスクのイベント（種類, 識別子, 位置） */
     private fun Machine.diskEvents(q: EventQueue): List<Triple<String, String, String>> = lock.withLockValue {
         q.pendingEvents().filter { it.type.startsWith("disk-") }.map {
-            Triple(it.type, (it.values[0] as EventValue.Text).value, (it.values[1] as EventValue.Text).value)
+            Triple(it.type, it.values[0].asText(), it.values[1].asText())
         }
     }
 

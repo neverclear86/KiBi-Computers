@@ -33,6 +33,7 @@ import pro.ikili.kibicomputers.core.persist.RestoreListener
 import pro.ikili.kibicomputers.core.persist.RestoreOutcome
 import pro.ikili.kibicomputers.core.persist.RestoreRequest
 import pro.ikili.kibicomputers.core.persist.RestoreSource
+import pro.ikili.kibicomputers.core.persist.SnapshotSection
 import pro.ikili.kibicomputers.core.persist.SaveReadiness
 import pro.ikili.kibicomputers.core.persist.StoreChange
 import pro.ikili.kibicomputers.core.persist.StoreChangeHook
@@ -40,6 +41,7 @@ import pro.ikili.kibicomputers.core.persist.judgeRestore
 import pro.ikili.kibicomputers.core.persist.modelCapture
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
 import java.io.IOException
+import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
@@ -359,12 +361,23 @@ class SaveCrashScenesRestoreTest {
         second.m.close()
     }
 
+    /** 世代ファイルの先頭の節（`KERNEL`）の版を [version] にする。外枠は magic・版（u16）・MOD の版（writeUTF）・UUID・世代、節は種類（u16）・版（u16）から始まる */
+    private fun ByteArray.withKernelVersion(version: Int): ByteArray = also {
+        val buf = ByteBuffer.wrap(it)
+        val section = 8 + buf.getShort(6) + 16 + 8
+        check(buf.getShort(section).toInt() == SnapshotSection.KERNEL && buf.getShort(section + 2).toInt() == SnapshotSection.KERNEL_VERSION) { "KERNEL 節が先頭にない" }
+        buf.putShort(section + 2, version.toShort())
+    }
+
     @Test
     fun `壊れているとは言えない世代では、前へ進まず、1つも消さない`() = world {
         // KILLED 節はファイルの末尾にあり、殺した pid がなければ 種類 2・版 2・長さ 4・個数 4・理由 1 の 13 バイト
         val cases: List<Pair<String, MachineSaveStore.(UUID) -> Unit>> = listOf(
             "形式の版を知らない" to { id -> corrupt(id, 2) { b -> b.also { it[5]++ } } },
             "KILLED 節の版を知らない" to { id -> corrupt(id, 2) { b -> b.also { it[b.size - 10]++ } } },
+            // 前のビルド（版 2）と、後のビルド（版 4）の保存（#1293、ADR 0088）
+            "KERNEL 節の版が古い" to { id -> corrupt(id, 2) { it.withKernelVersion(SnapshotSection.KERNEL_VERSION - 1) } },
+            "KERNEL 節の版が新しい" to { id -> corrupt(id, 2) { it.withKernelVersion(SnapshotSection.KERNEL_VERSION + 1) } },
             "KILLED 節の理由を知らない" to { id -> corrupt(id, 2) { b -> b.also { it[b.size - 1] = 9 } } },
             "ファイルを開けない" to { id ->
                 Files.delete(generationFile(id, 2))

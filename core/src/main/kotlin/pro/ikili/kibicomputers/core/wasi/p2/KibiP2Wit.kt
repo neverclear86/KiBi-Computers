@@ -91,27 +91,30 @@ package kibi:kernel@0.1.0 {
       cross-device,
       not-capable,
     }
+
+    variant value {
+      none,
+      integer(s64),
+      float(f64),
+      boolean(bool),
+      text(string),
+      bytes(list<u8>),
+      array(u32),
+      table(u32),
+    }
   }
   interface events {
-    use types.{error-code};
+    use types.{error-code, value};
 
     resource event-queue {
       open: static func(kinds: list<string>, capacity: option<u32>) -> result<event-queue, error-code>;
       take: func(max: u32) -> result<event-batch, error-code>;
     }
 
-    variant event-value {
-      integer(s64),
-      float(f64),
-      boolean(bool),
-      text(string),
-      bytes(list<u8>),
-    }
-
     record event {
       kind: string,
       source: string,
-      values: list<event-value>,
+      values: list<value>,
     }
 
     record event-batch {
@@ -345,7 +348,7 @@ package kibi:fs@0.1.0 {
 
 package kibi:device@0.1.0 {
   interface types {
-    use kibi:kernel/types@0.1.0.{error-code};
+    use kibi:kernel/types@0.1.0.{error-code, value};
 
     record device-info {
       address: string,
@@ -363,15 +366,6 @@ package kibi:device@0.1.0 {
     record method-info {
       name: string,
       main-thread: bool,
-    }
-
-    variant value {
-      none,
-      integer(s64),
-      float(f64),
-      boolean(bool),
-      text(string),
-      bytes(list<u8>),
     }
   }
   interface bus {

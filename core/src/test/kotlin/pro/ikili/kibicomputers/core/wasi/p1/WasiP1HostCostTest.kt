@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.assertThrows
+import pro.ikili.kibicomputers.core.device.DeviceValueCodec
 import pro.ikili.kibicomputers.core.kernel.Harness
 import pro.ikili.kibicomputers.core.kernel.Machine
 import pro.ikili.kibicomputers.core.kernel.TestDriver
@@ -36,10 +37,10 @@ import pro.ikili.kibicomputers.core.runtime.WasmFunctionType
 import pro.ikili.kibicomputers.core.runtime.WasmHostImport
 import pro.ikili.kibicomputers.core.runtime.WasmMemory
 import pro.ikili.kibicomputers.core.runtime.WasmValueType
+import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 import java.time.Duration
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
-import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /** p1 のホスト関数が、できた量でなく頼まれた量で燃料を払うことと、1 回の上限（#1268）。数えた燃料で比べる */
 @Timeout(10, unit = TimeUnit.MINUTES) // 止まったときの保険（合否の基準ではない。#916）
@@ -327,8 +328,8 @@ class WasiP1HostCostTest {
         assertEquals(1, mem.readU8(RESULT), "err でない")
         // 値は text 17 バイトと bytes 16 バイト。ハンドルは不正
         for ((i, len) in listOf(17, 16).withIndex()) {
-            val at = SUBS + i * P1Canonical.DEVICE_VALUE_SIZE
-            mem.writeU8(at, if (i == 0) P1Canonical.DEVICE_VALUE_TEXT else P1Canonical.DEVICE_VALUE_BYTES)
+            val at = SUBS + i * P1Canonical.VALUE_SIZE
+            mem.writeU8(at, if (i == 0) DeviceValueCodec.TEXT else DeviceValueCodec.BYTES)
             mem.writeI32(at + 8, BUF)
             mem.writeI32(at + 12, len)
         }

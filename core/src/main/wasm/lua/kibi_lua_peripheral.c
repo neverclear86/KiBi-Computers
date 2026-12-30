@@ -26,7 +26,8 @@
 #define PERIPHERAL_NAME "peripheral"
 
 /* デバイスの上限（DeviceLimits） */
-#define MAX_VALUES 32
+#define MAX_VALUES 1024
+#define MAX_DEPTH 8
 #define MAX_PAYLOAD_BYTES (64 * 1024)
 #define MAX_METHOD_BYTES 64
 #define ADDRESS_BYTES 36
@@ -36,10 +37,13 @@
 #define MAX_METHODS 256
 
 /*
- * 結果の見積もり（kibi_lua_check_memory に渡す）。invoke は値 32 個の並び＋文字列 64 KiB＋確保ごとの揃えの余り（エラーのときは
- * エラーの文 MAX_ERROR_MESSAGE_BYTES。成功と排他なので余りに含める）
+ * invoke・take の結果の見積もり（kibi_lua_reserve_result に渡す。#1293）。
+ * - まとめて 1 つに取るとき: 値の並び 16 KiB ＋文字列 64 KiB ＋揃えの余り（エラーのときはエラーの文。成功と排他なので余りに含める）
+ * - 1 つずつ取るときの最悪: 中身 1 つにつき cabi_realloc の頭 8 と malloc の頭 16・4 の 28 バイトが付き、2 のべき乗に切り上がる（2 倍まで。
+ *   kibi_brk.h）。値の並びは 32 KiB。短い文字列が多いときに、中身の合計だけで見積もると足りずにトラップする
  */
-#define INVOKE_RESULT_BYTES (MAX_VALUES * 16 + MAX_PAYLOAD_BYTES + MAX_ERROR_MESSAGE_BYTES + 1024)
+#define INVOKE_RESULT_PACKED (MAX_VALUES * 16 + MAX_PAYLOAD_BYTES + MAX_ERROR_MESSAGE_BYTES + 1024)
+#define INVOKE_RESULT_SCATTERED (2 * (MAX_PAYLOAD_BYTES + MAX_VALUES * 28) + 2 * MAX_VALUES * 16)
 /* list-devices（最大 256 台。address 36 バイト＋種類＋並び 16 バイト）・methods・info の見積もり */
 #define LIST_RESULT_BYTES (256 * (16 + ADDRESS_BYTES + 64))
 /* methods は 1 件あたり 12 バイト＋名前 64 バイト（最大 MAX_METHODS 件）＋並びの揃え */
@@ -55,8 +59,8 @@
 #define MAX_TASKS 16
 
 typedef struct {
+    int64_t id;            /* task id（"task_complete" の 2 つ目の値）。先頭に置いて詰め物を減らす（静的な変数の区画は起動時の RAM に数える） */
     int32_t fd;            /* pending-call の fd */
-    int64_t id;            /* task id（"task_complete" の 2 つ目の値） */
     uint8_t method_len;    /* メソッドの名前（"No such method" の文に使う） */
     char method[MAX_METHOD_BYTES];
 } task_t;
@@ -231,13 +235,23 @@ static int64_t open_device(lua_State *L, const address_t *a) {
     return -1;
 }
 
-/* 開いた fd の結果の場所を取る。取れなければ fd を閉じてから "not enough memory" の Lua のエラーにする */
-static void reserve_or_close(lua_State *L, uint32_t fd, size_t need) {
+/* "not enough memory" の Lua のエラーにする（戻らない） */
+static void raise_no_memory(lua_State *L) {
+    lua_pushliteral(L, "not enough memory");
+    lua_error(L);
+}
+
+/* 開いた fd の結果の場所を取る（kibi_lua_reserve_result）。取れなければ fd を閉じてから "not enough memory" の Lua のエラーにする */
+static void reserve_result_or_close(lua_State *L, uint32_t fd, size_t scattered, size_t packed) {
     kibi_lua_arena_reset();
-    if (!kibi_lua_reserve(need)) {
+    if (!kibi_lua_reserve_result(scattered, packed)) {
         kibi_device_drop(fd);
-        kibi_lua_check_memory(L, need);
+        raise_no_memory(L);
     }
+}
+
+static void reserve_or_close(lua_State *L, uint32_t fd, size_t need) {
+    reserve_result_or_close(L, fd, need, need);
 }
 
 /* copy_held で呼ぶ。引数 1 の info の種類を積む */
@@ -262,97 +276,213 @@ static void push_kind(lua_State *L, uint32_t fd) {
 
 /* ---- 値の写し方 ---- */
 
-/* peripheral.bytes が包んだテーブルなら、中の文字列を返す（なければ NULL） */
-static const char *bytes_of(lua_State *L, int idx, size_t *len) {
-    if (lua_type(L, idx) != LUA_TTABLE || !lua_getmetatable(L, idx)) return NULL;
-    luaL_getmetatable(L, BYTES_MT);
-    int same = lua_rawequal(L, -1, -2);
-    lua_pop(L, 2);
-    if (!same) return NULL;
-    lua_rawgeti(L, idx, 1);
-    const char *s = lua_tolstring(L, -1, len);
-    lua_pop(L, 1); /* 文字列はテーブルが持っているので、ポインタは引数が積まれている間は有効 */
-    return s;
+/*
+ * Lua の値を、平らな value の並びに写す途中（#1293）。[out] が NULL なら数えるだけ。
+ * 文字列は Lua の文字列をじかに指す。テーブルの中の文字列はそのテーブルしか持っていないので、写し始めてから import を呼ぶまで、
+ * Lua の確保を伴う API を呼ばない（確保で走る __gc がテーブルを書き換え、文字列が回収されうる）。写す側が使う API
+ * （lua_next・raw の読み出し・文字列への lua_tolstring）はどれも確保しない。スタックの余裕は先に取っておく
+ */
+typedef struct {
+    kibi_device_value_t *out;
+    size_t cap;     /* out の数 */
+    size_t n;       /* 数えた（写した）値の数。見出しとキーも数える */
+    size_t payload; /* text・bytes の長さの合計 */
+    int argn;       /* 引数の番号（エラーの文に使う） */
+    int bytes_mt;   /* peripheral.bytes のメタテーブル（なければ nil）のスタックの位置 */
+} flat_t;
+
+/* 並びに値を 1 個足し、書く場所を返す（数えるだけなら NULL） */
+static kibi_device_value_t *flat_add(lua_State *L, flat_t *f, uint8_t tag) {
+    if (f->n >= MAX_VALUES) luaL_error(L, "too many arguments (max %d values)", MAX_VALUES);
+    size_t i = f->n++;
+    if (f->out == NULL) return NULL;
+    /* 数えた後の確保（__gc）でテーブルが増えた */
+    if (i >= f->cap) luaL_error(L, "arguments changed while being copied");
+    kibi_device_value_t *v = &f->out[i];
+    memset(v, 0, sizeof *v);
+    v->tag = tag;
+    return v;
 }
 
-/* スタックの [idx] の Lua の値を value にする（引数の番号 [argn] はエラーの文に使う）。text・bytes の長さを返す */
-static size_t to_value(lua_State *L, int idx, int argn, kibi_device_value_t *v) {
-    memset(v, 0, sizeof *v);
+/* スタックの [idx] の文字列（文字列であること）を、text か bytes として足す */
+static void flat_string(lua_State *L, int idx, flat_t *f, uint8_t tag) {
+    size_t len;
+    const char *s = lua_tolstring(L, idx, &len);
+    if (tag == KIBI_DEVICE_VALUE_TEXT && !kibi_lua_utf8_valid(s, len)) {
+        luaL_argerror(L, f->argn, "string is not valid UTF-8 (wrap bytes with peripheral.bytes)");
+    }
+    f->payload += len;
+    if (f->payload > MAX_PAYLOAD_BYTES) luaL_error(L, "arguments too large (max %d bytes of strings)", MAX_PAYLOAD_BYTES);
+    kibi_device_value_t *v = flat_add(L, f, tag);
+    if (v == NULL) return;
+    v->val.text.ptr = s; /* bytes も同じ配置（ptr と len） */
+    v->val.text.len = len;
+}
+
+static void flat_integer(lua_State *L, flat_t *f, int64_t i) {
+    kibi_device_value_t *v = flat_add(L, f, KIBI_DEVICE_VALUE_INTEGER);
+    if (v != NULL) v->val.integer = i;
+}
+
+static void flat_value(lua_State *L, int idx, int depth, flat_t *f);
+
+/* スタックの [idx] の値は渡せない、という Lua のエラーにする（戻らない） */
+static void refuse_type(lua_State *L, int idx, const flat_t *f) {
+    luaL_argerror(L, f->argn, lua_pushfstring(L, "cannot pass a %s to a device", luaL_typename(L, idx)));
+}
+
+/* スタックの [idx] のテーブルを足す。[depth] は外側の段の数。__index・__pairs などのメタメソッドは呼ばない */
+static void flat_table(lua_State *L, int idx, int depth, flat_t *f) {
+    if (lua_getmetatable(L, idx)) {
+        int is_bytes = lua_rawequal(L, -1, f->bytes_mt);
+        lua_pop(L, 1);
+        if (is_bytes && lua_rawgeti(L, idx, 1) != LUA_TSTRING) refuse_type(L, idx, f);
+        if (is_bytes) {
+            flat_string(L, -1, f, KIBI_DEVICE_VALUE_BYTES);
+            lua_pop(L, 1); /* 文字列はテーブルが持っている */
+            return;
+        }
+    }
+    /* 循環したテーブルも、ここで止まる */
+    if (depth >= MAX_DEPTH) luaL_argerror(L, f->argn, "table nested too deeply");
+    /* キーがちょうど 1..count の整数なら配列（空も）。穴があると # は決まらないので使わない */
+    size_t count = 0;
+    int array = 1;
+    lua_Integer max = 0;
+    lua_pushnil(L);
+    while (lua_next(L, idx)) {
+        lua_pop(L, 1);
+        if (lua_isinteger(L, -1)) {
+            lua_Integer k = lua_tointeger(L, -1);
+            if (k < 1) array = 0;
+            if (k > max) max = k;
+        } else if (lua_type(L, -1) == LUA_TSTRING) {
+            array = 0;
+        } else {
+            luaL_argerror(L, f->argn, "table keys must be strings or integers");
+        }
+        if (++count > MAX_VALUES) luaL_error(L, "too many arguments (max %d values)", MAX_VALUES);
+    }
+    if (max != (lua_Integer)count) array = 0;
+    kibi_device_value_t *head = flat_add(L, f, array ? KIBI_DEVICE_VALUE_ARRAY : KIBI_DEVICE_VALUE_TABLE);
+    if (head != NULL) head->val.count = (uint32_t)count;
+    if (array) {
+        for (size_t i = 1; i <= count; i++) {
+            lua_rawgeti(L, idx, (lua_Integer)i);
+            flat_value(L, lua_gettop(L), depth + 1, f);
+            lua_pop(L, 1);
+        }
+        return;
+    }
+    lua_pushnil(L);
+    while (lua_next(L, idx)) {
+        /* 数のキーに lua_tolstring を呼ぶと、キーが文字列に変わって lua_next が壊れるので、型を見てから読む */
+        if (lua_isinteger(L, -2)) {
+            flat_integer(L, f, (int64_t)lua_tointeger(L, -2));
+        } else {
+            flat_string(L, -2, f, KIBI_DEVICE_VALUE_TEXT);
+        }
+        flat_value(L, lua_gettop(L), depth + 1, f);
+        lua_pop(L, 1);
+    }
+}
+
+/* スタックの [idx]（負でない位置）の Lua の値を足す。引数そのものと、テーブルの中の値に同じ規則を当てる */
+static void flat_value(lua_State *L, int idx, int depth, flat_t *f) {
     switch (lua_type(L, idx)) {
     case LUA_TNIL:
-    case LUA_TNONE:
-        v->tag = KIBI_DEVICE_VALUE_NONE;
-        return 0;
-    case LUA_TBOOLEAN:
-        v->tag = KIBI_DEVICE_VALUE_BOOLEAN;
-        v->val.boolean = (uint8_t)lua_toboolean(L, idx);
-        return 0;
-    case LUA_TNUMBER:
+        flat_add(L, f, KIBI_DEVICE_VALUE_NONE);
+        return;
+    case LUA_TBOOLEAN: {
+        kibi_device_value_t *v = flat_add(L, f, KIBI_DEVICE_VALUE_BOOLEAN);
+        if (v != NULL) v->val.boolean = (uint8_t)lua_toboolean(L, idx);
+        return;
+    }
+    case LUA_TNUMBER: {
         if (lua_isinteger(L, idx)) {
-            v->tag = KIBI_DEVICE_VALUE_INTEGER;
-            v->val.integer = (int64_t)lua_tointeger(L, idx);
-        } else {
-            double d = (double)lua_tonumber(L, idx);
-            /* 整数の値の float（10/2 など）は integer にする（getLong のメソッドが受けられるように。getDouble は integer も受ける）。
-             * -0.0・NaN・±inf・int64 に入らないものは float のまま */
-            if (d == d && d >= -9223372036854775808.0 && d < 9223372036854775808.0 && d == (double)(int64_t)d &&
-                !(d == 0.0 && 1.0 / d < 0)) {
-                v->tag = KIBI_DEVICE_VALUE_INTEGER;
-                v->val.integer = (int64_t)d;
-            } else {
-                v->tag = KIBI_DEVICE_VALUE_FLOAT;
-                v->val.floating = d;
-            }
+            flat_integer(L, f, (int64_t)lua_tointeger(L, idx));
+            return;
         }
-        return 0;
-    case LUA_TSTRING: {
-        size_t len;
-        const char *s = lua_tolstring(L, idx, &len);
-        if (!kibi_lua_utf8_valid(s, len)) luaL_argerror(L, argn, "string is not valid UTF-8 (wrap bytes with peripheral.bytes)");
-        v->tag = KIBI_DEVICE_VALUE_TEXT;
-        v->val.text.ptr = s;
-        v->val.text.len = len;
-        return len;
-    }
-    case LUA_TTABLE: {
-        size_t len;
-        const char *s = bytes_of(L, idx, &len);
-        if (s != NULL) {
-            v->tag = KIBI_DEVICE_VALUE_BYTES;
-            v->val.bytes.ptr = (const uint8_t *)s;
-            v->val.bytes.len = len;
-            return len;
+        double d = (double)lua_tonumber(L, idx);
+        /* 整数の値の float（10/2 など）は integer にする（getLong のメソッドが受けられるように。getDouble は integer も受ける）。
+         * -0.0・NaN・±inf・int64 に入らないものは float のまま */
+        if (d == d && d >= -9223372036854775808.0 && d < 9223372036854775808.0 && d == (double)(int64_t)d &&
+            !(d == 0.0 && 1.0 / d < 0)) {
+            flat_integer(L, f, (int64_t)d);
+            return;
         }
-        break;
+        kibi_device_value_t *v = flat_add(L, f, KIBI_DEVICE_VALUE_FLOAT);
+        if (v != NULL) v->val.floating = d;
+        return;
     }
+    case LUA_TSTRING:
+        flat_string(L, idx, f, KIBI_DEVICE_VALUE_TEXT);
+        return;
+    case LUA_TTABLE:
+        flat_table(L, idx, depth, f);
+        return;
     default:
-        break;
+        refuse_type(L, idx, f);
     }
-    luaL_argerror(L, argn, lua_pushfstring(L, "cannot pass a %s to a device", luaL_typename(L, idx)));
-    return 0;
 }
 
-static void push_value(lua_State *L, const kibi_device_value_t *v) {
-    switch (v->tag) {
+/* 平らな並びの [*pos] から値 1 つを積み、[*pos] をその次へ進める。段はカーネルが 8 までに抑えている */
+static void push_value(lua_State *L, const kibi_device_value_t *v, size_t n, size_t *pos) {
+    if (*pos >= n) luaL_error(L, "too many results"); /* 見出しの数はカーネルが合わせるので、起きないはず */
+    const kibi_device_value_t *e = &v[(*pos)++];
+    switch (e->tag) {
     case KIBI_DEVICE_VALUE_INTEGER:
-        lua_pushinteger(L, (lua_Integer)v->val.integer);
+        lua_pushinteger(L, (lua_Integer)e->val.integer);
         break;
     case KIBI_DEVICE_VALUE_FLOAT:
-        lua_pushnumber(L, (lua_Number)v->val.floating);
+        lua_pushnumber(L, (lua_Number)e->val.floating);
         break;
     case KIBI_DEVICE_VALUE_BOOLEAN:
-        lua_pushboolean(L, v->val.boolean != 0);
+        lua_pushboolean(L, e->val.boolean != 0);
         break;
     case KIBI_DEVICE_VALUE_TEXT:
-        lua_pushlstring(L, v->val.text.ptr, v->val.text.len);
+        lua_pushlstring(L, e->val.text.ptr, e->val.text.len);
         break;
     case KIBI_DEVICE_VALUE_BYTES:
-        lua_pushlstring(L, (const char *)v->val.bytes.ptr, v->val.bytes.len);
+        lua_pushlstring(L, (const char *)e->val.bytes.ptr, e->val.bytes.len);
+        break;
+    case KIBI_DEVICE_VALUE_ARRAY:
+        luaL_checkstack(L, 4, "too many results");
+        lua_createtable(L, (int)e->val.count, 0);
+        for (uint32_t i = 1; i <= e->val.count; i++) {
+            push_value(L, v, n, pos);
+            lua_rawseti(L, -2, (lua_Integer)i);
+        }
+        break;
+    case KIBI_DEVICE_VALUE_TABLE:
+        luaL_checkstack(L, 4, "too many results");
+        lua_createtable(L, 0, (int)e->val.count);
+        for (uint32_t i = 0; i < e->val.count; i++) {
+            push_value(L, v, n, pos);
+            push_value(L, v, n, pos);
+            if (lua_isnil(L, -1)) {
+                lua_pop(L, 2); /* none の組は、キーがないのと同じ */
+            } else {
+                lua_rawset(L, -3);
+            }
+        }
         break;
     default:
         lua_pushnil(L);
         break;
     }
+}
+
+int kibi_lua_push_values(lua_State *L, const kibi_device_value_t *v, size_t n) {
+    int count = 0;
+    size_t pos = 0;
+    while (pos < n) {
+        /* 値と、中身を積む分（push_value のテーブルは自分で確かめる）。呼んだ側が後で積む分も残す */
+        luaL_checkstack(L, LUA_MINSTACK, "too many results");
+        push_value(L, v, n, &pos);
+        count++;
+    }
+    return count;
 }
 
 /* ---- メソッドの名前 ---- */
@@ -411,27 +541,60 @@ static int push_camel_alias(lua_State *L, const char *m, size_t len) {
 /* kibi:kernel/types の error-code の again（判別子） */
 #define ERROR_CODE_AGAIN 5
 
-/* 引数を value に写した、呼び出し1回分（文字列は Lua のスタックの値を指すので、引数が積まれている間だけ有効） */
+/* この数までの引数は C のスタックに置く。多ければ数えた分だけ Lua の userdata に取る（1,024 個の並びは 16 KiB で、C のスタックに置けない） */
+#define SMALL_VALUES 16
+
+/* 引数を value に写した、呼び出し1回分（文字列は Lua の文字列を指すので、引数が積まれていて、Lua の確保をしない間だけ有効） */
 typedef struct {
     char mbuf[MAX_METHOD_BYTES * 2];
     const char *m;
     size_t mlen;
-    kibi_device_value_t args[MAX_VALUES];
-    int n;
+    kibi_device_value_t small[SMALL_VALUES];
+    kibi_device_value_t *args; /* small か、スタックに積んだ userdata */
+    size_t n;                  /* 平らな並びの数 */
+    size_t cap;
+    int first, count;          /* 引数のスタックの位置と数 */
+    int argbase;               /* 引数の番号は first を argbase として数える */
+    int bytes_mt;
 } call_t;
 
-/* メソッドの名前と、スタックの [first] から上の引数を [c] に写す。引数の番号は [first] を [argbase] として数える */
+/* 引数を [out]（NULL なら数えるだけ）に写し、値の数を返す。スタックは元に戻す */
+static size_t flatten_args(lua_State *L, const call_t *c, kibi_device_value_t *out) {
+    flat_t f = {.out = out, .cap = c->cap, .bytes_mt = c->bytes_mt};
+    for (int i = 0; i < c->count; i++) {
+        f.argn = c->argbase + i;
+        flat_value(L, c->first + i, 0, &f);
+    }
+    return f.n;
+}
+
+/*
+ * メソッドの名前と、スタックの [first] から上の引数の数え上げと場所の確保（写すのは fill_args）。場所と peripheral.bytes の
+ * メタテーブルを引数の上に積む。引数の番号は [first] を [argbase] として数える
+ */
 static void prepare_call(lua_State *L, const char *method, size_t method_len, int first, int argbase, call_t *c) {
     c->m = method_name(method, method_len, c->mbuf, sizeof c->mbuf, &c->mlen);
     if (c->m == NULL || c->mlen > MAX_METHOD_BYTES) luaL_error(L, "method name too long (max %d bytes)", MAX_METHOD_BYTES);
     int top = lua_gettop(L);
-    c->n = top >= first ? top - first + 1 : 0;
-    if (c->n > MAX_VALUES) luaL_error(L, "too many arguments (max %d)", MAX_VALUES);
-    size_t payload = 0;
-    for (int i = 0; i < c->n; i++) {
-        payload += to_value(L, first + i, argbase + i, &c->args[i]);
+    c->first = first;
+    c->count = top >= first ? top - first + 1 : 0;
+    c->argbase = argbase;
+    /* 段ごとにキーと値、一番内側で bytes の中身。ほかに、この後に積む 3 つ */
+    luaL_checkstack(L, 2 * MAX_DEPTH + LUA_MINSTACK, "too many arguments");
+    luaL_getmetatable(L, BYTES_MT);
+    c->bytes_mt = lua_gettop(L);
+    c->args = c->small;
+    c->cap = SMALL_VALUES;
+    size_t n = flatten_args(L, c, NULL);
+    if (n > SMALL_VALUES) {
+        c->args = (kibi_device_value_t *)lua_newuserdatauv(L, n * sizeof(kibi_device_value_t), 0);
+        c->cap = n;
     }
-    if (payload > MAX_PAYLOAD_BYTES) luaL_error(L, "arguments too large (max %d bytes of strings)", MAX_PAYLOAD_BYTES);
+}
+
+/* 引数を写す。ここから import（invoke・start）まで、Lua の確保を伴う API を呼ばない */
+static void fill_args(lua_State *L, call_t *c) {
+    c->n = flatten_args(L, c, c->args);
 }
 
 /*
@@ -457,10 +620,7 @@ static uint32_t open_checked(lua_State *L, const address_t *a, const char *kind,
 
 /* 結果の値を積んで数を返す。copy_held の中で呼ぶ（写し終えたら・エラーでも、arena を戻すのは copy_held） */
 static int push_results(lua_State *L, const kibi_device_list_value_t *ok) {
-    size_t count = ok->len;
-    if (count > INT32_MAX || !lua_checkstack(L, (int)count + LUA_MINSTACK)) return luaL_error(L, "too many results");
-    for (size_t i = 0; i < count; i++) push_value(L, &ok->ptr[i]);
-    return (int)count;
+    return kibi_lua_push_values(L, ok->ptr, ok->len);
 }
 
 /* copy_held で呼ぶ。引数 1 の値の並びを積んで、その数を返す */
@@ -472,9 +632,9 @@ static int copy_values(lua_State *L) {
 
 /* 開いた [fd] で [c] を invoke し、結果を積んで数を返す（結果が出るまでプロセスごと待つ）。fd は閉じる */
 static int invoke_now(lua_State *L, uint32_t fd, const call_t *c) {
-    reserve_or_close(L, fd, INVOKE_RESULT_BYTES);
+    reserve_result_or_close(L, fd, INVOKE_RESULT_SCATTERED, INVOKE_RESULT_PACKED);
     kibi_device_result_values_t r;
-    kibi_device_invoke(fd, c->m, c->mlen, c->args, (size_t)c->n, &r);
+    kibi_device_invoke(fd, c->m, c->mlen, c->args, c->n, &r);
     kibi_device_drop(fd);
     if (r.is_err) return raise_call_error(L, &r.val.err, c->m, c->mlen);
     return copy_held(L, copy_values, &r.val.ok, NULL, LUA_MULTRET);
@@ -527,10 +687,7 @@ void kibi_lua_tasks_collect(lua_State *L) {
     int i = 0;
     while (i < task_count) {
         kibi_lua_arena_reset();
-        if (!kibi_lua_reserve(INVOKE_RESULT_BYTES)) {
-            lua_pushliteral(L, "not enough memory");
-            lua_error(L);
-        }
+        if (!kibi_lua_reserve_result(INVOKE_RESULT_SCATTERED, INVOKE_RESULT_PACKED)) raise_no_memory(L);
         kibi_device_option_result_values_t o;
         kibi_device_take((uint32_t)tasks[i].fd, &o);
         if (!o.is_some) {
@@ -606,16 +763,16 @@ static int return_taken(lua_State *L, kibi_device_option_result_values_t *o, con
  * 開いた [fd] で [c] を start し、すぐ take する。fd（device）は閉じる。
  * その場で終わったもの（直接のメソッド、その場で失敗するもの）は結果を返し、終わっていなければ待っている呼び出しの表に入れて
  * "task_complete" を yield する。カーネルの上限（again）に当たったら、invoke でその場で待つ。
- * start の前に take の結果の場所（INVOKE_RESULT_BYTES）まで確かめる（invoke_now と同じ。足りなければメソッドは動かさずに
+ * start の前に take の結果の場所（reserve_result_or_close）まで確かめる（invoke_now と同じ。足りなければメソッドは動かさずに
  * "not enough memory" のエラー）。start の後は arena を戻さず、取った場所を take に使う（Lua の確保は間にない）。
  * yield する "task_complete" の文字列は、呼び出し側（call_device）が device を開く前にスタックの一番上へ積んである
  * （lua_pushliteral は内部化の確保や GC の 1 歩で longjmp しうるので、start の後・表に入れた後には積まない）
  */
 static int start_and_yield(lua_State *L, uint32_t fd, const call_t *c) {
     const int complete = lua_gettop(L);
-    reserve_or_close(L, fd, INVOKE_RESULT_BYTES);
+    reserve_result_or_close(L, fd, INVOKE_RESULT_SCATTERED, INVOKE_RESULT_PACKED);
     kibi_device_result_handle_t r;
-    kibi_device_start(fd, c->m, c->mlen, c->args, (size_t)c->n, &r);
+    kibi_device_start(fd, c->m, c->mlen, c->args, c->n, &r);
     if (r.is_err) {
         if (r.val.err.tag == KIBI_DEVICE_CALL_ERROR_KERNEL && r.val.err.val.kernel == ERROR_CODE_AGAIN) {
             kibi_lua_arena_reset();
@@ -661,14 +818,16 @@ static int start_and_yield(lua_State *L, uint32_t fd, const call_t *c) {
  */
 static int call_device(lua_State *L, const address_t *a, const char *kind, size_t kind_len, const char *method,
                        size_t method_len, int first, int argbase, int may_yield) {
-    call_t c;
-    prepare_call(L, method, method_len, first, argbase, &c);
     int yield = may_yield && !kibi_lua_on_main_thread(L) && lua_isyieldable(L);
     /* 表がいっぱいなら、終わったものを回収してから（device を開く前に。回収のエラーで fd を漏らさない） */
     if (yield && task_count >= MAX_TASKS) kibi_lua_tasks_collect(L);
     if (task_count >= MAX_TASKS) yield = 0;
+    call_t c;
+    prepare_call(L, method, method_len, first, argbase, &c);
     /* yield する文字列は、device を開く前に積む（longjmp しても fd を漏らさず、start の後に Lua の確保をしない） */
     if (yield) lua_pushliteral(L, "task_complete");
+    /* Lua の確保はここまでに済ませる（fill_args の後は、結果を受け取るまで確保しない） */
+    fill_args(L, &c);
     uint32_t fd = open_checked(L, a, kind, kind_len);
     if (!yield) return invoke_now(L, fd, &c);
     return start_and_yield(L, fd, &c);

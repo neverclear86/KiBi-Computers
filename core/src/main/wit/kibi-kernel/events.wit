@@ -19,16 +19,7 @@ package kibi:kernel@0.1.0;
 /// ほかのデバイスも同じ種類名を出せるので、受け手は source の address の種類が "kibicomputers:keyboard" かを kibi:device の一覧で照らす。
 /// キー名・修飾キーのビットと、受け手の約束（対にならない離し、修飾キー自身のビットは約束しないことなど）は ADR 0326 と文書に書く。
 interface events {
-    use types.{error-code};
-
-    /// イベントの値（カーネルの `EventValue`）
-    variant event-value {
-        integer(s64),
-        float(f64),
-        boolean(bool),
-        text(string),
-        bytes(list<u8>),
-    }
+    use types.{error-code, value};
 
     /// イベント1つ
     record event {
@@ -36,8 +27,8 @@ interface events {
         kind: string,
         /// 出したもの（デバイスの識別子など。なければ ""）
         source: string,
-        /// 値（32 個まで）
-        values: list<event-value>,
+        /// 値。array・table の見出しも含めて 32 個まで、text（UTF-8）と bytes の中身の合計は 4 KiB まで
+        values: list<value>,
     }
 
     /// `take` の結果

@@ -2,6 +2,7 @@
 
 - 状態: 採用
 - 注記（#1276）: ADR 1276 で改めた。今の決まりは [`docs/design/kibi-abi.md`](../design/kibi-abi.md)
+- 注記（#1293）: 値は、配列と表を持つ 1 つの型（`kibi:kernel/types` の `value`）になった。今の決まりは [`docs/design/kibi-abi.md`](../design/kibi-abi.md) の「値」。決めた理由は [ADR 1293](1293-structured-values.md)
 - Issue: #65（task）。前提: ADR 0043（カーネル）・0044（カーネルと接続層の境界）・0355（表示デバイス）、#271（呼び方「デバイス」）
 - 後続: #66（開いたデバイスからの呼び出しの口、接続数の上限。ADR 0066 で済んだ）、#67（接続・切断のイベント）、#77（WASM に出す。ADR 0077 で済んだ）、#54（`/dev/device`。ADR 0054 で済んだ）、
   #94（Lua の `device`）、#129（隣接の検出と登録表）、#153（`BlockCapability` と作者向けの説明）、#326（キー入力のイベント）、

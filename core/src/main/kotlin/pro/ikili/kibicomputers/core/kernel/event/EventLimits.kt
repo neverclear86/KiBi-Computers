@@ -31,7 +31,7 @@ internal object EventLimits {
     /** 値1個ごとの固定の見積もり（値のオブジェクトと、並びの中の場所。バイト） */
     const val EVENT_VALUE_OVERHEAD_BYTES: Int = 32
 
-    /** 文字列・バイト列1個ごとのオブジェクトの見積もり（`String`・`ByteArray` の本体。中身のバイト数は別に足す） */
+    /** 文字列・バイト列1個ごとのオブジェクトの見積もり（`String`・`ByteArray` の本体。中身のバイト数は別に足す）。配列は 1 つ分、表は 2 つ分を足す */
     const val OBJECT_OVERHEAD_BYTES: Int = 40
 
     /** 種類の名前の最大（UTF-8 のバイト。1 以上） */
@@ -40,10 +40,10 @@ internal object EventLimits {
     /** 出したもの（source）の最大（UTF-8 のバイト） */
     const val MAX_SOURCE_BYTES: Int = 128
 
-    /** 値の数の最大 */
+    /** 値の数の最大（配列・表の見出しと、入れ子の中の値・キーも数える。段の最大は `DeviceLimits.MAX_DEPTH`） */
     const val MAX_VALUES: Int = 32
 
-    /** `Text`（UTF-8）と `Bytes` の中身の合計の最大（バイト） */
+    /** text（UTF-8）と bytes の中身の合計の最大（バイト） */
     const val MAX_PAYLOAD_BYTES: Int = 4 * 1024
 
     /** フィルターに書ける種類の数の最大 */

@@ -3,6 +3,7 @@ package pro.ikili.kibicomputers.core.device
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import pro.ikili.kibicomputers.api.device.DeviceValue
 import pro.ikili.kibicomputers.core.input.Key
 import pro.ikili.kibicomputers.core.input.KeyEvents
 import pro.ikili.kibicomputers.core.input.KeyModifiers
@@ -13,12 +14,11 @@ import pro.ikili.kibicomputers.core.kernel.Harness
 import pro.ikili.kibicomputers.core.kernel.Machine
 import pro.ikili.kibicomputers.core.kernel.event.EventFilter
 import pro.ikili.kibicomputers.core.kernel.event.EventQueue
-import pro.ikili.kibicomputers.core.kernel.event.EventValue
 import pro.ikili.kibicomputers.core.kernel.event.KernelEvent
+import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 import java.time.Duration
 import java.util.UUID
 import kotlin.concurrent.withLock
-import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /** キーの押下・離しのイベント `key-pressed`・`key-released`（#326、ADR 0326） */
 class KeyboardEventsTest {
@@ -39,10 +39,10 @@ class KeyboardEventsTest {
     private fun Machine.pending(q: EventQueue): List<KernelEvent> = lock.withLock { q.pendingEvents() }
 
     private fun pressed(name: String, mods: Long, repeat: Boolean) =
-        KernelEvent(KeyEvents.PRESSED, address, listOf(EventValue.Text(name), EventValue.Integer(mods), EventValue.Boolean(repeat)))
+        KernelEvent(KeyEvents.PRESSED, address, listOf(DeviceValue.of(name), DeviceValue.of(mods), DeviceValue.of(repeat)))
 
     private fun released(name: String, mods: Long) =
-        KernelEvent(KeyEvents.RELEASED, address, listOf(EventValue.Text(name), EventValue.Integer(mods)))
+        KernelEvent(KeyEvents.RELEASED, address, listOf(DeviceValue.of(name), DeviceValue.of(mods)))
 
     @Test
     fun `端末のバイト列が空になるキーでも、返り値は0のままイベントが出る`() = timeout(limit) {

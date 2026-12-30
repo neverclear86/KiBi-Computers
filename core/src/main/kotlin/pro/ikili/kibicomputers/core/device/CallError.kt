@@ -27,6 +27,9 @@ internal sealed class CallError {
 
         /** 作者の例外でない例外 */
         val INTERNAL_ERROR: CallError = Failed("internal error")
+
+        /** 結果が上限（`DeviceLimits`）を超えた。メソッドはもう実行しているので、`kernel` でなく `failed` にする（#1293） */
+        val RESULT_TOO_LARGE: CallError = Failed("result too large")
     }
 }
 

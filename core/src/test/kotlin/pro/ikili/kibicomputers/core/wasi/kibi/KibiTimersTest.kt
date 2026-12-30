@@ -3,12 +3,12 @@ package pro.ikili.kibicomputers.core.wasi.kibi
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import pro.ikili.kibicomputers.api.device.DeviceValue
 import pro.ikili.kibicomputers.core.kernel.Harness
 import pro.ikili.kibicomputers.core.kernel.Machine
 import pro.ikili.kibicomputers.core.kernel.MachineEnvironment
 import pro.ikili.kibicomputers.core.kernel.TestDriver
 import pro.ikili.kibicomputers.core.kernel.emptyModule
-import pro.ikili.kibicomputers.core.kernel.event.EventValue
 import pro.ikili.kibicomputers.core.kernel.process.ProcessContext
 import pro.ikili.kibicomputers.core.kernel.process.ProcessKind
 import pro.ikili.kibicomputers.core.kernel.process.ProcessState
@@ -21,9 +21,9 @@ import pro.ikili.kibicomputers.core.kernel.time.ManualTimerService
 import pro.ikili.kibicomputers.core.kernel.time.TimerLimits
 import pro.ikili.kibicomputers.core.kernel.vfs.Errno
 import pro.ikili.kibicomputers.core.kernel.vfs.FsException
+import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 import java.time.Duration
 import java.util.concurrent.atomic.AtomicReference
-import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /** 独自拡張 `kibi:kernel/timers` の意味の部分（[KibiTimers]。#426）。時計とタイマーは手で進める */
 class KibiTimersTest {
@@ -135,7 +135,7 @@ class KibiTimersTest {
         val e = batch.events[0]
         assertEquals("timer", e.type)
         assertEquals("", e.source)
-        assertEquals(listOf(EventValue.Integer(-7), EventValue.Integer(1)), e.values)
+        assertEquals(listOf(DeviceValue.of(-7), DeviceValue.of(1)), e.values)
         assertEquals(0L, KibiTimers.read(ctx, t))
     }
 

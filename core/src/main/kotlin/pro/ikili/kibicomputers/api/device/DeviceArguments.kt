@@ -9,7 +9,7 @@ import pro.ikili.kibicomputers.core.device.BadArgumentsException
  * `bad-arguments(message)` として届く。
  */
 public class DeviceArguments internal constructor(private val values: List<DeviceValue>) {
-    /** 引数の数 */
+    /** 引数の数（直下の値の数。配列・表の中の値は数えない） */
     public fun size(): Int = values.size
 
     /** [index] 番目の引数。範囲外なら [DeviceValue.none] */
@@ -64,6 +64,25 @@ public class DeviceArguments internal constructor(private val values: List<Devic
      */
     @Throws(DeviceException::class)
     public fun getBytes(index: Int): ByteArray = expect(index, DeviceValue.Type.BYTES).asBytes()
+
+    /**
+     * [index] 番目の配列の要素の並び（変えられない）。キーが整数の `1`〜`n` の表と空の表も配列として届く
+     *
+     * @throws DeviceException ない・配列でない
+     */
+    @Throws(DeviceException::class)
+    public fun getList(index: Int): List<DeviceValue> = expect(index, DeviceValue.Type.ARRAY).asList()
+
+    /**
+     * [index] 番目の表。配列も受ける（キーが整数の `1`〜`n` の表として見せる）
+     *
+     * @throws DeviceException ない・表でも配列でもない
+     */
+    @Throws(DeviceException::class)
+    public fun getTable(index: Int): DeviceTable {
+        val v = get(index)
+        return if (v.type == DeviceValue.Type.ARRAY) v.asTable() else expect(index, DeviceValue.Type.TABLE).asTable()
+    }
 
     /** 引数の並び（内部用） */
     @JvmSynthetic

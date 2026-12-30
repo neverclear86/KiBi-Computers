@@ -240,6 +240,37 @@ class LuaKibiApiRestoreTest {
     }
 
     @Test
+    fun `配列と表を持つ呼び出しを積んだまま保存して戻すと、コルーチンが同じ値を受け取る`() = timeout(limit) {
+        val calls = AtomicInteger()
+        var queued = 0
+        val out = saveAndRestore(
+            """
+            local got, fns = {}, {}
+            for i = 1, 6 do
+                fns[i] = function() got[i] = peripheral.call('$address', 'main-echo', {name = 'item' .. i, list = {i, {i * 2}}, [-1] = false}) end
+            end
+            fns[7] = function() print('waiting'); io.stdout:flush(); os.pullEvent('restored') end
+            parallel.waitForAll(table.unpack(fns))
+            local ok = 0
+            for i = 1, 6 do
+                local t = got[i]
+                if t.name == 'item' .. i and #t.list == 2 and t.list[1] == i and t.list[2][1] == i * 2 and t[-1] == false then ok = ok + 1 end
+            end
+            print('ok', ok)
+            """.trimIndent() + "\n",
+            "waiting\n",
+            Regex("ok\t\\d\n"),
+            calls,
+            maxHostCallsPerTick = 1,
+            holdQueuedHostCalls = true,
+            onSaved = { queued = it },
+        )
+        assertTrue(queued > 0, "保存したとき、実行していない呼び出しが列にある: $queued")
+        assertTrue("ok\t6\n" in out, out)
+        assertEquals(6, calls.get())
+    }
+
+    @Test
     fun `startTimerで待っている間に保存して戻すと、同じ期限のtimerが鳴り、タイマーの表とFIFOが続く`() = timeout(limit) {
         val out = saveAndRestore(
             """

@@ -273,8 +273,8 @@ class KibiP2WaitPointTest {
                 ;; method が 64 バイトを超える（0 のバイトは正しい UTF-8）
                 (call ${s}invoke (local.get ${s}d) (i32.const 1024) (i32.const 65) (i32.const 0) (i32.const 0) (i32.const 160))
                 (call ${s}expect (i32.const 0) (i32.const $nameTooLong) (i32.const 20))
-                ;; 引数が 32 個を超える（0 の判別子は none）
-                (call ${s}invoke (local.get ${s}d) (i32.const 56) (i32.const 4) (i32.const 4096) (i32.const 33) (i32.const 160))
+                ;; 引数が 1,024 個を超える（0 の判別子は none）
+                (call ${s}invoke (local.get ${s}d) (i32.const 56) (i32.const 4) (i32.const 4096) (i32.const 1025) (i32.const 160))
                 (call ${s}expect (i32.const 0) (i32.const $tooBig) (i32.const 30))
                 ;; defer: 1 回目は failed（判別子 4）、2 回目は detached（1）
                 (call ${s}invoke (local.get ${s}d) (i32.const 64) (i32.const 5) (i32.const 0) (i32.const 0) (i32.const 160))

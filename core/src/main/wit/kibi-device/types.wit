@@ -3,18 +3,9 @@ package kibi:device@0.1.0;
 /// デバイス（#65。ADR 0065）の呼び出しで使う型。
 /// p1 の import として出す形は #77（ADR 0077）。
 interface types {
-    use kibi:kernel/types@0.1.0.{error-code};
-
-    /// 呼び出しの引数・結果の値（入れ子なし。Java の `DeviceValue`）。
-    /// case の名前は `kibi:kernel/events` の `event-value` と同じ（判別子の番号は違う。ADR 0065）
-    variant value {
-        none,
-        integer(s64),
-        float(f64),
-        boolean(bool),
-        text(string),
-        bytes(list<u8>),
-    }
+    /// 引数・結果の値は、イベントと同じ `kibi:kernel/types` の value。引数と結果のそれぞれで、array・table の見出しも含めて
+    /// 1,024 個まで、入れ子は 8 段まで、text（UTF-8）と bytes の中身の合計は 64 KiB まで（数と段は仮の値。確定は #251）
+    use kibi:kernel/types@0.1.0.{error-code, value};
 
     /// つないでいるデバイス1つ
     record device-info {

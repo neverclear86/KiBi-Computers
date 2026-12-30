@@ -40,7 +40,7 @@
 | `HostCompletion` | D | 128 | `HOST_WAITS` | 待ちの印 |
 | `ProcessObject` | D | 128 | `PROCESSES` | 終わり方 |
 | `DeviceHandle` | D | 320 | `HANDLES` | address と種類 |
-| `PendingDeviceCall` | D | 135,296 | `DEVICE_CALLS` | 引数か結果（64 KiB。文字列は 2 倍まで） |
+| `PendingDeviceCall` | D | 213,120 | `DEVICE_CALLS` | 引数か結果（中身 64 KiB で、文字列は 2 倍まで。値 1,024 個 × 80 バイト。#1293） |
 
 p2 のホストの resource の行（指しているオブジェクトの分は含まない。RAM の勘定に数えるのは #1350）:
 
@@ -74,7 +74,7 @@ p2 のホストの resource の行（指しているオブジェクトの分は�
   - 開いたファイルのパスは `MFILE`（#1396）: 開く関数が、fd の満杯・ホストのファイルの枠で返す値と同じ。p2 の `open-at` では `insufficient-memory` に写る（トラップにしない）。
   - 積んだデバイスの呼び出しは `AGAIN`（#1396）: 1 プロセスの上限と同じ値で、tick が進んで結果を受け取れば空く。Lua は、この値のときだけ `invoke` に切り替えてその場で待つ。
 - 開いたファイルのパスの合計は、`ObjectTable` が 1 つにつき 1 回数える（fd の複製・継承では増えない）。断るのは、ゲストが開く所（`path_open`・`open-at`）だけで、開く前に確かめる。起動・復元・子の preopen は、数えるが断らない。確かめてから足すまでにほかのプロセスが足した分は超えうるので、1 台の最悪は 8 MiB + 64 プロセス × 114,816 バイト = 約 15 MiB。 <!-- check: open-path-limit-mib=8 --> <!-- check: open-path-worst-mib=15 -->
-- 積んだデバイスの呼び出しの 1 台の数には、`invoke` の待ちも入る。`invoke` は断らないので、1 台の最悪は (64 + 64) 個 × 135,296 バイト = 約 16.5 MiB。パスと合わせて約 31.5 MiB で、台の RAM（32 MiB）に収まる（計算）。 <!-- check: pending-calls-per-machine=64 --> <!-- check: pending-calls-worst-mib=16.5 --> <!-- check: open-path-and-pending-calls-worst-mib=31.5 -->
+- 積んだデバイスの呼び出しの 1 台の数には、`invoke` の待ちも入る。`invoke` は断らないので、1 台の最悪は (64 + 64) 個 × 213,120 バイト = 約 26 MiB、パスと合わせて約 41 MiB（計算）。抑えているのは個数の上限（D）で、上限まで積んだ最悪の台では、既定の RAM 32 MiB を超える（値を 1,024 個にしたため。#1293。64 個の見直しは #251）。 <!-- check: pending-calls-per-machine=64 --> <!-- check: pending-calls-worst-mib=26 --> <!-- check: open-path-and-pending-calls-worst-mib=41 -->
 - 復元した表が上限を超えていても断らない。減るまで、新しく作るものだけを断る。
 - 全項目を見る操作（p2 の `pipe-streams.create`・`device.start`・`process` の drop）は、見る項目 1 つにつき燃料 1 を払う。
 - 端末を使えるかの判定（`KernelState.mayUseTerminal`）とグループに人がいるかは、`ProcessTable` が持つグループごとの人数の索引を引くだけで、プロセス表を走査しない。待たない `poll` で 1 回に 1,024 件まで繰り返せるため。終わっていない数・上限に数える数・親ごとの子も索引で持つ（#1427。止める・起こすたびに要り、上限を 1,024 まで上げた台の表は 2,048 件になるため。子の並びは割り当ての順）。索引は実行時だけで、保存しない（戻すときに数え直す）。

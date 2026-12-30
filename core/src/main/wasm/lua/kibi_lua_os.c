@@ -186,27 +186,12 @@ static int32_t open_queue(lua_State *L) {
     return queue_fd;
 }
 
-static void push_event_value(lua_State *L, const kibi_event_value_t *v) {
-    switch (v->tag) {
-    case KIBI_EVENT_VALUE_INTEGER:
-        lua_pushinteger(L, (lua_Integer)v->val.integer);
-        break;
-    case KIBI_EVENT_VALUE_FLOAT:
-        lua_pushnumber(L, (lua_Number)v->val.floating);
-        break;
-    case KIBI_EVENT_VALUE_BOOLEAN:
-        lua_pushboolean(L, v->val.boolean != 0);
-        break;
-    case KIBI_EVENT_VALUE_TEXT:
-        lua_pushlstring(L, (const char *)v->val.text.ptr, v->val.text.len);
-        break;
-    case KIBI_EVENT_VALUE_BYTES:
-        lua_pushlstring(L, (const char *)v->val.bytes.ptr, v->val.bytes.len);
-        break;
-    default:
-        lua_pushnil(L);
-        break;
-    }
+/* kibi_events.h と kibi_device.h の value は同じ型を別々に書いたもの。写し方は kibi_lua_push_values の 1 つにする（#1293） */
+_Static_assert(sizeof(kibi_event_value_t) == sizeof(kibi_device_value_t), "value");
+_Static_assert(offsetof(kibi_event_value_t, val) == offsetof(kibi_device_value_t, val), "value payload");
+
+static int push_event_values(lua_State *L, const kibi_event_value_t *v, uint32_t n) {
+    return kibi_lua_push_values(L, (const kibi_device_value_t *)v, n);
 }
 
 static int str_is(const kibi_string_t *s, const char *lit) {
@@ -219,16 +204,16 @@ static void push_kernel_event(lua_State *L, const kibi_event_t *e) {
     int no_source = e->source.len == 0;
     const kibi_event_value_t *vals = e->values.ptr;
     uint32_t nvals = e->values.len;
-    luaL_checkstack(L, (int)nvals + 2, "too many event values");
+    luaL_checkstack(L, 3, "too many event values");
     if (no_source && str_is(&e->kind, "device-attached") && nvals >= 1) {
         lua_pushliteral(L, "peripheral");
-        push_event_value(L, &vals[0]);
+        push_event_values(L, vals, 1);
         kibi_lua_fifo_push(L, 2);
         return;
     }
     if (no_source && str_is(&e->kind, "device-detached") && nvals >= 1) {
         lua_pushliteral(L, "peripheral_detach");
-        push_event_value(L, &vals[0]);
+        push_event_values(L, vals, 1);
         kibi_lua_fifo_push(L, 2);
         return;
     }
@@ -266,8 +251,8 @@ static void push_kernel_event(lua_State *L, const kibi_event_t *e) {
         lua_pushlstring(L, (const char *)e->source.ptr, e->source.len);
         n++;
     }
-    for (uint32_t i = 0; i < nvals; i++) push_event_value(L, &vals[i]);
-    kibi_lua_fifo_push(L, n + (int)nvals);
+    n += push_event_values(L, vals, nvals);
+    kibi_lua_fifo_push(L, n);
 }
 
 /* lua_pcall で呼ぶ。取り出したイベント（引数 1 の lightuserdata が指す結果）を、FIFO に移し終えたものの次から移す */

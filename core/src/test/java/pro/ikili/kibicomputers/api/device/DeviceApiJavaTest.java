@@ -112,6 +112,51 @@ class DeviceApiJavaTest {
         assertNotNull(builder.build());
     }
 
+    /** 在庫を 1 回で返す・表を受け取るデバイスの書き方（#1293） */
+    @Test
+    void listsAndTablesFromJava() throws DeviceException {
+        DeviceTable slot = DeviceTable.builder()
+            .put("name", DeviceValue.of("minecraft:stone"))
+            .put("count", DeviceValue.of(64))
+            .build();
+        DeviceValue[] result = new DeviceValue[] {DeviceValue.of(List.of(DeviceValue.of(slot)))};
+        assertEquals(DeviceValue.Type.ARRAY, result[0].getType());
+        DeviceTable read = result[0].asList().get(0).asTable();
+        assertEquals(2, read.size());
+        assertEquals("minecraft:stone", read.get("name").asText());
+        assertEquals(64, read.get("count").asLong());
+        assertEquals(slot, read);
+        assertEquals(DeviceValue.none(), read.get("damage"));
+
+        // int・long・Long のどれで書いても、同じ整数のキーになる
+        Long boxed = 3L;
+        DeviceTable sparse = DeviceTable.builder().put(1, DeviceValue.of("a")).put(boxed, DeviceValue.of("c")).build();
+        assertEquals("a", sparse.get(1).asText());
+        assertEquals("a", sparse.get(1L).asText());
+        assertEquals("c", sparse.get(3).asText());
+        assertEquals("c", sparse.get(boxed).asText());
+        assertEquals(DeviceValue.none(), sparse.get("1"));
+        long sum = 0;
+        for (DeviceValue key : sparse.keys()) {
+            if (key.getType() == DeviceValue.Type.INTEGER) sum += key.asLong();
+        }
+        assertEquals(4, sum);
+
+        // 対になっていないサロゲートのキーは "?" と同じ
+        DeviceTable replaced = DeviceTable.builder().put("\uD800", DeviceValue.of(1)).put("?", DeviceValue.of(2)).build();
+        assertEquals(1, replaced.size());
+        assertEquals(2, replaced.get("\uDC00").asLong());
+
+        DeviceArguments args = new DeviceArguments(List.of(DeviceValue.of(List.of(DeviceValue.of(7))), DeviceValue.of(sparse)));
+        assertEquals(7, args.getList(0).get(0).asLong());
+        assertEquals(7, args.getTable(0).get(1).asLong());
+        assertEquals("c", args.getTable(1).get(3).asText());
+        assertThrows(DeviceException.class, () -> args.getList(1));
+        assertThrows(UnsupportedOperationException.class, () -> args.getList(0).clear());
+        assertThrows(NullPointerException.class, () -> DeviceValue.of(java.util.Arrays.asList(DeviceValue.of(1), null)));
+        assertThrows(NullPointerException.class, () -> DeviceTable.builder().put("a", null));
+    }
+
     @Test
     void exceptionsAndCompletionFromJava() {
         DeviceException e = new DeviceException("broken");

@@ -10,6 +10,8 @@ import org.junit.jupiter.api.io.TempDir
 import pro.ikili.kibicomputers.api.device.Device
 import pro.ikili.kibicomputers.api.device.DeviceContext
 import pro.ikili.kibicomputers.api.device.DeviceMethods
+import pro.ikili.kibicomputers.api.device.DeviceTable
+import pro.ikili.kibicomputers.api.device.DeviceValue
 import pro.ikili.kibicomputers.core.display.TextBuffer
 import pro.ikili.kibicomputers.core.kernel.BootConfig
 import pro.ikili.kibicomputers.core.kernel.Harness
@@ -21,8 +23,8 @@ import pro.ikili.kibicomputers.core.kernel.boot.BootVolume
 import pro.ikili.kibicomputers.core.kernel.boot.BootVolumeOpener
 import pro.ikili.kibicomputers.core.kernel.emptyModule
 import pro.ikili.kibicomputers.core.kernel.event.EventFilter
+import pro.ikili.kibicomputers.core.kernel.event.EventLimits
 import pro.ikili.kibicomputers.core.kernel.event.EventQueue
-import pro.ikili.kibicomputers.core.kernel.event.EventValue
 import pro.ikili.kibicomputers.core.kernel.event.KernelEvent
 import pro.ikili.kibicomputers.core.kernel.event.RestoreEvents
 import pro.ikili.kibicomputers.core.kernel.eventually
@@ -50,6 +52,7 @@ import pro.ikili.kibicomputers.core.persist.RestoreOutcome
 import pro.ikili.kibicomputers.core.persist.RestoreRequest
 import pro.ikili.kibicomputers.core.persist.RestoreSource
 import pro.ikili.kibicomputers.core.runtime.endive.EndiveRuntime
+import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 import java.nio.file.Path
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
@@ -58,7 +61,6 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.withLock
-import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /** デバイスの接続・切断のイベント `device-attached`・`device-detached`（#67、ADR 0067） */
 @Timeout(10, unit = TimeUnit.MINUTES) // 止まったときの保険（合否の基準ではない。#916）
@@ -80,10 +82,10 @@ class DeviceEventTest {
     }
 
     private fun attached(address: String, kind: String = "test:plain") =
-        KernelEvent(DeviceEvents.ATTACHED, "", listOf(EventValue.Text(address), EventValue.Text(kind)))
+        KernelEvent(DeviceEvents.ATTACHED, "", listOf(DeviceValue.of(address), DeviceValue.of(kind)))
 
     private fun detached(address: String, kind: String = "test:plain") =
-        KernelEvent(DeviceEvents.DETACHED, "", listOf(EventValue.Text(address), EventValue.Text(kind)))
+        KernelEvent(DeviceEvents.DETACHED, "", listOf(DeviceValue.of(address), DeviceValue.of(kind)))
 
     /** マシンに、[filter] のイベントを受けるキュー（容量 [capacity]）を開く */
     private fun Machine.subscribe(filter: EventFilter = EventFilter.ALL, capacity: Int = 64): EventQueue = lock.withLock {
@@ -305,7 +307,7 @@ class DeviceEventTest {
                     // 表を入れ替えた後、イベントを入れるためのカーネルロックで止まっている
                     eventually(5_000, "表が変わらない") { m.devices.list() == expected }
                     assertFalse(done.await(100, TimeUnit.MILLISECONDS), "カーネルロックを取らずに返った")
-                    assertTrue(q.pendingEvents().none { it.values.first() == EventValue.Text(a) && it.type == expectedType(expected) })
+                    assertTrue(q.pendingEvents().none { it.values.first() == DeviceValue.of(a) && it.type == expectedType(expected) })
                 }
                 done.awaitOrFail("カーネルロックを放しても返らない")
             }
@@ -333,6 +335,31 @@ class DeviceEventTest {
             val events = m.pending(q)
             assertEquals(listOf(attached(a), KernelEvent(DeviceEvents.ATTACHED, a, emptyList())), events)
             assertEquals(listOf(attached(a)), events.filter { it.source == DeviceEvents.SOURCE })
+        }
+    }
+
+    @Test
+    fun `postEventはnoneを抜かず、配列と表も載せ、数・段・中身が上限を超えたらfalseを返す`() = timeout(limit) {
+        Harness().use { h ->
+            val m = h.machine()
+            val q = m.subscribe(EventFilter(setOf("e")))
+            val captured = AtomicReference<DeviceContext>()
+            m.devices.attach(a, object : Plain() {
+                override fun onAttached(context: DeviceContext) = captured.set(context)
+            })
+            val context = captured.get()
+            fun nested(depth: Int): DeviceValue = (1..depth).fold(DeviceValue.of(1)) { v, _ -> DeviceValue.of(listOf(v)) }
+            val table = DeviceValue.of(DeviceTable.builder().put("n", DeviceValue.none()).put("s", DeviceValue.of("x")).build())
+            val values = listOf(DeviceValue.none(), DeviceValue.of(1), DeviceValue.none(), table, nested(DeviceLimits.MAX_DEPTH))
+            assertTrue(context.postEvent("e", *values.toTypedArray()))
+            assertEquals(listOf(KernelEvent("e", a, values)), m.pending(q))
+            // 見出しも 1 個に数える: 31 個の配列は 32 個
+            fun list(n: Int) = DeviceValue.of(List(n) { DeviceValue.of(1) })
+            assertTrue(context.postEvent("e", list(EventLimits.MAX_VALUES - 1)))
+            assertFalse(context.postEvent("e", list(EventLimits.MAX_VALUES)))
+            assertFalse(context.postEvent("e", nested(DeviceLimits.MAX_DEPTH + 1)))
+            assertFalse(context.postEvent("e", DeviceValue.of(listOf(DeviceValue.of("x".repeat(EventLimits.MAX_PAYLOAD_BYTES + 1))))))
+            assertEquals(2, m.pending(q).size)
         }
     }
 

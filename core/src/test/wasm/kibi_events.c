@@ -92,6 +92,9 @@ static void print_batch(const kibi_event_batch_t *b) {
                 printf(" bytes:");
                 print_bytes(v->val.bytes.ptr, v->val.bytes.len);
                 break;
+            case KIBI_EVENT_VALUE_NONE: printf(" none"); break;
+            case KIBI_EVENT_VALUE_ARRAY: printf(" array:%u", v->val.count); break;
+            case KIBI_EVENT_VALUE_TABLE: printf(" table:%u", v->val.count); break;
             default: printf(" ?%u", v->tag); break;
             }
         }

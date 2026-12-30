@@ -98,16 +98,20 @@ int kibi_lua_arena_held(void) {
  */
 #define KIBI_LUA_MEMORY_MARGIN (KIBI_LUA_KEEP + KIBI_LUA_STACK_GUARD + 8 * 1024)
 
-int kibi_lua_reserve(size_t need) {
-    if (kibi_memory_remaining() >= (uint64_t)need + KIBI_LUA_MEMORY_MARGIN) return 1;
+int kibi_lua_reserve_result(size_t scattered, size_t packed) {
+    if (kibi_memory_remaining() >= (uint64_t)scattered + KIBI_LUA_MEMORY_MARGIN) return 1;
     /* 残りが少ない: 結果の最大の大きさを先に取る（解放した穴に入れば、新しく数えずに済む） */
     kibi_lua_arena_reset();
-    unsigned char *block = kibi_lua_realloc(NULL, need);
+    unsigned char *block = kibi_lua_realloc(NULL, packed);
     if (block == NULL) return 0;
     reserve_base = block;
-    reserve_size = need;
+    reserve_size = packed;
     reserve_used = 0;
     return 1;
+}
+
+int kibi_lua_reserve(size_t need) {
+    return kibi_lua_reserve_result(need, need);
 }
 
 void kibi_lua_check_memory(lua_State *L, size_t need) {

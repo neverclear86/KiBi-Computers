@@ -81,8 +81,11 @@ public class SnapshotSection private constructor(
         /** [KILLED] 節の版 */
         public const val KILLED_VERSION: Int = 1
 
-        /** [KERNEL] 節の版（2 は #1277。プロセスにグループの番号を足した。v0.1.0 の前なので 1 は読まない） */
-        public const val KERNEL_VERSION: Int = 2
+        /**
+         * [KERNEL] 節の版。2 は #1277（プロセスにグループの番号を足した）。3 は #1293（値に配列と表の印を足し、ゲストに渡すイベントの値の
+         * 判別子がずれた）。v0.1.0 の前なので 2 以下は読まない
+         */
+        public const val KERNEL_VERSION: Int = 3
 
         /** [PROCESS_ABI] 節の版（外側の形。層の中身の版は層ごと） */
         public const val PROCESS_ABI_VERSION: Int = 1

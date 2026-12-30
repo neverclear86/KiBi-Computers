@@ -89,10 +89,31 @@ interface types {
         cross-device,
         not-capable,
     }
+    variant value {
+        none,
+        integer(s64),
+        float(f64),
+        boolean(bool),
+        text(string),
+        bytes(list<u8>),
+        array(u32),
+        table(u32),
+    }
 }
 ```
 
 `error-code` の各値と p1 の errno の対応は、[kibi:* の共通の規則](./kibi-abi.md#エラー)の表にあります。`types` には関数がないので、import はありません。
+
+### 値（`value`）
+
+イベントの値と、[デバイス](./kibi-device.md)の引数・結果は、同じ型です。値の並び（`list<value>`）の中で、配列と表は「見出し、続いて中身」の順に平らに並べます。
+
+- `array(n)` の後に、n 個の値が続きます。`table(n)` の後に、n 組の（キー、値）が続きます。n は直下の数で、入れ子の中身は数えません
+- 例: 値 1 つ `[[1, 2], 3]` は `array(2), array(2), integer(1), integer(2), integer(3)`、`{ name = "stone", count = 64 }` は `table(2), text("name"), text("stone"), text("count"), integer(64)`
+- 配列は、キーが `integer` の 1〜n の表と同じ値で、空の配列と空の表も同じです。どちらの形で届くかは約束しません。受け手は両方を受けてください
+- 表のキーは `text` か `integer` だけです。`integer(1)` と `text("1")` は別のキーで、組の並び順に意味はありません
+- 値が `none` の組は、キーがないのと同じに扱ってください
+- 入れ子は 8 段までです（仮の値）。並びの直下にある配列・表を 1 段目と数えます（中が空でも 1 段）
 
 ## events
 
@@ -102,18 +123,11 @@ interface types {
 // kibi-kernel/events.wit
 package kibi:kernel@0.1.0;
 interface events {
-    use types.{error-code};
-    variant event-value {
-        integer(s64),
-        float(f64),
-        boolean(bool),
-        text(string),
-        bytes(list<u8>),
-    }
+    use types.{error-code, value};
     record event {
         kind: string,
         source: string,
-        values: list<event-value>,
+        values: list<value>,
     }
     record event-batch {
         events: list<event>,
@@ -126,7 +140,7 @@ interface events {
 }
 ```
 
-- `event.kind` は種類（1〜64 バイトの UTF-8）、`source` は出したもの（デバイスのアドレスなど。なければ `""`）、`values` は値（32 個まで）
+- `event.kind` は種類（1〜64 バイトの UTF-8）、`source` は出したもの（デバイスのアドレスなど。なければ `""`）、`values` は値（[`value`](#値value)。見出しと中身も数えて 32 個まで、`text`・`bytes` の中身は合わせて 4 KiB まで）
 - `event-queue.open`: `kinds` が空なら、すべての種類を受け取ります。`kinds` は 16 個まで、それぞれ 1〜64 バイトの UTF-8。`capacity` を省くと既定の容量（仮の値）で、指定するなら 1〜256
 - `event-queue.take`: 待たずに、古い順に最大 `max` 個を取り出します（なければ空）。`max` は 1 以上で、容量より大きければ「全部」の意味です。`dropped` は、前回の取り出しから、キューがいっぱいで捨てた数です
 - 同じイベントは、それを受け取るすべてのキューに届きます
@@ -151,9 +165,9 @@ interface events {
 | `result<event-queue, error-code>` | 判別子 `u8 @0`。ok ならハンドル `i32 @4`、err なら `error-code` の `u8 @4` | 8 / 4 |
 | `result<event-batch, error-code>` | 判別子 `u8 @0`。ok なら `events.ptr @8`・`events.len @12`・`dropped: u64 @16`、err なら `u8 @8` | 24 / 8 |
 | `event` | `kind @0`、`source @8`、`values @16`（それぞれ `ptr`・`len`） | 24 / 4 |
-| `event-value` | 判別子 `u8 @0`、値 `@8`（`integer`・`float` は 8 バイト、`boolean` は `u8`、`text`・`bytes` は `ptr @8`・`len @12`） | 16 / 8 |
+| `value` | 判別子 `u8 @0`、値 `@8`（`integer`・`float` は 8 バイト、`boolean` は `u8`、`text`・`bytes` は `ptr @8`・`len @12`、`array`・`table` は `u32 @8`） | 16 / 8 |
 
-`event-value` の判別子は `integer` = 0、`float` = 1、`boolean` = 2、`text` = 3、`bytes` = 4 です。`result<event-batch, …>` の payload は、`dropped`（u64）の align に揃うので @8 から始まります。
+`value` の判別子は `none` = 0、`integer` = 1、`float` = 2、`boolean` = 3、`text` = 4、`bytes` = 5、`array` = 6、`table` = 7 です。`result<event-batch, …>` の payload は、`dropped`（u64）の align に揃うので @8 から始まります。
 
 ### 引数の検査
 

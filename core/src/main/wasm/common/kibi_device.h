@@ -27,13 +27,15 @@ typedef struct {
     size_t len;
 } kibi_device_bytes_t;
 
-// variant value の判別子（kibi:kernel/events の event-value とは番号が違う。ADR 0065）
+// kibi:kernel/types の variant value の判別子（イベントの値と同じ。#1293）
 #define KIBI_DEVICE_VALUE_NONE 0
 #define KIBI_DEVICE_VALUE_INTEGER 1
 #define KIBI_DEVICE_VALUE_FLOAT 2
 #define KIBI_DEVICE_VALUE_BOOLEAN 3
 #define KIBI_DEVICE_VALUE_TEXT 4
 #define KIBI_DEVICE_VALUE_BYTES 5
+#define KIBI_DEVICE_VALUE_ARRAY 6 // val.count。続く count 個の値が要素
+#define KIBI_DEVICE_VALUE_TABLE 7 // val.count。続く count 組（キー、値）が中身
 
 // variant value（16 バイト、align 8）
 typedef struct {
@@ -44,6 +46,7 @@ typedef struct {
         uint8_t boolean;
         kibi_device_string_t text;
         kibi_device_bytes_t bytes;
+        uint32_t count; // 配列・表の見出しの、直下の数
     } val;
 } kibi_device_value_t;
 
