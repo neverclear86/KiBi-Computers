@@ -437,8 +437,9 @@ internal interface ProcessContext {
     fun reserveConsoleFlushLocked() {}
 
     /**
-     * コンソールの TTY に書いた後に呼ぶ（#355）。たまった出力を、このスレッドで表示デバイスに書き、
-     * 端末の処理の重さ（触ったセルの数）を燃料で払う。表示デバイスがない・今は書けないときは何もしない（メインスレッドが配る）。
+     * コンソールの TTY に書いた後に呼ぶ（#355）。たまった出力を空になるまで、このスレッドで表示デバイスに書き、
+     * 端末の処理の重さ（触ったセルの数）を燃料で払う（`Console.pumpFromProcess`。#1296）。表示デバイスがなければ、メインスレッドが
+     * 接続層に渡すか、受け手がなければその場で捨てる。
      * [reserveConsoleFlushLocked] の予約を消費する。カーネルロックを持って呼ばない
      */
     fun flushConsole() {}
@@ -482,7 +483,7 @@ internal interface ProcessContext {
     @Throws(ProcessKilledException::class)
     fun <T> submitHostCall(call: HostCall<T>): HostWait<T>
 
-    /** コンソール（画面）へ出力する（画面のデバイスがあればそこへ、なければ [MachineHost.onConsoleOutput]）。上限を超えて捨てた分があれば `false` */
+    /** コンソール（画面）へ出力する（画面のデバイスがあればそこへ、なければ [MachineHost.onConsoleOutput]）。カーネルの文言と同じ道で、入りきらなければ全部を捨てて `false` */
     fun writeConsole(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size - offset): Boolean
 
     // ---- プロセスの一覧（#452、ADR 0452） ----

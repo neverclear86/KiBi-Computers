@@ -363,7 +363,7 @@ class TtyTest {
     }
 
     @Test
-    fun `出力がいっぱいならWouldBlockで、drainOutputの後にWRITABLEを知らせる`() {
+    fun `出力がいっぱいならWouldBlockで、取り出した後にWRITABLEを知らせる`() {
         val t = tty(output = 8)
         assertEquals(WriteResult.Bytes(8), t.writeText("0123456789"))
         assertFalse(t.isReady(WaitCondition.WRITABLE))
@@ -375,99 +375,84 @@ class TtyTest {
         assertNull(t.drainOutput(sink))
     }
 
-    // ---- 取り出す位置の目印（drainOutput の upTo。#381・#397） ----
+    // ---- 覗いてから除く・カーネルの文言（#1296） ----
 
-    private fun Tty.outUpTo(upTo: Long): String? = drainOutput(sink, upTo)?.toString(Charsets.UTF_8)
+    private fun Tty.peekText(max: Int): String = peekOutput(max).toString(Charsets.UTF_8)
+
+    private fun Tty.kernelLine(text: String): Boolean = writeKernel("$text\r\n".toByteArray(), sink)
 
     @Test
-    fun `upToが今の位置と同じなら全部取り出す`() {
+    fun `覗いても減らず、除いた分だけ進み、間に積んだ分は後ろに残る`() {
         val t = tty()
-        t.writeText("abc")
-        assertEquals("abc", t.outUpTo(t.outputWritten))
-        assertEquals(0, t.outputAvailable)
-        assertNull(t.outUpTo(t.outputWritten))
+        t.writeText("abcde")
+        assertEquals("abc", t.peekText(3))
+        assertEquals("abcde", t.peekText(100))
+        t.writeText("f")
+        t.consumeOutput(3, sink)
+        assertEquals("def", t.out())
+        assertEquals("", t.peekText(100))
     }
 
     @Test
-    fun `upToが今の位置より先なら全部取り出す`() {
-        val t = tty()
-        t.writeText("abc")
-        assertEquals("abc", t.outUpTo(t.outputWritten + 100))
-        assertNull(t.outUpTo(Long.MAX_VALUE))
-    }
-
-    @Test
-    fun `upToより後に積んだ分は残し、次に取り出せる`() {
-        val t = tty()
-        t.writeText("abc")
-        val mark = t.outputWritten
-        t.writeText("de")
-        assertEquals("abc", t.outUpTo(mark))
-        assertEquals(2, t.outputAvailable)
-        // 目印より前の分はもうない
-        assertNull(t.outUpTo(mark))
-        assertEquals("de", t.outUpTo(t.outputWritten))
-    }
-
-    @Test
-    fun `upToが残りの先頭より前なら、何も取り出さない`() {
-        val t = tty()
-        t.writeText("abc")
-        val early = t.outputWritten - 2
-        t.writeText("de")
-        assertEquals("a", t.outUpTo(early))
-        assertNull(t.outUpTo(early - 1), "目印より後に積んだ分だけが残っている")
-        assertEquals("bcde", t.out())
-    }
-
-    @Test
-    fun `最後に閉じて出力を消した後も、目印は消す前の位置から数える`() {
-        val t = tty()
-        t.writeText("abc")
-        val beforeClear = t.outputWritten
-        t.onLastClose(sink)
-        assertEquals(0, t.outputAvailable)
-        assertEquals(beforeClear, t.outputWritten, "消しても数え直さない")
-        assertNull(t.outUpTo(beforeClear), "消した分は取り出せない")
-        t.writeText("xy")
-        // 消す前の目印では、消した後に積んだ分を取り出さない
-        assertNull(t.outUpTo(beforeClear))
-        assertEquals("x", t.outUpTo(beforeClear + 1))
-        assertEquals("y", t.outUpTo(t.outputWritten))
-    }
-
-    @Test
-    fun `読み込んで作り直したTTYは0から数え直し、前のTTYの目印では全部取り出す`() {
-        val old = tty()
-        old.writeText("0123456789")
-        val oldMark = old.outputWritten
-        // 状態を読み込んだ後の TTY（outputWritten は保存しないので 0 から）
-        val loaded = tty()
-        assertEquals(0, loaded.outputWritten)
-        loaded.writeText("ab")
-        assertEquals(2, loaded.outputWritten)
-        assertEquals("ab", loaded.outUpTo(oldMark))
-        assertNull(loaded.outUpTo(oldMark))
-    }
-
-    @Test
-    fun `取り出した後も書けないままなら、書き手を起こさない`() {
+    fun `除いた後も書けないままなら、書き手を起こさない`() {
         val t = tty(output = 8)
         assertEquals(WriteResult.Bytes(8), t.writeText("01234567"))
-        val mark1 = t.outputWritten - 7
-        assertFalse(t.isReady(WaitCondition.WRITABLE))
         sink.clear()
-        // 1バイトだけ取り出しても、空きは1バイトで LF が書けない（WRITABLE は偽のまま）
-        assertEquals("0", t.outUpTo(mark1))
+        // 1バイトだけ除いても、空きは1バイトで LF が書けない（WRITABLE は偽のまま）
+        t.consumeOutput(1, sink)
         assertFalse(t.isReady(WaitCondition.WRITABLE))
         assertTrue(sink.wakes.isEmpty(), "まだ書けないので起こさない: ${sink.wakes}")
-        // もう1バイト取り出すと書けるようになり、起こす
-        assertEquals("1", t.outUpTo(mark1 + 1))
+        t.consumeOutput(1, sink)
         assertEquals(listOf(writable(t)), sink.wakes)
         sink.clear()
-        // 書ける状態から取り出しても、起こし直さない
+        // 書ける状態から除いても、起こし直さない
         assertEquals("234567", t.out())
         assertTrue(sink.wakes.isEmpty(), "${sink.wakes}")
+    }
+
+    @Test
+    fun `カーネルの文言は、出力とエコーがいっぱいでも専用の余白に入り、入らない行は丸ごと捨てる`() {
+        val t = tty(output = 8)
+        t.writeText("01234567")
+        // エコーは自分の余白まで
+        repeat(Tty.ECHO_SLACK_BYTES + 10) { t.type("e") }
+        assertEquals(8 + Tty.ECHO_SLACK_BYTES, t.outputAvailable)
+        val line = "k".repeat(98)
+        repeat(Tty.KERNEL_SLACK_BYTES / 100) { assertTrue(t.kernelLine(line), "$it") }
+        val before = t.outputAvailable
+        assertFalse(t.kernelLine(line))
+        assertEquals(before, t.outputAvailable, "途中まで積まない")
+        assertTrue(t.kernelLine("short"))
+        // 余白まで使った列も、写して戻せる（#82）
+        val copy = t.copyForSnapshot() as Tty
+        assertArrayEquals(t.peekOutput(Int.MAX_VALUE), copy.peekOutput(Int.MAX_VALUE))
+        assertEquals(WriteResult.WouldBlock, copy.writeText("x"))
+    }
+
+    @Test
+    fun `カーネルの文言はモードによらずCR LFのまま積み、桁の数えに入る`() {
+        val t = tty()
+        t.setMode(TtyMode(0), sink)
+        t.writeText("abc")
+        assertTrue(t.kernelLine("kibi"))
+        assertEquals("abckibi\r\n", t.out())
+        t.setMode(TtyMode.COOKED, sink)
+        // 文言の改行で桁が 0 に戻ったので、打ったタブを消すと 8 桁戻る
+        t.type("\t")
+        t.out()
+        t.type("\u007f")
+        assertEquals("\b".repeat(8), t.out())
+    }
+
+    @Test
+    fun `前に足した文言は、残っている出力より先に出る。入りきらなければ何も変えない`() {
+        val t = tty(output = 8)
+        t.writeText("rest")
+        assertTrue(t.prependKernel("early\r\n".toByteArray()))
+        assertEquals("early\r\nrest", t.out())
+        t.writeText("rest")
+        assertFalse(t.prependKernel(ByteArray(8 + Tty.ECHO_SLACK_BYTES + Tty.KERNEL_SLACK_BYTES)))
+        assertEquals("rest", t.out())
     }
 
     @Test

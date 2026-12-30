@@ -321,11 +321,15 @@ class HostWorkTest {
 
     /** [m] につなぐ: コンソールの書く先（[DIRECT] セル書いたことにする）と、直接のメソッド `d` を持つデバイス */
     private fun directCharges(m: Machine): List<DirectCharge> {
-        m.consoleSink = object : ConsoleSink {
+        m.console.retarget(object : ConsoleSink {
             override val lock = ReentrantLock()
 
-            override fun write(bytes: ByteArray): Long = DIRECT
-        }
+            override val cost = DIRECT
+
+            override fun write(bytes: ByteArray, budget: Long): Int = bytes.size
+
+            override fun writeLastLine(line: ByteArray) = Unit
+        })
         val address = "00000000-0000-4000-8000-000000001371"
         m.devices.attach(
             address,

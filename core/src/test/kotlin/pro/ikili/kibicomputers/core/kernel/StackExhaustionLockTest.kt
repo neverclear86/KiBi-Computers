@@ -119,7 +119,7 @@ class StackExhaustionLockTest {
         DISK_IO,
 
         /**
-         * コンソールの TTY に書いて、表示デバイスに流す（#858。`flushConsole` → `Machine.pumpConsole` → 表示デバイスのロック →
+         * コンソールの TTY に書いて、表示デバイスに流す（#858。`flushConsole` → `Console.pumpFromProcess` → 表示デバイスのロック →
          * カーネルロック → `AnsiTerminal.write`）。テストのスレッドが表示デバイスのロックを取り合う（メインスレッドの描画のまね）
          */
         CONSOLE,
@@ -390,7 +390,7 @@ class StackExhaustionLockTest {
             }
             if (body == Body.CONSOLE) {
                 val display = DisplayDevice(TextBuffer(80, 25), 2)
-                m.consoleSink = display.consoleSink
+                m.console.retarget(display.consoleSink)
                 tty = m.lock.withLockValue { m.consoleTtyLocked() }
                 extraLocks += display.lock
             }
@@ -449,10 +449,10 @@ class StackExhaustionLockTest {
                     diskOps.addAndGet(round.ops.get())
                 }
                 if (body == Body.CONSOLE) {
-                    // コンソールの出力の予約（`consolePumpsReserved`。ロックでないので安全網の対象外）が戻っている（#890。持ち主のプロセスが
+                    // コンソールの出力の予約（`Console.reserved`。ロックでないので安全網の対象外）が戻っている（#890。持ち主のプロセスが
                     // 終わるときに戻す）。残ると、メインスレッドがその台の TTY の残り（キー入力のエコーなど）をずっと取り出さなくなる。
                     // 確かめの段数を縮めて回したとき（尽きた位置がロックの中に落ちて下で落ちる回を含む）も、予約の残りを別に報告するため、先に見る
-                    assertEquals(0, m.consolePumpsReservedForTest, "コンソールの出力の予約が残った（$where、${position}）")
+                    assertEquals(0, m.lock.withLockValue { m.console.reserved }, "コンソールの出力の予約が残った（$where、${position}）")
                 }
                 // 尽きた位置が、ロック（この MOD のもの、JDK のクラス経由の executor・列・NIO のもの）を取る・放す途中（AQS・`Unsafe` の CAS を含む）なら、その回で落とす（最後の集計を待たずに、回・pattern・pad を残す）。
                 // 失敗の説明は、落とすときだけ作る（成功する回で `state` を評価しない。中のロックは待ちの上限付きで取る）

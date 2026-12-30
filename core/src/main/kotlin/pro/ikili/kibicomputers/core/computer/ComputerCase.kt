@@ -157,6 +157,8 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
             events?.onStateChanged(machine, state, cause)
         }
 
+        override fun receivesConsoleOutput(): Boolean = events?.receivesConsoleOutput() == true
+
         override fun onConsoleOutput(machine: Machine, bytes: ByteArray) {
             events?.onConsoleOutput(machine, bytes)
         }
@@ -577,9 +579,9 @@ public class ComputerCase<K : Any> @JvmOverloads constructor(
         if (machine !== slot.machine) return
         when (state) {
             MachineState.CRASHED -> {
-                // 外すと画面がつながらなくなるので、積んだまま・画面が止めている間に取っておいたままのコンソールの出力
-                // （止まる理由の1行。#1197）だけを先に配る。デバイスの Callback などほかの通知は配らない（外したマシンの通知のまま）
-                machine.deliverConsoleBeforeRelease()
+                // 外すと画面がつながらなくなるので、コンソールの出力（止まる理由の1行。#1197）だけを先に終える（tick の知らせなら、もう終えている）。
+                // デバイスの Callback などほかの通知は配らない（外したマシンの通知のまま）
+                machine.console.finish()
                 slot.removed()
                 fail(ComputerError.CRASHED)
                 setPoweredOn(false)

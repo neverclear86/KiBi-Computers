@@ -44,30 +44,28 @@ public class KeyboardDevice : Device {
 
     /**
      * キーボードの入力 [event] を、マシンのコンソールに流す。ここでは TTY に入れるだけで、画面には書かない。エコーは TTY の出力に
-     * たまり、次の tick にマシンが画面のデバイスに配る（1 tick のセルの上限 #357 が効き、表示デバイスのロックを待たない。#1270）。
+     * たまり、次の tick に画面に出る（1 tick のセルの上限 #357 が効き、表示デバイスのロックを待たない。#1270）。
      *
      * 貼り付けと文字の入力は、文字の境目で分けて入れてよい入力として渡す（TTY に入りきらなければ待たせる。#609）。
      *
-     * キーの押下・離しは、端末のバイト列が空になるもの（修飾キーだけ、英字の押下、離しなど）も含めて、イベントとして配る
-     * （#326）。イベントは返り値に数えない。文字の入力と貼り付けは今はイベントにしない。
+     * キーの押下・離しは、端末のバイト列が空になるもの（修飾キーだけ、英字の押下、離しなど）も含めて、イベントとしても配る
+     * （#326）。TTY に入れた後に、同じカーネルロックの区間で出すので、イベントで起きたプロセスからは、そのキーのバイト列がもう見える（#1296）。
+     * イベントは返り値に数えない。文字の入力と貼り付けは今はイベントにしない。
      *
      * @return TTY が受け付けたバイト数（待ちの列に積んだ分を含む）。マシンがない・送るものがない入力なら 0
      */
     public fun input(event: KeyboardEvent): Int {
         val m = machine ?: return 0
-        // キーのイベント（#326）。バイト列が空のキーでも出すので、早い return より前に置く。外れた後は postEvent が捨てる
-        val ctx = context
-        if (ctx != null) {
+        val bytes = TerminalKeyEncoder.encode(event)
+        val splittable = event is KeyboardEvent.Paste || event is KeyboardEvent.Text
+        return m.offerConsoleInput(bytes, splittable = splittable) {
+            // 外れた後は postEvent が捨てる
             when (event) {
-                is KeyboardEvent.KeyDown -> ctx.postEvent(KeyEvents.PRESSED, *KeyEvents.pressedValues(event))
-                is KeyboardEvent.KeyUp -> ctx.postEvent(KeyEvents.RELEASED, *KeyEvents.releasedValues(event))
+                is KeyboardEvent.KeyDown -> context?.postEvent(KeyEvents.PRESSED, *KeyEvents.pressedValues(event))
+                is KeyboardEvent.KeyUp -> context?.postEvent(KeyEvents.RELEASED, *KeyEvents.releasedValues(event))
                 is KeyboardEvent.Text, is KeyboardEvent.Paste -> Unit
             }
         }
-        val bytes = TerminalKeyEncoder.encode(event)
-        if (bytes.isEmpty()) return 0
-        val splittable = event is KeyboardEvent.Paste || event is KeyboardEvent.Text
-        return m.offerConsoleInput(bytes, splittable = splittable)
     }
 
     override fun toString(): String = "KeyboardDevice($machine)"

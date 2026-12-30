@@ -4,10 +4,11 @@ import pro.ikili.kibicomputers.core.computer.CaseTier
 import pro.ikili.kibicomputers.core.computer.ComputerCase
 import pro.ikili.kibicomputers.core.computer.ComputerStatus
 import org.junit.jupiter.api.Assertions.assertEquals
-import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import pro.ikili.kibicomputers.core.display.DisplayDevice
 import pro.ikili.kibicomputers.core.display.TextBuffer
+import pro.ikili.kibicomputers.core.kernel.Machine
 import pro.ikili.kibicomputers.core.kernel.MachineConfig
 import pro.ikili.kibicomputers.core.kernel.MachineHost
 import pro.ikili.kibicomputers.core.kernel.eventuallyDescribe
@@ -17,17 +18,13 @@ import java.time.Duration
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
- * 出力を止めている間に、コンソールの持ち主（マシン）が替わるときと、止めている間の順序（#381）。
- * マシンは起動しない（コンソールの出力は、テストから直接書くか、カーネルのメッセージと TTY のエコーで出す）
+ * 1 tick の上限より多い出力がたまっている間に、コンソールの画面が替わるとき（#381・#397・#1296）。
+ * マシンは起動しない（コンソールの出力は、TTY に直接書くか、カーネルの文言と TTY のエコーで出す）
  */
 class ScreenDeviceOwnerTest {
     private val limit = Duration.ofSeconds(60)
 
-    private fun lines(text: TextBuffer): List<String> = (0 until text.height).map { y ->
-        val sb = StringBuilder()
-        for (x in 0 until text.width) sb.appendCodePoint(text.getCodePoint(x, y))
-        sb.toString().trimEnd()
-    }
+    private fun lines(text: TextBuffer): List<String> = DisplayDevice(text, 2).lines()
 
     private fun count(text: TextBuffer, ch: Char): Int = lines(text).sumOf { line -> line.count { it == ch } }
 
@@ -56,168 +53,156 @@ class ScreenDeviceOwnerTest {
             condition()
         }
 
-    // 上限を超える量を直接書いて、取っておく分を作る（1文字 = 1セル）
-    private fun fill(console: ScreenDevice, n: Int) {
-        console.write(ByteArray(n) { 'x'.code.toByte() })
-        assertTrue(console.backlogBytes > 0, "取っておく分がある")
+    /** 1 tick に [cells] セルまでの画面をつなぐ */
+    private fun Machine.screen(cells: Long, width: Int = 80, height: Int = 25): ScreenDevice {
+        console.cellsPerTick = cells
+        return ScreenDevice(TextBuffer(width, height), 2).also { assertTrue(devices.attach(SCREEN_ADDRESS, it)) }
+    }
+
+    // 上限を超える量をためて、最初の tick の分だけ書く（1文字 = 1セル + 読んだ 1 バイト）
+    private fun Env.fill(machine: Machine, n: Int) {
+        machine.writeTty("x".repeat(n))
+        manager.tick()
+        assertTrue(machine.console.pendingBytes > 0, "書ききれずに残る")
     }
 
     @Test
-    fun `マシンを外すと、その tick の上限まで書いて、残りは捨てる`() = timeout(limit) {
+    fun `マシンを外すと、その tick の上限の残りまで書いて、残りはその画面に出さない`() = timeout(limit) {
         env { e ->
             val case = e.turnOn("pc")
             val machine = case.machine!!
-            val screen = TextBuffer(80, 25)
-            val console = ScreenDevice(screen, 2)
-            console.cellsPerTick = 100
-            machine.devices.attach(SCREEN_ADDRESS, console)
-            fill(console, 1500)
-            assertTrue(machine.consoleOutputHeld)
-            val shown = count(screen, 'x')
-            assertTrue(shown <= 100, "最初の tick は上限まで: $shown")
+            val console = machine.screen(100)
+            e.fill(machine, 1500)
+            val shown = count(console.screen, 'x')
+            assertTrue(shown in 1..100, "最初の tick は上限まで: $shown")
 
-            // 次の tick に入ってから外すと、その tick の上限の分だけ書き、残りは捨てる
-            e.manager.tick()
-            val afterTick = count(screen, 'x')
-            assertTrue(afterTick in shown + 1..shown + 100, "次の tick も上限まで: $afterTick")
+            // 使いきった tick に外しても、もう書かない
             machine.devices.detach(SCREEN_ADDRESS)
-            assertEquals(0, console.backlogBytes)
-            assertFalse(machine.consoleOutputHeld, "止めるのをやめる")
-            assertEquals(afterTick, count(screen, 'x'), "使いきった tick には、もう書かない")
-            assertEquals(1500L - afterTick, console.droppedBytes)
+            assertEquals(shown, count(console.screen, 'x'))
+            e.manager.tick()
+            assertEquals(shown, count(console.screen, 'x'))
             case.turnOff()
         }
     }
 
     @Test
-    fun `画面が外れたときは、取っておいた分を書かずに捨てる`() = timeout(limit) {
+    fun `まだ書いていない tick に外すと、上限までは書いてから外す`() = timeout(limit) {
         env { e ->
             val case = e.turnOn("pc")
             val machine = case.machine!!
-            val screen = TextBuffer(80, 25)
-            val console = ScreenDevice(screen, 2)
-            console.cellsPerTick = 100
-            machine.devices.attach(SCREEN_ADDRESS, console)
-            fill(console, 1500)
-            val shown = count(screen, 'x')
+            val console = machine.screen(100)
+            e.manager.tick()
+            machine.writeTty("x".repeat(1500))
+            machine.devices.detach(SCREEN_ADDRESS)
+            assertTrue(count(console.screen, 'x') in 1..100, "${count(console.screen, 'x')}")
+            case.turnOff()
+        }
+    }
+
+    @Test
+    fun `画面が外れたときは、たまった分をその画面に書かない`() = timeout(limit) {
+        env { e ->
+            val case = e.turnOn("pc")
+            val machine = case.machine!!
+            val console = machine.screen(100)
+            e.manager.tick()
+            machine.writeTty("x".repeat(1500))
             console.discardOutput()
-            assertEquals(0, console.backlogBytes)
-            assertFalse(machine.consoleOutputHeld)
-            assertEquals(1500L - shown, console.droppedBytes)
             e.manager.tick()
             machine.devices.detach(SCREEN_ADDRESS)
-            assertEquals(shown, count(screen, 'x'), "捨てた分は書かない")
+            assertEquals(0, count(console.screen, 'x'))
             case.turnOff()
         }
     }
 
     @Test
-    fun `別のマシンに替えると、止めるのを替えた先に移し、続きを順に書く`() = timeout(limit) {
+    fun `つなぎ替えた画面には、残りの出力が続きから出る`() = timeout(limit) {
+        env { e ->
+            val case = e.turnOn("pc")
+            val machine = case.machine!!
+            machine.console.cellsPerTick = 100
+            val first = ScreenDevice(TextBuffer(80, 25), 2)
+            val second = ScreenDevice(TextBuffer(80, 25), 2)
+            machine.devices.attach(SCREEN_ADDRESS, first)
+            machine.devices.attach(SECOND, second)
+            e.fill(machine, 1500)
+            machine.devices.detach(SCREEN_ADDRESS)
+            e.manager.tickUntil({ "書ききらない: ${machine.console.pendingBytes}" }) { machine.console.pendingBytes == 0 }
+            assertEquals(1500, count(first.screen, 'x') + count(second.screen, 'x'), "欠けず、重ならない")
+            case.turnOff()
+        }
+    }
+
+    @Test
+    fun `画面が2枚なら最初の1枚に出し、2枚目を外しても出続ける`() = timeout(limit) {
+        env { e ->
+            val case = e.turnOn("pc")
+            val machine = case.machine!!
+            val first = ScreenDevice(TextBuffer(40, 10), 2)
+            val second = ScreenDevice(TextBuffer(20, 5), 2)
+            machine.devices.attach(SCREEN_ADDRESS, first)
+            machine.devices.attach(SECOND, second)
+            assertEquals(40 to 10, machine.consoleSize.columns to machine.consoleSize.rows, "大きさも出す画面に合わせる")
+            machine.writeConsoleLine("one")
+            e.manager.tick()
+            machine.devices.detach(SECOND)
+            machine.writeConsoleLine("two")
+            e.manager.tick()
+            assertEquals(listOf("one", "two"), lines(first.screen).filter { it.isNotEmpty() })
+            assertTrue(lines(second.screen).all { it.isEmpty() })
+            // 最初の画面を外すと、2 枚目に移る（大きさも）
+            machine.devices.attach(SECOND, second)
+            machine.devices.detach(SCREEN_ADDRESS)
+            assertEquals(20 to 5, machine.consoleSize.columns to machine.consoleSize.rows)
+            machine.writeConsoleLine("three")
+            e.manager.tick()
+            assertEquals("three", lines(second.screen)[0])
+            case.turnOff()
+        }
+    }
+
+    @Test
+    fun `別のマシンに外さずに替えると、前のマシンの出力はもう出ない`() = timeout(limit) {
         env { e ->
             val caseA = e.turnOn("a")
             val caseB = e.turnOn("b")
             val a = caseA.machine!!
             val b = caseB.machine!!
-            val screen = TextBuffer(20, 5)
-            val console = ScreenDevice(screen, 2)
-            // 1行送りは消した行（20 セル）を触るので、1 tick に十数行しか進まない
-            console.cellsPerTick = 300
-            a.devices.attach(SCREEN_ADDRESS, console)
-            console.write((1..60).joinToString("") { "$it\r\n" }.toByteArray())
-            assertTrue(a.consoleOutputHeld)
-
+            val console = a.screen(100, 20, 5)
             b.devices.attach(SCREEN_ADDRESS, console)
-            assertFalse(a.consoleOutputHeld, "前のマシンは止めない")
-            assertTrue(b.consoleOutputHeld, "替えた先のマシンを止める")
-            assertTrue(console.backlogBytes > 0, "取っておいた分は捨てない")
-            e.manager.tickUntil({ "書ききらない: ${console.backlogBytes}" }) { console.backlogBytes == 0 }
-            assertFalse(b.consoleOutputHeld)
-            assertEquals((57..60).map { it.toString() } + "", lines(screen))
+            a.writeConsoleLine("from a")
+            b.writeConsoleLine("from b")
+            e.manager.tick()
+            assertEquals(listOf("from b"), lines(console.screen).filter { it.isNotEmpty() })
             caseA.turnOff()
             caseB.turnOff()
         }
     }
 
     @Test
-    fun `reset すると、取っておいた分を捨てて止めるのをやめる`() = timeout(limit) {
-        env { e ->
-            val case = e.turnOn("pc")
-            val machine = case.machine!!
-            val screen = TextBuffer(80, 25)
-            val console = ScreenDevice(screen, 2)
-            console.cellsPerTick = 100
-            machine.devices.attach(SCREEN_ADDRESS, console)
-            fill(console, 1500)
-            console.reset()
-            assertEquals(0, console.backlogBytes)
-            assertFalse(machine.consoleOutputHeld)
-            assertTrue(lines(screen).all { it.isEmpty() })
-            // そのあとの出力は、初めから書く（この tick の上限は使いきっているので、次の tick から）
-            console.write("ok".toByteArray())
-            e.manager.tickUntil({ "${lines(screen)}" }) { lines(screen)[0] == "ok" }
-            case.turnOff()
-        }
-    }
-
-    @Test
-    fun `電源を入れ直すと、前のマシンの取っておいた分は新しいマシンに持ち越さない`() = timeout(limit) {
+    fun `電源を入れ直すと、前のマシンの残りは新しいマシンに持ち越さない`() = timeout(limit) {
         env { e ->
             val case = e.turnOn("pc")
             val old = case.machine!!
-            val screen = TextBuffer(80, 25)
-            val console = ScreenDevice(screen, 2)
-            console.cellsPerTick = 100
-            old.devices.attach(SCREEN_ADDRESS, console)
-            fill(console, 1500)
+            val console = old.screen(100)
+            e.fill(old, 1500)
 
             // 結線と同じ順: 外す → 電源を切る → 入れる → 画面を消してつなぐ
             old.devices.detach(SCREEN_ADDRESS)
             case.turnOff()
             assertEquals(ComputerStatus.RUNNING, case.turnOn(e.manager, "pc", { true }, true, MachineConfig.DEFAULT))
             val fresh = case.machine!!
-            console.reset()
+            console.display.resetTerminal()
             fresh.devices.attach(SCREEN_ADDRESS, console)
-            assertFalse(old.consoleOutputHeld)
-            assertFalse(fresh.consoleOutputHeld)
-            assertEquals(0, console.backlogBytes)
             e.manager.tick()
-            assertEquals(0, count(screen, 'x'), "前のマシンの出力は書かない")
+            assertEquals(0, count(console.screen, 'x'), "前のマシンの出力は書かない")
             fresh.writeConsoleLine("again")
-            e.manager.tickUntil({ "${lines(screen)}" }) { lines(screen)[0] == "again" }
+            e.manager.tickUntil({ "${lines(console.screen)}" }) { lines(console.screen)[0] == "again" }
             case.turnOff()
         }
     }
 
-    @Test
-    fun `止めている間にカーネルのメッセージと TTY の出力が混ざっても、書いた順に出る`() = timeout(limit) {
-        env { e ->
-            val case = e.turnOn("pc")
-            val machine = case.machine!!
-            val screen = TextBuffer(40, 10)
-            val console = ScreenDevice(screen, 2)
-            console.cellsPerTick = 40
-            machine.devices.attach(SCREEN_ADDRESS, console)
-            fill(console, 600)
-            assertTrue(machine.consoleOutputHeld)
-
-            // カーネルのメッセージ（writeConsole）と、TTY の出力（キー入力のエコー）を交互に書く
-            machine.writeConsoleLine("K1")
-            e.manager.tick()
-            machine.offerConsoleInput("E1\n".toByteArray())
-            e.manager.tick()
-            machine.writeConsoleLine("K2")
-            e.manager.tick()
-            machine.offerConsoleInput("E2\n".toByteArray())
-            machine.writeConsoleLine("K3")
-            machine.offerConsoleInput("E3\n".toByteArray())
-            assertTrue(machine.consoleOutputHeld, "まだ止めている")
-
-            e.manager.tickUntil({ "書ききらない: ${console.backlogBytes} ${lines(screen)}" }) {
-                console.backlogBytes == 0 && !machine.consoleOutputHeld && lines(screen).any { it == "E3" }
-            }
-            val shown = lines(screen).filter { it.isNotEmpty() && !it.all { c -> c == 'x' } }
-            assertEquals(listOf("K1", "E1", "K2", "E2", "K3", "E3"), shown, "${lines(screen)}")
-            case.turnOff()
-        }
+    private companion object {
+        const val SECOND = "00000000-0000-4000-8000-000000000012"
     }
 }

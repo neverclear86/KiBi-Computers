@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.io.TempDir
+import pro.ikili.kibicomputers.core.device.writeTty
 import pro.ikili.kibicomputers.core.kernel.boot.BootVolume
 import pro.ikili.kibicomputers.core.kernel.boot.BootVolumeOpener
 import pro.ikili.kibicomputers.core.kernel.fd.StdioSource
@@ -137,11 +138,12 @@ class KilledOnSaveNoticeTest {
     private class Saved(val identity: MachineIdentity, val init: Int, val children: List<Int>, val killed: List<Int>)
 
     /** init（`prompt`）と、[names] の数だけのブロッキング型の子を作って書き、閉じる */
-    private fun saveWithBlockers(h: Harness, store: MachineSaveStore, names: List<String?>): Saved {
+    private fun saveWithBlockers(h: Harness, store: MachineSaveStore, names: List<String?>, beforeCapture: (Machine) -> Unit = {}): Saved {
         val m = h.machine(fuelPerTick = 10_000_000)
         val init = startPrompt(h, m)
         val gate = Gate(m)
         val children = names.map { spawnBlocker(h, m, gate, init, it) }
+        beforeCapture(m)
         val written = store.write(store.assignNewId(owner)!!, owner, capture(m))
         val killed = store.readGeneration(written.identity.id, written.identity.generation).snapshot.killedPids
         // 元のマシンは殺さない（ADR 0081）
@@ -151,10 +153,18 @@ class KilledOnSaveNoticeTest {
         return Saved(written.identity, init, children, killed)
     }
 
-    private fun restore(h: Harness, store: MachineSaveStore, identity: MachineIdentity, console: Console, finished: Finished): Machine {
+    private fun restore(
+        h: Harness,
+        store: MachineSaveStore,
+        identity: MachineIdentity,
+        console: Console,
+        finished: Finished,
+        beforeRestore: (Machine) -> Unit = {},
+    ): Machine {
         // 戻すマシンは、根のディスクを新しい空のメモリのファイルシステムとして開く
         h.scheduler.hooks.bootVolumes = BootVolumeOpener { id -> if (id == "root") BootVolume(TestMemoryFileSystem(), readOnly = false) else null }
         val m = h.machine(fuelPerTick = 10_000_000, host = console.host)
+        beforeRestore(m)
         assertTrue(m.restore(RestoreRequest(RestoreSource(store, identity.id, identity.generation), bootConfig(), finished.listener)))
         eventually(60_000, "知らせが来ない") {
             h.scheduler.tick()
@@ -209,6 +219,28 @@ class KilledOnSaveNoticeTest {
             val m2 = restore(h, store, again.identity, console2, Finished(console2))
             assertTrue(killedLines(console2.text).isEmpty(), "2回目の復元でも知らせた: ${console2.text}")
             m2.close()
+        }
+    }
+
+    @Test
+    fun `復元より前の文言・保存した時に残っていた出力・殺した知らせの順に、受け手の後に欠けず重ならずに出る`() = timeout(limit) {
+        val store = newStore()
+        Harness(execRuntime = EndiveRuntime(), moduleStore = modules).use { h ->
+            var left = ""
+            val saved = saveWithBlockers(h, store, listOf("b")) { m ->
+                // プロセスの出力でいっぱいのまま、文言が余白に入っている
+                m.writeTty((1..100_000).joinToString("").take(m.config.consoleOutputBytes))
+                m.writeConsoleLine("k".repeat(1000))
+                left = m.lock.withLockValue { m.consoleTtyLocked().peekOutput(Int.MAX_VALUE).toString(Charsets.UTF_8) }
+            }
+            assertTrue(left.endsWith("k\r\n"), "文言が余白に入らない")
+            val console = Console()
+            val finished = Finished(console)
+            val m = restore(h, store, saved.identity, console, finished) { it.writeConsoleLine("kibi: early") }
+            assertEquals("", finished.consoleInListener, "受け手（画面をつなぐ）より前に配った")
+            val pid = saved.children.single()
+            assertEquals("kibi: early\r\n${left}kibi: b (pid $pid) was killed: could not be saved\r\n", console.text)
+            m.close()
         }
     }
 

@@ -298,14 +298,6 @@ public object KiBiConfig {
         "1台のコンピューターのコンソールの出力のバッファの大きさ（KiB）。いっぱいならプログラムが待つ。冷えた起動のときに効く。",
     )
 
-    /** 配っていないコンソール出力の上限（KiB） */
-    @JvmField
-    public val MACHINE_MAX_PENDING_CONSOLE_KIB: IntEntry = serverInt(
-        "machine", "maxPendingConsoleKiB", (MachineConfig.DEFAULT.maxPendingConsoleBytes / KIB).toInt(), 1, 65536, ConfigApply.RELOAD,
-        "Maximum console output of one computer waiting to be shown, in KiB. Output beyond this is dropped.",
-        "1台のコンピューターの、表示を待っているコンソールの出力の上限（KiB）。超えた分は捨てる。",
-    )
-
     // ---- cpu・memory・storage: 部品のティアごとの性能値（#347、ADR 0066、#719）。次に電源を入れた・読み込み直したコンピューター、挿したディスクから効く ----
 
     /** ティアの項目の名前の頭（`tier1`〜`tier4`、`creative`） */
@@ -707,7 +699,6 @@ public object KiBiConfig {
             .hostFilesPerMachine(values[MACHINE_HOST_FILES])
             .consoleInputBytes((values[MACHINE_CONSOLE_INPUT_KIB] * KIB).toInt())
             .consoleOutputBytes((values[MACHINE_CONSOLE_OUTPUT_KIB] * KIB).toInt())
-            .maxPendingConsoleBytes(values[MACHINE_MAX_PENDING_CONSOLE_KIB] * KIB)
             .build()
         val specs = PartTier.entries.associateWith { tier ->
             PartSpec(

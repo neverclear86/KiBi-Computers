@@ -36,7 +36,7 @@
 | `OpenFile` | D | 114,816 | `HANDLES` | 開いたときのパス。いちばん重いのは、1 文字の名前が 2,048 段並ぶとき。1 台の合計は 8 MiB まで（下の「数の上限」） |
 | `Timer` | D | 128 | `HANDLES` | 動いているものは、1 台 128 個（`maxArmedTimers`）まで |
 | `EventQueue` | D | 8,320 | `EVENT_QUEUES` | フィルターと並び。溜めたイベントの中身は、1 台 256 KiB（`maxPendingEventBytes`）まで |
-| `Tty` | D | 144,512 | `CONSOLE` | 入力・出力・履歴・貼り付けの待ち |
+| `Tty` | D | 146,560 | `CONSOLE` | 入力・出力（エコーの余白 1 KiB とカーネルの文言の余白 2 KiB を含む）・履歴・貼り付けの待ち |
 | `HostCompletion` | D | 128 | `HOST_WAITS` | 待ちの印 |
 | `ProcessObject` | D | 128 | `PROCESSES` | 終わり方 |
 | `DeviceHandle` | D | 320 | `HANDLES` | address と種類 |
@@ -101,7 +101,7 @@ p2 のホストの resource の行（指しているオブジェクトの分は�
 | 引数・環境変数・作業ディレクトリ | D | プロセス | 64 KiB とパス 1 つ（約 112 KiB まで） | `TOOBIG` | プロセスが表から外れたとき | 64 × 64 KiB = 4 MiB と、64 × 約 112 KiB = 約 7 MiB |
 | ホスト関数 1 回の一時的なバッファ | C | プロセス | 読み書き 64 KiB、乱数 1 MiB、デバイスの値 64 KiB | 部分で返す・`INVAL` | 関数の終わり | 1 台に同時に 1 つ |
 | p2 のディレクトリの一覧の先読み（`DirectoryReadAhead`。#1280） | C | プロセス | 256 件まで（1 件は名前 255 バイトまで） | 別の stream が読むと入れ替わる | 一覧の終わり・stream の drop・プロセスの終わり | 64 × 約 160 KiB = 約 10 MiB |
-| コンソールの出力の通知 | C | 台 | 64 KiB（`maxPendingConsoleBytes`） | 超えた分は捨てる | tick で配ったとき | 64 KiB |
+| TTY ができる前のカーネルの文言の控え（`Console`） | C | 台 | 2 KiB（`Tty.KERNEL_SLACK_BYTES`） | 入りきらない行を捨てる | TTY ができたとき・配ったとき | 2 KiB |
 | 画面の中身と、同期の写し | D | 画面 | ティアの大きさ（`ScreenTier`） | （ゲストは広げられない） | ブロックがなくなったとき | 画面の数 × ティアの大きさ |
 
 ヒープの外とディスク:

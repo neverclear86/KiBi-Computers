@@ -27,6 +27,7 @@ import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
 import pro.ikili.kibicomputers.core.testing.bodyTimeout as timeout
 
 /**
@@ -301,16 +302,26 @@ class MainThreadBudgetTest {
     }
 
     @Test
-    fun `出力を止めている台は、予算で打ち切る tick をまたいでも1 tick に2回配られず、ほかの台を飢えさせない`() = timeout(limit) {
+    fun `出力が残り続ける台は、予算で打ち切る tick をまたいでも1 tick に2回配られず、ほかの台を飢えさせない`() = timeout(limit) {
         Budgeted(100).use { b ->
             val held = b.machine()
             val p = b.machine()
             val q = b.machine()
-            // 毎 tick、配るたびに自分を積み直す台（再開で時計を進めて、予算の半分を超える）
-            held.holdConsoleOutput {
-                b.clock.addAndGet(1_000)
-                b.log += "held"
-            }
+            // 毎 tick、書ききれずに自分を積み直す台（1 tick に 1 バイト書いて時計を進め、予算の半分を超える）
+            held.console.cellsPerTick = 1
+            held.console.retarget(object : ConsoleSink {
+                override val lock = ReentrantLock(true)
+                override val cost = 1L
+
+                override fun write(bytes: ByteArray, budget: Long): Int {
+                    b.clock.addAndGet(1_000)
+                    b.log += "held"
+                    return 1
+                }
+
+                override fun writeLastLine(line: ByteArray) = Unit
+            })
+            held.writeConsole(ByteArray(10))
             b.notify(p, "p", 1_000)
             b.notify(q, "q", 1_000)
             // 1 tick に1台ずつ。held は積み直しで次の tick の後ろに回り、p・q が先に配られる
@@ -319,7 +330,6 @@ class MainThreadBudgetTest {
             assertEquals(listOf("q"), b.tick())
             assertEquals(listOf("held"), b.tick())
             assertEquals(listOf("held"), b.tick())
-            held.releaseConsoleOutput()
         }
     }
 

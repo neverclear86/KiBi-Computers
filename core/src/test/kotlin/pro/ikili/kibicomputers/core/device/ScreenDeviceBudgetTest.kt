@@ -5,12 +5,12 @@ import pro.ikili.kibicomputers.core.computer.CaseTier
 import pro.ikili.kibicomputers.core.computer.ComputerCase
 import pro.ikili.kibicomputers.core.computer.ComputerStatus
 import org.junit.jupiter.api.Assertions.assertEquals
-import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import pro.ikili.kibicomputers.core.display.TextBuffer
 import pro.ikili.kibicomputers.core.input.KeyboardEvent
 import pro.ikili.kibicomputers.core.kernel.BootConfig
+import pro.ikili.kibicomputers.core.kernel.Console
 import pro.ikili.kibicomputers.core.kernel.Machine
 import pro.ikili.kibicomputers.core.kernel.MachineConfig
 import pro.ikili.kibicomputers.core.kernel.MachineHost
@@ -52,11 +52,11 @@ class ScreenDeviceBudgetTest {
         val manager = MachineManager<String>()
         try {
             val console = ScreenDevice(screen, 2)
-            console.cellsPerTick = cellsPerTick
             val keyboard = KeyboardDevice()
             val case = ComputerCase<String>(CaseTier.BASIC, MachineHost { _, _, _ -> })
             assertEquals(ComputerStatus.RUNNING, case.turnOn(manager, "pc", { true }, true, MachineConfig.DEFAULT))
             val machine = case.machine!!
+            machine.console.cellsPerTick = cellsPerTick
             machine.attachConsole(console, keyboard)
             assertTrue(machine.boot(BootConfig.builder().addBootDisk(testBootDisk).build()))
             val booted = Booted(manager, case, machine, console, keyboard)
@@ -79,14 +79,7 @@ class ScreenDeviceBudgetTest {
         eventuallyAfter(describe, cause = { keyboard.input(KeyboardEvent.Paste(input)) }, step = { tick() }, happened = shown)
 
     /** 画面の空でない行。書いている途中を読まないように、表示デバイスのロックを取る */
-    private fun Booted.shownLines(): List<String> {
-        console.display.lock.lock()
-        try {
-            return lines(console.screen).filter { it.isNotEmpty() }
-        } finally {
-            console.display.lock.unlock()
-        }
-    }
+    private fun Booted.shownLines(): List<String> = console.display.lines().filter { it.isNotEmpty() }
 
     /** 起動の表示と打った行のエコーが流れて消え、画面が空白と `x` だけになった */
     private fun Booted.showsOnlyFloodOutput(): Boolean = shownLines().all { line -> line.all { it == 'x' || it == ' ' } }
@@ -95,25 +88,21 @@ class ScreenDeviceBudgetTest {
     private fun Booted.tick() {
         manager.tick()
         val slack = console.screen.width.toLong() * console.screen.height + console.screen.width
-        assertTrue(console.cellsUsedThisTick <= console.cellsPerTick + slack, "cells ${console.cellsUsedThisTick}")
+        assertTrue(machine.console.cellsUsedThisTick <= machine.console.cellsPerTick + slack, "cells ${machine.console.cellsUsedThisTick}")
     }
 
     @Test
-    fun `プロセスの出力はプロセスのスレッドで書くので、メインスレッドの上限で止めず、なくさずに書いた順に出す`() = timeout(limit) {
+    fun `プロセスの出力はプロセスのスレッドで書くので、メインスレッドの上限で遅れず、なくさずに書いた順に出す`() = timeout(limit) {
         val screen = TextBuffer(40, 10)
         // 3,000 行の出力は、メインスレッドで書くなら何十 tick もかかる上限
         boot(screen, 2_000) { b ->
-            var held = false
             // 最後の行がプロンプトなのは、貼り付ける前から成り立つ。最後の出力の行とその後のプロンプトを待つ（#1415）
             b.pasteAndTickUntil("for i=1,3000 do print(i) end\n", { "最後まで出ない: ${lines(screen)}" }) {
-                held = held || b.machine.consoleOutputHeld
                 b.shownLines().takeLast(2) == listOf("3000", ">")
             }
-            assertFalse(held, "メインスレッドで出力を止めない（#355）")
             val shown = lines(screen).filter { it.isNotEmpty() }
             // 最後の数行が、抜けずに順に並んでいる
             assertEquals((2992..3000).map { it.toString() } + ">", shown.takeLast(10), "$shown")
-            assertEquals(0, b.console.backlogBytes)
         }
     }
 
@@ -130,9 +119,9 @@ class ScreenDeviceBudgetTest {
 
     @Test
     fun `TTY に書いた後で書き手のスレッドが遅れても、メインスレッドはその出力を取り出さない`() = timeout(limit) {
-        // まとめられない1行送りで、TTY の出力をメインスレッドが取り出せば、1 tick の上限を超えて止める（#419）
+        // まとめられない1行送りで、TTY の出力をメインスレッドが取り出せば、メインスレッドが書いたセルに数える（#419）
         val screen = TextBuffer(160, 50)
-        boot(screen, ScreenDevice.DEFAULT_CELLS_PER_TICK) { b ->
+        boot(screen, Console.CELLS_PER_TICK) { b ->
             val armed = AtomicBoolean(false)
             val reached = CountDownLatch(1)
             val go = CountDownLatch(1)
@@ -148,11 +137,10 @@ class ScreenDeviceBudgetTest {
             armed.set(true)
             b.tickUntil({ "書き手が止まらない" }) { reached.count == 0L }
             try {
-                // 書き手が止まっている間に何 tick 進めても、TTY に残った出力を取り出さない（取り出せば止める）
+                // 書き手が止まっている間に何 tick 進めても、TTY に残った出力を取り出さない
                 repeat(10) {
                     b.tick()
-                    assertFalse(b.machine.consoleOutputHeld, "書き手のいる出力をメインスレッドが取り出した（#419）")
-                    assertEquals(0, b.console.backlogBytes)
+                    assertEquals(0, b.machine.console.cellsUsedThisTick, "書き手のいる出力をメインスレッドが書いた（#419）")
                 }
             } finally {
                 go.countDown()
@@ -160,7 +148,7 @@ class ScreenDeviceBudgetTest {
             repeat(50) {
                 b.tick()
                 LockSupport.parkNanos(5_000_000L)
-                assertFalse(b.machine.consoleOutputHeld, "書き手を再開した後にメインスレッドで出力を止めた（#419）")
+                assertEquals(0, b.machine.console.cellsUsedThisTick, "書き手を再開した後にメインスレッドが書いた（#419）")
             }
             assertEquals(MachineState.RUNNING, b.machine.state)
         }
@@ -170,7 +158,7 @@ class ScreenDeviceBudgetTest {
     fun `書き手が表示デバイスに書いている最中でも、メインスレッドの tick はそのロックを待たない`() = timeout(limit) {
         // 出力し続ける台ごとに、メインスレッドが表示デバイスのロックを待つと、その台数に比例して tick が重くなる（#351）
         val screen = TextBuffer(40, 10)
-        boot(screen, ScreenDevice.DEFAULT_CELLS_PER_TICK) { b ->
+        boot(screen, Console.CELLS_PER_TICK) { b ->
             // 起動の表示と打った行が流れて消え、数の行だけになるまで待つ
             b.pasteAndTickUntil("local i = 0 while true do i = i + 1 print(i) end\n", { "出力が出ない: ${lines(screen)}" }) {
                 b.shownLines().let { shown -> shown.isNotEmpty() && shown.all { line -> line.all(Char::isDigit) } }
@@ -207,17 +195,16 @@ class ScreenDeviceBudgetTest {
             }
             // ロックが空けば、書き手が続きを書き、出力は止まらない
             b.tickUntil({ "出力が続かない: ${lines(screen)}" }) { lines(screen) != before }
-            assertFalse(b.machine.consoleOutputHeld)
             assertEquals(MachineState.RUNNING, b.machine.state)
         }
     }
 
     private fun flood(unit: String) {
         val screen = TextBuffer(160, 50)
-        boot(screen, ScreenDevice.DEFAULT_CELLS_PER_TICK) { b ->
+        boot(screen, Console.CELLS_PER_TICK) { b ->
             // 打った行が流れて消え、出力だけになるまで待つ（Lua が動きだした）
             b.pasteAndTickUntil("while true do io.write((\"$unit\"):rep(5000)) end\n", { "出力が出ない: ${lines(screen)}" }) { b.showsOnlyFloodOutput() }
-            var held = 0
+            var used = 0L
             var totalNanos = 0L
             repeat(300) { i ->
                 val start = System.nanoTime()
@@ -225,11 +212,10 @@ class ScreenDeviceBudgetTest {
                 if (i >= 50) totalNanos += System.nanoTime() - start
                 // 実際の tick の間隔のように、書き手が TTY を埋める時間をおく
                 LockSupport.parkNanos(5_000_000L)
-                if (b.machine.consoleOutputHeld) held++
-                assertTrue(b.console.backlogBytes <= 128 * 1024, "backlog ${b.console.backlogBytes}")
+                used += b.machine.console.cellsUsedThisTick
             }
-            // 書き手のスレッドが遅れても（混んだ環境）、書くと予約した出力はメインスレッドが取り出さないので、一度も止めない（#419）
-            assertEquals(0, held, "メインスレッドで出力を止めた tick（#355）")
+            // 書き手のスレッドが遅れても（混んだ環境）、書くと予約した出力にはメインスレッドが触らない（#419）
+            assertEquals(0, used, "メインスレッドが書いたセル（#355）")
             assertEquals(MachineState.RUNNING, b.machine.state)
             // 時間は機械に左右されるので、ゆるく見る（上限がなければ1 tick に数千回の1行送りを処理する）
             val avgMillis = totalNanos / 250 / 1_000_000.0

@@ -54,8 +54,11 @@ public constructor(
     /** パレット。文字のセルの番号の色と既定色を決める（画素もこれを使う）。書き換える口は #137・#141 で決めるまで、初期値のまま（#1299） */
     public val palette: Palette = Palette.DEFAULT
 
-    /** 中身（[text]・[pixels]・端末の状態）を守るロック */
-    public val lock: ReentrantLock = ReentrantLock()
+    /**
+     * 中身（[text]・[pixels]・端末の状態）を守るロック。公平にする: コンソールに書き続けるプロセスは塊ごとに放して取り直すので（#1296）、
+     * 待っている者が追い越されず、待つのは長くて 1 塊になる
+     */
+    public val lock: ReentrantLock = ReentrantLock(true)
 
     /** 端末からの応答（カーソル位置の問い合わせへの答えなど）を流す先のマシン。`null` なら捨てる */
     @Volatile
@@ -72,15 +75,17 @@ public constructor(
         },
     )
 
-    /** マシンのコンソールの出力を書く口（[Machine.consoleSink]）。プロセスのスレッドから、[lock] を持って呼ばれる */
+    /** マシンのコンソールの出力を書く口（`Console.sink`）。プロセスのスレッドかメインスレッドから、[lock] を持って呼ばれる */
     internal val consoleSink: ConsoleSink = object : ConsoleSink {
         override val lock: ReentrantLock
             get() = this@DisplayDevice.lock
 
-        override fun write(bytes: ByteArray): Long {
-            terminal.write(bytes, 0, bytes.size)
-            return terminal.cost
-        }
+        override val cost: Long
+            get() = terminal.cost
+
+        override fun write(bytes: ByteArray, budget: Long): Int = terminal.write(bytes, 0, bytes.size, budget)
+
+        override fun writeLastLine(line: ByteArray) = terminal.writeOnFreshLine(line)
     }
 
     private var pixelBuffer: PixelBuffer? = null

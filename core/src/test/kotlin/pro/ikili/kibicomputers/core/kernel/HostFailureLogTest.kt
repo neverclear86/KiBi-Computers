@@ -10,7 +10,9 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import pro.ikili.kibicomputers.core.device.SCREEN_ADDRESS
 import pro.ikili.kibicomputers.core.device.ScreenDevice
+import pro.ikili.kibicomputers.core.device.lines
 import pro.ikili.kibicomputers.core.display.TextBuffer
+import pro.ikili.kibicomputers.core.kernel.process.ProcessState
 import pro.ikili.kibicomputers.core.persist.MachineIdIndex
 import pro.ikili.kibicomputers.core.persist.MachineOwner
 import pro.ikili.kibicomputers.core.persist.MachineSaveStore
@@ -240,6 +242,60 @@ class HostFailureLogTest {
     }
 
     @Test
+    fun `受け取るかの問い合わせが投げたら、受け取らないとして捨て、プロセスもtickも続く`() = timeout(limit) {
+        Captured().use { logs ->
+            Harness().use { h ->
+                val asked = CopyOnWriteArrayList<Thread>()
+                val delivered = CopyOnWriteArrayList<String>()
+                val m = h.machine(
+                    host = object : MachineHost {
+                        override fun onStateChanged(machine: Machine, state: MachineState, cause: Throwable?) = Unit
+
+                        override fun receivesConsoleOutput(): Boolean {
+                            asked += Thread.currentThread()
+                            throw IllegalStateException("問い合わせのバグ")
+                        }
+
+                        override fun onConsoleOutput(machine: Machine, bytes: ByteArray) {
+                            delivered += String(bytes)
+                        }
+                    },
+                )
+                // プロセスの道（tick を呼ばないので燃料を入れておく）
+                m.lock.withLockValue { m.kernel.fuel = m.config.fuelPerTick }
+                val pid = m.spawnTest(
+                    h.program(hostCallModule()),
+                    runDriver(configure = { ctx, b ->
+                        b.host(ctx) { c, _, _ ->
+                            c.withKernelLock {
+                                m.consoleTtyLocked().write("out".toByteArray(), 0, 3, c.wakeSink)
+                                c.reserveConsoleFlushLocked()
+                            }
+                            c.flushConsole()
+                            LongArray(0)
+                        }
+                    }),
+                )
+                eventually { m.stateOf(pid) == ProcessState.EXITED }
+                assertEquals(0, m.console.pendingBytes, "プロセスのスレッドで、その場で捨てる")
+                assertTrue(asked.single() !== Thread.currentThread())
+
+                // メインスレッドの道
+                val after = CopyOnWriteArrayList<String>()
+                m.writeConsole("x".toByteArray())
+                m.postHostCallback { after += "callback" }
+                h.scheduler.tick()
+                assertEquals(listOf("callback"), after.toList(), "後の通知に伝えない")
+                assertTrue(asked.last() === Thread.currentThread())
+                assertEquals(0, m.console.pendingBytes)
+                assertTrue(delivered.isEmpty())
+                val warning = logs.of(m, Level.WARNING).single()
+                assertTrue(warning.message.contains("コンソール出力") && warning.message.contains("問い合わせのバグ"), warning.message)
+            }
+        }
+    }
+
+    @Test
     fun `同じ台の別の種類はまたWARNINGになる`() = timeout(limit) {
         Captured().use { logs ->
             Harness().use { h ->
@@ -394,19 +450,26 @@ class HostFailureLogTest {
     }
 
     @Test
-    fun `出力を止めている相手の再開が投げると、出力の再開の種類でWARNINGが出る`() = timeout(limit) {
+    fun `端末が例外を投げ続けても、投げた塊だけを捨て、直れば次の出力が流れる`() = timeout(limit) {
         Captured().use { logs ->
             Harness().use { h ->
                 val m = h.machine(host = QuietHost())
-                m.holdConsoleOutput { throw IllegalStateException("再開のバグ") }
+                val screen = ScreenDevice(TextBuffer(20, 3), 2)
+                var broken = true
+                val real = screen.display.consoleSink
+                m.console.retarget(object : ConsoleSink by real {
+                    override fun write(bytes: ByteArray, budget: Long): Int =
+                        if (broken) throw IllegalStateException("端末のバグ") else real.write(bytes, budget)
+                })
+                m.writeConsole("lost".toByteArray())
                 h.scheduler.tick()
+                assertEquals(0, m.console.pendingBytes, "投げた塊を残さない")
+                assertEquals(4, m.console.droppedBytes.get())
+                assertEquals(1, logs.of(m, Level.WARNING).size)
+                broken = false
+                m.writeConsole("ok".toByteArray())
                 h.scheduler.tick()
-                m.releaseConsoleOutput()
-                val warning = logs.of(m, Level.WARNING).single()
-                assertTrue(warning.message.contains("出力の再開"), warning.message)
-                assertTrue(warning.message.contains("再開のバグ"))
-                assertNotNull(warning.thrown)
-                assertEquals(1, logs.of(m, Level.FINE).size, "止めている間は毎 tick 回るので、2回目からは DEBUG")
+                assertEquals("ok", screen.display.lines()[0])
             }
         }
     }

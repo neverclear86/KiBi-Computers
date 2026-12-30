@@ -31,19 +31,7 @@ class ScreenDeviceDisplayTest {
     private val limit = Duration.ofSeconds(90)
     private val testBootDisk = BootConfig.IMAGE_DISK_PREFIX + "testboot"
 
-    private fun lines(display: DisplayDevice): List<String> {
-        display.lock.lock()
-        try {
-            val text = display.text
-            return (0 until text.height).map { y ->
-                val sb = StringBuilder()
-                for (x in 0 until text.width) sb.appendCodePoint(text.getCodePoint(x, y))
-                sb.toString().trimEnd()
-            }
-        } finally {
-            display.lock.unlock()
-        }
-    }
+    private fun lines(display: DisplayDevice): List<String> = display.lines()
 
     /** 接続層に届いたコンソールの出力（画面のデバイスがないときの行き先）を記録する */
     private class Recorder : MachineHost {
@@ -85,7 +73,7 @@ class ScreenDeviceDisplayTest {
         val display = DisplayDevice.forTier(ScreenTier.COLOR)
         val console = ScreenDevice(display)
         boot(console) { manager, machine, host ->
-            assertSame(display.consoleSink, machine.consoleSink, "つなぐと書く先になる")
+            assertSame(display.consoleSink, machine.console.sink, "つなぐと書く先になる")
             manager.tickUntil({ "プロンプトが出ない: ${lines(display)}" }) { lines(display).lastOrNull { it.isNotEmpty() } == ">" }
             host.delivered.reset()
             keyboard.input(KeyboardEvent.Paste("for i=1,300 do print('n'..i) end\n"))
@@ -107,20 +95,24 @@ class ScreenDeviceDisplayTest {
         val writes = CopyOnWriteArrayList<Pair<Thread, String>>()
         val written = ByteArrayOutputStream()
         val sink = object : ConsoleSink {
-            override val lock = ReentrantLock()
+            override val lock = ReentrantLock(true)
+            override var cost = 0L
 
-            override fun write(bytes: ByteArray): Long {
+            override fun writeLastLine(line: ByteArray) = Unit
+
+            override fun write(bytes: ByteArray, budget: Long): Int {
                 assertTrue(lock.isHeldByCurrentThread, "ロックを持って呼ばれる")
                 writes += Thread.currentThread() to bytes.toString(Charsets.UTF_8)
                 synchronized(written) { written.write(bytes) }
-                return bytes.size.toLong()
+                cost = bytes.size.toLong()
+                return bytes.size
             }
         }
         val console = ScreenDevice(TextBuffer(80, 25), 2)
         boot(console) { manager, machine, _ ->
             manager.tickUntil({ "プロンプトが出ない" }) { lines(console.display).lastOrNull { it.isNotEmpty() } == ">" }
             // マシンの書く先を、記録するものに替える（キー入力は KeyboardDevice から入れる）
-            machine.consoleSink = sink
+            machine.console.retarget(sink)
             keyboard.input(KeyboardEvent.Paste("for i=1,100 do print('m'..i) end\n"))
             manager.tickUntil({ "出力が出ない: ${synchronized(written) { written.toString(Charsets.UTF_8) }}" }) {
                 synchronized(written) { written.toString(Charsets.UTF_8).contains("m100") }

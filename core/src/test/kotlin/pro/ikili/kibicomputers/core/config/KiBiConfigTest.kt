@@ -367,7 +367,6 @@ class KiBiConfigTest {
                 KiBiConfig.MACHINE_HOST_FILES to 4,
                 KiBiConfig.MACHINE_CONSOLE_INPUT_KIB to 2,
                 KiBiConfig.MACHINE_CONSOLE_OUTPUT_KIB to 8,
-                KiBiConfig.MACHINE_MAX_PENDING_CONSOLE_KIB to 16,
                 KiBiConfig.CPU_FUEL_PER_TICK.getValue(PartTier.CREATIVE) to 2_000_000,
                 KiBiConfig.CPU_MAX_DEVICES.getValue(PartTier.CREATIVE) to 40,
                 KiBiConfig.MEMORY_MIB.getValue(PartTier.CREATIVE) to 48,
@@ -405,7 +404,6 @@ class KiBiConfigTest {
         assertEquals(4, config.hostFilesPerMachine)
         assertEquals(2 * 1024, config.consoleInputBytes)
         assertEquals(8 * 1024, config.consoleOutputBytes)
-        assertEquals(16L * 1024, config.maxPendingConsoleBytes)
         assertEquals(PartSpec(1_000_000, 32L shl 20, 3L shl 20, 100, 12), profile.spec(PartTier.TIER_2))
         val scheduler = KiBiConfig.schedulerConfig(values, ModuleStore.NONE)
         assertEquals(2_500_000L, scheduler.mainThreadBudgetNanos)
@@ -456,7 +454,7 @@ class KiBiConfigTest {
         val c = MachineConfig.builder()
             .fuelPerTick(3_000_000).fuelSlice(400_000).maxProcesses(11).maxBlockingProcesses(3).maxHostCallsPerTick(5)
             .memoryBytes(8L shl 20).maxProcessMemoryBytes(4L shl 20).maxDevices(6).maxEventQueues(7).maxPendingEventBytes(9000)
-            .maxArmedTimers(13).hostFilesPerMachine(17).consoleInputBytes(1000).consoleOutputBytes(3000).maxPendingConsoleBytes(5000)
+            .maxArmedTimers(13).hostFilesPerMachine(17).consoleInputBytes(1000).consoleOutputBytes(3000)
             .build()
         assertTrue(c.toBuilder().build().sameValues(c))
         assertTrue(c.withFuelSlice(400_000).sameValues(c))
